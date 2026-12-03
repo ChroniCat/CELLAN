@@ -393,10 +393,42 @@ struct FindState {
     in_formula: bool,
     /// 值模式命中公式结果时，是否允许把公式替换成常量（默认否，避免静默破坏公式）
     replace_formula_results: bool,
+    /// scope==2 是否由多格选区自动切换而来
+    auto_selection_scope: bool,
+    /// 非选区模式下的用户偏好范围（0 = 当前工作表，1 = 整个工作簿）
+    non_selection_scope: u8,
+    /// 内嵌结果列表是否由用户手动收起（默认展开）
+    results_collapsed: bool,
+    /// 通过“查找下一个/上一个”跳转后，通知内嵌结果列表滚到该命中（消费一次）
+    scroll_to_hit: Option<sheetcore::search::Hit>,
+    /// 上一次观察到的网格选区签名 `(sheet_idx, sel_rect, extra_sel)`，
+    /// 用于区分“查找自己跳转”与“用户在网格中主动选新列/区域”
+    observed_sel: Option<(usize, (u32, u32, u32, u32), Vec<(u32, u32, u32, u32)>)>,
+    /// 输入防抖：最近一次键入修改查询词的时刻
+    debounce_since: Option<f64>,
+    /// 范围/选项/选区变更后需要立即刷新内嵌结果列表
+    results_dirty: bool,
     hits: usize,
     /// 查找全部结果窗口
     find_all_open: bool,
     find_all: std::sync::Arc<Vec<sheetcore::search::Hit>>,
+}
+
+impl FindState {
+    fn clear_session_transient(&mut self) {
+        self.session_rect = None;
+        self.session_rects.clear();
+        self.find_all = Default::default();
+        self.find_all_open = false;
+        self.scroll_to_hit = None;
+        self.observed_sel = None;
+        self.debounce_since = None;
+        self.results_dirty = true;
+        if self.auto_selection_scope && self.scope == 2 {
+            self.scope = self.non_selection_scope.min(1);
+            self.auto_selection_scope = false;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -13475,13 +13507,111 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
     }
 
+    fn current_sel_signature(&self) -> (usize, (u32, u32, u32, u32), Vec<(u32, u32, u32, u32)>) {
+        (self.sheet_idx, self.sel_rect(), self.extra_sel.clone())
+    }
+
+    /// 当前是否选中了多于一个单元格的区域（且不是全选整张工作表、也不是单个合并单元格）。
+    /// 选中整列（如 B 列）、整行、局部多格区域或 Ctrl 多选块时返回 true。
+    fn has_multi_cell_selection(&self) -> bool {
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+        let main = self.sel_rect();
+        if !self.extra_sel.is_empty() {
+            let mut rects = self.extra_sel.clone();
+            rects.push(main);
+            rects.sort_unstable();
+            rects.dedup();
+            return rects.len() > 1
+                || rects.iter().any(|&(r1, c1, r2, c2)| r1 != r2 || c1 != c2);
+        }
+        let (r1, c1, r2, c2) = main;
+        if r1 == r2 && c1 == c2 {
+            return false;
+        }
+        if r1 == 0 && c1 == 0 && r2 == MAX_ROWS - 1 && c2 == MAX_COLS - 1 {
+            return false;
+        }
+        if self.wb.sheet(self.sheet_idx).merge_at(r1, c1) == Some((r1, c1, r2, c2)) {
+            return false;
+        }
+        true
+    }
+
+    /// 在非模态查找窗口打开期间，感知用户在网格中主动切换选区（如点击 B 列列头或换选其他列）：
+    /// - 选中新的整列/整行/多格区域时，自动切换为「当前选区」并刷新结果；
+    /// - 尚未锁定选区前在网格点单格取消选区时，平滑退回原来的工作表/工作簿范围；
+    /// - 由查找跳转自身引发的选区变化会更新 `observed_sel`，不会误触发解锁。
+    fn sync_find_scope_with_grid_selection(&mut self) {
+        let cur = self.current_sel_signature();
+        let Some(prev) = self.find.observed_sel.as_ref() else {
+            self.find.observed_sel = Some(cur);
+            return;
+        };
+        if prev == &cur {
+            return;
+        }
+        let sheet_changed = prev.0 != cur.0;
+        self.find.observed_sel = Some(cur);
+        if self.has_multi_cell_selection() {
+            if self.find.scope != 2 {
+                self.find.non_selection_scope = self.find.scope.min(1);
+            }
+            self.find.scope = 2;
+            self.find.auto_selection_scope = true;
+            self.find.session_rect = None;
+            self.find.session_rects.clear();
+            self.find_navigation = None;
+            self.find.results_dirty = !self.find.find.is_empty();
+        } else if sheet_changed {
+            if self.find.scope == 2 {
+                self.find.session_rect = None;
+                self.find.session_rects.clear();
+                if self.find.auto_selection_scope {
+                    self.find.scope = self.find.non_selection_scope.min(1);
+                    self.find.auto_selection_scope = false;
+                }
+                self.find_navigation = None;
+                self.find.results_dirty = !self.find.find.is_empty();
+            } else if self.find.scope == 0 {
+                self.find.results_dirty = !self.find.find.is_empty();
+            }
+        } else if self.find.scope == 2
+            && self.find.session_rects.is_empty()
+            && self.find.auto_selection_scope
+        {
+            self.find.scope = self.find.non_selection_scope.min(1);
+            self.find.auto_selection_scope = false;
+            self.find_navigation = None;
+            self.find.results_dirty = !self.find.find.is_empty();
+        }
+    }
+
     /// 从 Ribbon/快捷键/搜索框开始一次新的查找会话：
-    /// 旧会话锁定的选区快照必须清掉，否则下一次“全部替换”仍会作用到旧区域。
+    /// 旧会话锁定的选区快照必须清掉，否则下一次“全部替换”仍会作用到旧区域；
+    /// 若当前选中了多格区域（如整列 B、多行或局部区域），自动将查找范围切到「当前选区」，
+    /// 若仅选中单格或全表全选，则自动恢复为工作表/工作簿范围。
     /// 连续 Next 不走这里，会话内定位继续使用已锁定快照。
     fn find_open_new_session(&mut self) {
         self.find_navigation = None;
         self.find.session_rect = None;
         self.find.session_rects.clear();
+        self.find.find_all = Default::default();
+        self.find.scroll_to_hit = None;
+        self.find.debounce_since = None;
+        if self.has_multi_cell_selection() {
+            if self.find.scope != 2 {
+                self.find.non_selection_scope = self.find.scope.min(1);
+            }
+            self.find.scope = 2;
+            self.find.auto_selection_scope = true;
+        } else {
+            if self.find.scope == 2 {
+                self.find.scope = self.find.non_selection_scope.min(1);
+            }
+            self.find.auto_selection_scope = false;
+        }
+        self.find.observed_sel = Some(self.current_sel_signature());
+        self.find.results_dirty = !self.find.find.is_empty();
         self.find.open = true;
     }
 
@@ -31020,11 +31150,13 @@ impl SheetApp {
         }
     }
 
-    /// 查找/替换窗口
+    /// 查找/替换窗口（内置选区范围感知与内嵌结果列表，支持直接点选任意命中行定位）
     fn find_dialog(&mut self, ctx: &egui::Context) {
         if !self.find.open {
             return;
         }
+        self.sync_find_scope_with_grid_selection();
+        let now = ctx.input(|i| i.time);
         let mut open = true;
         let mut close = false;
         let mut do_find = false;
@@ -31034,20 +31166,41 @@ impl SheetApp {
         let mut do_count = false;
         let mut do_list = false;
         let mut cancel_scan = false;
-        ui_kit::window(ctx, "查找与替换", 484.0)
+        let mut picked_hit: Option<(sheetcore::search::Hit, usize, usize)> = None;
+        let mut switch_to_sheet_scope = false;
+        ui_kit::window(ctx, "查找与替换", 520.0)
             .block_background(false)
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .show(ctx, |ui| {
                 ui_kit::dialog_tabs(ui, &mut self.find.tab, &["查找", "替换"]);
                 ui.add_space(4.0);
+                let mut text_changed = false;
                 ui_kit::field(ui, "查找内容", |ui| {
                     let r = ui_kit::text_input(ui, &mut self.find.find, "输入要查找的文本或数值…");
                     ui_kit::autofocus(ui, &r);
+                    text_changed = r.changed();
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        do_find = true;
+                        if ui.input(|i| i.modifiers.shift) {
+                            do_prev = true;
+                        } else {
+                            do_find = true;
+                        }
                     }
                 });
+                if text_changed {
+                    if self.find.find.is_empty() {
+                        self.find.debounce_since = None;
+                        self.find.results_dirty = false;
+                        if self.find_scan.is_none() {
+                            self.find_navigation = None;
+                        }
+                        self.find.hits = 0;
+                        self.find.find_all = Default::default();
+                    } else {
+                        self.find.debounce_since = Some(now);
+                    }
+                }
                 if self.find.tab == 1 {
                     ui_kit::field(ui, "替换为", |ui| {
                         let _ = ui_kit::text_input(ui, &mut self.find.replace, "输入替换后的新内容…");
@@ -31064,6 +31217,10 @@ impl SheetApp {
                         });
                     });
                 }
+                let prev_scope = self.find.scope;
+                let prev_in_formula = self.find.in_formula;
+                let prev_order_column = self.find.order_column;
+                let mut clear_selection_scope = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("范围").color(pal.text_weak));
                     egui::ComboBox::from_id_salt("find_scope")
@@ -31078,6 +31235,13 @@ impl SheetApp {
                             ui.selectable_value(&mut self.find.scope, 1, "整个工作簿");
                             ui.selectable_value(&mut self.find.scope, 2, "当前选区");
                         });
+                    if self.find.scope == 2 {
+                        let desc = format_find_scope_rects(&self.find_rects());
+                        let tip = format!("当前仅在「{desc}」中查找，点击切换为当前工作表");
+                        if find_scope_chip(ui, &desc, &tip).clicked() {
+                            clear_selection_scope = true;
+                        }
+                    }
                     ui.label(egui::RichText::new("对象").color(pal.text_weak));
                     egui::ComboBox::from_id_salt("find_mode")
                         .width(72.0)
@@ -31095,6 +31259,35 @@ impl SheetApp {
                             ui.selectable_value(&mut self.find.order_column, true, "按列");
                         });
                 });
+                if clear_selection_scope {
+                    self.find.scope = 0;
+                    self.find.non_selection_scope = 0;
+                    self.find.auto_selection_scope = false;
+                    self.find.session_rect = None;
+                    self.find.session_rects.clear();
+                    self.find_navigation = None;
+                    self.find.results_dirty = has_query;
+                } else if self.find.scope != prev_scope {
+                    self.find.auto_selection_scope = false;
+                    if self.find.scope != 2 {
+                        self.find.non_selection_scope = self.find.scope.min(1);
+                    }
+                    self.find.session_rect = None;
+                    self.find.session_rects.clear();
+                    self.find_navigation = None;
+                    self.find.results_dirty = has_query;
+                }
+                if self.find.in_formula != prev_in_formula || self.find.order_column != prev_order_column {
+                    self.find.results_dirty = has_query;
+                }
+
+                let prev_opts = (
+                    self.find.match_case,
+                    self.find.whole_cell,
+                    self.find.use_wildcards,
+                    self.find.in_comments,
+                    self.find.match_bold,
+                );
                 let active_options = [
                     (self.find.match_case, "区分大小写"),
                     (self.find.whole_cell, "单元格完全匹配"),
@@ -31130,6 +31323,40 @@ impl SheetApp {
                             }
                         });
                     });
+                let new_opts = (
+                    self.find.match_case,
+                    self.find.whole_cell,
+                    self.find.use_wildcards,
+                    self.find.in_comments,
+                    self.find.match_bold,
+                );
+                if new_opts != prev_opts {
+                    self.find.results_dirty = has_query;
+                }
+
+                // 自动刷新内嵌结果列表（键入过程走 180ms 防抖；切范围/选项立即刷新）
+                if has_query
+                    && !self.find.results_collapsed
+                    && self.find_scan.is_none()
+                    && !do_find
+                    && !do_prev
+                {
+                    if self.find.results_dirty {
+                        self.find.results_dirty = false;
+                        self.find.debounce_since = None;
+                        self.refresh_inline_find_hits();
+                    } else if let Some(since) = self.find.debounce_since {
+                        if now - since >= 0.18 {
+                            self.find.debounce_since = None;
+                            self.refresh_inline_find_hits();
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                        }
+                    } else if self.current_find_hits().is_none() && !self.is_find_indexing() {
+                        self.refresh_inline_find_hits();
+                    }
+                }
+
                 if self.find_scan.is_some() || self.indexing_find_summary() {
                     let message = if self.find_scan.is_some() { "正在查找可替换的单元格…" } else { "正在统计查找结果…" };
                     ui.horizontal(|ui| {
@@ -31138,17 +31365,108 @@ impl SheetApp {
                         if ui_kit::secondary_button(ui, "取消").clicked() { cancel_scan = true; }
                     });
                 }
+
+                let current_hits = if has_query {
+                    self.current_find_hits()
+                } else {
+                    None
+                };
+                if self.is_find_indexing() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                }
+                let indexing = has_query && (self.is_find_indexing() || self.find.debounce_since.is_some());
+
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(has_query, |ui| {
-                        if ui_kit::pill(ui, "查找全部", "列出所有匹配的单元格").clicked() { do_list = true; }
-                        if ui_kit::pill(ui, "统计数量", "统计当前范围的匹配数").clicked() { do_count = true; }
+                        if find_action_button(
+                            ui,
+                            "查找全部",
+                            has_query && !self.find.results_collapsed,
+                            "在下方列出范围内全部匹配行，点击任意行直接定位",
+                        )
+                        .clicked()
+                        {
+                            do_list = true;
+                        }
+                        if find_action_button(ui, "统计数量", false, "统计当前范围的匹配数").clicked() {
+                            do_count = true;
+                        }
                     });
-                    if let Some(count) = self.current_find_count() {
+                    if has_query {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(format!("命中 {count} 处")).size(11.0).color(pal.text_weak));
+                            let toggle_label = if self.find.results_collapsed {
+                                "展开列表 ▾"
+                            } else {
+                                "收起 ▴"
+                            };
+                            if ui_kit::pill(ui, toggle_label, "展开或收起下方匹配结果列表").clicked() {
+                                self.find.results_collapsed = !self.find.results_collapsed;
+                                if !self.find.results_collapsed {
+                                    self.find.results_dirty = true;
+                                }
+                            }
+                            if let Some(hits) = current_hits.as_ref() {
+                                let cur_hit = sheetcore::search::Hit {
+                                    sheet: self.sheet_idx,
+                                    row: self.sel.0,
+                                    col: self.sel.1,
+                                };
+                                let count_text = if hits.is_empty() {
+                                    "命中 0 处".to_owned()
+                                } else if let Some(idx) =
+                                    sheetcore::search::position(hits, cur_hit, self.search_order())
+                                {
+                                    format!("第 {} / {} 处", idx + 1, hits.len())
+                                } else {
+                                    format!("命中 {} 处", hits.len())
+                                };
+                                ui.label(
+                                    egui::RichText::new(count_text)
+                                        .size(11.5)
+                                        .color(if hits.is_empty() { pal.text_weak } else { pal.text }),
+                                );
+                            } else if indexing {
+                                ui.label(
+                                    egui::RichText::new("正在查找…")
+                                        .size(11.5)
+                                        .color(pal.text_weak),
+                                );
+                                ui.spinner();
+                            }
                         });
                     }
                 });
+
+                if has_query && !self.find.results_collapsed {
+                    if let Some(hits) = current_hits {
+                        match self.render_find_results_list(ui, ctx, &hits, 210.0, true) {
+                            FindResultsAction::None => {}
+                            FindResultsAction::Pick(h, idx, total) => {
+                                picked_hit = Some((h, idx, total));
+                            }
+                            FindResultsAction::SwitchToSheetScope => {
+                                switch_to_sheet_scope = true;
+                            }
+                        }
+                    } else if indexing {
+                        egui::Frame::NONE
+                            .fill(pal.card_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new("正在检索匹配结果…")
+                                            .size(12.0)
+                                            .color(pal.text_weak),
+                                    );
+                                });
+                            });
+                    }
+                }
+
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::secondary_button(ui, "关闭").clicked() { close = true; }
                     ui.add_enabled_ui(has_query, |ui| {
@@ -31158,157 +31476,384 @@ impl SheetApp {
                 });
             });
         if do_find {
+            self.find.debounce_since = None;
+            self.find.results_dirty = false;
             self.find_next(false);
         }
         if do_prev {
+            self.find.debounce_since = None;
+            self.find.results_dirty = false;
             self.find_next(true);
         }
         if do_repl {
             self.replace_current();
+            self.find.results_dirty = !self.find.find.is_empty();
         }
         if do_all {
             self.replace_all();
         }
         if do_count {
+            self.find.debounce_since = None;
+            self.find.results_dirty = false;
             self.find_summary(false);
         }
         if do_list {
+            self.find.debounce_since = None;
+            self.find.results_dirty = false;
+            self.find.results_collapsed = false;
             self.start_scan(0);
         }
         if cancel_scan {
             self.cancel_find_scan();
         }
+        if let Some((h, idx, total)) = picked_hit {
+            self.jump_to_find_hit(h, Some((idx, total)));
+        }
+        if switch_to_sheet_scope {
+            self.find.scope = 0;
+            self.find.non_selection_scope = 0;
+            self.find.auto_selection_scope = false;
+            self.find.session_rect = None;
+            self.find.session_rects.clear();
+            self.find_navigation = None;
+            self.find.debounce_since = None;
+            self.find.results_dirty = false;
+            self.refresh_inline_find_hits();
+        }
         let now_open = open && !close;
         self.find.open = now_open;
         if !now_open {
             self.find_navigation = None;
+            self.find.find_all_open = false;
+            self.find.debounce_since = None;
             // 对话框关闭后把键盘焦点还给网格；否则 Esc/× 后第一次键入仍被隐藏的查找框吃掉。
             ctx.memory_mut(|m| m.stop_text_input());
         }
     }
 
-    /// “查找全部”结果列表：点击任意一项跳到该格。
+    /// “查找全部”独立结果列表（仅在主查找窗口关闭、外部单独打开结果窗口时显示；
+    /// 主窗口打开期间结果直接内嵌在“查找与替换”对话框中，不重复弹出第二窗口）。
     fn find_all_window(&mut self, ctx: &egui::Context) {
-        if !self.find.find_all_open {
+        if !self.find.find_all_open || self.find.open {
             return;
         }
         let mut open = true;
-        let mut pick: Option<sheetcore::search::Hit> = None;
-        let all = &self.find.find_all;
+        let mut picked: Option<(sheetcore::search::Hit, usize, usize)> = None;
+        let all = std::sync::Arc::clone(&self.find.find_all);
         ui_kit::window(ctx, "查找全部结果", 480.0)
             .block_background(false)
             .open(&mut open)
             .resizable(true)
             .default_width(480.0)
             .show(ctx, |ui| {
-                if all.is_empty() {
-                    ui_kit::state_view(
-                        ui,
-                        ui_kit::StateKind::Empty,
-                        crate::ui_icons::Icon::Find,
-                        "没有找到匹配内容",
-                        "换个关键字，或检查「区分大小写 / 单元格匹配」",
-                    );
-                } else {
+                if !all.is_empty() {
                     let pal = theme::palette();
                     ui.label(egui::RichText::new(format!("找到 {} 处", all.len())).color(pal.text_weak));
-                    let columns = |row: Rect| {
-                        let padded = row.shrink2(Vec2::new(8.0, 0.0));
-                        let sheet_end = padded.left() + (padded.width() * 0.30).min(150.0);
-                        let ref_end = sheet_end + (padded.width() * 0.20).min(72.0);
-                        [
-                            Rect::from_min_max(padded.min, egui::pos2(sheet_end - 6.0, padded.bottom())),
-                            Rect::from_min_max(egui::pos2(sheet_end, padded.top()), egui::pos2(ref_end - 6.0, padded.bottom())),
-                            Rect::from_min_max(egui::pos2(ref_end, padded.top()), padded.max),
-                        ]
-                    };
-                    let (header, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
-                    ui.painter().rect_filled(header, 3.0, pal.header_bg);
-                    for (rect, title) in columns(header).into_iter().zip(["工作表", "单元格", "内容"]) {
-                        paint_fitted_label(ui.painter(), rect, title, ui_kit::medium_in(ctx, 11.0), pal.text_weak);
-                    }
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt("find_result_rows")
-                        .max_height(320.0)
-                        .auto_shrink([false, true])
-                        .show_rows(ui, 28.0, all.len(), |ui, rows| {
-                            for i in rows {
-                                let h = &all[i];
-                                let (sheet, preview) = self
-                                    .wb
-                                    .sheets
-                                    .get(h.sheet)
-                                    .map(|s| {
-                                        let val = sheetcore::style::format_cell_display(
-                                            s,
-                                            &self.wb.styles,
-                                            self.wb.date_system,
-                                            h.row,
-                                            h.col,
-                                        );
-                                        let fml = s.formula_of(h.row, h.col);
-                                        let ckey = sheetcore::model::CellRef::new(h.row, h.col);
-                                        let thread = s.threads.get(&ckey);
-                                        let note = s.notes.get(&ckey);
-                                        let p = if self.find.in_comments {
-                                            if let Some(tc) = thread {
-                                                format!("[线程] {}", tc.summary_text().replace('\n', " "))
-                                            } else if let Some(n) = note {
-                                                format!("[批注] {}", n.text.replace('\n', " "))
-                                            } else {
-                                                val
-                                            }
-                                        } else {
-                                            match (fml, thread, note) {
-                                                (Some(f), _, _) => format!("{val}  ({f})"),
-                                                (None, Some(tc), _) if val.is_empty() => {
-                                                    format!("[线程] {}", tc.summary_text().replace('\n', " "))
-                                                }
-                                                (None, None, Some(n)) if val.is_empty() => {
-                                                    format!("[批注] {}", n.text.replace('\n', " "))
-                                                }
-                                                _ => val,
-                                            }
-                                        };
-                                        (s.name.as_str(), p)
-                                    })
-                                    .unwrap_or(("?", String::new()));
-                                let address = cell_name(h.row, h.col);
-                                let active = h.sheet == self.sheet_idx && self.sel == (h.row, h.col);
-                                let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-                                if active || resp.hovered() {
-                                    ui.painter().rect_filled(row, 3.0, if active { pal.accent_tint } else { pal.hover });
-                                }
-                                let [sheet_rect, address_rect, value_rect] = columns(row);
-                                paint_fitted_label(ui.painter(), sheet_rect, sheet, FontId::proportional(12.0), pal.text);
-                                paint_fitted_label(ui.painter(), address_rect, &address, FontId::proportional(12.0), pal.text);
-                                let preview = preview.replace(['\r', '\n'], " ");
-                                paint_fitted_label(ui.painter(), value_rect, &preview, FontId::proportional(12.0), pal.text_weak);
-                                let full_label = format!("{sheet}!{address}  {preview}");
-                                ui_kit::a11y_name(&resp, &full_label, true, Some(active));
-                                ui_kit::focus_ring(ui, &resp, row, 3.0);
-                                if resp.on_hover_text(full_label).clicked() {
-                                    pick = Some(*h);
-                                }
-                            }
-                        });
+                }
+                if let FindResultsAction::Pick(h, idx, total) =
+                    self.render_find_results_list(ui, ctx, &all, 320.0, false)
+                {
+                    picked = Some((h, idx, total));
                 }
             });
-        if let Some(h) = pick {
-            let target = h.sheet.min(self.wb.sheets.len().saturating_sub(1));
-            if target != self.sheet_idx && !self.switch_sheet_view(target) {
-                self.find.find_all_open = open;
-                return;
-            }
-            self.sel = (h.row, h.col);
-            self.sel_end = (h.row, h.col);
-            self.extra_sel.clear();
-            self.nav_rect = None;
-            self.ensure_visible();
+        if let Some((h, idx, total)) = picked {
+            self.jump_to_find_hit(h, Some((idx, total)));
         }
         self.find.find_all_open = open;
+    }
+
+    /// 共用的查找结果表格渲染：支持单表/跨表自适应列宽、关键词高亮、长文本智能围绕关键词截取与点击定位。
+    fn render_find_results_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        all: &[sheetcore::search::Hit],
+        max_height: f32,
+        inline: bool,
+    ) -> FindResultsAction {
+        let pal = theme::palette();
+        if all.is_empty() {
+            if !inline {
+                ui_kit::state_view(
+                    ui,
+                    ui_kit::StateKind::Empty,
+                    crate::ui_icons::Icon::Find,
+                    "没有找到匹配内容",
+                    "换个关键字，或检查「区分大小写 / 单元格匹配」",
+                );
+                return FindResultsAction::None;
+            }
+            let mut switch_to_sheet = false;
+            egui::Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if self.find.scope == 2 {
+                        let desc = format_find_scope_rects(&self.find_rects());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("在「{desc}」中未找到匹配内容"))
+                                    .size(12.0)
+                                    .color(pal.text_weak),
+                            );
+                            if find_action_button(
+                                ui,
+                                "在当前工作表中查找",
+                                false,
+                                "解除选区限制，在整张工作表中查找",
+                            )
+                            .clicked()
+                            {
+                                switch_to_sheet = true;
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new("没有找到匹配内容")
+                                .size(12.0)
+                                .color(pal.text_weak),
+                        );
+                        ui.label(
+                            egui::RichText::new("可调整关键字，或检查「区分大小写 / 单元格完全匹配」")
+                                .size(11.0)
+                                .color(pal.text_muted),
+                        );
+                    }
+                });
+            return if switch_to_sheet {
+                FindResultsAction::SwitchToSheetScope
+            } else {
+                FindResultsAction::None
+            };
+        }
+
+        let show_sheet_col = self.find.scope == 1
+            || !inline
+            || all
+                .first()
+                .is_some_and(|first| first.sheet != self.sheet_idx || all.iter().any(|h| h.sheet != first.sheet));
+        let mut action = FindResultsAction::None;
+        let row_h = 26.0;
+        let total = all.len();
+        let needle = self.find.find.clone();
+        let match_case = self.find.match_case;
+        let use_wildcards = self.find.use_wildcards;
+        let in_formula = self.find.in_formula;
+        let in_comments = self.find.in_comments;
+
+        let frame = if inline {
+            egui::Frame::NONE
+                .fill(pal.grid_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::same(1))
+        } else {
+            egui::Frame::NONE
+        };
+
+        let scroll_offset_key = egui::Id::new(("find_results_scroll_y", inline));
+        let target_offset = self.find.scroll_to_hit.take().and_then(|target| {
+            let idx = sheetcore::search::position(all, target, self.search_order())
+                .or_else(|| all.iter().position(|h| *h == target))?;
+            let stride = row_h + 1.0;
+            let top = idx as f32 * stride;
+            let cur_off = ctx.data(|d| d.get_temp::<f32>(scroll_offset_key)).unwrap_or(0.0);
+            if top < cur_off || top + row_h > cur_off + max_height {
+                Some((top - max_height * 0.35).max(0.0))
+            } else {
+                None
+            }
+        });
+
+        frame.show(ui, |ui| {
+            let columns_3 = |row: Rect| {
+                let padded = row.shrink2(Vec2::new(8.0, 0.0));
+                let sheet_end = padded.left() + (padded.width() * 0.24).clamp(64.0, 128.0);
+                let ref_end = sheet_end + (padded.width() * 0.16).clamp(58.0, 76.0);
+                [
+                    Rect::from_min_max(padded.min, egui::pos2(sheet_end - 6.0, padded.bottom())),
+                    Rect::from_min_max(
+                        egui::pos2(sheet_end, padded.top()),
+                        egui::pos2(ref_end - 6.0, padded.bottom()),
+                    ),
+                    Rect::from_min_max(egui::pos2(ref_end, padded.top()), padded.max),
+                ]
+            };
+            let columns_2 = |row: Rect| {
+                let padded = row.shrink2(Vec2::new(8.0, 0.0));
+                let ref_end = padded.left() + (padded.width() * 0.18).clamp(62.0, 82.0);
+                [
+                    Rect::from_min_max(padded.min, egui::pos2(ref_end - 6.0, padded.bottom())),
+                    Rect::from_min_max(egui::pos2(ref_end, padded.top()), padded.max),
+                ]
+            };
+
+            let (header, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+            let header_radius = if inline {
+                egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }
+            } else {
+                egui::CornerRadius::same(3)
+            };
+            ui.painter().rect_filled(header, header_radius, pal.header_bg);
+            if show_sheet_col {
+                for (rect, title) in columns_3(header).into_iter().zip(["工作表", "单元格", "内容"]) {
+                    paint_fitted_label(
+                        ui.painter(),
+                        rect,
+                        title,
+                        ui_kit::medium_in(ctx, 11.0),
+                        pal.text_weak,
+                    );
+                }
+            } else {
+                for (rect, title) in columns_2(header).into_iter().zip(["单元格", "内容"]) {
+                    paint_fitted_label(
+                        ui.painter(),
+                        rect,
+                        title,
+                        ui_kit::medium_in(ctx, 11.0),
+                        pal.text_weak,
+                    );
+                }
+            }
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui_kit::style_list_scrollbar(ui);
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("find_result_rows")
+                .max_height(max_height)
+                .auto_shrink([false, true]);
+            if let Some(offset) = target_offset {
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+            let scroll_out = scroll.show_rows(ui, row_h, total, |ui, rows| {
+                let normal_font = FontId::proportional(12.0);
+                let bold_font = ui_kit::medium_in(ctx, 12.0);
+                for i in rows {
+                    let h = &all[i];
+                    let (sheet, primary_text, suffix_text) = self
+                        .wb
+                        .sheets
+                        .get(h.sheet)
+                        .map(|s| {
+                            let val = sheetcore::style::format_cell_display(
+                                s,
+                                &self.wb.styles,
+                                self.wb.date_system,
+                                h.row,
+                                h.col,
+                            );
+                            let fml = s.formula_of(h.row, h.col);
+                            let ckey = sheetcore::model::CellRef::new(h.row, h.col);
+                            let thread = s.threads.get(&ckey);
+                            let note = s.notes.get(&ckey);
+                            let (main, extra) = if in_comments {
+                                if let Some(tc) = thread {
+                                    (format!("[线程] {}", tc.summary_text()), None)
+                                } else if let Some(n) = note {
+                                    (format!("[批注] {}", n.text), None)
+                                } else {
+                                    (val, None)
+                                }
+                            } else if in_formula {
+                                if let Some(f) = fml {
+                                    let extra = (!val.is_empty()).then(|| format!("  [{val}]"));
+                                    (f.to_owned(), extra)
+                                } else {
+                                    (val, None)
+                                }
+                            } else {
+                                match (fml, thread, note) {
+                                    (Some(f), _, _) => (val, Some(format!("  ({f})"))),
+                                    (None, Some(tc), _) if val.is_empty() => {
+                                        (format!("[线程] {}", tc.summary_text()), None)
+                                    }
+                                    (None, None, Some(n)) if val.is_empty() => {
+                                        (format!("[批注] {}", n.text), None)
+                                    }
+                                    _ => (val, None),
+                                }
+                            };
+                            (s.name.as_str(), main, extra)
+                        })
+                        .unwrap_or(("?", String::new(), None));
+                    let primary_clean = primary_text.replace(['\r', '\n'], " ");
+                    let suffix_clean = suffix_text.map(|s| s.replace(['\r', '\n'], " "));
+                    let address = cell_name(h.row, h.col);
+                    let active = h.sheet == self.sheet_idx && self.sel == (h.row, h.col);
+                    let (row, resp) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                    if active || resp.hovered() {
+                        ui.painter().rect_filled(
+                            row,
+                            3.0,
+                            if active { pal.accent_tint } else { pal.hover },
+                        );
+                    }
+                    if active {
+                        let bar = Rect::from_min_max(
+                            egui::pos2(row.left() + 1.0, row.top() + 3.0),
+                            egui::pos2(row.left() + 4.0, row.bottom() - 3.0),
+                        );
+                        ui.painter().rect_filled(bar, 1.5, pal.accent);
+                    }
+                    let addr_color = if active { pal.accent } else { pal.text };
+                    let addr_font = if active { bold_font.clone() } else { normal_font.clone() };
+                    let value_rect = if show_sheet_col {
+                        let [sheet_rect, address_rect, val_rect] = columns_3(row);
+                        paint_fitted_label(
+                            ui.painter(),
+                            sheet_rect,
+                            sheet,
+                            normal_font.clone(),
+                            pal.text_weak,
+                        );
+                        paint_fitted_label(ui.painter(), address_rect, &address, addr_font, addr_color);
+                        val_rect
+                    } else {
+                        let [address_rect, val_rect] = columns_2(row);
+                        paint_fitted_label(ui.painter(), address_rect, &address, addr_font, addr_color);
+                        val_rect
+                    };
+                    let hl_span =
+                        find_highlight_span(&primary_clean, &needle, match_case, use_wildcards);
+                    paint_highlighted_snippet(
+                        ui.painter(),
+                        value_rect,
+                        &primary_clean,
+                        suffix_clean.as_deref(),
+                        hl_span,
+                        normal_font.clone(),
+                        bold_font.clone(),
+                        pal.text,
+                        pal.text_weak,
+                        pal.accent,
+                        pal.accent_tint,
+                    );
+                    let full_preview = match suffix_clean.as_deref() {
+                        Some(sfx) => format!("{primary_clean}{sfx}"),
+                        None => primary_clean,
+                    };
+                    let full_label = format!("{sheet}!{address}  {full_preview}");
+                    let tooltip = if full_preview.chars().count() > 240 {
+                        let clipped: String = full_preview.chars().take(240).collect();
+                        format!("{sheet}!{address}（第 {} 行）\n{clipped}…", h.row + 1)
+                    } else {
+                        format!("{sheet}!{address}（第 {} 行）\n{full_preview}", h.row + 1)
+                    };
+                    ui_kit::a11y_name(&resp, &full_label, true, Some(active));
+                    ui_kit::focus_ring(ui, &resp, row, 3.0);
+                    if resp.on_hover_text(tooltip).clicked() {
+                        action = FindResultsAction::Pick(*h, i, total);
+                    }
+                }
+            });
+            ctx.data_mut(|d| d.insert_temp(scroll_offset_key, scroll_out.state.offset.y));
+        });
+        action
     }
 
     fn macro_window(&mut self, ctx: &egui::Context) {
@@ -34203,9 +34748,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.painter_double = false;
         self.find_scan = None;
         self.find_navigation = None;
-        self.find.session_rect = None;
-        self.find.session_rects.clear();
-        self.find.find_all_open = false;
+        self.find.clear_session_transient();
         let doc_notice = if self
             .notice
             .as_ref()
@@ -34297,10 +34840,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.painter_double = false;
         self.find_scan = None;
         self.find_navigation = None;
-        self.find.session_rect = None;
-        self.find.session_rects.clear();
-        self.find.find_all = Default::default();
-        self.find.find_all_open = false;
+        self.find.clear_session_transient();
         self.wb = doc.wb;
         self.manual_calc = self.wb.calc_manual;
         self.load_diag = doc.load_diag;
@@ -39075,6 +39615,309 @@ fn paint_fitted_label(p: &egui::Painter, rect: Rect, text: &str, font: FontId, c
     let galley = p.layout_job(job);
     let top = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
     p.with_clip_rect(rect.intersect(p.clip_rect())).galley(top, galley, color);
+}
+
+enum FindResultsAction {
+    None,
+    Pick(sheetcore::search::Hit, usize, usize),
+    SwitchToSheetScope,
+}
+
+fn format_find_scope_rect(rect: (u32, u32, u32, u32)) -> String {
+    use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+    let (r1, c1, r2, c2) = (
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    );
+    if r1 == 0 && r2 == MAX_ROWS - 1 {
+        if c1 == 0 && c2 == MAX_COLS - 1 {
+            return "整张工作表".into();
+        }
+        if c1 == c2 {
+            return format!("{} 列", col_label(c1));
+        }
+        return format!("{}:{} 列", col_label(c1), col_label(c2));
+    }
+    if c1 == 0 && c2 == MAX_COLS - 1 {
+        if r1 == r2 {
+            return format!("第 {} 行", r1 + 1);
+        }
+        return format!("第 {}:{} 行", r1 + 1, r2 + 1);
+    }
+    if r1 == r2 && c1 == c2 {
+        return cell_name(r1, c1);
+    }
+    format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
+}
+
+fn format_find_scope_rects(rects: &[(u32, u32, u32, u32)]) -> String {
+    match rects {
+        [] => "当前选区".into(),
+        [only] => format_find_scope_rect(*only),
+        [a, b] => {
+            let sa = format_find_scope_rect(*a);
+            let sb = format_find_scope_rect(*b);
+            if sa.chars().count() + sb.chars().count() <= 16 {
+                format!("{sa}, {sb}")
+            } else {
+                format!("{sa} 等 2 处")
+            }
+        }
+        [first, ..] => format!("{} 等 {} 处", format_find_scope_rect(*first), rects.len()),
+    }
+}
+
+/// 查找对话框内的紧凑轮廓按钮（清晰可见的边框与悬停/激活状态，避免“查找全部”看起来像纯文本）。
+fn find_action_button(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let pal = theme::palette();
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            let (bg, stroke_col, text_col) = if active && enabled {
+                (pal.accent_tint, pal.accent, pal.accent)
+            } else {
+                (pal.card_bg, pal.card_border, pal.text)
+            };
+            w.inactive.weak_bg_fill = bg;
+            w.inactive.bg_fill = bg;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, stroke_col);
+            w.hovered.weak_bg_fill = pal.hover;
+            w.hovered.bg_fill = pal.hover;
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+            w.active.weak_bg_fill = pal.pressed;
+            w.active.bg_fill = pal.pressed;
+            w.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+            let btn = egui::Button::new(egui::RichText::new(label).color(text_col).size(12.0))
+                .corner_radius(5.0)
+                .min_size(Vec2::new(68.0, 26.0));
+            ui.add(btn)
+        })
+        .inner;
+    ui_kit::focus_ring(ui, &resp, resp.rect, 5.0);
+    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 选区范围徽章（如 `B 列 ×`），点击可快速切回当前工作表。
+fn find_scope_chip(ui: &mut egui::Ui, label: &str, tip: &str) -> egui::Response {
+    let pal = theme::palette();
+    let text = format!("{label} ×");
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), FontId::proportional(11.5), pal.accent);
+    let size = Vec2::new(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else if resp.hovered() {
+        pal.accent_tint.lerp_to_gamma(pal.accent, 0.14)
+    } else {
+        pal.accent_tint
+    };
+    ui.painter().rect(
+        rect,
+        11.0,
+        bg,
+        Stroke::new(1.0_f32, if resp.hovered() { pal.accent } else { pal.card_border }),
+        egui::StrokeKind::Inside,
+    );
+    let pos = Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    ui.painter().galley(pos, galley, pal.accent);
+    ui_kit::focus_ring(ui, &resp, rect, 11.0);
+    ui_kit::a11y_name(&resp, &text, true, None);
+    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 在 `text` 中定位待高亮的匹配字节区间 `(start, end)`（保证落在 UTF-8 字符边界上）。
+fn find_highlight_span(
+    text: &str,
+    needle: &str,
+    match_case: bool,
+    use_wildcards: bool,
+) -> Option<(usize, usize)> {
+    if text.is_empty() || needle.is_empty() {
+        return None;
+    }
+    let target: std::borrow::Cow<'_, str> = if use_wildcards {
+        let mut best = String::new();
+        let mut cur = String::new();
+        let mut chars = needle.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '~' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        cur.push('~');
+                    }
+                }
+                '*' | '?' => {
+                    if cur.len() > best.len() {
+                        best = std::mem::take(&mut cur);
+                    } else {
+                        cur.clear();
+                    }
+                }
+                other => cur.push(other),
+            }
+        }
+        if cur.len() > best.len() {
+            best = cur;
+        }
+        if best.is_empty() {
+            return None;
+        }
+        std::borrow::Cow::Owned(best)
+    } else {
+        std::borrow::Cow::Borrowed(needle)
+    };
+    let needle_ref = target.as_ref();
+    if match_case {
+        return text.find(needle_ref).map(|i| (i, i + needle_ref.len()));
+    }
+    if text.is_ascii() && needle_ref.is_ascii() {
+        let tb = text.as_bytes();
+        let nb = needle_ref.as_bytes();
+        if tb.len() < nb.len() {
+            return None;
+        }
+        let b0 = nb[0].to_ascii_lowercase();
+        for i in 0..=(tb.len() - nb.len()) {
+            if tb[i].to_ascii_lowercase() == b0 && tb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return Some((i, i + nb.len()));
+            }
+        }
+        return None;
+    }
+    let pat = needle_ref.to_lowercase();
+    if pat.is_empty() {
+        return None;
+    }
+    let mut lower = String::with_capacity(text.len());
+    let mut map: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    for (idx, ch) in text.char_indices() {
+        map.resize(lower.len(), idx);
+        let before = lower.len();
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+        let added = lower.len() - before;
+        map.resize(map.len() + added, idx);
+    }
+    map.resize(lower.len() + 1, text.len());
+    let found = lower.find(&pat)?;
+    let start = *map.get(found)?;
+    let end = *map.get(found + pat.len())?;
+    (start < end
+        && end <= text.len()
+        && text.is_char_boundary(start)
+        && text.is_char_boundary(end))
+        .then_some((start, end))
+}
+
+/// 围绕命中关键词绘制单行结果摘录：长文本中关键词偏后时自动前加 `…` 保留上下文，
+/// 保证命中的关键字始终出现在可视列内并清晰高亮。
+#[allow(clippy::too_many_arguments)]
+fn paint_highlighted_snippet(
+    p: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    suffix: Option<&str>,
+    highlight: Option<(usize, usize)>,
+    font: FontId,
+    bold_font: FontId,
+    color: Color32,
+    suffix_color: Color32,
+    hl_fg: Color32,
+    hl_bg: Color32,
+) {
+    if rect.width() <= 0.0 {
+        return;
+    }
+    let mut owned_display = None;
+    let mut span = highlight;
+    if let Some((hs, he)) = span
+        && rect.width() > 40.0
+        && hs > 0
+    {
+        let prefix_w = p
+            .layout_no_wrap(text[..he].to_owned(), font.clone(), color)
+            .size()
+            .x;
+        if prefix_w > rect.width() - 12.0 {
+            let prefix_chars: Vec<(usize, char)> = text[..hs].char_indices().collect();
+            let keep = 10usize;
+            let slice_start = if prefix_chars.len() > keep {
+                prefix_chars[prefix_chars.len() - keep].0
+            } else {
+                0
+            };
+            if slice_start > 0 {
+                let lead = '…'.len_utf8();
+                owned_display = Some(format!("…{}", &text[slice_start..]));
+                span = Some((hs - slice_start + lead, he - slice_start + lead));
+            }
+        }
+    }
+    let display = owned_display.as_deref().unwrap_or(text);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let normal_fmt = egui::text::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    let hl_fmt = egui::text::TextFormat {
+        font_id: bold_font,
+        color: hl_fg,
+        background: hl_bg,
+        ..Default::default()
+    };
+    if let Some((hs, he)) = span
+        && hs < he
+        && he <= display.len()
+        && display.is_char_boundary(hs)
+        && display.is_char_boundary(he)
+    {
+        if hs > 0 {
+            job.append(&display[..hs], 0.0, normal_fmt.clone());
+        }
+        job.append(&display[hs..he], 0.0, hl_fmt);
+        if he < display.len() {
+            job.append(&display[he..], 0.0, normal_fmt);
+        }
+    } else {
+        job.append(display, 0.0, normal_fmt);
+    }
+    if let Some(sfx) = suffix
+        && !sfx.is_empty()
+    {
+        job.append(
+            sfx,
+            0.0,
+            egui::text::TextFormat {
+                font_id: font,
+                color: suffix_color,
+                ..Default::default()
+            },
+        );
+    }
+    let galley = p.layout_job(job);
+    let top = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    p.with_clip_rect(rect.intersect(p.clip_rect()))
+        .galley(top, galley, color);
 }
 
 fn zoom_step_button(ui: &mut egui::Ui, increase: bool, enabled: bool) -> egui::Response {

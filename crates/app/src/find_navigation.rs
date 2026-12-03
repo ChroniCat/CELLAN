@@ -521,8 +521,33 @@ impl SheetApp {
         self.sel_end = self.sel;
         self.extra_sel.clear();
         self.nav_rect = None;
+        self.find.observed_sel = Some(self.current_sel_signature());
+        self.find.scroll_to_hit = Some(hit);
         self.ensure_visible();
         self.find_location_status(hit, rank, backwards, wrapped);
+    }
+
+    /// 从查找结果列表点击跳转到指定命中单元格；若处于选区查找且尚未锁定选区，先锁定再跳转，
+    /// 确保跳转后选区查找范围与结果列表保持完整。
+    pub(super) fn jump_to_find_hit(&mut self, hit: Hit, rank: Option<(usize, usize)>) {
+        if self.find.scope == 2 && self.find.session_rects.is_empty() {
+            self.lock_find_rects();
+        }
+        let target = hit.sheet.min(self.wb.sheets.len().saturating_sub(1));
+        if target != self.sheet_idx && !self.switch_sheet_view(target) {
+            return;
+        }
+        self.sel = (hit.row, hit.col);
+        self.sel_end = (hit.row, hit.col);
+        self.extra_sel.clear();
+        self.nav_rect = None;
+        self.find.observed_sel = Some(self.current_sel_signature());
+        self.ensure_visible();
+        if let Some((i, total)) = rank {
+            let where_ = &self.wb.sheet(target).name;
+            let name = cell_name(hit.row, hit.col);
+            self.status = format!("找到 {where_}!{name}（第 {}/{total} 处）", i + 1);
+        }
     }
 
     fn find_location_status(
@@ -644,8 +669,12 @@ impl SheetApp {
         if list {
             self.find.find_all = nav.hits.clone();
             self.find.find_all_open = true;
+            self.find.results_collapsed = false;
             self.status = format!("查找全部：{} 处", self.find.hits);
         } else {
+            if self.find.open {
+                self.find.find_all = nav.hits.clone();
+            }
             let scope = match self.find.scope {
                 1 => "整个工作簿",
                 2 => "当前选区",
@@ -665,7 +694,19 @@ impl SheetApp {
         }
     }
 
+    /// Only display completed hits for the search currently shown in the form.
+    pub(super) fn current_find_hits(&self) -> Option<Arc<Vec<Hit>>> {
+        let nav = self.find_navigation.as_ref()?;
+        if nav.receiver.is_some() || self.find.find.is_empty() {
+            return None;
+        }
+        let query = self.navigation_query();
+        let current = *nav.query == query || nav.verified.borrow().as_ref() == Some(&query);
+        current.then(|| Arc::clone(&nav.hits))
+    }
+
     /// Only display a completed count for the search currently shown in the form.
+    #[cfg(test)]
     pub(super) fn current_find_count(&self) -> Option<usize> {
         let nav = self.find_navigation.as_ref()?;
         if nav.receiver.is_some() || self.find.find.is_empty() {
@@ -674,6 +715,25 @@ impl SheetApp {
         let query = self.navigation_query();
         let current = *nav.query == query || nav.verified.borrow().as_ref() == Some(&query);
         current.then(|| nav.hits.len())
+    }
+
+    pub(super) fn is_find_indexing(&self) -> bool {
+        self.find_navigation
+            .as_ref()
+            .is_some_and(|nav| nav.receiver.is_some())
+    }
+
+    pub(super) fn refresh_inline_find_hits(&mut self) {
+        if self.find.find.is_empty() {
+            self.find.hits = 0;
+            self.find.find_all = Default::default();
+            return;
+        }
+        self.ensure_navigation(false);
+        if let Some(hits) = self.current_find_hits() {
+            self.find.hits = hits.len();
+            self.find.find_all = hits;
+        }
     }
 
     pub(super) fn indexing_find_summary(&self) -> bool {
@@ -694,6 +754,9 @@ impl SheetApp {
         nav.summary = None;
         if nav.receiver.is_none() {
             self.find.hits = nav.hits.len();
+            if self.find.open {
+                self.find.find_all = nav.hits.clone();
+            }
             if let Some((i, wrap)) = search::next_index(&nav.hits, cur, !backwards, nav.query.order)
             {
                 let (hit, total) = (nav.hits[i], nav.hits.len());
@@ -787,6 +850,9 @@ impl SheetApp {
         nav.receiver = None;
         nav.hits = Arc::new(hits);
         self.find.hits = nav.hits.len();
+        if self.find.open {
+            self.find.find_all = nav.hits.clone();
+        }
         if let Some(list) = nav.summary.take() {
             self.show_find_summary(list);
             return;
@@ -1167,5 +1233,227 @@ mod tests {
         assert!(app.status.contains("已取消替换"), "{}", app.status);
         assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("old".into()));
         assert_eq!(app.undo.depth(), (0, 0));
+    }
+
+    #[test]
+    fn find_selecting_column_b_auto_scopes_and_restores_sheet_on_single_cell() {
+        let _env = crate::test_env::TestEnv::new("find-col-b-auto-scope");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(1982, 1, text("华雅-CE2868"));
+        app.wb.sheets[0].set(
+            1998,
+            9,
+            text("2026.8.10日张总特批华雅hollantree: CE2835/CE2836/CE2838/CE2868/CE2869"),
+        );
+        app.wb.sheets[0].set(2009, 1, text("华雅-CE2868-补发"));
+
+        // 选中整列 B 后打开查找：必须自动切为「当前选区（B 列）」，不跨到 J1999。
+        assert!(app.select_axis_header(1, true, false, false));
+        app.find_open_new_session();
+        assert_eq!(app.find.scope, 2, "选中 B 列打开查找应自动限定为当前选区");
+        assert_eq!(format_find_scope_rects(&app.find_rects()), "B 列");
+
+        app.find.find = "CE2868".into();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 720.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| app.find_dialog(ctx));
+        let hits = app.current_find_hits().expect("内嵌结果列表应立即就绪");
+        assert_eq!(
+            hits.iter().map(|h| (h.row, h.col)).collect::<Vec<_>>(),
+            vec![(1982, 1), (2009, 1)],
+            "选中 B 列查找不能命中 J1999"
+        );
+        assert_eq!(app.sel, (0, 1), "列出结果本身不应强制把视角跳走");
+
+        // 直接点选第 2 条 B2010：应立即跳到该行，且保持 B 列范围锁定不缩水。
+        app.jump_to_find_hit(hits[1], Some((1, hits.len())));
+        assert_eq!(app.sel, (2009, 1));
+        assert!(!app.find.session_rects.is_empty(), "跳转前必须锁定 B 列选区");
+        let after_jump = app.current_find_hits().expect("跳转后结果缓存仍有效");
+        assert_eq!(after_jump.len(), 2, "跳转后 B 列结果列表不能缩成单格");
+
+        // 在 B 列内点“查找下一个”应回绕到 B1983，绝不能跳去 J1999。
+        app.find_next(false);
+        assert_eq!(app.sel, (1982, 1));
+
+        // 回到单格重新打开查找：自动恢复为「当前工作表」，此时可查到全部 3 处（含 J1999）。
+        app.find.open = false;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.extra_sel.clear();
+        app.find_open_new_session();
+        assert_eq!(app.find.scope, 0, "单格新会话必须自动恢复为当前工作表");
+        let _ = ctx.run(raw, |ctx| app.find_dialog(ctx));
+        let full_hits = app.current_find_hits().expect("全表查找应立即就绪");
+        assert_eq!(full_hits.len(), 3);
+
+        // 全选整表与单个合并单元格均不算局部多格选区，保持「当前工作表」。
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, sheetcore::sync::MAX_COLS - 1);
+        assert!(!app.has_multi_cell_selection(), "全选整表不应切到当前选区");
+
+        app.wb.sheets[0].merges.push((0, 0, 2, 0));
+        app.sel = (0, 0);
+        app.sel_end = (2, 0);
+        assert!(!app.has_multi_cell_selection(), "单个合并单元格不应切到当前选区");
+    }
+
+    #[test]
+    fn find_inline_dialog_lists_matches_and_clicking_row_jumps_directly() {
+        let _env = crate::test_env::TestEnv::new("find-inline-click-row");
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(9, 1, text("华雅-CE2868"));
+        app.wb.sheets[0].set(
+            11,
+            9,
+            text("2026.8.10日张总特批华雅hollantree: CE2835/CE2836/CE2838/CE2868/CE2869"),
+        );
+        app.wb.sheets[0].set(24, 1, text("华雅-CE2868-补发"));
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.find.find = "CE2868".into();
+        app.find_open_new_session();
+
+        let run_frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1000.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.find_dialog(ctx);
+                    app.find_all_window(ctx);
+                },
+            )
+        };
+        let _warm = run_frame(&mut app, vec![]);
+        let out = run_frame(&mut app, vec![]);
+
+        let texts: Vec<(String, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.job.text.clone(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|(t, _)| t == "B10"), "应内嵌显示 B10: {texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "J12"), "应内嵌显示 J12: {texts:?}");
+        let b25_rect = texts
+            .iter()
+            .find_map(|(t, r)| (t == "B25").then_some(*r))
+            .expect("应内嵌显示 B25");
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("华雅-CE2868-补发")),
+            "应展示命中字段内容: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "查找全部结果"),
+            "主查找窗打开时不应重复弹出独立“查找全部结果”窗口"
+        );
+
+        // 直接点击第 3 条 B25，一步跳转到 B25，无需从第 1 条逐个跳。
+        let pt = b25_rect.center();
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(app.sel, (24, 1), "点击内嵌结果行应直接定位到 B25");
+    }
+
+    #[test]
+    fn find_switching_grid_selection_while_dialog_open_updates_scope_and_preserves_lock() {
+        let _env = crate::test_env::TestEnv::new("find-live-grid-selection");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(2, 1, text("华雅-CE2868"));
+        app.wb.sheets[0].set(5, 9, text("特批 CE2868 备注"));
+        app.wb.sheets[0].set(8, 1, text("华雅-CE2868-二柜"));
+        app.find.find = "CE2868".into();
+        app.find_open_new_session();
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 720.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| app.find_dialog(ctx));
+        assert_eq!(app.find.scope, 0);
+        assert_eq!(app.current_find_hits().unwrap().len(), 3);
+
+        // 对话框开着时在背景网格点中 B 列：自动切到 B 列并刷新结果。
+        assert!(app.select_axis_header(1, true, false, false));
+        let _ = ctx.run(raw.clone(), |ctx| app.find_dialog(ctx));
+        assert_eq!(app.find.scope, 2);
+        let b_hits = app.current_find_hits().unwrap();
+        assert_eq!(b_hits.len(), 2);
+
+        // 点结果跳到 B9 锁定 B 列后，用户再去点旁边单格 C9 编辑数据，不应丢掉 B 列锁定。
+        app.jump_to_find_hit(b_hits[1], Some((1, b_hits.len())));
+        app.sel = (8, 2);
+        app.sel_end = (8, 2);
+        let _ = ctx.run(raw.clone(), |ctx| app.find_dialog(ctx));
+        assert_eq!(app.find.scope, 2);
+        assert_eq!(app.current_find_hits().unwrap().len(), 2);
+
+        // 用户在网格改选 J 列：立即解锁旧 B 列并切换为 J 列结果。
+        assert!(app.select_axis_header(9, true, false, false));
+        let _ = ctx.run(raw, |ctx| app.find_dialog(ctx));
+        assert_eq!(app.find.scope, 2);
+        assert_eq!(format_find_scope_rects(&app.find_rects()), "J 列");
+        let j_hits = app.current_find_hits().unwrap();
+        assert_eq!(j_hits.len(), 1);
+        assert_eq!((j_hits[0].row, j_hits[0].col), (5, 9));
+    }
+
+    #[test]
+    fn find_highlight_span_and_scope_label_helpers_handle_unicode_and_wildcards() {
+        let s = "2026.8.10日张总特批华雅: CE2835/CE2868/CE2869";
+        let span = find_highlight_span(s, "ce2868", false, false).unwrap();
+        assert_eq!(&s[span.0..span.1], "CE2868");
+        assert!(find_highlight_span(s, "ce2868", true, false).is_none());
+
+        // 土耳其语大 I 带点（大小写字节长度不同）不得越界 panic。
+        let turkish = "prefix İSTANBUL suffix";
+        let span_tr = find_highlight_span(turkish, "istanbul", false, false);
+        if let Some((a, b)) = span_tr {
+            assert!(turkish.is_char_boundary(a) && turkish.is_char_boundary(b));
+        }
+
+        // 通配符锚点提取（含转义 `~`）。
+        let w = find_highlight_span("华雅-CE2868*批", "*ce2868~*", false, true).unwrap();
+        assert_eq!(&"华雅-CE2868*批"[w.0..w.1], "CE2868*");
+
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+        assert_eq!(format_find_scope_rects(&[(0, 1, MAX_ROWS - 1, 1)]), "B 列");
+        assert_eq!(format_find_scope_rects(&[(0, 1, MAX_ROWS - 1, 3)]), "B:D 列");
+        assert_eq!(format_find_scope_rects(&[(10, 0, 10, MAX_COLS - 1)]), "第 11 行");
+        assert_eq!(format_find_scope_rects(&[(11, 1, 199, 1)]), "B12:B200");
+        assert_eq!(
+            format_find_scope_rects(&[(0, 1, MAX_ROWS - 1, 1), (0, 3, MAX_ROWS - 1, 3)]),
+            "B 列, D 列"
+        );
     }
 }
