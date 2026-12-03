@@ -849,6 +849,11 @@ impl SheetApp {
             }
         }
 
+        let has_cell_image = cell_opt
+            .as_deref()
+            .and_then(|c| c.formula.as_deref())
+            .is_some_and(super::canvas::formula_might_be_cell_image);
+
         grid_render_cache::PreparedCell {
             width_bits: w_rect.to_bits(),
             height_bits: h_rect.to_bits(),
@@ -867,6 +872,7 @@ impl SheetApp {
             cf_icon,
             accounting_line,
             spark_idx,
+            has_cell_image,
             text,
         }
     }
@@ -916,6 +922,7 @@ impl SheetApp {
                     false
                 };
                 if valid {
+                    let has_cell_image = entry.has_cell_image;
                     Self::emit_prepared_cell(
                         rc,
                         entry,
@@ -930,11 +937,17 @@ impl SheetApp {
                         extra_sparks,
                         extra_icons,
                     );
+                    if has_cell_image {
+                        caches.grid.viewport.cell_image_candidates.push((r, c));
+                    }
                     return;
                 }
             }
         }
         let built = Self::build_prepared_cell(rc, caches, rect, r, c, spark_idx);
+        if built.has_cell_image {
+            caches.grid.viewport.cell_image_candidates.push((r, c));
+        }
         Self::emit_prepared_cell(
             rc,
             &built,

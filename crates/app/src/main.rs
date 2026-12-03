@@ -112,6 +112,8 @@ mod arch_guard_tests;
 mod test_env;
 #[cfg(test)]
 mod perf_wave_bench;
+#[cfg(test)]
+mod perf_app_probe_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -1244,6 +1246,8 @@ struct FilterPopup {
     focus_search: bool,
     /// 列日期层级树与唯一填充色/字体色元数据（懒扫描缓存）
     meta: Option<sheetcore::sort_filter::ColumnFilterMeta>,
+    /// 大表筛选弹窗后台并行预计算的列日期/颜色元数据通道，避免首帧在 UI 线程同步全列扫描
+    meta_loading: Option<std::sync::mpsc::Receiver<sheetcore::sort_filter::ColumnFilterMeta>>,
     /// 日期树中已勾选的 (年, 月, 日) 叶子集合
     date_selected: std::collections::HashSet<(i32, u32, u32)>,
     /// 是否切换到按年/月/日树状筛选视图
@@ -2401,6 +2405,8 @@ enum OpenMsg {
     RecalcedWb(Box<Workbook>, Box<sheetcore::formula::deps::Deps>, u64, u64, bool),
     /// 后台重算被取消（未写回，模型保持原值）
     RecalcCancelled,
+    /// 后台探测到加密工作簿（如 CFB 加密 `.xls`/`.xlsx`），通知 UI 弹出密码框，避免主线程同步解析大文件 CFB 目录
+    NeedsPassword(PathBuf),
     /// 密码弹窗触发的异步解密失败（回弹密码框并展示错误提示，不阻塞 UI 也不解密两遍）
     PasswordFailed(PathBuf, String),
     Failed(String),
@@ -3858,14 +3864,8 @@ impl SheetApp {
         self.has_open_workbook = true;
         self.show_start = false;
         self.recent_cache = None;
-        if sheetcore::crypto::needs_password(&path) {
-            if let Ok(pw) = std::env::var("SC_PASSWORD") {
-                self.open_path_with_password(path, pw);
-                return;
-            }
-            self.pw_prompt = Some((path, String::new(), String::new()));
-            return;
-        }
+        // 加密探测（尤其 4–14 MB `.xls` 的 CFB FAT/DIFAT 解析）统一在后台打开线程完成，
+        // 若需要密码再通过 `OpenMsg::NeedsPassword` 唤起密码框，绝不在 UI 线程同步读盘卡顿。
         self.open_path_plain(path);
     }
 
@@ -3920,8 +3920,11 @@ impl SheetApp {
             self.tasks.open_aux_rx = None;
             None
         };
+        let xlink_flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let xlink_flag_bg = xlink_flag.clone();
         self.tasks.open_rx = Some(rx);
         self.tasks.open_aux_pending = use_async_aux;
+        self.tasks.open_untrusted_xlinks = Some(xlink_flag);
         self.tasks.base_hash_rx = Some(hash_rx);
         self.tasks.busy = true;
         self.tasks.open_label = Some(path.display().to_string());
@@ -3937,6 +3940,53 @@ impl SheetApp {
             let run_open = move || {
             let prof = std::env::var("SC_LOAD_PROF").is_ok();
             let t0 = std::time::Instant::now();
+            if sheetcore::crypto::needs_password(&path) {
+                if let Ok(pw) = std::env::var("SC_PASSWORD") {
+                    match sheetcore::xlsx::load_with_password_diag_with_control(
+                        &path,
+                        &pw,
+                        Some(ctrl_bg),
+                    ) {
+                        Ok((wb, diag)) => {
+                            let base_hash = if diag.is_complete() && !wb.load_incomplete {
+                                session_lock::file_base_hash(&path)
+                            } else {
+                                String::new()
+                            };
+                            let aux = aux_tx.map(|aux_tx| {
+                                let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
+                                let views_key = wb_path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                open_formulas::OpenAuxConfig {
+                                    aux_tx,
+                                    path: wb_path,
+                                    my_pubkey: cached_pubkey.clone(),
+                                    protected: wb.encryption.is_some()
+                                        || wb.source_encryption.is_some(),
+                                    views_key,
+                                    legacy_rev: false,
+                                }
+                            });
+                            open_formulas::finish_open_with_aux_xlinks(
+                                &tx,
+                                wb,
+                                diag,
+                                base_hash,
+                                aux,
+                                Some(xlink_flag_bg),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
+                        }
+                    }
+                    return;
+                }
+                let _ = tx.send(OpenMsg::NeedsPassword(path));
+                return;
+            }
             let hash_path = path.clone();
             let hash_job = std::thread::spawn(move || session_lock::file_base_hash(&hash_path));
             match sheetcore::xlsx::load_diag_with_control(&path, Some(ctrl_bg)) {
@@ -3981,7 +4031,14 @@ impl SheetApp {
                             legacy_rev: false,
                         }
                     });
-                    open_formulas::finish_open_with_aux(&tx, wb, diag, base_hash, aux);
+                    open_formulas::finish_open_with_aux_xlinks(
+                        &tx,
+                        wb,
+                        diag,
+                        base_hash,
+                        aux,
+                        Some(xlink_flag_bg),
+                    );
                 }
                 Err(e) => {
                     let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
@@ -4025,8 +4082,11 @@ impl SheetApp {
             self.tasks.open_aux_rx = None;
             None
         };
+        let xlink_flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let xlink_flag_bg = xlink_flag.clone();
         self.tasks.open_rx = Some(rx);
         self.tasks.open_aux_pending = use_async_aux;
+        self.tasks.open_untrusted_xlinks = Some(xlink_flag);
         self.tasks.busy = true;
         self.tasks.open_label = Some(path.display().to_string());
         self.tasks.open_started = Some(std::time::Instant::now());
@@ -4059,7 +4119,14 @@ impl SheetApp {
                             legacy_rev: false,
                         }
                     });
-                    open_formulas::finish_open_with_aux(&tx, wb, diag, base_hash, aux);
+                    open_formulas::finish_open_with_aux_xlinks(
+                        &tx,
+                        wb,
+                        diag,
+                        base_hash,
+                        aux,
+                        Some(xlink_flag_bg),
+                    );
                 }
                 Err(e) => {
                     if reprompt_on_err {
@@ -4525,7 +4592,7 @@ impl SheetApp {
                             audit_ui::init_audit_state_fast(&mut self.wb, p.as_deref())
                         };
                         if let Some(old_base) = self.audit_state.baseline.take() {
-                            drop_large_workbook_and_collect(*old_base);
+                            audit_ui::drop_audit_baseline_arc(old_base);
                         }
                         self.audit_state = fast_state;
                     } else {
@@ -5666,7 +5733,13 @@ impl SheetApp {
                     } else {
                         drop_large_deps_and_collect(deps.into());
                     }
-                    self.maybe_show_untrusted_xlink_banner();
+                    let xlink_hint = self
+                        .tasks
+                        .open_untrusted_xlinks
+                        .take()
+                        .map(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                        .unwrap_or(0);
+                    self.maybe_show_untrusted_xlink_banner_with_hint(xlink_hint);
                     finished = true;
                     continue;
                 }
@@ -5768,7 +5841,7 @@ impl SheetApp {
                         if !self.wb.dirty && self.audit_state.baseline.is_some() {
                             audit_ui::replace_audit_baseline(
                                 &mut self.audit_state.baseline,
-                                Some(Box::new(self.wb.clone())),
+                                Some(std::sync::Arc::new(self.wb.clone())),
                             );
                         }
                     }
@@ -5782,7 +5855,13 @@ impl SheetApp {
                         self.tasks.needs_full = false;
                     }
                     self.xlink_last_check = None;
-                    self.maybe_show_untrusted_xlink_banner();
+                    let xlink_hint = self
+                        .tasks
+                        .open_untrusted_xlinks
+                        .take()
+                        .map(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                        .unwrap_or(0);
+                    self.maybe_show_untrusted_xlink_banner_with_hint(xlink_hint);
                     self.manual_calc = self.wb.calc_manual;
                     self.tasks.busy = false;
                     finished = true;
@@ -5808,6 +5887,21 @@ impl SheetApp {
                     {
                         self.start_filter();
                     }
+                }
+                OpenMsg::NeedsPassword(path) => {
+                    self.deps_pending = false;
+                    self.tasks.busy = false;
+                    self.tasks.open_label = None;
+                    self.tasks.open_started = None;
+                    self.tasks.open_path = None;
+                    self.tasks.open_ctrl = None;
+                    self.tasks.open_aux_rx = None;
+                    self.tasks.open_aux_pending = false;
+                    self.tasks.open_untrusted_xlinks = None;
+                    self.tasks.base_hash_rx = None;
+                    self.status = "此文件受密码保护，请输入打开密码".into();
+                    self.pw_prompt = Some((path, String::new(), String::new()));
+                    finished = true;
                 }
                 OpenMsg::PasswordFailed(path, err) => {
                     self.deps_pending = false;
@@ -5990,7 +6084,7 @@ impl SheetApp {
                         let p_path = doc.wb.path.clone();
                         if doc.tasks.open_aux_pending {
                             if let Some(old_base) = doc.audit_state.baseline.take() {
-                                drop_large_workbook_and_collect(*old_base);
+                                audit_ui::drop_audit_baseline_arc(old_base);
                             }
                             doc.audit_state = if open_formulas::is_non_ooxml_audit_unsupported(p_path.as_deref())
                                 && doc.wb.audit.log.is_none()
@@ -6014,7 +6108,7 @@ impl SheetApp {
                                 doc.doc_uid,
                             );
                             if let Some(old_base) = doc.audit_state.baseline.take() {
-                                drop_large_workbook_and_collect(*old_base);
+                                audit_ui::drop_audit_baseline_arc(old_base);
                             }
                             doc.audit_state = audit_st;
                             doc.audit_state.rev_count_at_last_save = if doc.wb.audit.log.is_some() {
@@ -6064,7 +6158,7 @@ impl SheetApp {
                             if doc.audit_state.baseline.is_some() {
                                 audit_ui::replace_audit_baseline(
                                     &mut doc.audit_state.baseline,
-                                    Some(Box::new(doc.wb.clone())),
+                                    Some(std::sync::Arc::new(doc.wb.clone())),
                                 );
                             } else if !doc.audit_state.auto_enable_disabled {
                                 let p_path = doc.wb.path.clone();
@@ -6126,6 +6220,21 @@ impl SheetApp {
                             doc.doc_gen = doc.doc_gen.wrapping_add(1);
                         }
                         doc.tasks.busy = false;
+                        parked_done = true;
+                    }
+                    OpenMsg::NeedsPassword(path) => {
+                        doc.tasks.busy = false;
+                        doc.tasks.open_label = None;
+                        doc.tasks.open_started = None;
+                        doc.tasks.open_path = None;
+                        doc.tasks.open_ctrl = None;
+                        doc.tasks.open_aux_rx = None;
+                        doc.tasks.open_aux_pending = false;
+                        doc.tasks.open_untrusted_xlinks = None;
+                        doc.tasks.base_hash_rx = None;
+                        if self.pw_prompt.is_none() {
+                            self.pw_prompt = Some((path, String::new(), String::new()));
+                        }
                         parked_done = true;
                     }
                     OpenMsg::RecalcCancelled | OpenMsg::PasswordFailed(_, _) | OpenMsg::Failed(_) => {
@@ -10236,51 +10345,59 @@ impl SheetApp {
             return;
         }
         let idx = self.sheet_idx;
-        let changed = {
+        let mut changed_updates: Vec<(u32, f32)> = Vec::new();
+        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        {
             let sh = self.wb.sheet(idx);
-            updates.iter().any(|&(c, w)| (sh.cols.size(c) - w).abs() > 0.01)
-        };
-        if !changed {
+            for (c, w) in updates {
+                let before = sh.cols.size(c);
+                if (before - w).abs() > 0.01 {
+                    changed_updates.push((c, w));
+                    if self.net.is_none() {
+                        meta_diffs.push((c, Some(before), Some(w)));
+                    }
+                }
+            }
+        }
+        if changed_updates.is_empty() {
             self.status = status_msg;
             return;
         }
-        let noop = sheetcore::structural::Structural::InsertRows {
-            at: 1_048_576,
-            n: 0,
-        };
-        let before = self
-            .net
-            .is_none()
-            .then(|| sheetcore::undo::snapshot_structure(&self.wb, idx, &noop));
         let layout_ok_before = {
             let sh = self.wb.sheet(idx);
             !sh.layout_dirty || self.sheet_layout_is_synced(sh)
         };
         {
             let sh = self.wb.sheet_mut(idx);
-            sh.cols.set_many(updates.iter().copied());
+            sh.cols.set_many(changed_updates.iter().copied());
             sh.layout_dirty = true;
         }
         let was_shared_only = self.only_shared_cell_edits();
         if let Some(net) = self.net.as_ref() {
-            let synced = net.broadcast_sheet_meta(idx, sheetcore::sync::SheetMetaKind::ColWidths(updates));
+            let synced = net.broadcast_sheet_meta(
+                idx,
+                sheetcore::sync::SheetMetaKind::ColWidths(changed_updates),
+            );
             self.mark_sheet_layout_synced(idx, synced && layout_ok_before);
-        }
-        let effects = sheetcore::tx::TxEffects {
-            touched_sheets: vec![idx],
-            ..Default::default()
-        };
-        if let Some(before) = before {
-            let after = before.capture_after(&self.wb);
-            self.commit_structure_tx(
+            let effects = sheetcore::tx::TxEffects {
+                touched_sheets: vec![idx],
+                ..Default::default()
+            };
+            self.apply_tx_effects("自动调整列宽", &effects);
+        } else {
+            let edit = sheetcore::undo::MetaEdit {
+                sheet: idx,
+                col_widths: meta_diffs,
+                ..Default::default()
+            };
+            self.commit_meta_tx(
                 "自动调整列宽",
                 (idx, self.sel.0, self.sel.1),
-                before,
-                after,
-                effects,
+                edit,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                Vec::new(),
             );
-        } else {
-            self.apply_tx_effects("自动调整列宽", &effects);
         }
         if was_shared_only && self.is_delegated_collab_client() {
             self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
@@ -10296,13 +10413,20 @@ impl SheetApp {
             return;
         }
         let idx = self.sheet_idx;
-        let filtered_updates: Vec<(u32, f32)> = {
+        let mut filtered_updates: Vec<(u32, f32)> = Vec::new();
+        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        {
             let sh = self.wb.sheet(idx);
-            updates
-                .into_iter()
-                .filter(|&(r, h)| (sh.rows.size(r) - h).abs() > 0.01)
-                .collect()
-        };
+            for (r, h) in updates {
+                let before = sh.rows.size(r);
+                if (before - h).abs() > 0.01 {
+                    filtered_updates.push((r, h));
+                    if self.net.is_none() {
+                        meta_diffs.push((r, Some(before), Some(h)));
+                    }
+                }
+            }
+        }
         if filtered_updates.is_empty() {
             self.status = status_msg;
             return;
@@ -10311,14 +10435,6 @@ impl SheetApp {
             self.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
             return;
         }
-        let noop = sheetcore::structural::Structural::InsertRows {
-            at: 1_048_576,
-            n: 0,
-        };
-        let before = self
-            .net
-            .is_none()
-            .then(|| sheetcore::undo::snapshot_structure(&self.wb, idx, &noop));
         let layout_ok_before = {
             let sh = self.wb.sheet(idx);
             !sh.layout_dirty || self.sheet_layout_is_synced(sh)
@@ -10335,22 +10451,25 @@ impl SheetApp {
                 sheetcore::sync::SheetMetaKind::RowHeights(filtered_updates),
             );
             self.mark_sheet_layout_synced(idx, synced && layout_ok_before);
-        }
-        let effects = sheetcore::tx::TxEffects {
-            touched_sheets: vec![idx],
-            ..Default::default()
-        };
-        if let Some(before) = before {
-            let after = before.capture_after(&self.wb);
-            self.commit_structure_tx(
+            let effects = sheetcore::tx::TxEffects {
+                touched_sheets: vec![idx],
+                ..Default::default()
+            };
+            self.apply_tx_effects("自动调整行高", &effects);
+        } else {
+            let edit = sheetcore::undo::MetaEdit {
+                sheet: idx,
+                row_heights: meta_diffs,
+                ..Default::default()
+            };
+            self.commit_meta_tx(
                 "自动调整行高",
                 (idx, self.sel.0, self.sel.1),
-                before,
-                after,
-                effects,
+                edit,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                Vec::new(),
             );
-        } else {
-            self.apply_tx_effects("自动调整行高", &effects);
         }
         if was_shared_only && self.is_delegated_collab_client() {
             self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
@@ -30139,11 +30258,74 @@ impl SheetApp {
     /// 2) 每 1.5 秒在后台线程检测磁盘/共享盘源文件（含同目录、子目录、最近打开路径）的修改时间与大小，
     ///    仅按被引用区域重读外部数据并触发静默重算，不读入未引用数据、不误标未编辑文档为脏。
     fn maybe_show_untrusted_xlink_banner(&mut self) {
+        self.maybe_show_untrusted_xlink_banner_with_hint(0);
+    }
+
+    fn maybe_show_untrusted_xlink_banner_with_hint(&mut self, worker_hint: u8) {
         if self.wb.links.is_empty() || self.xlinks_trusted_docs.contains(&self.doc_uid) {
             return;
         }
-        if !sheetcore::xlinks::has_untrusted_auto_links(&self.wb) {
-            return;
+        match worker_hint {
+            // Open worker already verified no untrusted external links exist.
+            1 => return,
+            // Open worker already confirmed at least one referenced untrusted link exists.
+            2 => {}
+            _ => {
+                // O(links.len()) pre-filter before calling full-workbook `has_untrusted_auto_links`:
+                // if no link carries remote/network/out-of-tree path syntax, skip scanning 90k+ formulas.
+                let link_has_external_path_syntax = |raw: &str| -> bool {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        return false;
+                    }
+                    if sheetcore::xlinks::is_network_or_remote_target(t) {
+                        return true;
+                    }
+                    if t.len() >= 5 && t[..5].eq_ignore_ascii_case("file:") {
+                        return true;
+                    }
+                    let p = std::path::Path::new(t);
+                    if p.is_absolute() {
+                        return true;
+                    }
+                    let b = t.as_bytes();
+                    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                        return true;
+                    }
+                    t.starts_with('/')
+                        || t.starts_with('\\')
+                        || p.components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        })
+                };
+                let base = self
+                    .wb
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_default();
+                let any_candidate_untrusted = self.wb.links.iter().any(|l| {
+                    if sheetcore::xlinks::is_network_or_remote_target(&l.target)
+                        || l.abs
+                            .as_deref()
+                            .is_some_and(sheetcore::xlinks::is_network_or_remote_target)
+                    {
+                        return true;
+                    }
+                    (link_has_external_path_syntax(&l.target)
+                        || l.abs.as_deref().is_some_and(link_has_external_path_syntax))
+                        && sheetcore::xlinks::resolve_safe_local_path(l, &base).is_none()
+                });
+                if !any_candidate_untrusted || !sheetcore::xlinks::has_untrusted_auto_links(&self.wb) {
+                    return;
+                }
+            }
         }
         let has_net = self.wb.links.iter().any(|l| {
             sheetcore::xlinks::is_network_or_remote_target(&l.target)
@@ -40100,6 +40282,7 @@ mod wave5_ui_tests {
             accounting_line: None,
             cf_icon: None,
             spark_idx: None,
+            has_cell_image: false,
             text: grid_render_cache::PreparedText::Empty,
         };
         for r in 0..25_000u32 {

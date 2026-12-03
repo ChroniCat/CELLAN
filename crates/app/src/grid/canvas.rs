@@ -257,22 +257,28 @@ impl SheetApp {
         } else {
             if !viewport_hit {
                 self.cf_inputs.grid.viewport.cell_images.clear();
-                if self.wb.sheet(self.sheet_idx).has_formulas() {
-                    let mut found = Vec::new();
+                if self.wb.sheet(self.sheet_idx).has_formulas()
+                    && !self.cf_inputs.grid.viewport.cell_image_candidates.is_empty()
+                {
+                    let mut candidates =
+                        std::mem::take(&mut self.cf_inputs.grid.viewport.cell_image_candidates);
+                    if candidates.len() > 1 {
+                        candidates.sort_unstable();
+                        candidates.dedup();
+                    }
+                    let mut found = Vec::with_capacity(candidates.len());
                     let sh = self.wb.sheet(self.sheet_idx);
-                    for &r in frozen_rows.iter().chain(body_rows.iter()) {
-                        for &c in frozen_cols.iter().chain(body_cols.iter()) {
-                            let Some(source) = sh.formula_of(r, c) else { continue };
-                            if !formula_might_be_cell_image(source) { continue; }
-                            let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
-                            let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
-                            if (r1, c1) != (r, c) { continue; }
-                            let cell = Rect::from_min_max(
-                                egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
-                            );
-                            let bg_rgb = self.wb.styles.get(sh.style_of(r, c)).fill;
-                            found.push((spec, cell, bg_rgb));
-                        }
+                    for &(r, c) in &candidates {
+                        let Some(source) = sh.formula_of(r, c) else { continue };
+                        if !formula_might_be_cell_image(source) { continue; }
+                        let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
+                        let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
+                        if (r1, c1) != (r, c) { continue; }
+                        let cell = Rect::from_min_max(
+                            egui::pos2(view.x.position(c1), view.y.position(r1)), egui::pos2(view.x.end_position(c2), view.y.end_position(r2)),
+                        );
+                        let bg_rgb = self.wb.styles.get(sh.style_of(r, c)).fill;
+                        found.push((spec, cell, bg_rgb));
                     }
                     self.cf_inputs.grid.viewport.cell_images = found;
                 }

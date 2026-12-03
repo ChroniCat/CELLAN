@@ -6,7 +6,7 @@ mod retained;
 pub(crate) use retained::CellRenderCtx;
 use cells::effective_borders;
 mod headers;
-mod page_view;
+pub(crate) mod page_view;
 use headers::GridLines;
 mod gestures;
 mod cells;
@@ -98,6 +98,14 @@ impl SheetApp {
         let hard_max_y = (rows.pos(1_048_576) - view_h).max(0.0);
         let mut sy = self.scroll.y;
         let total_h = {
+            let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
+            self.cf_inputs.activate_sheet(
+                cur_sheet_id,
+                self.wb_epoch,
+                &mut self.cf_stats,
+                &mut self.cf_cache,
+                &mut self.cf_stats_gen,
+            );
             let sh = self.wb.sheet(self.sheet_idx);
             self.cf_inputs.merges.ensure(sh, self.doc_gen, self.wb_epoch);
             let used_r2 = sh.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(0);
@@ -643,6 +651,14 @@ impl SheetApp {
         let grid_stroke = if self.show_gridlines { Stroke::new(pixel, grid_line) } else { Stroke::NONE };
         let lines = GridLines {painter: &painter, pixel};
         let visible = VisibleCells { body_rows: &body_rows, body_cols: &body_cols, frozen_rows: &frozen_rows, frozen_cols: &frozen_cols };
+        let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
+        self.cf_inputs.activate_sheet(
+            cur_sheet_id,
+            self.wb_epoch,
+            &mut self.cf_stats,
+            &mut self.cf_cache,
+            &mut self.cf_stats_gen,
+        );
         let ((sr1, sc1, sr2, sc2), hidden_gaps) = self.draw_grid_headers(ui, ctx, &surface, visible, &outline, &lines, grid_line, header_line, dumping, &mut dump);
         // 条件格式叠加：精确收敛到当前可视行列（含冻结区）并按 (doc_gen, 视口边界) 缓存，
         // 大表统计量通过 `refresh_responsive` 后台异步刷新，单格编辑不再整屏清空条件格式与排版缓存。
@@ -789,10 +805,11 @@ impl SheetApp {
                     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
                     let formulas = &mut self.cf_inputs.cf_rule_formulas;
                     let cf_budget_deadline = (!dumping).then(|| {
-                        std::time::Instant::now() + std::time::Duration::from_millis(8)
+                        std::time::Instant::now() + std::time::Duration::from_millis(6)
                     });
                     let mut cf_timed_out = false;
                     let mut newly_evaluated = 0u32;
+                    let mut prev_ran_formula = false;
                     let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
                         frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
                     });
@@ -812,13 +829,17 @@ impl SheetApp {
                             continue;
                         }
                         if let Some(deadline) = cf_budget_deadline {
-                            if newly_evaluated > 0 && newly_evaluated.is_multiple_of(32) && std::time::Instant::now() >= deadline {
+                            if newly_evaluated > 0
+                                && (prev_ran_formula || newly_evaluated.is_multiple_of(8))
+                                && std::time::Instant::now() >= deadline
+                            {
                                 cf_timed_out = true;
                                 continue;
                             }
                         }
                         evaluated.insert((r, c));
                         newly_evaluated += 1;
+                        prev_ran_formula = false;
                         let rules = match &mut row_rules {
                             Some(rules) if rules.row == r => rules,
                             slot => slot.insert(self.cf_inputs.index.row(&sheet.cf, r)),
@@ -828,6 +849,7 @@ impl SheetApp {
                             sheet,
                             c,
                             |f, r0, c0| {
+                                prev_ran_formula = true;
                                 formulas.shifted(f, r0, c0).ok().map(|node| {
                                     let calc = calc.get_or_insert_with(|| {
                                         sheetcore::formula::Calc::new(&self.wb)
@@ -1195,6 +1217,7 @@ impl SheetApp {
             // Tier 1 单元级保留式缓存构建：滚动帧对 95%+ 已在视口内的格子直接复用 `PreparedCell`（`Arc<Galley>`），
             // 并将象限填充与去重后的自定义边框分别合并为单个 `Arc<egui::Mesh>`。
             self.cf_inputs.grid.ensure_epoch(&cell_epoch);
+            self.cf_inputs.grid.viewport.cell_image_candidates.clear();
             let view_r1 = body_rows.first().copied().unwrap_or(first_row);
             let view_r2 = body_rows.last().copied().unwrap_or(first_row);
             self.cf_inputs.grid.prune_distant_rows(view_r1, view_r2, fy);

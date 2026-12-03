@@ -171,11 +171,15 @@ impl SheetApp {
         };
         let sc_log = std::env::var_os("SC_AUTOFIT").is_some();
 
+        let has_merges = !sh.merges.is_empty();
+        let style_table_len = styles.len();
+
         let scan_band = |band_r1: u32, band_r2: u32, band_c1: u32, band_c2: u32| -> (Vec<f32>, Vec<bool>) {
             let n_cols = (band_c2 - band_c1 + 1) as usize;
             let mut widths = vec![17.0f32; n_cols];
             let mut saw_text = vec![false; n_cols];
-            let mut style_bounds: HashMap<u16, AutofitStyleBound> = HashMap::new();
+            let mut style_bounds: Vec<Option<Box<AutofitStyleBound>>> =
+                (0..style_table_len).map(|_| None).collect();
             let mut text_px_cache: HashMap<(usize, u16), f32> = HashMap::new();
             for (key, cell) in sh.iter_rect_views((band_r1, band_c1, band_r2, band_c2)) {
                 if cell.is_blank() {
@@ -183,30 +187,27 @@ impl SheetApp {
                 }
                 let (r, col) = (key.row, key.col);
                 // Excel 的 AutoFit 不参与合并格：合并区宽度由用户/列宽决定。
-                if merges.at(r, col).is_some() {
+                if has_merges && merges.at(r, col).is_some() {
                     continue;
                 }
                 let idx = (col - band_c1) as usize;
                 let sid = sh.style_of(r, col);
-                let st = styles.get(sid);
-                let font_size = if st.size > 0.0 { st.size } else { 11.0 };
-                let font = if st.font.trim().is_empty() {
-                    "等线"
-                } else {
-                    st.font.as_str()
-                };
+                let sid_idx = sid as usize;
                 let val = cell.value();
                 if !sc_log {
-                    let meta = style_bounds
-                        .entry(sid)
-                        .or_insert_with(|| build_one_autofit_style_bound(st));
+                    if sid_idx >= style_bounds.len() {
+                        style_bounds.resize_with(sid_idx + 1, || None);
+                    }
+                    let meta = style_bounds[sid_idx].get_or_insert_with(|| {
+                        Box::new(build_one_autofit_style_bound(styles.get(sid)))
+                    });
                     match val.as_ref() {
-                        Value::Text(s) if st.format.is_empty() || st.format == "@" => {
+                        Value::Text(s) if meta.text_passthrough => {
                             if s.is_empty() {
                                 continue;
                             }
                             saw_text[idx] = true;
-                            if !st.wrap
+                            if !meta.wrap
                                 && s.is_ascii()
                                 && s.len() < AUTOFIT_ASCII_LEN_CAP
                             {
@@ -221,17 +222,23 @@ impl SheetApp {
                             }
                             let ub = sheetcore::display::autofit_chars_upper_bound(
                                 s.len(),
-                                st.bold,
-                                st.indent,
-                                font_size,
+                                meta.bold,
+                                meta.indent,
+                                meta.font_size,
                             ) * 8.0
                                 + 5.0;
                             if ub <= widths[idx] {
                                 continue;
                             }
+                            let st = styles.get(sid);
+                            let font = if st.font.trim().is_empty() {
+                                "等线"
+                            } else {
+                                st.font.as_str()
+                            };
                             let chars =
                                 sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
-                                    s, st.bold, st.indent, st.wrap, font_size, font,
+                                    s, meta.bold, meta.indent, meta.wrap, meta.font_size, font,
                                 );
                             let px = chars * 8.0 + 5.0;
                             if text_px_cache.len() < 4096 {
@@ -251,7 +258,7 @@ impl SheetApp {
                                 }
                             }
                         }
-                        Value::Bool(b) if st.format.is_empty() => {
+                        Value::Bool(b) if meta.empty_format => {
                             saw_text[idx] = true;
                             let len = if *b { 4 } else { 5 };
                             widths[idx] = widths[idx].max(meta.ascii_px[len]);
@@ -260,6 +267,13 @@ impl SheetApp {
                         _ => {}
                     }
                 }
+                let st = styles.get(sid);
+                let font_size = if st.size > 0.0 { st.size } else { 11.0 };
+                let font = if st.font.trim().is_empty() {
+                    "等线"
+                } else {
+                    st.font.as_str()
+                };
                 let txt = sheetcore::style::format_value_in(date_system, val.as_ref(), &st.format);
                 if txt.is_empty() {
                     continue;
@@ -303,7 +317,36 @@ impl SheetApp {
         let max_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 8))
             .unwrap_or(4);
-        if !sc_log && sh.len() >= 32_768 && count >= max_workers {
+        let page_rows = sheetcore::store::PAGE_ROWS;
+        let total_pages = (r2 / page_rows) + 1;
+        if !sc_log && sh.len() >= 32_768 && total_pages >= 2 {
+            // 按 PAGE_ROWS 对齐切分行带多核并行扫描再归约最大值：所有工作线程仅遍历互不相交的行页，
+            // 避免多列自适应时按列切分导致整张行主序稀疏表被重复遍历 N 次。
+            let workers = max_workers.min(total_pages as usize);
+            let pages_per = (total_pages as usize).div_ceil(workers) as u32;
+            let mut widths = vec![17.0f32; count];
+            let mut saw_text = vec![false; count];
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                let mut p = 0u32;
+                while p < total_pages {
+                    let lo = p * page_rows;
+                    let hi = ((p + pages_per) * page_rows).saturating_sub(1).min(r2);
+                    handles.push(s.spawn(move || scan_band(lo, hi, c1, c2)));
+                    p += pages_per;
+                }
+                for h in handles {
+                    if let Ok((pw, psaw)) = h.join() {
+                        for i in 0..count {
+                            widths[i] = widths[i].max(pw[i]);
+                            saw_text[i] |= psaw[i];
+                        }
+                    }
+                }
+            });
+            finish(c1, c2, widths, saw_text)
+        } else if !sc_log && sh.len() >= 32_768 && count >= max_workers {
+            // 单页宽表回退按列并行切分。
             let workers = max_workers.min(count);
             let chunk = count.div_ceil(workers) as u32;
             let mut results: Vec<Vec<(u32, f32)>> = Vec::with_capacity(workers);
@@ -325,38 +368,6 @@ impl SheetApp {
                 }
             });
             results.into_iter().flatten().collect()
-        } else if !sc_log && sh.len() >= 32_768 && r2 >= 16_384 {
-            // 单列/少列大表自适应：按 PAGE_ROWS 对齐切分行带多核并行扫描再归约最大值。
-            let page_rows = sheetcore::store::PAGE_ROWS;
-            let total_pages = (r2 / page_rows) + 1;
-            let workers = max_workers.min(total_pages as usize);
-            if workers >= 2 {
-                let pages_per = (total_pages as usize).div_ceil(workers) as u32;
-                let mut widths = vec![17.0f32; count];
-                let mut saw_text = vec![false; count];
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(workers);
-                    let mut p = 0u32;
-                    while p < total_pages {
-                        let lo = p * page_rows;
-                        let hi = ((p + pages_per) * page_rows).saturating_sub(1).min(r2);
-                        handles.push(s.spawn(move || scan_band(lo, hi, c1, c2)));
-                        p += pages_per;
-                    }
-                    for h in handles {
-                        if let Ok((pw, psaw)) = h.join() {
-                            for i in 0..count {
-                                widths[i] = widths[i].max(pw[i]);
-                                saw_text[i] |= psaw[i];
-                            }
-                        }
-                    }
-                });
-                finish(c1, c2, widths, saw_text)
-            } else {
-                let (w, saw) = scan_band(0, r2, c1, c2);
-                finish(c1, c2, w, saw)
-            }
         } else {
             let (w, saw) = scan_band(0, r2, c1, c2);
             finish(c1, c2, w, saw)
@@ -600,9 +611,16 @@ impl AutofitNumericFmt {
         match self {
             Self::None => None,
             Self::General => {
-                if n.fract() == 0.0 && n.abs() < 1e11 {
-                    let digits = Self::u64_digits(n.abs() as u64);
+                let a = n.abs();
+                if n.fract() == 0.0 && a < 1e11 {
+                    let digits = Self::u64_digits(a as u64);
                     Some(digits + usize::from(n < 0.0))
+                } else if (1e-3..1e10).contains(&a) && ((a * 100.0).round() / 100.0) == a {
+                    let digits = Self::u64_digits(a.floor() as u64);
+                    Some(digits + 3 + usize::from(n < 0.0))
+                } else if (1e-3..1e7).contains(&a) && ((a * 10_000.0).round() / 10_000.0) == a {
+                    let digits = Self::u64_digits(a.floor() as u64);
+                    Some(digits + 5 + usize::from(n < 0.0))
                 } else {
                     Some(22)
                 }
@@ -646,6 +664,12 @@ impl AutofitNumericFmt {
 struct AutofitStyleBound {
     fmt: AutofitNumericFmt,
     ascii_px: [f32; AUTOFIT_ASCII_LEN_CAP],
+    text_passthrough: bool,
+    empty_format: bool,
+    wrap: bool,
+    bold: bool,
+    indent: u8,
+    font_size: f32,
 }
 
 fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
@@ -909,7 +933,19 @@ fn build_one_autofit_style_bound(st: &sheetcore::style::CellStyle) -> AutofitSty
         );
         ascii_px[len] = chars * 8.0 + 5.0;
     }
-    AutofitStyleBound { fmt, ascii_px }
+    let text_passthrough = st.format.is_empty()
+        || st.format == "@"
+        || st.format.eq_ignore_ascii_case("General");
+    AutofitStyleBound {
+        fmt,
+        ascii_px,
+        text_passthrough,
+        empty_format: st.format.is_empty(),
+        wrap: st.wrap,
+        bold: st.bold,
+        indent: st.indent,
+        font_size,
+    }
 }
 
 #[cfg(test)]

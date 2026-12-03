@@ -489,6 +489,12 @@ impl Diagnostics {
     pub(super) fn reset_marks(&mut self) {
         self.seen = None;
     }
+
+    #[cfg(test)]
+    pub(super) fn is_busy(&self) -> bool {
+        self.pending.is_some()
+            || self.worker.as_ref().is_some_and(|w| w.active.is_some())
+    }
 }
 
 impl SheetApp {
