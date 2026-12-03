@@ -576,7 +576,15 @@ impl SheetApp {
             // 统一事务：把主表、CSE 锚点与所有成组工作表的改动收进同一条撤销步骤
             let growth = if !is_cse && !cell_clone.is_blank() &&
                 self.wb.sheet(self.sheet_idx).protection.is_none() {
-                table_growth::TableGrowth::plan(self.wb.sheet(self.sheet_idx), r, c, &cell_clone)
+                let extend_dv = self.net.as_ref().is_none_or(|n| n.supports_validation_sync())
+                    && !self.room_lost;
+                table_growth::TableGrowth::plan_with_dv(
+                    self.wb.sheet(self.sheet_idx),
+                    r,
+                    c,
+                    &cell_clone,
+                    extend_dv,
+                )
             } else { None };
             let table_grew = growth.is_some();
             let room_original = ((rich_edit || table_grew) && (self.net.is_some() || self.room_lost)).then(|| self.wb.clone());

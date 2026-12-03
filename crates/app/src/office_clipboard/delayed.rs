@@ -420,6 +420,54 @@ impl Range {
         }
         text
     }
+
+    /// Render `CF_UNICODETEXT` for Win32 clipboard: always returns at least `"\n"`
+    /// so `egui-winit` never silently drops `Ctrl+V` on blank DV or full-column copies,
+    /// while avoiding huge TSV renders when a full column has sparse data at distant rows.
+    fn clipboard_text(&self) -> String {
+        if !self.is_filtered() && is_full_columns(self.rect) {
+            let (r1, c1, r2, c2) = self.rect;
+            let sh = self.book.sheet(0);
+            let Some((_, _, ur2, uc2)) = sh.used_bounds() else {
+                return "\n".into();
+            };
+            let er = r2.min(ur2);
+            let ec = c2.min(uc2);
+            if er < r1 || ec < c1 {
+                return "\n".into();
+            }
+            let tight_r = if (ec - c1) <= 64 {
+                let mut max_r: Option<u32> = None;
+                for col in c1..=ec {
+                    let hit = if sh.get(er, col).is_some() {
+                        Some(er)
+                    } else {
+                        sh.next_occupied_in_col(col, er, false).filter(|&r| r >= r1)
+                    };
+                    if let Some(r) = hit {
+                        max_r = Some(max_r.map_or(r, |m| m.max(r)));
+                    }
+                }
+                let Some(tr) = max_r else {
+                    return "\n".into();
+                };
+                tr
+            } else {
+                er
+            };
+            let cols = u64::from(ec - c1 + 1);
+            let rows = u64::from(tight_r - r1 + 1);
+            if rows.saturating_mul(cols) > 200_000 {
+                return "\n".into();
+            }
+        }
+        let text = self.text();
+        if text.is_empty() {
+            "\n".into()
+        } else {
+            text
+        }
+    }
 }
 
 struct Selection {
@@ -441,7 +489,7 @@ impl Selection {
         } else if format == self.html {
             cf_html(&self.range.html())
         } else {
-            let text = self.range.text();
+            let text = self.range.clipboard_text();
             let mut out = Vec::with_capacity(text.len().saturating_mul(2) + 2);
             for u in text.encode_utf16() {
                 out.extend_from_slice(&u.to_le_bytes());
@@ -642,7 +690,8 @@ impl Owner {
                 return;
             }
             let pending = if full_cols {
-                vec![xml]
+                // 整列复制保留 XMLSS 与 CF_UNICODETEXT（延迟按需裁剪渲染），避免系统文本剪贴板缺失导致 Ctrl+V 被吞
+                vec![xml, 13]
             } else if has_formula {
                 // 含公式选区：省略 HTML 以防 WPS 优先用 HTML 丢公式，但保留 CF_UNICODETEXT 供纯文本应用粘贴显示值
                 vec![xml, 13]
@@ -851,6 +900,13 @@ mod tests {
         assert!(xml.contains("ss:Index=\"1048576\""));
         assert!(xml.contains(">42</Data>"));
         assert!(xml.len() < 16_384 && columns.cells.get().is_none());
+        let col_utf16 = super::super::read_format_raw(13).expect("full-column copy must expose CF_UNICODETEXT");
+        let col_words: Vec<_> = col_utf16
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .take_while(|w| *w != 0)
+            .collect();
+        assert!(!String::from_utf16(&col_words).unwrap().is_empty());
         drop(owner);
         finish_after_gui_exit();
 
@@ -1120,5 +1176,45 @@ mod tests {
         app.do_undo(true);
         assert_eq!(app.wb.sheets[1].len(), 550_000);
         assert_eq!(app.wb.sheets[1].value(54_999, 9), Value::Number(549_999.0));
+    }
+
+    #[test]
+    fn blank_large_and_full_column_delayed_clipboard_renders_non_empty_unicode_text() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 14, sheetcore::sync::MAX_ROWS - 1, 14)],
+            kind: sheetcore::dv::DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        });
+        let decode_utf16 = |bytes: Vec<u8>| {
+            let words: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            String::from_utf16(&words).unwrap()
+        };
+
+        let full_col = Arc::new(Range::new(&wb, 0, (0, 14, sheetcore::sync::MAX_ROWS - 1, 14)));
+        assert_eq!(full_col.text(), "");
+        let sel_col = Selection {
+            range: full_col.clone(),
+            xml: 100,
+            html: 101,
+            pending: vec![100, 13],
+        };
+        assert_eq!(decode_utf16(sel_col.bytes(13)), "\n\0");
+        assert!(full_col.cells.get().is_none());
+
+        let large_blank = Arc::new(Range::new(&wb, 0, (11, 14, 5_000, 14)));
+        assert_eq!(large_blank.text(), "");
+        let sel_blank = Selection {
+            range: large_blank.clone(),
+            xml: 100,
+            html: 101,
+            pending: vec![100, 101, 13],
+        };
+        assert_eq!(decode_utf16(sel_blank.bytes(13)), "\n\0");
+        assert!(large_blank.cells.get().is_none());
     }
 }

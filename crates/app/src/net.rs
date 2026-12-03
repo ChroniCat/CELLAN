@@ -638,6 +638,7 @@ struct RoomRoster {
     reorder_tx_members: HashMap<u32, u64>,
     table_image_sync_members: HashMap<u32, u64>,
     pivot_sync_members: HashMap<u32, u64>,
+    validation_sync_members: HashMap<u32, u64>,
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -684,6 +685,7 @@ impl RoomRoster {
             reorder_tx_members: HashMap::new(),
             table_image_sync_members: HashMap::new(),
             pivot_sync_members: HashMap::new(),
+            validation_sync_members: HashMap::new(),
         }
     }
 
@@ -813,6 +815,7 @@ impl RoomRoster {
                 self.reorder_tx_members.remove(&site);
                 self.table_image_sync_members.remove(&site);
                 self.pivot_sync_members.remove(&site);
+                self.validation_sync_members.remove(&site);
             }
             self.names.remove(&site);
         }
@@ -2323,6 +2326,7 @@ pub struct Net {
     reorder_tx_cap: Arc<AtomicBool>,
     table_image_sync_cap: Arc<AtomicBool>,
     pivot_sync_cap: Arc<AtomicBool>,
+    validation_sync_cap: Arc<AtomicBool>,
     shift_host: Option<Arc<CellShiftHost>>,
     shift_pending: ShiftPending,
     room_tx_pending: RoomTxPending,
@@ -4882,6 +4886,9 @@ impl Net {
     pub(crate) fn supports_pivot_sync(&self) -> bool {
         self.pivot_sync_cap.load(Ordering::Acquire)
     }
+    pub(crate) fn supports_validation_sync(&self) -> bool {
+        self.supports_conditional_paste() && self.validation_sync_cap.load(Ordering::Acquire)
+    }
     pub(crate) fn force_full_snapshot_on_reconnect(&self) {
         self.force_full.store(true, Ordering::Release);
     }
@@ -6958,6 +6965,7 @@ fn host_initialized(
                                 compact_v3,
                                 overlay_unicode_labels,
                                 pivot_sync,
+                                validation_sync,
                             } => {
                                 can_sort.store(sort_permutation, Ordering::Release);
                                 let use_compact_v3 = binary_v3 && compact_v3;
@@ -6984,6 +6992,7 @@ fn host_initialized(
                                     conditional_paste,
                                     reorder_tx,
                                     table_image_sync,
+                                    validation_sync,
                                     overlay_unicode_labels,
                                 ) {
                                     Ok(pair) => pair,
@@ -7048,6 +7057,11 @@ fn host_initialized(
                                         r.pivot_sync_members.insert(site, conn_id);
                                     } else {
                                         r.pivot_sync_members.remove(&site);
+                                    }
+                                    if validation_sync && conditional_paste && full_tx_overlay && cell_shifts && room_tx {
+                                        r.validation_sync_members.insert(site, conn_id);
+                                    } else {
+                                        r.validation_sync_members.remove(&site);
                                     }
                                 }
                                 // 已认证成员可以长时间不说话（只看不改），取消认证前的读超时
@@ -7178,6 +7192,7 @@ fn host_initialized(
                                         reorder_tx: true,
                                         table_image_sync: true,
                                         pivot_sync: true,
+                                        validation_sync: true,
                                         sort_permutation: true,
                                         structural_ack: true,
                                         thread_changes: true,
@@ -7617,6 +7632,7 @@ fn host_initialized(
                                     compact_v3: false,
                                     overlay_unicode_labels: false,
                                     pivot_sync,
+                                    validation_sync,
                                 })
                                 .unwrap();
                                 broadcast_line_to(&other_peers, hello);
@@ -8826,6 +8842,7 @@ fn host_initialized(
         reorder_tx_cap: Arc::new(AtomicBool::new(true)),
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
+        validation_sync_cap: Arc::new(AtomicBool::new(true)),
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
         sheet_names,
@@ -9252,6 +9269,8 @@ fn join_session(
     let table_image_sync_cap_reader = table_image_sync_cap.clone();
     let pivot_sync_cap = Arc::new(AtomicBool::new(false));
     let pivot_sync_cap_reader = pivot_sync_cap.clone();
+    let validation_sync_cap = Arc::new(AtomicBool::new(false));
+    let validation_sync_cap_reader = validation_sync_cap.clone();
     let shift_pending: ShiftPending = Default::default();
     let shift_pending_reader = shift_pending.clone();
     let room_tx_pending: RoomTxPending = Default::default();
@@ -9683,6 +9702,7 @@ fn join_session(
                                 compact_v3: true,
                                 overlay_unicode_labels: true,
                                 pivot_sync: true,
+                                validation_sync: true,
                                 base_hash: if synced_once || force_snapshot {
                                     String::new()
                                 } else {
@@ -9713,6 +9733,7 @@ fn join_session(
                             reorder_tx,
                             table_image_sync,
                             pivot_sync,
+                            validation_sync,
                             sort_permutation,
                             structural_ack,
                             thread_changes,
@@ -9816,6 +9837,7 @@ fn join_session(
                             reorder_tx_cap_reader.store(reorder_tx, Ordering::Release);
                             table_image_sync_cap_reader.store(table_image_sync, Ordering::Release);
                             pivot_sync_cap_reader.store(pivot_sync, Ordering::Release);
+                            validation_sync_cap_reader.store(validation_sync, Ordering::Release);
                             thread_changes_for_reader.store(thread_changes, Ordering::Release);
                             palette_for_reader.store(palette_styles, Ordering::Release);
                             got_welcome = true;
@@ -10081,7 +10103,7 @@ fn join_session(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
-                            if in_initial_snapshot || (patch.needs_record_move_sync() && !reorder_tx_cap_reader.load(Ordering::Acquire)) || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
+                            if in_initial_snapshot || (patch.needs_record_move_sync() && !reorder_tx_cap_reader.load(Ordering::Acquire)) || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
                                 if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_)) {
@@ -10512,7 +10534,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, pivot_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
@@ -11040,6 +11062,7 @@ mod integrity_tests {
             compact_v3: false,
             overlay_unicode_labels: false,
             pivot_sync: false,
+            validation_sync: false,
         };
         let mut w = write_half;
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
@@ -12187,6 +12210,7 @@ mod integrity_tests {
             compact_v3: false,
             overlay_unicode_labels: false,
             pivot_sync: false,
+            validation_sync: false,
         };
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
         write_line(&mut w, &frame).unwrap();

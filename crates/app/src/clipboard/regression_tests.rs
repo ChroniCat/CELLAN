@@ -1157,3 +1157,863 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
     let Value::Text(copied) = unpaired.without_character_formatting() else { panic!("text value") };
     assert_eq!(copied.unpaired_units(), Some(&[0xd800][..]));
 }
+
+#[test]
+fn data_validation_copies_via_fill_handle_shortcuts_and_reapply_options() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let _env = TestEnv::new("dv-fill-all-directions");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let list_rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+    app.wb.sheet_mut(0).dv.push(list_rule.clone());
+
+    // 1) Drag fill handle down on blank cells + reapply fill options (ValuesOnly <-> CopyCells) + Undo/Redo.
+    app.sel = (11, 14);
+    app.sel_end = (11, 14);
+    app.smart_fill_to_mode(14, true, FillMode::Smart, true);
+    for r in 11..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&list_rule)), "row {r}");
+    }
+    app.reapply_last_fill(FillMode::ValuesOnly);
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_some());
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_none(), "ValuesOnly must restore row {r}");
+    }
+    app.reapply_last_fill(FillMode::FormatsOnly);
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    }
+    app.do_undo(false);
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_none());
+    }
+    app.do_undo(true);
+    assert!(dv::find(&app.wb.sheet(0).dv, 14, 14).is_some_and(|d| d.same_rule(&list_rule)));
+
+    // 2) Multi-row upward drag preserves alternating phase and relative formulas while skipping hidden rows.
+    let mut app2 = SheetApp::new_with_context(&ctx, None);
+    app2.wb.sheet_mut(0).dv.push(DataValidation {
+        ranges: vec![(5, 2, 5, 2)],
+        kind: DvKind::Custom,
+        f1: "=C6>0".into(),
+        ..Default::default()
+    });
+    app2.wb.sheet_mut(0).hidden_rows.insert(3); // hide row 4 (index 3)
+    app2.sel = (4, 2);
+    app2.sel_end = (5, 2); // C5 (no DV) + C6 (DV =C6>0)
+    app2.smart_fill_to_mode(0, true, FillMode::CopyCells, false);
+    // Visible rows above C5 are [0, 1, 2]: idx0=row2 gets row5 (DV), idx1=row1 gets row4 (none), idx2=row0 gets row5 (DV).
+    assert!(dv::find(&app2.wb.sheet(0).dv, 3, 2).is_none(), "hidden row must stay untouched");
+    assert!(dv::find(&app2.wb.sheet(0).dv, 1, 2).is_none());
+    assert_eq!(dv::find(&app2.wb.sheet(0).dv, 2, 2).unwrap().f1, "=C3>0");
+    assert_eq!(dv::find(&app2.wb.sheet(0).dv, 0, 2).unwrap().f1, "=C1>0");
+    app2.do_undo(false);
+    assert!(dv::find(&app2.wb.sheet(0).dv, 2, 2).is_none());
+    assert!(dv::find(&app2.wb.sheet(0).dv, 0, 2).is_none());
+
+    // 3) Horizontal right & left drag fill (single coalesced range per fill with anchor-relative formula).
+    app2.sel = (5, 2);
+    app2.sel_end = (5, 2);
+    app2.smart_fill_to_mode(4, false, FillMode::CopyCells, false);
+    let right_rule = dv::find(&app2.wb.sheet(0).dv, 5, 4).unwrap();
+    assert_eq!(right_rule.ranges, [(5, 3, 5, 4)]);
+    assert_eq!(right_rule.f1, "=D6>0");
+    let (ar, ac) = dv::range_anchor(right_rule, 5, 4);
+    assert_eq!(
+        sheetcore::refs::translate(&right_rule.f1, i64::from(5 - ar), i64::from(4 - ac), &app2.wb.sheet(0).name),
+        "=E6>0"
+    );
+    app2.sel = (5, 2);
+    app2.sel_end = (5, 2);
+    app2.smart_fill_to_mode(0, false, FillMode::CopyCells, false);
+    let left_rule = dv::find(&app2.wb.sheet(0).dv, 5, 0).unwrap();
+    assert_eq!(left_rule.ranges, [(5, 0, 5, 1)]);
+    assert_eq!(left_rule.f1, "=A6>0");
+
+    // 4) Ctrl+D (single-row, dense multi-row blank, and CoW batch > threshold) + Ctrl+R + fill_down + fill_up + fill_left.
+    let mut app3 = SheetApp::new_with_context(&ctx, None);
+    app3.wb.sheet_mut(0).dv.push(list_rule.clone());
+    // Single-row Ctrl+D on O13 copies O12.
+    app3.sel = (12, 14);
+    app3.sel_end = (12, 14);
+    app3.fill_cmd(true);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 12, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app3.do_undo(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 12, 14).is_none());
+    // Multi-row blank Ctrl+D on O12:O15.
+    app3.sel = (11, 14);
+    app3.sel_end = (14, 14);
+    app3.fill_cmd(true);
+    for r in 12..=14 {
+        assert!(dv::find(&app3.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    }
+    // Single-col Ctrl+R on P12:P15 copies O12:O15.
+    app3.sel = (11, 15);
+    app3.sel_end = (14, 15);
+    app3.fill_cmd(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 14, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    // Multi-col blank Ctrl+R on O12:R12.
+    app3.sel = (11, 14);
+    app3.sel_end = (11, 17);
+    app3.fill_cmd(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 11, 17).is_some_and(|d| d.same_rule(&list_rule)));
+    // fill_up & fill_left on blank cells.
+    app3.sel = (9, 14);
+    app3.sel_end = (11, 14);
+    app3.fill_up();
+    assert!(dv::find(&app3.wb.sheet(0).dv, 9, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app3.sel = (11, 12);
+    app3.sel_end = (11, 14);
+    app3.fill_left();
+    assert!(dv::find(&app3.wb.sheet(0).dv, 11, 12).is_some_and(|d| d.same_rule(&list_rule)));
+    // fill_down directly.
+    app3.sel = (11, 12);
+    app3.sel_end = (13, 12);
+    app3.fill_down();
+    assert!(dv::find(&app3.wb.sheet(0).dv, 13, 12).is_some_and(|d| d.same_rule(&list_rule)));
+    // CoW batch Ctrl+D on 20,000 blank rows (O12:O20011).
+    app3.sel = (11, 14);
+    app3.sel_end = (20_011, 14);
+    app3.fill_cmd(true);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 20_011, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app3.do_undo(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 20_011, 14).is_none());
+}
+
+#[test]
+fn data_validation_copies_via_whole_column_paste_ribbon_variants_and_drag_move() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let env = TestEnv::new("dv-whole-col-ribbon-move");
+    let ctx = egui::Context::default();
+    // Start from a native BIFF8 .xls workbook (matching the reported .xls workflow).
+    let xls_path = env.path("source.xls");
+    let mut seed_wb = sheetcore::Workbook::new_blank();
+    seed_wb.sheet_mut(0).set(11, 10, sheetcore::Cell { value: Value::Text("普通常规1".into()), formula: None });
+    sheetcore::xlsx::save_atomic(&xls_path, &seed_wb).unwrap();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb = sheetcore::xlsx::load(&xls_path).unwrap();
+    let list_rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+    assert!(app.replace_validation_rule((11, 14, 11, 14), Some(list_rule.clone())));
+    app.wb.sheet_mut(0).hidden_rows.insert(15); // AutoFilter hides row 16 (index 15).
+
+    // Copy O12 and Ctrl+V onto O13:O1048576 (Ctrl+Shift+Down on an empty column > 500k rows!).
+    app.sel = (11, 14);
+    app.sel_end = (11, 14);
+    app.clip_copy(false, &ctx);
+    app.sel = (12, 14);
+    app.sel_end = (1_048_575, 14);
+    app.clip_paste(false, None);
+    assert!(dv::find(&app.wb.sheet(0).dv, 12, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    assert!(dv::find(&app.wb.sheet(0).dv, 15, 14).is_none(), "filtered hidden row must be skipped");
+    assert!(dv::find(&app.wb.sheet(0).dv, 1_048_575, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 12, 14).is_none());
+    assert!(dv::find(&app.wb.sheet(0).dv, 1_048_575, 14).is_none());
+
+    // Paste Special -> Validation (ps_kind = 9) onto whole column P:P (1,048,576 rows).
+    app.sel = (0, 15);
+    app.sel_end = (1_048_575, 15);
+    app.ps_kind = 9;
+    app.ps_op = 0;
+    app.ps_skip_blanks = false;
+    app.ps_transpose = false;
+    app.paste_special_apply_text(&ctx, None);
+    assert!(dv::find(&app.wb.sheet(0).dv, 0, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    assert!(dv::find(&app.wb.sheet(0).dv, 15, 15).is_none(), "filtered hidden row must be skipped");
+    assert!(dv::find(&app.wb.sheet(0).dv, 1_048_575, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 0, 15).is_none());
+
+    // Ribbon Paste Variants (NoBorders / ColWidths) tile onto multi-cell selection.
+    app.sel = (12, 16);
+    app.sel_end = (14, 16);
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clip_stamp.clone(), None);
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 16).is_some_and(|d| d.same_rule(&list_rule)), "row {r}");
+    }
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 14, 16).is_none());
+
+    // Border drag-move moves DV from source to destination and undoes/redoes atomically.
+    app.sel = (11, 14);
+    app.sel_end = (11, 14);
+    assert!(app.move_selection_with_history(2, 1, true), "{}", app.status); // O12 -> P14
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_none());
+    assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_none());
+    app.do_undo(true);
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_none());
+    assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_some_and(|d| d.same_rule(&list_rule)));
+}
+
+#[test]
+fn large_tiled_paste_handles_merges_formula_shift_filtered_cf_rich_and_multirow_limit() {
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+    let _env = TestEnv::new("large-tiled-paste-fixes");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let list_rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""A,B""#.into(),
+        ..Default::default()
+    };
+    app.wb.sheet_mut(0).dv.push(list_rule.clone());
+
+    // 1) Partial destination merge O15:P15 must block >500k paste onto O:O.
+    app.wb.sheet_mut(0).merges.push((14, 14, 14, 15));
+    app.sel = (11, 14);
+    app.sel_end = (11, 14);
+    app.clip_copy(false, &ctx);
+    app.sel = (0, 14);
+    app.sel_end = (1_048_575, 14);
+    app.clip_paste(false, None);
+    assert!(app.status.contains("合并单元格"), "{}", app.status);
+    assert!(dv::find(&app.wb.sheet(0).dv, 0, 14).is_none());
+
+    // 2) Contained destination merge O15:O16 is cleanly unmerged and restored on undo.
+    app.wb.sheet_mut(0).merges.clear();
+    app.wb.sheet_mut(0).merges.push((14, 14, 15, 14));
+    app.wb.sheet_mut(0).set(13, 14, Cell { value: Value::Text("rich".into()), formula: None });
+    app.wb.sheet_mut(0).rich.insert((13, 14), vec![RichRun { bold: true, ..RichRun::plain("rich") }]);
+    app.sel = (12, 14);
+    app.sel_end = (1_048_575, 14);
+    app.clip_paste(false, None);
+    assert!(app.wb.sheet(0).merges.is_empty(), "contained merge should be unmerged");
+    assert!(!app.wb.sheet(0).rich.contains_key(&(13, 14)), "stale rich runs must be cleared");
+    assert!(dv::find(&app.wb.sheet(0).dv, 14, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).merges, vec![(14, 14, 15, 14)]);
+    assert!(app.wb.sheet(0).rich.contains_key(&(13, 14)));
+    assert!(dv::find(&app.wb.sheet(0).dv, 14, 14).is_none());
+
+    // 3) Filtered multi-interval CF paste lands in ONE CfBlock covering all visible bands.
+    let mut app_cf = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app_cf.wb.sheet_mut(0);
+        sh.cf.dxfs.push(Dxf { bold: true, ..Default::default() });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(11, 14, 11, 14)],
+            rules: vec![CfRule {
+                kind: CfKind::Dup { unique: false, dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+        });
+        sh.hidden_rows.insert(15);
+        sh.hidden_rows.insert(20);
+    }
+    app_cf.sel = (11, 14);
+    app_cf.sel_end = (11, 14);
+    app_cf.clip_copy(false, &ctx);
+    app_cf.sel = (12, 14);
+    app_cf.sel_end = (1_048_575, 14);
+    app_cf.clip_paste(false, None);
+    let pasted_cf = app_cf.wb.sheet(0).cf.blocks.last().expect("pasted CF block");
+    assert_eq!(app_cf.wb.sheet(0).cf.blocks.len(), 2, "all visible bands must share one CfBlock");
+    assert_eq!(
+        pasted_cf.ranges,
+        vec![(12, 14, 14, 14), (16, 14, 19, 14), (21, 14, 1_048_575, 14)]
+    );
+
+    // 4) Formula >500k paste translates once from source (no intermediate #REF! underflow/overflow).
+    let mut app_f = SheetApp::new_with_context(&ctx, None);
+    app_f.wb.sheet_mut(0).set(11, 14, formula("=A5"));
+    app_f.sel = (11, 14);
+    app_f.sel_end = (11, 14);
+    app_f.clip_copy(false, &ctx);
+    app_f.sel = (0, 14);
+    app_f.sel_end = (500_000, 14);
+    app_f.clip_paste(false, None);
+    assert_eq!(app_f.wb.sheet(0).formula_of(7, 14), Some("=A1"));
+    assert_eq!(app_f.wb.sheet(0).formula_of(11, 14), Some("=A5"));
+    assert_eq!(app_f.wb.sheet(0).formula_of(12, 14), Some("=A6"));
+
+    app_f.wb.sheet_mut(0).set(11, 15, formula("=A1048560"));
+    app_f.sel = (11, 15);
+    app_f.sel_end = (11, 15);
+    app_f.clip_copy(false, &ctx);
+    // Bottom-up selection: anchor at row 500,012 would overflow =A1048560 if pre-translated!
+    app_f.sel = (500_012, 15);
+    app_f.sel_end = (12, 15);
+    app_f.clip_paste(false, None);
+    assert_eq!(app_f.wb.sheet(0).formula_of(12, 15), Some("=A1048561"));
+
+    // 5) Multi-row (>1 row) >500k tiled paste reports explicit error instead of silent 2x1 fallback.
+    let mut app_m = SheetApp::new_with_context(&ctx, None);
+    app_m.wb.sheet_mut(0).set(11, 14, number(1.0));
+    app_m.wb.sheet_mut(0).set(12, 14, number(2.0));
+    app_m.sel = (11, 14);
+    app_m.sel_end = (12, 14);
+    app_m.clip_copy(false, &ctx);
+    app_m.sel = (0, 15);
+    app_m.sel_end = (1_048_575, 15);
+    app_m.clip_paste(false, None);
+    assert!(app_m.status.contains("粘贴内容过大"), "{}", app_m.status);
+    assert_eq!(app_m.wb.sheet(0).value(0, 15), Value::Empty);
+
+    // 6) In-room >500k blank paste rejects mismatched col_styles cleanly and skips dirty on no-op.
+    let mut app_r = SheetApp::new_with_context(&ctx, None);
+    let bold_sid = app_r.wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+    app_r.wb.sheet_mut(0).set_col_style(15, bold_sid);
+    app_r.sel = (11, 14);
+    app_r.sel_end = (11, 14);
+    app_r.clip_copy(false, &ctx);
+    app_r.room_lost = true;
+    app_r.wb.dirty = false;
+    app_r.sel = (0, 15);
+    app_r.sel_end = (1_048_575, 15);
+    app_r.clip_paste(false, None);
+    assert!(app_r.status.contains("20 万"), "{}", app_r.status);
+    assert!(app_r.wb.sheet(0).styles.is_empty(), "must not materialize 1M explicit overrides");
+    // Pure in-room no-op on empty default-styled column Q:Q must not mark wb dirty.
+    app_r.wb.dirty = false;
+    app_r.sel = (0, 16);
+    app_r.sel_end = (1_048_575, 16);
+    app_r.clip_paste(false, None);
+    assert!(!app_r.wb.dirty, "in-room no-op should not dirty workbook");
+}
+
+#[test]
+fn dv_paste_coalesces_fixed_rules_and_preserves_overlap_precedence() {
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let _env = TestEnv::new("dv-paste-coalesce");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let list_rule = DataValidation {
+        ranges: vec![(0, 0, 0, 0)],
+        kind: DvKind::List,
+        f1: r#""A,B""#.into(),
+        ..Default::default()
+    };
+    app.wb.sheet_mut(0).dv.push(list_rule.clone());
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_copy(false, &ctx);
+
+    // 20 non-contiguous single-cell pastes coalesce into a single rule.
+    for k in 1..=20u32 {
+        app.sel = (k * 2, 0);
+        app.sel_end = app.sel;
+        app.clip_paste(false, None);
+    }
+    assert_eq!(app.wb.sheet(0).dv.len(), 1, "fixed DV pastes should coalesce");
+    assert_eq!(app.wb.sheet(0).dv[0].ranges.len(), 21);
+
+    // Contiguous single-cell pastes merge into one compact rectangle.
+    let mut app2 = SheetApp::new_with_context(&ctx, None);
+    app2.wb.sheet_mut(0).dv.push(list_rule.clone());
+    app2.sel = (0, 0);
+    app2.sel_end = (0, 0);
+    app2.clip_copy(false, &ctx);
+    for r in 1..=5u32 {
+        app2.sel = (r, 0);
+        app2.sel_end = app2.sel;
+        app2.clip_paste(false, None);
+    }
+    assert_eq!(app2.wb.sheet(0).dv.len(), 1);
+    assert_eq!(app2.wb.sheet(0).dv[0].ranges, vec![(0, 0, 5, 0)]);
+
+    // Overlapping imported rules keep first-match precedence after copy-paste and cut-paste
+    // even when an earlier rule in `sh.dv` matches the lower-precedence rule.
+    let mut app3 = SheetApp::new_with_context(&ctx, None);
+    let first_rule = DataValidation {
+        ranges: vec![(0, 0, 0, 0)],
+        kind: DvKind::List,
+        f1: r#""FIRST""#.into(),
+        ..Default::default()
+    };
+    let second_rule = DataValidation {
+        ranges: vec![(0, 0, 0, 0)],
+        kind: DvKind::List,
+        f1: r#""SECOND""#.into(),
+        ..Default::default()
+    };
+    app3.wb.sheet_mut(0).dv = vec![
+        DataValidation { ranges: vec![(5, 0, 5, 0)], ..second_rule.clone() },
+        DataValidation { ranges: vec![(0, 0, 0, 0)], ..first_rule.clone() },
+        DataValidation { ranges: vec![(0, 0, 0, 0)], ..second_rule.clone() },
+    ];
+    app3.sel = (0, 0);
+    app3.sel_end = (0, 0);
+    app3.clip_copy(true, &ctx);
+    app3.sel = (0, 1);
+    app3.sel_end = (0, 1);
+    app3.clip_paste(false, None);
+    assert_eq!(
+        dv::find(&app3.wb.sheet(0).dv, 0, 1).unwrap().f1,
+        r#""FIRST""#,
+        "coalescing must not move a lower-precedence overlapping rule ahead of a higher-precedence one"
+    );
+
+    // Unquoted literal lists with parens/cell-like tokens (e.g. `型号(A1),型号(B2)`) must NOT be
+    // ref-translated on copy/paste or drag-fill, and MUST coalesce as fixed rules.
+    let mut app4 = SheetApp::new_with_context(&ctx, None);
+    let paren_list = DataValidation {
+        ranges: vec![(0, 0, 0, 0)],
+        kind: DvKind::List,
+        f1: "型号(A1),型号(B2)".into(),
+        ..Default::default()
+    };
+    app4.wb.sheet_mut(0).dv.push(paren_list.clone());
+    app4.sel = (0, 0);
+    app4.sel_end = (0, 0);
+    app4.clip_copy(false, &ctx);
+    app4.sel = (2, 1);
+    app4.sel_end = (2, 1);
+    app4.clip_paste(false, None);
+    app4.sel = (2, 1);
+    app4.sel_end = (2, 1);
+    assert!(app4.smart_fill_to_mode_checked(4, true, crate::fill_seq::FillMode::CopyCells, false));
+    assert_eq!(
+        app4.wb.sheet(0).dv.len(),
+        1,
+        "unquoted literal list with parens should coalesce into 1 rule"
+    );
+    for (r, c) in [(0, 0), (2, 1), (3, 1), (4, 1)] {
+        assert_eq!(
+            dv::find(&app4.wb.sheet(0).dv, r, c).unwrap().f1,
+            "型号(A1),型号(B2)",
+            "literal list must not be ref-translated at ({r}, {c})"
+        );
+    }
+}
+
+#[test]
+fn paste_special_wps_variant_and_clear_dv_edge_guards() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::dv::{DataValidation, DvKind};
+    use sheetcore::style::CellStyle;
+    let _env = TestEnv::new("paste-special-wps-guards");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let list_rule = DataValidation {
+        ranges: vec![(0, 0, 1, 0)],
+        kind: DvKind::List,
+        f1: r#""X,Y""#.into(),
+        ..Default::default()
+    };
+    app.wb.sheet_mut(0).dv.push(list_rule);
+    app.wb.sheet_mut(0).set(0, 0, number(1.0));
+    app.wb.sheet_mut(0).set(1, 0, number(2.0));
+
+    // 1) Paste Special ps_kind == 9 with 2x1 source on whole column O:O reports error (no 2x1 fallback).
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_copy(false, &ctx);
+    app.sel = (0, 14);
+    app.sel_end = (1_048_575, 14);
+    app.ps_kind = 9;
+    app.paste_special_apply_text(&ctx, None);
+    assert!(app.status.contains("选择性粘贴范围过大"), "{}", app.status);
+    assert!(sheetcore::dv::find(&app.wb.sheet(0).dv, 0, 14).is_none());
+
+    // 2) Paste Special ps_kind == 0 and 4 with 1x1 source on O:O reports error (no 1x1 fallback).
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_copy(false, &ctx);
+    for kind in [0u8, 4] {
+        app.sel = (0, 14);
+        app.sel_end = (1_048_575, 14);
+        app.ps_kind = kind;
+        app.paste_special_apply_text(&ctx, None);
+        assert!(app.status.contains("选择性粘贴范围过大"), "kind={kind}: {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 14), Value::Empty);
+    }
+
+    // 3) WPS paste variant on all-filter-hidden selection does not spill onto unselected row below.
+    app.wb.sheet_mut(0).hidden_rows.insert(5);
+    app.wb.sheet_mut(0).hidden_rows.insert(6);
+    app.sel = (5, 2);
+    app.sel_end = (6, 2);
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clip_stamp.clone(), None);
+    assert!(app.status.contains("没有可粘贴的可见单元格"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(7, 2), Value::Empty);
+
+    // 4) WPS paste variant on >200k selection emits error instead of 1x1 fallback.
+    app.sel = (0, 15);
+    app.sel_end = (1_048_575, 15);
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clip_stamp.clone(), None);
+    assert!(app.status.contains("20 万"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 15), Value::Empty);
+
+    // 5) Protected sheet: ps_kind == 9 on unlocked cells with no DV & clear_dv_in_sel both preserve protection hint.
+    let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    app.wb.sheet_mut(0).set_style(10, 10, unlocked);
+    app.wb.sheet_mut(0).set_style(10, 11, unlocked);
+    app.sel = (10, 10);
+    app.sel_end = (10, 10);
+    app.clip_copy(false, &ctx);
+    app.wb.sheet_mut(0).protection = Some(Default::default());
+    app.sel = (10, 11);
+    app.sel_end = (10, 11);
+    app.ps_kind = 9;
+    app.paste_special_apply_text(&ctx, None);
+    assert!(app.status.contains("受保护") && app.status.contains("仅粘贴值"), "{}", app.status);
+    app.clear_dv_in_sel();
+    assert!(
+        app.status.contains("受保护") && !app.status.contains("仅粘贴值"),
+        "clear_dv_in_sel should show neutral protection message: {}",
+        app.status
+    );
+
+    // 6) fill_up / fill_left CoW batch on blank no-op does not dirty workbook.
+    let mut app_noop = SheetApp::new_with_context(&ctx, None);
+    app_noop.wb.dirty = false;
+    app_noop.sel = (0, 0);
+    app_noop.sel_end = (25_000, 0);
+    app_noop.fill_up();
+    assert!(!app_noop.wb.dirty, "no-op CoW fill_up should not dirty workbook");
+    app_noop.sel = (0, 0);
+    app_noop.sel_end = (15_000, 2);
+    app_noop.fill_left();
+    assert!(!app_noop.wb.dirty, "no-op CoW fill_left should not dirty workbook");
+}
+
+#[test]
+fn reject_duplicates_carves_existing_fill_reapply_guards_dv_and_badge_modes() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::cf::{CfBlock, CfKind, CfRule, Dxf};
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    use sheetcore::style::CellStyle;
+    let _env = TestEnv::new("reject-dup-fill-badge-dv");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1) reject_duplicates carves existing DV so it is never shadowed.
+    app.wb.sheet_mut(0).dv.push(DataValidation {
+        ranges: vec![(0, 0, 5, 0)],
+        kind: DvKind::List,
+        f1: r#""A,B""#.into(),
+        ..Default::default()
+    });
+    app.sel = (1, 0);
+    app.sel_end = (3, 0);
+    app.reject_duplicates();
+    let r2 = dv::find(&app.wb.sheet(0).dv, 1, 0).expect("duplicate rule active");
+    assert_eq!(r2.kind, DvKind::Custom);
+    assert!(r2.f1.contains("COUNTIF"), "{}", r2.f1);
+    assert_eq!(dv::find(&app.wb.sheet(0).dv, 0, 0).unwrap().kind, DvKind::List);
+    assert_eq!(dv::find(&app.wb.sheet(0).dv, 4, 0).unwrap().kind, DvKind::List);
+
+    // 2) smart_fill_to_mode_checked returns bool; reapply_last_fill refuses wiping newly added target DV.
+    let mut app2 = SheetApp::new_with_context(&ctx, None);
+    app2.wb.sheet_mut(0).set(0, 0, number(1.0));
+    app2.sel = (0, 0);
+    app2.sel_end = (0, 0);
+    assert!(app2.smart_fill_to_mode_checked(2, true, FillMode::CopyCells, true));
+    let added = DataValidation {
+        ranges: vec![(1, 0, 2, 0)],
+        kind: DvKind::List,
+        f1: r#""NEW""#.into(),
+        ..Default::default()
+    };
+    app2.wb.sheet_mut(0).dv.push(added.clone());
+    app2.reapply_last_fill(FillMode::ValuesOnly);
+    assert!(app2.status.contains("目标数据验证已更改"), "{}", app2.status);
+    assert!(dv::find(&app2.wb.sheet(0).dv, 1, 0).is_some_and(|d| d.same_rule(&added)));
+
+    // Protected sheet returns false from smart_fill_to_mode_checked.
+    app2.wb.sheet_mut(0).protection = Some(Default::default());
+    app2.sel = (0, 0);
+    app2.sel_end = (0, 0);
+    assert!(!app2.smart_fill_to_mode_checked(2, true, FillMode::CopyCells, false));
+
+    // 3) reapply_last_paste: mode 4 updates sel_end; mode 9 ("仅数据验证") restores cells/styles/CF and keeps only DV.
+    let mut app3 = SheetApp::new_with_context(&ctx, None);
+    let src_sid = app3.wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+    let dst_sid = app3.wb.styles.intern(CellStyle { italic: true, ..Default::default() });
+    {
+        let sh = app3.wb.sheet_mut(0);
+        sh.set(0, 0, number(10.0));
+        sh.set(0, 1, number(20.0));
+        sh.set(0, 2, number(30.0));
+        for c in 0..=2 {
+            sh.set_style(0, c, src_sid);
+        }
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 0, 0, 2)],
+            kind: DvKind::List,
+            f1: r#""10,20,30""#.into(),
+            ..Default::default()
+        });
+        sh.cf.dxfs.push(Dxf { bold: true, ..Default::default() });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 2)],
+            rules: vec![CfRule {
+                kind: CfKind::Dup { unique: false, dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+        });
+        sh.set(5, 0, number(99.0));
+        sh.set_style(5, 0, dst_sid);
+    }
+    app3.sel = (0, 0);
+    app3.sel_end = (0, 2);
+    app3.clip_copy(false, &ctx);
+    app3.sel = (5, 0);
+    app3.sel_end = (5, 0);
+    app3.clip_paste(false, app3.clip_stamp.clone());
+    assert_eq!(app3.wb.sheet(0).value(5, 0), Value::Number(10.0));
+    assert_eq!(app3.wb.sheet(0).style_of(5, 0), src_sid);
+
+    // Switch to Transpose (mode 4) -> sel_end updates to (7, 0).
+    app3.reapply_last_paste(4);
+    assert_eq!(app3.sel_end, (7, 0));
+    assert_eq!(app3.wb.sheet(0).value(7, 0), Value::Number(30.0));
+
+    // Switch to Validation Only (mode 9) -> restores original values/styles/CF and applies ONLY source DV.
+    app3.reapply_last_paste(9);
+    assert_eq!(app3.sel_end, (5, 2));
+    assert_eq!(app3.wb.sheet(0).value(5, 0), Value::Number(99.0));
+    assert_eq!(app3.wb.sheet(0).style_of(5, 0), dst_sid);
+    assert_eq!(app3.wb.sheet(0).value(5, 1), Value::Empty);
+    assert_eq!(app3.wb.sheet(0).value(7, 0), Value::Empty);
+    assert_eq!(app3.wb.sheet(0).cf.blocks.len(), 1, "CF from mode 0/4 must be restored");
+    for c in 0..=2 {
+        assert_eq!(dv::find(&app3.wb.sheet(0).dv, 5, c).unwrap().f1, r#""10,20,30""#);
+    }
+    app3.do_undo(false);
+    assert_eq!(app3.wb.sheet(0).value(7, 0), Value::Number(30.0));
+    app3.do_undo(true);
+    assert_eq!(app3.wb.sheet(0).value(5, 0), Value::Number(99.0));
+    assert_eq!(dv::find(&app3.wb.sheet(0).dv, 5, 2).unwrap().f1, r#""10,20,30""#);
+}
+
+#[test]
+fn cross_tab_eager_clip_falls_back_and_table_growth_extends_dv() {
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    use sheetcore::style::CellStyle;
+    let _env = TestEnv::new("cross-tab-and-table-dv");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1) Cross-tab non-deferred Clip must not reuse Workbook A's raw StyleId in Workbook B.
+    let custom_sid = app.wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([255, 230, 150]),
+        ..Default::default()
+    });
+    app.wb.sheet_mut(0).set(0, 0, number(42.0));
+    app.wb.sheet_mut(0).set_style(0, 0, custom_sid);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_copy(false, &ctx);
+    let stamp = app.clip_stamp.clone();
+    assert!(app.internal_clip_for(stamp.as_deref(), false).is_some());
+
+    // Simulate switching to another workbook tab (different doc_uid, fresh styles table).
+    app.doc_uid = app.doc_uid.wrapping_add(1);
+    app.wb = sheetcore::Workbook::new_blank();
+    assert!(
+        app.internal_clip_for(stamp.as_deref(), false).is_none(),
+        "cross-tab eager clip must not be reused directly"
+    );
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    app.clip_paste(false, stamp);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(42.0));
+    assert_eq!(app.wb.sheet(0).style_of(1, 1), 0, "must not leak raw StyleId from Tab A");
+
+    // 2) Typing in row r2 + 1 expands Table and extends row r2's DV onto r2 + 1 atomically with undo.
+    let mut app_t = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app_t.wb.sheet_mut(0);
+        sh.tables.push(sheetcore::table::Table {
+            name: "Orders".into(),
+            display: "Orders".into(),
+            range: (0, 0, 2, 1),
+            columns: vec!["品名".into(), "类别".into()],
+            header_row: true,
+            totals_row: false,
+            ..Default::default()
+        });
+        sh.dv.push(DataValidation {
+            ranges: vec![(1, 1, 2, 1)],
+            kind: DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        });
+    }
+    app_t.sel = (3, 0);
+    app_t.sel_end = (3, 0);
+    app_t.begin_edit(Some("新订单".into()));
+    assert!(app_t.commit_edit(None));
+    assert_eq!(app_t.wb.sheet(0).tables[0].range, (0, 0, 3, 1));
+    assert_eq!(
+        dv::find(&app_t.wb.sheet(0).dv, 3, 1).expect("row r2+1 inherits table DV").f1,
+        r#""普通常规,普通常规1""#
+    );
+    app_t.do_undo(false);
+    assert_eq!(app_t.wb.sheet(0).tables[0].range, (0, 0, 2, 1));
+    assert!(dv::find(&app_t.wb.sheet(0).dv, 3, 1).is_none());
+    app_t.do_undo(true);
+    assert_eq!(app_t.wb.sheet(0).tables[0].range, (0, 0, 3, 1));
+    assert_eq!(
+        dv::find(&app_t.wb.sheet(0).dv, 3, 1).expect("redo restores table DV").f1,
+        r#""普通常规,普通常规1""#
+    );
+
+    // 3) TableGrowth::plan_with_dv(..., false) (used in legacy collab rooms) expands table without touching DV.
+    let mut legacy_sh = Sheet::new("Legacy");
+    legacy_sh.tables.push(sheetcore::table::Table {
+        name: "Orders".into(),
+        display: "Orders".into(),
+        range: (0, 0, 2, 1),
+        columns: vec!["品名".into(), "类别".into()],
+        header_row: true,
+        totals_row: false,
+        ..Default::default()
+    });
+    legacy_sh.dv.push(DataValidation {
+        ranges: vec![(1, 1, 2, 1)],
+        kind: DvKind::List,
+        f1: r#""A,B""#.into(),
+        ..Default::default()
+    });
+    legacy_sh.dv_dirty = false;
+    let entered = Cell { value: Value::Text("行4".into()), formula: None };
+    let growth = crate::table_growth::TableGrowth::plan_with_dv(&legacy_sh, 3, 0, &entered, false)
+        .expect("legacy room table expansion should still plan");
+    growth.apply(&mut legacy_sh);
+    assert_eq!(legacy_sh.tables[0].range, (0, 0, 3, 1));
+    assert!(dv::find(&legacy_sh.dv, 3, 1).is_none(), "legacy room must not mutate DV");
+    assert!(!legacy_sh.dv_dirty);
+}
+
+#[test]
+fn cross_tab_deferred_clip_remaps_styles_and_badge_hides_unrelated_dv() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    use sheetcore::style::CellStyle;
+    let _env = TestEnv::new("cross-tab-deferred-and-badge-dv");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // Build Tab A with a distinctive style at sid=2 and a 40x30 (1200-cell) deferred clip (1025..=4096).
+    let _filler_a = app.wb.styles.intern(CellStyle { underline: true, ..Default::default() });
+    let src_sid = app.wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([200, 220, 255]),
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(77.0));
+        sh.set_style(0, 0, src_sid);
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        });
+    }
+    app.sel = (0, 0);
+    app.sel_end = (39, 29);
+    app.clip_copy(false, &ctx);
+    let stamp = app.clip_stamp.clone();
+    assert!(app.clip.as_ref().is_some_and(|c| c.deferred.is_some()));
+
+    // Switch to Tab B whose style table has a completely different style at the same raw StyleId.
+    app.doc_uid = app.doc_uid.wrapping_add(1);
+    app.wb = sheetcore::Workbook::new_blank();
+    let _filler_b = app.wb.styles.intern(CellStyle { strikethrough: true, ..Default::default() });
+    let decoy_b = app.wb.styles.intern(CellStyle {
+        italic: true,
+        fill: Some([255, 180, 180]),
+        ..Default::default()
+    });
+    assert_eq!(decoy_b, src_sid);
+
+    // 1) Ctrl+V routes 1025..=4096 cross-doc deferred clip through sparse remap (not raw StyleId).
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(false, stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(77.0));
+    let pasted_st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
+    assert!(pasted_st.bold && !pasted_st.italic && pasted_st.fill == Some([200, 220, 255]));
+    assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_some());
+
+    // 2) Paste Special remaps deferred Tab A styles into Tab B.
+    app.sel = (50, 0);
+    app.sel_end = (50, 0);
+    app.ps_kind = 3; // Formats
+    app.ps_op = 0;
+    app.ps_skip_blanks = false;
+    app.ps_transpose = false;
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    let ps_st = app.wb.styles.get(app.wb.sheet(0).style_of(50, 0));
+    assert!(ps_st.bold && !ps_st.italic && ps_st.fill == Some([200, 220, 255]));
+
+    // 3) Ribbon PasteMode remaps deferred Tab A styles into Tab B.
+    app.sel = (100, 0);
+    app.sel_end = (100, 0);
+    app.apply_wps_paste_variant_rich(PasteMode::ValuesSourceFmt, stamp, None);
+    let pm_st = app.wb.styles.get(app.wb.sheet(0).style_of(100, 0));
+    assert!(pm_st.bold && !pm_st.italic && pm_st.fill == Some([200, 220, 255]));
+    assert_eq!(app.wb.sheet(0).value(100, 0), Value::Number(77.0));
+
+    // 4) Unrelated DV elsewhere on the sheet must NOT enable "仅数据验证" in paste badge / mode 9.
+    let mut app_b = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app_b.wb.sheet_mut(0);
+        sh.dv.push(DataValidation {
+            ranges: vec![(11, 14, 11, 14)],
+            kind: DvKind::List,
+            f1: r#""A,B""#.into(),
+            ..Default::default()
+        });
+        sh.set(0, 0, number(5.0));
+        sh.set(0, 1, number(99.0));
+    }
+    app_b.sel = (0, 0);
+    app_b.sel_end = (0, 0);
+    app_b.clip_copy(false, &ctx);
+    app_b.sel = (0, 1);
+    app_b.sel_end = (0, 1);
+    app_b.clip_paste(false, app_b.clip_stamp.clone());
+    assert!(
+        !app_b
+            .last_paste
+            .as_ref()
+            .expect("badge present")
+            .can_paste_validation_only(app_b.wb.sheet(0)),
+        "unrelated DV on O12 must not expose Validation Only on A1->B1 paste"
+    );
+    app_b.reapply_last_paste(9);
+    assert!(app_b.status.contains("不包含数据验证"), "{}", app_b.status);
+    assert_eq!(app_b.wb.sheet(0).value(0, 1), Value::Number(5.0));
+
+    // Copying O12 (which carries DV) onto B1 as Values DOES expose Validation Only.
+    app_b.sel = (11, 14);
+    app_b.sel_end = (11, 14);
+    app_b.clip_copy(false, &ctx);
+    app_b.sel = (0, 1);
+    app_b.sel_end = (0, 1);
+    app_b.clip_paste(true, app_b.clip_stamp.clone());
+    assert!(
+        app_b
+            .last_paste
+            .as_ref()
+            .expect("badge present")
+            .can_paste_validation_only(app_b.wb.sheet(0))
+    );
+}

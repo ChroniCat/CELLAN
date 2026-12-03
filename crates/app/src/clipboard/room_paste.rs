@@ -116,6 +116,10 @@ impl SheetApp {
     /// A drag is the same guarded source/target move as a cut, without clipboard ownership.
     pub(crate) fn submit_room_drag(&mut self, original: Workbook, keys: Vec<(u32,u32)>) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
+        if self.net.is_none() {
+            self.status = "协作房间已关闭，源与目标已保留".into();
+            return false;
+        }
         let Some(patch) = ConditionalPastePatch::between_with_cut_targets(
             &self.wb, &draft, self.sheet_idx, true, false, keys,
         ) else {

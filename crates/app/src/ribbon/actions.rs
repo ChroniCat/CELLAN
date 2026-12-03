@@ -1030,7 +1030,34 @@ impl SheetApp {
             "ClearContent" => self.clear_all(),
             "ClearComments" => self.clear_comments_in_sel(),
             "ClearHyperlinks" => self.clear_hyperlinks_in_sel(),
-            "ClearCfAndDv" => { self.clear_cf(); self.clear_dv_in_sel(); }
+            "ClearCfAndDv" => {
+                self.clear_cf();
+                let cf_status = self.status.clone();
+                let cf_cleared = cf_status == "已清除所选范围的条件格式";
+                let cf_failed = cf_status != "所选范围没有条件格式" && !cf_cleared;
+                let rects = self.sel_rects();
+                let dv_cleared = self.clear_validation_rects(&rects);
+                if dv_cleared {
+                    if self.net.is_none() {
+                        self.status = if cf_cleared {
+                            "已清除所选范围的条件格式与数据验证".into()
+                        } else {
+                            "已清除所选范围的数据验证".into()
+                        };
+                    }
+                } else {
+                    let dv_failed = self.status != cf_status;
+                    if !dv_failed {
+                        if cf_cleared {
+                            self.status = "已清除所选范围的条件格式".into();
+                        } else if cf_failed {
+                            self.status = cf_status;
+                        } else {
+                            self.status = "所选范围没有条件格式或数据验证".into();
+                        }
+                    }
+                }
+            }
             "SortFilter" => self.start_filter(),
             "FilterByCell" => self.filter_by_cell_value(),
             "FindReplace" => self.find_open_new_session(),
@@ -1165,13 +1192,7 @@ impl SheetApp {
             // UI-30：旧「数据验证」菜单里的圈释/清除等，从功能区打开同一套窗口
             "DvQuick" => self.dv_quick = true,
             "CfQuick" => self.cf_quick = true,
-            "DataValidation" => {
-                let (r1, c1, r2, c2) = self.sel_rect();
-                let cur = sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, r1, c1).cloned();
-                let mut draft = cur.unwrap_or_default();
-                draft.ranges = vec![(r1, c1, r2, c2)];
-                self.dv_edit = Some(draft);
-            }
+            "DataValidation" => self.open_dv_dialog(),
             "FilterClear" => {
                 self.clear_filter_criteria();
             }

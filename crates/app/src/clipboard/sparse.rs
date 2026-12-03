@@ -71,7 +71,7 @@ impl PasteRows {
         Self { runs, filtered: intervals.len() > 1 }
     }
 
-    pub(super) fn from_visible(rows: &[u32]) -> Self {
+    pub(crate) fn from_visible(rows: &[u32]) -> Self {
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         for (offset, &row) in rows.iter().enumerate() {
             if let Some(last) = runs.last_mut() && last.2 + 1 == row {
@@ -752,7 +752,7 @@ impl SheetApp {
         if ref_keys.iter().any(|(&sheet, keys)| !self.write_preflight_on(sheet, keys, "剪切")) { return; }
         let cut_links = movement.as_ref().map_or_else(Vec::new, |m| m.link_changes(&self.wb, si, values_only));
         let cut_rich = movement.as_ref().map_or_else(Vec::new,|m|m.rich_changes(&self.wb,si,values_only));
-        let room_original = self.room_paste_original(clip_cut || carry_cf);
+        let room_original = self.room_paste_original(clip_cut || carry_cf || carry_dv);
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();

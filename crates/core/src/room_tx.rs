@@ -506,6 +506,10 @@ impl RoomTxPatch {
         matches!(self, Self::ConditionalPaste(p) if p.uses_table_or_image())
     }
 
+    pub fn needs_validation_sync(&self) -> bool {
+        matches!(self, Self::ConditionalPaste(p) if p.uses_validations())
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
         match self {

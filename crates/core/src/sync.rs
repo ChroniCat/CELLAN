@@ -939,6 +939,9 @@ pub enum Msg {
         /// 客户端是否支持完整透视表实时同步协议（`PivotSync*` 与 `CellShiftOverlay::pivot_models`）
         #[serde(default)]
         pivot_sync: bool,
+        /// 客户端是否支持协作事务同步数据验证（`PasteSheet::validations`）
+        #[serde(default)]
+        validation_sync: bool,
     },
     /// 本机显示名变更（不改变 site；宿主转发给其他参与者）
     Rename { site: u32, name: String },
@@ -988,6 +991,8 @@ pub enum Msg {
         table_image_sync: bool,
         #[serde(default)]
         pivot_sync: bool,
+        #[serde(default)]
+        validation_sync: bool,
     },
     Snapshot { ops: Vec<Op> },
     /// 大文件分片下发（last=1 表示这是最后一片）

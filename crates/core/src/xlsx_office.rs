@@ -537,7 +537,270 @@ fn equivalent_style(a: &crate::style::CellStyle, b: &crate::style::CellStyle) ->
     na == nb
 }
 
-fn verify_cells(expected: &Workbook, actual: &Workbook) -> Result<()> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DvMetaKey {
+    kind: crate::dv::DvKind,
+    op: crate::dv::DvOp,
+    allow_blank: bool,
+    show_dropdown: bool,
+    multi_select: bool,
+    error_style: crate::dv::DvStyle,
+    show_error: bool,
+    show_prompt: bool,
+    error_title: String,
+    error_msg: String,
+    prompt_title: String,
+    prompt_msg: String,
+}
+
+#[derive(Clone, Debug)]
+struct NormalizedDvGroup {
+    meta: DvMetaKey,
+    f1: String,
+    f2: String,
+    shift_invariant: bool,
+    anchor: (u32, u32),
+    ranges: Vec<(u32, u32, u32, u32)>,
+}
+
+fn normalize_dv_range(rect: (u32, u32, u32, u32), biff8: bool) -> (u32, u32, u32, u32) {
+    if !biff8 {
+        return rect;
+    }
+    let (r1, c1, r2, c2) = rect;
+    let c2_clamped = if c1 <= 255 && c2 == 16_383 { 255 } else { c2 };
+    let r2_clamped = if r1 <= 65535 && r2 == 1_048_575 {
+        65535
+    } else {
+        r2
+    };
+    if r1 <= 65535 && r2_clamped <= 65535 && c1 <= 255 && c2_clamped <= 255 {
+        (r1, c1, r2_clamped, c2_clamped)
+    } else {
+        rect
+    }
+}
+
+fn canonicalize_rects(rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+    let mut v: Vec<(u32, u32, u32, u32)> = rects.to_vec();
+    v.sort_unstable_by_key(|&(r1, c1, r2, c2)| (c1, c2, r1, r2));
+    let mut vert: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(v.len());
+    for (r1, c1, r2, c2) in v {
+        if let Some(last) = vert.last_mut()
+            && last.1 == c1
+            && last.3 == c2
+            && r1 <= last.2.saturating_add(1)
+        {
+            last.2 = last.2.max(r2);
+        } else {
+            vert.push((r1, c1, r2, c2));
+        }
+    }
+    vert.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, r2, c1, c2));
+    let mut out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(vert.len());
+    for (r1, c1, r2, c2) in vert {
+        if let Some(last) = out.last_mut()
+            && last.0 == r1
+            && last.2 == r2
+            && c1 <= last.3.saturating_add(1)
+        {
+            last.3 = last.3.max(c2);
+        } else {
+            out.push((r1, c1, r2, c2));
+        }
+    }
+    out
+}
+
+fn strip_col_intervals(
+    rects: &[(u32, u32, u32, u32)],
+    y0: u64,
+    y1: u64,
+    buf: &mut Vec<(u32, u32)>,
+) {
+    buf.clear();
+    for &(r1, c1, r2, c2) in rects {
+        if u64::from(r1) <= y0 && u64::from(r2) + 1 >= y1 {
+            buf.push((c1, c2));
+        }
+    }
+    buf.sort_unstable();
+    let mut write = 0usize;
+    for i in 0..buf.len() {
+        let (c1, c2) = buf[i];
+        if write > 0 && c1 <= buf[write - 1].1.saturating_add(1) {
+            buf[write - 1].1 = buf[write - 1].1.max(c2);
+        } else {
+            buf[write] = (c1, c2);
+            write += 1;
+        }
+    }
+    buf.truncate(write);
+}
+
+fn equivalent_rect_sets(a: &[(u32, u32, u32, u32)], b: &[(u32, u32, u32, u32)]) -> bool {
+    let ca = canonicalize_rects(a);
+    let cb = canonicalize_rects(b);
+    if ca == cb {
+        return true;
+    }
+    let mut ys: Vec<u64> = Vec::with_capacity((ca.len() + cb.len()) * 2);
+    for &(r1, _, r2, _) in ca.iter().chain(&cb) {
+        ys.push(u64::from(r1));
+        ys.push(u64::from(r2) + 1);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    let mut cols_a = Vec::new();
+    let mut cols_b = Vec::new();
+    for win in ys.windows(2) {
+        let (y0, y1) = (win[0], win[1]);
+        strip_col_intervals(&ca, y0, y1, &mut cols_a);
+        strip_col_intervals(&cb, y0, y1, &mut cols_b);
+        if cols_a != cols_b {
+            return false;
+        }
+    }
+    true
+}
+
+fn formulas_shift_equivalent(
+    a_anchor: (u32, u32),
+    a_f1: &str,
+    a_f2: &str,
+    b_anchor: (u32, u32),
+    b_f1: &str,
+    b_f2: &str,
+) -> bool {
+    if a_anchor == b_anchor {
+        return a_f1 == b_f1 && a_f2 == b_f2;
+    }
+    if b_anchor.0 >= a_anchor.0 && b_anchor.1 >= a_anchor.1 {
+        let (dr, dc) = (b_anchor.0 - a_anchor.0, b_anchor.1 - a_anchor.1);
+        return crate::cf::shift_formula(a_f1, dr, dc) == b_f1
+            && crate::cf::shift_formula(a_f2, dr, dc) == b_f2;
+    }
+    if a_anchor.0 >= b_anchor.0 && a_anchor.1 >= b_anchor.1 {
+        let (dr, dc) = (a_anchor.0 - b_anchor.0, a_anchor.1 - b_anchor.1);
+        return crate::cf::shift_formula(b_f1, dr, dc) == a_f1
+            && crate::cf::shift_formula(b_f2, dr, dc) == a_f2;
+    }
+    false
+}
+
+fn normalized_dv_groups(
+    rules: &[crate::dv::DataValidation],
+    biff8: bool,
+) -> Option<Vec<NormalizedDvGroup>> {
+    let mut items: Vec<(DvMetaKey, String, String, bool, (u32, u32), Vec<(u32, u32, u32, u32)>)> =
+        Vec::with_capacity(rules.len());
+    for rule in rules {
+        let first_range = *rule.ranges.first()?;
+        let anchor = (first_range.0, first_range.1);
+        let inline_lit = (rule.kind == crate::dv::DvKind::List)
+            .then(|| crate::dv::inline_list_literal(&rule.f1))
+            .flatten();
+        let f1 = if let Some(lit) = inline_lit {
+            format!("\"{}\"", lit.replace('，', ","))
+        } else {
+            rule.f1.trim().trim_start_matches('=').trim().to_string()
+        };
+        let f2 = rule.f2.trim().trim_start_matches('=').trim().to_string();
+        let shift_invariant = inline_lit.is_some()
+            || (crate::cf::shift_formula(&f1, 1, 1) == f1
+                && crate::cf::shift_formula(&f2, 1, 1) == f2);
+        let meta = DvMetaKey {
+            kind: rule.kind,
+            op: rule.op,
+            allow_blank: rule.allow_blank,
+            show_dropdown: rule.show_dropdown,
+            multi_select: rule.multi_select,
+            error_style: rule.error_style,
+            show_error: rule.show_error,
+            show_prompt: rule.show_prompt,
+            error_title: rule.error_title.clone(),
+            error_msg: rule.error_msg.clone(),
+            prompt_title: rule.prompt_title.clone(),
+            prompt_msg: rule.prompt_msg.clone(),
+        };
+        let ranges: Vec<_> = rule
+            .ranges
+            .iter()
+            .copied()
+            .map(|rect| normalize_dv_range(rect, biff8))
+            .collect();
+        items.push((meta, f1, f2, shift_invariant, anchor, ranges));
+    }
+    items.sort_by_key(|item| item.4);
+    let mut groups: Vec<NormalizedDvGroup> = Vec::new();
+    for (meta, f1, f2, shift_invariant, anchor, ranges) in items {
+        if let Some(group) = groups.iter_mut().find(|g| {
+            g.meta == meta
+                && g.shift_invariant == shift_invariant
+                && if shift_invariant {
+                    g.f1 == f1 && g.f2 == f2
+                } else {
+                    formulas_shift_equivalent(g.anchor, &g.f1, &g.f2, anchor, &f1, &f2)
+                }
+        }) {
+            group.ranges.extend(ranges);
+        } else {
+            groups.push(NormalizedDvGroup {
+                meta,
+                f1,
+                f2,
+                shift_invariant,
+                anchor,
+                ranges,
+            });
+        }
+    }
+    Some(groups)
+}
+
+fn equivalent_dv_lists(
+    a: &[crate::dv::DataValidation],
+    b: &[crate::dv::DataValidation],
+    biff8: bool,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(ga), Some(gb)) = (normalized_dv_groups(a, biff8), normalized_dv_groups(b, biff8))
+    else {
+        return false;
+    };
+    if ga.len() != gb.len() {
+        return false;
+    }
+    let mut matched = vec![false; gb.len()];
+    for left in &ga {
+        let Some(pos) = gb.iter().enumerate().position(|(idx, right)| {
+            !matched[idx]
+                && left.meta == right.meta
+                && left.shift_invariant == right.shift_invariant
+                && if left.shift_invariant {
+                    left.f1 == right.f1 && left.f2 == right.f2
+                } else {
+                    formulas_shift_equivalent(
+                        left.anchor,
+                        &left.f1,
+                        &left.f2,
+                        right.anchor,
+                        &right.f1,
+                        &right.f2,
+                    )
+                }
+                && equivalent_rect_sets(&left.ranges, &right.ranges)
+        }) else {
+            return false;
+        };
+        matched[pos] = true;
+    }
+    true
+}
+
+fn verify_cells(expected: &Workbook, actual: &Workbook, biff8: bool) -> Result<()> {
     anyhow::ensure!(
         expected.sheets.len() == actual.sheets.len()
             && expected.protection == actual.protection
@@ -581,7 +844,11 @@ fn verify_cells(expected: &Workbook, actual: &Workbook) -> Result<()> {
             "原生复开工作表图表数量改变：{}",
             a.name
         );
-        anyhow::ensure!(a.dv == b.dv, "原生复开工作表数据验证属性改变：{}", a.name);
+        anyhow::ensure!(
+            equivalent_dv_lists(&a.dv, &b.dv, biff8),
+            "原生复开工作表数据验证属性改变：{}",
+            a.name
+        );
         anyhow::ensure!(
             a.hyperlinks.len() == b.hyperlinks.len()
                 && a.hyperlinks.iter().all(|(key, link)| b
@@ -809,7 +1076,7 @@ pub(super) fn stage(path: &Path, wb: &Workbook) -> Result<SaveReceipt> {
     }
     let (actual, diag) = load_rust(&echo, None)?;
     anyhow::ensure!(!diag.has_fatal(), "原生复开模型无法完整读取");
-    verify_cells(&expected, &actual)?;
+    verify_cells(&expected, &actual, format == 56)?;
     let biff_password = matches!(format, 56 | 65521 | 65522);
     let actual_cipher = if biff_password {
         crate::crypto::biff::password_mode(&output)?
@@ -1049,5 +1316,124 @@ mod tests {
         // Actual fill color change in resolved Dxf must fail!
         b.dxfs[0].fill = Some([0x00, 0x00, 0xFF]);
         assert!(!equivalent_cf_sheets(&a, &b));
+    }
+
+    #[test]
+    fn equivalent_dv_lists_handles_biff8_clamping_coalescing_splitting_and_rejects_real_diffs() {
+        use crate::dv::{DataValidation, DvKind};
+
+        // 1. Whole-column & tail clamping on `.xls` (biff8 = true) + rule coalescing + list quoting.
+        let expected = vec![
+            DataValidation {
+                ranges: vec![(11, 14, 11, 14)],
+                kind: DvKind::List,
+                f1: "普通常规,普通常规1".into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(12, 14, 1_048_575, 14)],
+                kind: DvKind::List,
+                f1: r#""普通常规,普通常规1""#.into(),
+                ..Default::default()
+            },
+        ];
+        let actual_coalesced = vec![DataValidation {
+            ranges: vec![(11, 14, 65535, 14)],
+            kind: DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        }];
+        assert!(equivalent_dv_lists(&expected, &actual_coalesced, true));
+        // On non-BIFF8 (.xlsb), clamping 1_048_575 -> 65535 must fail.
+        assert!(!equivalent_dv_lists(&expected, &actual_coalesced, false));
+
+        // 2. Whole-row (`12:12`) and sheet-wide (`Ctrl+A`) clamping on `.xls`, while genuine
+        //    mid-sheet truncation (70000 -> 65535 or 300 -> 255) must still fail even for BIFF8.
+        let whole_row_expected = vec![DataValidation {
+            ranges: vec![(11, 0, 11, 16_383), (0, 0, 1_048_575, 16_383)],
+            kind: DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        }];
+        let whole_row_actual = vec![DataValidation {
+            ranges: vec![(11, 0, 11, 255), (0, 0, 65535, 255)],
+            kind: DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        }];
+        assert!(equivalent_dv_lists(&whole_row_expected, &whole_row_actual, true));
+        assert!(!equivalent_dv_lists(&whole_row_expected, &whole_row_actual, false));
+
+        let truncated_expected = vec![DataValidation {
+            ranges: vec![(0, 14, 70_000, 14)],
+            kind: DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        }];
+        let truncated_actual = vec![DataValidation {
+            ranges: vec![(0, 14, 65535, 14)],
+            kind: DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        }];
+        assert!(!equivalent_dv_lists(&truncated_expected, &truncated_actual, true));
+        let col_trunc_expected = vec![DataValidation {
+            ranges: vec![(0, 0, 0, 300)],
+            kind: DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        }];
+        let col_trunc_actual = vec![DataValidation {
+            ranges: vec![(0, 0, 0, 255)],
+            kind: DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        }];
+        assert!(!equivalent_dv_lists(&col_trunc_expected, &col_trunc_actual, true));
+
+        // 3. Relative custom formula split into two BIFF8 DV records stays equivalent.
+        let rel_one = vec![DataValidation {
+            ranges: vec![(4, 2, 6, 2), (10, 2, 12, 2)],
+            kind: DvKind::Custom,
+            f1: "MOD(B5,2)=0".into(),
+            ..Default::default()
+        }];
+        let rel_split = vec![
+            DataValidation {
+                ranges: vec![(4, 2, 6, 2)],
+                kind: DvKind::Custom,
+                f1: "MOD(B5,2)=0".into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(10, 2, 12, 2)],
+                kind: DvKind::Custom,
+                f1: "MOD(B11,2)=0".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(equivalent_dv_lists(&rel_one, &rel_split, true));
+        // Wrong shifted formula in split chunk must fail.
+        let mut rel_wrong = rel_split.clone();
+        rel_wrong[1].f1 = "MOD(B5,2)=0".into();
+        assert!(!equivalent_dv_lists(&rel_one, &rel_wrong, true));
+
+        // 4. L-shape horizontal vs vertical decomposition is equivalent; missing cell fails.
+        let l_vert = vec![DataValidation {
+            ranges: vec![(0, 0, 1, 0), (0, 1, 0, 1)],
+            kind: DvKind::List,
+            f1: r#""A,B""#.into(),
+            ..Default::default()
+        }];
+        let l_horiz = vec![DataValidation {
+            ranges: vec![(0, 0, 0, 1), (1, 0, 1, 0)],
+            kind: DvKind::List,
+            f1: r#""A,B""#.into(),
+            ..Default::default()
+        }];
+        assert!(equivalent_dv_lists(&l_vert, &l_horiz, true));
+        let mut l_missing = l_horiz;
+        l_missing[0].ranges = vec![(0, 0, 0, 0), (1, 0, 1, 0)];
+        assert!(!equivalent_dv_lists(&l_vert, &l_missing, true));
     }
 }

@@ -1559,6 +1559,9 @@ impl SheetApp {
                         if s.table_edit.is_some() {
                             return Err("工作表受保护，不能扩展表格或更改计算列".into());
                         }
+                        if s.validations.is_some() && protection.sheet {
+                            return Err("工作表受保护，无法更改数据验证".into());
+                        }
                         if p.adds_images() && s.sheet == p.destination
                             && !protection.can(sheetcore::protection::ProtOp::EditObjects) {
                             return Err("工作表受保护，不能插入单元格图片".into());
@@ -1673,7 +1676,7 @@ impl SheetApp {
             RoomTxPatch::ConditionalPaste(p) => {
                 let record_move = patch.needs_record_move_sync();
                 let carries_formula_values = p.carries_formula_values();
-                let previously_shared = (p.uses_table_or_image() || record_move) && self.host_receipt_covers_workbook();
+                let previously_shared = (p.uses_table_or_image() || p.uses_validations() || record_move) && self.host_receipt_covers_workbook();
                 if local && !p.cells.is_empty() {
                     self.shift_intro
                         .committed_shift_ts_ranges
@@ -1716,6 +1719,9 @@ impl SheetApp {
                     }
                 }
                 p.apply_metadata(&mut self.wb, forward, |s, r, c| !newer.contains(&(s, r, c)));
+                if p.uses_validations() {
+                    self.invalid_gen = u64::MAX;
+                }
                 if local && !local_deltas.is_empty() {
                     self.record_revision(label, &local_deltas);
                 }
@@ -1749,6 +1755,10 @@ impl SheetApp {
                         if s.table_edit.is_some() || (p.reorder_rect().is_some() && s.sheet == p.destination) {
                             let sh = self.wb.sheet(s.sheet);
                             self.synced_tables.insert((self.doc_uid, sh.identity), (sh.tables.clone(), sh.filter.clone()));
+                        }
+                        if s.validations.is_some() {
+                            let sh = self.wb.sheet(s.sheet);
+                            self.synced_validations.insert((self.doc_uid, sh.identity), sh.dv.clone());
                         }
                     }
                     self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));

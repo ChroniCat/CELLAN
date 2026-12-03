@@ -1746,8 +1746,11 @@ impl SheetApp {
                         let (sr1, sc1, sr2, sc2) = self.sel_rect();
                         let last = self.fill_down_limit(sc1, sc2);
                         if last > sr2 {
-                            self.fill_to(last, true);
-                            self.status = format!("已填充到第 {} 行", last + 1);
+                            if self.fill_to_checked(last, true)
+                                && self.shift_intro.conditional_queue.is_empty()
+                            {
+                                self.status = format!("已填充到第 {} 行", last + 1);
+                            }
                         }
                         let _ = sr1;
                     }
@@ -2114,6 +2117,7 @@ impl SheetApp {
         ) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
             secondary_in_head, (&base_cols, &base_rows), &hidden_gaps) { return; }
+        let format_painter_was_active = self.format_painter.is_some();
         self.handle_cell_pointer(
             ui,
             ctx,
@@ -2126,7 +2130,14 @@ impl SheetApp {
             (er1, ec1, er2, ec2),
         );
 
-        self.draw_validation_list(ctx, &surface, (sx, sy, sw, sh), dumping, &mut dump);
+        self.draw_validation_list(
+            ctx,
+            &surface,
+            (sx, sy, sw, sh),
+            format_painter_was_active,
+            dumping,
+            &mut dump,
+        );
 
         if self.draw_cell_editor(ui, ctx, &surface, (sx, sy, sw, sh)) {
             self.apply_grid_body_cell_cursor(ui, ctx, &surface, grid_content_rect, &tb_rects, sel_box);
@@ -2221,8 +2232,8 @@ impl SheetApp {
             }
         }
 
-        // 数据验证输入提示：Excel 在选中格下方显示提示框（showInputMessage）
-        if !readonly && self.editing.is_none() {
+        // 数据验证输入提示：Excel 在选中格下方显示提示框（showInputMessage）；下拉展开时隐藏避免遮挡，并限制在视口内
+        if !readonly && self.editing.is_none() && self.dv_open != Some(self.sel) {
             let tip = {
                 let sh = self.wb.sheet(self.sheet_idx);
                 sheetcore::dv::find(&sh.dv, self.sel.0, self.sel.1)
@@ -2230,27 +2241,40 @@ impl SheetApp {
             };
             if let Some(tip) = tip {
                 let (r, c) = self.sel;
-                let x = view.x.position(c) + 2.0;
-                let y = view.y.end_position(r) + 3.0;
-                let w = 230.0;
-                let color = Color32::from_rgb(60, 60, 40);
-                let galley =
-                    painter.layout(tip.clone(), FontId::proportional(12.0), color, w - 12.0);
-                let h = galley.size().y + 10.0;
-                let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
-                if painter.clip_rect().intersects(rect) {
-                    painter.rect_filled(rect, 2.0, Color32::from_rgb(255, 255, 225));
-                    painter.rect_stroke(
-                        rect,
-                        2.0,
-                        Stroke::new(1.0, Color32::from_rgb(150, 150, 110)),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.galley(rect.min + egui::vec2(6.0, 5.0), galley, color);
-                    dump.push(format!(
-                        "dv-prompt ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
-                        r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, tip
-                    ));
+                let clip = painter.clip_rect();
+                let cell_rect = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw.max(1.0), sh.max(1.0)));
+                if clip.intersects(cell_rect) {
+                    let w = 230.0f32.min((clip.width() - 8.0).max(80.0));
+                    let color = Color32::from_rgb(60, 60, 40);
+                    let galley =
+                        painter.layout(tip.clone(), FontId::proportional(12.0), color, w - 12.0);
+                    let h = galley.size().y + 10.0;
+                    let cell_top = view.y.position(r);
+                    let cell_bottom = view.y.end_position(r);
+                    let mut x = view.x.position(c) + 2.0;
+                    let mut y = cell_bottom + 3.0;
+                    if y + h > clip.bottom() - 4.0 && cell_top - h - 3.0 >= clip.top() + 4.0 {
+                        y = cell_top - h - 3.0;
+                    }
+                    let max_x = (clip.right() - w - 4.0).max(clip.left() + 4.0);
+                    let max_y = (clip.bottom() - h - 4.0).max(clip.top() + 4.0);
+                    x = x.clamp(clip.left() + 4.0, max_x);
+                    y = y.clamp(clip.top() + 4.0, max_y);
+                    let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
+                    if clip.intersects(rect) {
+                        painter.rect_filled(rect, 2.0, Color32::from_rgb(255, 255, 225));
+                        painter.rect_stroke(
+                            rect,
+                            2.0,
+                            Stroke::new(1.0, Color32::from_rgb(150, 150, 110)),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(rect.min + egui::vec2(6.0, 5.0), galley, color);
+                        dump.push(format!(
+                            "dv-prompt ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
+                            r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, tip
+                        ));
+                    }
                 }
             }
         }

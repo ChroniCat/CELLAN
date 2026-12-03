@@ -132,6 +132,11 @@ impl SheetApp {
             return;
         }
         let src_sheet_idx = internal.and_then(|clip| clip.live_sheet_index(&self.wb));
+        let deferred_remap = if self.is_cross_doc_clip() {
+            internal.and_then(|clip| clip.deferred.clone())
+        } else {
+            None
+        };
         let mut src_sheet_name: Option<String> = None;
         let mut xmlss_formulas = false;
         let (mut matrix, mut coords) = if let Some(clip) = internal {
@@ -178,6 +183,9 @@ impl SheetApp {
             self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
             return;
         }
+        if let Some(range) = deferred_remap {
+            self.remap_deferred_matrix_styles(&mut matrix, &range);
+        }
         if self.ps_transpose {
             let h = matrix.len();
             let w = matrix.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -220,6 +228,116 @@ impl SheetApp {
         let (sel_r1, sel_c1, sel_r2, sel_c2) = self.sel_rect();
         let sel_h = sel_r2 - sel_r1 + 1;
         let sel_w = sel_c2 - sel_c1 + 1;
+        // 整列/超大选区（>50 万格）「选择性粘贴 → 数据验证」：仅改规则不物化百万单元格矩阵
+        if self.ps_kind == 9
+            && use_internal
+            && self.clip_metadata_captured
+            && !self.ps_skip_blanks
+            && base_rows == 1
+            && base_cols > 0
+            && (!self.ps_transpose || base_cols == 1)
+            && sel_w % base_cols == 0
+            && (sel_h > 1 || sel_w > base_cols)
+            && u64::from(sel_h) * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
+        {
+            let vis_intervals = super::paste::visible_paste_row_intervals(self.wb.sheet(si_cur), sel_r1, sel_r2);
+            let total_vis_rows: u64 = vis_intervals.iter().map(|&(a, b)| u64::from(b - a + 1)).sum();
+            if total_vis_rows == 0 {
+                self.status = "所选区域内没有可粘贴的可见单元格".into();
+                return;
+            }
+            if self.rect_overlaps_any_pivot(si_cur, (sel_r1, sel_c1, sel_r2, sel_c2)) {
+                self.status = "不能粘贴覆盖数据透视表区域".into();
+                return;
+            }
+            if !self.write_preflight(&[], "选择性粘贴") || !self.can_paste_validations_for_paste(true) {
+                return;
+            }
+            let carry_dv = self.clip_dv.touches_row_intervals(
+                self.wb.sheet(si_cur),
+                sel_c1,
+                sel_w,
+                &vis_intervals,
+            );
+            if !carry_dv {
+                self.last_paste = None;
+                self.status = "所选来源和目标均不包含数据验证".into();
+                return;
+            }
+            let site = self.net.as_ref().map_or(0, |n| n.site);
+            let now = self.lock_now();
+            for &(vr1, vr2) in &vis_intervals {
+                let rect = (vr1, sel_c1, vr2, sel_c2);
+                let conflict = self
+                    .net
+                    .as_ref()
+                    .and_then(|n| n.host_lock_conflict_rect(si_cur, rect))
+                    .map(|(_, name, r, c)| (name, r, c))
+                    .or_else(|| {
+                        self.locks
+                            .conflicts_rect(si_cur, rect.0, rect.1, rect.2, rect.3, site, now)
+                            .map(|((r, c), h)| (h.name.clone(), r, c))
+                    });
+                if let Some((name, r, c)) = conflict {
+                    self.status = format!("{name} 正在编辑 {}，不能选择性粘贴数据验证", cell_name(r, c));
+                    return;
+                }
+            }
+            let room_original = self.room_paste_original(true);
+            let before_dv = self.wb.sheet(si_cur).dv.clone();
+            self.clip_dv.paste_row_intervals(
+                self.wb.sheet_mut(si_cur),
+                sel_c1,
+                base_cols,
+                sel_w,
+                &vis_intervals,
+            );
+            if let Some(original) = room_original {
+                self.submit_room_paste(original, false, false);
+                return;
+            }
+            let after_dv = self.wb.sheet(si_cur).dv.clone();
+            if before_dv != after_dv {
+                self.commit_meta_tx(
+                    "选择性粘贴数据验证",
+                    (si_cur, sel_r1, sel_c1),
+                    sheetcore::undo::MetaEdit {
+                        sheet: si_cur,
+                        dv: Some((before_dv, after_dv)),
+                        ..Default::default()
+                    },
+                    sheetcore::tx::RecalcScope::None,
+                    true,
+                    Vec::new(),
+                );
+            }
+            self.last_paste = None;
+            self.status = format!("已选择性粘贴数据验证（{total_vis_rows} 行 × {sel_w} 列）");
+            return;
+        }
+        // 超大平铺选区（>50 万格，例如多行源块选整列，或 全部/无边框 等非数据验证模式选整列）：
+        // 明确提示超限，绝不静默退化成 1×1 或 base_rows×base_cols。
+        if u64::from(sel_h) * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
+            && sel_w % base_cols == 0
+        {
+            let vis_intervals =
+                super::paste::visible_paste_row_intervals(self.wb.sheet(si_cur), sel_r1, sel_r2);
+            let total_vis_rows: u64 = vis_intervals
+                .iter()
+                .map(|&(a, b)| u64::from(b - a + 1))
+                .sum();
+            if total_vis_rows == 0 {
+                self.status = "所选区域内没有可粘贴的可见单元格".into();
+                return;
+            }
+            if (total_vis_rows > u64::from(base_rows) || sel_w > base_cols)
+                && total_vis_rows % u64::from(base_rows) == 0
+                && total_vis_rows * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
+            {
+                self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
+                return;
+            }
+        }
         let sh_ref = self.wb.sheet(si_cur);
         let sel_has_filter_hidden = !sh_ref.hidden_rows.is_empty()
             && sel_h <= sheetcore::undo::MAX_DENSE_RECT_KEYS as u32
@@ -358,7 +476,12 @@ impl SheetApp {
         let size = (rows, cols);
         let carry_cf = source_cf && self.clip_cf.touches(&sh.cf, c0, tile, size, at, self.ps_transpose, mask.as_deref());
         let carry_dv = source_dv && self.clip_dv.touches(sh, c0, tile, size, at, self.ps_transpose, mask.as_deref());
-        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations(carry_dv) { return; }
+        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations_for_paste(carry_dv || self.ps_kind == 9) { return; }
+        if self.ps_kind == 9 && !carry_dv {
+            self.last_paste = None;
+            self.status = "所选来源和目标均不包含数据验证".into();
+            return;
+        }
         let room_original = self.room_paste_original(carry_cf || carry_dv);
         let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si_cur).clone());
         // Snapshot comments before writing in case source and destination overlap.

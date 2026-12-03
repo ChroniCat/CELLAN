@@ -207,6 +207,32 @@ impl CopiedRules {
             .any(|&rect| touches_cuts(rect, cuts))
     }
 
+    pub(crate) fn touches_row_intervals(
+        &self,
+        dest: &CfSheet,
+        col: u32,
+        dst_w: u32,
+        intervals: &[(u32, u32)],
+    ) -> bool {
+        if intervals.is_empty() || dst_w == 0 {
+            return false;
+        }
+        if !self.is_empty() {
+            return true;
+        }
+        if dest.blocks.is_empty() {
+            return false;
+        }
+        let cuts: Vec<Rect> = intervals
+            .iter()
+            .map(|&(r1, r2)| (r1, col, r2, col + dst_w - 1))
+            .collect();
+        dest.blocks
+            .iter()
+            .flat_map(|b| &b.ranges)
+            .any(|&rect| touches_cuts(rect, &cuts))
+    }
+
     /// A rule with disjoint copied ranges remains one rule, including its statistics.
     pub(crate) fn paste(
         &self,
@@ -238,6 +264,53 @@ impl CopiedRules {
             target_ranges(col, size, &at)
         };
         remove_rules(sh, &cleared);
+        self.install_blocks(sh, incoming);
+    }
+
+    pub(crate) fn paste_row_intervals(
+        &self,
+        sh: &mut Sheet,
+        col: u32,
+        tile_w: u32,
+        dst_w: u32,
+        intervals: &[(u32, u32)],
+    ) {
+        if intervals.is_empty() || tile_w == 0 || dst_w == 0 {
+            return;
+        }
+        let mut incoming = Vec::new();
+        for ((ar, ac), block) in &self.blocks {
+            let mut ranges = Vec::new();
+            for &(_, b, _, d) in &block.ranges {
+                let columns = repeated(b, d, tile_w, dst_w);
+                for &(r1, r2) in intervals {
+                    for &(left, right) in &columns {
+                        ranges.push((r1, col + left, r2, col + right));
+                    }
+                }
+            }
+            ranges.sort_unstable();
+            ranges.dedup();
+            if let Some(&(r, c, _, _)) = ranges.first() {
+                let mut rules = block.rules.clone();
+                SheetApp::translate_cf_rules(
+                    &mut rules,
+                    i64::from(r) - i64::from(*ar),
+                    i64::from(c) - i64::from(*ac),
+                    &sh.name,
+                );
+                incoming.push(CfBlock { ranges, rules });
+            }
+        }
+        let cleared: Vec<Rect> = intervals
+            .iter()
+            .map(|&(r1, r2)| (r1, col, r2, col + dst_w - 1))
+            .collect();
+        remove_rules(sh, &cleared);
+        self.install_blocks(sh, incoming);
+    }
+
+    fn install_blocks(&self, sh: &mut Sheet, mut incoming: Vec<CfBlock>) {
         let dxf_map: Vec<_> = self
             .dxfs
             .iter()

@@ -4016,3 +4016,274 @@ fn room_image_redo_after_local_undo_sends_only_on_explicit_redo() {
     assert!(host.apply_undo(true),"{}",host.status);
     until(&mut host,&mut guest,|h,g|h.wb.cell_image_catalog.len()==1 && h.wb.cell_images==g.wb.cell_images);
 }
+
+#[test]
+fn room_data_validation_set_copy_paste_whole_column_fill_move_and_undo_converge() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let env = crate::test_env::TestEnv::new("room-dv-sync");
+    let ctx = eframe::egui::Context::default();
+    let (mut host, mut guest) = sort_apps(&env);
+    let rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+
+    // 1) Host sets DV on O12 -> converges on both Host and Guest.
+    host.sel = (11, 14);
+    host.sel_end = (11, 14);
+    assert!(host.replace_validation_rule((11, 14, 11, 14), Some(rule.clone())), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 11, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 2) Host copies O12 and pastes to O13:O15 -> converges on Guest.
+    host.clip_copy(false, &ctx);
+    host.sel = (12, 14);
+    host.sel_end = (14, 14);
+    host.clip_paste(false, host.clip_stamp.clone());
+    until(&mut host, &mut guest, |h, g| {
+        (12..=14).all(|r| dv::find(&h.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&rule)))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 3) Guest copies O15 and fills down via drag fill handle to O17 -> converges on Host, plus Undo/Redo.
+    guest.sel = (14, 14);
+    guest.sel_end = (14, 14);
+    guest.smart_fill_to_mode(16, true, FillMode::CopyCells, false);
+    until(&mut host, &mut guest, |h, g| {
+        (15..=16).all(|r| dv::find(&h.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&rule)))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 16, 14).is_none() && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 16, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 4) Host pastes blank O12 dropdown to O18:O1048576 (Ctrl+Shift+Down > 500k rows) in a collab room!
+    host.sel = (11, 14);
+    host.sel_end = (11, 14);
+    host.clip_copy(false, &ctx);
+    host.sel = (17, 14);
+    host.sel_end = (1_048_575, 14);
+    host.clip_paste(false, host.clip_stamp.clone());
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 1_048_575, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 5) Host drag-moves O12 to P12 -> converges on Guest and Late joiner.
+    host.sel = (11, 14);
+    host.sel_end = (11, 14);
+    assert!(host.move_selection_with_history(0, 1, true), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 11, 14).is_none()
+            && dv::find(&h.wb.sheet(0).dv, 11, 15).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    let mut late = late_join(&env, &guest, |_| {});
+    until(&mut host, &mut late, |h, l| {
+        l.joined_doc && !l.in_snapshot && l.wb.sheet(0).dv == h.wb.sheet(0).dv
+    });
+}
+
+#[test]
+fn room_data_validation_edits_keep_host_receipt_covered_and_delegated_save_clears_dirty() {
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    use std::time::{Duration, Instant};
+
+    let env = crate::test_env::TestEnv::new("room-dv-delegated-save");
+    let (mut host, mut guest) = sort_apps(&env);
+    let guest_path = guest.wb.path.clone().expect("guest path");
+    guest.shared_client_source = Some((guest.doc_uid, guest_path));
+
+    let rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+
+    // 1) Host sets DV on O12 -> Guest receives synced DV and host receipt still covers workbook.
+    host.sel = (11, 14);
+    host.sel_end = (11, 14);
+    assert!(
+        host.replace_validation_rule((11, 14, 11, 14), Some(rule.clone())),
+        "{}",
+        host.status
+    );
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 11, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    assert!(guest.wb.sheet(0).dv_dirty);
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "synced DV edit from host must stay covered by host receipt"
+    );
+
+    // 2) Guest Ctrl+Drag copies O12 to O13 -> converges on Host, still covered.
+    guest.sel = (11, 14);
+    guest.sel_end = (11, 14);
+    guest.copy_selection_by(1, 0);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 12, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    assert!(guest.host_receipt_covers_workbook());
+
+    // 3) Guest Clear All on O13 removes DV -> converges on Host, still covered.
+    guest.sel = (12, 14);
+    guest.sel_end = (12, 14);
+    guest.clear_all();
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 12, 14).is_none()
+            && dv::find(&h.wb.sheet(0).dv, 11, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    assert!(guest.host_receipt_covers_workbook());
+
+    // 4) Unsynced local DV mutation must NOT be covered by host receipt.
+    guest.wb.sheet_mut(0).dv[0].prompt_msg.push_str("local");
+    assert!(
+        !guest.host_receipt_covers_workbook(),
+        "unsynced local DV mutation must invalidate host receipt coverage"
+    );
+    guest.wb.sheet_mut(0).dv = host.wb.sheet(0).dv.clone();
+    assert!(guest.host_receipt_covers_workbook());
+
+    // 5) Delegated save from Guest asks Host to save and clears Guest dirty + dv_dirty on receipt.
+    assert!(guest.wb.dirty);
+    guest.save(false);
+    assert!(
+        guest.delegated_save_pending.is_some(),
+        "delegated save should be pending, status={}",
+        guest.status
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.wb.dirty
+        || guest.wb.dirty
+        || guest.wb.sheet(0).dv_dirty
+        || guest.delegated_save_pending.is_some()
+    {
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        assert!(
+            Instant::now() < deadline,
+            "delegated save did not complete: host_dirty={} guest_dirty={} dv_dirty={} pending={} status={}",
+            host.wb.dirty,
+            guest.wb.dirty,
+            guest.wb.sheet(0).dv_dirty,
+            guest.delegated_save_pending.is_some(),
+            guest.status
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(guest.status, "原文件已同步保存");
+    let saved = sheetcore::xlsx::load(host.wb.path.as_deref().unwrap()).unwrap();
+    assert_eq!(saved.sheet(0).dv, host.wb.sheet(0).dv);
+
+    // 6) Late joiner adopting overlay with DV also records synced_validations.
+    let mut late = late_join(&env, &guest, |_| {});
+    until(&mut host, &mut late, |h, l| {
+        l.joined_doc && !l.in_snapshot && l.wb.sheet(0).dv == h.wb.sheet(0).dv
+    });
+    assert!(late.validations_synced(late.wb.sheet(0)));
+    host.sel = (5, 0);
+    host.sel_end = host.sel;
+    host.begin_edit(Some("99".into()));
+    assert!(host.commit_edit(None), "{}", host.status);
+    until(&mut host, &mut late, |_, l| {
+        l.wb.sheet(0).value(5, 0) == sheetcore::Value::Number(99.0)
+    });
+    assert!(late.wb.dirty);
+    assert!(
+        late.host_receipt_covers_workbook(),
+        "late joiner with overlay-applied DV must remain covered by host receipt after shared edits"
+    );
+}
+
+#[test]
+fn room_clear_all_whole_column_with_col_style_and_dv_converges_and_undoes() {
+    use sheetcore::{
+        Cell, Value,
+        dv::{self, DataValidation, DvKind},
+    };
+    let env = crate::test_env::TestEnv::new("room-clear-all-col-style-dv");
+    let baseline = |wb: &mut sheetcore::Workbook| {
+        let _bold = wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let col_sid = wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([255, 242, 204]),
+            ..Default::default()
+        });
+        let sh = wb.sheet_mut(0);
+        sh.col_styles.insert(14, col_sid);
+        sh.set(
+            4,
+            14,
+            Cell {
+                value: Value::Text("待清除".into()),
+                formula: None,
+            },
+        );
+    };
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
+    assert!(!guest.wb.sheet(0).col_styles_dirty);
+    let rule = DataValidation {
+        ranges: vec![(0, 14, sheetcore::sync::MAX_ROWS - 1, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+    assert!(
+        host.replace_validation_rule((0, 14, sheetcore::sync::MAX_ROWS - 1, 14), Some(rule.clone())),
+        "{}",
+        host.status
+    );
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 4, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // Guest clears whole column O:O which has both col_styles and DV -> must not abort ConditionalPastePatch!
+    guest.sel = (0, 14);
+    guest.sel_end = (sheetcore::sync::MAX_ROWS - 1, 14);
+    guest.clear_all();
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 4, 14).is_none()
+            && dv::find(&h.wb.sheet(0).dv, sheetcore::sync::MAX_ROWS - 1, 14).is_none()
+            && h.wb.sheet(0).value(4, 14) == Value::Empty
+            && h.wb.sheet(0).style_of(4, 14) == 0
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+            && g.wb.sheet(0).value(4, 14) == Value::Empty
+            && g.wb.sheet(0).style_of(4, 14) == 0
+    });
+    assert!(guest.host_receipt_covers_workbook());
+
+    // Undo / Redo on Guest converge on both peers.
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 4, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).value(4, 14) == Value::Text("待清除".into())
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+            && g.wb.sheet(0).value(4, 14) == Value::Text("待清除".into())
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 4, 14).is_none()
+            && h.wb.sheet(0).value(4, 14) == Value::Empty
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+}

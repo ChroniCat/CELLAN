@@ -178,6 +178,303 @@ mod tests {
         sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
         assert!(sheetcore::xlsx::load(&path).unwrap().sheet(0).dv.is_empty());
     }
+
+    #[test]
+    fn clear_all_clears_dv_with_undo_while_delete_and_clear_formats_preserve_dv() {
+        let _env = crate::test_env::TestEnv::new("clear-all-dv");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let bold = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let rule = dv::DataValidation {
+            ranges: vec![(0, 0, 2, 0)],
+            kind: dv::DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        };
+        app.wb.sheets[0].set(0, 0, text("甲"));
+        app.wb.sheets[0].set_style(0, 0, bold);
+        app.replace_validation_rule((0, 0, 2, 0), Some(rule.clone()));
+
+        // Delete (Clear Contents) preserves DV
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clear_values();
+        assert!(app.wb.sheet(0).get(0, 0).is_none());
+        assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_some());
+
+        // Clear Formats preserves DV
+        app.clear_formats();
+        assert_eq!(app.wb.sheet(0).style_of(0, 0), 0);
+        assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_some());
+
+        // Clear All removes DV on A1 while keeping A2:A3 intact, and Undo/Redo restores/removes it
+        app.clear_all();
+        assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_none());
+        assert!(dv::find(&app.wb.sheet(0).dv, 1, 0).is_some());
+        app.do_undo(false);
+        assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_some());
+        app.do_undo(true);
+        assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_none());
+
+        // Large CoW batch Clear All (whole column A:A) also clears DV and undoes cleanly
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
+        app.clear_all();
+        assert!(app.wb.sheet(0).dv.is_empty());
+        app.do_undo(false);
+        assert!(dv::find(&app.wb.sheet(0).dv, 1, 0).is_some());
+    }
+
+    #[test]
+    fn ctrl_drag_copy_transfers_blank_cell_style_and_dv_with_undo() {
+        let _env = crate::test_env::TestEnv::new("ctrl-drag-copy-dv");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let fill = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([255, 242, 204]),
+            ..Default::default()
+        });
+        let rule = dv::DataValidation {
+            ranges: vec![(11, 14, 11, 14)],
+            kind: dv::DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        };
+        app.wb.sheets[0].set_style(11, 14, fill);
+        app.replace_validation_rule((11, 14, 11, 14), Some(rule.clone()));
+
+        app.sel = (11, 14);
+        app.sel_end = (11, 14);
+        app.copy_selection_by(2, 1); // O12 -> P14
+        assert_eq!(app.wb.sheet(0).style_of(13, 15), fill);
+        assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_some_and(|d| d.same_rule(&rule)));
+        assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_some_and(|d| d.same_rule(&rule)));
+
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).style_of(13, 15), 0);
+        assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_none());
+        assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_some());
+    }
+
+    #[test]
+    fn fill_cmd_cow_clears_existing_cells_on_blank_source_and_single_col_right_and_hidden_fill_down() {
+        let _env = crate::test_env::TestEnv::new("fill-cmd-edge-fixes");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let bold = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let rule = dv::DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: dv::DvKind::List,
+            f1: r#""A,B""#.into(),
+            ..Default::default()
+        };
+        // A1 is blank default-styled with DV; A2 has old text & bold style.
+        // >20k Ctrl+D on A1:A25000 must clear A2's text & style AND copy A1's DV!
+        app.wb.sheets[0].set(1, 0, text("stale"));
+        app.wb.sheets[0].set_style(1, 0, bold);
+        app.replace_validation_rule((0, 0, 0, 0), Some(rule.clone()));
+        app.sel = (0, 0);
+        app.sel_end = (25_000, 0);
+        app.fill_cmd(true);
+        assert!(app.wb.sheet(0).get(1, 0).is_none(), "CoW Ctrl+D from blank source must clear stale value");
+        assert_eq!(app.wb.sheet(0).style_of(1, 0), 0, "CoW Ctrl+D from default style must clear stale style");
+        assert!(dv::find(&app.wb.sheet(0).dv, 25_000, 0).is_some_and(|d| d.same_rule(&rule)));
+
+        // Single-col whole-column Ctrl+R on B:B copies A's value & DV via CoW batch without stalling.
+        app.wb.sheets[0].set(5, 0, text("fromA"));
+        app.wb.sheets[0].set(6, 1, text("oldB"));
+        app.sel = (0, 1);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 1);
+        app.fill_cmd(false);
+        assert_eq!(app.wb.sheet(0).value(5, 1), Value::Text("fromA".into()));
+        assert!(app.wb.sheet(0).get(6, 1).is_none());
+        assert!(dv::find(&app.wb.sheet(0).dv, 25_000, 1).is_some_and(|d| d.same_rule(&rule)));
+
+        // fill_down skips hidden rows.
+        app.wb.sheets[0].set(10, 3, text("top"));
+        app.wb.sheets[0].set(11, 3, text("hidden_keep"));
+        app.wb.sheets[0].set(12, 3, text("vis_overwrite"));
+        app.wb.sheets[0].hidden_rows.insert(11);
+        app.sel = (10, 3);
+        app.sel_end = (12, 3);
+        app.fill_down();
+        assert_eq!(app.wb.sheet(0).value(11, 3), Value::Text("hidden_keep".into()));
+        assert_eq!(app.wb.sheet(0).value(12, 3), Value::Text("top".into()));
+
+        // fill_down_limit ignores stored blank cells.
+        app.wb.sheets[0].set(20, 5, text("anchor"));
+        app.wb.sheets[0].set(21, 4, text("row22"));
+        app.wb.sheets[0].set(22, 4, Cell::default()); // stored blank cell
+        app.wb.sheets[0].set(23, 4, text("row24_after_gap"));
+        app.sel = (20, 5);
+        app.sel_end = (20, 5);
+        assert_eq!(app.fill_down_limit(5, 5), 21);
+    }
+
+    #[test]
+    fn dv_dialog_open_smart_lookup_literal_list_quoting_and_xls_error_message() {
+        let _env = crate::test_env::TestEnv::new("dv-dialog-ux");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let rule = dv::DataValidation {
+            ranges: vec![(12, 14, 17, 14)],
+            kind: dv::DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        };
+        app.replace_validation_rule((12, 14, 17, 14), Some(rule));
+
+        // Selecting O12:O18 where O12 has no DV but O13:O18 has DV must pre-populate and flag extend_notice!
+        app.sel = (11, 14);
+        app.sel_end = (17, 14);
+        app.open_dv_dialog();
+        let draft = app.dv_edit.as_ref().expect("draft opened");
+        assert_eq!(draft.kind, dv::DvKind::List);
+        assert_eq!(draft.f1, "普通常规,普通常规1", "outer quotes should be stripped for clean editing");
+        assert!(app.dv_edit_meta.extend_notice);
+        assert!(!app.dv_edit_meta.has_other_same);
+
+        // Selecting O13 inside O13:O18 flags has_other_same (for apply-to-all-same checkbox).
+        app.sel = (12, 14);
+        app.sel_end = (12, 14);
+        app.open_dv_dialog();
+        assert!(!app.dv_edit_meta.extend_notice);
+        assert!(app.dv_edit_meta.has_other_same);
+
+        // Literal lists with parentheses / colons / exclamation marks get quoted properly; refs stay unquoted.
+        assert_eq!(
+            app.normalize_dv_list_source("普通常规(A),普通常规(B)"),
+            r#""普通常规(A),普通常规(B)""#
+        );
+        assert_eq!(
+            app.normalize_dv_list_source("选项1:正常,选项2:异常"),
+            r#""选项1:正常,选项2:异常""#
+        );
+        assert_eq!(app.normalize_dv_list_source("$K$12:$K$18"), "$K$12:$K$18");
+        assert_eq!(app.normalize_dv_list_source("Sheet1!$K$12:$K$18"), "Sheet1!$K$12:$K$18");
+        assert_eq!(app.normalize_dv_list_source("=$K$12:$K$18"), "=$K$12:$K$18");
+
+        // Multi-area replace_validation_rules applies cleanly and clears last_fill.
+        app.replace_validation_rules(&[(0, 0, 0, 0), (2, 2, 2, 2)], Some(dv::DataValidation {
+            kind: dv::DvKind::List,
+            f1: r#""X,Y""#.into(),
+            ..Default::default()
+        }));
+        assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_some());
+        assert!(dv::find(&app.wb.sheet(0).dv, 2, 2).is_some());
+        assert!(app.last_fill.is_none());
+
+        // Sheet switch clears dv_open.
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        app.dv_open = Some((0, 0));
+        assert!(app.switch_sheet_view(1));
+        assert!(app.dv_open.is_none());
+
+        // Restricted-compat .xls save message clarifies DV edits.
+        app.wb.sheet_mut(0).dv_dirty = true;
+        let msg = SheetApp::format_save_error_detail(
+            &app.wb,
+            "原包写回只接受已有单元格的数值、布尔值或文本".into(),
+        );
+        assert!(msg.contains("数据验证"));
+        assert!(msg.contains(".xlsx"));
+    }
+
+    #[test]
+    fn dv_dialog_apply_to_same_preserves_intact_rect_and_relative_anchor() {
+        let _env = crate::test_env::TestEnv::new("dv-apply-to-same-anchor");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let orig = dv::DataValidation {
+            ranges: vec![(11, 14, 17, 14)],
+            kind: dv::DvKind::Custom,
+            f1: "=A12>0".into(),
+            ..Default::default()
+        };
+        assert!(app.replace_validation_rule((11, 14, 17, 14), Some(orig)));
+
+        // Selecting interior cell O15 (14, 14) with apply_to_same must keep O12:O18 unfragmented.
+        app.sel = (14, 14);
+        app.sel_end = (14, 14);
+        app.open_dv_dialog();
+        assert!(app.dv_edit_meta.has_other_same);
+        app.dv_edit_meta.apply_to_same = true;
+        let meta = std::mem::take(&mut app.dv_edit_meta);
+        let mut draft = app.dv_edit.take().unwrap();
+        draft.f1 = "=A12>=10".into();
+        let target_rects = app.resolve_dv_dialog_target_rects(&meta, &draft.ranges);
+        assert!(app.replace_validation_rules(&target_rects, Some(draft)));
+        assert_eq!(app.wb.sheet(0).dv.len(), 1);
+        assert_eq!(app.wb.sheet(0).dv[0].ranges, vec![(11, 14, 17, 14)]);
+        assert_eq!(dv::range_anchor(&app.wb.sheet(0).dv[0], 14, 14), (11, 14));
+
+        // Partial overlap O11:O15 with apply_to_same keeps O12:O18 intact and appends only O11.
+        app.sel = (10, 14);
+        app.sel_end = (14, 14);
+        app.open_dv_dialog();
+        assert!(app.dv_edit_meta.extend_notice);
+        assert!(app.dv_edit_meta.has_other_same);
+        app.dv_edit_meta.apply_to_same = true;
+        let meta2 = std::mem::take(&mut app.dv_edit_meta);
+        let draft2 = app.dv_edit.take().unwrap();
+        let target_rects2 = app.resolve_dv_dialog_target_rects(&meta2, &draft2.ranges);
+        assert!(app.replace_validation_rules(&target_rects2, Some(draft2)));
+        assert_eq!(app.wb.sheet(0).dv.len(), 1);
+        assert_eq!(
+            app.wb.sheet(0).dv[0].ranges,
+            vec![(11, 14, 17, 14), (10, 14, 10, 14)]
+        );
+        assert_eq!(dv::range_anchor(&app.wb.sheet(0).dv[0], 14, 14), (11, 14));
+    }
+
+    #[test]
+    fn open_dv_dialog_closes_dropdown_and_preserves_quotes_for_ref_like_literals() {
+        let _env = crate::test_env::TestEnv::new("dv-open-ref-like-literal");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.names.push(("Choices".into(), None, "Sheet1!$K$1:$K$3".into()));
+
+        let mk_list = |f1: &str| dv::DataValidation {
+            kind: dv::DvKind::List,
+            f1: f1.into(),
+            ..Default::default()
+        };
+        assert!(app.replace_validation_rule((0, 0, 0, 0), Some(mk_list(r#""A1""#))));
+        assert!(app.replace_validation_rule((0, 1, 0, 1), Some(mk_list(r#""Choices""#))));
+        assert!(app.replace_validation_rule((0, 2, 0, 2), Some(mk_list(r#""普通常规,普通常规1""#))));
+
+        // Literal "A1" resembles a cell ref -> keep outer quotes and close active dv_open popup.
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.dv_open = Some((0, 0));
+        app.open_dv_dialog();
+        assert!(app.dv_open.is_none(), "opening DV dialog must close open dropdown");
+        let f1_a1 = app.dv_edit.as_ref().unwrap().f1.clone();
+        assert_eq!(f1_a1, r#""A1""#);
+        assert_eq!(app.normalize_dv_list_source(&f1_a1), r#""A1""#);
+
+        // Literal "Choices" resembles a defined name -> keep outer quotes.
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.open_dv_dialog();
+        let f1_name = app.dv_edit.as_ref().unwrap().f1.clone();
+        assert_eq!(f1_name, r#""Choices""#);
+        assert_eq!(app.normalize_dv_list_source(&f1_name), r#""Choices""#);
+
+        // Normal literal list strips outer quotes cleanly and round-trips identically on OK.
+        app.sel = (0, 2);
+        app.sel_end = (0, 2);
+        app.open_dv_dialog();
+        let f1_plain = app.dv_edit.as_ref().unwrap().f1.clone();
+        assert_eq!(f1_plain, "普通常规,普通常规1");
+        assert_eq!(app.normalize_dv_list_source(&f1_plain), r#""普通常规,普通常规1""#);
+    }
 }
 
 fn find_invalid(wb: &Workbook, si: usize, cancel: &AtomicBool) -> Option<Circles> {
@@ -247,10 +544,51 @@ pub(crate) fn subtract_rect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) ->
     out
 }
 
+pub(crate) fn ranges_cover_rects(
+    cover: &[(u32, u32, u32, u32)],
+    targets: &[(u32, u32, u32, u32)],
+) -> bool {
+    for &target in targets {
+        let mut remaining = vec![target];
+        for &rect in cover {
+            remaining = remaining
+                .into_iter()
+                .flat_map(|piece| subtract_rect(piece, rect))
+                .collect();
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        if !remaining.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+fn disjoint_rects(rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+    let mut out = Vec::with_capacity(rects.len());
+    for &(r1, c1, r2, c2) in rects {
+        let rect = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        let mut pieces = vec![rect];
+        for &existing in &out {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|piece| subtract_rect(piece, existing))
+                .collect();
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        out.extend(pieces);
+    }
+    out
+}
+
 impl SheetApp {
     pub(super) fn replace_validation_rule(&mut self, rect: (u32, u32, u32, u32),
                                           rule: Option<dv::DataValidation>) -> bool {
-        self.replace_validation_rule_labeled(rect, rule, "设置数据验证")
+        self.replace_validation_rules_labeled(&[rect], rule, "设置数据验证")
     }
 
     pub(crate) fn replace_validation_rule_labeled(
@@ -259,44 +597,58 @@ impl SheetApp {
         rule: Option<dv::DataValidation>,
         set_label: &str,
     ) -> bool {
-        if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
-            self.status = "工作表受保护，无法更改数据验证".into();
+        self.replace_validation_rules_labeled(&[rect], rule, set_label)
+    }
+
+    pub(super) fn replace_validation_rules(&mut self, rects: &[(u32, u32, u32, u32)],
+                                           rule: Option<dv::DataValidation>) -> bool {
+        self.replace_validation_rules_labeled(rects, rule, "设置数据验证")
+    }
+
+    fn replace_validation_rules_labeled(
+        &mut self,
+        rects: &[(u32, u32, u32, u32)],
+        rule: Option<dv::DataValidation>,
+        set_label: &str,
+    ) -> bool {
+        let clean_rects = disjoint_rects(rects);
+        if clean_rects.is_empty() {
             return false;
         }
-        if self.block_unsynced_guest_edit("数据验证") {
+        if !self.can_paste_validations(true) {
             return false;
         }
+        let room_original = self.room_paste_original(true);
         let si = self.sheet_idx;
         let before_dv = self.wb.sheet(si).dv.clone();
         let sheet = self.wb.sheet_mut(si);
-        let mut changed = false;
-        for d in &mut sheet.dv {
-            let mut next = Vec::with_capacity(d.ranges.len());
-            for &r in &d.ranges {
-                let carved = subtract_rect(r, rect);
-                if carved.len() != 1 || carved[0] != r {
-                    changed = true;
-                }
-                next.extend(carved);
-            }
-            d.ranges = next;
+        for &rect in &clean_rects {
+            crate::clipboard::CopiedValidations::remove_from_source(sheet, rect, None, None);
         }
-        sheet.dv.retain(|d| !d.ranges.is_empty());
+        let carved_any = before_dv != sheet.dv;
         let label = if let Some(mut rule) = rule {
-            rule.ranges = vec![rect];
+            rule.ranges = clean_rects.clone();
             sheet.dv.push(rule);
-            changed = true;
             set_label
-        } else if !changed {
+        } else if !carved_any {
             return false;
         } else {
             "清除数据验证"
         };
         sheet.dv_dirty = true;
+        if let Some(original) = room_original {
+            let submitted = self.submit_room_paste(original, false, false);
+            if submitted {
+                self.last_fill = None;
+            }
+            return submitted;
+        }
         let after_dv = sheet.dv.clone();
+        self.last_fill = None;
+        self.invalid_gen = u64::MAX;
         self.commit_meta_tx(
             label,
-            (si, rect.0, rect.1),
+            (si, clean_rects[0].0, clean_rects[0].1),
             sheetcore::undo::MetaEdit {
                 sheet: si,
                 dv: Some((before_dv, after_dv)),
@@ -310,41 +662,34 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_validation_rects(&mut self, rects: &[(u32, u32, u32, u32)]) -> bool {
-        if rects.is_empty() {
+        let clean_rects = disjoint_rects(rects);
+        if clean_rects.is_empty() {
             return false;
         }
-        if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
-            self.status = "工作表受保护，无法更改数据验证".into();
+        if !self.can_paste_validations(true) {
             return false;
         }
-        if self.block_unsynced_guest_edit("清除数据验证") {
-            return false;
-        }
+        let room_original = self.room_paste_original(true);
         let si = self.sheet_idx;
         let before_dv = self.wb.sheet(si).dv.clone();
         let sheet = self.wb.sheet_mut(si);
-        let mut changed = false;
-        for d in &mut sheet.dv {
-            let mut current = std::mem::take(&mut d.ranges);
-            for &rect in rects {
-                let mut next = Vec::with_capacity(current.len());
-                for r in current {
-                    let carved = subtract_rect(r, rect);
-                    if carved.len() != 1 || carved[0] != r {
-                        changed = true;
-                    }
-                    next.extend(carved);
-                }
-                current = next;
-            }
-            d.ranges = current;
+        for &rect in &clean_rects {
+            crate::clipboard::CopiedValidations::remove_from_source(sheet, rect, None, None);
         }
-        if !changed {
+        if before_dv == sheet.dv {
             return false;
         }
-        sheet.dv.retain(|d| !d.ranges.is_empty());
         sheet.dv_dirty = true;
+        if let Some(original) = room_original {
+            let submitted = self.submit_room_paste(original, false, false);
+            if submitted {
+                self.last_fill = None;
+            }
+            return submitted;
+        }
         let after_dv = sheet.dv.clone();
+        self.last_fill = None;
+        self.invalid_gen = u64::MAX;
         let focus = (si, self.sel.0, self.sel.1);
         self.commit_meta_tx(
             "清除数据验证",
