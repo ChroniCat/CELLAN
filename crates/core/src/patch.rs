@@ -1309,6 +1309,7 @@ pub fn auto_filter_xml_with_dxfs(
         .keys()
         .chain(f.date_groups.keys())
         .chain(f.color_filters.keys())
+        .chain(f.multi_color_filters.keys())
         .chain(f.top_filters.keys())
         .chain(f.dynamic_filters.keys())
     {
@@ -1338,7 +1339,11 @@ pub fn auto_filter_xml_with_dxfs(
             ));
             continue;
         }
-        if let Some(cf) = f.color_filters.get(&col) {
+        if let Some(cf) = f
+            .color_filters
+            .get(&col)
+            .or_else(|| f.multi_color_filters.get(&col).and_then(|v| v.first()))
+        {
             match cf {
                 crate::sort_filter::ColorFilter::Fill(None) => {
                     out.push_str(&format!(

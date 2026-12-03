@@ -1127,6 +1127,13 @@ impl Sheet {
                             .collect();
                         self.filter_dirty = true;
                     }
+                    if !f.multi_color_filters.is_empty() {
+                        f.multi_color_filters = std::mem::take(&mut f.multi_color_filters)
+                            .into_iter()
+                            .map(|(c, v)| (perm(c), v))
+                            .collect();
+                        self.filter_dirty = true;
+                    }
                     if !f.top_filters.is_empty() {
                         f.top_filters = std::mem::take(&mut f.top_filters)
                             .into_iter()
@@ -1745,6 +1752,13 @@ impl Sheet {
             }
             if !f.color_filters.is_empty() {
                 f.color_filters = std::mem::take(&mut f.color_filters)
+                    .into_iter()
+                    .filter_map(|(c, v)| Some((shift.map_bounded(c)?, v)))
+                    .collect();
+                self.filter_dirty = true;
+            }
+            if !f.multi_color_filters.is_empty() {
+                f.multi_color_filters = std::mem::take(&mut f.multi_color_filters)
                     .into_iter()
                     .filter_map(|(c, v)| Some((shift.map_bounded(c)?, v)))
                     .collect();

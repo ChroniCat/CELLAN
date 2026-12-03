@@ -25,6 +25,7 @@ fn autofilter(range: (u32, u32, u32, u32)) -> Filter {
         criteria: Default::default(),
         date_groups: Default::default(),
         color_filters: Default::default(),
+        multi_color_filters: Default::default(),
         top_filters: Default::default(),
         dynamic_filters: Default::default(),
     }
