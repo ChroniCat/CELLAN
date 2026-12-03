@@ -1,5 +1,239 @@
 use super::*;
 
+pub(super) const OUTLINE_TRACK: f32 = 16.0;
+pub(super) const OUTLINE_PAD: f32 = 4.0;
+const OUTLINE_BTN: f32 = 11.0;
+const OUTLINE_TICK: f32 = 5.0;
+const OUTLINE_DOT_R: f32 = 1.8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct OutlineMetrics {
+    pub(super) col_levels: u8,
+    pub(super) row_levels: u8,
+    pub(super) col_gutter_h: f32,
+    pub(super) row_gutter_w: f32,
+}
+
+impl OutlineMetrics {
+    pub(super) fn from_sheet(show_headings: bool, symbols_on: bool, outline: &OutlineGroups) -> Self {
+        if !show_headings || !symbols_on {
+            return Self::default();
+        }
+        let col_levels = outline.max_col_level();
+        let row_levels = outline.max_row_level();
+        let col_gutter_h = if col_levels > 0 {
+            (col_levels as f32 + 1.0) * OUTLINE_TRACK + OUTLINE_PAD
+        } else {
+            0.0
+        };
+        let row_gutter_w = if row_levels > 0 {
+            (row_levels as f32 + 1.0) * OUTLINE_TRACK + OUTLINE_PAD
+        } else {
+            0.0
+        };
+        Self {
+            col_levels,
+            row_levels,
+            col_gutter_h,
+            row_gutter_w,
+        }
+    }
+
+    #[inline]
+    pub(super) fn col_track_y(&self, origin_y: f32, track: u8) -> f32 {
+        origin_y + OUTLINE_PAD * 0.5 + (track as f32 - 0.5) * OUTLINE_TRACK
+    }
+
+    #[inline]
+    pub(super) fn row_track_x(&self, origin_x: f32, track: u8) -> f32 {
+        origin_x + OUTLINE_PAD * 0.5 + (track as f32 - 0.5) * OUTLINE_TRACK
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutlineGroupSpan {
+    /// Clamped `[lo, hi]` coordinates of the bracket line along the group's axis (x for cols, y for rows).
+    line: Option<(f32, f32)>,
+    /// Coordinate of the perpendicular start/end cap tick along the axis, if visible in this pane.
+    cap_pos: Option<f32>,
+    /// Center coordinate of the `[-]`/`[+]` button along the axis, if visible in this pane.
+    btn_center: Option<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_outline_group_span(
+    gs: u32,
+    ge: u32,
+    summary_after: bool,
+    axis_max: u32,
+    all_hidden: bool,
+    pane_min_idx: u32,
+    pane_max_idx: u32,
+    clip_lo: f32,
+    clip_hi: f32,
+    pos_of: impl Fn(u32) -> f32,
+    size_of: impl Fn(u32) -> f32,
+) -> OutlineGroupSpan {
+    if clip_hi <= clip_lo {
+        return OutlineGroupSpan {
+            line: None,
+            cap_pos: None,
+            btn_center: None,
+        };
+    }
+    let sum_idx = if summary_after {
+        ge.saturating_add(1).min(axis_max)
+    } else {
+        gs.saturating_sub(1)
+    };
+    let sum_in_pane = sum_idx >= pane_min_idx && sum_idx <= pane_max_idx;
+    let sum_size = size_of(sum_idx);
+    let sum_pos = pos_of(sum_idx);
+    let btn_center = (sum_in_pane && sum_size > 0.0)
+        .then_some(sum_pos + sum_size * 0.5)
+        .filter(|&c| c + OUTLINE_BTN * 0.5 >= clip_lo && c - OUTLINE_BTN * 0.5 <= clip_hi);
+
+    if all_hidden {
+        return OutlineGroupSpan {
+            line: None,
+            cap_pos: None,
+            btn_center,
+        };
+    }
+
+    if ge < pane_min_idx || gs > pane_max_idx {
+        // Group detail is in another pane (e.g. frozen), but its summary button sits in this pane.
+        let line = if summary_after && sum_in_pane && ge < pane_min_idx && sum_size > 0.0 {
+            let end_p = (sum_pos + sum_size * 0.5 - OUTLINE_BTN * 0.5).min(clip_hi);
+            (end_p > clip_lo).then_some((clip_lo, end_p))
+        } else if !summary_after && sum_in_pane && gs > pane_max_idx && sum_size > 0.0 {
+            let start_p = (sum_pos + sum_size * 0.5 + OUTLINE_BTN * 0.5).max(clip_lo);
+            (clip_hi > start_p).then_some((start_p, clip_hi))
+        } else {
+            None
+        };
+        return OutlineGroupSpan {
+            line,
+            cap_pos: None,
+            btn_center,
+        };
+    }
+
+    let vis_gs = gs.max(pane_min_idx);
+    let vis_ge = ge.min(pane_max_idx);
+    let raw_lo = pos_of(vis_gs);
+    let raw_hi = pos_of(vis_ge) + size_of(vis_ge);
+    let inset = 4.0_f32.min((raw_hi - raw_lo).max(0.0) * 0.25);
+
+    if summary_after {
+        let has_start = gs >= pane_min_idx && gs <= pane_max_idx;
+        let start_p = if has_start { raw_lo + inset } else { clip_lo };
+        let cap_pos = (has_start && start_p >= clip_lo && start_p <= clip_hi).then_some(start_p);
+        let end_p = if sum_in_pane && sum_size > 0.0 {
+            sum_pos + sum_size * 0.5 - OUTLINE_BTN * 0.5
+        } else if sum_idx > pane_max_idx {
+            clip_hi
+        } else {
+            raw_hi - inset
+        };
+        let lo = start_p.max(clip_lo);
+        let hi = end_p.min(clip_hi);
+        OutlineGroupSpan {
+            line: (hi > lo).then_some((lo, hi)),
+            cap_pos,
+            btn_center,
+        }
+    } else {
+        let has_end = ge >= pane_min_idx && ge <= pane_max_idx;
+        let end_p = if has_end { raw_hi - inset } else { clip_hi };
+        let cap_pos = (has_end && end_p >= clip_lo && end_p <= clip_hi).then_some(end_p);
+        let start_p = if sum_in_pane && sum_size > 0.0 {
+            sum_pos + sum_size * 0.5 + OUTLINE_BTN * 0.5
+        } else if sum_idx < pane_min_idx {
+            clip_lo
+        } else {
+            raw_lo + inset
+        };
+        let lo = start_p.max(clip_lo);
+        let hi = end_p.min(clip_hi);
+        OutlineGroupSpan {
+            line: (hi > lo).then_some((lo, hi)),
+            cap_pos,
+            btn_center,
+        }
+    }
+}
+
+fn format_outline_group_tooltip(is_cols: bool, gs: u32, ge: u32, glv: u8, all_hidden: bool) -> String {
+    let count = ge - gs + 1;
+    let action = if all_hidden { "点击展开" } else { "点击收起" };
+    if is_cols {
+        let range = if gs == ge {
+            col_label(gs)
+        } else {
+            format!("{}–{}", col_label(gs), col_label(ge))
+        };
+        format!("列组合 {range}（共 {count} 列，第 {glv} 级）· {action}")
+    } else {
+        let range = if gs == ge {
+            format!("第 {} 行", gs + 1)
+        } else {
+            format!("第 {}–{} 行", gs + 1, ge + 1)
+        };
+        format!("行组合 {range}（共 {count} 行，第 {glv} 级）· {action}")
+    }
+}
+
+fn format_outline_level_tooltip(is_cols: bool, k: u8, max_lv: u8) -> String {
+    let axis = if is_cols { "列" } else { "行" };
+    if k == 1 {
+        format!("{axis}分级：第 1 级（收起全部明细）")
+    } else if k > max_lv {
+        format!("{axis}分级：第 {k} 级（展开全部明细）")
+    } else {
+        format!("{axis}分级：展开到第 {k} 级")
+    }
+}
+
+fn snap_px(v: f32, ppp: f32) -> f32 {
+    (v * ppp).round() / ppp
+}
+
+fn paint_outline_toggle_btn(
+    painter: &egui::Painter,
+    rect: Rect,
+    collapsed: bool,
+    hovered: bool,
+    pal: &theme::ThemePalette,
+    pixel: f32,
+) {
+    let fill = if collapsed {
+        if hovered { pal.accent_tint } else { pal.accent_tint.lerp_to_gamma(pal.grid_bg, 0.35) }
+    } else if hovered {
+        pal.hover
+    } else {
+        pal.grid_bg
+    };
+    let border = if hovered || collapsed {
+        pal.accent
+    } else {
+        pal.header_text.lerp_to_gamma(pal.text, 0.2)
+    };
+    let glyph = if hovered || collapsed {
+        if pal.theme == theme::AppTheme::HighContrast { pal.text } else { pal.accent }
+    } else {
+        pal.text.lerp_to_gamma(pal.header_text, 0.25)
+    };
+    painter.rect_filled(rect, 1.5, fill);
+    painter.rect_stroke(rect, 1.5, Stroke::new(pixel.max(1.0), border), egui::StrokeKind::Inside);
+    let c = rect.center();
+    let arm = 2.8;
+    painter.line_segment([egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)], Stroke::new(1.3_f32, glyph));
+    if collapsed {
+        painter.line_segment([egui::pos2(c.x, c.y - arm), egui::pos2(c.x, c.y + arm)], Stroke::new(1.3_f32, glyph));
+    }
+}
+
 pub(super) struct GridLines<'a> {
     pub(super) painter: &'a egui::Painter,
     pub(super) pixel: f32,
@@ -307,6 +541,221 @@ mod tests {
         });
         app.toggle_outline_group(true, 1, 2);
         assert!(!app.wb.sheet(0).hidden_rows_user.contains(&1));
+    }
+
+    #[test]
+    fn outline_metrics_and_span_geometry_cover_right_left_nested_frozen_and_collapsed() {
+        let mut sh = sheetcore::model::Sheet::new("Outline");
+        let empty = OutlineGroups::from_sheet(&sh);
+        assert_eq!(OutlineMetrics::from_sheet(true, true, &empty), OutlineMetrics::default());
+
+        // 组合列 I..=L（8..=11，汇总列默认在右侧 M=12）
+        for c in 8..=11 {
+            sh.col_levels.insert(c, 1);
+        }
+        let one_lv = OutlineGroups::from_sheet(&sh);
+        let m1 = OutlineMetrics::from_sheet(true, true, &one_lv);
+        assert_eq!(m1.col_levels, 1);
+        assert_eq!(m1.row_levels, 0);
+        assert!((m1.col_gutter_h - (2.0 * OUTLINE_TRACK + OUTLINE_PAD)).abs() < 0.01);
+        assert_eq!(m1.row_gutter_w, 0.0);
+        // 关闭分级符号或隐藏标题时，大纲区自动归零
+        assert_eq!(OutlineMetrics::from_sheet(true, false, &one_lv), OutlineMetrics::default());
+        assert_eq!(OutlineMetrics::from_sheet(false, true, &one_lv), OutlineMetrics::default());
+
+        let cols = sheetcore::layout::Axis::new(72.0);
+        let origin_x = 29.0;
+        let pos_of = |c: u32| origin_x + cols.pos(c);
+        let size_of = |c: u32| cols.size(c);
+
+        // 1) 右侧汇总列（默认）：括号从 I 左侧 +4px 连到 M 按钮左沿，按钮居中于 M
+        let right_span = compute_outline_group_span(
+            8, 11, true, 16_383, false, 0, 16_383, origin_x, 1200.0, pos_of, size_of,
+        );
+        let expected_m_center = origin_x + 12.0 * 72.0 + 36.0;
+        assert_eq!(right_span.cap_pos, Some(origin_x + 8.0 * 72.0 + 4.0));
+        assert_eq!(right_span.btn_center, Some(expected_m_center));
+        assert_eq!(
+            right_span.line,
+            Some((origin_x + 8.0 * 72.0 + 4.0, expected_m_center - OUTLINE_BTN * 0.5))
+        );
+
+        // 2) 左侧汇总列：按钮居中于 H(7)，括号从 H 按钮右沿连到 L(11) 右侧 -4px
+        let left_span = compute_outline_group_span(
+            8, 11, false, 16_383, false, 0, 16_383, origin_x, 1200.0, pos_of, size_of,
+        );
+        let expected_h_center = origin_x + 7.0 * 72.0 + 36.0;
+        assert_eq!(left_span.btn_center, Some(expected_h_center));
+        assert_eq!(left_span.cap_pos, Some(origin_x + 12.0 * 72.0 - 4.0));
+        assert_eq!(
+            left_span.line,
+            Some((expected_h_center + OUTLINE_BTN * 0.5, origin_x + 12.0 * 72.0 - 4.0))
+        );
+
+        // 3) 折叠态：不画明细括号线，仅保留 M 上方的 [+] 按钮
+        let collapsed = compute_outline_group_span(
+            8, 11, true, 16_383, true, 0, 16_383, origin_x, 1200.0, pos_of, size_of,
+        );
+        assert_eq!(collapsed.line, None);
+        assert_eq!(collapsed.cap_pos, None);
+        assert_eq!(collapsed.btn_center, Some(expected_m_center));
+
+        // 4) 横向滚动：M 滚出右视口时仍能看到 I..L 的起点折钩与延伸横线；I 滚出左视口时横线无缝贴左边界连到 M
+        let clip_right_cut = origin_x + 11.0 * 72.0;
+        let scrolled_left = compute_outline_group_span(
+            8, 11, true, 16_383, false, 0, 16_383, origin_x, clip_right_cut, pos_of, size_of,
+        );
+        assert_eq!(scrolled_left.btn_center, None);
+        assert_eq!(scrolled_left.cap_pos, Some(origin_x + 8.0 * 72.0 + 4.0));
+        assert_eq!(scrolled_left.line, Some((origin_x + 8.0 * 72.0 + 4.0, clip_right_cut)));
+
+        let clip_left_cut = origin_x + 9.5 * 72.0;
+        let scrolled_right = compute_outline_group_span(
+            8, 11, true, 16_383, false, 0, 16_383, clip_left_cut, 1200.0, pos_of, size_of,
+        );
+        assert_eq!(scrolled_right.cap_pos, None);
+        assert_eq!(scrolled_right.btn_center, Some(expected_m_center));
+        assert_eq!(scrolled_right.line, Some((clip_left_cut, expected_m_center - OUTLINE_BTN * 0.5)));
+
+        // 5) 跨冻结窗格（冻结到第 10 列 K）：冻结侧画到分割线，正文侧从分割线无缝连到 M 按钮
+        let freeze_x = origin_x + 10.0 * 72.0;
+        let frozen_part = compute_outline_group_span(
+            8, 11, true, 16_383, false, 0, 9, origin_x, freeze_x, pos_of, size_of,
+        );
+        assert_eq!(frozen_part.btn_center, None);
+        assert_eq!(frozen_part.cap_pos, Some(origin_x + 8.0 * 72.0 + 4.0));
+        assert_eq!(frozen_part.line, Some((origin_x + 8.0 * 72.0 + 4.0, freeze_x)));
+        let body_part = compute_outline_group_span(
+            8, 11, true, 16_383, false, 10, 16_383, freeze_x, 1200.0, pos_of, size_of,
+        );
+        assert_eq!(body_part.cap_pos, None);
+        assert_eq!(body_part.btn_center, Some(expected_m_center));
+        assert_eq!(body_part.line, Some((freeze_x, expected_m_center - OUTLINE_BTN * 0.5)));
+
+        // 6) 嵌套分组（J..=K 为第 2 级）：L(11) 是内层汇总列，轨道 2 有内层按钮，不应与外层圆点重叠
+        sh.col_levels.insert(9, 2);
+        sh.col_levels.insert(10, 2);
+        let nested = OutlineGroups::from_sheet(&sh);
+        assert_eq!(nested.max_col_level(), 2);
+        assert!(nested.has_col_button_at(11, 2, true), "L(11) 应承载 J:K 第 2 级汇总按钮");
+        assert!(!nested.has_col_button_at(8, 2, true), "I(8) 轨道 2 应画成员圆点");
+    }
+
+    #[test]
+    fn outline_gutter_ui_handles_button_bracket_level_clicks_and_isolates_headers() {
+        let _env = crate::test_env::TestEnv::new("outline_gutter_ui");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        let run_frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+        let click_at = |app: &mut SheetApp, p: egui::Pos2| {
+            let btn = |pressed: bool| egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            run_frame(app, vec![egui::Event::PointerMoved(p), btn(true)]);
+            run_frame(app, vec![egui::Event::PointerMoved(p), btn(false)]);
+        };
+
+        // 先组合内层 J:K，再组合外层 I:L，验证逐列 +1 正确形成嵌套且取消组合精确逆转
+        app.sel = (0, 9);
+        app.sel_end = (1_048_575, 10);
+        app.group_selection();
+        app.sel = (0, 8);
+        app.sel_end = (1_048_575, 11);
+        app.group_selection();
+        assert_eq!(app.wb.sheet(0).col_levels.get(&8), Some(&1));
+        assert_eq!(app.wb.sheet(0).col_levels.get(&9), Some(&2));
+        assert_eq!(app.wb.sheet(0).col_levels.get(&10), Some(&2));
+        assert_eq!(app.wb.sheet(0).col_levels.get(&11), Some(&1));
+        // 取消 J:K 一级，回到单层 I:L 组合
+        app.sel = (0, 9);
+        app.sel_end = (1_048_575, 10);
+        app.ungroup_selection();
+        for c in 8..=11 {
+            assert_eq!(app.wb.sheet(0).col_levels.get(&c), Some(&1));
+        }
+
+        // 光标先落到 A1，首帧渲染建立大纲布局
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        run_frame(&mut app, vec![]);
+
+        let outline = app.outline_groups();
+        let m = OutlineMetrics::from_sheet(true, true, &outline);
+        let col_w = app.wb.sheet(0).cols.size(0);
+        let head_w = HEAD_W;
+        let track1_y = m.col_track_y(0.0, 1);
+        let track2_y = m.col_track_y(0.0, 2);
+
+        // 1) 点击 M(12) 上方的 [-] 按钮 -> 收起 I..=L 且不改选区到 M 列
+        let m_btn = egui::pos2(head_w + 12.0 * col_w + col_w * 0.5, track1_y);
+        click_at(&mut app, m_btn);
+        assert!((8..=11).all(|c| app.wb.sheet(0).hidden_cols.contains(&c)), "点击 [-] 应隐藏 I..=L");
+        assert_eq!(app.sel_rect(), (0, 0, 0, 0), "点击大纲按钮不应误选中列头");
+
+        // 2) 再次点击折叠后位置上的 [+] 按钮（I..=L 已隐藏，M 列紧接 H(7) 右侧） -> 展开 I..=L
+        let m_btn_collapsed = egui::pos2(head_w + 8.0 * col_w + col_w * 0.5, track1_y);
+        click_at(&mut app, m_btn_collapsed);
+        assert!((8..=11).all(|c| !app.wb.sheet(0).hidden_cols.contains(&c)), "点击 [+] 应展开 I..=L");
+        assert_eq!(app.sel_rect(), (0, 0, 0, 0));
+
+        // 3) 点击 J(9) 上方的横向括号连线 -> 直接收起 I..=L 且不选中 J 列
+        let bracket_pt = egui::pos2(head_w + 9.0 * col_w + col_w * 0.5, track1_y);
+        click_at(&mut app, bracket_pt);
+        assert!((8..=11).all(|c| app.wb.sheet(0).hidden_cols.contains(&c)), "点击括号连线应能折叠该列组合");
+        assert_eq!(app.sel_rect(), (0, 0, 0, 0), "点击大纲括号线不得穿透到列标选中整列");
+
+        // 4) 点击左上角列分级按钮 [2] -> 展开全部列，且不得误触发全选
+        let lvl2_btn = egui::pos2(head_w * 0.5, track2_y);
+        click_at(&mut app, lvl2_btn);
+        assert!((8..=11).all(|c| !app.wb.sheet(0).hidden_cols.contains(&c)), "点击 [2] 应展开所有列");
+        assert_eq!(app.sel_rect(), (0, 0, 0, 0), "点击分级级别按钮不得误触发全选");
+
+        // 5) 点击实际列标带上的 J(9) -> 正常选中整列 J
+        let col_hdr_j = egui::pos2(head_w + 9.0 * col_w + col_w * 0.5, m.col_gutter_h + HEAD_H * 0.5);
+        click_at(&mut app, col_hdr_j);
+        assert_eq!(app.sel_rect(), (0, 9, 1_048_575, 9), "点击纯列标带仍应正常选中整列 J");
+
+        // 6) 点击全选角标（位于大纲区下方、列标左侧）-> 正常选中全表
+        let select_all = egui::pos2(head_w * 0.5, m.col_gutter_h + HEAD_H * 0.5);
+        click_at(&mut app, select_all);
+        assert_eq!(app.sel_rect(), (0, 0, 1_048_575, 16_383), "点击全选角标仍应选中全表");
+
+        // 7) 行分级大纲轨道：组合第 2~4 行（索引 1..=3），点击左侧纵向括号线折叠，点击 [2] 展开
+        app.sel = (1, 0);
+        app.sel_end = (3, 0);
+        app.group_selection();
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        run_frame(&mut app, vec![]);
+        let outline2 = app.outline_groups();
+        let m2 = OutlineMetrics::from_sheet(true, true, &outline2);
+        let hh = m2.col_gutter_h + HEAD_H;
+        let row_h = app.wb.sheet(0).rows.size(0);
+        let row_bracket_pt = egui::pos2(m2.row_track_x(0.0, 1), hh + 2.0 * row_h + row_h * 0.5);
+        click_at(&mut app, row_bracket_pt);
+        assert!((1..=3).all(|r| app.wb.sheet(0).hidden_rows_user.contains(&r)), "点击行大纲括号线应折叠第 2~4 行");
+        assert_eq!(app.sel_rect(), (0, 0, 0, 0), "点击行大纲轨道不得误选中行头");
+        let row_lvl2_btn = egui::pos2(m2.row_track_x(0.0, 2), m2.col_gutter_h + HEAD_H * 0.5);
+        click_at(&mut app, row_lvl2_btn);
+        assert!((1..=3).all(|r| !app.wb.sheet(0).hidden_rows_user.contains(&r)), "点击行级别 [2] 应展开第 2~4 行");
     }
 
     #[test]
@@ -692,10 +1141,21 @@ impl SheetApp {
         let (frozen_w, frozen_h) = (cols.pos(view.x.frozen_index), rows.pos(view.y.frozen_index));
         let (painter, resp, readonly) = (surface.painter, surface.response, surface.readonly);
         let grid_pal = theme::palette();
-        let (col_depth, row_depth) = (
-            outline.cols.last().map_or(0, |g| g.2) as f32,
-            outline.rows.last().map_or(0, |g| g.2) as f32,
-        );
+        let (sum_below, sum_right, symbols_on) = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            (sh.outline_summary_below, sh.outline_summary_right, sh.outline_symbols)
+        };
+        let outline_metrics = OutlineMetrics::from_sheet(self.show_headings, symbols_on, outline);
+        let col_hdr_top = view.col_header_top();
+        let row_hdr_left = view.row_header_left();
+        let col_hdr_h = (origin.y + hh - col_hdr_top).max(0.0);
+        let row_hdr_w = (origin.x + head_w - row_hdr_left).max(0.0);
+        let size_scale = if view.page.is_some() { self.paint_scale } else { 1.0 };
+        let gutter_bg = if grid_pal.theme == theme::AppTheme::Light {
+            grid_pal.header_bg.lerp_to_gamma(grid_pal.header_text, 0.04)
+        } else {
+            grid_pal.header_bg.lerp_to_gamma(grid_pal.grid_bg, 0.28)
+        };
         let VisibleCells {
             body_rows,
             body_cols,
@@ -713,6 +1173,181 @@ impl SheetApp {
         let header_a11y = self.show_headings && ui_kit::is_accesskit_active(ctx);
         // 合批网格线与表头分隔线进单一 Mesh，消除 ~120 个独立 line_segment 图元三角化开销
         let mut grid_mesh = egui::Mesh::default();
+
+        // 分级大纲区交互探测（先于表头绘制，保证悬停任意组按钮/括号线时，对应成员列/行标头同帧高亮）
+        let outline_interactive = self.show_headings
+            && !self.dialog_modal
+            && !self.palette_open
+            && !self.file_menu_open
+            && self.ctx_menu.is_none()
+            && self.col_drag.is_none()
+            && self.row_drag.is_none()
+            && self.header_sel_drag.is_none()
+            && self.header_move.is_none();
+        let pointer_valid = |p: egui::Pos2| -> bool {
+            resp.rect.contains(p)
+                && !self.ctx_rects.iter().any(|r| r.contains(p))
+                && !ui_kit::pointer_over_floating_window(ctx, p)
+                && !ui
+                    .ctx()
+                    .layer_id_at(p)
+                    .is_some_and(|lid| lid.order > ui.layer_id().order)
+        };
+        let outline_hover_pos = (outline_interactive && !dumping && resp.hovered())
+            .then(|| ui.ctx().pointer_interact_pos())
+            .flatten()
+            .filter(|&p| pointer_valid(p));
+        let outline_click_pos = (outline_interactive && !readonly && resp.clicked())
+            .then(|| resp.interact_pointer_pos())
+            .flatten()
+            .filter(|&p| pointer_valid(p));
+
+        let fx = view.x.frozen_index;
+        let fy = view.y.frozen_index;
+        let is_split = view.split;
+        let col_pane_bounds = |frozen: bool| -> (u32, u32, f32, f32) {
+            if frozen {
+                let pmax = if is_split { 16_383 } else { fx.saturating_sub(1) };
+                (0, pmax, origin.x + head_w, body_x)
+            } else {
+                let pmin = if !is_split && fx > 0 { fx } else { 0 };
+                (pmin, 16_383, origin.x + head_w + frozen_w, resp.rect.max.x)
+            }
+        };
+        let row_pane_bounds = |frozen: bool| -> (u32, u32, f32, f32) {
+            if frozen {
+                let pmax = if is_split { 1_048_575 } else { fy.saturating_sub(1) };
+                (0, pmax, origin.y + hh, body_y)
+            } else {
+                let pmin = if !is_split && fy > 0 { fy } else { 0 };
+                (pmin, 1_048_575, origin.y + hh + frozen_h, resp.rect.max.y)
+            }
+        };
+
+        let mut hovered_col_group: Option<(u32, u32, u8)> = None;
+        let mut hovered_row_group: Option<(u32, u32, u8)> = None;
+        let mut outline_tooltip: Option<(egui::Pos2, String)> = None;
+        let mut pending_col_toggle: Vec<(u32, u32)> = Vec::new();
+        let mut pending_toggle: Vec<(u32, u32)> = Vec::new();
+        let mut pending_level_hit: Option<(bool, u8)> = None;
+
+        if outline_metrics.col_gutter_h > 0.0 {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let test_col_hit = |p: egui::Pos2| -> Option<(u32, u32, u8, bool)> {
+                if p.y < origin.y || p.y >= col_hdr_top || p.x < origin.x + head_w {
+                    return None;
+                }
+                let in_frozen = fx > 0 && p.x < body_x;
+                let (pmin, pmax, clo, chi) = col_pane_bounds(in_frozen);
+                // 优先命中按钮，再命中括号线（倒序确保嵌套更深层优先）
+                for &(gs, ge, glv) in outline.cols.iter().rev() {
+                    let all_hidden = (gs..=ge).all(|c| sh.hidden_cols.contains(&c));
+                    let ty = outline_metrics.col_track_y(origin.y, glv);
+                    let span = compute_outline_group_span(
+                        gs,
+                        ge,
+                        sum_right,
+                        16_383,
+                        all_hidden,
+                        pmin,
+                        pmax,
+                        clo,
+                        chi,
+                        |c| if in_frozen { view.x.frozen(c) } else { view.x.body(c) },
+                        |c| cols.size(c) * size_scale,
+                    );
+                    if let Some(bc) = span.btn_center {
+                        let brect = Rect::from_center_size(egui::pos2(bc, ty), Vec2::splat(OUTLINE_BTN + 4.0));
+                        if brect.contains(p) {
+                            return Some((gs, ge, glv, all_hidden));
+                        }
+                    }
+                    if let Some((x1, x2)) = span.line {
+                        let lrect = Rect::from_min_max(
+                            egui::pos2(x1 - 2.0, ty - OUTLINE_TRACK * 0.42),
+                            egui::pos2(x2 + 2.0, ty + OUTLINE_TRACK * 0.42),
+                        );
+                        if lrect.contains(p) {
+                            return Some((gs, ge, glv, all_hidden));
+                        }
+                    }
+                }
+                None
+            };
+            if let Some(p) = outline_hover_pos
+                && let Some((gs, ge, glv, all_hidden)) = test_col_hit(p)
+            {
+                hovered_col_group = Some((gs, ge, glv));
+                outline_tooltip = Some((
+                    egui::pos2(p.x + 8.0, origin.y + hh + 4.0),
+                    format_outline_group_tooltip(true, gs, ge, glv, all_hidden),
+                ));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if let Some(p) = outline_click_pos
+                && let Some((gs, ge, _, _)) = test_col_hit(p)
+            {
+                pending_col_toggle.push((gs, ge));
+            }
+        }
+        if outline_metrics.row_gutter_w > 0.0 {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let test_row_hit = |p: egui::Pos2| -> Option<(u32, u32, u8, bool)> {
+                if p.x < origin.x || p.x >= row_hdr_left || p.y < origin.y + hh {
+                    return None;
+                }
+                let in_frozen = fy > 0 && p.y < body_y;
+                let (pmin, pmax, clo, chi) = row_pane_bounds(in_frozen);
+                for &(gs, ge, glv) in outline.rows.iter().rev() {
+                    let all_hidden = (gs..=ge).all(|r| sh.hidden_rows_user.contains(&r));
+                    let tx = outline_metrics.row_track_x(origin.x, glv);
+                    let span = compute_outline_group_span(
+                        gs,
+                        ge,
+                        sum_below,
+                        1_048_575,
+                        all_hidden,
+                        pmin,
+                        pmax,
+                        clo,
+                        chi,
+                        |r| if in_frozen { view.y.frozen(r) } else { view.y.body(r) },
+                        |r| rows.size(r) * size_scale,
+                    );
+                    if let Some(bc) = span.btn_center {
+                        let brect = Rect::from_center_size(egui::pos2(tx, bc), Vec2::splat(OUTLINE_BTN + 4.0));
+                        if brect.contains(p) {
+                            return Some((gs, ge, glv, all_hidden));
+                        }
+                    }
+                    if let Some((y1, y2)) = span.line {
+                        let lrect = Rect::from_min_max(
+                            egui::pos2(tx - OUTLINE_TRACK * 0.42, y1 - 2.0),
+                            egui::pos2(tx + OUTLINE_TRACK * 0.42, y2 + 2.0),
+                        );
+                        if lrect.contains(p) {
+                            return Some((gs, ge, glv, all_hidden));
+                        }
+                    }
+                }
+                None
+            };
+            if let Some(p) = outline_hover_pos
+                && let Some((gs, ge, glv, all_hidden)) = test_row_hit(p)
+            {
+                hovered_row_group = Some((gs, ge, glv));
+                outline_tooltip = Some((
+                    egui::pos2(origin.x + head_w + 6.0, p.y - 10.0),
+                    format_outline_group_tooltip(false, gs, ge, glv, all_hidden),
+                ));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if let Some(p) = outline_click_pos
+                && let Some((gs, ge, _, _)) = test_row_hit(p)
+            {
+                pending_toggle.push((gs, ge));
+            }
+        }
         // 筛选启用后，区域内的行号是蓝色（Excel 实测 #0066B6 一类的蓝）
         let filter_rows = self
             .wb
@@ -736,7 +1371,6 @@ impl SheetApp {
         let head_fonts_gen = system_fonts::generation();
         // 列标题
         // Excel：选区覆盖到的列在列头上整块加深（不是只有活动格那一列）。
-        let mut pending_col_toggle: Vec<(u32, u32)> = Vec::new();
         let (mut sr1, mut sc1, mut sr2, mut sc2) = self.sel_rect();
         // 单格活动格落在合并区里时，Excel 会把整块合并区覆盖的行/列都高亮；多格/多行/多列选区不能被缩回单块合并区
         if sr1 == sr2 && sc1 == sc2 {
@@ -795,14 +1429,34 @@ impl SheetApp {
         let row_range_selected = |lo: u32, hi: u32| -> bool {
             (sr1 <= hi && sr2 >= lo) || interval_overlaps(&extra_row_intervals, lo, hi)
         };
-        painter.rect_filled(
-            Rect::from_min_size(origin, Vec2::new(avail.x, hh)),
-            0.0,
-            head_bg,
-        );
-        // 冻结列 / 左侧拆分窗格的标题
+        // 列标底色与独立分级大纲轨道底色分层铺设，使大纲括号区与列标/行号区视觉边界清晰
+        if outline_metrics.col_gutter_h > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_size(origin, Vec2::new(avail.x, outline_metrics.col_gutter_h)),
+                0.0,
+                gutter_bg,
+            );
+        }
+        if outline_metrics.row_gutter_w > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_size(origin, Vec2::new(outline_metrics.row_gutter_w, avail.y)),
+                0.0,
+                gutter_bg,
+            );
+        }
+        if col_hdr_h > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    egui::pos2(row_hdr_left, col_hdr_top),
+                    Vec2::new((avail.x - outline_metrics.row_gutter_w).max(0.0), col_hdr_h),
+                ),
+                0.0,
+                head_bg,
+            );
+        }
+        // 冻结列 / 左侧拆分窗格的标题（仅占纯列标带 col_hdr_top..origin.y+hh）
         let frozen_colhead_clip = Rect::from_min_max(
-            egui::pos2(origin.x + head_w, origin.y),
+            egui::pos2(origin.x + head_w, col_hdr_top),
             egui::pos2(body_x, origin.y + hh),
         );
         let frozen_colhead =
@@ -814,58 +1468,54 @@ impl SheetApp {
                 continue;
             }
             let is_col_sel = col_selected(c);
-            if is_col_sel {
+            if is_col_sel && col_hdr_h > 0.0 {
                 frozen_colhead.rect_filled(
-                    Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh)),
+                    Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
                     0.0,
                     head_sel,
                 );
             }
-            if self.show_headings {
-                if w >= 6.0 {
-                    let label_painter = if w < 32.0 {
-                        frozen_colhead.with_clip_rect(
-                            frozen_colhead
-                                .clip_rect()
-                                .intersect(Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh))),
-                        )
-                    } else {
-                        frozen_colhead.clone()
-                    };
-                    let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                    let g = self.cf_inputs.header_galley(
-                        &painter,
-                        &head_font,
-                        head_fonts_gen,
-                        true,
-                        c,
-                        fg,
-                    );
-                    let pos = Align2::CENTER_CENTER
-                        .anchor_size(
-                            egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
-                            g.size(),
-                        )
-                        .min;
-                    label_painter.galley(pos, g, fg);
-                }
-                col_outline_button(
-                    ui,
-                    &frozen_colhead,
-                    outline,
-                    c,
-                    x,
-                    w,
-                    origin.y,
-                    hh,
-                    col_depth,
-                    &self.wb,
-                    self.sheet_idx,
-                    &mut pending_col_toggle,
+            if let Some((gs, ge, _)) = hovered_col_group
+                && c >= gs
+                && c <= ge
+                && col_hdr_h > 0.0
+            {
+                frozen_colhead.rect_filled(
+                    Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, 2.5)),
+                    0.0,
+                    grid_pal.accent,
                 );
             }
+            if self.show_headings && w >= 6.0 {
+                let label_painter = if w < 32.0 {
+                    frozen_colhead.with_clip_rect(
+                        frozen_colhead.clip_rect().intersect(Rect::from_min_size(
+                            egui::pos2(x, col_hdr_top),
+                            Vec2::new(w, col_hdr_h),
+                        )),
+                    )
+                } else {
+                    frozen_colhead.clone()
+                };
+                let fg = if is_col_sel { selected_head_fg } else { head_fg };
+                let g = self.cf_inputs.header_galley(
+                    &painter,
+                    &head_font,
+                    head_fonts_gen,
+                    true,
+                    c,
+                    fg,
+                );
+                let pos = Align2::CENTER_CENTER
+                    .anchor_size(
+                        egui::pos2(x + w / 2.0, col_hdr_top + col_hdr_h * 0.5),
+                        g.size(),
+                    )
+                    .min;
+                label_painter.galley(pos, g, fg);
+            }
             if x >= origin.x + head_w {
-                lines.vertical(&mut grid_mesh, x, origin.y, origin.y + hh, header_line);
+                lines.vertical(&mut grid_mesh, x, col_hdr_top, origin.y + hh, header_line);
                 if self.show_gridlines {
                     lines.vertical(
                         &mut grid_mesh,
@@ -879,7 +1529,7 @@ impl SheetApp {
         }
         // 列标带：冻结列右边的部分才画（半列滚出去时它的列标会被裁掉，和 Excel 一致）
         let colhead_clip = Rect::from_min_max(
-            egui::pos2(origin.x + head_w + frozen_w, origin.y),
+            egui::pos2(origin.x + head_w + frozen_w, col_hdr_top),
             egui::pos2(resp.rect.max.x, origin.y + hh),
         );
         let colhead = painter.with_clip_rect(colhead_clip.intersect(painter.clip_rect()));
@@ -892,7 +1542,7 @@ impl SheetApp {
                 Self::publish_header_a11y(
                     ctx,
                     resp.id.with(("ch", c)),
-                    Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh)),
+                    Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
                     move || {
                         if col_sel {
                             format!("列 {}，已选中", col_label(c))
@@ -905,57 +1555,53 @@ impl SheetApp {
                 );
             }
             if x + w > origin.x + head_w + frozen_w {
-                if is_col_sel {
+                if is_col_sel && col_hdr_h > 0.0 {
                     colhead.rect_filled(
-                        Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh)),
+                        Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
                         0.0,
                         head_sel,
                     );
                 }
-                if self.show_headings {
-                    if w >= 6.0 {
-                        let label_painter = if w < 32.0 {
-                            colhead.with_clip_rect(
-                                colhead
-                                    .clip_rect()
-                                    .intersect(Rect::from_min_size(egui::pos2(x, origin.y), Vec2::new(w, hh))),
-                            )
-                        } else {
-                            colhead.clone()
-                        };
-                        let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                        let g = self.cf_inputs.header_galley(
-                            &painter,
-                            &head_font,
-                            head_fonts_gen,
-                            true,
-                            c,
-                            fg,
-                        );
-                        let pos = Align2::CENTER_CENTER
-                            .anchor_size(
-                                egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
-                                g.size(),
-                            )
-                            .min;
-                        label_painter.galley(pos, g, fg);
-                    }
-                    col_outline_button(
-                        ui,
-                        &colhead,
-                        outline,
-                        c,
-                        x,
-                        w,
-                        origin.y,
-                        hh,
-                        col_depth,
-                        &self.wb,
-                        self.sheet_idx,
-                        &mut pending_col_toggle,
+                if let Some((gs, ge, _)) = hovered_col_group
+                    && c >= gs
+                    && c <= ge
+                    && col_hdr_h > 0.0
+                {
+                    colhead.rect_filled(
+                        Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, 2.5)),
+                        0.0,
+                        grid_pal.accent,
                     );
                 }
-                lines.vertical(&mut grid_mesh, x, origin.y, origin.y + hh, header_line);
+                if self.show_headings && w >= 6.0 {
+                    let label_painter = if w < 32.0 {
+                        colhead.with_clip_rect(
+                            colhead.clip_rect().intersect(Rect::from_min_size(
+                                egui::pos2(x, col_hdr_top),
+                                Vec2::new(w, col_hdr_h),
+                            )),
+                        )
+                    } else {
+                        colhead.clone()
+                    };
+                    let fg = if is_col_sel { selected_head_fg } else { head_fg };
+                    let g = self.cf_inputs.header_galley(
+                        &painter,
+                        &head_font,
+                        head_fonts_gen,
+                        true,
+                        c,
+                        fg,
+                    );
+                    let pos = Align2::CENTER_CENTER
+                        .anchor_size(
+                            egui::pos2(x + w / 2.0, col_hdr_top + col_hdr_h * 0.5),
+                            g.size(),
+                        )
+                        .min;
+                    label_painter.galley(pos, g, fg);
+                }
+                lines.vertical(&mut grid_mesh, x, col_hdr_top, origin.y + hh, header_line);
                 if self.show_gridlines {
                     lines.vertical(
                         &mut grid_mesh,
@@ -967,9 +1613,9 @@ impl SheetApp {
                 }
             }
         }
-        // 冻结行 / 上方拆分窗格的行标题
+        // 冻结行 / 上方拆分窗格的行标题（仅占纯行号带 row_hdr_left..origin.x+head_w）
         let frozen_rowhead_clip = Rect::from_min_max(
-            egui::pos2(origin.x, origin.y + hh),
+            egui::pos2(row_hdr_left, origin.y + hh),
             egui::pos2(origin.x + head_w, body_y),
         );
         let frozen_rowhead =
@@ -981,19 +1627,31 @@ impl SheetApp {
                 continue;
             }
             let is_row_sel = row_selected(r);
-            if is_row_sel {
+            if is_row_sel && row_hdr_w > 0.0 {
                 frozen_rowhead.rect_filled(
-                    Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h)),
+                    Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
                     0.0,
                     head_sel,
+                );
+            }
+            if let Some((gs, ge, _)) = hovered_row_group
+                && r >= gs
+                && r <= ge
+                && row_hdr_w > 0.0
+            {
+                frozen_rowhead.rect_filled(
+                    Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(2.5, h)),
+                    0.0,
+                    grid_pal.accent,
                 );
             }
             if self.show_headings && h >= 8.0 {
                 let label_painter = if h < 14.0 {
                     frozen_rowhead.with_clip_rect(
-                        frozen_rowhead
-                            .clip_rect()
-                            .intersect(Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h))),
+                        frozen_rowhead.clip_rect().intersect(Rect::from_min_size(
+                            egui::pos2(row_hdr_left, y),
+                            Vec2::new(row_hdr_w, h),
+                        )),
                     )
                 } else {
                     frozen_rowhead.clone()
@@ -1009,14 +1667,14 @@ impl SheetApp {
                 );
                 let pos = Align2::CENTER_CENTER
                     .anchor_size(
-                        egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
+                        egui::pos2(row_hdr_left + row_hdr_w * 0.5, y + h / 2.0),
                         g.size(),
                     )
                     .min;
                 label_painter.galley(pos, g, fg);
             }
             if y >= origin.y + hh {
-                lines.horizontal(&mut grid_mesh, origin.x, origin.x + head_w, y, header_line);
+                lines.horizontal(&mut grid_mesh, row_hdr_left, origin.x + head_w, y, header_line);
                 if self.show_gridlines {
                     lines.horizontal(
                         &mut grid_mesh,
@@ -1028,90 +1686,9 @@ impl SheetApp {
                 }
             }
         }
-        // 左上角：分级显示的级别按钮（Excel 那里是 1/2/3），横向排行级别、竖向排列级别
-        if self.show_headings && (row_depth > 0.0 || col_depth > 0.0) {
-            let corner = Rect::from_min_size(origin, Vec2::new(head_w, hh));
-            painter.rect_filled(corner, 0.0, head_bg);
-            let bs = 12.0;
-            let mut hit: Option<(bool, u8)> = None;
-            let mut draw_btn = |rect: Rect, n: u8, key: (&'static str, bool, u8)| {
-                let id = ui.make_persistent_id(("ol_lvl", key.1, key.2));
-                let resp = ui.interact(rect, id, Sense::click());
-                let bg = if resp.hovered() {
-                    grid_pal.hover
-                } else {
-                    head_bg
-                };
-                painter.rect_filled(rect, 1.0, bg);
-                painter.rect_stroke(
-                    rect,
-                    1.0,
-                    Stroke::new(1.0, header_line),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    n.to_string(),
-                    egui::FontId::proportional(11.0),
-                    head_fg,
-                );
-                if resp.clicked() {
-                    hit = Some((key.1, key.2));
-                }
-            };
-            if row_depth > 0.0 {
-                for i in 0..=row_depth as u8 {
-                    let x = origin.x + 2.0 + i as f32 * (bs + 1.0);
-                    let y = origin.y + hh - bs - 2.0;
-                    if x + bs <= origin.x + head_w {
-                        draw_btn(
-                            Rect::from_min_size(egui::pos2(x, y), Vec2::splat(bs)),
-                            i + 1,
-                            ("r", true, i + 1),
-                        );
-                    }
-                }
-            }
-            if col_depth > 0.0 {
-                for i in 0..=col_depth as u8 {
-                    let x = origin.x + head_w - bs - 2.0;
-                    let y = origin.y + 2.0 + i as f32 * (bs + 1.0);
-                    if y + bs <= origin.y + hh {
-                        draw_btn(
-                            Rect::from_min_size(egui::pos2(x, y), Vec2::splat(bs)),
-                            i + 1,
-                            ("c", false, i + 1),
-                        );
-                    }
-                }
-            }
-            if !readonly && let Some((is_rows, k)) = hit {
-                self.set_outline_level(is_rows, k);
-            }
-        } else if self.show_headings {
-            // 左上角全选角标（右下斜三角）：让网格左上角有明确可点语义，不再是一块空白灰块
-            let x2 = origin.x + head_w - 4.0;
-            let y2 = origin.y + hh - 4.0;
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(x2, y2 - 7.5),
-                    egui::pos2(x2, y2),
-                    egui::pos2(x2 - 7.5, y2),
-                ],
-                grid_pal.text_muted,
-                Stroke::NONE,
-            ));
-        }
-        let (sum_below, symbols_on) = {
-            let sh = self.wb.sheet(self.sheet_idx);
-            (sh.outline_summary_below, sh.outline_symbols)
-        };
-        let has_row_outline = symbols_on && !outline.rows.is_empty();
-        let mut pending_toggle: Vec<(u32, u32)> = Vec::new();
         // 行号栏的裁剪：冻结带以下的才画（不然半个滚出去的行号会压在冻结行上）
         let gutter_clip = Rect::from_min_max(
-            egui::pos2(origin.x, origin.y + hh + frozen_h),
+            egui::pos2(row_hdr_left, origin.y + hh + frozen_h),
             egui::pos2(origin.x + head_w, resp.rect.max.y),
         );
         let gutter = painter.with_clip_rect(gutter_clip.intersect(painter.clip_rect()));
@@ -1124,7 +1701,7 @@ impl SheetApp {
                 Self::publish_header_a11y(
                     ctx,
                     resp.id.with(("rh", r)),
-                    Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h)),
+                    Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
                     move || {
                         if row_sel {
                             format!("第 {} 行，已选中", r + 1)
@@ -1140,94 +1717,55 @@ impl SheetApp {
                 continue;
             }
             if y + h > origin.y + hh + frozen_h {
-                if is_row_sel {
+                if is_row_sel && row_hdr_w > 0.0 {
                     gutter.rect_filled(
-                        Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h)),
+                        Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
                         0.0,
                         head_sel,
                     );
                 }
-                if self.show_headings {
-                    if h >= 8.0 {
-                        let label_painter = if h < 14.0 {
-                            gutter.with_clip_rect(
-                                gutter
-                                    .clip_rect()
-                                    .intersect(Rect::from_min_size(egui::pos2(origin.x, y), Vec2::new(head_w, h))),
-                            )
-                        } else {
-                            gutter.clone()
-                        };
-                        let fg = row_num_fg(r, is_row_sel);
-                        let g = self.cf_inputs.header_galley(
-                            &painter,
-                            &head_font,
-                            head_fonts_gen,
-                            false,
-                            r,
-                            fg,
-                        );
-                        let pos = Align2::CENTER_CENTER
-                            .anchor_size(
-                                egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
-                                g.size(),
-                            )
-                            .min;
-                        label_painter.galley(pos, g, fg);
-                    }
-                    // 分级显示：明细在下方时按钮画在组最后一行下面那行，在上方时画在上面那行（O(1) 哈希索引查询）
-                    if has_row_outline
-                        && let Some(row_btns) = outline.row_buttons_for(r, sum_below)
-                    {
-                        for &(gs, ge, glv) in row_btns {
-                            let hidden = (gs..=ge)
-                                .all(|x| self.wb.sheet(self.sheet_idx).hidden_rows_user.contains(&x));
-                            let bw = 9.0;
-                            let bx = origin.x + head_w - bw - 2.0 - (glv as f32 - 1.0) * 11.0;
-                            let brect = egui::Rect::from_min_size(
-                                egui::pos2(bx, y + h / 2.0 - bw / 2.0),
-                                Vec2::new(bw, bw),
-                            );
-                            let br = ui.interact(
-                                brect,
-                                ui.make_persistent_id(("outline_btn", gs, ge)),
-                                Sense::click(),
-                            );
-                            gutter.rect_filled(
-                                brect,
-                                1.0,
-                                if br.hovered() {
-                                    grid_pal.hover
-                                } else {
-                                    head_bg
-                                },
-                            );
-                            gutter.rect_stroke(
-                                brect,
-                                1.0,
-                                Stroke::new(lines.pixel, header_line),
-                                egui::StrokeKind::Inside,
-                            );
-                            let c = brect.center();
-                            gutter.line_segment(
-                                [egui::pos2(c.x - 2.5, c.y), egui::pos2(c.x + 2.5, c.y)],
-                                Stroke::new(1.2, head_fg),
-                            );
-                            if hidden {
-                                gutter.line_segment(
-                                    [egui::pos2(c.x, c.y - 2.5), egui::pos2(c.x, c.y + 2.5)],
-                                    Stroke::new(1.2, head_fg),
-                                );
-                            }
-                            if br.clicked() {
-                                pending_toggle.push((gs, ge));
-                            }
-                        }
-                    }
+                if let Some((gs, ge, _)) = hovered_row_group
+                    && r >= gs
+                    && r <= ge
+                    && row_hdr_w > 0.0
+                {
+                    gutter.rect_filled(
+                        Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(2.5, h)),
+                        0.0,
+                        grid_pal.accent,
+                    );
+                }
+                if self.show_headings && h >= 8.0 {
+                    let label_painter = if h < 14.0 {
+                        gutter.with_clip_rect(
+                            gutter.clip_rect().intersect(Rect::from_min_size(
+                                egui::pos2(row_hdr_left, y),
+                                Vec2::new(row_hdr_w, h),
+                            )),
+                        )
+                    } else {
+                        gutter.clone()
+                    };
+                    let fg = row_num_fg(r, is_row_sel);
+                    let g = self.cf_inputs.header_galley(
+                        &painter,
+                        &head_font,
+                        head_fonts_gen,
+                        false,
+                        r,
+                        fg,
+                    );
+                    let pos = Align2::CENTER_CENTER
+                        .anchor_size(
+                            egui::pos2(row_hdr_left + row_hdr_w * 0.5, y + h / 2.0),
+                            g.size(),
+                        )
+                        .min;
+                    label_painter.galley(pos, g, fg);
                 }
                 // 这一行被滚到冻结带里时，线要压在冻结带下沿，不能画进冻结行
                 let ly = y.max(origin.y + hh + frozen_h);
-                lines.horizontal(&mut grid_mesh, origin.x, origin.x + head_w, ly, header_line);
+                lines.horizontal(&mut grid_mesh, row_hdr_left, origin.x + head_w, ly, header_line);
                 if self.show_gridlines {
                     lines.horizontal(
                         &mut grid_mesh,
@@ -1238,6 +1776,13 @@ impl SheetApp {
                     );
                 }
             }
+        }
+        // 独立分级大纲轨道的分隔边界
+        if outline_metrics.col_gutter_h > 0.0 {
+            lines.horizontal(&mut grid_mesh, origin.x, origin.x + avail.x, col_hdr_top, header_line);
+        }
+        if outline_metrics.row_gutter_w > 0.0 {
+            lines.vertical(&mut grid_mesh, row_hdr_left, origin.y, origin.y + avail.y, header_line);
         }
         // 行列标头与表体沿用标头分隔线，跨主题保持相同的边界层级。
         lines.vertical(
@@ -1258,13 +1803,299 @@ impl SheetApp {
             painter.add(egui::Shape::mesh(grid_mesh));
         }
 
+        // 左上角全选角标（始终位于纯列标与纯行号交汇处，不被分级按钮遮挡）
+        if self.show_headings && row_hdr_w > 0.0 && col_hdr_h > 0.0 {
+            let x2 = origin.x + head_w - 4.0;
+            let y2 = origin.y + hh - 4.0;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x2, y2 - 7.5),
+                    egui::pos2(x2, y2),
+                    egui::pos2(x2 - 7.5, y2),
+                ],
+                grid_pal.text_muted,
+                Stroke::NONE,
+            ));
+        }
+
+        // 独立列/行分级大纲轨道绘制：括号连线 + 起点折钩 + 成员圆点 + [-]/[+] 按钮 + 角落 [1][2]... 级别按钮
+        if outline_metrics.col_gutter_h > 0.0 || outline_metrics.row_gutter_w > 0.0 {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let ppp = painter.pixels_per_point();
+            let base_line_col = grid_pal.header_text.lerp_to_gamma(grid_pal.text, 0.28);
+            let base_dot_col = grid_pal.header_text.lerp_to_gamma(grid_pal.text, 0.22);
+
+            if dumping {
+                dump.push(format!(
+                    "outline-gutter col_h={:.1} row_w={:.1} col_lv={} row_lv={}",
+                    outline_metrics.col_gutter_h,
+                    outline_metrics.row_gutter_w,
+                    outline_metrics.col_levels,
+                    outline_metrics.row_levels
+                ));
+            }
+
+            // 1) 列分级大纲轨道（支持冻结列 + 正文列两个视口带）
+            if outline_metrics.col_gutter_h > 0.0 {
+                let mut draw_col_pane = |frozen: bool, pane_cols: &[u32]| {
+                    let (pmin, pmax, clo, chi) = col_pane_bounds(frozen);
+                    if chi <= clo {
+                        return;
+                    }
+                    let clip = Rect::from_min_max(
+                        egui::pos2(clo, origin.y),
+                        egui::pos2(chi, col_hdr_top),
+                    );
+                    let p_ol = painter.with_clip_rect(clip.intersect(painter.clip_rect()));
+                    let pos_of = |c: u32| if frozen { view.x.frozen(c) } else { view.x.body(c) };
+                    let size_of = |c: u32| cols.size(c) * size_scale;
+
+                    for &(gs, ge, glv) in &outline.cols {
+                        let all_hidden = (gs..=ge).all(|c| sh.hidden_cols.contains(&c));
+                        let span = compute_outline_group_span(
+                            gs, ge, sum_right, 16_383, all_hidden, pmin, pmax, clo, chi, pos_of, size_of,
+                        );
+                        if span.line.is_none() && span.btn_center.is_none() {
+                            continue;
+                        }
+                        let ty = snap_px(outline_metrics.col_track_y(origin.y, glv), ppp);
+                        let hovered = hovered_col_group == Some((gs, ge, glv));
+                        let stroke_col = if hovered { grid_pal.accent } else { base_line_col };
+                        let stroke_w: f32 = if hovered { 2.0 } else { 1.5 };
+
+                        if hovered
+                            && let Some((x1, x2)) = span.line
+                        {
+                            p_ol.rect_filled(
+                                Rect::from_min_max(
+                                    egui::pos2(x1, ty - OUTLINE_TRACK * 0.36),
+                                    egui::pos2(x2, ty + OUTLINE_TRACK * 0.36),
+                                ),
+                                2.0,
+                                grid_pal.accent_tint,
+                            );
+                        }
+                        if let Some((x1, x2)) = span.line {
+                            p_ol.line_segment(
+                                [egui::pos2(x1, ty), egui::pos2(x2, ty)],
+                                Stroke::new(stroke_w, stroke_col),
+                            );
+                        }
+                        if let Some(cx) = span.cap_pos {
+                            let sx = snap_px(cx, ppp);
+                            p_ol.line_segment(
+                                [egui::pos2(sx, ty), egui::pos2(sx, (ty + OUTLINE_TICK).min(col_hdr_top - 1.0))],
+                                Stroke::new(stroke_w, stroke_col),
+                            );
+                        }
+                        if let Some(bc) = span.btn_center {
+                            let brect = Rect::from_center_size(
+                                egui::pos2(snap_px(bc, ppp), ty),
+                                Vec2::splat(OUTLINE_BTN),
+                            );
+                            paint_outline_toggle_btn(&p_ol, brect, all_hidden, hovered, &grid_pal, lines.pixel);
+                        }
+                        if dumping {
+                            dump.push(format!(
+                                "col-outline-group pane={} start={} end={} lv={} hidden={} line={:?} cap={:?} btn={:?}",
+                                if frozen { "frozen" } else { "body" },
+                                gs, ge, glv, all_hidden, span.line, span.cap_pos, span.btn_center
+                            ));
+                        }
+                    }
+
+                    // 成员列圆点（落在成员最高层级 + 1 的轨道上，避让该位置的 [-]/[+] 按钮）
+                    for &c in pane_cols {
+                        let lv = sh.col_levels.get(&c).copied().unwrap_or(0);
+                        if lv == 0 {
+                            continue;
+                        }
+                        let dot_track = lv + 1;
+                        if outline.has_col_button_at(c, dot_track, sum_right) {
+                            continue;
+                        }
+                        let w = size_of(c);
+                        if w < 4.0 {
+                            continue;
+                        }
+                        let cx = pos_of(c) + w * 0.5;
+                        if cx < clo || cx > chi {
+                            continue;
+                        }
+                        let cy = snap_px(outline_metrics.col_track_y(origin.y, dot_track), ppp);
+                        let dot_hov = hovered_col_group
+                            .is_some_and(|(gs, ge, glv)| c >= gs && c <= ge && glv <= lv);
+                        p_ol.circle_filled(
+                            egui::pos2(cx, cy),
+                            if dot_hov { OUTLINE_DOT_R + 0.4 } else { OUTLINE_DOT_R },
+                            if dot_hov { grid_pal.accent } else { base_dot_col },
+                        );
+                    }
+                };
+                if fx > 0 && body_x > origin.x + head_w {
+                    draw_col_pane(true, frozen_cols);
+                    painter.line_segment(
+                        [egui::pos2(body_x, origin.y), egui::pos2(body_x, col_hdr_top)],
+                        Stroke::new(lines.pixel, header_line),
+                    );
+                }
+                draw_col_pane(false, body_cols);
+            }
+
+            // 2) 行分级大纲轨道（支持冻结行 + 正文行两个视口带）
+            if outline_metrics.row_gutter_w > 0.0 {
+                let mut draw_row_pane = |frozen: bool, pane_rows: &[u32]| {
+                    let (pmin, pmax, clo, chi) = row_pane_bounds(frozen);
+                    if chi <= clo {
+                        return;
+                    }
+                    let clip = Rect::from_min_max(
+                        egui::pos2(origin.x, clo),
+                        egui::pos2(row_hdr_left, chi),
+                    );
+                    let p_ol = painter.with_clip_rect(clip.intersect(painter.clip_rect()));
+                    let pos_of = |r: u32| if frozen { view.y.frozen(r) } else { view.y.body(r) };
+                    let size_of = |r: u32| rows.size(r) * size_scale;
+
+                    for &(gs, ge, glv) in &outline.rows {
+                        let all_hidden = (gs..=ge).all(|r| sh.hidden_rows_user.contains(&r));
+                        let span = compute_outline_group_span(
+                            gs, ge, sum_below, 1_048_575, all_hidden, pmin, pmax, clo, chi, pos_of, size_of,
+                        );
+                        if span.line.is_none() && span.btn_center.is_none() {
+                            continue;
+                        }
+                        let tx = snap_px(outline_metrics.row_track_x(origin.x, glv), ppp);
+                        let hovered = hovered_row_group == Some((gs, ge, glv));
+                        let stroke_col = if hovered { grid_pal.accent } else { base_line_col };
+                        let stroke_w: f32 = if hovered { 2.0 } else { 1.5 };
+
+                        if hovered
+                            && let Some((y1, y2)) = span.line
+                        {
+                            p_ol.rect_filled(
+                                Rect::from_min_max(
+                                    egui::pos2(tx - OUTLINE_TRACK * 0.36, y1),
+                                    egui::pos2(tx + OUTLINE_TRACK * 0.36, y2),
+                                ),
+                                2.0,
+                                grid_pal.accent_tint,
+                            );
+                        }
+                        if let Some((y1, y2)) = span.line {
+                            p_ol.line_segment(
+                                [egui::pos2(tx, y1), egui::pos2(tx, y2)],
+                                Stroke::new(stroke_w, stroke_col),
+                            );
+                        }
+                        if let Some(cy) = span.cap_pos {
+                            let sy = snap_px(cy, ppp);
+                            p_ol.line_segment(
+                                [egui::pos2(tx, sy), egui::pos2((tx + OUTLINE_TICK).min(row_hdr_left - 1.0), sy)],
+                                Stroke::new(stroke_w, stroke_col),
+                            );
+                        }
+                        if let Some(bc) = span.btn_center {
+                            let brect = Rect::from_center_size(
+                                egui::pos2(tx, snap_px(bc, ppp)),
+                                Vec2::splat(OUTLINE_BTN),
+                            );
+                            paint_outline_toggle_btn(&p_ol, brect, all_hidden, hovered, &grid_pal, lines.pixel);
+                        }
+                        if dumping {
+                            dump.push(format!(
+                                "row-outline-group pane={} start={} end={} lv={} hidden={} line={:?} cap={:?} btn={:?}",
+                                if frozen { "frozen" } else { "body" },
+                                gs, ge, glv, all_hidden, span.line, span.cap_pos, span.btn_center
+                            ));
+                        }
+                    }
+
+                    // 成员行圆点（落在成员最高层级 + 1 的轨道上，避让该位置的 [-]/[+] 按钮）
+                    for &r in pane_rows {
+                        let lv = sh.row_levels.get(&r).copied().unwrap_or(0);
+                        if lv == 0 {
+                            continue;
+                        }
+                        let dot_track = lv + 1;
+                        if outline.has_row_button_at(r, dot_track, sum_below) {
+                            continue;
+                        }
+                        let h = size_of(r);
+                        if h < 4.0 {
+                            continue;
+                        }
+                        let cy = pos_of(r) + h * 0.5;
+                        if cy < clo || cy > chi {
+                            continue;
+                        }
+                        let cx = snap_px(outline_metrics.row_track_x(origin.x, dot_track), ppp);
+                        let dot_hov = hovered_row_group
+                            .is_some_and(|(gs, ge, glv)| r >= gs && r <= ge && glv <= lv);
+                        p_ol.circle_filled(
+                            egui::pos2(cx, cy),
+                            if dot_hov { OUTLINE_DOT_R + 0.4 } else { OUTLINE_DOT_R },
+                            if dot_hov { grid_pal.accent } else { base_dot_col },
+                        );
+                    }
+                };
+                if fy > 0 && body_y > origin.y + hh {
+                    draw_row_pane(true, frozen_rows);
+                    painter.line_segment(
+                        [egui::pos2(origin.x, body_y), egui::pos2(row_hdr_left, body_y)],
+                        Stroke::new(lines.pixel, header_line),
+                    );
+                }
+                draw_row_pane(false, body_rows);
+            }
+
+            // 3) 左上角层级切换按钮（列分级按钮与列轨道水平对齐，行分级按钮与行轨道垂直对齐）
+            let mut draw_level_btn = |rect: Rect, is_rows: bool, k: u8, max_lv: u8| {
+                let hovered = outline_hover_pos.is_some_and(|p| rect.contains(p));
+                let clicked = outline_click_pos.is_some_and(|p| rect.contains(p));
+                if hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    outline_tooltip = Some((
+                        egui::pos2(rect.right() + 6.0, rect.bottom() + 4.0),
+                        format_outline_level_tooltip(!is_rows, k, max_lv),
+                    ));
+                }
+                let bg = if hovered { grid_pal.hover } else { grid_pal.grid_bg };
+                let border = if hovered { grid_pal.accent } else { header_line };
+                painter.rect_filled(rect, 1.5, bg);
+                painter.rect_stroke(rect, 1.5, Stroke::new(lines.pixel.max(1.0), border), egui::StrokeKind::Inside);
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    k.to_string(),
+                    egui::FontId::proportional(10.5),
+                    if hovered { grid_pal.accent } else { head_fg },
+                );
+                if clicked {
+                    pending_level_hit = Some((is_rows, k));
+                }
+            };
+            if outline_metrics.col_levels > 0 {
+                let cx = row_hdr_left + row_hdr_w * 0.5;
+                for k in 1..=outline_metrics.col_levels + 1 {
+                    let cy = snap_px(outline_metrics.col_track_y(origin.y, k), ppp);
+                    let rect = Rect::from_center_size(egui::pos2(cx, cy), Vec2::new(14.0, 13.0));
+                    draw_level_btn(rect, false, k, outline_metrics.col_levels);
+                }
+            }
+            if outline_metrics.row_levels > 0 {
+                let cy = col_hdr_top + col_hdr_h * 0.5;
+                for k in 1..=outline_metrics.row_levels + 1 {
+                    let cx = snap_px(outline_metrics.row_track_x(origin.x, k), ppp);
+                    let rect = Rect::from_center_size(egui::pos2(cx, cy), Vec2::new(13.0, 14.0));
+                    draw_level_btn(rect, true, k, outline_metrics.row_levels);
+                }
+            }
+        }
+
         // 隐藏行/列的表头双线与微箭头标记（WPS/Excel 视觉识别与悬停提示）
         let mut hidden_gaps = HiddenHeaderGaps::default();
         if self.show_headings {
-            let fx = view.x.frozen_index;
-            let fy = view.y.frozen_index;
-            let is_split = view.split;
-            let size_scale = if view.page.is_some() { self.paint_scale } else { 1.0 };
             if fx > 0 && frozen_colhead_clip.width() > 0.0 {
                 let pane_max = if is_split { 16_383 } else { fx - 1 };
                 hidden_gaps.frozen_cols = collect_hidden_header_gaps(
@@ -1344,14 +2175,8 @@ impl SheetApp {
             let mut header_tooltip: Option<(egui::Pos2, String)> = None;
             let sh = self.wb.sheet(self.sheet_idx);
             if let Some(p) = hover_pos {
-                let in_col_head = p.y >= origin.y
-                    && p.y < origin.y + hh
-                    && p.x >= origin.x + head_w
-                    && p.x <= resp.rect.max.x;
-                let in_row_head = p.x >= origin.x
-                    && p.x < origin.x + head_w
-                    && p.y >= origin.y + hh
-                    && p.y <= resp.rect.max.y;
+                let in_col_head = view.in_col_header(p);
+                let in_row_head = view.in_row_header(p);
                 if in_col_head {
                     let gaps = hidden_gaps.col_gaps_at(view, p.x);
                     match hit_header_divider(p.x, gaps, &view.x, origin.x + head_w, 3.5) {
@@ -1429,15 +2254,14 @@ impl SheetApp {
                 let x_r = ((raw_r * ppp).round() / ppp)
                     .max(x_l + 2.5_f32.max(lines.pixel * 2.0));
                 p_hdr.rect_filled(
-                    Rect::from_min_max(egui::pos2(x_l, origin.y), egui::pos2(x_r, origin.y + hh)),
+                    Rect::from_min_max(egui::pos2(x_l, col_hdr_top), egui::pos2(x_r, origin.y + hh)),
                     0.0,
                     slit_fill,
                 );
                 let stroke = Stroke::new(lines.pixel, line_col);
-                p_hdr.line_segment([egui::pos2(x_l, origin.y), egui::pos2(x_l, origin.y + hh)], stroke);
-                p_hdr.line_segment([egui::pos2(x_r, origin.y), egui::pos2(x_r, origin.y + hh)], stroke);
-                let band_h = (hh - col_depth * 11.0).max(12.0);
-                let cy = origin.y + band_h * 0.5;
+                p_hdr.line_segment([egui::pos2(x_l, col_hdr_top), egui::pos2(x_l, origin.y + hh)], stroke);
+                p_hdr.line_segment([egui::pos2(x_r, col_hdr_top), egui::pos2(x_r, origin.y + hh)], stroke);
+                let cy = col_hdr_top + col_hdr_h.max(12.0) * 0.5;
                 let arrow_h = 2.5;
                 let arrow_w = 2.5;
                 if !gap.leading
@@ -1500,14 +2324,14 @@ impl SheetApp {
                 let y_b = ((raw_b * ppp).round() / ppp)
                     .max(y_t + 2.5_f32.max(lines.pixel * 2.0));
                 p_hdr.rect_filled(
-                    Rect::from_min_max(egui::pos2(origin.x, y_t), egui::pos2(origin.x + head_w, y_b)),
+                    Rect::from_min_max(egui::pos2(row_hdr_left, y_t), egui::pos2(origin.x + head_w, y_b)),
                     0.0,
                     slit_fill,
                 );
                 let stroke = Stroke::new(lines.pixel, line_col);
-                p_hdr.line_segment([egui::pos2(origin.x, y_t), egui::pos2(origin.x + head_w, y_t)], stroke);
-                p_hdr.line_segment([egui::pos2(origin.x, y_b), egui::pos2(origin.x + head_w, y_b)], stroke);
-                let cx = origin.x + 4.5;
+                p_hdr.line_segment([egui::pos2(row_hdr_left, y_t), egui::pos2(origin.x + head_w, y_t)], stroke);
+                p_hdr.line_segment([egui::pos2(row_hdr_left, y_b), egui::pos2(origin.x + head_w, y_b)], stroke);
+                let cx = row_hdr_left + 4.5;
                 let arrow_w = 2.5;
                 let arrow_h = 2.5;
                 if !gap.leading
@@ -1575,12 +2399,18 @@ impl SheetApp {
                     ));
                 }
             }
-            if let Some((anchor, tip)) = header_tooltip {
+            if let Some((anchor, tip)) = outline_tooltip.or(header_tooltip) {
                 paint_header_tooltip_pill(ctx, "header_hidden_gap_tooltip", anchor, &tip);
             }
         }
 
-        if !readonly {
+        if !readonly
+            && (pending_level_hit.is_some() || !pending_col_toggle.is_empty() || !pending_toggle.is_empty())
+            && (self.editing.is_none() || self.finish_pending_edit())
+        {
+            if let Some((is_rows, k)) = pending_level_hit {
+                self.set_outline_level(is_rows, k);
+            }
             for (start, end) in pending_col_toggle {
                 self.toggle_outline_group(false, start, end);
             }

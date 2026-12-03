@@ -242,12 +242,15 @@ pub(super) struct GridViewport<'a> {
     pub(super) y: PaneAxis<'a>,
     pub(super) rect: Rect,
     pub(super) header: egui::Vec2,
+    /// Left/top space inside `header` reserved for row/column outline gutters (`x` = row gutter width, `y` = col gutter height).
+    pub(super) outline_gutter: egui::Vec2,
     pub(super) page: Option<&'a PageGeo>,
     pub(super) split: bool,
     pub(super) zoom: f32,
 }
 
 impl<'a> GridViewport<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         rect: Rect,
         header: egui::Vec2,
@@ -303,10 +306,55 @@ impl<'a> GridViewport<'a> {
             y,
             rect,
             header,
+            outline_gutter: egui::Vec2::ZERO,
             page,
             split,
             zoom: zoom.clamp(0.1, 4.0),
         }
+    }
+
+    #[inline]
+    pub(super) fn with_outline_gutter(mut self, outline_gutter: egui::Vec2) -> Self {
+        self.outline_gutter = outline_gutter;
+        self
+    }
+
+    #[inline]
+    pub(super) fn col_header_top(&self) -> f32 {
+        self.rect.top() + self.outline_gutter.y
+    }
+
+    #[inline]
+    pub(super) fn row_header_left(&self) -> f32 {
+        self.rect.left() + self.outline_gutter.x
+    }
+
+    #[inline]
+    pub(super) fn in_col_header(&self, p: Pos2) -> bool {
+        self.header.y > self.outline_gutter.y
+            && p.y >= self.col_header_top()
+            && p.y < self.rect.top() + self.header.y
+            && p.x >= self.rect.left() + self.header.x
+            && p.x <= self.rect.right()
+    }
+
+    #[inline]
+    pub(super) fn in_row_header(&self, p: Pos2) -> bool {
+        self.header.x > self.outline_gutter.x
+            && p.x >= self.row_header_left()
+            && p.x < self.rect.left() + self.header.x
+            && p.y >= self.rect.top() + self.header.y
+            && p.y <= self.rect.bottom()
+    }
+
+    #[inline]
+    pub(super) fn in_select_all_corner(&self, p: Pos2) -> bool {
+        self.header.x > self.outline_gutter.x
+            && self.header.y > self.outline_gutter.y
+            && p.x >= self.row_header_left()
+            && p.x < self.rect.left() + self.header.x
+            && p.y >= self.col_header_top()
+            && p.y < self.rect.top() + self.header.y
     }
 
     pub(super) fn picture_rect(&self, p: &sheetcore::pic::Picture) -> Rect {

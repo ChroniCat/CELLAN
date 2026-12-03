@@ -318,21 +318,18 @@ impl SheetApp {
         // UI-24：把活动单元格发布到可访问树（Narrator/UIA 读「A1、金额、已选中」）
         self.publish_grid_a11y(ctx, &resp);
         // 视图 → 标题：关掉列标/行号后表头占 0 像素，网格从左上角开始
-        // 列头高度：有列分级时每级留 11px 放 +/- 按钮
+        // 列/行分级大纲轨道：有分级组合且开启分级符号时，在列标上方/行号左侧开辟独立大纲区
         let outline = self.outline_groups();
-        let col_depth = outline.cols.last().map_or(0, |group| group.2) as f32;
+        let outline_metrics = headers::OutlineMetrics::from_sheet(
+            self.show_headings,
+            self.wb.sheet(self.sheet_idx).outline_symbols,
+            &outline,
+        );
         let hh = if self.show_headings {
-            HEAD_H + col_depth * 11.0
+            outline_metrics.col_gutter_h + HEAD_H
         } else {
             0.0
         };
-
-        // 右键菜单（选区操作）；点在列标/行号上时留给表头自己的菜单
-        let secondary_in_head = resp.secondary_clicked()
-            && resp
-                .interact_pointer_pos()
-                .map(|p| p.x < origin.x + HEAD_W + 12.0 || p.y < origin.y + hh)
-                .unwrap_or(false);
         let grid_pal = theme::palette();
         painter.rect_filled(resp.rect, 0.0, grid_pal.grid_bg);
 
@@ -382,8 +379,7 @@ impl SheetApp {
                 };
                 let pre_head_w = if self.show_headings {
                     let lr = rows.index_at(self.scroll.y + avail.y - hh) + 1;
-                    let rd = outline.rows.last().map_or(0, |group| group.2) as f32;
-                    ((lr.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + rd * 11.0
+                    ((lr.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + outline_metrics.row_gutter_w
                 } else {
                     0.0
                 };
@@ -519,15 +515,20 @@ impl SheetApp {
                 );
             }
         }
-        // 行号列宽跟着最多位数的行号走（Excel 在滚到 5 位数行时会变宽）
+        // 行号列宽跟着最多位数的行号走（Excel 在滚到 5 位数行时会变宽），左侧独立留出行分级大纲轨道
         let last_vis_row = rows.index_at(off_y.max(split_off_y) + avail.y - hh) + 1;
-        // 行头宽度按分级深度加宽：每级 11px，最里层放 +/- 按钮（Excel 也是这样加宽的）
-        let row_depth = outline.rows.last().map_or(0, |group| group.2) as f32;
         let head_w = if self.show_headings {
-            ((last_vis_row.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + row_depth * 11.0
+            ((last_vis_row.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W)
+                + outline_metrics.row_gutter_w
         } else {
             0.0
         };
+        // 右键菜单（选区操作）；点在列标/行号/分级大纲区上时不弹单元格右键菜单
+        let secondary_in_head = resp.secondary_clicked()
+            && resp
+                .interact_pointer_pos()
+                .map(|p| p.x < origin.x + head_w || p.y < origin.y + hh)
+                .unwrap_or(false);
         let body_x = origin.x + head_w + frozen_w;
         let body_y = origin.y + hh + frozen_h;
         let first_col = if page_mode {
@@ -549,10 +550,21 @@ impl SheetApp {
             }
         }
         let view = GridViewport::new(
-            resp.rect, egui::vec2(head_w, hh), egui::pos2(body_x, body_y),
-            (&cols, &rows), (fy, fx), egui::vec2(off_x, off_y),
-            egui::vec2(split_off_x, split_off_y), is_split, pg.as_deref(), self.zoom,
-        );
+            resp.rect,
+            egui::vec2(head_w, hh),
+            egui::pos2(body_x, body_y),
+            (&cols, &rows),
+            (fy, fx),
+            egui::vec2(off_x, off_y),
+            egui::vec2(split_off_x, split_off_y),
+            is_split,
+            pg.as_deref(),
+            self.zoom,
+        )
+        .with_outline_gutter(egui::vec2(
+            outline_metrics.row_gutter_w,
+            outline_metrics.col_gutter_h,
+        ));
         let surface = GridSurface { view: &view, response: &resp, painter: &painter, readonly };
         if self.detached_canvas && (resp.clicked() || resp.double_clicked())
             && let Some(p) = resp.interact_pointer_pos() && p.x >= origin.x+head_w && p.y >= origin.y+hh {
@@ -2130,8 +2142,8 @@ impl SheetApp {
                 return;
             }
             if let Some(p) = resp.interact_pointer_pos() {
-                let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
-                let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
+                let in_col_head = view.in_col_header(p);
+                let in_row_head = view.in_row_header(p);
                 if in_col_head {
                     let c = view.x.index_at(p.x);
                     let in_whole_col_sel = self.sel_rects().into_iter().any(|(r1, c1, r2, c2)| {
