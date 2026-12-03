@@ -228,6 +228,158 @@ pub struct PivotThemePalette {
     pub filter_bg: [u8; 3],
 }
 
+/// WPS / Excel 标准 21 套透视表样式目录 `(ooxml_name, category_idx 0=浅/1=中/2=深, 中文名, fallback_theme, palette)`
+pub struct PivotStylePreset {
+    pub ooxml_name: &'static str,
+    pub group: u8,
+    pub label: &'static str,
+    pub theme: PivotStyleTheme,
+    pub palette: PivotThemePalette,
+}
+
+const fn make_light_pal(accent: [u8; 3], hdr_bg: [u8; 3], hdr_fg: [u8; 3], sub_bg: [u8; 3], band: [u8; 3], border: [u8; 3]) -> PivotThemePalette {
+    PivotThemePalette {
+        header_bg: hdr_bg,
+        header_fg: hdr_fg,
+        subtotal_bg: sub_bg,
+        subtotal_fg: hdr_fg,
+        grand_bg: hdr_bg,
+        grand_fg: hdr_fg,
+        banded_bg: band,
+        border,
+        bar_color: accent,
+        filter_bg: sub_bg,
+    }
+}
+
+const fn make_med_pal(accent: [u8; 3], sub_bg: [u8; 3], sub_fg: [u8; 3], band: [u8; 3], border: [u8; 3]) -> PivotThemePalette {
+    PivotThemePalette {
+        header_bg: accent,
+        header_fg: [255, 255, 255],
+        subtotal_bg: sub_bg,
+        subtotal_fg: sub_fg,
+        grand_bg: accent,
+        grand_fg: [255, 255, 255],
+        banded_bg: band,
+        border,
+        bar_color: accent,
+        filter_bg: sub_bg,
+    }
+}
+
+const fn make_dark_pal(dark: [u8; 3], sub_bg: [u8; 3], band: [u8; 3], border: [u8; 3], bar: [u8; 3]) -> PivotThemePalette {
+    PivotThemePalette {
+        header_bg: dark,
+        header_fg: [255, 255, 255],
+        subtotal_bg: sub_bg,
+        subtotal_fg: [255, 255, 255],
+        grand_bg: dark,
+        grand_fg: [255, 255, 255],
+        banded_bg: band,
+        border,
+        bar_color: bar,
+        filter_bg: band,
+    }
+}
+
+pub const PIVOT_STYLE_GALLERY: &[PivotStylePreset] = &[
+    // 浅色 (7)
+    PivotStylePreset { ooxml_name: "PivotStyleLight1", group: 0, label: "浅色 1 · 极简灰", theme: PivotStyleTheme::Minimal, palette: make_light_pal([71, 85, 105], [248, 249, 251], [30, 41, 59], [252, 252, 253], [248, 250, 252], [203, 213, 225]) },
+    PivotStylePreset { ooxml_name: "PivotStyleLight16", group: 0, label: "浅色 16 · 商务蓝", theme: PivotStyleTheme::Blue, palette: make_light_pal([79, 129, 189], [217, 229, 247], [23, 54, 93], [238, 244, 252], [247, 250, 254], [155, 187, 227]) },
+    PivotStylePreset { ooxml_name: "PivotStyleLight17", group: 0, label: "浅色 17 · 暖橙", theme: PivotStyleTheme::Amber, palette: make_light_pal([237, 125, 49], [252, 228, 214], [131, 60, 12], [254, 242, 234], [255, 249, 245], [244, 176, 132]) },
+    PivotStylePreset { ooxml_name: "PivotStyleLight18", group: 0, label: "浅色 18 · 银灰", theme: PivotStyleTheme::Slate, palette: make_light_pal([128, 128, 128], [237, 237, 237], [51, 51, 51], [245, 245, 245], [250, 250, 250], [191, 191, 191]) },
+    PivotStylePreset { ooxml_name: "PivotStyleLight19", group: 0, label: "浅色 19 · 琥珀金", theme: PivotStyleTheme::Amber, palette: make_light_pal([255, 192, 0], [255, 242, 204], [128, 96, 0], [255, 249, 230], [255, 252, 242], [255, 217, 102]) },
+    PivotStylePreset { ooxml_name: "PivotStyleLight20", group: 0, label: "浅色 20 · 天空蓝", theme: PivotStyleTheme::Blue, palette: make_light_pal([91, 155, 213], [221, 235, 247], [31, 78, 120], [237, 244, 251], [246, 250, 254], [155, 194, 230]) },
+    PivotStylePreset { ooxml_name: "PivotStyleLight21", group: 0, label: "浅色 21 · 翡翠绿", theme: PivotStyleTheme::Green, palette: make_light_pal([112, 173, 71], [226, 239, 218], [55, 86, 35], [240, 247, 236], [248, 251, 246], [169, 208, 142]) },
+    // 中等深浅 (7)
+    PivotStylePreset { ooxml_name: "PivotStyleMedium2", group: 1, label: "中等 2 · 经典蓝", theme: PivotStyleTheme::Blue, palette: make_med_pal([68, 114, 196], [217, 225, 242], [31, 56, 100], [242, 245, 251], [142, 169, 219]) },
+    PivotStylePreset { ooxml_name: "PivotStyleMedium3", group: 1, label: "中等 3 · 暖金橙", theme: PivotStyleTheme::Amber, palette: make_med_pal([237, 125, 49], [252, 228, 214], [131, 60, 12], [254, 244, 236], [244, 176, 132]) },
+    PivotStylePreset { ooxml_name: "PivotStyleMedium4", group: 1, label: "中等 4 · 石墨灰", theme: PivotStyleTheme::Slate, palette: make_med_pal([100, 116, 139], [226, 232, 240], [30, 41, 59], [244, 247, 250], [160, 174, 192]) },
+    PivotStylePreset { ooxml_name: "PivotStyleMedium5", group: 1, label: "中等 5 · 黄金橙", theme: PivotStyleTheme::Amber, palette: make_med_pal([217, 150, 20], [255, 242, 204], [127, 96, 0], [255, 250, 235], [245, 204, 96]) },
+    PivotStylePreset { ooxml_name: "PivotStyleMedium6", group: 1, label: "中等 6 · 湖水蓝", theme: PivotStyleTheme::Blue, palette: make_med_pal([46, 134, 193], [214, 234, 248], [27, 79, 114], [240, 248, 254], [133, 193, 233]) },
+    PivotStylePreset { ooxml_name: "PivotStyleMedium7", group: 1, label: "中等 7 · 翡翠绿", theme: PivotStyleTheme::Green, palette: make_med_pal([33, 115, 70], [216, 238, 226], [22, 82, 48], [242, 249, 245], [148, 206, 173]) },
+    PivotStylePreset { ooxml_name: "PivotStyleMedium9", group: 1, label: "中等 9 · 宝石蓝", theme: PivotStyleTheme::Blue, palette: make_med_pal([47, 85, 151], [217, 225, 242], [32, 55, 100], [242, 245, 252], [142, 169, 219]) },
+    // 深色 (7)
+    PivotStylePreset { ooxml_name: "PivotStyleDark1", group: 2, label: "深色 1 · 曜石黑", theme: PivotStyleTheme::Dark, palette: make_dark_pal([38, 38, 38], [89, 89, 89], [242, 242, 242], [128, 128, 128], [64, 64, 64]) },
+    PivotStylePreset { ooxml_name: "PivotStyleDark2", group: 2, label: "深色 2 · 深邃蓝", theme: PivotStyleTheme::Dark, palette: make_dark_pal([31, 69, 138], [68, 114, 196], [238, 243, 252], [115, 148, 204], [59, 130, 246]) },
+    PivotStylePreset { ooxml_name: "PivotStyleDark3", group: 2, label: "深色 3 · 深赤橙", theme: PivotStyleTheme::Amber, palette: make_dark_pal([131, 60, 12], [198, 89, 17], [253, 242, 234], [218, 136, 86], [237, 125, 49]) },
+    PivotStylePreset { ooxml_name: "PivotStyleDark4", group: 2, label: "深色 4 · 炭灰", theme: PivotStyleTheme::Slate, palette: make_dark_pal([51, 65, 85], [100, 116, 139], [241, 245, 249], [148, 163, 184], [100, 116, 139]) },
+    PivotStylePreset { ooxml_name: "PivotStyleDark5", group: 2, label: "深色 5 · 鎏金棕", theme: PivotStyleTheme::Amber, palette: make_dark_pal([128, 96, 0], [191, 143, 0], [255, 248, 226], [218, 182, 74], [217, 150, 20]) },
+    PivotStylePreset { ooxml_name: "PivotStyleDark6", group: 2, label: "深色 6 · 靛海蓝", theme: PivotStyleTheme::Dark, palette: make_dark_pal([27, 79, 114], [46, 134, 193], [235, 245, 251], [110, 168, 211], [46, 134, 193]) },
+    PivotStylePreset { ooxml_name: "PivotStyleDark7", group: 2, label: "深色 7 · 森黛绿", theme: PivotStyleTheme::Green, palette: make_dark_pal([30, 86, 49], [56, 128, 78], [238, 247, 241], [122, 184, 142], [33, 115, 70]) },
+];
+
+pub fn pivot_style_palette(style_name: Option<&str>, fallback: PivotStyleTheme) -> PivotThemePalette {
+    if let Some(name) = style_name {
+        if name.is_empty() || name.eq_ignore_ascii_case("None") {
+            return PivotStyleTheme::Minimal.palette();
+        }
+        if let Some(p) = PIVOT_STYLE_GALLERY
+            .iter()
+            .find(|p| p.ooxml_name.eq_ignore_ascii_case(name))
+        {
+            return p.palette;
+        }
+    }
+    fallback.palette()
+}
+
+/// 轴字段分类汇总模式（自动 / 无 / 自定义多函数）
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum SubtotalMode {
+    #[default]
+    Auto,
+    None,
+    Custom(Vec<Agg>),
+}
+
+impl SubtotalMode {
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::None => false,
+            Self::Custom(v) => !v.is_empty(),
+        }
+    }
+
+    pub fn custom_aggs(&self) -> Option<&[Agg]> {
+        match self {
+            Self::Custom(v) if !v.is_empty() => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+/// 多值字段（Σ 值）虚拟字段所在轴
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ValuesAxis {
+    #[default]
+    Col,
+    Row,
+}
+
+/// 透视表单元格语义样式锚点（供「更新时保留单元格格式」跨刷新跟随数据项）
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PivotStyleKey {
+    PageLabel(usize),
+    PageValue(usize),
+    Header(usize, usize),
+    LabelCell {
+        row_path: Vec<String>,
+        row_kind: u8,
+        label_col: usize,
+        val_idx: Option<usize>,
+    },
+    DataCell {
+        row_path: Vec<String>,
+        col_path: Vec<String>,
+        row_kind: u8,
+        val_idx: Option<usize>,
+        is_grand_col: bool,
+        is_sub_col: bool,
+    },
+}
+
 /// 字段排序方式
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FieldSortMode {
@@ -240,6 +392,8 @@ pub enum FieldSortMode {
     ValueAsc(usize),
     /// 源数据出现顺序
     Source,
+    /// 用户手工拖拽/上移下移排序
+    Manual,
 }
 
 impl FieldSortMode {
@@ -250,6 +404,7 @@ impl FieldSortMode {
             FieldSortMode::ValueDesc(_) => "按值降序",
             FieldSortMode::ValueAsc(_) => "按值升序",
             FieldSortMode::Source => "数据源顺序",
+            FieldSortMode::Manual => "手动排序",
         }
     }
 }
@@ -337,11 +492,16 @@ impl TopNFilter {
 pub struct AxisFieldExt {
     pub hidden_items: Vec<String>,
     pub sort: FieldSortMode,
+    pub manual_order: Vec<String>,
+    pub custom_caption: Option<String>,
+    pub item_captions: BTreeMap<String, String>,
     pub top_n: Option<TopNFilter>,
     pub label_filter: Option<crate::pivot_field_filter::PivotPredicate>,
     pub date_filter: Option<crate::pivot_field_filter::date::DateFilter>,
     pub value_filter: Option<(usize, crate::pivot_field_filter::PivotPredicate)>,
     pub show_subtotal: bool,
+    pub subtotal_mode: SubtotalMode,
+    pub show_all_items: bool,
     pub repeat_labels: bool,
     pub blank_line: bool,
     /// Native PivotItem.ShowDetail applies to the field member across its parents.
@@ -353,6 +513,22 @@ impl AxisFieldExt {
         !self.hidden_items.is_empty() || self.top_n.is_some()
             || self.label_filter.is_some() || self.date_filter.is_some() || self.value_filter.is_some()
     }
+
+    pub fn effective_subtotal_mode(&self) -> SubtotalMode {
+        if !self.show_subtotal {
+            SubtotalMode::None
+        } else {
+            match &self.subtotal_mode {
+                SubtotalMode::Custom(v) if v.is_empty() => SubtotalMode::None,
+                other => other.clone(),
+            }
+        }
+    }
+
+    pub fn set_subtotal_mode(&mut self, mode: SubtotalMode) {
+        self.show_subtotal = mode.is_enabled();
+        self.subtotal_mode = mode;
+    }
 }
 
 impl Default for AxisFieldExt {
@@ -360,11 +536,16 @@ impl Default for AxisFieldExt {
         Self {
             hidden_items: Vec::new(),
             sort: FieldSortMode::PinyinAsc,
+            manual_order: Vec::new(),
+            custom_caption: None,
+            item_captions: BTreeMap::new(),
             top_n: None,
             label_filter: None,
             date_filter: None,
             value_filter: None,
             show_subtotal: true,
+            subtotal_mode: SubtotalMode::Auto,
+            show_all_items: false,
             repeat_labels: false,
             blank_line: false,
             collapsed_items: Vec::new(),
@@ -382,7 +563,7 @@ pub struct ValueFieldExt {
     pub bar_color: Option<[u8; 3]>,
 }
 
-/// 绑定到透视表的现代化切片器定义
+/// 绑定到透视表的现代化切片器 / 日程表定义
 #[derive(Clone, Debug, PartialEq)]
 pub struct PivotSlicerSpec {
     pub id: u64,
@@ -390,12 +571,43 @@ pub struct PivotSlicerSpec {
     pub title: String,
     pub pos: [f32; 2],
     pub width: f32,
+    pub height: f32,
     pub columns: u8,
+    /// 切片器/日程表视觉预设（0=商务蓝, 1=翡翠绿, 2=暖阳橙, 3=石墨灰, 4=深邃蓝, 5=玫红）
+    pub style_preset: u8,
+    /// WPS 切片器标题栏「多选」模式开关
+    pub multi_select: bool,
     /// Excel object and cache names are independent of their display caption.
     pub native_name: String,
     pub cache_name: String,
     pub timeline: bool,
+    /// 日程表周期粒度：0=年，1=季度，2=月（默认），3=日
+    pub timeline_level: u8,
+    /// 日程表显式日期区间（ISO YYYY-MM-DD 起止）
+    pub timeline_range: Option<(String, String)>,
     pub display_sheet: Option<u64>,
+}
+
+impl Default for PivotSlicerSpec {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            col: 0,
+            title: String::new(),
+            pos: [520.0, 210.0],
+            width: 224.0,
+            height: 196.0,
+            columns: 1,
+            style_preset: 0,
+            multi_select: false,
+            native_name: String::new(),
+            cache_name: String::new(),
+            timeline: false,
+            timeline_level: 2,
+            timeline_range: None,
+            display_sheet: None,
+        }
+    }
 }
 
 /// 完整透视表选项集
@@ -403,12 +615,21 @@ pub struct PivotSlicerSpec {
 pub struct PivotTableOptions {
     pub report_layout: ReportLayout,
     pub data_caption: String,
+    pub grand_total_caption: Option<String>,
+    pub values_axis: ValuesAxis,
+    pub values_pos: Option<usize>,
     pub hide_values_row: bool,
     pub merge_labels: bool,
     pub repeat_labels: bool,
+    pub compact_indent: u8,
+    pub page_over_then_down: bool,
+    pub page_wrap: u32,
     pub row_grand_totals: bool,
     pub col_grand_totals: bool,
     pub subtotal_pos: SubtotalPos,
+    pub multiple_field_filters: bool,
+    pub subtotal_hidden_items: bool,
+    pub use_custom_lists: bool,
     pub empty_cell_text: String,
     pub error_cell_text: Option<String>,
     pub style_theme: PivotStyleTheme,
@@ -420,6 +641,22 @@ pub struct PivotTableOptions {
     pub banded_rows: bool,
     pub banded_cols: bool,
     pub autofit_cols: bool,
+    pub preserve_formatting: bool,
+    pub show_tooltips: bool,
+    pub show_drill: bool,
+    pub show_headers: bool,
+    pub classic_layout: bool,
+    pub show_empty_rows: bool,
+    pub show_empty_cols: bool,
+    pub field_list_sort_az: bool,
+    pub print_drill: bool,
+    pub item_print_titles: bool,
+    pub field_print_titles: bool,
+    pub save_data: bool,
+    pub enable_drill: bool,
+    pub missing_items_limit: Option<u32>,
+    pub alt_title: String,
+    pub alt_desc: String,
     pub show_data_bars: bool,
     pub highlight_outliers: bool,
     /// The native cache option to refresh when an Office application opens the file.
@@ -436,7 +673,12 @@ pub struct PivotTableOptions {
     pub collapsed_cols: Vec<Vec<String>>,
     pub calc_fields: Vec<(String, String)>,
     pub calc_items: Vec<(String, String)>,
+    /// 计算项求解次序 `(calc_item_name, solve_order)`
+    pub solve_order: Vec<(String, i32)>,
     pub slicers: Vec<PivotSlicerSpec>,
+    /// 非侵入式切片器/日程表筛选（按源列索引存储允许键；不强行插入可见页筛选行）
+    pub slicer_filters: BTreeMap<u32, Vec<String>>,
+    pub cell_style_overrides: BTreeMap<PivotStyleKey, CellStyle>,
 }
 
 impl Default for PivotTableOptions {
@@ -444,12 +686,21 @@ impl Default for PivotTableOptions {
         Self {
             report_layout: ReportLayout::Tabular,
             data_caption: "值".into(),
+            grand_total_caption: None,
+            values_axis: ValuesAxis::Col,
+            values_pos: None,
             hide_values_row: true,
             merge_labels: false,
             repeat_labels: false,
+            compact_indent: 1,
+            page_over_then_down: false,
+            page_wrap: 0,
             row_grand_totals: true,
             col_grand_totals: true,
             subtotal_pos: SubtotalPos::Bottom,
+            multiple_field_filters: true,
+            subtotal_hidden_items: false,
+            use_custom_lists: true,
             empty_cell_text: String::new(),
             error_cell_text: None,
             style_theme: PivotStyleTheme::Blue,
@@ -460,6 +711,22 @@ impl Default for PivotTableOptions {
             banded_rows: true,
             banded_cols: false,
             autofit_cols: true,
+            preserve_formatting: true,
+            show_tooltips: true,
+            show_drill: true,
+            show_headers: true,
+            classic_layout: false,
+            show_empty_rows: false,
+            show_empty_cols: false,
+            field_list_sort_az: false,
+            print_drill: false,
+            item_print_titles: true,
+            field_print_titles: false,
+            save_data: true,
+            enable_drill: true,
+            missing_items_limit: None,
+            alt_title: String::new(),
+            alt_desc: String::new(),
             show_data_bars: false,
             highlight_outliers: false,
             refresh_on_load: false,
@@ -474,7 +741,10 @@ impl Default for PivotTableOptions {
             collapsed_cols: Vec::new(),
             calc_fields: Vec::new(),
             calc_items: Vec::new(),
+            solve_order: Vec::new(),
             slicers: Vec::new(),
+            slicer_filters: BTreeMap::new(),
+            cell_style_overrides: BTreeMap::new(),
         }
     }
 }
@@ -567,9 +837,14 @@ pub struct PivotGridMeta {
     pub row_kinds: Vec<PivotRowKind>,
     pub row_indents: Vec<u8>,
     pub row_paths_by_grid_row: Vec<Option<Vec<String>>>,
+    /// Values-on-rows (`ValuesAxis::Row`) 时记录每一网格行对应的值字段索引
+    pub row_value_idx: Vec<Option<usize>>,
+    /// 自定义分类汇总行对应的聚合函数（None 表示自动/非自定义汇总行）
+    pub row_subtotal_agg: Vec<Option<Agg>>,
     pub col_paths_by_grid_col: Vec<Option<Vec<String>>>,
     pub col_is_grand_total: Vec<bool>,
     pub col_is_subtotal: Vec<bool>,
+    pub col_subtotal_agg: Vec<Option<Agg>>,
     pub col_value_idx: Vec<Option<usize>>,
     pub filter_buttons: Vec<PivotFilterButton>,
     pub collapse_buttons: Vec<PivotCollapseButton>,
@@ -578,6 +853,9 @@ pub struct PivotGridMeta {
     pub theme_accent_palette: Option<[[u8; 3]; 12]>,
     pub source_row_count: usize,
     pub matched_row_count: usize,
+    /// 最近一次由 `write_table_styled` 写入各格的样式 ID 快照，用于识别用户的手动格式化覆盖
+    pub written_style_ids: Vec<u16>,
+    pub written_stride: u32,
     /// Full leaf paths retained by a value filter, including children of collapsed groups.
     ranked_rows: Option<HashSet<Vec<String>>>,
     ranked_cols: Option<HashSet<Vec<String>>>,
@@ -611,6 +889,113 @@ impl PivotGridMeta {
         self.row_kinds.get(rel).copied()
     }
 
+    pub fn value_idx_at(&self, rel_r: usize, rel_c: usize) -> Option<usize> {
+        self.row_value_idx
+            .get(rel_r)
+            .copied()
+            .flatten()
+            .or_else(|| self.col_value_idx.get(rel_c).copied().flatten())
+    }
+
+    pub fn style_key_at(&self, r: u32, c: u32) -> Option<PivotStyleKey> {
+        if !self.contains(r, c) {
+            return None;
+        }
+        let rel_r = (r - self.anchor.0) as usize;
+        let rel_c = (c - self.anchor.1) as usize;
+        let rk = *self.row_kinds.get(rel_r)?;
+        let kind_code = match rk {
+            PivotRowKind::PageFilter => 0u8,
+            PivotRowKind::Blank => return None,
+            PivotRowKind::Header => 2,
+            PivotRowKind::GroupHeader(d) => 10u8.saturating_add(d.min(20) as u8),
+            PivotRowKind::Detail => 3,
+            PivotRowKind::Subtotal(d) => 40u8.saturating_add(d.min(20) as u8),
+            PivotRowKind::CalcItem => 4,
+            PivotRowKind::GrandTotal => 5,
+        };
+        match rk {
+            PivotRowKind::PageFilter => {
+                if let Some((fi, &(_, pc1, _pc2))) = self
+                    .page_filter_offsets
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &(pr, c1, c2))| pr == rel_r as u32 && (rel_c as u32 == c1 || rel_c as u32 == c2))
+                {
+                    return Some(if rel_c as u32 == pc1 {
+                        PivotStyleKey::PageLabel(fi)
+                    } else {
+                        PivotStyleKey::PageValue(fi)
+                    });
+                }
+                if rel_c == 0 {
+                    Some(PivotStyleKey::PageLabel(rel_r))
+                } else if rel_c == 1 {
+                    Some(PivotStyleKey::PageValue(rel_r))
+                } else {
+                    None
+                }
+            }
+            PivotRowKind::Header => {
+                let hr = rel_r.saturating_sub(self.page_filter_rows as usize);
+                Some(PivotStyleKey::Header(hr, rel_c))
+            }
+            PivotRowKind::Detail
+            | PivotRowKind::Subtotal(_)
+            | PivotRowKind::GrandTotal
+            | PivotRowKind::GroupHeader(_)
+            | PivotRowKind::CalcItem => {
+                let rp = self
+                    .row_paths_by_grid_row
+                    .get(rel_r)
+                    .and_then(|o| o.clone())
+                    .unwrap_or_default();
+                if rel_c < self.row_label_cols as usize {
+                    Some(PivotStyleKey::LabelCell {
+                        row_path: rp,
+                        row_kind: kind_code,
+                        label_col: rel_c,
+                        val_idx: self.row_value_idx.get(rel_r).copied().flatten(),
+                    })
+                } else {
+                    let cp = self
+                        .col_paths_by_grid_col
+                        .get(rel_c)
+                        .and_then(|o| o.clone())
+                        .unwrap_or_default();
+                    Some(PivotStyleKey::DataCell {
+                        row_path: rp,
+                        col_path: cp,
+                        row_kind: kind_code,
+                        val_idx: self.value_idx_at(rel_r, rel_c),
+                        is_grand_col: self.col_is_grand_total.get(rel_c).copied().unwrap_or(false),
+                        is_sub_col: self.col_is_subtotal.get(rel_c).copied().unwrap_or(false),
+                    })
+                }
+            }
+            PivotRowKind::Blank => None,
+        }
+    }
+
+    pub fn record_written_styles(&mut self, sheet: &Sheet) {
+        let h = self.rect.2.saturating_sub(self.rect.0) + 1;
+        let w = self.rect.3.saturating_sub(self.rect.1) + 1;
+        let total = (h as usize).saturating_mul(w as usize);
+        if total == 0 || total > 2_000_000 {
+            self.written_style_ids.clear();
+            self.written_stride = 0;
+            return;
+        }
+        let mut ids = Vec::with_capacity(total);
+        for r in self.rect.0..=self.rect.2 {
+            for c in self.rect.1..=self.rect.3 {
+                ids.push(sheet.style_of(r, c));
+            }
+        }
+        self.written_style_ids = ids;
+        self.written_stride = w;
+    }
+
     /// 针对任意透视表数据格构建下钻明细条件；点击表头或页筛选返回 None。
     pub fn drill_filter_at(&self, r: u32, c: u32) -> Option<DrillFilter> {
         if !self.contains(r, c) {
@@ -626,7 +1011,7 @@ impl PivotGridMeta {
             return None;
         }
         // 只对值列生效（行标签列不触发下钻）
-        if rel_c < self.row_label_cols as usize || self.col_value_idx.get(rel_c)?.is_none() {
+        if rel_c < self.row_label_cols as usize || self.value_idx_at(rel_r, rel_c).is_none() {
             return None;
         }
         let is_grand_row = matches!(rk, PivotRowKind::GrandTotal);
@@ -751,9 +1136,44 @@ impl PivotTableModel {
         self.spec.layout.grand_totals =
             self.options.row_grand_totals || self.options.col_grand_totals;
         self.spec.layout.sort = match self.options.row_ext.first().map(|e| e.sort) {
-            Some(FieldSortMode::Source) => AxisSort::Source,
+            Some(FieldSortMode::Source | FieldSortMode::Manual) => AxisSort::Source,
             _ => AxisSort::Pinyin,
         };
+    }
+
+    /// 刷新前快照用户在透视表单元格上手动施加的样式覆盖，供「更新时保留单元格格式」跨刷新还原。
+    pub fn snapshot_user_style_overrides(&mut self, sheet: &Sheet, styles: &StyleTable) {
+        if !self.options.preserve_formatting
+            || self.last_meta.written_style_ids.is_empty()
+            || self.last_meta.written_stride == 0
+        {
+            return;
+        }
+        let stride = self.last_meta.written_stride as usize;
+        let (r0, c0, r1, c1) = self.last_meta.rect;
+        for r in r0..=r1 {
+            let rel_r = (r - r0) as usize;
+            for c in c0..=c1 {
+                let rel_c = (c - c0) as usize;
+                let Some(&expected) = self.last_meta.written_style_ids.get(rel_r * stride + rel_c) else {
+                    continue;
+                };
+                let actual = sheet.style_of(r, c);
+                if actual == expected {
+                    continue;
+                }
+                let Some(key) = self.last_meta.style_key_at(r, c) else {
+                    continue;
+                };
+                if actual == 0 {
+                    self.options.cell_style_overrides.remove(&key);
+                } else {
+                    self.options
+                        .cell_style_overrides
+                        .insert(key, styles.get(actual).clone());
+                }
+            }
+        }
     }
 
     /// Data fields share a caption namespace, including repeated uses of the same source column.
@@ -1239,6 +1659,22 @@ struct RichAcc {
 
 impl RichAcc {
     fn for_agg(agg: Agg) -> Self {
+        Self::for_aggs(agg, &[])
+    }
+
+    fn for_aggs(agg: Agg, extra: &[Agg]) -> Self {
+        let mut need_variance = matches!(agg, Agg::StdDev | Agg::StdDevP | Agg::Var | Agg::VarP);
+        let mut need_minmax = matches!(agg, Agg::Min | Agg::Max);
+        let mut need_product = agg == Agg::Product;
+        let mut need_distinct = agg == Agg::DistinctCount;
+        let mut need_median = agg == Agg::Median;
+        for &a in extra {
+            need_variance |= matches!(a, Agg::StdDev | Agg::StdDevP | Agg::Var | Agg::VarP);
+            need_minmax |= matches!(a, Agg::Min | Agg::Max);
+            need_product |= a == Agg::Product;
+            need_distinct |= a == Agg::DistinctCount;
+            need_median |= a == Agg::Median;
+        }
         Self {
             error: None,
             count_nonempty: 0,
@@ -1250,11 +1686,11 @@ impl RichAcc {
             max: None,
             product: 1.0,
             has_product: false,
-            need_variance: matches!(agg, Agg::StdDev | Agg::StdDevP | Agg::Var | Agg::VarP),
-            need_minmax: matches!(agg, Agg::Min | Agg::Max),
-            need_product: agg == Agg::Product,
-            distinct: (agg == Agg::DistinctCount).then(Default::default),
-            samples: (agg == Agg::Median).then(Vec::new),
+            need_variance,
+            need_minmax,
+            need_product,
+            distinct: need_distinct.then(Default::default),
+            samples: need_median.then(Vec::new),
         }
     }
 
@@ -1445,6 +1881,221 @@ enum CalcExpr {
     Field(usize), // index into source header columns (0..=c2-c1)
     Neg(Box<CalcExpr>),
     Bin(char, Box<CalcExpr>, Box<CalcExpr>),
+}
+
+#[derive(Clone, Debug)]
+enum CompiledCalcField {
+    Fast(CalcExpr),
+    /// 含函数（IF / IFERROR / ROUND / ABS / MAX / MIN 等）或嵌套计算字段的通用公式
+    Formula(String),
+}
+
+fn calc_formula_workbook() -> &'static crate::model::Workbook {
+    static WB: std::sync::OnceLock<crate::model::Workbook> = std::sync::OnceLock::new();
+    WB.get_or_init(crate::model::Workbook::new_blank)
+}
+
+fn is_ident_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '+' | '-' | '*' | '/' | '^' | '(' | ')' | ',' | ';' | '=' | '<' | '>' | '&' | '%' | '!'
+        )
+}
+
+/// 将计算字段公式中的源字段名与前序计算字段名替换为分组汇总数值，得到可交给 `sheetcore::formula` 求值的纯标量公式。
+fn substitute_calc_field_tokens(
+    raw: &str,
+    field_vals: &[(String, f64)],
+) -> String {
+    let s = raw.trim().trim_start_matches('=').trim();
+    // 按字段名长度降序匹配，避免短字段名抢占长字段名前缀
+    let mut ordered: Vec<(&str, f64)> = field_vals
+        .iter()
+        .filter(|(n, _)| !n.is_empty())
+        .map(|(n, v)| (n.as_str(), *v))
+        .collect();
+    ordered.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        let rest = &s[i..];
+        let ch = rest.chars().next().unwrap();
+        // 字符串字面量原样保留
+        if ch == '"' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let c = s[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+                if c == '"' {
+                    if i < bytes.len() && s.as_bytes()[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // 单引号 `'字段名'` 或方括号 `[字段名]`
+        if ch == '\'' || ch == '[' {
+            let close = if ch == '\'' { '\'' } else { ']' };
+            if let Some(end_off) = rest[1..].find(close) {
+                let inner = rest[1..1 + end_off].trim();
+                if let Some(&(_, val)) = ordered.iter().find(|(n, _)| n.eq_ignore_ascii_case(inner)) {
+                    let num = if val.is_finite() { val } else { 0.0 };
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("({num})"));
+                    i += 1 + end_off + close.len_utf8();
+                    continue;
+                }
+            }
+        }
+        // 裸字段名（要求位于分隔边界，且后面不紧跟 `(` 以免误替换 Excel 函数名）
+        let at_start_boundary = i == 0
+            || s[..i]
+                .chars()
+                .next_back()
+                .is_none_or(is_ident_boundary);
+        if at_start_boundary {
+            let mut matched = false;
+            for &(fname, val) in &ordered {
+                if rest.len() >= fname.len()
+                    && rest.is_char_boundary(fname.len())
+                    && rest[..fname.len()].eq_ignore_ascii_case(fname)
+                {
+                    let after = &rest[fname.len()..];
+                    let next_non_ws = after.trim_start().chars().next();
+                    let next_ch = after.chars().next();
+                    let end_ok = next_ch.is_none_or(is_ident_boundary) && next_non_ws != Some('(');
+                    if end_ok {
+                        let num = if val.is_finite() { val } else { 0.0 };
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("({num})"));
+                        i += fname.len();
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn compile_calc_field(
+    expr: &str,
+    col_names: &[String],
+    prev_calc_names: &[String],
+) -> Option<CompiledCalcField> {
+    let trimmed = expr.trim().trim_start_matches('=').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(fast) = parse_calc_formula(trimmed, col_names) {
+        return Some(CompiledCalcField::Fast(fast));
+    }
+    // 尝试按完整 Excel 公式校验（用哑值 1.0 替换所有源字段 + 前序计算字段后看能否被公式编译器编译）
+    let mut probe: Vec<(String, f64)> = col_names.iter().map(|n| (n.clone(), 1.0)).collect();
+    for cn in prev_calc_names {
+        probe.push((cn.clone(), 1.0));
+    }
+    let substituted = substitute_calc_field_tokens(trimmed, &probe);
+    let res = crate::formula::eval_formula(calc_formula_workbook(), 0, &substituted);
+    if matches!(
+        res,
+        crate::formula::FValue::Error(crate::formula::ErrKind::Name)
+            | crate::formula::FValue::Error(crate::formula::ErrKind::Value)
+    ) && !trimmed.contains('(')
+    {
+        return None;
+    }
+    // 只要能正常编译求值（含 Div0 等运行时错误均允许），视为合法公式
+    if crate::formula::compile_at(&substituted, 0, 0).is_ok() {
+        Some(CompiledCalcField::Formula(trimmed.to_string()))
+    } else {
+        None
+    }
+}
+
+pub fn is_valid_calc_formula(expr: &str, col_names: &[String]) -> bool {
+    compile_calc_field(expr, col_names, &[]).is_some()
+}
+
+pub fn is_valid_calc_formula_with_calcs(
+    expr: &str,
+    col_names: &[String],
+    prev_calc_names: &[String],
+) -> bool {
+    compile_calc_field(expr, col_names, prev_calc_names).is_some()
+}
+
+fn eval_compiled_calc_field(
+    compiled: &CompiledCalcField,
+    col_names: &[String],
+    sums: &[f64],
+    prev_calc_vals: &[(String, f64)],
+) -> Value {
+    match compiled {
+        CompiledCalcField::Fast(expr) => match eval_calc_expr(expr, sums) {
+            Some(n) if n.is_finite() => Value::Number(n),
+            _ => Value::Error(crate::formula::ErrKind::Div0),
+        },
+        CompiledCalcField::Formula(raw) => {
+            let mut env: Vec<(String, f64)> = col_names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.clone(), sums.get(i).copied().unwrap_or(0.0)))
+                .collect();
+            for (n, v) in prev_calc_vals {
+                env.push((n.clone(), *v));
+            }
+            let substituted = substitute_calc_field_tokens(raw, &env);
+            match crate::formula::eval_formula(calc_formula_workbook(), 0, &substituted) {
+                crate::formula::FValue::Number(n) if n.is_finite() => Value::Number(n),
+                crate::formula::FValue::Bool(b) => Value::Number(if b { 1.0 } else { 0.0 }),
+                crate::formula::FValue::Error(e) => Value::Error(e),
+                crate::formula::FValue::Text(t) => Value::Text(t),
+                crate::formula::FValue::Empty => Value::Number(0.0),
+                _ => Value::Error(crate::formula::ErrKind::Value),
+            }
+        }
+    }
+}
+
+/// WPS / Excel 自定义序列排序识别（月份、星期、季度）
+fn custom_list_rank(caption: &str) -> Option<(usize, usize)> {
+    const LISTS: &[&[&str]] = &[
+        &["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"],
+        &["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
+        &["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"],
+        &["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"],
+        &["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"],
+        &["周日", "周一", "周二", "周三", "周四", "周五", "周六"],
+        &["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+        &["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"],
+        &["第一季度", "第二季度", "第三季度", "第四季度"],
+        &["q1", "q2", "q3", "q4"],
+    ];
+    let t = caption.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let low = t.to_ascii_lowercase();
+    for (li, list) in LISTS.iter().enumerate() {
+        if let Some(pos) = list.iter().position(|&item| item == t || item == low) {
+            return Some((li, pos));
+        }
+    }
+    None
 }
 
 fn parse_calc_formula(expr: &str, col_names: &[String]) -> Option<CalcExpr> {
@@ -3047,7 +3698,13 @@ fn compare_members(a: &str, b: &str, sort_a: &[u8], sort_b: &[u8]) -> std::cmp::
     member_class(a).cmp(&member_class(b)).then_with(|| {
         match (member_number(a), member_number(b)) {
             (Some(x), Some(y)) => x.total_cmp(&y),
-            _ => sort_a.cmp(sort_b).then_with(|| a.cmp(b)),
+            _ => match (crate::pivot::bucket_sort_key(a), crate::pivot::bucket_sort_key(b)) {
+                (Some((ga, xa)), Some((gb, xb))) => ga
+                    .cmp(&gb)
+                    .then_with(|| xa.total_cmp(&xb))
+                    .then_with(|| a.cmp(b)),
+                _ => sort_a.cmp(sort_b).then_with(|| a.cmp(b)),
+            },
         }
     })
 }
@@ -3482,15 +4139,52 @@ pub(crate) fn compute_table_inner(
         fmt_pivot_key(date_cols.contains(&col), group, raw)
     };
     let fmt_row_key = |depth: usize, raw: &str| -> String {
+        if let Some(custom) = opts
+            .row_ext
+            .get(depth)
+            .and_then(|e| e.item_captions.get(raw))
+            .filter(|s| !s.is_empty())
+        {
+            return custom.clone();
+        }
         spec.rows
             .get(depth)
             .map_or_else(|| raw.to_string(), |rf| fmt_key(rf.col, &rf.group, raw))
     };
     let fmt_col_key = |depth: usize, raw: &str| -> String {
+        if let Some(custom) = opts
+            .col_ext
+            .get(depth)
+            .and_then(|e| e.item_captions.get(raw))
+            .filter(|s| !s.is_empty())
+        {
+            return custom.clone();
+        }
         spec.cols
             .get(depth)
             .map_or_else(|| raw.to_string(), |cf| fmt_key(cf.col, &cf.group, raw))
     };
+    let row_hdr = |depth: usize| -> String {
+        opts.row_ext
+            .get(depth)
+            .and_then(|e| e.custom_caption.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| hdr(spec.rows[depth].col))
+    };
+    let col_hdr = |depth: usize| -> String {
+        opts.col_ext
+            .get(depth)
+            .and_then(|e| e.custom_caption.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| hdr(spec.cols[depth].col))
+    };
+    let grand_caption = opts
+        .grand_total_caption
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("总计");
     let cell_label = |col: u32, group: &GroupBy, raw: &str| -> Value {
         if *group == GroupBy::None
             && crate::pivot::member_date(raw).is_none()
@@ -3501,18 +4195,39 @@ pub(crate) fn compute_table_inner(
         Value::text(fmt_key(col, group, raw))
     };
     let row_label = |depth: usize, raw: &str| {
+        if let Some(custom) = opts
+            .row_ext
+            .get(depth)
+            .and_then(|e| e.item_captions.get(raw))
+            .filter(|s| !s.is_empty())
+        {
+            return Value::text(custom.as_str());
+        }
         let field = &spec.rows[depth];
         cell_label(field.col, &field.group, raw)
     };
+    let col_label_val = |depth: usize, raw: &str| {
+        if let Some(custom) = opts
+            .col_ext
+            .get(depth)
+            .and_then(|e| e.item_captions.get(raw))
+            .filter(|s| !s.is_empty())
+        {
+            return Value::text(custom.as_str());
+        }
+        let field = &spec.cols[depth];
+        cell_label(field.col, &field.group, raw)
+    };
 
-    // 解析计算字段
-    let parsed_calc_fields: Vec<(String, CalcExpr)> = opts
-        .calc_fields
-        .iter()
-        .filter_map(|(name, formula)| {
-            parse_calc_formula(formula, &src_headers).map(|e| (name.clone(), e))
-        })
-        .collect();
+    // 解析计算字段（支持四则快速路径、完整 Excel 公式与引用前序计算字段）
+    let mut parsed_calc_fields: Vec<(String, CompiledCalcField)> = Vec::new();
+    let mut prev_calc_names: Vec<String> = Vec::new();
+    for (name, formula) in &opts.calc_fields {
+        if let Some(compiled) = compile_calc_field(formula, &src_headers, &prev_calc_names) {
+            parsed_calc_fields.push((name.clone(), compiled));
+            prev_calc_names.push(name.clone());
+        }
+    }
 
     // 所有实际要输出的「值槽」：常规 ValueField + 计算字段
     let base_val_count = spec.values.len();
@@ -3542,13 +4257,18 @@ pub(crate) fn compute_table_inner(
         })
         .collect();
 
-    // 预编译页筛选
-    let compiled_page_filters: Vec<(u32, FxHashSet<&str>)> = spec
+    // 预编译页筛选与非侵入式切片器筛选
+    let mut compiled_page_filters: Vec<(u32, FxHashSet<&str>)> = spec
         .filters
         .iter()
         .filter(|f| !f.keep.is_empty())
         .map(|f| (f.col, f.keep.iter().map(String::as_str).collect()))
         .collect();
+    for (&col, keep) in &opts.slicer_filters {
+        if !keep.is_empty() && !spec.filters.iter().any(|f| f.col == col) {
+            compiled_page_filters.push((col, keep.iter().map(String::as_str).collect()));
+        }
+    }
 
     // 预编译行/列各层隐藏项
     let date_system = crate::formula::current_date_system();
@@ -3587,12 +4307,22 @@ pub(crate) fn compute_table_inner(
         .collect();
 
     // 聚合容器：row_path -> col_path -> (Vec<RichAcc>, Option<Vec<f64>> source-col sums)
+    let mut extra_subtotal_aggs: Vec<Agg> = Vec::new();
+    for ext in opts.row_ext.iter().chain(&opts.col_ext) {
+        if let SubtotalMode::Custom(aggs) = ext.effective_subtotal_mode() {
+            for a in aggs {
+                if !extra_subtotal_aggs.contains(&a) {
+                    extra_subtotal_aggs.push(a);
+                }
+            }
+        }
+    }
     type CellBucket = PivotCellBucket;
     let make_bucket = || -> CellBucket {
         let accs = spec
             .values
             .iter()
-            .map(|vf| RichAcc::for_agg(vf.agg))
+            .map(|vf| RichAcc::for_aggs(vf.agg, &extra_subtotal_aggs))
             .collect();
         let sums = if has_calc_fields {
             vec![0.0f64; n_src_cols]
@@ -3603,6 +4333,10 @@ pub(crate) fn compute_table_inner(
     };
 
     let mut data: BTreeMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> = BTreeMap::new();
+    let track_hidden_for_subtotals = opts.subtotal_hidden_items
+        && (row_hidden.iter().any(|h| !h.is_empty()) || col_hidden.iter().any(|h| !h.is_empty()));
+    let mut unfiltered_data: BTreeMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> =
+        BTreeMap::new();
     let mut row_first: HashMap<Vec<String>, usize> = HashMap::new();
     let mut col_first: HashMap<Vec<String>, usize> = HashMap::new();
 
@@ -3624,11 +4358,130 @@ pub(crate) fn compute_table_inner(
         }
     };
 
-    let scan_r2 = source_sheet
-        .used_bounds()
-        .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
+    if track_hidden_for_subtotals {
+        if first_row <= r2 {
+            // 仅当启用「分类汇总包含隐藏项」且存在轴隐藏项时，同步累计 `unfiltered_data` 供小计聚合
+            let area = source_row_count as u64 * u64::from(c2.saturating_sub(c1).saturating_add(1));
+            let sparse_rows = (area >= 65_536 && area > (source_sheet.len() as u64).saturating_mul(8)).then(|| {
+                let mut populated = vec![false; source_row_count];
+                for (pos, cell) in source_sheet.iter_rect_views((first_row, c1, r2, c2)) {
+                    if !matches!(cell.value().as_ref(), Value::Empty) {
+                        populated[(pos.row - first_row) as usize] = true;
+                    }
+                }
+                populated
+            });
+            for r in first_row..=r2 {
+                let any_in_row = sparse_rows.as_ref().map_or_else(
+                    || (c1..=c2).any(|c| !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty)),
+                    |populated| populated[(r - first_row) as usize],
+                );
+                if !any_in_row {
+                    continue;
+                }
+                let mut pass = true;
+                for (fc, allowed) in &compiled_page_filters {
+                    if !member_is_selected(&cached_source_key(source_sheet, date_styles.as_ref(), r, *fc, &GroupBy::None), allowed) {
+                        pass = false;
+                        break;
+                    }
+                }
+                if !pass {
+                    continue;
+                }
+                if date_predicates.iter().any(|(col, filter)| {
+                    date_styles.as_ref().is_some_and(|s| !s.contains(source_sheet.style_of(r, *col)))
+                        || !filter.matches(source_sheet.value_ref(r, *col).as_ref(), date_system)
+                }) {
+                    continue;
+                }
+                let mut hidden_by_manual = false;
+                let mut rpath = Vec::with_capacity(spec.rows.len());
+                for (i, rf) in spec.rows.iter().enumerate() {
+                    let k = cached_source_key(source_sheet, date_styles.as_ref(), r, rf.col, &rf.group);
+                    if opts.row_ext.get(i).and_then(|e| e.label_filter.as_ref())
+                        .is_some_and(|f| !f.matches_caption(&fmt_row_key(i, &k)))
+                    {
+                        pass = false;
+                        break;
+                    }
+                    if member_is_selected(&k, &row_hidden[i]) {
+                        hidden_by_manual = true;
+                    }
+                    rpath.push(k);
+                }
+                if !pass {
+                    continue;
+                }
+                let mut cpath = Vec::with_capacity(spec.cols.len());
+                for (i, cf) in spec.cols.iter().enumerate() {
+                    let k = cached_source_key(source_sheet, date_styles.as_ref(), r, cf.col, &cf.group);
+                    if opts.col_ext.get(i).and_then(|e| e.label_filter.as_ref())
+                        .is_some_and(|f| !f.matches_caption(&fmt_col_key(i, &k)))
+                    {
+                        pass = false;
+                        break;
+                    }
+                    if member_is_selected(&k, &col_hidden[i]) {
+                        hidden_by_manual = true;
+                    }
+                    cpath.push(k);
+                }
+                if !pass {
+                    continue;
+                }
+                let ub = unfiltered_data
+                    .entry(rpath.clone())
+                    .or_default()
+                    .entry(cpath.clone())
+                    .or_insert_with(make_bucket);
+                ub.2 += 1;
+                for (vi, vf) in spec.values.iter().enumerate() {
+                    let v = source_sheet.value_ref(r, vf.col);
+                    ub.0[vi].push(Some(v.as_ref()));
+                }
+                if has_calc_fields {
+                    for ci in 0..n_src_cols {
+                        let v = source_sheet.value_ref(r, c1 + ci as u32);
+                        if let Value::Number(n) = v.as_ref() && n.is_finite() {
+                            ub.1[ci] += *n;
+                        }
+                    }
+                }
+                if hidden_by_manual {
+                    continue;
+                }
+                matched_row_count += 1;
+                let ord = matched_row_count;
+                row_first.entry(rpath.clone()).or_insert(ord);
+                col_first.entry(cpath.clone()).or_insert(ord);
 
-    if first_row <= scan_r2 {
+                let bucket = data
+                    .entry(rpath)
+                    .or_default()
+                    .entry(cpath)
+                    .or_insert_with(make_bucket);
+                bucket.2 += 1;
+                for (vi, vf) in spec.values.iter().enumerate() {
+                    let v = source_sheet.value_ref(r, vf.col);
+                    bucket.0[vi].push(Some(v.as_ref()));
+                }
+                if has_calc_fields {
+                    for ci in 0..n_src_cols {
+                        let v = source_sheet.value_ref(r, c1 + ci as u32);
+                        if let Value::Number(n) = v.as_ref() && n.is_finite() {
+                            bucket.1[ci] += *n;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let scan_r2 = source_sheet
+            .used_bounds()
+            .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
+
+        if first_row <= scan_r2 {
         let p_lo = first_row / PAGE_ROWS;
         let p_hi = scan_r2 / PAGE_ROWS;
         let occupied_pages: Vec<(u32, &crate::store::Page)> = source_sheet
@@ -4521,17 +5374,33 @@ pub(crate) fn compute_table_inner(
             }
         }
     }
+    }
 
-    let finish_slot = |bucket: &CellBucket, vi: usize| -> Value {
+    let finish_slot_agg = |bucket: &CellBucket, vi: usize, agg_override: Option<Agg>| -> Value {
         if vi < base_val_count {
-            bucket.0[vi].finish(spec.values[vi].agg)
+            bucket.0[vi].finish(agg_override.unwrap_or(spec.values[vi].agg))
         } else {
-            let (_, expr) = &parsed_calc_fields[vi - base_val_count];
-            match eval_calc_expr(expr, &bucket.1) {
-                Some(n) if n.is_finite() => Value::Number(n),
-                _ => Value::Error(crate::formula::ErrKind::Div0),
+            let target_ci = vi - base_val_count;
+            let mut prev_vals: Vec<(String, f64)> = Vec::with_capacity(target_ci);
+            for idx in 0..=target_ci {
+                let (cname, compiled) = &parsed_calc_fields[idx];
+                let val = eval_compiled_calc_field(compiled, &src_headers, &bucket.1, &prev_vals);
+                if idx == target_ci {
+                    return val;
+                }
+                if let Value::Number(n) = val
+                    && n.is_finite()
+                {
+                    prev_vals.push((cname.clone(), n));
+                } else {
+                    prev_vals.push((cname.clone(), 0.0));
+                }
             }
+            Value::Error(crate::formula::ErrKind::Value)
         }
+    };
+    let finish_slot = |bucket: &CellBucket, vi: usize| -> Value {
+        finish_slot_agg(bucket, vi, None)
     };
 
     // 4. 计算各行路径/列路径的排序键、TopN 与折叠视图
@@ -4560,6 +5429,46 @@ pub(crate) fn compute_table_inner(
         let entry = row_totals_map.entry(rp.clone()).or_insert_with(make_bucket);
         for b in cols_map.values() {
             merge_bucket(entry, b);
+        }
+    }
+    // 「显示无数据的项目」(showAll="1")：确保源数据中未隐藏的项即使筛选后无记录也能在轴上占位
+    if spec.rows.len() == 1
+        && opts.row_ext.first().is_some_and(|e| e.show_all_items)
+    {
+        let items = distinct_field_items_with_styles(
+            source_sheet,
+            styles,
+            spec.source,
+            spec.rows[0].col,
+            &spec.rows[0].group,
+        );
+        for (idx, it) in items.into_iter().enumerate() {
+            if member_is_selected(&it.key, &row_hidden[0]) {
+                continue;
+            }
+            let rp = vec![it.key];
+            row_first.entry(rp.clone()).or_insert(matched_row_count + idx + 1);
+            data.entry(rp.clone()).or_default();
+            row_totals_map.entry(rp).or_insert_with(make_bucket);
+        }
+    }
+    if spec.cols.len() == 1
+        && opts.col_ext.first().is_some_and(|e| e.show_all_items)
+    {
+        let items = distinct_field_items_with_styles(
+            source_sheet,
+            styles,
+            spec.source,
+            spec.cols[0].col,
+            &spec.cols[0].group,
+        );
+        for (idx, it) in items.into_iter().enumerate() {
+            if member_is_selected(&it.key, &col_hidden[0]) {
+                continue;
+            }
+            let cp = vec![it.key];
+            col_first.entry(cp.clone()).or_insert(matched_row_count + idx + 1);
+            col_totals_map.entry(cp).or_insert_with(make_bucket);
         }
     }
 
@@ -4675,6 +5584,19 @@ pub(crate) fn compute_table_inner(
                 }
             }
         }
+        let manual_ranks: Vec<HashMap<&str, usize>> = (0..depth)
+            .map(|d| {
+                let mut m = HashMap::new();
+                if let Some(ext) = exts.get(d)
+                    && ext.sort == FieldSortMode::Manual
+                {
+                    for (idx, key) in ext.manual_order.iter().enumerate() {
+                        m.entry(key.as_str()).or_insert(idx);
+                    }
+                }
+                m
+            })
+            .collect();
         let mut out = paths;
         out.sort_by(|a, b| {
             for d in 0..depth {
@@ -4686,14 +5608,34 @@ pub(crate) fn compute_table_inner(
                 let pb: &[String] = &b[..=d];
                 let ord = match mode {
                     FieldSortMode::PinyinAsc => {
-                        let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
-                        let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
-                        compare_members(&a[d], &b[d], ka, kb)
+                        if opts.use_custom_lists
+                            && let (Some((la, ia)), Some((lb, ib))) = (
+                                custom_list_rank(&member_caption(&a[d])),
+                                custom_list_rank(&member_caption(&b[d])),
+                            )
+                            && la == lb
+                        {
+                            ia.cmp(&ib)
+                        } else {
+                            let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
+                            let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
+                            compare_members(&a[d], &b[d], ka, kb)
+                        }
                     }
                     FieldSortMode::PinyinDesc => {
-                        let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
-                        let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
-                        compare_members(&b[d], &a[d], kb, ka)
+                        if opts.use_custom_lists
+                            && let (Some((la, ia)), Some((lb, ib))) = (
+                                custom_list_rank(&member_caption(&a[d])),
+                                custom_list_rank(&member_caption(&b[d])),
+                            )
+                            && la == lb
+                        {
+                            ib.cmp(&ia)
+                        } else {
+                            let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
+                            let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
+                            compare_members(&b[d], &a[d], kb, ka)
+                        }
                     }
                     FieldSortMode::ValueDesc(vi) => {
                         let va = prefix_bucket
@@ -4722,6 +5664,21 @@ pub(crate) fn compute_table_inner(
                         let ob = prefix_ord.get(pb).copied().unwrap_or(usize::MAX);
                         oa.cmp(&ob)
                     }
+                    FieldSortMode::Manual => {
+                        let ra = manual_ranks
+                            .get(d)
+                            .and_then(|m| m.get(a[d].as_str()).copied())
+                            .unwrap_or(usize::MAX);
+                        let rb = manual_ranks
+                            .get(d)
+                            .and_then(|m| m.get(b[d].as_str()).copied())
+                            .unwrap_or(usize::MAX);
+                        ra.cmp(&rb).then_with(|| {
+                            let oa = prefix_ord.get(pa).copied().unwrap_or(usize::MAX);
+                            let ob = prefix_ord.get(pb).copied().unwrap_or(usize::MAX);
+                            oa.cmp(&ob)
+                        })
+                    }
                 };
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
@@ -4742,18 +5699,25 @@ pub(crate) fn compute_table_inner(
     let raw_row_paths = row_totals_map.keys().cloned().collect();
     let row_paths = sort_paths(raw_row_paths, &opts.row_ext, &row_first, &row_totals_map);
 
-    // 5. 构建列槽位（支持列字段多级小计 + 折叠）
+    // 5. 构建列槽位（支持列字段多级小计、自定义多函数小计 + 折叠）
     #[derive(Clone, Debug)]
     enum ActiveColSlot {
         Leaf(Vec<String>),
-        Collapsed { prefix: Vec<String> },
-        Subtotal { prefix: Vec<String> },
+        Collapsed { prefix: Vec<String>, agg: Option<Agg> },
+        Subtotal { prefix: Vec<String>, agg: Option<Agg> },
     }
     impl ActiveColSlot {
         fn path(&self) -> &[String] {
             match self {
                 Self::Leaf(path) => path,
-                Self::Collapsed { prefix } | Self::Subtotal { prefix } => prefix,
+                Self::Collapsed { prefix, .. } | Self::Subtotal { prefix, .. } => prefix,
+            }
+        }
+
+        fn subtotal_agg(&self) -> Option<Agg> {
+            match self {
+                Self::Leaf(_) => None,
+                Self::Collapsed { agg, .. } | Self::Subtotal { agg, .. } => *agg,
             }
         }
 
@@ -4777,9 +5741,9 @@ pub(crate) fn compute_table_inner(
             } else {
                 let prefix = path[..=col.depth].to_vec();
                 if col.trailing_total {
-                    ActiveColSlot::Subtotal { prefix }
+                    ActiveColSlot::Subtotal { prefix, agg: col.subtotal_agg }
                 } else {
-                    ActiveColSlot::Collapsed { prefix }
+                    ActiveColSlot::Collapsed { prefix, agg: col.subtotal_agg }
                 }
             });
         }
@@ -4787,8 +5751,17 @@ pub(crate) fn compute_table_inner(
         col_slots.extend(col_paths.iter().cloned().map(ActiveColSlot::Leaf));
     }
 
-    // 6. 计算表头维度与列布局
-    let row_label_cols = if spec.rows.is_empty() {
+    // 6. 计算表头维度与列布局（支持多值字段 Σ 值位于列轴或行轴任意位置）
+    let values_on_rows = total_val_count >= 2 && opts.values_axis == ValuesAxis::Row;
+    let val_row_pos = opts.values_pos.unwrap_or(spec.rows.len()).min(spec.rows.len());
+    let val_col_pos = opts.values_pos.unwrap_or(spec.cols.len()).min(spec.cols.len());
+    let row_label_cols = if values_on_rows {
+        if opts.report_layout == ReportLayout::Compact {
+            1
+        } else {
+            spec.rows.len() + 1
+        }
+    } else if spec.rows.is_empty() {
         usize::from(!spec.cols.is_empty() && total_val_count == 1)
     } else if opts.report_layout == ReportLayout::Compact {
         1
@@ -4796,11 +5769,101 @@ pub(crate) fn compute_table_inner(
         spec.rows.len()
     };
     let show_col_grand = !spec.cols.is_empty() && opts.row_grand_totals;
-    let slot_width = if spec.cols.is_empty() { total_val_count } else { total_val_count.max(1) };
-    let grand_block = if show_col_grand { slot_width } else { 0 };
-    let data_col_count = col_slots.len() * slot_width;
-    let grand_base = row_label_cols + data_col_count;
-    let total_cols = (grand_base + grand_block).max(1);
+
+    #[derive(Clone, Copy, Debug)]
+    struct ColEntry {
+        slot_idx: Option<usize>,
+        val_idx: Option<usize>,
+        is_grand: bool,
+    }
+    let mut col_entries: Vec<ColEntry> = Vec::new();
+    let interleaved_col_vals = !values_on_rows && total_val_count >= 2 && val_col_pos < spec.cols.len();
+    if values_on_rows {
+        for si in 0..col_slots.len() {
+            col_entries.push(ColEntry {
+                slot_idx: Some(si),
+                val_idx: None,
+                is_grand: false,
+            });
+        }
+        if show_col_grand {
+            col_entries.push(ColEntry {
+                slot_idx: None,
+                val_idx: None,
+                is_grand: true,
+            });
+        }
+    } else if !interleaved_col_vals {
+        let slot_width = if spec.cols.is_empty() {
+            total_val_count
+        } else {
+            total_val_count.max(1)
+        };
+        for si in 0..col_slots.len() {
+            for vi in 0..slot_width {
+                col_entries.push(ColEntry {
+                    slot_idx: Some(si),
+                    val_idx: (vi < total_val_count).then_some(vi),
+                    is_grand: false,
+                });
+            }
+        }
+        if show_col_grand {
+            for vi in 0..slot_width {
+                col_entries.push(ColEntry {
+                    slot_idx: None,
+                    val_idx: (vi < total_val_count).then_some(vi),
+                    is_grand: true,
+                });
+            }
+        }
+    } else {
+        let mut i = 0;
+        while i < col_slots.len() {
+            let p = col_slots[i].path();
+            if p.len() <= val_col_pos {
+                for vi in 0..total_val_count {
+                    col_entries.push(ColEntry {
+                        slot_idx: Some(i),
+                        val_idx: Some(vi),
+                        is_grand: false,
+                    });
+                }
+                i += 1;
+            } else {
+                let pref = &p[..val_col_pos];
+                let mut end = i + 1;
+                while end < col_slots.len() {
+                    let np = col_slots[end].path();
+                    if np.len() > val_col_pos && &np[..val_col_pos] == pref {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for vi in 0..total_val_count {
+                    for si in i..end {
+                        col_entries.push(ColEntry {
+                            slot_idx: Some(si),
+                            val_idx: Some(vi),
+                            is_grand: false,
+                        });
+                    }
+                }
+                i = end;
+            }
+        }
+        if show_col_grand {
+            for vi in 0..total_val_count {
+                col_entries.push(ColEntry {
+                    slot_idx: None,
+                    val_idx: Some(vi),
+                    is_grand: true,
+                });
+            }
+        }
+    }
+    let total_cols = (row_label_cols + col_entries.len()).max(1);
 
     let value_captions = model.value_captions(source_sheet);
     let val_caption = |vi: usize| -> String {
@@ -4811,6 +5874,36 @@ pub(crate) fn compute_table_inner(
         }
     };
 
+    // 计算页筛选多列排布（支持「先列后行 / 先行后列」与每行/每列字段数 page_wrap）
+    let mut page_offsets: Vec<(u32, u32, u32)> = Vec::with_capacity(page_filters.len());
+    let wrap = opts.page_wrap;
+    for fi in 0..page_filters.len() {
+        let idx = fi as u32;
+        let (rel_r, col_grp) = if wrap == 0 {
+            if opts.page_over_then_down {
+                (0, idx)
+            } else {
+                (idx, 0)
+            }
+        } else if opts.page_over_then_down {
+            (idx / wrap, idx % wrap)
+        } else {
+            (idx % wrap, idx / wrap)
+        };
+        let lbl_c = col_grp * 3;
+        page_offsets.push((rel_r, lbl_c, lbl_c + 1));
+    }
+    let page_used_rows: u32 = page_offsets
+        .iter()
+        .map(|&(r, _, _)| r + 1)
+        .max()
+        .unwrap_or(0);
+    let page_filter_rows = if page_filters.is_empty() {
+        0
+    } else {
+        page_used_rows + 1
+    };
+
     // 表头构建
     let mut headers: Vec<Vec<String>> = Vec::new();
     let mut header_values = HashMap::new();
@@ -4818,11 +5911,7 @@ pub(crate) fn compute_table_inner(
     let mut meta = PivotGridMeta {
         anchor: model.anchor,
         body_cols: total_cols.max(1) as u32,
-        page_filter_rows: if page_filters.is_empty() {
-            0
-        } else {
-            page_filters.len() as u32 + 1
-        },
+        page_filter_rows,
         row_label_cols: row_label_cols as u32,
         theme_accent_palette: model.last_meta.theme_accent_palette,
         source_row_count,
@@ -4837,15 +5926,20 @@ pub(crate) fn compute_table_inner(
 
     let (r0, c0) = model.anchor;
     // 记录页筛选行元信息与下拉按钮
-    for (fi, (fname, _)) in page_filters.iter().enumerate() {
-        let active = !spec.filters[fi].keep.is_empty();
+    for _ in 0..page_used_rows {
         meta.row_kinds.push(PivotRowKind::PageFilter);
         meta.row_indents.push(0);
         meta.row_paths_by_grid_row.push(None);
-        meta.page_filter_offsets.push((fi as u32, 0, 1));
+        meta.row_value_idx.push(None);
+        meta.row_subtotal_agg.push(None);
+    }
+    for (fi, (fname, _)) in page_filters.iter().enumerate() {
+        let active = !spec.filters[fi].keep.is_empty();
+        let (rel_r, rel_c1, rel_c2) = page_offsets[fi];
+        meta.page_filter_offsets.push((rel_r, rel_c1, rel_c2));
         meta.filter_buttons.push(PivotFilterButton {
-            row: r0 + fi as u32,
-            col: c0 + 1,
+            row: r0 + rel_r,
+            col: c0 + rel_c2,
             target: PivotFilterTarget::PageFilter(fi),
             active,
             label: fname.clone(),
@@ -4855,103 +5949,93 @@ pub(crate) fn compute_table_inner(
         meta.row_kinds.push(PivotRowKind::Blank);
         meta.row_indents.push(0);
         meta.row_paths_by_grid_row.push(None);
+        meta.row_value_idx.push(None);
+        meta.row_subtotal_agg.push(None);
     }
 
     let head_start_row = r0 + meta.page_filter_rows;
     let mut col_paths_by_grid_col: Vec<Option<Vec<String>>> = vec![None; total_cols];
     let mut col_is_grand_total = vec![false; total_cols];
     let mut col_is_subtotal = vec![false; total_cols];
+    let mut col_subtotal_agg: Vec<Option<Agg>> = vec![None; total_cols];
     let mut col_value_idx: Vec<Option<usize>> = vec![None; total_cols];
 
-    for (si, slot) in col_slots.iter().enumerate() {
-        let base_c = row_label_cols + si * total_val_count.max(1);
-        for vi in 0..total_val_count.max(1) {
-            let gc = base_c + vi;
-            if gc < total_cols {
-                col_value_idx[gc] = (vi < total_val_count).then_some(vi);
-                match slot {
-                    ActiveColSlot::Leaf(p) => col_paths_by_grid_col[gc] = Some(p.clone()),
-                    ActiveColSlot::Collapsed { prefix, .. } => {
-                        col_paths_by_grid_col[gc] = Some(prefix.clone());
-                    }
-                    ActiveColSlot::Subtotal { prefix, .. } => {
-                        col_paths_by_grid_col[gc] = Some(prefix.clone());
-                        col_is_subtotal[gc] = true;
-                    }
+    for (ci, entry) in col_entries.iter().enumerate() {
+        let gc = row_label_cols + ci;
+        if gc >= total_cols {
+            continue;
+        }
+        col_value_idx[gc] = entry.val_idx;
+        col_is_grand_total[gc] = entry.is_grand;
+        if let Some(si) = entry.slot_idx {
+            match &col_slots[si] {
+                ActiveColSlot::Leaf(p) => col_paths_by_grid_col[gc] = Some(p.clone()),
+                ActiveColSlot::Collapsed { prefix, agg } => {
+                    col_paths_by_grid_col[gc] = Some(prefix.clone());
+                    col_subtotal_agg[gc] = *agg;
+                }
+                ActiveColSlot::Subtotal { prefix, agg } => {
+                    col_paths_by_grid_col[gc] = Some(prefix.clone());
+                    col_is_subtotal[gc] = true;
+                    col_subtotal_agg[gc] = *agg;
                 }
             }
         }
     }
-    for vi in 0..grand_block {
-        let gc = grand_base + vi;
-        if gc < total_cols {
-            col_is_grand_total[gc] = true;
-            col_value_idx[gc] = (vi < total_val_count).then_some(vi);
-        }
-    }
 
-    // 生成表头行（0 列字段 = 1 行；1 列字段 = 2 行或 3 行；多列字段 = depth + 1 行）
-    if spec.cols.is_empty() {
-        if total_val_count > 1 && !opts.hide_values_row {
-            let mut title = vec![String::new(); total_cols];
-            title[row_label_cols] = opts.data_caption.clone();
-            headers.push(title);
+    let fill_row_headers = |row_vec: &mut [String],
+                            target_row: u32,
+                            buttons: &mut Vec<PivotFilterButton>| {
+        if !opts.show_headers {
+            return;
         }
-        let field_header_row = head_start_row + headers.len() as u32;
-        let mut h = vec![String::new(); total_cols];
+        if values_on_rows && spec.rows.is_empty() {
+            if !row_vec.is_empty() {
+                row_vec[0] = opts.data_caption.clone();
+            }
+            return;
+        }
         if !spec.rows.is_empty() && opts.report_layout == ReportLayout::Compact {
-            h[0] = "行标签".into();
+            row_vec[0] = "行标签".into();
             let active = opts.row_ext.iter().any(AxisFieldExt::is_filtered);
-            meta.filter_buttons.push(PivotFilterButton {
-                row: field_header_row,
+            buttons.push(PivotFilterButton {
+                row: target_row,
                 col: c0,
                 target: PivotFilterTarget::RowField(0),
                 active,
-                label: hdr(spec.rows[0].col),
+                label: row_hdr(0),
             });
+        } else if values_on_rows {
+            let mut col_cursor = 0usize;
+            for i in 0..=spec.rows.len() {
+                if i == val_row_pos {
+                    if col_cursor < row_vec.len() {
+                        row_vec[col_cursor] = opts.data_caption.clone();
+                    }
+                    col_cursor += 1;
+                }
+                if i < spec.rows.len() {
+                    if col_cursor < row_vec.len() {
+                        row_vec[col_cursor] = row_hdr(i);
+                        let active = opts
+                            .row_ext
+                            .get(i)
+                            .is_some_and(AxisFieldExt::is_filtered);
+                        buttons.push(PivotFilterButton {
+                            row: target_row,
+                            col: c0 + col_cursor as u32,
+                            target: PivotFilterTarget::RowField(i),
+                            active,
+                            label: row_vec[col_cursor].clone(),
+                        });
+                    }
+                    col_cursor += 1;
+                }
+            }
         } else {
-            for (i, rf) in spec.rows.iter().enumerate() {
-                h[i] = hdr(rf.col);
-                let active = opts
-                    .row_ext
-                    .get(i)
-                    .is_some_and(AxisFieldExt::is_filtered);
-                meta.filter_buttons.push(PivotFilterButton {
-                    row: field_header_row,
-                    col: c0 + i as u32,
-                    target: PivotFilterTarget::RowField(i),
-                    active,
-                    label: h[i].clone(),
-                });
-            }
-        }
-        for vi in 0..total_val_count {
-            let gc = row_label_cols + vi;
-            if gc < total_cols {
-                h[gc] = val_caption(vi);
-            }
-        }
-        headers.push(h);
-    } else {
-        // 对齐 Excel 布局：
-        // - 单值字段（或无值字段）：`col_depth + 1` 行表头；第 0 行左上角放值字段名、列区放列字段名，
-        //   最后一层列项行（第 `col_depth` 行）左侧同行放行字段名与行筛选按钮。
-        // - 多值字段（>= 2 个）：`col_depth + 2` 行表头；追加底行放行字段名与各列值字段名。
-        let has_multi_vals = total_val_count > 1;
-        let fill_row_headers = |row_vec: &mut [String], target_row: u32, buttons: &mut Vec<PivotFilterButton>| {
-            if !spec.rows.is_empty() && opts.report_layout == ReportLayout::Compact {
-                row_vec[0] = "行标签".into();
-                let active = opts.row_ext.iter().any(AxisFieldExt::is_filtered);
-                buttons.push(PivotFilterButton {
-                    row: target_row,
-                    col: c0,
-                    target: PivotFilterTarget::RowField(0),
-                    active,
-                    label: hdr(spec.rows[0].col),
-                });
-            } else {
-                for (i, rf) in spec.rows.iter().enumerate() {
-                    row_vec[i] = hdr(rf.col);
+            for i in 0..spec.rows.len() {
+                if i < row_vec.len() {
+                    row_vec[i] = row_hdr(i);
                     let active = opts
                         .row_ext
                         .get(i)
@@ -4965,88 +6049,156 @@ pub(crate) fn compute_table_inner(
                     });
                 }
             }
-        };
+        }
+    };
 
-        // 第 0 行：列字段标签行（单值字段时左上角放值字段标题，右侧放列字段名与列筛选下拉按钮）
+    // 生成表头行（0 列字段 = 1 行；1 列字段 = 2 行或 3 行；多列字段 = depth + 1/+2 行）
+    if spec.cols.is_empty() {
+        if !values_on_rows && total_val_count > 1 && !opts.hide_values_row {
+            let mut title = vec![String::new(); total_cols];
+            if opts.show_headers && row_label_cols < total_cols {
+                title[row_label_cols] = opts.data_caption.clone();
+            }
+            headers.push(title);
+        }
+        let field_header_row = head_start_row + headers.len() as u32;
+        let mut h = vec![String::new(); total_cols];
+        fill_row_headers(&mut h, field_header_row, &mut meta.filter_buttons);
+        if values_on_rows {
+            if row_label_cols < total_cols {
+                h[row_label_cols] = "汇总".into();
+            }
+        } else {
+            for vi in 0..total_val_count {
+                let gc = row_label_cols + vi;
+                if gc < total_cols {
+                    h[gc] = val_caption(vi);
+                }
+            }
+        }
+        headers.push(h);
+    } else if !interleaved_col_vals {
+        let has_multi_vals = !values_on_rows && total_val_count > 1;
+        let slot_width = if values_on_rows { 1 } else { total_val_count.max(1) };
+        let grand_base = row_label_cols + col_slots.len() * slot_width;
+
+        // 第 0 行：列字段标签行
         let mut top_h = vec![String::new(); total_cols];
-        if !spec.rows.is_empty() && total_val_count == 1 {
+        if !values_on_rows && !spec.rows.is_empty() && total_val_count == 1 {
             top_h[0] = val_caption(0);
         }
         let compact = opts.report_layout == ReportLayout::Compact;
         let visible_fields = if compact { 1 } else { spec.cols.len() };
-        for (di, cf) in spec.cols.iter().take(visible_fields).enumerate() {
-            let gc = (row_label_cols + di).min(total_cols - 1);
-            top_h[gc] = if compact { "列标签".into() } else { hdr(cf.col) };
-            let active = if compact {
-                opts.col_ext.iter().any(AxisFieldExt::is_filtered)
-            } else {
-                opts.col_ext.get(di).is_some_and(AxisFieldExt::is_filtered)
-            };
-            meta.filter_buttons.push(PivotFilterButton {
-                row: head_start_row, col: c0 + gc as u32,
-                target: PivotFilterTarget::ColField(di), active, label: hdr(cf.col),
-            });
-        }
-        if has_multi_vals && !compact && let Some(cell) = top_h.get_mut(row_label_cols + spec.cols.len()) {
-            *cell = opts.data_caption.clone();
+        if opts.show_headers {
+            for di in 0..visible_fields {
+                let gc = (row_label_cols + di).min(total_cols - 1);
+                top_h[gc] = if compact { "列标签".into() } else { col_hdr(di) };
+                let active = if compact {
+                    opts.col_ext.iter().any(AxisFieldExt::is_filtered)
+                } else {
+                    opts.col_ext.get(di).is_some_and(AxisFieldExt::is_filtered)
+                };
+                meta.filter_buttons.push(PivotFilterButton {
+                    row: head_start_row,
+                    col: c0 + gc as u32,
+                    target: PivotFilterTarget::ColField(di),
+                    active,
+                    label: col_hdr(di),
+                });
+            }
+            if has_multi_vals
+                && !compact
+                && let Some(cell) = top_h.get_mut(row_label_cols + spec.cols.len())
+            {
+                *cell = opts.data_caption.clone();
+            }
         }
         headers.push(top_h);
 
         let col_depth = spec.cols.len();
         let first_label_row = meta.page_filter_rows + 1;
         let last_label_row = first_label_row + col_depth as u32 - 1 + u32::from(has_multi_vals);
-        for (lvl, field) in spec.cols.iter().enumerate() {
+        for lvl in 0..col_depth {
             let mut h = vec![String::new(); total_cols];
             let label_row = first_label_row + lvl as u32;
             let hr = r0 + label_row;
-            let repeat = !opts.merge_labels && (opts.repeat_labels || opts.col_ext.get(lvl).is_some_and(|f| f.repeat_labels));
+            let repeat = !opts.merge_labels
+                && (opts.repeat_labels || opts.col_ext.get(lvl).is_some_and(|f| f.repeat_labels));
             let mut i = 0;
             while i < col_slots.len() {
                 let slot = &col_slots[i];
                 let gc = row_label_cols + i * slot_width;
                 let Some(prefix) = slot.header_prefix(lvl) else {
-                    if matches!(slot, ActiveColSlot::Subtotal { .. }) && slot.path().len() == lvl + 1 {
+                    if let ActiveColSlot::Subtotal { agg, .. } = slot
+                        && slot.path().len() == lvl + 1
+                    {
                         let label = fmt_col_key(lvl, &slot.path()[lvl]);
+                        let suffix = agg.map(|a| a.label()).unwrap_or("汇总");
                         for vi in 0..slot_width {
                             let col = (gc + vi) as u32;
-                            h[gc + vi] = if has_multi_vals { format!("{label} {}", val_caption(vi)) } else { format!("{label} 汇总") };
+                            h[gc + vi] = if has_multi_vals {
+                                if let Some(a) = agg {
+                                    format!("{label} {} ({})", val_caption(vi), a.label())
+                                } else {
+                                    format!("{label} {}", val_caption(vi))
+                                }
+                            } else {
+                                format!("{label} {suffix}")
+                            };
                             if opts.merge_labels && label_row < last_label_row {
                                 column_merges.push((label_row, col, last_label_row, col));
                             }
                         }
-                    } else if opts.merge_labels && slot_width > 1 && matches!(slot, ActiveColSlot::Collapsed { .. }) {
-                        column_merges.push((label_row, gc as u32, label_row, (gc + slot_width - 1) as u32));
+                    } else if opts.merge_labels
+                        && slot_width > 1
+                        && matches!(slot, ActiveColSlot::Collapsed { .. })
+                    {
+                        column_merges.push((
+                            label_row,
+                            gc as u32,
+                            label_row,
+                            (gc + slot_width - 1) as u32,
+                        ));
                     }
                     i += 1;
                     continue;
                 };
-                // A group spans its descendants and their subtotals, up to its own subtotal.
                 let mut end = i + 1;
                 while end < col_slots.len() && col_slots[end].header_prefix(lvl) == Some(prefix) {
                     end += 1;
                 }
                 let next_col = row_label_cols + end * slot_width;
                 let label_end = if repeat { next_col } else { gc + 1 };
-                let value = cell_label(field.col, &field.group, &prefix[lvl]);
+                let value = col_label_val(lvl, &prefix[lvl]);
                 let label = value.display();
                 for (c, cell) in h.iter_mut().enumerate().take(label_end).skip(gc) {
                     cell.clone_from(&label);
-                    if !matches!(value, Value::Text(_)) { header_values.insert((headers.len(), c), value.clone()); }
+                    if !matches!(value, Value::Text(_)) {
+                        header_values.insert((headers.len(), c), value.clone());
+                    }
                 }
                 if opts.merge_labels && next_col > gc + 1 {
                     column_merges.push((label_row, gc as u32, label_row, (next_col - 1) as u32));
                 }
                 if lvl + 1 < col_depth {
                     meta.collapse_buttons.push(PivotCollapseButton {
-                        row: hr, col: c0 + gc as u32, is_row: false, path: prefix.to_vec(),
-                        collapsed: matches!(slot, ActiveColSlot::Collapsed { .. }) && slot.path().len() == lvl + 1,
+                        row: hr,
+                        col: c0 + gc as u32,
+                        is_row: false,
+                        path: prefix.to_vec(),
+                        collapsed: matches!(slot, ActiveColSlot::Collapsed { .. })
+                            && slot.path().len() == lvl + 1,
                     });
                 }
                 i = end;
             }
             if lvl == 0 && show_col_grand {
                 for vi in 0..slot_width {
-                    h[grand_base + vi] = if has_multi_vals { format!("{}汇总", val_caption(vi)) } else { "总计".into() };
+                    h[grand_base + vi] = if has_multi_vals {
+                        format!("{}汇总", val_caption(vi))
+                    } else {
+                        grand_caption.to_string()
+                    };
                     if opts.merge_labels && label_row < last_label_row {
                         let c = (grand_base + vi) as u32;
                         column_merges.push((label_row, c, last_label_row, c));
@@ -5059,13 +6211,14 @@ pub(crate) fn compute_table_inner(
             headers.push(h);
         }
 
-        // 多值字段时追加底行表头：行字段标题 + 各列值字段名
         if has_multi_vals {
             let last_head_row = head_start_row + headers.len() as u32;
             let mut bottom_h = vec![String::new(); total_cols];
             fill_row_headers(&mut bottom_h, last_head_row, &mut meta.filter_buttons);
             for (si, slot) in col_slots.iter().enumerate() {
-                if matches!(slot, ActiveColSlot::Subtotal { .. }) { continue; }
+                if matches!(slot, ActiveColSlot::Subtotal { .. }) {
+                    continue;
+                }
                 let base_c = row_label_cols + si * total_val_count;
                 for vi in 0..total_val_count {
                     if base_c + vi < total_cols {
@@ -5075,6 +6228,194 @@ pub(crate) fn compute_table_inner(
             }
             headers.push(bottom_h);
         }
+    } else {
+        // 交错列值字段（例如 `[Σ 值, 年份]` 或 `[年份, Σ 值, 季度]`）
+        let compact = opts.report_layout == ReportLayout::Compact;
+        let mut top_h = vec![String::new(); total_cols];
+        if opts.show_headers {
+            if compact {
+                let gc = row_label_cols.min(total_cols - 1);
+                top_h[gc] = "列标签".into();
+                let active = opts.col_ext.iter().any(AxisFieldExt::is_filtered);
+                meta.filter_buttons.push(PivotFilterButton {
+                    row: head_start_row,
+                    col: c0 + gc as u32,
+                    target: PivotFilterTarget::ColField(0),
+                    active,
+                    label: col_hdr(0),
+                });
+            } else {
+                let mut offset = 0usize;
+                for di in 0..=spec.cols.len() {
+                    if di == val_col_pos {
+                        let gc = row_label_cols + offset;
+                        if gc < total_cols {
+                            top_h[gc] = opts.data_caption.clone();
+                        }
+                        offset += 1;
+                    }
+                    if di < spec.cols.len() {
+                        let gc = row_label_cols + offset;
+                        if gc < total_cols {
+                            top_h[gc] = col_hdr(di);
+                            let active = opts.col_ext.get(di).is_some_and(AxisFieldExt::is_filtered);
+                            meta.filter_buttons.push(PivotFilterButton {
+                                row: head_start_row,
+                                col: c0 + gc as u32,
+                                target: PivotFilterTarget::ColField(di),
+                                active,
+                                label: col_hdr(di),
+                            });
+                        }
+                        offset += 1;
+                    }
+                }
+            }
+        }
+        headers.push(top_h);
+
+        let col_levels = spec.cols.len() + 1;
+        let first_label_row = meta.page_filter_rows + 1;
+        let last_label_row = first_label_row + col_levels as u32 - 1;
+        for h_lvl in 0..col_levels {
+            let mut h = vec![String::new(); total_cols];
+            let label_row = first_label_row + h_lvl as u32;
+            let hr = r0 + label_row;
+            let mut ci = 0usize;
+            while ci < col_entries.len() {
+                let gc = row_label_cols + ci;
+                let entry = col_entries[ci];
+                if entry.is_grand {
+                    if h_lvl == 0
+                        && let Some(vi) = entry.val_idx
+                    {
+                        h[gc] = format!("{}汇总", val_caption(vi));
+                        if opts.merge_labels && label_row < last_label_row {
+                            column_merges.push((label_row, gc as u32, last_label_row, gc as u32));
+                        }
+                    }
+                    ci += 1;
+                    continue;
+                }
+                let Some(si) = entry.slot_idx else {
+                    ci += 1;
+                    continue;
+                };
+                let slot = &col_slots[si];
+                if h_lvl == val_col_pos {
+                    if matches!(slot, ActiveColSlot::Subtotal { .. }) && slot.path().len() <= val_col_pos {
+                        ci += 1;
+                        continue;
+                    }
+                    let vi = entry.val_idx.unwrap_or(0);
+                    let outer_pref = slot.path().get(..val_col_pos);
+                    let mut end = ci + 1;
+                    while end < col_entries.len() {
+                        let e2 = col_entries[end];
+                        if e2.is_grand || e2.val_idx != Some(vi) {
+                            break;
+                        }
+                        let Some(si2) = e2.slot_idx else { break };
+                        let s2 = &col_slots[si2];
+                        if (matches!(s2, ActiveColSlot::Subtotal { .. }) && s2.path().len() <= val_col_pos)
+                            || s2.path().get(..val_col_pos) != outer_pref
+                        {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let caption = val_caption(vi);
+                    let repeat = !opts.merge_labels && opts.repeat_labels;
+                    let fill_end = if repeat { row_label_cols + end } else { gc + 1 };
+                    for cell in h.iter_mut().take(fill_end).skip(gc) {
+                        cell.clone_from(&caption);
+                    }
+                    if opts.merge_labels && end > ci + 1 {
+                        column_merges.push((
+                            label_row,
+                            gc as u32,
+                            label_row,
+                            (row_label_cols + end - 1) as u32,
+                        ));
+                    }
+                    ci = end;
+                } else {
+                    let field_lvl = if h_lvl < val_col_pos { h_lvl } else { h_lvl - 1 };
+                    let Some(prefix) = slot.header_prefix(field_lvl) else {
+                        if let ActiveColSlot::Subtotal { agg, .. } = slot
+                            && slot.path().len() == field_lvl + 1
+                        {
+                            let label = fmt_col_key(field_lvl, &slot.path()[field_lvl]);
+                            let suffix = agg.map(|a| a.label()).unwrap_or("汇总");
+                            h[gc] = if let Some(vi) = entry.val_idx {
+                                if let Some(a) = agg {
+                                    format!("{label} {} ({})", val_caption(vi), a.label())
+                                } else {
+                                    format!("{label} {}", val_caption(vi))
+                                }
+                            } else {
+                                format!("{label} {suffix}")
+                            };
+                            if opts.merge_labels && label_row < last_label_row {
+                                column_merges.push((label_row, gc as u32, last_label_row, gc as u32));
+                            }
+                        }
+                        ci += 1;
+                        continue;
+                    };
+                    let mut end = ci + 1;
+                    while end < col_entries.len() {
+                        let e2 = col_entries[end];
+                        if e2.is_grand {
+                            break;
+                        }
+                        if h_lvl > val_col_pos && e2.val_idx != entry.val_idx {
+                            break;
+                        }
+                        let Some(si2) = e2.slot_idx else { break };
+                        if col_slots[si2].header_prefix(field_lvl) != Some(prefix) {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let value = col_label_val(field_lvl, &prefix[field_lvl]);
+                    let label = value.display();
+                    let repeat = !opts.merge_labels
+                        && (opts.repeat_labels
+                            || opts.col_ext.get(field_lvl).is_some_and(|f| f.repeat_labels));
+                    let fill_end = if repeat { row_label_cols + end } else { gc + 1 };
+                    for (c, cell) in h.iter_mut().enumerate().take(fill_end).skip(gc) {
+                        cell.clone_from(&label);
+                        if !matches!(value, Value::Text(_)) {
+                            header_values.insert((headers.len(), c), value.clone());
+                        }
+                    }
+                    if opts.merge_labels && end > ci + 1 {
+                        column_merges.push((
+                            label_row,
+                            gc as u32,
+                            label_row,
+                            (row_label_cols + end - 1) as u32,
+                        ));
+                    }
+                    if field_lvl + 1 < spec.cols.len() {
+                        meta.collapse_buttons.push(PivotCollapseButton {
+                            row: hr,
+                            col: c0 + gc as u32,
+                            is_row: false,
+                            path: prefix.to_vec(),
+                            collapsed: matches!(slot, ActiveColSlot::Collapsed { .. })
+                                && slot.path().len() == field_lvl + 1,
+                        });
+                    }
+                    ci = end;
+                }
+            }
+            if h_lvl + 1 == col_levels {
+                fill_row_headers(&mut h, hr, &mut meta.filter_buttons);
+            }
+            headers.push(h);
+        }
     }
 
     meta.header_rows = headers.len() as u32;
@@ -5082,25 +6423,32 @@ pub(crate) fn compute_table_inner(
         meta.row_kinds.push(PivotRowKind::Header);
         meta.row_indents.push(0);
         meta.row_paths_by_grid_row.push(None);
+        meta.row_value_idx.push(None);
+        meta.row_subtotal_agg.push(None);
     }
 
-    // 7. 组装数据行（支持多级小计 Top/Bottom/Off、多级折叠/展开、Compact/Outline/Tabular 布局）
+    // 7. 组装数据行（支持多级小计 Top/Bottom/Off、自定义多函数小计、多级折叠/展开、Compact/Outline/Tabular 与 Σ 值在行轴）
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut row_kinds_data: Vec<PivotRowKind> = Vec::new();
     let mut row_indents_data: Vec<u8> = Vec::new();
     let mut row_paths_data: Vec<Option<Vec<String>>> = Vec::new();
-    // 为 ShowAs（占行/列/总计/父级百分比与索引）保留真实聚合分母，
-    // 避免 Average / Min / Max / StdDev / DistinctCount 等非可加聚合被错误地对明细行求和。
+    let mut row_value_idx_data: Vec<Option<usize>> = Vec::new();
+    let mut row_subtotal_agg_data: Vec<Option<Agg>> = Vec::new();
+    let compact_indent = |lvl: usize| -> u8 {
+        (lvl.saturating_mul(opts.compact_indent as usize)).min(15) as u8
+    };
+    // 为 ShowAs（占行/列/总计/父级百分比与索引）保留真实聚合分母
     let mut true_row_totals: Vec<Vec<Option<f64>>> = Vec::new();
-    let mut true_parent_row_totals: HashMap<(Vec<String>, usize), f64> = HashMap::new();
+    let mut true_parent_row_totals: HashMap<(Vec<String>, usize, usize), f64> = HashMap::new();
     let mut true_parent_col_totals: Vec<HashMap<(Vec<String>, usize), f64>> = Vec::new();
     let mut grand_total_row: Option<usize> = None;
 
-    let need_parent_col = spec
-        .values
-        .iter()
-        .any(|v| v.show_as == ShowAs::PercentOfParentCol);
-    // 收集所有列路径的非空真前缀（用于任意深度的「占父列汇总%」）
+    let need_parent_col = spec.values.iter().any(|v| {
+        matches!(
+            v.show_as,
+            ShowAs::PercentOfParentCol | ShowAs::PercentOfParent
+        )
+    });
     let col_parent_prefixes: Vec<Vec<String>> = if need_parent_col && spec.cols.len() >= 2 {
         let mut seen: HashSet<Vec<String>> = HashSet::new();
         let mut prefs = Vec::new();
@@ -5164,55 +6512,57 @@ pub(crate) fn compute_table_inner(
             .collect()
     };
 
-    let eval_row_values = |cols_map: &BTreeMap<Vec<String>, CellBucket>| -> Vec<Value> {
-        let mut vals = vec![Value::Empty; total_cols - row_label_cols];
-        for (si, slot) in col_slots.iter().enumerate() {
-            let base = si * total_val_count.max(1);
-            let mut merged = make_bucket();
-            let mut matched = false;
-            match slot {
-                ActiveColSlot::Leaf(cp) => {
-                    if let Some(b) = cols_map.get(cp) {
-                        merged = b.clone();
-                        matched = true;
-                    }
+    let eval_row_values_for_agg = |cols_map: &BTreeMap<Vec<String>, CellBucket>,
+                                   row_vi: Option<usize>,
+                                   row_sub_agg: Option<Agg>|
+     -> Vec<Value> {
+        let mut vals = vec![Value::Empty; col_entries.len()];
+        for (ci, entry) in col_entries.iter().enumerate() {
+            let Some(vi) = row_vi.or(entry.val_idx) else {
+                continue;
+            };
+            if entry.is_grand {
+                let mut row_all = make_bucket();
+                let mut matched = false;
+                for b in cols_map.values() {
+                    merge_bucket(&mut row_all, b);
+                    matched = true;
                 }
-                ActiveColSlot::Collapsed { prefix, .. }
-                | ActiveColSlot::Subtotal { prefix, .. } => {
-                    for (cp, b) in cols_map {
-                        if cp.starts_with(prefix) {
-                            merge_bucket(&mut merged, b);
+                if matched {
+                    vals[ci] = finish_slot_agg(&row_all, vi, row_sub_agg);
+                }
+            } else if let Some(si) = entry.slot_idx {
+                let mut merged = make_bucket();
+                let mut matched = false;
+                let col_agg = col_slots[si].subtotal_agg();
+                match &col_slots[si] {
+                    ActiveColSlot::Leaf(cp) => {
+                        if let Some(b) = cols_map.get(cp) {
+                            merged = b.clone();
                             matched = true;
                         }
                     }
-                }
-            }
-            if matched {
-                for vi in 0..total_val_count {
-                    if base + vi < vals.len() {
-                        vals[base + vi] = finish_slot(&merged, vi);
+                    ActiveColSlot::Collapsed { prefix, .. }
+                    | ActiveColSlot::Subtotal { prefix, .. } => {
+                        for (cp, b) in cols_map {
+                            if cp.starts_with(prefix) {
+                                merge_bucket(&mut merged, b);
+                                matched = true;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        if show_col_grand {
-            let mut row_all = make_bucket();
-            let mut matched = false;
-            for b in cols_map.values() {
-                merge_bucket(&mut row_all, b);
-                matched = true;
-            }
-            if matched {
-                let base = grand_base - row_label_cols;
-                for vi in 0..total_val_count {
-                    if base + vi < vals.len() {
-                        vals[base + vi] = finish_slot(&row_all, vi);
-                    }
+                if matched {
+                    vals[ci] = finish_slot_agg(&merged, vi, row_sub_agg.or(col_agg));
                 }
             }
         }
         vals
     };
+    let eval_row_values_for =
+        |cols_map: &BTreeMap<Vec<String>, CellBucket>, row_vi: Option<usize>| -> Vec<Value> {
+            eval_row_values_for_agg(cols_map, row_vi, None)
+        };
 
     let merge_cols_maps = |paths: &[Vec<String>]| -> BTreeMap<Vec<String>, CellBucket> {
         let mut out: BTreeMap<Vec<String>, CellBucket> = BTreeMap::new();
@@ -5226,18 +6576,521 @@ pub(crate) fn compute_table_inner(
         }
         out
     };
+    // 开启「分类汇总中包含隐藏项目」时，按前缀从包含手动隐藏项的 unfiltered_data 聚合小计与总计
+    let merge_prefix_for_subtotal = |prefix: &[String], fallback_paths: &[Vec<String>]| -> BTreeMap<Vec<String>, CellBucket> {
+        if !track_hidden_for_subtotals {
+            return merge_cols_maps(fallback_paths);
+        }
+        let mut out: BTreeMap<Vec<String>, CellBucket> = BTreeMap::new();
+        for (rp, cm) in &unfiltered_data {
+            if rp.starts_with(prefix) {
+                for (cp, b) in cm {
+                    let entry = out.entry(cp.clone()).or_insert_with(make_bucket);
+                    merge_bucket(entry, b);
+                }
+            }
+        }
+        out
+    };
+
+    // 预计算多级行路径所有非空真前缀的真实聚合分母，供任意层级「占父行汇总% / 占父级汇总%」使用
+    if spec.rows.len() >= 2
+        && spec.values.iter().any(|v| {
+            matches!(
+                v.show_as,
+                ShowAs::PercentOfParentRow | ShowAs::PercentOfParent | ShowAs::PercentRunningTotal
+            )
+        })
+    {
+        let mut prefix_cms: HashMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> =
+            HashMap::new();
+        for rp in &row_paths {
+            let Some(cm) = data.get(rp) else { continue };
+            for depth in 1..rp.len() {
+                let pref = rp[..depth].to_vec();
+                let acc = prefix_cms.entry(pref).or_default();
+                for (cp, b) in cm {
+                    let entry = acc.entry(cp.clone()).or_insert_with(make_bucket);
+                    merge_bucket(entry, b);
+                }
+            }
+        }
+        for (pref, cm) in &prefix_cms {
+            if values_on_rows {
+                for vi in 0..total_val_count {
+                    let vals = eval_row_values_for(cm, Some(vi));
+                    for (ci, v) in vals.iter().enumerate() {
+                        if let Value::Number(n) = v
+                            && n.is_finite()
+                        {
+                            true_parent_row_totals
+                                .insert((pref.clone(), row_label_cols + ci, vi), *n);
+                        }
+                    }
+                }
+            } else {
+                let vals = eval_row_values_for(cm, None);
+                for (ci, v) in vals.iter().enumerate() {
+                    if let Value::Number(n) = v
+                        && n.is_finite()
+                        && let Some(vi) = col_value_idx.get(row_label_cols + ci).copied().flatten()
+                    {
+                        true_parent_row_totals.insert((pref.clone(), row_label_cols + ci, vi), *n);
+                    }
+                }
+            }
+        }
+    }
 
     let data_start_row = head_start_row + meta.header_rows;
+    let compact = opts.report_layout == ReportLayout::Compact;
 
-    if spec.rows.is_empty() {
+    if values_on_rows {
+        if spec.rows.is_empty() {
+            // Σ 值单独位于行区：每项值字段独立成行
+            let all_cm = merge_cols_maps(&row_paths);
+            let rt = eval_row_totals_for_cm(&all_cm);
+            let pct = eval_parent_col_totals_for_cm(&all_cm);
+            for vi in 0..total_val_count {
+                let mut line = vec![Value::Empty; total_cols];
+                line[0] = Value::text(val_caption(vi));
+                for (cell, v) in line[row_label_cols..]
+                    .iter_mut()
+                    .zip(eval_row_values_for(&all_cm, Some(vi)))
+                {
+                    *cell = v;
+                }
+                rows.push(line);
+                row_kinds_data.push(PivotRowKind::Detail);
+                row_indents_data.push(0);
+                row_paths_data.push(Some(Vec::new()));
+                row_value_idx_data.push(Some(vi));
+                row_subtotal_agg_data.push(None);
+                true_row_totals.push(rt.clone());
+                true_parent_col_totals.push(pct.clone());
+            }
+        } else if val_row_pos >= spec.rows.len() {
+            // Σ 值位于行区最末（最常见：`[区域, Σ 值]` 或 `[区域, 城市, Σ 值]`）
+            if spec.rows.len() == 1 {
+                let repeat_0 = opts.repeat_labels
+                    || opts.row_ext.first().is_some_and(|e| e.repeat_labels);
+                for rp in &row_paths {
+                    let cm = &data[rp];
+                    let rt = eval_row_totals_for_cm(cm);
+                    let pct = eval_parent_col_totals_for_cm(cm);
+                    if compact || opts.report_layout == ReportLayout::Outline {
+                        let mut hdr_line = vec![Value::Empty; total_cols];
+                        hdr_line[0] = row_label(0, &rp[0]);
+                        rows.push(hdr_line);
+                        row_kinds_data.push(PivotRowKind::GroupHeader(0));
+                        row_indents_data.push(0);
+                        row_paths_data.push(Some(rp.clone()));
+                        row_value_idx_data.push(None);
+                        row_subtotal_agg_data.push(None);
+                        true_row_totals.push(Vec::new());
+                        true_parent_col_totals.push(HashMap::new());
+                    }
+                    for vi in 0..total_val_count {
+                        let mut line = vec![Value::Empty; total_cols];
+                        if compact {
+                            line[0] = Value::text(val_caption(vi));
+                        } else {
+                            if (opts.report_layout == ReportLayout::Tabular && vi == 0) || repeat_0 {
+                                line[0] = row_label(0, &rp[0]);
+                            }
+                            line[1] = Value::text(val_caption(vi));
+                        }
+                        for (cell, v) in line[row_label_cols..]
+                            .iter_mut()
+                            .zip(eval_row_values_for(cm, Some(vi)))
+                        {
+                            *cell = v;
+                        }
+                        rows.push(line);
+                        row_kinds_data.push(PivotRowKind::Detail);
+                        row_indents_data.push(if compact { compact_indent(1) } else { 0 });
+                        row_paths_data.push(Some(rp.clone()));
+                        row_value_idx_data.push(Some(vi));
+                        row_subtotal_agg_data.push(None);
+                        true_row_totals.push(rt.clone());
+                        true_parent_col_totals.push(pct.clone());
+                    }
+                }
+            } else {
+                let (layout, buttons) = crate::pivot_row_layout::axis_layout(
+                    &row_paths,
+                    &opts.row_ext,
+                    &opts.collapsed_rows,
+                    opts.report_layout,
+                    opts.subtotal_pos,
+                    true,
+                );
+                let mut layout_to_emitted: Vec<usize> = Vec::with_capacity(layout.len());
+                let mut previous: &[String] = &[];
+                let val_col_idx = spec.rows.len();
+                for row in layout {
+                    layout_to_emitted.push(rows.len());
+                    let depth = row.depth;
+                    let path = &row_paths[row.leaves.start][..=depth];
+                    match row.kind {
+                        PivotRowKind::Blank => {
+                            rows.push(vec![Value::Empty; total_cols]);
+                            row_kinds_data.push(PivotRowKind::Blank);
+                            row_indents_data.push(0);
+                            row_paths_data.push(Some(path.to_vec()));
+                            row_value_idx_data.push(None);
+                            row_subtotal_agg_data.push(None);
+                            true_row_totals.push(Vec::new());
+                            true_parent_col_totals.push(HashMap::new());
+                        }
+                        PivotRowKind::GroupHeader(_) => {
+                            let mut line = vec![Value::Empty; total_cols];
+                            let col = if compact { 0 } else { depth };
+                            line[col] = row_label(depth, &path[depth]);
+                            if !compact {
+                                for d in 0..depth {
+                                    let repeated = opts.repeat_labels
+                                        || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                                    if repeated {
+                                        line[d] = row_label(d, &path[d]);
+                                    }
+                                }
+                            }
+                            previous = path;
+                            rows.push(line);
+                            row_kinds_data.push(row.kind);
+                            row_indents_data.push(if compact { compact_indent(depth) } else { 0 });
+                            row_paths_data.push(Some(path.to_vec()));
+                            row_value_idx_data.push(None);
+                            row_subtotal_agg_data.push(None);
+                            true_row_totals.push(Vec::new());
+                            true_parent_col_totals.push(HashMap::new());
+                        }
+                        PivotRowKind::Detail => {
+                            let cm = &data[&row_paths[row.leaves.start]];
+                            let rt = eval_row_totals_for_cm(cm);
+                            let pct = eval_parent_col_totals_for_cm(cm);
+                            if compact || opts.report_layout == ReportLayout::Outline {
+                                let mut gh = vec![Value::Empty; total_cols];
+                                gh[if compact { 0 } else { depth }] = row_label(depth, &path[depth]);
+                                if !compact {
+                                    for d in 0..depth {
+                                        let repeated = opts.repeat_labels
+                                            || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                                        if repeated {
+                                            gh[d] = row_label(d, &path[d]);
+                                        }
+                                    }
+                                }
+                                rows.push(gh);
+                                row_kinds_data.push(PivotRowKind::GroupHeader(depth));
+                                row_indents_data.push(if compact { compact_indent(depth) } else { 0 });
+                                row_paths_data.push(Some(path.to_vec()));
+                                row_value_idx_data.push(None);
+                                row_subtotal_agg_data.push(None);
+                                true_row_totals.push(Vec::new());
+                                true_parent_col_totals.push(HashMap::new());
+                            }
+                            for vi in 0..total_val_count {
+                                let mut line = vec![Value::Empty; total_cols];
+                                if compact {
+                                    line[0] = Value::text(val_caption(vi));
+                                } else {
+                                    let repeat_leaf = opts.repeat_labels
+                                        || opts.row_ext.get(depth).is_some_and(|e| e.repeat_labels);
+                                    if (opts.report_layout == ReportLayout::Tabular && vi == 0)
+                                        || repeat_leaf
+                                    {
+                                        line[depth] = row_label(depth, &path[depth]);
+                                    }
+                                    for d in 0..depth {
+                                        let repeated = opts.repeat_labels
+                                            || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                                        let new_tabular_group = opts.report_layout
+                                            == ReportLayout::Tabular
+                                            && vi == 0
+                                            && !previous.starts_with(&path[..=d]);
+                                        if repeated || new_tabular_group {
+                                            line[d] = row_label(d, &path[d]);
+                                        }
+                                    }
+                                    line[val_col_idx] = Value::text(val_caption(vi));
+                                }
+                                for (cell, v) in line[row_label_cols..]
+                                    .iter_mut()
+                                    .zip(eval_row_values_for(cm, Some(vi)))
+                                {
+                                    *cell = v;
+                                }
+                                rows.push(line);
+                                row_kinds_data.push(PivotRowKind::Detail);
+                                row_indents_data.push(if compact {
+                                    compact_indent(depth + 1)
+                                } else {
+                                    0
+                                });
+                                row_paths_data.push(Some(path.to_vec()));
+                                row_value_idx_data.push(Some(vi));
+                                row_subtotal_agg_data.push(None);
+                                true_row_totals.push(rt.clone());
+                                true_parent_col_totals.push(pct.clone());
+                            }
+                            previous = path;
+                        }
+                        PivotRowKind::Subtotal(_) => {
+                            let merged = merge_prefix_for_subtotal(path, &row_paths[row.leaves]);
+                            let cm = &merged;
+                            let rt = eval_row_totals_for_cm(cm);
+                            let pct = eval_parent_col_totals_for_cm(cm);
+                            let agg_suffix = row.subtotal_agg.map(|a| a.label());
+                            for vi in 0..total_val_count {
+                                let mut line = vec![Value::Empty; total_cols];
+                                let col = if compact { 0 } else { depth };
+                                if row.trailing_total {
+                                    line[col] = if let Some(s) = agg_suffix {
+                                        Value::text(format!(
+                                            "{} {} ({s})",
+                                            fmt_row_key(depth, &path[depth]),
+                                            val_caption(vi)
+                                        ))
+                                    } else {
+                                        Value::text(format!(
+                                            "{} {}",
+                                            fmt_row_key(depth, &path[depth]),
+                                            val_caption(vi)
+                                        ))
+                                    };
+                                } else if vi == 0 {
+                                    line[col] = row_label(depth, &path[depth]);
+                                    if !compact {
+                                        line[val_col_idx] = Value::text(val_caption(vi));
+                                    }
+                                } else if compact {
+                                    line[0] = Value::text(format!(
+                                        "{} {}",
+                                        fmt_row_key(depth, &path[depth]),
+                                        val_caption(vi)
+                                    ));
+                                } else {
+                                    line[val_col_idx] = Value::text(val_caption(vi));
+                                }
+                                if !compact && !row.trailing_total {
+                                    for d in 0..depth {
+                                        let repeated = opts.repeat_labels
+                                            || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                                        let new_tabular_group = opts.report_layout
+                                            == ReportLayout::Tabular
+                                            && vi == 0
+                                            && !previous.starts_with(&path[..=d]);
+                                        if repeated || new_tabular_group {
+                                            line[d] = row_label(d, &path[d]);
+                                        }
+                                    }
+                                }
+                                for (cell, v) in line[row_label_cols..]
+                                    .iter_mut()
+                                    .zip(eval_row_values_for_agg(cm, Some(vi), row.subtotal_agg))
+                                {
+                                    *cell = v;
+                                }
+                                rows.push(line);
+                                row_kinds_data.push(row.kind);
+                                row_indents_data.push(if compact {
+                                    compact_indent(depth)
+                                } else {
+                                    0
+                                });
+                                row_paths_data.push(Some(path.to_vec()));
+                                row_value_idx_data.push(Some(vi));
+                                row_subtotal_agg_data.push(row.subtotal_agg);
+                                true_row_totals.push(rt.clone());
+                                true_parent_col_totals.push(pct.clone());
+                            }
+                            previous = path;
+                        }
+                        _ => {}
+                    }
+                }
+                for button in buttons {
+                    let mapped = layout_to_emitted
+                        .get(button.row)
+                        .copied()
+                        .unwrap_or(button.row);
+                    meta.collapse_buttons.push(PivotCollapseButton {
+                        row: data_start_row + mapped as u32,
+                        col: if compact { c0 } else { c0 + button.depth as u32 },
+                        is_row: true,
+                        path: row_paths[button.leaf][..=button.depth].to_vec(),
+                        collapsed: button.collapsed,
+                    });
+                }
+            }
+        } else {
+            // Σ 值位于行区开头或中间（例如 `[Σ 值, 区域]` 或 `[区域, Σ 值, 城市]`）
+            let mut outer_start = 0usize;
+            let mut prev_outer: &[String] = &[];
+            while outer_start < row_paths.len() {
+                let outer_pref = &row_paths[outer_start][..val_row_pos];
+                let mut outer_end = outer_start + 1;
+                while outer_end < row_paths.len()
+                    && &row_paths[outer_end][..val_row_pos] == outer_pref
+                {
+                    outer_end += 1;
+                }
+                let group_slice = &row_paths[outer_start..outer_end];
+                if (compact || opts.report_layout == ReportLayout::Outline) && val_row_pos > 0 {
+                    for d in 0..val_row_pos {
+                        if !prev_outer.starts_with(&outer_pref[..=d]) {
+                            let mut gh = vec![Value::Empty; total_cols];
+                            gh[if compact { 0 } else { d }] = row_label(d, &outer_pref[d]);
+                            rows.push(gh);
+                            row_kinds_data.push(PivotRowKind::GroupHeader(d));
+                            row_indents_data.push(if compact { compact_indent(d) } else { 0 });
+                            row_paths_data.push(Some(outer_pref[..=d].to_vec()));
+                            row_value_idx_data.push(None);
+                            row_subtotal_agg_data.push(None);
+                            true_row_totals.push(Vec::new());
+                            true_parent_col_totals.push(HashMap::new());
+                        }
+                    }
+                }
+                for vi in 0..total_val_count {
+                    if compact || opts.report_layout == ReportLayout::Outline {
+                        let mut gh = vec![Value::Empty; total_cols];
+                        gh[if compact { 0 } else { val_row_pos }] = Value::text(val_caption(vi));
+                        rows.push(gh);
+                        row_kinds_data.push(PivotRowKind::GroupHeader(val_row_pos));
+                        row_indents_data.push(if compact {
+                            compact_indent(val_row_pos)
+                        } else {
+                            0
+                        });
+                        row_paths_data.push(Some(outer_pref.to_vec()));
+                        row_value_idx_data.push(None);
+                        row_subtotal_agg_data.push(None);
+                        true_row_totals.push(Vec::new());
+                        true_parent_col_totals.push(HashMap::new());
+                    }
+                    let mut prev_inner: &[String] = &[];
+                    for (idx, rp) in group_slice.iter().enumerate() {
+                        let cm = &data[rp];
+                        let rt = eval_row_totals_for_cm(cm);
+                        let pct = eval_parent_col_totals_for_cm(cm);
+                        let mut line = vec![Value::Empty; total_cols];
+                        if compact {
+                            let leaf_d = rp.len() - 1;
+                            line[0] = row_label(leaf_d, &rp[leaf_d]);
+                        } else {
+                            for d in 0..val_row_pos {
+                                let repeated = opts.repeat_labels
+                                    || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                                if repeated
+                                    || (opts.report_layout == ReportLayout::Tabular
+                                        && vi == 0
+                                        && idx == 0
+                                        && !prev_outer.starts_with(&rp[..=d]))
+                                {
+                                    line[d] = row_label(d, &rp[d]);
+                                }
+                            }
+                            if (opts.report_layout == ReportLayout::Tabular && idx == 0)
+                                || opts.repeat_labels
+                            {
+                                line[val_row_pos] = Value::text(val_caption(vi));
+                            }
+                            for d in val_row_pos..rp.len() {
+                                let repeated = opts.repeat_labels
+                                    || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                                let is_leaf = d + 1 == rp.len();
+                                if is_leaf || repeated || !prev_inner.starts_with(&rp[..=d]) {
+                                    line[d + 1] = row_label(d, &rp[d]);
+                                }
+                            }
+                        }
+                        prev_inner = rp;
+                        for (cell, v) in line[row_label_cols..]
+                            .iter_mut()
+                            .zip(eval_row_values_for(cm, Some(vi)))
+                        {
+                            *cell = v;
+                        }
+                        rows.push(line);
+                        row_kinds_data.push(PivotRowKind::Detail);
+                        row_indents_data.push(if compact {
+                            compact_indent(rp.len())
+                        } else {
+                            0
+                        });
+                        row_paths_data.push(Some(rp.clone()));
+                        row_value_idx_data.push(Some(vi));
+                        row_subtotal_agg_data.push(None);
+                        true_row_totals.push(rt);
+                        true_parent_col_totals.push(pct);
+                    }
+                }
+                if val_row_pos > 0 && opts.subtotal_pos != SubtotalPos::Off {
+                    let depth = val_row_pos - 1;
+                    let sub_mode = opts
+                        .row_ext
+                        .get(depth)
+                        .map(AxisFieldExt::effective_subtotal_mode)
+                        .unwrap_or(SubtotalMode::Auto);
+                    if sub_mode.is_enabled() {
+                        let sub_cm = merge_prefix_for_subtotal(outer_pref, group_slice);
+                        let rt = eval_row_totals_for_cm(&sub_cm);
+                        let pct = eval_parent_col_totals_for_cm(&sub_cm);
+                        let agg_list: Vec<Option<Agg>> = match sub_mode.custom_aggs() {
+                            Some(aggs) => aggs.iter().copied().map(Some).collect(),
+                            None => vec![None],
+                        };
+                        for sub_agg in agg_list {
+                            for vi in 0..total_val_count {
+                                let mut line = vec![Value::Empty; total_cols];
+                                line[if compact { 0 } else { depth }] = if let Some(a) = sub_agg {
+                                    Value::text(format!(
+                                        "{} {} ({})",
+                                        fmt_row_key(depth, &outer_pref[depth]),
+                                        val_caption(vi),
+                                        a.label()
+                                    ))
+                                } else {
+                                    Value::text(format!(
+                                        "{} {}",
+                                        fmt_row_key(depth, &outer_pref[depth]),
+                                        val_caption(vi)
+                                    ))
+                                };
+                                for (cell, v) in line[row_label_cols..]
+                                    .iter_mut()
+                                    .zip(eval_row_values_for_agg(&sub_cm, Some(vi), sub_agg))
+                                {
+                                    *cell = v;
+                                }
+                                rows.push(line);
+                                row_kinds_data.push(PivotRowKind::Subtotal(depth));
+                                row_indents_data.push(if compact { compact_indent(depth) } else { 0 });
+                                row_paths_data.push(Some(outer_pref.to_vec()));
+                                row_value_idx_data.push(Some(vi));
+                                row_subtotal_agg_data.push(sub_agg);
+                                true_row_totals.push(rt.clone());
+                                true_parent_col_totals.push(pct.clone());
+                            }
+                        }
+                    }
+                }
+                prev_outer = outer_pref;
+                outer_start = outer_end;
+            }
+        }
+    } else if spec.rows.is_empty() {
         // 无行字段：输出单行汇总
         if total_val_count > 0 {
-            let all_cm = merge_cols_maps(&row_paths);
+            let all_cm = merge_prefix_for_subtotal(&[], &row_paths);
             let mut line = vec![Value::Empty; total_cols];
             if row_label_cols > 0 {
                 line[0] = Value::Text(val_caption(0).into());
             }
-            let vals = eval_row_values(&all_cm);
+            let vals = eval_row_values_for(&all_cm, None);
             for (i, v) in vals.into_iter().enumerate() {
                 line[row_label_cols + i] = v;
             }
@@ -5245,6 +7098,8 @@ pub(crate) fn compute_table_inner(
             row_kinds_data.push(PivotRowKind::Detail);
             row_indents_data.push(0);
             row_paths_data.push(Some(Vec::new()));
+            row_value_idx_data.push(None);
+            row_subtotal_agg_data.push(None);
             true_row_totals.push(eval_row_totals_for_cm(&all_cm));
             true_parent_col_totals.push(eval_parent_col_totals_for_cm(&all_cm));
         }
@@ -5252,7 +7107,7 @@ pub(crate) fn compute_table_inner(
         for rp in &row_paths {
             let mut line = vec![Value::Empty; total_cols];
             line[0] = row_label(0, &rp[0]);
-            let vals = eval_row_values(&data[rp]);
+            let vals = eval_row_values_for(&data[rp], None);
             for (i, v) in vals.into_iter().enumerate() {
                 line[row_label_cols + i] = v;
             }
@@ -5260,40 +7115,20 @@ pub(crate) fn compute_table_inner(
             row_kinds_data.push(PivotRowKind::Detail);
             row_indents_data.push(0);
             row_paths_data.push(Some(rp.clone()));
+            row_value_idx_data.push(None);
+            row_subtotal_agg_data.push(None);
             true_row_totals.push(eval_row_totals_for_cm(&data[rp]));
             true_parent_col_totals.push(eval_parent_col_totals_for_cm(&data[rp]));
         }
     } else {
-        // 预计算多级行路径所有非空真前缀（1..rp.len()）的真实聚合分母，供任意层级「占父行汇总%」使用
-        if spec.values.iter().any(|v| v.show_as == ShowAs::PercentOfParentRow) {
-            let mut prefix_cms: HashMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> =
-                HashMap::new();
-            for rp in &row_paths {
-                let Some(cm) = data.get(rp) else { continue };
-                for depth in 1..rp.len() {
-                    let pref = rp[..depth].to_vec();
-                    let acc = prefix_cms.entry(pref).or_default();
-                    for (cp, b) in cm {
-                        let entry = acc.entry(cp.clone()).or_insert_with(make_bucket);
-                        merge_bucket(entry, b);
-                    }
-                }
-            }
-            for (pref, cm) in &prefix_cms {
-                let vals = eval_row_values(cm);
-                for (vi, v) in vals.iter().enumerate() {
-                    if let Value::Number(n) = v
-                        && n.is_finite()
-                    {
-                        true_parent_row_totals.insert((pref.clone(), row_label_cols + vi), *n);
-                    }
-                }
-            }
-        }
         let (layout, buttons) = crate::pivot_row_layout::axis_layout(
-            &row_paths, &opts.row_ext, &opts.collapsed_rows, opts.report_layout, opts.subtotal_pos, true,
+            &row_paths,
+            &opts.row_ext,
+            &opts.collapsed_rows,
+            opts.report_layout,
+            opts.subtotal_pos,
+            true,
         );
-        let compact = opts.report_layout == ReportLayout::Compact;
         for button in buttons {
             meta.collapse_buttons.push(PivotCollapseButton {
                 row: data_start_row + button.row as u32,
@@ -5311,29 +7146,40 @@ pub(crate) fn compute_table_inner(
             if row.kind != PivotRowKind::Blank {
                 let col = if compact { 0 } else { depth };
                 line[col] = if row.trailing_total {
-                    Value::text(format!("{} 汇总", fmt_row_key(depth, &path[depth])))
+                    let suffix = row.subtotal_agg.map(|a| a.label()).unwrap_or("汇总");
+                    Value::text(format!("{} {suffix}", fmt_row_key(depth, &path[depth])))
                 } else {
                     row_label(depth, &path[depth])
                 };
                 if !compact {
                     for d in 0..depth {
-                        let repeated = opts.repeat_labels || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
+                        let repeated = opts.repeat_labels
+                            || opts.row_ext.get(d).is_some_and(|e| e.repeat_labels);
                         let new_tabular_group = opts.report_layout == ReportLayout::Tabular
-                            && !row.trailing_total && !previous.starts_with(&path[..=d]);
-                        if repeated || new_tabular_group { line[d] = row_label(d, &path[d]); }
+                            && !row.trailing_total
+                            && !previous.starts_with(&path[..=d]);
+                        if repeated || new_tabular_group {
+                            line[d] = row_label(d, &path[d]);
+                        }
                     }
                 }
                 previous = path;
             }
             if matches!(row.kind, PivotRowKind::Detail | PivotRowKind::Subtotal(_)) {
                 let merged;
-                let cm = if row.leaves.len() == 1 {
+                let cm = if matches!(row.kind, PivotRowKind::Subtotal(_)) && track_hidden_for_subtotals {
+                    merged = merge_prefix_for_subtotal(path, &row_paths[row.leaves]);
+                    &merged
+                } else if row.leaves.len() == 1 {
                     &data[&row_paths[row.leaves.start]]
                 } else {
                     merged = merge_cols_maps(&row_paths[row.leaves]);
                     &merged
                 };
-                for (cell, value) in line[row_label_cols..].iter_mut().zip(eval_row_values(cm)) {
+                for (cell, value) in line[row_label_cols..]
+                    .iter_mut()
+                    .zip(eval_row_values_for_agg(cm, None, row.subtotal_agg))
+                {
                     *cell = value;
                 }
                 true_row_totals.push(eval_row_totals_for_cm(cm));
@@ -5344,42 +7190,85 @@ pub(crate) fn compute_table_inner(
             }
             rows.push(line);
             row_kinds_data.push(row.kind);
-            row_indents_data.push(if compact { (depth * 2).min(12) as u8 } else { 0 });
+            row_indents_data.push(if compact { compact_indent(depth) } else { 0 });
             row_paths_data.push(Some(path.to_vec()));
+            row_value_idx_data.push(None);
+            row_subtotal_agg_data.push(row.subtotal_agg);
         }
     }
 
     // 8. 总计行与真实整表/列聚合分母（即使隐藏总计行也保持一致）
-    let all_cm_total = merge_cols_maps(&row_paths);
-    let all_col_vals = eval_row_values(&all_cm_total);
+    let all_cm_total = merge_prefix_for_subtotal(&[], &row_paths);
     let true_grand_totals = eval_row_totals_for_cm(&all_cm_total);
-    let mut true_col_totals: HashMap<usize, f64> = HashMap::new();
-    for (vi, v) in all_col_vals.iter().enumerate() {
-        if let Value::Number(n) = v
-            && n.is_finite()
-        {
-            true_col_totals.insert(row_label_cols + vi, *n);
+    let mut true_col_totals: HashMap<(usize, usize), f64> = HashMap::new();
+    if values_on_rows {
+        let all_pct = eval_parent_col_totals_for_cm(&all_cm_total);
+        for vi in 0..total_val_count {
+            let vals = eval_row_values_for(&all_cm_total, Some(vi));
+            for (ci, v) in vals.iter().enumerate() {
+                if let Value::Number(n) = v
+                    && n.is_finite()
+                {
+                    true_col_totals.insert((row_label_cols + ci, vi), *n);
+                }
+            }
+            if opts.col_grand_totals && !spec.rows.is_empty() {
+                let mut gline = vec![Value::Empty; total_cols];
+                gline[0] = Value::text(format!("{grand_caption} {}", val_caption(vi)));
+                for (ci, v) in vals.into_iter().enumerate() {
+                    gline[row_label_cols + ci] = v;
+                }
+                if grand_total_row.is_none() {
+                    grand_total_row = Some(rows.len());
+                }
+                rows.push(gline);
+                row_kinds_data.push(PivotRowKind::GrandTotal);
+                row_indents_data.push(0);
+                row_paths_data.push(Some(Vec::new()));
+                row_value_idx_data.push(Some(vi));
+                row_subtotal_agg_data.push(None);
+                true_row_totals.push(true_grand_totals.clone());
+                true_parent_col_totals.push(all_pct.clone());
+            }
         }
-    }
-    if opts.col_grand_totals && !spec.rows.is_empty() {
-        let mut gline = vec![Value::Empty; total_cols];
-        gline[0] = Value::Text("总计".into());
-        for (vi, v) in all_col_vals.into_iter().enumerate() {
-            gline[row_label_cols + vi] = v;
+    } else {
+        let all_col_vals = eval_row_values_for(&all_cm_total, None);
+        for (ci, v) in all_col_vals.iter().enumerate() {
+            if let Value::Number(n) = v
+                && n.is_finite()
+                && let Some(vi) = col_value_idx.get(row_label_cols + ci).copied().flatten()
+            {
+                true_col_totals.insert((row_label_cols + ci, vi), *n);
+            }
         }
-        grand_total_row = Some(rows.len());
-        rows.push(gline);
-        row_kinds_data.push(PivotRowKind::GrandTotal);
-        row_indents_data.push(0);
-        row_paths_data.push(Some(Vec::new()));
-        true_row_totals.push(true_grand_totals.clone());
-        true_parent_col_totals.push(eval_parent_col_totals_for_cm(&all_cm_total));
+        if opts.col_grand_totals && !spec.rows.is_empty() {
+            let mut gline = vec![Value::Empty; total_cols];
+            gline[0] = Value::text(grand_caption);
+            for (ci, v) in all_col_vals.into_iter().enumerate() {
+                gline[row_label_cols + ci] = v;
+            }
+            grand_total_row = Some(rows.len());
+            rows.push(gline);
+            row_kinds_data.push(PivotRowKind::GrandTotal);
+            row_indents_data.push(0);
+            row_paths_data.push(Some(Vec::new()));
+            row_value_idx_data.push(None);
+            row_subtotal_agg_data.push(None);
+            true_row_totals.push(true_grand_totals.clone());
+            true_parent_col_totals.push(eval_parent_col_totals_for_cm(&all_cm_total));
+        }
     }
 
-    // 9. 构造 PivotGrid 并应用 13 种 ShowAs
+    // 9. 构造 PivotGrid 并应用 15 种 ShowAs
     let col_labels: Vec<String> = col_paths
         .iter()
-        .map(|p| p.iter().enumerate().map(|(i, k)| fmt_col_key(i, k)).collect::<Vec<_>>().join(" / "))
+        .map(|p| {
+            p.iter()
+                .enumerate()
+                .map(|(i, k)| fmt_col_key(i, k))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
         .collect();
     let mut grid = PivotGrid {
         headers,
@@ -5397,11 +7286,13 @@ pub(crate) fn compute_table_inner(
         spec,
         &row_kinds_data,
         &row_paths_data,
+        &row_value_idx_data,
         &col_paths_by_grid_col,
         &col_value_idx,
         &col_is_grand_total,
         &col_is_subtotal,
         total_val_count,
+        values_on_rows,
         &true_col_totals,
         &true_grand_totals,
         &true_row_totals,
@@ -5409,16 +7300,39 @@ pub(crate) fn compute_table_inner(
         &true_parent_col_totals,
     );
 
-    // 10. 多个计算项
-    for (cname, cexpr) in &opts.calc_items {
-        let full = format!("{cname}={cexpr}");
-        if let Some((name, terms)) = parse_calc_item_text(&full)
-            && let Some(at) = append_calc_item_expr(&mut grid, &name, &terms)
-        {
+    // 10. 多个计算项（遵循 solve_order 求解次序；支持括号、负号、数字常量与带单引号项名）
+    let mut ordered_calc_items: Vec<(usize, &(String, String))> =
+        opts.calc_items.iter().enumerate().collect();
+    if !opts.solve_order.is_empty() {
+        ordered_calc_items.sort_by_key(|(decl_idx, (cname, _))| {
+            let order = opts
+                .solve_order
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(cname))
+                .map(|(_, o)| *o)
+                .unwrap_or(i32::MAX);
+            (order, *decl_idx)
+        });
+    }
+    for (_, (cname, cexpr)) in ordered_calc_items {
+        let added = crate::pivot_multi::append_calc_item_formula(&mut grid, cname, cexpr).or_else(
+            || {
+                let full = format!("{cname}={cexpr}");
+                let (name, terms) = parse_calc_item_text(&full)?;
+                append_calc_item_expr(&mut grid, &name, &terms)
+            },
+        );
+        if let Some(at) = added {
             row_kinds_data.insert(at, PivotRowKind::CalcItem);
             row_indents_data.insert(at, 0);
             row_paths_data.insert(at, None);
+            row_value_idx_data.insert(at, None);
+            row_subtotal_agg_data.insert(at, None);
         }
+    }
+
+    if !opts.show_drill {
+        meta.collapse_buttons.clear();
     }
 
     // 11. 空单元格与错误值替换
@@ -5446,7 +7360,7 @@ pub(crate) fn compute_table_inner(
     }
 
     // 12. 计算每列数值统计（供 Sparkbar 与异常高亮使用）
-    let palette = opts.style_theme.palette();
+    let palette = pivot_style_palette(opts.style_name.as_deref(), opts.style_theme);
     let mut value_col_stats = Vec::new();
     for gc in row_label_cols..total_cols {
         let Some(vi) = col_value_idx.get(gc).copied().flatten() else {
@@ -5490,9 +7404,12 @@ pub(crate) fn compute_table_inner(
     meta.row_kinds.extend(row_kinds_data.iter().copied());
     meta.row_indents.extend(row_indents_data.iter().copied());
     meta.row_paths_by_grid_row.extend(row_paths_data);
+    meta.row_value_idx.extend(row_value_idx_data);
+    meta.row_subtotal_agg.extend(row_subtotal_agg_data);
     meta.col_paths_by_grid_col = col_paths_by_grid_col;
     meta.col_is_grand_total = col_is_grand_total;
     meta.col_is_subtotal = col_is_subtotal;
+    meta.col_subtotal_agg = col_subtotal_agg;
     meta.col_value_idx = col_value_idx;
     meta.value_col_stats = value_col_stats;
     let total_rows_u32 = meta.row_kinds.len().max(1) as u32;
@@ -5563,9 +7480,11 @@ pub(crate) fn apply_base_field(
     mode: ShowAs,
     kinds: &[PivotRowKind],
     rows: &[Option<Vec<String>>],
+    row_values: &[Option<usize>],
     cols: &[Option<Vec<String>>],
     values: &[Option<usize>],
     grand: &[bool],
+    values_on_rows: bool,
     orig: &[Vec<Value>],
 ) -> bool {
     use crate::pivot_multi::{NEXT_ITEM, PREVIOUS_ITEM};
@@ -5597,20 +7516,50 @@ pub(crate) fn apply_base_field(
         .base
         .as_ref()
         .map_or(PREVIOUS_ITEM, |x| x.1.as_str());
-    let (across, axis, paths) = if let Some(n) = spec.cols.iter().position(|f| f.col == base) {
+    let find_axis = |axis_fields: &[AxisField], axis_paths: &[Option<Vec<String>>]| -> Option<usize> {
+        let matches: Vec<usize> = axis_fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| (f.col == base).then_some(i))
+            .collect();
+        if matches.len() > 1 && target != PREVIOUS_ITEM && target != NEXT_ITEM && !target.is_empty() {
+            if let Some(&idx) = matches.iter().find(|&&i| {
+                axis_paths.iter().flatten().any(|p| {
+                    p.get(i).is_some_and(|v| {
+                        member_matches(v, target) || v.eq_ignore_ascii_case(target)
+                    })
+                })
+            }) {
+                return Some(idx);
+            }
+        }
+        matches.first().copied()
+    };
+    let (across, axis, paths) = if let Some(n) = find_axis(&spec.cols, cols) {
         (true, n, cols)
-    } else if let Some(n) = spec.rows.iter().position(|f| f.col == base) {
+    } else if let Some(n) = find_axis(&spec.rows, rows) {
         (false, n, rows)
     } else {
         return false;
+    };
+    let row_depth = grid.row_depth;
+    let row_matches_vi = |r: usize| !values_on_rows || row_values.get(r) == Some(&Some(vi));
+    let col_matches_vi = |c: usize| {
+        if values_on_rows {
+            c >= row_depth
+        } else {
+            values.get(c) == Some(&Some(vi))
+        }
     };
     let mut groups: HashMap<Vec<&str>, Vec<(usize, &str)>> = HashMap::new();
     for (pos, path) in paths.iter().enumerate() {
         let Some(path) = path.as_ref().filter(|p| p.len() > axis) else {
             continue;
         };
-        if across && (values[pos] != Some(vi) || grand[pos])
-            || !across && !matches!(kinds[pos], PivotRowKind::Detail | PivotRowKind::Subtotal(_))
+        if across && (!col_matches_vi(pos) || grand[pos])
+            || !across
+                && (!row_matches_vi(pos)
+                    || !matches!(kinds[pos], PivotRowKind::Detail | PivotRowKind::Subtotal(_)))
         {
             continue;
         }
@@ -5622,10 +7571,13 @@ pub(crate) fn apply_base_field(
         groups.entry(key).or_default().push((pos, &path[axis]));
     }
     for (r, line) in grid.rows.iter_mut().enumerate() {
+        if !row_matches_vi(r) {
+            continue;
+        }
         for (c, cell) in line
             .iter_mut()
             .enumerate()
-            .filter(|(c, _)| values.get(*c) == Some(&Some(vi)))
+            .filter(|(c, _)| col_matches_vi(*c))
         {
             if across && (grand[c] || cols[c].as_ref().is_none_or(|p| p.len() <= axis))
                 || !across
@@ -5637,13 +7589,9 @@ pub(crate) fn apply_base_field(
         }
     }
     let cross = if across {
-        (0..orig.len()).collect::<Vec<_>>()
+        (0..orig.len()).filter(|&r| row_matches_vi(r)).collect::<Vec<_>>()
     } else {
-        values
-            .iter()
-            .enumerate()
-            .filter_map(|(i, x)| (*x == Some(vi)).then_some(i))
-            .collect()
+        (0..values.len()).filter(|&c| col_matches_vi(c)).collect::<Vec<_>>()
     };
     for members in groups.values() {
         let explicit = members
@@ -5707,15 +7655,17 @@ fn apply_rich_show_as(
     spec: &PivotSpec2,
     row_kinds: &[PivotRowKind],
     row_paths: &[Option<Vec<String>>],
+    row_value_idx: &[Option<usize>],
     col_paths_by_grid_col: &[Option<Vec<String>>],
     col_value_idx: &[Option<usize>],
     col_is_grand: &[bool],
     col_is_sub: &[bool],
     total_val_count: usize,
-    true_col_totals: &HashMap<usize, f64>,
+    values_on_rows: bool,
+    true_col_totals: &HashMap<(usize, usize), f64>,
     true_grand_totals: &[Option<f64>],
     true_row_totals: &[Vec<Option<f64>>],
-    true_parent_row_totals: &HashMap<(Vec<String>, usize), f64>,
+    true_parent_row_totals: &HashMap<(Vec<String>, usize, usize), f64>,
     true_parent_col_totals: &[HashMap<(Vec<String>, usize), f64>],
 ) {
     if total_val_count == 0 || grid.rows.is_empty() {
@@ -5741,29 +7691,39 @@ fn apply_rich_show_as(
         if mode == ShowAs::Normal {
             continue;
         }
-        // 找到属于本值字段的所有列（含叶子列与总计列）
-        let leaf_cols: Vec<usize> = col_value_idx
-            .iter()
-            .enumerate()
-            .filter_map(|(c, v)| {
-                (*v == Some(vi) && !col_is_grand[c] && !col_is_sub[c]).then_some(c)
-            })
-            .collect();
-        let all_cols: Vec<usize> = col_value_idx
-            .iter()
-            .enumerate()
-            .filter_map(|(c, v)| (*v == Some(vi)).then_some(c))
-            .collect();
+        let row_matches_vi = |r: usize| !values_on_rows || row_value_idx.get(r) == Some(&Some(vi));
+        let leaf_cols: Vec<usize> = if values_on_rows {
+            (grid.row_depth..col_value_idx.len())
+                .filter(|&c| !col_is_grand[c] && !col_is_sub[c])
+                .collect()
+        } else {
+            col_value_idx
+                .iter()
+                .enumerate()
+                .filter_map(|(c, v)| {
+                    (*v == Some(vi) && !col_is_grand[c] && !col_is_sub[c]).then_some(c)
+                })
+                .collect()
+        };
+        let all_cols: Vec<usize> = if values_on_rows {
+            (grid.row_depth..col_value_idx.len()).collect()
+        } else {
+            col_value_idx
+                .iter()
+                .enumerate()
+                .filter_map(|(c, v)| (*v == Some(vi)).then_some(c))
+                .collect()
+        };
         if leaf_cols.is_empty() {
             continue;
         }
 
-        // 每列总计：优先使用基于完整原始记录桶聚合出的真实列总计（支持 Average/Min/Max/StdDev 等非可加函数）
+        // 每列总计：优先使用基于完整原始记录桶聚合出的真实列总计
         let mut col_tot: HashMap<usize, f64> = HashMap::new();
         for &c in &all_cols {
-            let tot = true_col_totals.get(&c).copied().unwrap_or_else(|| {
+            let tot = true_col_totals.get(&(c, vi)).copied().unwrap_or_else(|| {
                 (0..orig.len())
-                    .filter(|&r| row_kinds.get(r) == Some(&PivotRowKind::Detail))
+                    .filter(|&r| row_matches_vi(r) && row_kinds.get(r) == Some(&PivotRowKind::Detail))
                     .filter_map(|r| num_at(r, c))
                     .sum()
             });
@@ -5780,10 +7740,10 @@ fn apply_rich_show_as(
                     .sum()
             });
 
-        // 父行分组总计（用于 PercentOfParentRow）：按直接父前缀 rp[..len-1] 聚合，优先取真实分组聚合桶
+        // 父行分组总计（用于 PercentOfParentRow）：按直接父前缀 rp[..len-1] 聚合
         let mut parent_row_tot: HashMap<(Vec<String>, usize), f64> = HashMap::new();
         for r in 0..orig.len() {
-            if row_kinds.get(r) != Some(&PivotRowKind::Detail) {
+            if !row_matches_vi(r) || row_kinds.get(r) != Some(&PivotRowKind::Detail) {
                 continue;
             }
             let Some(rp) = row_paths.get(r).and_then(|o| o.as_ref()) else {
@@ -5795,7 +7755,7 @@ fn apply_rich_show_as(
             for depth in 1..rp.len() {
                 let pref = rp[..depth].to_vec();
                 for &c in &all_cols {
-                    if let Some(&true_p) = true_parent_row_totals.get(&(pref.clone(), c)) {
+                    if let Some(&true_p) = true_parent_row_totals.get(&(pref.clone(), c, vi)) {
                         parent_row_tot.insert((pref.clone(), c), true_p);
                     } else if let Some(v) = num_at(r, c) {
                         *parent_row_tot.entry((pref.clone(), c)).or_insert(0.0) += v;
@@ -5811,9 +7771,11 @@ fn apply_rich_show_as(
             mode,
             row_kinds,
             row_paths,
+            row_value_idx,
             col_paths_by_grid_col,
             col_value_idx,
             col_is_grand,
+            values_on_rows,
             &orig,
         ) {
             continue;
@@ -5823,7 +7785,7 @@ fn apply_rich_show_as(
         if matches!(mode, ShowAs::RankDesc | ShowAs::RankAsc) {
             for &c in &all_cols {
                 let mut pairs: Vec<(usize, f64)> = (0..orig.len())
-                    .filter(|&r| row_kinds.get(r) == Some(&PivotRowKind::Detail))
+                    .filter(|&r| row_matches_vi(r) && row_kinds.get(r) == Some(&PivotRowKind::Detail))
                     .filter_map(|r| num_at(r, c).map(|v| (r, v)))
                     .collect();
                 if mode == ShowAs::RankDesc {
@@ -5843,13 +7805,12 @@ fn apply_rich_show_as(
             }
         }
 
-        // 按行累计（用于 RunningTotal / PercentRunningTotal）
         let mut running_acc: HashMap<usize, f64> = HashMap::new();
-        // 行基准查找（用于 DifferencePrev / PercentDifferencePrev 自定义基准项）
         let base_item_name = spec.values[vi].base.as_ref().map(|(_, s)| s.as_str());
         let base_row_idx = base_item_name.and_then(|target| {
             (0..orig.len()).find(|&r| {
-                row_kinds.get(r) == Some(&PivotRowKind::Detail)
+                row_matches_vi(r)
+                    && row_kinds.get(r) == Some(&PivotRowKind::Detail)
                     && row_paths
                         .get(r)
                         .and_then(|o| o.as_ref())
@@ -5859,6 +7820,9 @@ fn apply_rich_show_as(
         let mut prev_row_val: HashMap<usize, f64> = HashMap::new();
 
         for r in 0..orig.len() {
+            if !row_matches_vi(r) {
+                continue;
+            }
             let rk = row_kinds.get(r).copied().unwrap_or(PivotRowKind::Detail);
             let row_sum: f64 = true_row_totals
                 .get(r)
@@ -5887,7 +7851,12 @@ fn apply_rich_show_as(
                     ShowAs::PercentOfParentRow => {
                         let p = parent_row_key
                             .as_ref()
-                            .and_then(|pk| parent_row_tot.get(&(pk.clone(), c)).copied())
+                            .and_then(|pk| {
+                                true_parent_row_totals
+                                    .get(&(pk.clone(), c, vi))
+                                    .or_else(|| parent_row_tot.get(&(pk.clone(), c)))
+                                    .copied()
+                            })
                             .unwrap_or(ctot);
                         ratio(v, p)
                     }
@@ -5904,6 +7873,64 @@ fn apply_rich_show_as(
                             })
                             .unwrap_or(row_sum);
                         ratio(v, p)
+                    }
+                    ShowAs::PercentOfParent => {
+                        let base_col = spec.values[vi]
+                            .base
+                            .as_ref()
+                            .map(|(col, _)| *col)
+                            .or_else(|| spec.rows.first().or_else(|| spec.cols.first()).map(|f| f.col));
+                        if let Some(bc) = base_col
+                            && let Some(axis) = spec.rows.iter().position(|f| f.col == bc)
+                        {
+                            let p = row_paths
+                                .get(r)
+                                .and_then(|o| o.as_ref())
+                                .and_then(|rp| {
+                                    let prefix_len = if rp.len() > axis + 1 {
+                                        axis + 1
+                                    } else if rp.len() == axis + 1 && axis > 0 {
+                                        axis
+                                    } else {
+                                        0
+                                    };
+                                    (prefix_len > 0).then(|| rp[..prefix_len].to_vec())
+                                })
+                                .and_then(|pk| {
+                                    true_parent_row_totals
+                                        .get(&(pk.clone(), c, vi))
+                                        .or_else(|| parent_row_tot.get(&(pk, c)))
+                                        .copied()
+                                })
+                                .unwrap_or(ctot);
+                            ratio(v, p)
+                        } else if let Some(bc) = base_col
+                            && let Some(axis) = spec.cols.iter().position(|f| f.col == bc)
+                        {
+                            let p = col_paths_by_grid_col
+                                .get(c)
+                                .and_then(|o| o.as_ref())
+                                .filter(|_| !col_is_grand[c])
+                                .and_then(|cp| {
+                                    let prefix_len = if cp.len() > axis + 1 {
+                                        axis + 1
+                                    } else if cp.len() == axis + 1 && axis > 0 {
+                                        axis
+                                    } else {
+                                        0
+                                    };
+                                    (prefix_len > 0).then(|| cp[..prefix_len].to_vec())
+                                })
+                                .and_then(|pk| {
+                                    true_parent_col_totals
+                                        .get(r)
+                                        .and_then(|m| m.get(&(pk, vi)).copied())
+                                })
+                                .unwrap_or(row_sum);
+                            ratio(v, p)
+                        } else {
+                            ratio(v, grand_total)
+                        }
                     }
                     ShowAs::RunningTotal => {
                         if rk == PivotRowKind::Detail {
@@ -5989,7 +8016,7 @@ pub fn write_table_styled(
     let (r0, c0) = anchor;
     let opts = &model.options;
     model.last_meta.remove_label_merges(sheet);
-    let pal = opts.style_theme.palette();
+    let pal = pivot_style_palette(opts.style_name.as_deref(), opts.style_theme);
     let total_cols = computed
         .grid
         .headers
@@ -6032,18 +8059,28 @@ pub fn write_table_styled(
         ..CellStyle::default_dark()
     });
     let header_left_st = styles.intern(CellStyle {
-        bold: true,
-        color: pal.header_fg,
-        fill: Some(pal.header_bg),
+        bold: opts.show_col_headers,
+        color: if opts.show_col_headers { pal.header_fg } else { CellStyle::default_dark().color },
+        fill: opts.show_col_headers.then_some(pal.header_bg),
         halign: 1,
         valign: 2,
         border: [Border::default(), Border::default(), thin_b, med_b],
         ..CellStyle::default_dark()
     });
+    let header_left_collapse_st = styles.intern(CellStyle {
+        bold: opts.show_col_headers,
+        color: if opts.show_col_headers { pal.header_fg } else { CellStyle::default_dark().color },
+        fill: opts.show_col_headers.then_some(pal.header_bg),
+        halign: 1,
+        valign: 2,
+        indent: 2,
+        border: [Border::default(), Border::default(), thin_b, med_b],
+        ..CellStyle::default_dark()
+    });
     let header_right_st = styles.intern(CellStyle {
-        bold: true,
-        color: pal.header_fg,
-        fill: Some(pal.header_bg),
+        bold: opts.show_col_headers,
+        color: if opts.show_col_headers { pal.header_fg } else { CellStyle::default_dark().color },
+        fill: opts.show_col_headers.then_some(pal.header_bg),
         halign: 3,
         valign: 2,
         border: [Border::default(), Border::default(), thin_b, med_b],
@@ -6064,7 +8101,13 @@ pub fn write_table_styled(
         .collect();
 
     // 记录每列最大文本视觉宽度用于自动列宽
-    let page_cols = if computed.grid.page_filters.is_empty() { 0 } else { 2 };
+    let page_cols = computed
+        .meta
+        .page_filter_offsets
+        .iter()
+        .map(|&(_, _, c2)| c2 as usize + 1)
+        .max()
+        .unwrap_or_else(|| if computed.grid.page_filters.is_empty() { 0 } else { 2 });
     let mut col_max_px: Vec<f32> = vec![76.0; total_cols.max(page_cols)];
     let measure_px = |s: &str, extra: f32| -> f32 {
         let mut w = 0.0f32;
@@ -6075,35 +8118,57 @@ pub fn write_table_styled(
     };
 
     let mut r = r0;
-    // 1. 页筛选区
-    for (name, val) in &computed.grid.page_filters {
+    let override_style = |r: u32, c: u32, default_st: u16, styles: &mut StyleTable| -> u16 {
+        if opts.preserve_formatting
+            && !opts.cell_style_overrides.is_empty()
+            && let Some(key) = computed.meta.style_key_at(r, c)
+            && let Some(override_cs) = opts.cell_style_overrides.get(&key)
+        {
+            return styles.intern(override_cs.clone());
+        }
+        default_st
+    };
+    // 1. 页筛选区（按 page_filter_offsets 支持多列环绕与先列后行/先行后列）
+    for (fi, (name, val)) in computed.grid.page_filters.iter().enumerate() {
+        let (rel_r, rel_lbl_c, rel_val_c) = computed
+            .meta
+            .page_filter_offsets
+            .get(fi)
+            .copied()
+            .unwrap_or((fi as u32, 0, 1));
+        let pr = r0 + rel_r;
+        let pc_lbl = c0 + rel_lbl_c;
+        let pc_val = c0 + rel_val_c;
         sheet.set(
-            r,
-            c0,
+            pr,
+            pc_lbl,
             Cell {
                 value: Value::Text(name.clone().into()),
                 formula: None,
             },
         );
-        sheet.set_style(r, c0, filter_label_st);
-        col_max_px[0] = col_max_px[0].max(measure_px(name, 8.0));
+        let st_lbl = override_style(pr, pc_lbl, filter_label_st, styles);
+        sheet.set_style(pr, pc_lbl, st_lbl);
+        if let Some(slot) = col_max_px.get_mut(rel_lbl_c as usize) {
+            *slot = slot.max(measure_px(name, 8.0));
+        }
 
         sheet.set(
-            r,
-            c0 + 1,
+            pr,
+            pc_val,
             Cell {
                 value: Value::Text(val.clone().into()),
                 formula: None,
             },
         );
-        sheet.set_style(r, c0 + 1, filter_val_st);
-        if col_max_px.len() > 1 {
-            col_max_px[1] = col_max_px[1].max(measure_px(val, 22.0));
+        let st_val = override_style(pr, pc_val, filter_val_st, styles);
+        sheet.set_style(pr, pc_val, st_val);
+        if let Some(slot) = col_max_px.get_mut(rel_val_c as usize) {
+            *slot = slot.max(measure_px(val, 22.0));
         }
-        r += 1;
     }
     if !computed.grid.page_filters.is_empty() {
-        r += 1;
+        r = r0 + computed.meta.page_filter_rows;
     }
 
     // 2. 表头行
@@ -6111,6 +8176,7 @@ pub fn write_table_styled(
         for ci in 0..total_cols {
             let text = h.get(ci).map(String::as_str).unwrap_or("");
             let has_flt = filter_cells.contains(&(r, c0 + ci as u32));
+            let has_col_collapse = collapse_cells.contains(&(r, c0 + ci as u32));
             if !text.is_empty() {
                 sheet.set(
                     r,
@@ -6122,6 +8188,8 @@ pub fn write_table_styled(
                 );
                 let extra = if has_flt {
                     28.0
+                } else if has_col_collapse {
+                    32.0
                 } else if ci < label_cols {
                     22.0
                 } else {
@@ -6131,11 +8199,14 @@ pub fn write_table_styled(
             } else {
                 sheet.remove(r, c0 + ci as u32);
             }
-            let st = if ci < label_cols || has_flt {
+            let st = if has_col_collapse {
+                header_left_collapse_st
+            } else if ci < label_cols || has_flt {
                 header_left_st
             } else {
                 header_right_st
             };
+            let st = override_style(r, c0 + ci as u32, st, styles);
             sheet.set_style(r, c0 + ci as u32, st);
         }
         r += 1;
@@ -6143,7 +8214,8 @@ pub fn write_table_styled(
 
     // 3. 数据行（按行类型 + 列类型 + 斑马纹 + 缩进 + 数字格式精准套样式）
     let mut style_cache: HashMap<(u8, bool, bool, u8, String), u16> = HashMap::new();
-    let mut get_body_style = |kind_code: u8,
+    let mut get_body_style = |styles: &mut StyleTable,
+                              kind_code: u8,
                               is_num_col: bool,
                               banded: bool,
                               indent: u8,
@@ -6182,9 +8254,9 @@ pub fn write_table_styled(
                 cs.border[BorderSide::Top.idx()] = thin_b;
                 cs.border[BorderSide::Bottom.idx()] = dbl_b;
             }
-            // 4 = GroupHeader（压缩/大纲父级分组标题行，仅加粗标签不铺底色）
+            // 4 = GroupHeader（压缩/大纲父级分组标题行，行标题开关控制加粗）
             4 => {
-                if !is_num_col {
+                if !is_num_col && opts.show_row_headers {
                     cs.bold = true;
                 }
             }
@@ -6231,10 +8303,7 @@ pub fn write_table_styled(
             let fmt = if is_num_col {
                 computed
                     .meta
-                    .col_value_idx
-                    .get(ci)
-                    .copied()
-                    .flatten()
+                    .value_idx_at((r - r0) as usize, ci)
                     .and_then(|vi| computed.value_formats.get(vi))
                     .and_then(|o| o.as_deref())
                     .unwrap_or("")
@@ -6245,19 +8314,36 @@ pub fn write_table_styled(
                 PivotRowKind::GrandTotal => 2,
                 PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => 1,
                 PivotRowKind::GroupHeader(_) => 4,
+                PivotRowKind::Blank => 0,
                 _ if is_grand_col || is_sub_col => 3,
                 _ => 0,
             };
-            let col_band = opts.banded_cols && is_num_col && ((ci - label_cols) % 2 == 1);
+            let col_band = opts.banded_cols
+                && rk != PivotRowKind::Blank
+                && is_num_col
+                && ((ci - label_cols) % 2 == 1);
             let has_collapse = collapse_cells.contains(&(r, c0 + ci as u32));
             let cell_indent = if ci == 0 {
-                if has_collapse { indent.max(2) } else { indent }
+                if has_collapse {
+                    indent.saturating_add(2)
+                } else {
+                    indent
+                }
             } else if has_collapse {
                 2
             } else {
                 0
             };
-            let st_id = get_body_style(kind_code, is_num_col, is_banded_row || col_band, cell_indent, fmt);
+            let default_st_id = get_body_style(styles, kind_code, is_num_col, is_banded_row || col_band, cell_indent, fmt);
+            let st_id = if opts.preserve_formatting
+                && !opts.cell_style_overrides.is_empty()
+                && let Some(key) = computed.meta.style_key_at(r, c0 + ci as u32)
+                && let Some(override_cs) = opts.cell_style_overrides.get(&key)
+            {
+                styles.intern(override_cs.clone())
+            } else {
+                default_st_id
+            };
             if matches!(v, Value::Empty) {
                 sheet.remove(r, c0 + ci as u32);
             } else {
@@ -6265,7 +8351,7 @@ pub fn write_table_styled(
                     Value::Number(_) if !fmt.is_empty() => crate::style::format_value(&v, fmt),
                     other => other.display(),
                 };
-                let extra = if ci == 0 {
+                let extra = if ci == 0 || has_collapse {
                     18.0 + cell_indent as f32 * 8.0
                 } else {
                     12.0
@@ -6354,12 +8440,17 @@ pub fn drill_down_row_indices(
         &model.last_meta
     };
 
-    let compiled_page_filters: Vec<(u32, FxHashSet<&str>)> = spec
+    let mut compiled_page_filters: Vec<(u32, FxHashSet<&str>)> = spec
         .filters
         .iter()
         .filter(|f| !f.keep.is_empty())
         .map(|f| (f.col, f.keep.iter().map(String::as_str).collect()))
         .collect();
+    for (&col, keep) in &opts.slicer_filters {
+        if !keep.is_empty() && !spec.filters.iter().any(|f| f.col == col) {
+            compiled_page_filters.push((col, keep.iter().map(String::as_str).collect()));
+        }
+    }
     let row_hidden: Vec<FxHashSet<&str>> = spec
         .rows
         .iter()

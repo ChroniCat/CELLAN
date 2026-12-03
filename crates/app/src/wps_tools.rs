@@ -616,6 +616,10 @@ impl SheetApp {
         };
 
         let (fr1, fc1, fr2, fc2) = fill_rect;
+        if self.rect_overlaps_any_pivot(self.sheet_idx, fill_rect) {
+            self.status = "不能在数据透视表区域内进行智能填充".into();
+            return;
+        }
         if (fr2 - fr1 + 1) as u64 * (fc2 - fc1 + 1) as u64 > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
             self.status = "填充区域超过 50 万格，请缩小拖拽范围".into();
             return;

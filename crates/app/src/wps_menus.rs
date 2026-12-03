@@ -2037,6 +2037,10 @@ impl SheetApp {
             self.status = "序列填充区域超过 20 万格，请缩小选区或指定终止值".into();
             return;
         }
+        if self.rect_overlaps_any_pivot(self.sheet_idx, (r1, c1, r2, c2)) {
+            self.status = "不能在数据透视表区域内填充序列".into();
+            return;
+        }
 
         let si = self.sheet_idx;
         let has_hidden = !self.wb.sheet(si).hidden_rows.is_empty()

@@ -1,0 +1,1309 @@
+//! WPS 网格锚定切片器、可视化周期条日程表、切片器设置与报表连接（Batch 3E）：
+//! - 卡片坐标绑定工作表网格坐标系，随滚动/缩放联动，支持右下角拖拽调宽/高
+//! - 标题栏「多选」切换、清除筛选、⚙ 设置（标题/列数/6 套主题色/报表连接）、删除
+//! - 点击筛选写入非侵入式 `options.slicer_filters`，绝不强行向透视表插入可见页筛选行
+//! - 可视化日历周期条日程表（年/季度/月/日粒度切换 + 周期瓦片单击/Shift 区间选 + 起止微调）
+//! - 报表连接对话框：将单个切片器/日程表绑定到多张同源透视表并自动共享 PivotCache
+
+use super::{
+    GroupBy, PivotSlicerSpec, PivotTableModel, grid_filter, next_pivot_id,
+};
+use crate::{SheetApp, theme, ui_kit};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use sheetcore::model::Value;
+use sheetcore::pivot::{member_caption, member_is_selected};
+use sheetcore::undo::PivotUndoEdit;
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone, Debug)]
+pub(crate) struct PivotSlicerSettingsDialog {
+    pub pivot_id: u64,
+    pub slicer_id: u64,
+    pub title: String,
+    pub columns: u8,
+    pub style_preset: u8,
+    pub timeline: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PivotReportConnectionsDialog {
+    pub host_pivot_id: u64,
+    pub slicer_id: u64,
+    pub slicer_title: String,
+    /// `(pivot_id, pivot_name, sheet_name, checked)`
+    pub candidates: Vec<(u64, String, String, bool)>,
+}
+
+const SLICER_STYLE_NAMES: [&str; 6] = [
+    "商务蓝",
+    "翡翠绿",
+    "暖阳橙",
+    "石墨灰",
+    "深邃蓝",
+    "玫红",
+];
+
+fn slicer_preset_colors(preset: u8) -> (Color32, Color32, Color32) {
+    // (accent, header_bg, active_fill)
+    match preset {
+        1 => (
+            Color32::from_rgb(33, 115, 70),
+            Color32::from_rgb(232, 245, 238),
+            Color32::from_rgb(214, 239, 225),
+        ),
+        2 => (
+            Color32::from_rgb(217, 119, 6),
+            Color32::from_rgb(254, 243, 226),
+            Color32::from_rgb(253, 230, 196),
+        ),
+        3 => (
+            Color32::from_rgb(71, 85, 105),
+            Color32::from_rgb(236, 240, 245),
+            Color32::from_rgb(220, 227, 236),
+        ),
+        4 => (
+            Color32::from_rgb(31, 69, 138),
+            Color32::from_rgb(224, 233, 248),
+            Color32::from_rgb(203, 219, 244),
+        ),
+        5 => (
+            Color32::from_rgb(190, 24, 93),
+            Color32::from_rgb(252, 231, 243),
+            Color32::from_rgb(251, 207, 232),
+        ),
+        _ => (
+            Color32::from_rgb(47, 110, 196),
+            Color32::from_rgb(232, 240, 252),
+            Color32::from_rgb(212, 229, 250),
+        ),
+    }
+}
+
+struct TimelineBucket {
+    label: String,
+    group_header: String,
+    start_iso: String,
+    end_iso: String,
+    keys: Vec<String>,
+}
+
+fn build_timeline_buckets(
+    dates: &[((i32, u32, u32), &String)],
+    level: u8,
+) -> Vec<TimelineBucket> {
+    let mut map: BTreeMap<(i32, u32, u32), (String, String, String, String, Vec<String>)> =
+        BTreeMap::new();
+    for &((y, m, d), key) in dates {
+        let (bk, label, grp, lo, hi) = match level {
+            0 => (
+                (y, 0, 0),
+                format!("{y}年"),
+                String::new(),
+                format!("{y:04}-01-01"),
+                format!("{y:04}-12-31"),
+            ),
+            1 => {
+                let q = (m - 1) / 3 + 1;
+                let sm = (q - 1) * 3 + 1;
+                let em = q * 3;
+                let ed = match em {
+                    3 | 12 => 31,
+                    _ => 30,
+                };
+                (
+                    (y, q, 0),
+                    format!("Q{q}"),
+                    format!("{y}年"),
+                    format!("{y:04}-{sm:02}-01"),
+                    format!("{y:04}-{em:02}-{ed:02}"),
+                )
+            }
+            3 => (
+                (y, m, d),
+                format!("{m}/{d}"),
+                format!("{y}年"),
+                format!("{y:04}-{m:02}-{d:02}"),
+                format!("{y:04}-{m:02}-{d:02}"),
+            ),
+            _ => {
+                let ed = match m {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 => {
+                        if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                            29
+                        } else {
+                            28
+                        }
+                    }
+                    _ => 30,
+                };
+                (
+                    (y, m, 0),
+                    format!("{m}月"),
+                    format!("{y}年"),
+                    format!("{y:04}-{m:02}-01"),
+                    format!("{y:04}-{m:02}-{ed:02}"),
+                )
+            }
+        };
+        map.entry(bk)
+            .and_modify(|e| e.4.push(key.clone()))
+            .or_insert_with(|| (label, grp, lo, hi, vec![key.clone()]));
+    }
+    map.into_values()
+        .map(|(label, group_header, start_iso, end_iso, keys)| TimelineBucket {
+            label,
+            group_header,
+            start_iso,
+            end_iso,
+            keys,
+        })
+        .collect()
+}
+
+pub(super) fn slicer_active_keep(model: &PivotTableModel, col: u32) -> Vec<String> {
+    if let Some(f) = model.spec.filters.iter().find(|f| f.col == col) {
+        f.keep.clone()
+    } else {
+        model
+            .options
+            .slicer_filters
+            .get(&col)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+pub(super) fn set_slicer_keep_non_intrusive(model: &mut PivotTableModel, col: u32, keep: Vec<String>) {
+    if let Some(f) = model.spec.filters.iter_mut().find(|f| f.col == col) {
+        f.keep = keep;
+        model.options.slicer_filters.remove(&col);
+    } else if keep.is_empty() {
+        model.options.slicer_filters.remove(&col);
+    } else {
+        model.options.slicer_filters.insert(col, keep);
+    }
+}
+
+impl SheetApp {
+    pub(crate) fn open_pivot_report_connections_dialog(&mut self, host_pid: u64, slicer_id: u64) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == host_pid) else {
+            return;
+        };
+        let host = &self.wb.pivots[pidx];
+        let Some(sl) = host.options.slicers.iter().find(|s| s.id == slicer_id) else {
+            return;
+        };
+        let cache = sl.cache_name.clone();
+        let src_sheet = host.source_sheet.clone();
+        let src_rect = host.spec.source;
+        let sl_title = sl.title.clone();
+        let mut candidates = Vec::new();
+        for p in &self.wb.pivots {
+            let same_source = p.source_sheet.eq_ignore_ascii_case(&src_sheet)
+                && p.spec.source == src_rect;
+            if !same_source {
+                continue;
+            }
+            let connected = p.id == host_pid
+                || (!cache.is_empty()
+                    && p.options
+                        .slicers
+                        .iter()
+                        .any(|s| s.cache_name == cache));
+            let sh_name = self
+                .wb
+                .sheets
+                .get(p.target_sheet)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            candidates.push((p.id, p.name.clone(), sh_name, connected));
+        }
+        self.pivot_ui.report_connections_dialog = Some(PivotReportConnectionsDialog {
+            host_pivot_id: host_pid,
+            slicer_id,
+            slicer_title: sl_title,
+            candidates,
+        });
+    }
+
+    pub(crate) fn apply_pivot_report_connections(
+        &mut self,
+        host_pid: u64,
+        slicer_id: u64,
+        connected_pids: &[u64],
+    ) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(hidx) = self.wb.pivots.iter().position(|p| p.id == host_pid) else {
+            return;
+        };
+        let Some(sidx) = self.wb.pivots[hidx]
+            .options
+            .slicers
+            .iter()
+            .position(|s| s.id == slicer_id)
+        else {
+            return;
+        };
+        let pivots_before = self.wb.pivots.clone();
+        let removed_before = self.wb.pivots_removed_parts.clone();
+
+        // 确保宿主切片器拥有稳定共享 cache_name 与 shared imported_cache 标识
+        let mut host_sl = self.wb.pivots[hidx].options.slicers[sidx].clone();
+        if host_sl.native_name.is_empty() {
+            let stem = if host_sl.timeline { "Timeline" } else { "Slicer" };
+            host_sl.native_name = format!("{stem}_{}", host_sl.id);
+        }
+        if host_sl.cache_name.is_empty() {
+            host_sl.cache_name = format!("{}_Cache", host_sl.native_name);
+        }
+        let shared_cache_name = host_sl.cache_name.clone();
+        let shared_cache_key = self.wb.pivots[hidx]
+            .imported_cache
+            .clone()
+            .unwrap_or_else(|| format!("cellan_shared_cache_{}", host_pid));
+        self.wb.pivots[hidx].imported_cache = Some(shared_cache_key.clone());
+        self.wb.pivots[hidx].options.slicers[sidx] = host_sl.clone();
+        self.wb.pivots[hidx].modified = true;
+
+        let active_keep = slicer_active_keep(&self.wb.pivots[hidx], host_sl.col);
+        let host_target_sheet = self.wb.pivots[hidx].target_sheet;
+        let host_sheet_id = self.wb.sheets.get(host_target_sheet).map(|s| s.identity);
+        let mut to_recompute = Vec::new();
+
+        for p in &mut self.wb.pivots {
+            if p.id == host_pid {
+                continue;
+            }
+            let want = connected_pids.contains(&p.id);
+            let existing = p
+                .options
+                .slicers
+                .iter()
+                .position(|s| s.cache_name == shared_cache_name);
+            if want {
+                p.imported_cache = Some(shared_cache_key.clone());
+                if existing.is_none() {
+                    let mut linked = host_sl.clone();
+                    linked.id = next_pivot_id();
+                    if linked.display_sheet.is_none() {
+                        linked.display_sheet = host_sheet_id;
+                    }
+                    p.options.slicers.push(linked);
+                }
+                set_slicer_keep_non_intrusive(p, host_sl.col, active_keep.clone());
+                p.modified = true;
+                to_recompute.push(p.id);
+            } else if let Some(pos) = existing {
+                p.options.slicers.remove(pos);
+                p.options.slicer_filters.remove(&host_sl.col);
+                p.modified = true;
+                to_recompute.push(p.id);
+            }
+        }
+
+        let target_sheet = self.wb.pivots[hidx].target_sheet;
+        if to_recompute.is_empty() {
+            if self.wb.pivots != pivots_before {
+                self.commit_pivot_tx(
+                    "更新切片器报表连接".to_string(),
+                    (self.sheet_idx, self.sel.0, self.sel.1),
+                    PivotUndoEdit {
+                        relocation: None,
+                        target_sheet,
+                        inserted_sheets: Vec::new(),
+                        linked_charts: Vec::new(),
+                        deltas: Vec::new(),
+                        col_widths: Vec::new(),
+                        pivots_before,
+                        pivots_after: self.wb.pivots.clone(),
+                        removed_before,
+                        removed_after: self.wb.pivots_removed_parts.clone(),
+                    },
+                );
+            }
+        } else {
+            self.pivot_ui.pending_undo_pivots_before = Some(pivots_before);
+            for pid in to_recompute {
+                self.recompute_pivot_by_id(pid, "更新切片器报表连接", true);
+            }
+        }
+        self.status = "已更新切片器报表连接".into();
+    }
+
+    pub(crate) fn draw_pivot_slicer_settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pivot_ui.slicer_settings_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut close_now = false;
+        let mut open_connections = false;
+
+        let win_title = if dlg.timeline {
+            "日程表设置"
+        } else {
+            "切片器设置"
+        };
+        ui_kit::window(ctx, win_title, 380.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("pivot_slicer_cfg_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("标题：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dlg.title).desired_width(220.0),
+                        );
+                        ui.end_row();
+
+                        if !dlg.timeline {
+                            ui.label("按钮列数：");
+                            let mut c = dlg.columns.max(1) as u32;
+                            if ui.add(egui::DragValue::new(&mut c).range(1..=6)).changed() {
+                                dlg.columns = c as u8;
+                            }
+                            ui.end_row();
+                        }
+
+                        ui.label("样式配色：");
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, name) in SLICER_STYLE_NAMES.iter().enumerate() {
+                                let (acc, _, _) = slicer_preset_colors(i as u8);
+                                let selected = dlg.style_preset == i as u8;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(*name)
+                                        .size(11.0)
+                                        .color(if selected { Color32::WHITE } else { acc }),
+                                )
+                                .fill(if selected { acc } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::new(1.0_f32, acc))
+                                .corner_radius(4.0);
+                                if ui.add(btn).clicked() {
+                                    dlg.style_preset = i as u8;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                if ui_kit::secondary_button(ui, "报表连接…（绑定多张同源透视表）").clicked()
+                {
+                    open_connections = true;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        close_now = true;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+
+        if open_connections {
+            self.open_pivot_report_connections_dialog(dlg.pivot_id, dlg.slicer_id);
+            return;
+        }
+        if apply && !self.edit_blocked() {
+            if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id)
+                && let Some(sidx) = self.wb.pivots[pidx]
+                    .options
+                    .slicers
+                    .iter()
+                    .position(|s| s.id == dlg.slicer_id)
+            {
+                let pivots_before = self.wb.pivots.clone();
+                let removed_before = self.wb.pivots_removed_parts.clone();
+                let cache = self.wb.pivots[pidx].options.slicers[sidx].cache_name.clone();
+                let target_sheet = self.wb.pivots[pidx].target_sheet;
+                let title = dlg.title.trim().to_string();
+                for p in &mut self.wb.pivots {
+                    for s in &mut p.options.slicers {
+                        let same = (p.id == dlg.pivot_id && s.id == dlg.slicer_id)
+                            || (!cache.is_empty() && s.cache_name == cache);
+                        if same {
+                            if !title.is_empty() {
+                                s.title = title.clone();
+                            }
+                            s.columns = dlg.columns.clamp(1, 6);
+                            s.style_preset = dlg.style_preset.min(5);
+                            p.modified = true;
+                        }
+                    }
+                }
+                if self.wb.pivots != pivots_before {
+                    self.commit_pivot_tx(
+                        "修改切片器设置".to_string(),
+                        (self.sheet_idx, self.sel.0, self.sel.1),
+                        PivotUndoEdit {
+                            relocation: None,
+                            target_sheet,
+                            inserted_sheets: Vec::new(),
+                            linked_charts: Vec::new(),
+                            deltas: Vec::new(),
+                            col_widths: Vec::new(),
+                            pivots_before,
+                            pivots_after: self.wb.pivots.clone(),
+                            removed_before,
+                            removed_after: self.wb.pivots_removed_parts.clone(),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        if !close_now && open {
+            self.pivot_ui.slicer_settings_dialog = Some(dlg);
+        }
+    }
+
+    pub(crate) fn draw_pivot_report_connections_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pivot_ui.report_connections_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut close_now = false;
+
+        ui_kit::window(ctx, &format!("报表连接（{}）", dlg.slicer_title), 420.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("勾选要由该切片器/日程表联动筛选的同源数据透视表：");
+                ui.add_space(6.0);
+                ui_kit::scroll_list_frame(ui, "prc_pivots_list", 180.0, |ui| {
+                    for (pid, pname, sh_name, checked) in &mut dlg.candidates {
+                        let is_host = *pid == dlg.host_pivot_id;
+                        ui.add_enabled_ui(!is_host, |ui| {
+                            ui.checkbox(
+                                checked,
+                                format!(
+                                    "{pname}（工作表：{sh_name}）{}",
+                                    if is_host { " [宿主]" } else { "" }
+                                ),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        close_now = true;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+
+        if apply {
+            let chosen: Vec<u64> = dlg
+                .candidates
+                .iter()
+                .filter_map(|(pid, _, _, c)| (*c).then_some(*pid))
+                .collect();
+            self.apply_pivot_report_connections(dlg.host_pivot_id, dlg.slicer_id, &chosen);
+            return;
+        }
+        if !close_now && open {
+            self.pivot_ui.report_connections_dialog = Some(dlg);
+        }
+    }
+
+    pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
+        let sheet_idx = self.sheet_idx;
+        let pal = theme::palette();
+        let blocked = self.is_edit_blocked() || self.net.is_some() || self.room_lost;
+        let mut to_refresh: Vec<(u64, u32, Vec<String>, Option<Option<(String, String)>>)> =
+            Vec::new();
+        let mut drawn = HashSet::new();
+        let mut remove_slicer: Option<(u64, u64, String)> = None;
+        let mut open_settings: Option<PivotSlicerSettingsDialog> = None;
+
+        // 网格坐标锚点（无网格信息时如无头测试回退到 1:1 屏幕坐标）
+        let grid_anchor = self.pivot_ui.last_grid_origin;
+
+        for pidx in 0..self.wb.pivots.len() {
+            if self.wb.pivots[pidx].options.slicers.is_empty() {
+                continue;
+            }
+            let pid = self.wb.pivots[pidx].id;
+            let model_snap = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+            let slicers_snap = model_snap.options.slicers.clone();
+
+            for (si, mut sl) in slicers_snap.into_iter().enumerate() {
+                if !sl
+                    .display_sheet
+                    .map_or(model_snap.target_sheet == sheet_idx, |id| {
+                        id == self.wb.sheet(sheet_idx).identity
+                    })
+                {
+                    continue;
+                }
+                if !sl.cache_name.is_empty()
+                    && !drawn.insert((sl.native_name.clone(), sl.cache_name.clone()))
+                {
+                    continue;
+                }
+                let (screen_pos, scale, visible) = if let Some((ox, oy, sc, vis)) = grid_anchor {
+                    let sc = sc.max(0.25);
+                    let sp = Pos2::new(ox + sl.pos[0] * sc, oy + sl.pos[1] * sc);
+                    let card_rect = Rect::from_min_size(
+                        sp,
+                        Vec2::new(sl.width * sc, sl.height.max(100.0) * sc),
+                    );
+                    (sp, sc, card_rect.intersects(vis))
+                } else {
+                    (Pos2::new(sl.pos[0], sl.pos[1]), 1.0_f32, true)
+                };
+                if !visible {
+                    continue;
+                }
+
+                let items = self.distinct_items_for_col(&model_snap, sl.col, &GroupBy::None);
+                let existing_keep = slicer_active_keep(&self.wb.pivots[pidx], sl.col);
+                let is_filtered = !existing_keep.is_empty();
+                let saved: HashSet<&str> = existing_keep.iter().map(String::as_str).collect();
+                let (accent, hdr_bg, active_fill) = slicer_preset_colors(sl.style_preset);
+
+                let area_id = egui::Id::new(("modern_slicer", pid, sl.id));
+                let mut new_keep: Option<(Vec<String>, Option<Option<(String, String)>>)> = None;
+                let mut drag_started = false;
+                let mut drag_stopped = false;
+                let card_w = sl.width.max(140.0);
+                let card_h = sl.height.max(if sl.timeline { 126.0 } else { 130.0 });
+
+                let area_resp = egui::Area::new(area_id)
+                    .order(egui::Order::Middle)
+                    .fixed_pos(screen_pos)
+                    .constrain(grid_anchor.is_none())
+                    .show(ctx, |ui| {
+                        if let Some((_, _, _, vis)) = grid_anchor {
+                            ui.set_clip_rect(vis);
+                        }
+                        egui::Frame::NONE
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.55)))
+                            .corner_radius(7.0)
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 2],
+                                blur: 8,
+                                spread: 0,
+                                color: pal.shadow_color(),
+                            })
+                            .inner_margin(egui::Margin::same(0))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w);
+                                // 拖拽标题条
+                                let (trect, tresp) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, 28.0),
+                                    Sense::click_and_drag(),
+                                );
+                                ui.painter().rect_filled(
+                                    trect,
+                                    egui::CornerRadius {
+                                        nw: 7,
+                                        ne: 7,
+                                        sw: 0,
+                                        se: 0,
+                                    },
+                                    hdr_bg,
+                                );
+                                // 右上角操作区：× | ⚙ | 清除(若有) | 多选(切片器)
+                                let mut right_cursor = trect.right() - 4.0;
+                                // 关闭 ×
+                                let x_rect = Rect::from_min_max(
+                                    Pos2::new(right_cursor - 20.0, trect.top() + 4.0),
+                                    Pos2::new(right_cursor, trect.bottom() - 4.0),
+                                );
+                                right_cursor = x_rect.left() - 2.0;
+                                if !blocked
+                                    && ui
+                                        .interact(x_rect, area_id.with("x"), Sense::click())
+                                        .on_hover_text("删除此控件")
+                                        .clicked()
+                                {
+                                    remove_slicer =
+                                        Some((pid, sl.id, sl.cache_name.clone()));
+                                }
+                                ui.painter().text(
+                                    x_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "×",
+                                    FontId::proportional(13.0),
+                                    pal.text_weak,
+                                );
+
+                                // 设置 ⚙
+                                let cfg_rect = Rect::from_min_max(
+                                    Pos2::new(right_cursor - 20.0, trect.top() + 4.0),
+                                    Pos2::new(right_cursor, trect.bottom() - 4.0),
+                                );
+                                right_cursor = cfg_rect.left() - 2.0;
+                                if !blocked
+                                    && ui
+                                        .interact(cfg_rect, area_id.with("cfg"), Sense::click())
+                                        .on_hover_text("设置标题、列数、配色与报表连接…")
+                                        .clicked()
+                                {
+                                    open_settings = Some(PivotSlicerSettingsDialog {
+                                        pivot_id: pid,
+                                        slicer_id: sl.id,
+                                        title: sl.title.clone(),
+                                        columns: sl.columns.max(1),
+                                        style_preset: sl.style_preset,
+                                        timeline: sl.timeline,
+                                    });
+                                }
+                                ui.painter().text(
+                                    cfg_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "⚙",
+                                    FontId::proportional(11.5),
+                                    pal.text_weak,
+                                );
+
+                                // 清除筛选按钮
+                                if is_filtered {
+                                    let clr_rect = Rect::from_min_max(
+                                        Pos2::new(right_cursor - 30.0, trect.top() + 4.0),
+                                        Pos2::new(right_cursor, trect.bottom() - 4.0),
+                                    );
+                                    right_cursor = clr_rect.left() - 2.0;
+                                    if !blocked
+                                        && ui
+                                            .interact(
+                                                clr_rect,
+                                                area_id.with("clr"),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_text("清除此筛选")
+                                            .clicked()
+                                    {
+                                        new_keep = Some((Vec::new(), Some(None)));
+                                    }
+                                    ui.painter().text(
+                                        clr_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "清除",
+                                        FontId::proportional(11.0),
+                                        accent,
+                                    );
+                                }
+
+                                // 切片器标题栏「多选」切换按钮
+                                if !sl.timeline {
+                                    let ms_rect = Rect::from_min_max(
+                                        Pos2::new(right_cursor - 30.0, trect.top() + 4.0),
+                                        Pos2::new(right_cursor, trect.bottom() - 4.0),
+                                    );
+                                    right_cursor = ms_rect.left() - 4.0;
+                                    if sl.multi_select {
+                                        ui.painter().rect_filled(ms_rect, 3.0, active_fill);
+                                        ui.painter().rect_stroke(
+                                            ms_rect,
+                                            3.0,
+                                            Stroke::new(1.0_f32, accent),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if !blocked
+                                        && ui
+                                            .interact(
+                                                ms_rect,
+                                                area_id.with("multi"),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_text("切换多选模式（Alt+S）")
+                                            .clicked()
+                                    {
+                                        sl.multi_select = !sl.multi_select;
+                                    }
+                                    ui.painter().text(
+                                        ms_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "多选",
+                                        FontId::proportional(10.5),
+                                        if sl.multi_select {
+                                            accent
+                                        } else {
+                                            pal.text_weak
+                                        },
+                                    );
+                                }
+
+                                let title_clip = Rect::from_min_max(
+                                    Pos2::new(trect.left() + 8.0, trect.top()),
+                                    Pos2::new(
+                                        right_cursor.max(trect.left() + 24.0),
+                                        trect.bottom(),
+                                    ),
+                                );
+                                ui.painter().with_clip_rect(title_clip).text(
+                                    Pos2::new(trect.left() + 10.0, trect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &sl.title,
+                                    FontId::proportional(12.0),
+                                    Color32::from_rgb(30, 41, 59),
+                                );
+                                if tresp.drag_started() && !blocked {
+                                    drag_started = true;
+                                }
+                                if tresp.dragged() && !blocked {
+                                    let d = tresp.drag_delta() / scale;
+                                    sl.pos[0] = (sl.pos[0] + d.x).max(0.0);
+                                    sl.pos[1] = (sl.pos[1] + d.y).max(0.0);
+                                }
+                                if tresp.drag_stopped() && !blocked {
+                                    drag_stopped = true;
+                                }
+
+                                // 内容体
+                                let body_h = (card_h - 44.0).max(70.0);
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        if sl.timeline {
+                                            // ===== 可视化日历周期条日程表 =====
+                                            let has_dates = items.iter().any(|it| {
+                                                sheetcore::pivot::member_date(&it.key).is_some()
+                                            });
+                                            let mut dates: Vec<_> =
+                                                sheetcore::formula::with_date_system(
+                                                    self.wb.date_system,
+                                                    || {
+                                                        items
+                                                            .iter()
+                                                            .filter_map(|it| {
+                                                                if has_dates
+                                                                    && sheetcore::pivot::member_date(
+                                                                        &it.key,
+                                                                    )
+                                                                    .is_none()
+                                                                {
+                                                                    return None;
+                                                                }
+                                                                let value = sheetcore::pivot::member_number(&it.key)
+                                                                    .map(Value::Number)
+                                                                    .unwrap_or_else(|| {
+                                                                        Value::Text(
+                                                                            member_caption(&it.key)
+                                                                                .as_ref()
+                                                                                .into(),
+                                                                        )
+                                                                    });
+                                                                sheetcore::pivot::parse_date_ymd(&value)
+                                                                    .map(|date| (date, &it.key))
+                                                            })
+                                                            .collect()
+                                                    },
+                                                );
+                                            dates.sort_by_key(|(d, _)| *d);
+                                            let lvl_names = ["年", "季度", "月", "日"];
+                                            let cur_lvl = sl.timeline_level.min(3);
+                                            ui.horizontal(|ui| {
+                                                let buckets = build_timeline_buckets(&dates, cur_lvl);
+                                                let sel_indices: Vec<usize> = buckets
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(_, b)| {
+                                                        saved.is_empty()
+                                                            || b.keys.iter().any(|k| {
+                                                                member_is_selected(k, &saved)
+                                                            })
+                                                    })
+                                                    .map(|(i, _)| i)
+                                                    .collect();
+                                                let range_text = if !is_filtered || buckets.is_empty() {
+                                                    "全部期间".to_string()
+                                                } else if let (Some(&lo), Some(&hi)) =
+                                                    (sel_indices.first(), sel_indices.last())
+                                                {
+                                                    let a = &buckets[lo];
+                                                    let b = &buckets[hi];
+                                                    if lo == hi {
+                                                        format!("{}{}", a.group_header, a.label)
+                                                    } else {
+                                                        format!(
+                                                            "{}{} – {}{}",
+                                                            a.group_header,
+                                                            a.label,
+                                                            b.group_header,
+                                                            b.label
+                                                        )
+                                                    }
+                                                } else {
+                                                    "未选期间".to_string()
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(range_text)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(accent),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            area_id.with("tl_lvl"),
+                                                        )
+                                                        .selected_text(lvl_names[cur_lvl as usize])
+                                                        .width(56.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for (li, ln) in
+                                                                lvl_names.iter().enumerate()
+                                                            {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        cur_lvl == li as u8,
+                                                                        *ln,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    sl.timeline_level = li as u8;
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            let buckets = build_timeline_buckets(&dates, sl.timeline_level.min(3));
+                                            if buckets.is_empty() {
+                                                ui.label(egui::RichText::new("（无有效日期）").weak());
+                                                return;
+                                            }
+                                            let sel_indices: Vec<usize> = buckets
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, b)| {
+                                                    saved.is_empty()
+                                                        || b.keys.iter().any(|k| {
+                                                            member_is_selected(k, &saved)
+                                                        })
+                                                })
+                                                .map(|(i, _)| i)
+                                                .collect();
+                                            let cur_lo = sel_indices.first().copied().unwrap_or(0);
+                                            let cur_hi = sel_indices
+                                                .last()
+                                                .copied()
+                                                .unwrap_or(buckets.len() - 1);
+                                            let shift = ui.input(|i| i.modifiers.shift);
+
+                                            let apply_bucket_range =
+                                                |lo: usize,
+                                                 hi: usize,
+                                                 buckets: &[TimelineBucket]|
+                                                 -> (Vec<String>, Option<Option<(String, String)>>) {
+                                                    let lo = lo.min(buckets.len() - 1);
+                                                    let hi = hi.min(buckets.len() - 1).max(lo);
+                                                    if lo == 0 && hi + 1 == buckets.len() {
+                                                        (Vec::new(), Some(None))
+                                                    } else {
+                                                        let keys: Vec<String> = buckets[lo..=hi]
+                                                            .iter()
+                                                            .flat_map(|b| b.keys.iter().cloned())
+                                                            .collect();
+                                                        let rng = (
+                                                            buckets[lo].start_iso.clone(),
+                                                            buckets[hi].end_iso.clone(),
+                                                        );
+                                                        (keys, Some(Some(rng)))
+                                                    }
+                                                };
+
+                                            // 横向可滚动周期瓦片条
+                                            egui::ScrollArea::horizontal()
+                                                .id_salt(area_id.with("tl_strip"))
+                                                .auto_shrink([false, false])
+                                                .max_height((body_h - 32.0).max(46.0))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                        let mut prev_grp = "";
+                                                        for (bi, b) in buckets.iter().enumerate() {
+                                                            let active = bi >= cur_lo && bi <= cur_hi;
+                                                            ui.vertical(|ui| {
+                                                                let grp_txt = if b.group_header != prev_grp {
+                                                                    prev_grp = b.group_header.as_str();
+                                                                    b.group_header.as_str()
+                                                                } else {
+                                                                    ""
+                                                                };
+                                                                ui.label(
+                                                                    egui::RichText::new(if grp_txt.is_empty() { " " } else { grp_txt })
+                                                                        .size(10.0)
+                                                                        .color(pal.text_weak),
+                                                                );
+                                                                let tile_fill = if active {
+                                                                    accent
+                                                                } else {
+                                                                    pal.page_bg
+                                                                };
+                                                                let tile_fg = if active {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    pal.text
+                                                                };
+                                                                let btn = egui::Button::new(
+                                                                    egui::RichText::new(&b.label)
+                                                                        .size(11.5)
+                                                                        .color(tile_fg),
+                                                                )
+                                                                .fill(tile_fill)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    if active {
+                                                                        accent
+                                                                    } else {
+                                                                        pal.card_border
+                                                                    },
+                                                                ))
+                                                                .corner_radius(3.0);
+                                                                let r = ui
+                                                                    .add_enabled_ui(!blocked, |ui| {
+                                                                        ui.add_sized([44.0, 26.0], btn)
+                                                                    })
+                                                                    .inner;
+                                                                if r.on_hover_text(format!(
+                                                                    "{}{}（单击选中；Shift+单击扩展区间）",
+                                                                    b.group_header, b.label
+                                                                ))
+                                                                .clicked()
+                                                                {
+                                                                    if shift && is_filtered {
+                                                                        let nlo = cur_lo.min(bi);
+                                                                        let nhi = cur_hi.max(bi);
+                                                                        new_keep = Some(apply_bucket_range(
+                                                                            nlo, nhi, &buckets,
+                                                                        ));
+                                                                    } else if is_filtered
+                                                                        && cur_lo == bi
+                                                                        && cur_hi == bi
+                                                                    {
+                                                                        new_keep = Some((
+                                                                            Vec::new(),
+                                                                            Some(None),
+                                                                        ));
+                                                                    } else {
+                                                                        new_keep = Some(apply_bucket_range(
+                                                                            bi, bi, &buckets,
+                                                                        ));
+                                                                    }
+                                                                }
+                                                            });
+                                                        }
+                                                    });
+                                                });
+                                            // 首尾范围微调栏（模拟起止手柄）
+                                            if buckets.len() > 1 {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if ui
+                                                        .add_enabled(!blocked && cur_lo > 0, egui::Button::new("◀ 扩起").small())
+                                                        .clicked()
+                                                    {
+                                                        new_keep = Some(apply_bucket_range(cur_lo - 1, cur_hi, &buckets));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(!blocked && cur_lo < cur_hi, egui::Button::new("缩起 ▶").small())
+                                                        .clicked()
+                                                    {
+                                                        new_keep = Some(apply_bucket_range(cur_lo + 1, cur_hi, &buckets));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(!blocked && cur_hi > cur_lo, egui::Button::new("◀ 缩止").small())
+                                                        .clicked()
+                                                    {
+                                                        new_keep = Some(apply_bucket_range(cur_lo, cur_hi - 1, &buckets));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(!blocked && cur_hi + 1 < buckets.len(), egui::Button::new("扩止 ▶").small())
+                                                        .clicked()
+                                                    {
+                                                        new_keep = Some(apply_bucket_range(cur_lo, cur_hi + 1, &buckets));
+                                                    }
+                                                });
+                                            }
+                                            return;
+                                        }
+
+                                        // ===== 多列按钮切片器网格 =====
+                                        let cols_n = (sl.columns as usize).clamp(1, 6);
+                                        let btn_w = ((card_w - 16.0 - (cols_n as f32 - 1.0) * 5.0)
+                                            / cols_n as f32)
+                                            .max(48.0);
+                                        let multi = sl.multi_select
+                                            || ui.input(|i| i.modifiers.command);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(area_id.with("sc"))
+                                            .max_height(body_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                for chunk in items.chunks(cols_n) {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                                        for it in chunk {
+                                                            let active = saved.is_empty()
+                                                                || member_is_selected(
+                                                                    &it.key, &saved,
+                                                                );
+                                                            let fill = if active {
+                                                                active_fill
+                                                            } else {
+                                                                pal.page_bg
+                                                            };
+                                                            let stroke = if active {
+                                                                Stroke::new(1.0_f32, accent)
+                                                            } else {
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    pal.card_border,
+                                                                )
+                                                            };
+                                                            let fg = if active {
+                                                                accent
+                                                            } else {
+                                                                pal.text_weak
+                                                            };
+                                                            let btn = egui::Button::new(
+                                                                egui::RichText::new(&it.label)
+                                                                    .size(12.0)
+                                                                    .color(fg),
+                                                            )
+                                                            .truncate()
+                                                            .fill(fill)
+                                                            .stroke(stroke)
+                                                            .corner_radius(4.0);
+                                                            let btn_resp = ui
+                                                                .add_enabled_ui(!blocked, |ui| {
+                                                                    ui.add_sized([btn_w, 24.0], btn)
+                                                                })
+                                                                .inner;
+                                                            if btn_resp
+                                                                .on_hover_text(format!(
+                                                                    "{}（单击筛选；开启「多选」或按住 Ctrl 可多选）",
+                                                                    it.label
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                new_keep = Some((
+                                                                    grid_filter::slicer_click_selection(
+                                                                        &items, &saved, &it.key,
+                                                                        multi,
+                                                                    ),
+                                                                    None,
+                                                                ));
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.add_space(4.0);
+                                                }
+                                            });
+                                    });
+                            });
+                    });
+
+                // 右下角拖拽缩放手柄（同时调整 width / height）
+                let card_rect = area_resp.response.rect;
+                if card_rect.is_positive() && !blocked {
+                    let grip = Rect::from_min_max(
+                        Pos2::new(card_rect.right() - 12.0, card_rect.bottom() - 12.0),
+                        card_rect.max,
+                    );
+                    let g_resp = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Middle,
+                        area_id.with("grip_paint"),
+                    ));
+                    g_resp.line_segment(
+                        [
+                            Pos2::new(grip.left() + 4.0, grip.bottom() - 2.0),
+                            Pos2::new(grip.right() - 2.0, grip.top() + 4.0),
+                        ],
+                        Stroke::new(1.0_f32, pal.text_weak.gamma_multiply(0.6)),
+                    );
+                    let resize_resp = egui::Area::new(area_id.with("resize_handle"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(grip.min)
+                        .show(ctx, |ui| {
+                            ui.allocate_exact_size(Vec2::splat(12.0), Sense::drag()).1
+                        })
+                        .inner;
+                    if resize_resp.hovered() || resize_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                    }
+                    if resize_resp.drag_started() {
+                        drag_started = true;
+                    }
+                    if resize_resp.dragged() {
+                        let d = resize_resp.drag_delta();
+                        sl.width = (sl.width + d.x).clamp(150.0, 640.0);
+                        sl.height = (sl.height + d.y).clamp(110.0, 520.0);
+                    }
+                    if resize_resp.drag_stopped() {
+                        drag_stopped = true;
+                    }
+                }
+
+                let sl_col = sl.col;
+                let cache_name = sl.cache_name.clone();
+                if drag_started && self.pivot_ui.slicer_drag_before.is_none() {
+                    self.pivot_ui.slicer_drag_before = Some(self.wb.pivots.clone());
+                }
+                if !blocked && self.wb.pivots[pidx].options.slicers[si] != sl {
+                    self.wb.pivots[pidx].modified = true;
+                    self.wb.dirty = true;
+                    self.wb.pivots[pidx].options.slicers[si] = sl;
+                }
+                if drag_stopped
+                    && let Some(pivots_before) = self.pivot_ui.slicer_drag_before.take()
+                    && pivots_before != self.wb.pivots
+                {
+                    let target_sheet = self.wb.pivots[pidx].target_sheet;
+                    self.commit_pivot_tx(
+                        "调整透视表切片器位置或大小".to_string(),
+                        (self.sheet_idx, self.sel.0, self.sel.1),
+                        PivotUndoEdit {
+                            relocation: None,
+                            target_sheet,
+                            inserted_sheets: Vec::new(),
+                            linked_charts: Vec::new(),
+                            deltas: Vec::new(),
+                            col_widths: Vec::new(),
+                            pivots_before,
+                            pivots_after: self.wb.pivots.clone(),
+                            removed_before: self.wb.pivots_removed_parts.clone(),
+                            removed_after: self.wb.pivots_removed_parts.clone(),
+                        },
+                    );
+                }
+                if let Some((keep, tl_range_upd)) = new_keep
+                    && !self.edit_blocked()
+                    && self
+                        .check_pivot_write(
+                            self.wb.pivots[pidx].target_sheet,
+                            self.wb.pivots[pidx].rect,
+                        )
+                        .is_ok()
+                {
+                    for model in &mut self.wb.pivots {
+                        let col = if model.id == pid {
+                            Some(sl_col)
+                        } else if !cache_name.is_empty() {
+                            model
+                                .options
+                                .slicers
+                                .iter()
+                                .find(|s| s.cache_name == cache_name)
+                                .map(|s| s.col)
+                        } else {
+                            None
+                        };
+                        let Some(col) = col else { continue };
+                        to_refresh.push((model.id, col, keep.clone(), tl_range_upd.clone()));
+                    }
+                }
+            }
+        }
+
+        if let Some(cfg) = open_settings {
+            self.pivot_ui.slicer_settings_dialog = Some(cfg);
+        }
+
+        if let Some((pid, sid, cache_name)) = remove_slicer
+            && !self.edit_blocked()
+            && let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid)
+        {
+            let target_sheet = self.wb.pivots[pidx].target_sheet;
+            if let Err(reason) = self.check_pivot_write(target_sheet, self.wb.pivots[pidx].rect) {
+                self.status = reason;
+                return;
+            }
+            let pivots_before = self.wb.pivots.clone();
+            let removed_before = self.wb.pivots_removed_parts.clone();
+            let mut cleared_cols = Vec::new();
+            for model in &mut self.wb.pivots {
+                let before_len = model.options.slicers.len();
+                let mut rm_cols = Vec::new();
+                model.options.slicers.retain(|s| {
+                    let drop_it = if !cache_name.is_empty() {
+                        s.cache_name == cache_name
+                    } else {
+                        model.id == pid && s.id == sid
+                    };
+                    if drop_it {
+                        rm_cols.push(s.col);
+                    }
+                    !drop_it
+                });
+                if model.options.slicers.len() != before_len {
+                    for c in rm_cols {
+                        if !model.options.slicers.iter().any(|s| s.col == c)
+                            && model.options.slicer_filters.remove(&c).is_some()
+                        {
+                            cleared_cols.push(model.id);
+                        }
+                    }
+                    model.modified = true;
+                }
+            }
+            self.pivot_ui.timeline_drag_draft.remove(&(pid, sid));
+            if cleared_cols.is_empty() {
+                self.commit_pivot_tx(
+                    "删除透视表切片器".to_string(),
+                    (self.sheet_idx, self.sel.0, self.sel.1),
+                    PivotUndoEdit {
+                        relocation: None,
+                        target_sheet,
+                        inserted_sheets: Vec::new(),
+                        linked_charts: Vec::new(),
+                        deltas: Vec::new(),
+                        col_widths: Vec::new(),
+                        pivots_before,
+                        pivots_after: self.wb.pivots.clone(),
+                        removed_before,
+                        removed_after: self.wb.pivots_removed_parts.clone(),
+                    },
+                );
+            } else {
+                self.pivot_ui.pending_undo_pivots_before = Some(pivots_before);
+                for cid in cleared_cols {
+                    self.recompute_pivot_by_id(cid, "删除透视表切片器", true);
+                }
+            }
+        }
+        for (pid, col, keep, tl_range_upd) in to_refresh {
+            if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) {
+                self.capture_pivot_undo_before();
+                let model = &mut self.wb.pivots[pidx];
+                set_slicer_keep_non_intrusive(model, col, keep);
+                if let Some(rng_opt) = tl_range_upd {
+                    for s in &mut model.options.slicers {
+                        if s.timeline && s.col == col {
+                            s.timeline_range = rng_opt.clone();
+                        }
+                    }
+                }
+                model.modified = true;
+                self.recompute_pivot_by_id(pid, "切片器筛选透视表", true);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn _keep_slicer_spec_import(_s: &PivotSlicerSpec) {}

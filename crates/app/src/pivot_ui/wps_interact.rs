@@ -1,0 +1,2393 @@
+//! WPS 数据透视表交互对齐模块（Batch 2）：
+//! - 按单元格语义区分的上下文右键菜单（值格 / 行标签 / 列标签 / 总计 / 页筛选 / 表头）
+//! - 专用日期/时间/天步长、数值区间与手动分组对话框 + 取消组合
+//! - 其他排序选项对话框 + 手动上移/下移/移至开头/移至末尾
+//! - 双击行/列标签展开/折叠、自动生成 `=GETPIVOTDATA(...)`、网格原地重命名、`Alt+Down` 打开透视筛选、悬停提示
+
+use super::{
+    AxisField, AxisFieldExt, FieldKind, FieldSettingsPopup, FieldSortMode, GroupBy,
+    PivotFilterTarget, PivotRowKind, PivotTableModel, ReportLayout, ShowAs, ValuesAxis,
+    distinct_field_items_with_styles, pivot_has_fields, profile_source_fields, remove_from_zone,
+    PivotZone,
+};
+use crate::{CtxAct, CtxRow, SheetApp, ui_icons::Icon, ui_kit};
+use eframe::egui;
+use sheetcore::model::Value;
+use sheetcore::pivot::{Agg, member_caption, member_date, member_is_selected, member_matches};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub(crate) enum PivotRenameTarget {
+    ValueCaption { pid: u64, val_idx: usize },
+    FieldHeader { pid: u64, is_row: bool, field_idx: usize },
+    AxisItem { pid: u64, is_row: bool, field_idx: usize, item_key: String },
+    GrandTotal { pid: u64 },
+    DataCaption { pid: u64 },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PivotGroupDialog {
+    Date {
+        pivot_id: u64,
+        is_row: bool,
+        field_idx: usize,
+        col: u32,
+        start_text: String,
+        end_text: String,
+        auto_start: bool,
+        auto_end: bool,
+        seconds: bool,
+        minutes: bool,
+        hours: bool,
+        days: bool,
+        months: bool,
+        quarters: bool,
+        years: bool,
+        day_step: u32,
+        error_msg: Option<String>,
+    },
+    Numeric {
+        pivot_id: u64,
+        is_row: bool,
+        field_idx: usize,
+        col: u32,
+        start_text: String,
+        end_text: String,
+        step_text: String,
+        auto_start: bool,
+        auto_end: bool,
+        error_msg: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PivotMoreSortDialog {
+    pub pivot_id: u64,
+    pub is_row: bool,
+    pub field_idx: usize,
+    pub field_name: String,
+    /// 0 = 手动，1 = 升序，2 = 降序
+    pub direction: u8,
+    /// `None` = 按字段标签本身，`Some(vi)` = 按第 vi 个值字段汇总
+    pub sort_by_value: Option<usize>,
+    pub value_captions: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PivotCellContext {
+    EmptyPlaceholder,
+    PageFilter {
+        filter_idx: usize,
+    },
+    GrandTotal {
+        is_row_grand_col: bool,
+        is_col_grand_row: bool,
+        val_idx: Option<usize>,
+    },
+    ValueCell {
+        val_idx: usize,
+    },
+    AxisLabel {
+        is_row: bool,
+        field_idx: usize,
+        item_key: Option<String>,
+        path: Vec<String>,
+        collapsible: bool,
+        collapsed: bool,
+    },
+    Header {
+        is_row: Option<bool>,
+        field_idx: Option<usize>,
+        val_idx: Option<usize>,
+        is_data_caption: bool,
+    },
+}
+
+fn quote_gpd_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn axis_row_field_for_label_col(model: &PivotTableModel, rel_c: usize, path_len: usize) -> Option<usize> {
+    if model.spec.rows.is_empty() {
+        return None;
+    }
+    if model.options.report_layout == ReportLayout::Compact {
+        return Some(path_len.saturating_sub(1).min(model.spec.rows.len() - 1));
+    }
+    let total_vals = model.spec.values.len() + model.options.calc_fields.len();
+    let values_on_rows = total_vals >= 2 && model.options.values_axis == ValuesAxis::Row;
+    if values_on_rows {
+        let vp = model
+            .options
+            .values_pos
+            .unwrap_or(model.spec.rows.len())
+            .min(model.spec.rows.len());
+        if rel_c == vp {
+            return None;
+        }
+        let fi = if rel_c > vp { rel_c - 1 } else { rel_c };
+        (fi < model.spec.rows.len()).then_some(fi)
+    } else {
+        (rel_c < model.spec.rows.len()).then_some(rel_c)
+    }
+}
+
+fn axis_col_field_for_header_row(model: &PivotTableModel, header_rel_r: usize) -> Option<usize> {
+    if model.spec.cols.is_empty() || header_rel_r == 0 {
+        return None;
+    }
+    let total_vals = model.spec.values.len() + model.options.calc_fields.len();
+    let values_on_rows = total_vals >= 2 && model.options.values_axis == ValuesAxis::Row;
+    let val_col_pos = model
+        .options
+        .values_pos
+        .unwrap_or(model.spec.cols.len())
+        .min(model.spec.cols.len());
+    let interleaved = !values_on_rows && total_vals >= 2 && val_col_pos < model.spec.cols.len();
+    let lvl = header_rel_r - 1;
+    if interleaved {
+        if lvl == val_col_pos {
+            return None;
+        }
+        let fi = if lvl > val_col_pos { lvl - 1 } else { lvl };
+        (fi < model.spec.cols.len()).then_some(fi)
+    } else {
+        (lvl < model.spec.cols.len()).then_some(lvl)
+    }
+}
+
+fn format_date_ymd_input(serial: f64, ds: sheetcore::DateSystem) -> String {
+    if let Some((y, m, d)) = sheetcore::formula::serial_to_date_in(ds, serial) {
+        format!("{y:04}-{m:02}-{d:02}")
+    } else {
+        String::new()
+    }
+}
+
+impl SheetApp {
+    pub(super) fn pivot_axis_field_display_name(
+        &self,
+        model: &PivotTableModel,
+        is_row: bool,
+        field_idx: usize,
+    ) -> String {
+        let ext = if is_row {
+            model.options.row_ext.get(field_idx)
+        } else {
+            model.options.col_ext.get(field_idx)
+        };
+        if let Some(cap) = ext
+            .and_then(|e| e.custom_caption.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return cap.to_owned();
+        }
+        let field = if is_row {
+            model.spec.rows.get(field_idx)
+        } else {
+            model.spec.cols.get(field_idx)
+        };
+        let Some(f) = field else {
+            return "字段".into();
+        };
+        let base = self.field_header_name(model, f.col);
+        if f.group == GroupBy::None {
+            base
+        } else {
+            format!("{base}（{}）", f.group.label())
+        }
+    }
+
+    pub(super) fn pivot_cell_context_at(&self, pidx: usize, r: u32, c: u32) -> PivotCellContext {
+        let model = &self.wb.pivots[pidx];
+        if !pivot_has_fields(model) {
+            return PivotCellContext::EmptyPlaceholder;
+        }
+        let meta = &model.last_meta;
+        if !meta.contains(r, c) {
+            return PivotCellContext::EmptyPlaceholder;
+        }
+        let rel_r = (r - meta.anchor.0) as usize;
+        let rel_c = (c - meta.anchor.1) as usize;
+        let rk = meta.row_kinds.get(rel_r).copied().unwrap_or(PivotRowKind::Detail);
+
+        if rk == PivotRowKind::PageFilter {
+            let fi = meta
+                .page_filter_offsets
+                .iter()
+                .enumerate()
+                .find(|&(_, &(pr, c1, c2))| pr == rel_r as u32 && (rel_c as u32) >= c1 && (rel_c as u32) <= c2)
+                .map(|(i, _)| i)
+                .unwrap_or(rel_r.min(model.spec.filters.len().saturating_sub(1)));
+            return PivotCellContext::PageFilter { filter_idx: fi };
+        }
+
+        if rk == PivotRowKind::Header {
+            let hr = rel_r.saturating_sub(meta.page_filter_rows as usize);
+            // 1) 命中筛选按钮 -> 字段标题
+            if let Some(fb) = meta.filter_buttons.iter().find(|b| b.row == r && b.col == c) {
+                match fb.target {
+                    PivotFilterTarget::RowField(fi) => {
+                        return PivotCellContext::Header {
+                            is_row: Some(true),
+                            field_idx: Some(fi),
+                            val_idx: None,
+                            is_data_caption: false,
+                        };
+                    }
+                    PivotFilterTarget::ColField(fi) => {
+                        return PivotCellContext::Header {
+                            is_row: Some(false),
+                            field_idx: Some(fi),
+                            val_idx: None,
+                            is_data_caption: false,
+                        };
+                    }
+                    PivotFilterTarget::PageFilter(fi) => {
+                        return PivotCellContext::PageFilter { filter_idx: fi };
+                    }
+                }
+            }
+            // 2) 列总计表头
+            if rel_c >= meta.row_label_cols as usize
+                && meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false)
+            {
+                return PivotCellContext::GrandTotal {
+                    is_row_grand_col: true,
+                    is_col_grand_row: false,
+                    val_idx: meta.col_value_idx.get(rel_c).copied().flatten(),
+                };
+            }
+            // 3) 列项标签单元格（可折叠/排序/筛选/重命名）
+            if rel_c >= meta.row_label_cols as usize
+                && let Some(fi) = axis_col_field_for_header_row(model, hr)
+                && let Some(cp) = meta.col_paths_by_grid_col.get(rel_c).and_then(|o| o.as_ref())
+                && fi < cp.len()
+            {
+                let path = cp[..=fi].to_vec();
+                let item_key = cp.get(fi).cloned();
+                let cb = meta
+                    .collapse_buttons
+                    .iter()
+                    .find(|b| !b.is_row && b.path == path);
+                let collapsible = cb.is_some() || fi + 1 < model.spec.cols.len();
+                let collapsed = cb.is_some_and(|b| b.collapsed)
+                    || model.options.collapsed_cols.contains(&path);
+                return PivotCellContext::AxisLabel {
+                    is_row: false,
+                    field_idx: fi,
+                    item_key,
+                    path,
+                    collapsible,
+                    collapsed,
+                };
+            }
+            // 4) 行区“值”虚拟列头
+            let total_vals = model.spec.values.len() + model.options.calc_fields.len();
+            let values_on_rows = total_vals >= 2 && model.options.values_axis == ValuesAxis::Row;
+            if values_on_rows
+                && rel_c < meta.row_label_cols as usize
+                && model.options.report_layout != ReportLayout::Compact
+            {
+                let vp = model
+                    .options
+                    .values_pos
+                    .unwrap_or(model.spec.rows.len())
+                    .min(model.spec.rows.len());
+                if rel_c == vp {
+                    return PivotCellContext::Header {
+                        is_row: None,
+                        field_idx: None,
+                        val_idx: None,
+                        is_data_caption: true,
+                    };
+                }
+            }
+            // 5) 值字段标题格
+            let cell_txt = self.wb.sheet(model.target_sheet).value(r, c).display();
+            if !values_on_rows
+                && total_vals > 1
+                && !cell_txt.is_empty()
+                && cell_txt == model.options.data_caption
+            {
+                return PivotCellContext::Header {
+                    is_row: None,
+                    field_idx: None,
+                    val_idx: None,
+                    is_data_caption: true,
+                };
+            }
+            if let Some(vi) = meta.col_value_idx.get(rel_c).copied().flatten() {
+                return PivotCellContext::Header {
+                    is_row: None,
+                    field_idx: None,
+                    val_idx: Some(vi),
+                    is_data_caption: false,
+                };
+            }
+            // 单值带列字段时左上角是值标题
+            if !values_on_rows && hr == 0 && rel_c == 0 && total_vals == 1 && !model.spec.cols.is_empty() {
+                return PivotCellContext::Header {
+                    is_row: None,
+                    field_idx: None,
+                    val_idx: Some(0),
+                    is_data_caption: false,
+                };
+            }
+            return PivotCellContext::Header {
+                is_row: None,
+                field_idx: None,
+                val_idx: None,
+                is_data_caption: false,
+            };
+        }
+
+        // 数据区（Detail / Subtotal / GroupHeader / GrandTotal / CalcItem）
+        let is_grand_row = rk == PivotRowKind::GrandTotal;
+        let is_grand_col =
+            rel_c >= meta.row_label_cols as usize && meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false);
+        if is_grand_row && rel_c < meta.row_label_cols as usize {
+            return PivotCellContext::GrandTotal {
+                is_row_grand_col: false,
+                is_col_grand_row: true,
+                val_idx: meta.row_value_idx.get(rel_r).copied().flatten(),
+            };
+        }
+        if rel_c < meta.row_label_cols as usize {
+            let rp = meta
+                .row_paths_by_grid_row
+                .get(rel_r)
+                .and_then(|o| o.clone())
+                .unwrap_or_default();
+            if let Some(fi) = axis_row_field_for_label_col(model, rel_c, rp.len()) {
+                let effective_fi = match rk {
+                    PivotRowKind::Subtotal(d) | PivotRowKind::GroupHeader(d)
+                        if model.options.report_layout == ReportLayout::Compact =>
+                    {
+                        d.min(model.spec.rows.len().saturating_sub(1))
+                    }
+                    _ => fi,
+                };
+                let path = if rp.len() > effective_fi {
+                    rp[..=effective_fi].to_vec()
+                } else {
+                    rp.clone()
+                };
+                let item_key = path.get(effective_fi).cloned();
+                let cb = meta
+                    .collapse_buttons
+                    .iter()
+                    .find(|b| b.is_row && b.row == r && b.col == c)
+                    .or_else(|| {
+                        meta.collapse_buttons
+                            .iter()
+                            .find(|b| b.is_row && !path.is_empty() && b.path == path)
+                    });
+                let collapsible = cb.is_some()
+                    || (!path.is_empty() && effective_fi + 1 < model.spec.rows.len());
+                let collapsed = cb.is_some_and(|b| b.collapsed)
+                    || (!path.is_empty() && model.options.collapsed_rows.contains(&path));
+                return PivotCellContext::AxisLabel {
+                    is_row: true,
+                    field_idx: effective_fi,
+                    item_key,
+                    path,
+                    collapsible,
+                    collapsed,
+                };
+            }
+            // Values-on-rows 的「值」标签列（如 "求和项:金额"）
+            if let Some(vi) = meta.row_value_idx.get(rel_r).copied().flatten() {
+                return PivotCellContext::Header {
+                    is_row: None,
+                    field_idx: None,
+                    val_idx: Some(vi),
+                    is_data_caption: false,
+                };
+            }
+        }
+        if let Some(vi) = meta.value_idx_at(rel_r, rel_c) {
+            if is_grand_row || is_grand_col {
+                return PivotCellContext::GrandTotal {
+                    is_row_grand_col: is_grand_col,
+                    is_col_grand_row: is_grand_row,
+                    val_idx: Some(vi),
+                };
+            }
+            return PivotCellContext::ValueCell { val_idx: vi };
+        }
+        PivotCellContext::EmptyPlaceholder
+    }
+
+    /// WPS 语义分角色数据透视表右键菜单
+    pub(crate) fn pivot_ctx_menu_rows(&self) -> Vec<CtxRow> {
+        let Some(pidx) = self.pivot_at_sel() else {
+            return Vec::new();
+        };
+        let model = &self.wb.pivots[pidx];
+        let ctx = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1);
+        let field_list_label = if self.pivot_ui.sidebar_open {
+            "隐藏字段列表"
+        } else {
+            "显示字段列表"
+        };
+
+        let all_show_as_rows = |cur_sa: Option<ShowAs>| -> Vec<CtxRow> {
+            ShowAs::ALL
+                .iter()
+                .map(|&sa| {
+                    CtxRow::item(sa.label(), None, "", CtxAct::PivotShowAs(sa))
+                        .with_checked(cur_sa == Some(sa))
+                })
+                .collect()
+        };
+        let all_agg_rows = |cur_agg: Option<Agg>| -> Vec<CtxRow> {
+            Agg::NATIVE
+                .iter()
+                .map(|&agg| {
+                    CtxRow::item(agg.label(), None, "", CtxAct::PivotAgg(agg))
+                        .with_checked(cur_agg == Some(agg))
+                })
+                .collect()
+        };
+
+        match ctx {
+            PivotCellContext::ValueCell { val_idx } => {
+                let vf = model.spec.values.get(val_idx);
+                let cur_agg = vf.map(|v| v.agg);
+                let cur_sa = vf.map(|v| v.show_as);
+                vec![
+                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::item("数字格式…", Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
+                    CtxRow::sep(),
+                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::sep(),
+                    CtxRow::parent(
+                        "排序",
+                        Some(Icon::SortDesc),
+                        vec![
+                            CtxRow::item("升序（低→高）", Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
+                            CtxRow::item("降序（高→低）", Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
+                            CtxRow::sep(),
+                            CtxRow::item("其他排序选项…", Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
+                        ],
+                    ),
+                    CtxRow::parent("值汇总方式", Some(Icon::Sum), all_agg_rows(cur_agg)),
+                    CtxRow::parent("值显示方式", Some(Icon::Percent), all_show_as_rows(cur_sa)),
+                    CtxRow::sep(),
+                    CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
+                    CtxRow::item("值字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
+                    CtxRow::item("插入切片器…", Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
+                    CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
+                    CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
+                    CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                ]
+            }
+            PivotCellContext::AxisLabel {
+                is_row,
+                field_idx,
+                item_key,
+                collapsible,
+                collapsed,
+                ..
+            } => {
+                let fname = self.pivot_axis_field_display_name(model, is_row, field_idx);
+                let ext = if is_row {
+                    model.options.row_ext.get(field_idx)
+                } else {
+                    model.options.col_ext.get(field_idx)
+                };
+                let axis_field = if is_row {
+                    model.spec.rows.get(field_idx)
+                } else {
+                    model.spec.cols.get(field_idx)
+                };
+                let sub_on = ext.is_none_or(|e| e.show_subtotal)
+                    && model.options.subtotal_pos != sheetcore::pivot_engine::SubtotalPos::Off;
+                let is_filtered = ext.is_some_and(AxisFieldExt::is_filtered);
+                let is_grouped = axis_field.is_some_and(|f| f.group != GroupBy::None);
+                let item_disp = item_key
+                    .as_deref()
+                    .map(|k| {
+                        ext.and_then(|e| e.item_captions.get(k))
+                            .cloned()
+                            .unwrap_or_else(|| member_caption(k).into_owned())
+                    })
+                    .unwrap_or_else(|| "当前项".into());
+                let short_item: String = item_disp.chars().take(12).collect();
+                let mut expand_kids = Vec::new();
+                if collapsible {
+                    expand_kids.push(CtxRow::item(
+                        if collapsed { "展开" } else { "折叠" },
+                        Some(if collapsed { Icon::ShowDetail } else { Icon::HideDetail }),
+                        "双击",
+                        if collapsed {
+                            CtxAct::PivotExpandItem
+                        } else {
+                            CtxAct::PivotCollapseItem
+                        },
+                    ));
+                    expand_kids.push(CtxRow::sep());
+                }
+                expand_kids.push(CtxRow::item("展开整个字段", Some(Icon::ShowDetail), "", CtxAct::PivotExpandEntireField));
+                expand_kids.push(CtxRow::item("折叠整个字段", Some(Icon::HideDetail), "", CtxAct::PivotCollapseEntireField));
+                expand_kids.push(CtxRow::sep());
+                expand_kids.push(CtxRow::item("展开全部字段", Some(Icon::ShowDetail), "", CtxAct::PivotExpandAll));
+                expand_kids.push(CtxRow::item("折叠全部字段", Some(Icon::HideDetail), "", CtxAct::PivotCollapseAll));
+
+                let mut rows = vec![
+                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::sep(),
+                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::sep(),
+                    CtxRow::parent(
+                        "排序",
+                        Some(Icon::SortAsc),
+                        vec![
+                            CtxRow::item("升序 (A→Z)", Some(Icon::SortAsc), "", CtxAct::PivotSortLabelAsc),
+                            CtxRow::item("降序 (Z→A)", Some(Icon::SortDesc), "", CtxAct::PivotSortLabelDesc),
+                            CtxRow::item("按汇总值降序", Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
+                            CtxRow::item("按汇总值升序", Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
+                            CtxRow::sep(),
+                            CtxRow::item("其他排序选项…", Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
+                        ],
+                    ),
+                    CtxRow::parent(
+                        "筛选",
+                        Some(Icon::Filter),
+                        vec![
+                            CtxRow::item("仅保留所选项目", Some(Icon::Filter), "", CtxAct::PivotFilterKeepOnly)
+                                .with_enabled(item_key.is_some()),
+                            CtxRow::item("隐藏所选项目", Some(Icon::HideDetail), "", CtxAct::PivotFilterHideSelected)
+                                .with_enabled(item_key.is_some()),
+                            CtxRow::sep(),
+                            CtxRow::item(
+                                format!("从“{fname}”中清除筛选"),
+                                Some(Icon::Eraser),
+                                "",
+                                CtxAct::PivotFilterClearField,
+                            )
+                            .with_enabled(is_filtered),
+                            CtxRow::item("标签 / 值筛选…", Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(0)),
+                            CtxRow::item("前 10 项…", Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(1)),
+                        ],
+                    ),
+                    CtxRow::parent(
+                        "移动",
+                        Some(Icon::SortDialog),
+                        vec![
+                            CtxRow::item(format!("将“{short_item}”移至开头"), None, "", CtxAct::PivotMoveItem(-2))
+                                .with_enabled(item_key.is_some()),
+                            CtxRow::item(format!("上移“{short_item}”"), None, "", CtxAct::PivotMoveItem(-1))
+                                .with_enabled(item_key.is_some()),
+                            CtxRow::item(format!("下移“{short_item}”"), None, "", CtxAct::PivotMoveItem(1))
+                                .with_enabled(item_key.is_some()),
+                            CtxRow::item(format!("将“{short_item}”移至末尾"), None, "", CtxAct::PivotMoveItem(2))
+                                .with_enabled(item_key.is_some()),
+                        ],
+                    ),
+                    CtxRow::sep(),
+                    CtxRow::item(
+                        format!("分类汇总“{fname}”"),
+                        Some(Icon::Sum),
+                        "",
+                        CtxAct::PivotToggleSubtotalField,
+                    )
+                    .with_checked(sub_on),
+                    CtxRow::parent("展开/折叠", Some(Icon::ShowDetail), expand_kids),
+                    CtxRow::item("创建组…", Some(Icon::GroupRows), "Shift+Alt+→", CtxAct::PivotGroupSelection),
+                    CtxRow::item("取消组合", Some(Icon::UngroupRows), "Shift+Alt+←", CtxAct::PivotUngroup)
+                        .with_enabled(is_grouped),
+                    CtxRow::sep(),
+                    CtxRow::item(format!("删除“{fname}”"), Some(Icon::Eraser), "", CtxAct::PivotRemoveField),
+                    CtxRow::item("字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
+                    CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
+                    CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
+                    CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                ];
+                if !is_row {
+                    // 列标签上同时提供下钻（仅当实际落点允许时，此处保持菜单精简）
+                    rows.retain(|r| r.act != Some(CtxAct::PivotDrillDown));
+                }
+                rows
+            }
+            PivotCellContext::GrandTotal { val_idx, .. } => {
+                let mut rows = vec![
+                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::item("数字格式…", Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
+                    CtxRow::sep(),
+                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown)
+                        .with_enabled(val_idx.is_some()),
+                ];
+                if let Some(vi) = val_idx {
+                    let vf = model.spec.values.get(vi);
+                    rows.push(CtxRow::parent("值汇总方式", Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
+                    rows.push(CtxRow::parent("值显示方式", Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
+                }
+                rows.push(CtxRow::sep());
+                rows.push(CtxRow::item("删除总计", Some(Icon::Eraser), "", CtxAct::PivotRemoveGrandTotal));
+                rows.push(CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions));
+                rows.push(CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList));
+                rows.push(CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete));
+                rows
+            }
+            PivotCellContext::Header {
+                is_row,
+                field_idx,
+                val_idx,
+                ..
+            } => {
+                let mut rows = vec![
+                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::sep(),
+                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                ];
+                if let Some(vi) = val_idx {
+                    let vf = model.spec.values.get(vi);
+                    rows.push(CtxRow::sep());
+                    rows.push(CtxRow::parent("值汇总方式", Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
+                    rows.push(CtxRow::parent("值显示方式", Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
+                    rows.push(CtxRow::item("值字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
+                } else if let (Some(ir), Some(fi)) = (is_row, field_idx) {
+                    let fname = self.pivot_axis_field_display_name(model, ir, fi);
+                    rows.push(CtxRow::sep());
+                    rows.push(CtxRow::item("字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
+                    rows.push(CtxRow::item(format!("删除“{fname}”"), Some(Icon::Eraser), "", CtxAct::PivotRemoveField));
+                }
+                rows.push(CtxRow::sep());
+                rows.push(CtxRow::item("插入切片器…", Some(Icon::Filter), "", CtxAct::PivotInsertSlicer));
+                rows.push(CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions));
+                rows.push(CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList));
+                rows.push(CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete));
+                rows
+            }
+            PivotCellContext::PageFilter { .. } | PivotCellContext::EmptyPlaceholder => {
+                vec![
+                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::sep(),
+                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown)
+                        .with_enabled(false),
+                    CtxRow::item("插入切片器…", Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
+                    CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
+                    CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
+                    CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                ]
+            }
+        }
+    }
+
+    /// 定位当前光标对应的行/列轴字段 `(pidx, is_row, field_idx)`
+    fn active_axis_field_target(&self) -> Option<(usize, bool, usize)> {
+        let pidx = self.active_pivot_index()?;
+        match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+            PivotCellContext::AxisLabel { is_row, field_idx, .. } => Some((pidx, is_row, field_idx)),
+            PivotCellContext::Header {
+                is_row: Some(is_row),
+                field_idx: Some(field_idx),
+                ..
+            } => Some((pidx, is_row, field_idx)),
+            _ => {
+                let m = &self.wb.pivots[pidx];
+                if !m.spec.rows.is_empty() {
+                    Some((pidx, true, 0))
+                } else if !m.spec.cols.is_empty() {
+                    Some((pidx, false, 0))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pivot_toggle_subtotal_at_sel(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            return;
+        };
+        self.capture_pivot_undo_before();
+        let pid = self.wb.pivots[pidx].id;
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let model = &mut self.wb.pivots[pidx];
+        let exts = if is_row {
+            &mut model.options.row_ext
+        } else {
+            &mut model.options.col_ext
+        };
+        let sub_off = model.options.subtotal_pos == sheetcore::pivot_engine::SubtotalPos::Off;
+        let mut need_enable_pos = false;
+        let mut changed = false;
+        if let Some(ext) = exts.get_mut(fi) {
+            let currently_on = ext.show_subtotal && !sub_off;
+            if currently_on {
+                ext.show_subtotal = false;
+            } else {
+                ext.show_subtotal = true;
+                if sub_off {
+                    need_enable_pos = true;
+                }
+            }
+            changed = true;
+        }
+        if need_enable_pos {
+            model.options.subtotal_pos = sheetcore::pivot_engine::SubtotalPos::Bottom;
+        }
+        if changed {
+            self.recompute_pivot_by_id(pid, "切换字段分类汇总", true);
+        }
+    }
+
+    pub(crate) fn pivot_remove_active_field(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            return;
+        };
+        self.capture_pivot_undo_before();
+        let pid = self.wb.pivots[pidx].id;
+        let zone = if is_row { PivotZone::Row } else { PivotZone::Col };
+        remove_from_zone(&mut self.wb.pivots[pidx], zone, fi);
+        self.recompute_pivot_by_id(pid, "从透视表删除字段", true);
+    }
+
+    pub(crate) fn pivot_remove_grand_total_at_sel(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        let ctx = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1);
+        let pid = self.wb.pivots[pidx].id;
+        self.capture_pivot_undo_before();
+        match ctx {
+            PivotCellContext::GrandTotal {
+                is_row_grand_col,
+                is_col_grand_row,
+                ..
+            } => {
+                if is_row_grand_col {
+                    self.wb.pivots[pidx].options.row_grand_totals = false;
+                }
+                if is_col_grand_row || !is_row_grand_col {
+                    self.wb.pivots[pidx].options.col_grand_totals = false;
+                }
+            }
+            _ => {
+                self.wb.pivots[pidx].options.row_grand_totals = false;
+                self.wb.pivots[pidx].options.col_grand_totals = false;
+            }
+        }
+        self.recompute_pivot_by_id(pid, "删除总计", true);
+    }
+
+    /// 收集当前选区在活动行/列字段上的所有不重复项键
+    fn selected_axis_item_keys(&self, pidx: usize, is_row: bool, field_idx: usize) -> Vec<String> {
+        let model = &self.wb.pivots[pidx];
+        let meta = &model.last_meta;
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for (r1, c1, r2, c2) in self.sel_rects() {
+            let r1 = r1.max(meta.rect.0);
+            let r2 = r2.min(meta.rect.2);
+            let c1 = c1.max(meta.rect.1);
+            let c2 = c2.min(meta.rect.3);
+            if r1 > r2 || c1 > c2 {
+                continue;
+            }
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    if let PivotCellContext::AxisLabel {
+                        is_row: ir,
+                        field_idx: fi,
+                        item_key: Some(k),
+                        ..
+                    } = self.pivot_cell_context_at(pidx, r, c)
+                        && ir == is_row
+                        && fi == field_idx
+                        && seen.insert(k.clone())
+                    {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    pub(crate) fn pivot_filter_keep_or_hide_selected(&mut self, keep_only: bool) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            return;
+        };
+        let picked = self.selected_axis_item_keys(pidx, is_row, fi);
+        if picked.is_empty() {
+            self.status = "请先选中透视表中的行/列项目标签".into();
+            return;
+        }
+        let model_clone = self.wb.pivots[pidx].clone();
+        let axis_field = if is_row {
+            model_clone.spec.rows.get(fi).cloned()
+        } else {
+            model_clone.spec.cols.get(fi).cloned()
+        };
+        let Some(field) = axis_field else { return };
+        let all_items = self.distinct_items_for_col(&model_clone, field.col, &field.group);
+        let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();
+        self.capture_pivot_undo_before();
+        let pid = self.wb.pivots[pidx].id;
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let ext = if is_row {
+            &mut self.wb.pivots[pidx].options.row_ext[fi]
+        } else {
+            &mut self.wb.pivots[pidx].options.col_ext[fi]
+        };
+        if keep_only {
+            ext.hidden_items = all_items
+                .into_iter()
+                .map(|it| it.key)
+                .filter(|k| !member_is_selected(k, &picked_set))
+                .collect();
+            self.recompute_pivot_by_id(pid, "仅保留所选透视项", true);
+        } else {
+            for k in picked {
+                if !ext.hidden_items.iter().any(|h| member_matches(h, &k)) {
+                    ext.hidden_items.push(k);
+                }
+            }
+            if ext.hidden_items.len() >= all_items.len() && !all_items.is_empty() {
+                self.status = "至少需要保留一个可见项目，无法隐藏全部项目".into();
+                self.pivot_ui.pending_undo_pivots_before = None;
+                return;
+            }
+            self.recompute_pivot_by_id(pid, "隐藏所选透视项", true);
+        }
+    }
+
+    pub(crate) fn pivot_clear_active_field_filter(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            return;
+        };
+        self.capture_pivot_undo_before();
+        let pid = self.wb.pivots[pidx].id;
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let ext = if is_row {
+            &mut self.wb.pivots[pidx].options.row_ext[fi]
+        } else {
+            &mut self.wb.pivots[pidx].options.col_ext[fi]
+        };
+        ext.hidden_items.clear();
+        ext.top_n = None;
+        ext.label_filter = None;
+        ext.date_filter = None;
+        ext.value_filter = None;
+        self.recompute_pivot_by_id(pid, "清除字段筛选", true);
+    }
+
+    pub(crate) fn pivot_open_filter_popup_for_sel(&mut self, _mode: u8) {
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        let pid = self.wb.pivots[pidx].id;
+        let target = match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+            PivotCellContext::PageFilter { filter_idx } => PivotFilterTarget::PageFilter(filter_idx),
+            PivotCellContext::AxisLabel { is_row, field_idx, .. } => {
+                if is_row {
+                    PivotFilterTarget::RowField(field_idx)
+                } else {
+                    PivotFilterTarget::ColField(field_idx)
+                }
+            }
+            PivotCellContext::Header {
+                is_row: Some(is_row),
+                field_idx: Some(field_idx),
+                ..
+            } => {
+                if is_row {
+                    PivotFilterTarget::RowField(field_idx)
+                } else {
+                    PivotFilterTarget::ColField(field_idx)
+                }
+            }
+            _ => {
+                if !self.wb.pivots[pidx].spec.rows.is_empty() {
+                    PivotFilterTarget::RowField(0)
+                } else if !self.wb.pivots[pidx].spec.cols.is_empty() {
+                    PivotFilterTarget::ColField(0)
+                } else {
+                    return;
+                }
+            }
+        };
+        let pos = self
+            .ctx_menu
+            .as_ref()
+            .map(|m| m.pos)
+            .unwrap_or(egui::pos2(260.0, 220.0));
+        self.open_pivot_grid_filter(pid, target, pos);
+    }
+
+    pub(crate) fn pivot_expand_or_collapse_at_sel(&mut self, collapse: bool, entire_field: bool) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        let PivotCellContext::AxisLabel {
+            is_row,
+            field_idx,
+            path,
+            ..
+        } = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1)
+        else {
+            return;
+        };
+        let pid = self.wb.pivots[pidx].id;
+        let axis_len = if is_row {
+            self.wb.pivots[pidx].spec.rows.len()
+        } else {
+            self.wb.pivots[pidx].spec.cols.len()
+        };
+        if field_idx + 1 >= axis_len {
+            self.status = "最内层字段没有可展开或折叠的下级项".into();
+            return;
+        }
+        self.capture_pivot_undo_before();
+        self.wb.pivots[pidx].ensure_ext_synced();
+        if entire_field {
+            let model_clone = self.wb.pivots[pidx].clone();
+            let col = if is_row {
+                model_clone.spec.rows[field_idx].col
+            } else {
+                model_clone.spec.cols[field_idx].col
+            };
+            let grp = if is_row {
+                model_clone.spec.rows[field_idx].group.clone()
+            } else {
+                model_clone.spec.cols[field_idx].group.clone()
+            };
+            let items = self.distinct_items_for_col(&model_clone, col, &grp);
+            let model = &mut self.wb.pivots[pidx];
+            let (exts, paths) = if is_row {
+                (&mut model.options.row_ext, &mut model.options.collapsed_rows)
+            } else {
+                (&mut model.options.col_ext, &mut model.options.collapsed_cols)
+            };
+            if collapse {
+                exts[field_idx].collapsed_items = items.into_iter().map(|i| i.key).collect();
+            } else {
+                exts[field_idx].collapsed_items.clear();
+                paths.retain(|p| p.len() != field_idx + 1);
+            }
+            self.recompute_pivot_by_id(
+                pid,
+                if collapse { "折叠整个字段" } else { "展开整个字段" },
+                true,
+            );
+        } else if !path.is_empty() {
+            let model = &mut self.wb.pivots[pidx];
+            let (exts, paths) = if is_row {
+                (&mut model.options.row_ext, &mut model.options.collapsed_rows)
+            } else {
+                (&mut model.options.col_ext, &mut model.options.collapsed_cols)
+            };
+            if collapse {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            } else {
+                paths.retain(|p| p != &path);
+                if let Some(last) = path.last() {
+                    exts[field_idx]
+                        .collapsed_items
+                        .retain(|k| !member_matches(k, last));
+                }
+            }
+            self.recompute_pivot_by_id(pid, if collapse { "折叠项" } else { "展开项" }, true);
+        }
+    }
+
+    /// 手动移动行/列字段中的单个项目（-2 移至开头, -1 上移, 1 下移, 2 移至末尾）
+    pub(crate) fn pivot_move_selected_item(&mut self, dir: i8) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        let PivotCellContext::AxisLabel {
+            is_row,
+            field_idx,
+            item_key: Some(item_key),
+            ..
+        } = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1)
+        else {
+            self.status = "请先选中一个透视表行或列项目".into();
+            return;
+        };
+        self.pivot_move_item(pidx, is_row, field_idx, &item_key, dir);
+    }
+
+    pub(crate) fn pivot_move_item(
+        &mut self,
+        pidx: usize,
+        is_row: bool,
+        field_idx: usize,
+        item_key: &str,
+        dir: i8,
+    ) {
+        let model = &self.wb.pivots[pidx];
+        let pid = model.id;
+        // 按当前透视表显示顺序收集该字段的唯一项列表，保证手动移动与视觉所见一致
+        let mut order: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        if is_row {
+            for p in model.last_meta.row_paths_by_grid_row.iter().flatten() {
+                if let Some(k) = p.get(field_idx)
+                    && seen.insert(k.clone())
+                {
+                    order.push(k.clone());
+                }
+            }
+        } else {
+            for p in model.last_meta.col_paths_by_grid_col.iter().flatten() {
+                if let Some(k) = p.get(field_idx)
+                    && seen.insert(k.clone())
+                {
+                    order.push(k.clone());
+                }
+            }
+        }
+        let Some(pos) = order.iter().position(|k| k == item_key) else {
+            return;
+        };
+        let new_pos = match dir {
+            -2 => 0,
+            -1 => pos.saturating_sub(1),
+            1 => (pos + 1).min(order.len().saturating_sub(1)),
+            2 => order.len().saturating_sub(1),
+            _ => pos,
+        };
+        if new_pos == pos {
+            return;
+        }
+        let moved = order.remove(pos);
+        order.insert(new_pos, moved);
+        self.capture_pivot_undo_before();
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let ext = if is_row {
+            &mut self.wb.pivots[pidx].options.row_ext[field_idx]
+        } else {
+            &mut self.wb.pivots[pidx].options.col_ext[field_idx]
+        };
+        ext.sort = FieldSortMode::Manual;
+        ext.manual_order = order;
+        self.recompute_pivot_by_id(pid, "手动排序透视项", true);
+    }
+
+    pub(crate) fn pivot_open_field_settings_at_sel(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            return;
+        };
+        let model = self.wb.pivots[pidx].clone();
+        let pid = model.id;
+        match self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1) {
+            PivotCellContext::ValueCell { val_idx }
+            | PivotCellContext::Header {
+                val_idx: Some(val_idx),
+                ..
+            }
+            | PivotCellContext::GrandTotal {
+                val_idx: Some(val_idx),
+                ..
+            } => {
+                if let Some(vf) = model.spec.values.get(val_idx) {
+                    let fmt = model
+                        .options
+                        .val_ext
+                        .get(val_idx)
+                        .and_then(|e| e.num_format.clone())
+                        .unwrap_or_default();
+                    self.pivot_ui.field_settings = Some(FieldSettingsPopup::Value {
+                        pivot_id: pid,
+                        val_idx,
+                        name_draft: vf.label.clone().unwrap_or_default(),
+                        fmt_draft: fmt,
+                        field: vf.clone(),
+                        extra: model
+                            .options
+                            .val_ext
+                            .get(val_idx)
+                            .cloned()
+                            .unwrap_or_default(),
+                    });
+                } else {
+                    self.open_pivot_options_dialog(pid);
+                }
+            }
+            PivotCellContext::AxisLabel { is_row, field_idx, .. }
+            | PivotCellContext::Header {
+                is_row: Some(is_row),
+                field_idx: Some(field_idx),
+                ..
+            } => {
+                let field = if is_row {
+                    model.spec.rows.get(field_idx).cloned()
+                } else {
+                    model.spec.cols.get(field_idx).cloned()
+                };
+                let ext = if is_row {
+                    model.options.row_ext.get(field_idx).cloned()
+                } else {
+                    model.options.col_ext.get(field_idx).cloned()
+                }
+                .unwrap_or_default();
+                let Some(field) = field else { return };
+                let items = self.distinct_items_for_col(&model, field.col, &field.group);
+                let step = match field.group {
+                    GroupBy::Bucket(w) => format!("{w}"),
+                    GroupBy::BoundedBucket { step, .. } => format!("{step}"),
+                    _ => "100".into(),
+                };
+                let tn = ext
+                    .top_n
+                    .map(|t| t.threshold.to_string())
+                    .unwrap_or_else(|| "10".into());
+                let fkind = self
+                    .source_sheet_index_of(&model)
+                    .map(|si| {
+                        profile_source_fields(&self.wb.sheets[si], &self.wb.styles, model.spec.source)
+                            .into_iter()
+                            .find(|p| p.col == field.col)
+                            .map(|p| p.kind)
+                            .unwrap_or(FieldKind::Text)
+                    })
+                    .unwrap_or(FieldKind::Text);
+                self.pivot_ui.field_settings = Some(FieldSettingsPopup::Axis {
+                    pivot_id: pid,
+                    is_row,
+                    field_idx,
+                    field,
+                    ext,
+                    field_kind: fkind,
+                    bucket_step: step,
+                    top_n_count: tn,
+                    search: String::new(),
+                    distinct_items: items,
+                });
+            }
+            PivotCellContext::PageFilter { filter_idx } => {
+                if let Some(ff) = model.spec.filters.get(filter_idx) {
+                    let items = self.distinct_items_for_col(&model, ff.col, &GroupBy::None);
+                    let selected = super::grid_filter::selected_member_keys(&items, &ff.keep, true);
+                    self.pivot_ui.field_settings = Some(FieldSettingsPopup::Filter {
+                        pivot_id: pid,
+                        filter_idx,
+                        selected,
+                        search: String::new(),
+                        distinct_items: items,
+                    });
+                }
+            }
+            _ => {
+                self.open_pivot_options_dialog(pid);
+            }
+        }
+    }
+
+    // =========================================================================
+    // 其他排序选项对话框（WPS 对齐：手动 / 升序按… / 降序按…）
+    // =========================================================================
+
+    pub(crate) fn pivot_open_more_sort_dialog(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, field_idx)) = self.active_axis_field_target() else {
+            self.status = "请先选中透视表中的一个行或列字段".into();
+            return;
+        };
+        let model = &self.wb.pivots[pidx];
+        let ext = if is_row {
+            model.options.row_ext.get(field_idx)
+        } else {
+            model.options.col_ext.get(field_idx)
+        };
+        let sort = ext.map(|e| e.sort).unwrap_or_default();
+        let (direction, sort_by_value) = match sort {
+            FieldSortMode::Manual | FieldSortMode::Source => (0, None),
+            FieldSortMode::PinyinAsc => (1, None),
+            FieldSortMode::PinyinDesc => (2, None),
+            FieldSortMode::ValueAsc(vi) => (1, Some(vi)),
+            FieldSortMode::ValueDesc(vi) => (2, Some(vi)),
+        };
+        let value_captions = self
+            .source_sheet_index_of(model)
+            .map(|si| {
+                let mut caps = model.value_captions(&self.wb.sheets[si]);
+                for (cname, _) in &model.options.calc_fields {
+                    caps.push(cname.clone());
+                }
+                caps
+            })
+            .unwrap_or_default();
+        self.pivot_ui.more_sort = Some(PivotMoreSortDialog {
+            pivot_id: model.id,
+            is_row,
+            field_idx,
+            field_name: self.pivot_axis_field_display_name(model, is_row, field_idx),
+            direction,
+            sort_by_value,
+            value_captions,
+        });
+    }
+
+    pub(crate) fn draw_pivot_more_sort_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pivot_ui.more_sort.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        ui_kit::window(ctx, format!("排序（{}）", dlg.field_name), 340.0)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("排序选项").strong().size(12.5));
+                ui.add_space(4.0);
+                ui.radio_value(&mut dlg.direction, 0, "手动（可拖拽或右键上下移动项目）");
+                ui.radio_value(&mut dlg.direction, 1, "升序 (A→Z) 排序依据：");
+                ui.radio_value(&mut dlg.direction, 2, "降序 (Z→A) 排序依据：");
+                ui.add_space(4.0);
+                ui.add_enabled_ui(dlg.direction != 0, |ui| {
+                    let cur_label = match dlg.sort_by_value {
+                        None => dlg.field_name.clone(),
+                        Some(vi) => dlg
+                            .value_captions
+                            .get(vi)
+                            .cloned()
+                            .unwrap_or_else(|| format!("值字段 {}", vi + 1)),
+                    };
+                    egui::ComboBox::from_id_salt("pivot_more_sort_key")
+                        .selected_text(cur_label)
+                        .width(280.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut dlg.sort_by_value, None, &dlg.field_name);
+                            for (vi, cap) in dlg.value_captions.iter().enumerate() {
+                                ui.selectable_value(&mut dlg.sort_by_value, Some(vi), cap);
+                            }
+                        });
+                });
+                ui.add_space(10.0);
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        if cancel || !open {
+            self.pivot_ui.more_sort = None;
+            return;
+        }
+        if apply {
+            self.pivot_ui.more_sort = None;
+            if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) {
+                let mode = match (dlg.direction, dlg.sort_by_value) {
+                    (0, _) => FieldSortMode::Manual,
+                    (1, None) => FieldSortMode::PinyinAsc,
+                    (_, None) => FieldSortMode::PinyinDesc,
+                    (1, Some(vi)) => FieldSortMode::ValueAsc(vi),
+                    (_, Some(vi)) => FieldSortMode::ValueDesc(vi),
+                };
+                self.capture_pivot_undo_before();
+                self.wb.pivots[pidx].ensure_ext_synced();
+                let ext = if dlg.is_row {
+                    self.wb.pivots[pidx].options.row_ext.get_mut(dlg.field_idx)
+                } else {
+                    self.wb.pivots[pidx].options.col_ext.get_mut(dlg.field_idx)
+                };
+                if let Some(ext) = ext {
+                    ext.sort = mode;
+                }
+                self.recompute_pivot_by_id(dlg.pivot_id, "应用透视排序选项", true);
+            }
+            return;
+        }
+        self.pivot_ui.more_sort = Some(dlg);
+    }
+
+    // =========================================================================
+    // 分组对话框与组合/取消组合（日期/时间/天步长、数值区间、手动组合）
+    // =========================================================================
+
+    pub(crate) fn pivot_group_selection(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            self.status = "请先选中透视表中的行或列项目".into();
+            return;
+        };
+        let picked = self.selected_axis_item_keys(pidx, is_row, fi);
+        if picked.len() >= 2 {
+            // 选中 >= 2 个同字段项 -> 直接手动创建分组（数据分组1、数据分组2…）
+            let model = &self.wb.pivots[pidx];
+            let pid = model.id;
+            let field = if is_row {
+                &model.spec.rows[fi]
+            } else {
+                &model.spec.cols[fi]
+            };
+            let mut map = match &field.group {
+                GroupBy::Manual(existing) => (**existing).clone(),
+                _ => BTreeMap::new(),
+            };
+            let existing_groups: HashSet<String> = map.values().cloned().collect();
+            let mut g_idx = 1usize;
+            let group_name = loop {
+                let cand = format!("数据分组{g_idx}");
+                if !existing_groups.contains(&cand) {
+                    break cand;
+                }
+                g_idx += 1;
+            };
+            for k in &picked {
+                // 若 k 本身已是某个已有组名，将该组下全部成员合并进新组
+                let members: Vec<String> = map
+                    .iter()
+                    .filter_map(|(mk, gv)| (gv == k).then_some(mk.clone()))
+                    .collect();
+                if members.is_empty() {
+                    map.insert(k.clone(), group_name.clone());
+                } else {
+                    for mk in members {
+                        map.insert(mk, group_name.clone());
+                    }
+                }
+            }
+            self.capture_pivot_undo_before();
+            let target_field = if is_row {
+                &mut self.wb.pivots[pidx].spec.rows[fi]
+            } else {
+                &mut self.wb.pivots[pidx].spec.cols[fi]
+            };
+            target_field.group = GroupBy::Manual(Arc::new(map));
+            self.recompute_pivot_by_id(pid, &format!("创建手动分组「{group_name}」"), true);
+            return;
+        }
+        // 单选时：如果是日期或数值字段，自动打开对应的日期/数值分组对话框（对齐 WPS）
+        self.pivot_open_group_dialog();
+    }
+
+    pub(crate) fn pivot_open_group_dialog(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            self.status = "请先选中透视表中的行或列字段".into();
+            return;
+        };
+        let model = &self.wb.pivots[pidx];
+        let pid = model.id;
+        let field = if is_row {
+            model.spec.rows[fi].clone()
+        } else {
+            model.spec.cols[fi].clone()
+        };
+        let Some(src_si) = self.source_sheet_index_of(model) else {
+            return;
+        };
+        let src_sh = &self.wb.sheets[src_si];
+        let profile = profile_source_fields(src_sh, &self.wb.styles, model.spec.source)
+            .into_iter()
+            .find(|p| p.col == field.col);
+        let kind = profile.as_ref().map(|p| p.kind).unwrap_or(FieldKind::Text);
+        let axes = if is_row { &model.spec.rows } else { &model.spec.cols };
+
+        match kind {
+            FieldKind::Date => {
+                // 扫描源列日期最小/最大值
+                let mut min_d: Option<f64> = None;
+                let mut max_d: Option<f64> = None;
+                let (r1, _, r2, _) = model.spec.source;
+                for r in (r1 + 1)..=r2 {
+                    let v = src_sh.value_ref(r, field.col);
+                    let serial = match v.as_ref() {
+                        Value::Number(n) if n.is_finite() && *n >= 1.0 && *n < 2_958_466.0 => Some(*n),
+                        other => sheetcore::pivot::parse_date_ymd(other)
+                            .and_then(|(y, m, d)| sheetcore::formula::date_to_serial_in(self.wb.date_system, y, m, d)),
+                    };
+                    if let Some(s) = serial {
+                        min_d = Some(min_d.map_or(s, |a| a.min(s)));
+                        max_d = Some(max_d.map_or(s, |a| a.max(s)));
+                    }
+                }
+                let mut seconds = false;
+                let mut minutes = false;
+                let mut hours = false;
+                let mut days = false;
+                let mut months = false;
+                let mut quarters = false;
+                let mut years = false;
+                let mut day_step = 7u32;
+                let mut auto_start = true;
+                let mut auto_end = true;
+                for f in axes.iter().filter(|f| f.col == field.col) {
+                    match f.group {
+                        GroupBy::Seconds => seconds = true,
+                        GroupBy::Minutes => minutes = true,
+                        GroupBy::Hours => hours = true,
+                        GroupBy::Day => days = true,
+                        GroupBy::DayInterval { step_days, start, end, auto_start: a_s, auto_end: a_e } => {
+                            days = true;
+                            day_step = step_days.clamp(1, 365);
+                            auto_start = a_s;
+                            auto_end = a_e;
+                            if !a_s { min_d = Some(start); }
+                            if !a_e { max_d = Some(end); }
+                        }
+                        GroupBy::Month | GroupBy::MonthOfYear => months = true,
+                        GroupBy::Quarter | GroupBy::QuarterOfYear => quarters = true,
+                        GroupBy::Year => years = true,
+                        _ => {}
+                    }
+                }
+                if !(seconds || minutes || hours || days || months || quarters || years) {
+                    years = true;
+                    months = true;
+                }
+                self.pivot_ui.group_dialog = Some(PivotGroupDialog::Date {
+                    pivot_id: pid,
+                    is_row,
+                    field_idx: fi,
+                    col: field.col,
+                    start_text: min_d.map(|s| format_date_ymd_input(s, self.wb.date_system)).unwrap_or_default(),
+                    end_text: max_d.map(|s| format_date_ymd_input(s, self.wb.date_system)).unwrap_or_default(),
+                    auto_start,
+                    auto_end,
+                    seconds,
+                    minutes,
+                    hours,
+                    days,
+                    months,
+                    quarters,
+                    years,
+                    day_step,
+                    error_msg: None,
+                });
+            }
+            FieldKind::Numeric => {
+                let (min_n, max_n) = (
+                    profile.as_ref().and_then(|p| p.min_num).unwrap_or(0.0),
+                    profile.as_ref().and_then(|p| p.max_num).unwrap_or(100.0),
+                );
+                let default_step = ((max_n - min_n) / 5.0).abs();
+                let nice_step = if default_step >= 100.0 {
+                    (default_step / 100.0).ceil() * 100.0
+                } else if default_step >= 10.0 {
+                    (default_step / 10.0).ceil() * 10.0
+                } else if default_step > 0.0 {
+                    default_step.ceil()
+                } else {
+                    10.0
+                };
+                let (start, end, step, auto_start, auto_end) = match field.group {
+                    GroupBy::BoundedBucket {
+                        start,
+                        end,
+                        step,
+                        auto_start,
+                        auto_end,
+                    } => (start, end, step, auto_start, auto_end),
+                    GroupBy::Bucket(step) => (min_n, max_n, step, true, true),
+                    _ => (min_n, max_n, nice_step, true, true),
+                };
+                self.pivot_ui.group_dialog = Some(PivotGroupDialog::Numeric {
+                    pivot_id: pid,
+                    is_row,
+                    field_idx: fi,
+                    col: field.col,
+                    start_text: format!("{start}"),
+                    end_text: format!("{end}"),
+                    step_text: format!("{step}"),
+                    auto_start,
+                    auto_end,
+                    error_msg: None,
+                });
+            }
+            FieldKind::Text => {
+                self.status = "文本字段请按住 Ctrl 或拖拽选中 2 个及以上项目后点击「组合选择」".into();
+            }
+        }
+    }
+
+    pub(crate) fn pivot_ungroup_active_field(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
+            return;
+        };
+        let pid = self.wb.pivots[pidx].id;
+        let field = if is_row {
+            self.wb.pivots[pidx].spec.rows[fi].clone()
+        } else {
+            self.wb.pivots[pidx].spec.cols[fi].clone()
+        };
+        if field.group == GroupBy::None {
+            self.status = "当前字段未分组".into();
+            return;
+        }
+        self.capture_pivot_undo_before();
+        self.wb.pivots[pidx].ensure_ext_synced();
+        if let GroupBy::Manual(existing) = &field.group {
+            let selected = self.selected_axis_item_keys(pidx, is_row, fi);
+            let mut map = (**existing).clone();
+            let before_len = map.len();
+            if !selected.is_empty() {
+                map.retain(|_, g| !selected.iter().any(|s| s == g));
+            }
+            // 若选中的不是组名或已无剩余组，则整体取消手动分组
+            let next_group = if map.is_empty() || map.len() == before_len {
+                GroupBy::None
+            } else {
+                GroupBy::Manual(Arc::new(map))
+            };
+            let target = if is_row {
+                &mut self.wb.pivots[pidx].spec.rows[fi]
+            } else {
+                &mut self.wb.pivots[pidx].spec.cols[fi]
+            };
+            target.group = next_group;
+            self.recompute_pivot_by_id(pid, "取消手动分组", true);
+            return;
+        }
+        // 日期/时间/数值分组：把同一源列的全部派生分组字段合并还原为单个原始字段
+        let col = field.col;
+        let model = &mut self.wb.pivots[pidx];
+        let (axes, exts) = if is_row {
+            (&mut model.spec.rows, &mut model.options.row_ext)
+        } else {
+            (&mut model.spec.cols, &mut model.options.col_ext)
+        };
+        let first_idx = axes.iter().position(|f| f.col == col).unwrap_or(fi);
+        let mut keep_axes = Vec::with_capacity(axes.len());
+        let mut keep_exts = Vec::with_capacity(exts.len());
+        let mut inserted = false;
+        for (i, (af, ext)) in axes.drain(..).zip(exts.drain(..)).enumerate() {
+            if af.col == col {
+                if !inserted && i >= first_idx {
+                    keep_axes.push(AxisField::plain(col));
+                    keep_exts.push(AxisFieldExt::default());
+                    inserted = true;
+                }
+            } else {
+                keep_axes.push(af);
+                keep_exts.push(ext);
+            }
+        }
+        *axes = keep_axes;
+        *exts = keep_exts;
+        if is_row {
+            self.wb.pivots[pidx].options.collapsed_rows.clear();
+        } else {
+            self.wb.pivots[pidx].options.collapsed_cols.clear();
+        }
+        self.recompute_pivot_by_id(pid, "取消字段分组", true);
+    }
+
+    pub(crate) fn draw_pivot_group_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pivot_ui.group_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let title = match dlg {
+            PivotGroupDialog::Date { .. } => "组合（日期 / 时间）",
+            PivotGroupDialog::Numeric { .. } => "组合（数值区间）",
+        };
+        ui_kit::window(ctx, title, 360.0)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                match &mut dlg {
+                    PivotGroupDialog::Date {
+                        start_text,
+                        end_text,
+                        auto_start,
+                        auto_end,
+                        seconds,
+                        minutes,
+                        hours,
+                        days,
+                        months,
+                        quarters,
+                        years,
+                        day_step,
+                        error_msg,
+                        ..
+                    } => {
+                        ui.label(egui::RichText::new("自动范围").strong().size(12.0));
+                        egui::Grid::new("pivot_grp_date_range")
+                            .num_columns(3)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.checkbox(auto_start, "起始于：");
+                                ui.add_enabled(
+                                    !*auto_start,
+                                    egui::TextEdit::singleline(start_text).desired_width(140.0),
+                                );
+                                ui.end_row();
+                                ui.checkbox(auto_end, "终止于：");
+                                ui.add_enabled(
+                                    !*auto_end,
+                                    egui::TextEdit::singleline(end_text).desired_width(140.0),
+                                );
+                                ui.end_row();
+                            });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("步长（可多选构建多级分组）").strong().size(12.0));
+                        egui::Grid::new("pivot_grp_date_levels")
+                            .num_columns(4)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.checkbox(years, "年");
+                                ui.checkbox(quarters, "季度");
+                                ui.checkbox(months, "月");
+                                ui.checkbox(days, "日");
+                                ui.end_row();
+                                ui.checkbox(hours, "小时");
+                                ui.checkbox(minutes, "分");
+                                ui.checkbox(seconds, "秒");
+                                ui.end_row();
+                            });
+                        let only_days = *days
+                            && !(*years || *quarters || *months || *hours || *minutes || *seconds);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(only_days, |ui| {
+                                ui.label("天数：");
+                                ui.add(
+                                    egui::DragValue::new(day_step)
+                                        .range(1..=365)
+                                        .speed(1),
+                                );
+                                ui.label(
+                                    egui::RichText::new("（仅勾选「日」时生效）")
+                                        .size(11.0)
+                                        .color(crate::theme::palette().text_weak),
+                                );
+                            });
+                        });
+                        if let Some(err) = error_msg.as_deref() {
+                            ui.add_space(4.0);
+                            ui.colored_label(crate::theme::palette().err_fg, err);
+                        }
+                    }
+                    PivotGroupDialog::Numeric {
+                        start_text,
+                        end_text,
+                        step_text,
+                        auto_start,
+                        auto_end,
+                        error_msg,
+                        ..
+                    } => {
+                        egui::Grid::new("pivot_grp_num_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.checkbox(auto_start, "起始于：");
+                                ui.add_enabled(
+                                    !*auto_start,
+                                    egui::TextEdit::singleline(start_text).desired_width(150.0),
+                                );
+                                ui.end_row();
+                                ui.checkbox(auto_end, "终止于：");
+                                ui.add_enabled(
+                                    !*auto_end,
+                                    egui::TextEdit::singleline(end_text).desired_width(150.0),
+                                );
+                                ui.end_row();
+                                ui.label("步长：");
+                                ui.add(egui::TextEdit::singleline(step_text).desired_width(150.0));
+                                ui.end_row();
+                            });
+                        if let Some(err) = error_msg.as_deref() {
+                            ui.add_space(4.0);
+                            ui.colored_label(crate::theme::palette().err_fg, err);
+                        }
+                    }
+                }
+                ui.add_space(10.0);
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        if cancel || !open {
+            self.pivot_ui.group_dialog = None;
+            return;
+        }
+        if apply {
+            match &mut dlg {
+                PivotGroupDialog::Date {
+                    pivot_id,
+                    is_row,
+                    field_idx,
+                    col,
+                    start_text,
+                    end_text,
+                    auto_start,
+                    auto_end,
+                    seconds,
+                    minutes,
+                    hours,
+                    days,
+                    months,
+                    quarters,
+                    years,
+                    day_step,
+                    error_msg,
+                } => {
+                    let only_days = *days
+                        && !(*years || *quarters || *months || *hours || *minutes || *seconds);
+                    let mut chosen: Vec<GroupBy> = Vec::new();
+                    if only_days && *day_step > 1 {
+                        let start = if *auto_start {
+                            sheetcore::pivot_field_filter::date::parse_input(
+                                self.wb.date_system,
+                                start_text,
+                            )
+                            .unwrap_or(0.0)
+                        } else {
+                            let Some(s) = sheetcore::pivot_field_filter::date::parse_input(
+                                self.wb.date_system,
+                                start_text,
+                            ) else {
+                                *error_msg = Some("起始日期格式无效（示例：2025-01-01）".into());
+                                self.pivot_ui.group_dialog = Some(dlg);
+                                return;
+                            };
+                            s
+                        };
+                        let end = if *auto_end {
+                            sheetcore::pivot_field_filter::date::parse_input(
+                                self.wb.date_system,
+                                end_text,
+                            )
+                            .unwrap_or(0.0)
+                        } else {
+                            let Some(e) = sheetcore::pivot_field_filter::date::parse_input(
+                                self.wb.date_system,
+                                end_text,
+                            ) else {
+                                *error_msg = Some("终止日期格式无效（示例：2025-12-31）".into());
+                                self.pivot_ui.group_dialog = Some(dlg);
+                                return;
+                            };
+                            e
+                        };
+                        chosen.push(GroupBy::DayInterval {
+                            start,
+                            end,
+                            step_days: (*day_step).clamp(1, 365),
+                            auto_start: *auto_start,
+                            auto_end: *auto_end,
+                        });
+                    } else {
+                        if *years {
+                            chosen.push(GroupBy::Year);
+                        }
+                        if *quarters {
+                            chosen.push(if *years {
+                                GroupBy::QuarterOfYear
+                            } else {
+                                GroupBy::Quarter
+                            });
+                        }
+                        if *months {
+                            chosen.push(if *years || *quarters {
+                                GroupBy::MonthOfYear
+                            } else {
+                                GroupBy::Month
+                            });
+                        }
+                        if *days {
+                            chosen.push(GroupBy::Day);
+                        }
+                        if *hours {
+                            chosen.push(GroupBy::Hours);
+                        }
+                        if *minutes {
+                            chosen.push(GroupBy::Minutes);
+                        }
+                        if *seconds {
+                            chosen.push(GroupBy::Seconds);
+                        }
+                    }
+                    if chosen.is_empty() {
+                        *error_msg = Some("请至少勾选一个分组粒度".into());
+                        self.pivot_ui.group_dialog = Some(dlg);
+                        return;
+                    }
+                    let pid = *pivot_id;
+                    let ir = *is_row;
+                    let fi = *field_idx;
+                    let col = *col;
+                    self.pivot_ui.group_dialog = None;
+                    if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) {
+                        self.capture_pivot_undo_before();
+                        self.wb.pivots[pidx].ensure_ext_synced();
+                        let model = &mut self.wb.pivots[pidx];
+                        let (axes, exts) = if ir {
+                            (&mut model.spec.rows, &mut model.options.row_ext)
+                        } else {
+                            (&mut model.spec.cols, &mut model.options.col_ext)
+                        };
+                        let first_idx = axes.iter().position(|f| f.col == col).unwrap_or(fi);
+                        let mut new_axes = Vec::new();
+                        let mut new_exts = Vec::new();
+                        let mut inserted = false;
+                        for (i, (af, ext)) in axes.drain(..).zip(exts.drain(..)).enumerate() {
+                            if af.col == col {
+                                if !inserted && i >= first_idx {
+                                    for g in &chosen {
+                                        new_axes.push(AxisField {
+                                            col,
+                                            group: g.clone(),
+                                        });
+                                        new_exts.push(AxisFieldExt::default());
+                                    }
+                                    inserted = true;
+                                }
+                            } else {
+                                new_axes.push(af);
+                                new_exts.push(ext);
+                            }
+                        }
+                        *axes = new_axes;
+                        *exts = new_exts;
+                        if ir {
+                            self.wb.pivots[pidx].options.collapsed_rows.clear();
+                        } else {
+                            self.wb.pivots[pidx].options.collapsed_cols.clear();
+                        }
+                        self.recompute_pivot_by_id(pid, "应用日期/时间分组", true);
+                    }
+                    return;
+                }
+                PivotGroupDialog::Numeric {
+                    pivot_id,
+                    is_row,
+                    field_idx,
+                    start_text,
+                    end_text,
+                    step_text,
+                    auto_start,
+                    auto_end,
+                    error_msg,
+                    ..
+                } => {
+                    let Ok(step) = step_text.trim().parse::<f64>() else {
+                        *error_msg = Some("步长必须是有效正数".into());
+                        self.pivot_ui.group_dialog = Some(dlg);
+                        return;
+                    };
+                    if !step.is_finite() || step <= 0.0 {
+                        *error_msg = Some("步长必须大于 0".into());
+                        self.pivot_ui.group_dialog = Some(dlg);
+                        return;
+                    }
+                    let start = start_text.trim().parse::<f64>().unwrap_or(0.0);
+                    let end = end_text.trim().parse::<f64>().unwrap_or(start + step);
+                    if !*auto_start && !*auto_end && end < start {
+                        *error_msg = Some("终止值不能小于起始值".into());
+                        self.pivot_ui.group_dialog = Some(dlg);
+                        return;
+                    }
+                    let pid = *pivot_id;
+                    let ir = *is_row;
+                    let fi = *field_idx;
+                    let grp = GroupBy::BoundedBucket {
+                        start,
+                        end,
+                        step,
+                        auto_start: *auto_start,
+                        auto_end: *auto_end,
+                    };
+                    self.pivot_ui.group_dialog = None;
+                    if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) {
+                        self.capture_pivot_undo_before();
+                        self.wb.pivots[pidx].ensure_ext_synced();
+                        if ir {
+                            if let Some(f) = self.wb.pivots[pidx].spec.rows.get_mut(fi) {
+                                f.group = grp;
+                            }
+                            if let Some(e) = self.wb.pivots[pidx].options.row_ext.get_mut(fi) {
+                                e.hidden_items.clear();
+                            }
+                        } else {
+                            if let Some(f) = self.wb.pivots[pidx].spec.cols.get_mut(fi) {
+                                f.group = grp;
+                            }
+                            if let Some(e) = self.wb.pivots[pidx].options.col_ext.get_mut(fi) {
+                                e.hidden_items.clear();
+                            }
+                        }
+                        self.recompute_pivot_by_id(pid, "应用数值区间分组", true);
+                    }
+                    return;
+                }
+            }
+        }
+        self.pivot_ui.group_dialog = Some(dlg);
+    }
+
+    // =========================================================================
+    // 双击行/列标签切换展开/折叠 + Alt+Down 打开格内透视筛选
+    // =========================================================================
+
+    pub(crate) fn try_toggle_pivot_label_collapse_at(&mut self, r: u32, c: u32) -> bool {
+        if self.edit_blocked() {
+            return false;
+        }
+        let Some(pidx) = self
+            .wb
+            .pivots
+            .iter()
+            .position(|p| p.contains_cell(self.sheet_idx, r, c))
+        else {
+            return false;
+        };
+        let PivotCellContext::AxisLabel {
+            is_row,
+            path,
+            collapsible: true,
+            ..
+        } = self.pivot_cell_context_at(pidx, r, c)
+        else {
+            return false;
+        };
+        if path.is_empty() {
+            return false;
+        }
+        let pid = self.wb.pivots[pidx].id;
+        self.toggle_pivot_collapse(pid, is_row, path);
+        true
+    }
+
+    pub(crate) fn try_open_pivot_filter_at_sel(&mut self) -> bool {
+        if self.edit_blocked() {
+            return false;
+        }
+        let Some(pidx) = self.pivot_at_sel() else {
+            return false;
+        };
+        let model = &self.wb.pivots[pidx];
+        let Some(fb) = model
+            .last_meta
+            .filter_buttons
+            .iter()
+            .find(|b| b.row == self.sel.0 && b.col == self.sel.1)
+            .cloned()
+        else {
+            return false;
+        };
+        let pid = model.id;
+        self.open_pivot_grid_filter(pid, fb.target, egui::pos2(240.0, 220.0));
+        true
+    }
+
+    // =========================================================================
+    // 自动生成 GETPIVOTDATA(...) 引用（对齐 WPS/Excel 公式点选）
+    // =========================================================================
+
+    pub(crate) fn build_getpivotdata_formula_at(&self, r: u32, c: u32) -> Option<String> {
+        if !self.prefs.generate_getpivotdata {
+            return None;
+        }
+        let pidx = self
+            .wb
+            .pivots
+            .iter()
+            .position(|p| p.contains_cell(self.sheet_idx, r, c))?;
+        let model = &self.wb.pivots[pidx];
+        if !pivot_has_fields(model) {
+            return None;
+        }
+        let meta = &model.last_meta;
+        let rel_r = r.checked_sub(meta.anchor.0)? as usize;
+        let rel_c = c.checked_sub(meta.anchor.1)? as usize;
+        let rk = *meta.row_kinds.get(rel_r)?;
+        if !matches!(
+            rk,
+            PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal
+        ) {
+            return None;
+        }
+        if rel_c < meta.row_label_cols as usize {
+            return None;
+        }
+        let vi = meta.value_idx_at(rel_r, rel_c)?;
+        let src_si = self.source_sheet_index_of(model)?;
+        let src_sh = &self.wb.sheets[src_si];
+        let val_caps = model.value_captions(src_sh);
+        let data_caption = if vi < val_caps.len() {
+            val_caps[vi].clone()
+        } else {
+            model
+                .options
+                .calc_fields
+                .get(vi - val_caps.len())
+                .map(|(n, _)| n.clone())?
+        };
+        // 锚点：透视表主体左上角（含页筛选时跳到表头首格）
+        let anchor_r = meta.anchor.0 + meta.page_filter_rows;
+        let anchor_c = meta.anchor.1;
+        let anchor_cell = format!(
+            "${}${}",
+            sheetcore::model::col_label(anchor_c),
+            anchor_r + 1
+        );
+        let anchor_ref = self.qualify_ref(&anchor_cell);
+        let mut args = vec![quote_gpd_str(&data_caption), anchor_ref];
+
+        let mut push_axis_pairs = |is_row: bool, path: &[String]| {
+            let fields = if is_row {
+                &model.spec.rows
+            } else {
+                &model.spec.cols
+            };
+            let exts = if is_row {
+                &model.options.row_ext
+            } else {
+                &model.options.col_ext
+            };
+            for (depth, raw_key) in path.iter().enumerate() {
+                let Some(f) = fields.get(depth) else { break };
+                let fname = self.pivot_axis_field_display_name(model, is_row, depth);
+                args.push(quote_gpd_str(&fname));
+                if let Some(custom) = exts
+                    .get(depth)
+                    .and_then(|e| e.item_captions.get(raw_key))
+                    .filter(|s| !s.is_empty())
+                {
+                    args.push(quote_gpd_str(custom));
+                } else if f.group == GroupBy::None
+                    && let Some(serial) = member_date(raw_key)
+                    && let Some((y, m, d)) =
+                        sheetcore::formula::serial_to_date_in(self.wb.date_system, serial)
+                {
+                    args.push(format!("DATE({y},{m},{d})"));
+                } else if f.group == GroupBy::None
+                    && let Some(n) = sheetcore::pivot::member_number(raw_key)
+                {
+                    args.push(sheetcore::model::format_number(n));
+                } else {
+                    let cap = member_caption(raw_key);
+                    args.push(quote_gpd_str(if cap == "(空白)" { "" } else { cap.as_ref() }));
+                }
+            }
+        };
+
+        if let Some(rp) = meta.row_paths_by_grid_row.get(rel_r).and_then(|o| o.as_ref()) {
+            push_axis_pairs(true, rp);
+        }
+        if !meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false)
+            && let Some(cp) = meta.col_paths_by_grid_col.get(rel_c).and_then(|o| o.as_ref())
+        {
+            push_axis_pairs(false, cp);
+        }
+        Some(format!("GETPIVOTDATA({})", args.join(",")))
+    }
+
+    // =========================================================================
+    // 网格原地重命名（表头、字段名、行/列项标签、总计标题、值标题；绝不放开空白占位与数据格）
+    // =========================================================================
+
+    pub(crate) fn pivot_inline_rename_target(
+        &self,
+        sheet_idx: usize,
+        r: u32,
+        c: u32,
+    ) -> Option<PivotRenameTarget> {
+        let pidx = self
+            .wb
+            .pivots
+            .iter()
+            .position(|p| p.contains_cell(sheet_idx, r, c))?;
+        let model = &self.wb.pivots[pidx];
+        if !pivot_has_fields(model) {
+            return None;
+        }
+        let pid = model.id;
+        match self.pivot_cell_context_at(pidx, r, c) {
+            PivotCellContext::Header {
+                is_data_caption: true,
+                ..
+            } => Some(PivotRenameTarget::DataCaption { pid }),
+            PivotCellContext::Header {
+                val_idx: Some(val_idx),
+                ..
+            } => (val_idx < model.spec.values.len())
+                .then_some(PivotRenameTarget::ValueCaption { pid, val_idx }),
+            PivotCellContext::Header {
+                is_row: Some(is_row),
+                field_idx: Some(field_idx),
+                ..
+            } => (model.options.report_layout != ReportLayout::Compact).then_some(
+                PivotRenameTarget::FieldHeader {
+                    pid,
+                    is_row,
+                    field_idx,
+                },
+            ),
+            PivotCellContext::AxisLabel {
+                is_row,
+                field_idx,
+                item_key: Some(item_key),
+                ..
+            } => {
+                // 不对纯小计汇总标题行触发 item 重命名
+                let rel_r = (r - model.last_meta.anchor.0) as usize;
+                let rk = model.last_meta.row_kinds.get(rel_r).copied();
+                if matches!(rk, Some(PivotRowKind::Subtotal(_))) {
+                    return None;
+                }
+                Some(PivotRenameTarget::AxisItem {
+                    pid,
+                    is_row,
+                    field_idx,
+                    item_key,
+                })
+            }
+            PivotCellContext::GrandTotal {
+                val_idx: None, ..
+            } => Some(PivotRenameTarget::GrandTotal { pid }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn commit_pivot_inline_rename(
+        &mut self,
+        target: PivotRenameTarget,
+        raw: &str,
+    ) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.status = "透视表标题或项目名称不能为空".into();
+            return false;
+        }
+        if trimmed.starts_with('=') {
+            self.status = "透视表标题或项目名称不支持输入公式".into();
+            return false;
+        }
+        let pid = match &target {
+            PivotRenameTarget::ValueCaption { pid, .. }
+            | PivotRenameTarget::FieldHeader { pid, .. }
+            | PivotRenameTarget::AxisItem { pid, .. }
+            | PivotRenameTarget::GrandTotal { pid }
+            | PivotRenameTarget::DataCaption { pid } => *pid,
+        };
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return false;
+        };
+        self.capture_pivot_undo_before();
+        self.wb.pivots[pidx].ensure_ext_synced();
+        let label = match target {
+            PivotRenameTarget::ValueCaption { val_idx, .. } => {
+                if let Some(vf) = self.wb.pivots[pidx].spec.values.get_mut(val_idx) {
+                    vf.label = Some(trimmed.to_owned());
+                }
+                "重命名值字段"
+            }
+            PivotRenameTarget::FieldHeader {
+                is_row, field_idx, ..
+            } => {
+                let ext = if is_row {
+                    self.wb.pivots[pidx].options.row_ext.get_mut(field_idx)
+                } else {
+                    self.wb.pivots[pidx].options.col_ext.get_mut(field_idx)
+                };
+                if let Some(ext) = ext {
+                    ext.custom_caption = Some(trimmed.to_owned());
+                }
+                "重命名透视字段标题"
+            }
+            PivotRenameTarget::AxisItem {
+                is_row,
+                field_idx,
+                item_key,
+                ..
+            } => {
+                let field = if is_row {
+                    &mut self.wb.pivots[pidx].spec.rows[field_idx]
+                } else {
+                    &mut self.wb.pivots[pidx].spec.cols[field_idx]
+                };
+                if let GroupBy::Manual(existing) = &field.group
+                    && existing.values().any(|g| g == &item_key)
+                {
+                    let mut map = (**existing).clone();
+                    for v in map.values_mut() {
+                        if v == &item_key {
+                            *v = trimmed.to_owned();
+                        }
+                    }
+                    field.group = GroupBy::Manual(Arc::new(map));
+                } else {
+                    let ext = if is_row {
+                        &mut self.wb.pivots[pidx].options.row_ext[field_idx]
+                    } else {
+                        &mut self.wb.pivots[pidx].options.col_ext[field_idx]
+                    };
+                    if member_caption(&item_key) == trimmed {
+                        ext.item_captions.remove(&item_key);
+                    } else {
+                        ext.item_captions.insert(item_key, trimmed.to_owned());
+                    }
+                }
+                "重命名透视项目"
+            }
+            PivotRenameTarget::GrandTotal { .. } => {
+                self.wb.pivots[pidx].options.grand_total_caption = Some(trimmed.to_owned());
+                "重命名总计标题"
+            }
+            PivotRenameTarget::DataCaption { .. } => {
+                self.wb.pivots[pidx].options.data_caption = trimmed.to_owned();
+                "重命名值区标题"
+            }
+        };
+        self.recompute_pivot_by_id(pid, label, true);
+        true
+    }
+
+    // =========================================================================
+    // 透视表数据格悬停提示文本（对齐 WPS show_tooltips）
+    // =========================================================================
+
+    pub(super) fn pivot_hover_tooltip_text(
+        &self,
+        model: &PivotTableModel,
+        r: u32,
+        c: u32,
+    ) -> Option<String> {
+        if !model.options.show_tooltips || !pivot_has_fields(model) {
+            return None;
+        }
+        let meta = &model.last_meta;
+        if !meta.contains(r, c) {
+            return None;
+        }
+        let rel_r = (r - meta.anchor.0) as usize;
+        let rel_c = (c - meta.anchor.1) as usize;
+        let rk = *meta.row_kinds.get(rel_r)?;
+        if !matches!(
+            rk,
+            PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal
+        ) || rel_c < meta.row_label_cols as usize
+        {
+            return None;
+        }
+        let vi = meta.value_idx_at(rel_r, rel_c)?;
+        let src_si = self.source_sheet_index_of(model)?;
+        let val_caps = model.value_captions(&self.wb.sheets[src_si]);
+        let vname = val_caps
+            .get(vi)
+            .cloned()
+            .or_else(|| {
+                model
+                    .options
+                    .calc_fields
+                    .get(vi.saturating_sub(val_caps.len()))
+                    .map(|(n, _)| n.clone())
+            })
+            .unwrap_or_else(|| "值".into());
+        let sh = self.wb.sheet(model.target_sheet);
+        let val = sh.value(r, c);
+        let fmt = &self.wb.styles.get(sh.style_of(r, c)).format;
+        let val_str = if !fmt.is_empty() && matches!(val, Value::Number(_)) {
+            sheetcore::style::format_value(&val, fmt)
+        } else {
+            val.display()
+        };
+        let mut lines = vec![format!("{vname}: {val_str}")];
+        if let Some(rp) = meta.row_paths_by_grid_row.get(rel_r).and_then(|o| o.as_ref())
+            && !rp.is_empty()
+        {
+            let parts: Vec<String> = rp
+                .iter()
+                .enumerate()
+                .map(|(d, k)| {
+                    let fnm = self.pivot_axis_field_display_name(model, true, d);
+                    let cap = model
+                        .options
+                        .row_ext
+                        .get(d)
+                        .and_then(|e| e.item_captions.get(k))
+                        .cloned()
+                        .unwrap_or_else(|| member_caption(k).into_owned());
+                    format!("{fnm}: {cap}")
+                })
+                .collect();
+            lines.push(format!("行: {}", parts.join(" / ")));
+        }
+        if let Some(cp) = meta.col_paths_by_grid_col.get(rel_c).and_then(|o| o.as_ref())
+            && !cp.is_empty()
+        {
+            let parts: Vec<String> = cp
+                .iter()
+                .enumerate()
+                .map(|(d, k)| {
+                    let fnm = self.pivot_axis_field_display_name(model, false, d);
+                    let cap = model
+                        .options
+                        .col_ext
+                        .get(d)
+                        .and_then(|e| e.item_captions.get(k))
+                        .cloned()
+                        .unwrap_or_else(|| member_caption(k).into_owned());
+                    format!("{fnm}: {cap}")
+                })
+                .collect();
+            lines.push(format!("列: {}", parts.join(" / ")));
+        }
+        Some(lines.join("\n"))
+    }
+}

@@ -4019,7 +4019,7 @@ fn issue_23_unbound_deleted_reference_undo_redo_preserves_unrelated_changes() {
 #[test]
 fn ctx_menu_rows_match_excel_cell_menu() {
     let rows = ctx_menu_rows(false);
-    let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label).collect();
+    let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
     assert_eq!(
         labels,
         [
@@ -4030,11 +4030,11 @@ fn ctx_menu_rows_match_excel_cell_menu() {
         "条目包含标准操作与 CELLAN 的修改溯源入口"
     );
     // 五个子菜单（含 WPS 竖线分栏「清除内容 | >」）
-    let parents: Vec<&str> = rows.iter().filter(|r| !r.children.is_empty()).map(|r| r.label).collect();
+    let parents: Vec<&str> = rows.iter().filter(|r| !r.children.is_empty()).map(|r| r.label.as_ref()).collect();
     assert_eq!(parents, ["插入", "删除", "清除内容", "筛选", "排序"]);
     // 「删除 >」对齐 WPS 五项
     let del_row = rows.iter().find(|r| r.label == "删除").unwrap();
-    let del_labels: Vec<&str> = del_row.children.iter().filter(|r| !r.is_sep()).map(|r| r.label).collect();
+    let del_labels: Vec<&str> = del_row.children.iter().filter(|r| !r.is_sep()).map(|r| r.label.as_ref()).collect();
     assert_eq!(
         del_labels,
         ["右侧单元格左移", "下方单元格上移", "整行", "整列", "删除空行"]
@@ -4043,7 +4043,7 @@ fn ctx_menu_rows_match_excel_cell_menu() {
     let clear_row = rows.iter().find(|r| r.label == "清除内容").unwrap();
     assert!(clear_row.is_split(), "清除内容必须是分栏菜单项");
     assert_eq!(clear_row.act, Some(CtxAct::ClearContents));
-    let clear_labels: Vec<&str> = clear_row.children.iter().filter(|r| !r.is_sep()).map(|r| r.label).collect();
+    let clear_labels: Vec<&str> = clear_row.children.iter().filter(|r| !r.is_sep()).map(|r| r.label.as_ref()).collect();
     assert_eq!(
         clear_labels,
         [
@@ -4065,7 +4065,7 @@ fn ctx_menu_rows_match_excel_cell_menu() {
         let head = ctx_head_rows(is_col);
         let hc = head.iter().find(|r| r.label == "清除内容").unwrap();
         assert!(hc.is_split(), "行号/列标右键的清除内容也应为分栏菜单项");
-        let h_labels: Vec<&str> = hc.children.iter().filter(|r| !r.is_sep()).map(|r| r.label).collect();
+        let h_labels: Vec<&str> = hc.children.iter().filter(|r| !r.is_sep()).map(|r| r.label.as_ref()).collect();
         assert_eq!(h_labels, clear_labels);
     }
     // 粘贴选项图标条在「复制」和「选择性粘贴」之间
@@ -4171,7 +4171,7 @@ fn ctx_head_menu_hides_and_unhides_rows_and_cols() {
 #[test]
 fn ctx_head_menu_rows_are_excel_like() {
     let rows = ctx_head_rows(true);
-    let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label).collect();
+    let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
     assert_eq!(
         labels,
         [
@@ -4180,7 +4180,8 @@ fn ctx_head_menu_rows_are_excel_like() {
         ]
     );
     // 列标用「列宽…/最适合的列宽」，行号用「行高…/最适合的行高」
-    let row_labels: Vec<&str> = ctx_head_rows(false).iter().map(|r| r.label).collect();
+    let head_rows = ctx_head_rows(false);
+    let row_labels: Vec<&str> = head_rows.iter().map(|r| r.label.as_ref()).collect();
     assert!(row_labels.contains(&"行高…") && row_labels.contains(&"最适合的行高") && !row_labels.contains(&"列宽…"));
 }
 
@@ -4196,7 +4197,8 @@ fn ctx_tab_menu_sets_and_clears_tab_color() {
     app.ctx_menu_run(CtxAct::TabColor(None), idx, &ctx);
     assert_eq!(app.wb.sheets[idx].tab_color, None);
     // 标签菜单的条目
-    let labels: Vec<&str> = ctx_tab_rows().iter().filter(|r| !r.is_sep()).map(|r| r.label).collect();
+    let tab_rows = ctx_tab_rows();
+    let labels: Vec<&str> = tab_rows.iter().filter(|r| !r.is_sep()).map(|r| r.label.as_ref()).collect();
     assert_eq!(
         labels,
         [
@@ -9790,7 +9792,7 @@ fn shift_f10_menu_supports_keyboard_and_window_edges() {
     let mut visited = Vec::new();
     for _ in 0..4 {
         run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, false)]);
-        visited.push(rows[app.ctx_menu.as_ref().unwrap().key].label);
+        visited.push(rows[app.ctx_menu.as_ref().unwrap().key].label.clone());
     }
     assert_eq!(visited, ["复制", "插入", "删除", "清除内容"]);
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
@@ -9848,8 +9850,8 @@ fn context_menu_scrolls_to_end_and_keeps_child_selection_on_idle_frames() {
     render(&mut app, vec![]);
     let output = render(&mut app, vec![]);
     let rows = app.cell_ctx_menu_rows();
-    let last = rows.last().unwrap().label;
-    assert_eq!(rows[app.ctx_menu.as_ref().unwrap().key].label, last);
+    let last = rows.last().unwrap().label.as_ref();
+    assert_eq!(rows[app.ctx_menu.as_ref().unwrap().key].label.as_ref(), last);
     let painted = output.shapes.iter().filter_map(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.job.text == last => {
             Some((text.visual_bounding_rect(), shape.clip_rect))

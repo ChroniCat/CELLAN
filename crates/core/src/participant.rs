@@ -308,7 +308,10 @@ impl CoordParticipant {
                         || (p.target_sheet == sheet_idx
                             && (rects_intersect(norm_rect(p.rect), ray)
                                 || point_in_rect(p.anchor, ray)))
-                });
+                }) || wb
+                    .external_pivots
+                    .iter()
+                    .any(|p| p.sheet_id == target_sid && rects_intersect(norm_rect(p.rect), ray));
                 if pivot_hit {
                     Err(CellShiftConflict::Pivot)
                 } else {

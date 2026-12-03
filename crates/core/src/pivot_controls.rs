@@ -165,10 +165,10 @@ pub(super) fn load<R: Read + Seek>(
                     ])
                 };
                 if let Some(from) = xy("from") {
-                    positions.insert(
-                        attr(object, "name").to_owned(),
-                        (from, xy("to").map_or(224., |v| (v[0] - from[0]).max(80.))),
-                    );
+                    let (w, h) = xy("to").map_or((224., 196.), |v| {
+                        ((v[0] - from[0]).max(80.), (v[1] - from[1]).max(60.))
+                    });
+                    positions.insert(attr(object, "name").to_owned(), (from, w, h));
                 }
             }
         }
@@ -191,7 +191,22 @@ pub(super) fn load<R: Read + Seek>(
                 let Some((field, pivots, selected, range)) = caches.get(cache) else {
                     continue;
                 };
-                let &(pos, width) = positions.get(name).unwrap_or(&([520., 210.], 224.));
+                let &(pos, width, height) = positions.get(name).unwrap_or(&([520., 210.], 224., if timeline { 132. } else { 196. }));
+                let style_preset = style_preset_from_name(obj.attribute("styleName"));
+                let timeline_level = attr(obj, "level")
+                    .parse::<u8>()
+                    .or_else(|_| attr(obj, "selectionLevel").parse::<u8>())
+                    .unwrap_or(2)
+                    .min(3);
+                let timeline_range = if timeline {
+                    range.as_ref().and_then(|(lo, hi)| {
+                        let a = lo.get(..10).unwrap_or(lo).trim();
+                        let b = hi.get(..10).unwrap_or(hi).trim();
+                        (!a.is_empty() && !b.is_empty()).then(|| (a.to_owned(), b.to_owned()))
+                    })
+                } else {
+                    None
+                };
                 for model in models
                     .iter_mut()
                     .filter(|m| pivots.iter().any(|s| s.eq_ignore_ascii_case(&m.name)))
@@ -232,12 +247,9 @@ pub(super) fn load<R: Read + Seek>(
                         && !keep.is_empty()
                     {
                         if let Some(f) = model.spec.filters.iter_mut().find(|f| f.col == col) {
-                            f.keep = keep
+                            f.keep = keep;
                         } else {
-                            model
-                                .spec
-                                .filters
-                                .push(crate::pivot_multi::FilterField { col, keep });
+                            model.options.slicer_filters.insert(col, keep);
                         }
                     }
                     model.options.slicers.push(PivotSlicerSpec {
@@ -246,10 +258,15 @@ pub(super) fn load<R: Read + Seek>(
                         title: obj.attribute("caption").unwrap_or(name).to_owned(),
                         pos,
                         width,
+                        height,
                         columns: attr(obj, "columnCount").parse().unwrap_or(1),
+                        style_preset,
+                        multi_select: false,
                         native_name: name.to_owned(),
                         cache_name: cache.to_owned(),
                         timeline,
+                        timeline_level,
+                        timeline_range: timeline_range.clone(),
                         display_sheet: Some(host.identity),
                     });
                 }
@@ -403,6 +420,46 @@ fn control_names(s: &PivotSlicerSpec) -> (String, String) {
     };
     (name, cache)
 }
+fn style_preset_from_name(name: Option<&str>) -> u8 {
+    let Some(s) = name else { return 0 };
+    let low = s.to_ascii_lowercase();
+    if low.ends_with("dark1") || low.ends_with("light5") || low.contains("dark") {
+        4
+    } else if low.ends_with("light6") || low.contains("green") {
+        1
+    } else if low.ends_with("light2") || low.contains("orange") {
+        2
+    } else if low.ends_with("light3") || low.contains("gray") {
+        3
+    } else if low.ends_with("light4") || low.contains("pink") {
+        5
+    } else {
+        0
+    }
+}
+
+fn style_name_for_preset(timeline: bool, preset: u8) -> &'static str {
+    if timeline {
+        match preset {
+            1 => "TimeSlicerStyleLight6",
+            2 => "TimeSlicerStyleLight2",
+            3 => "TimeSlicerStyleLight3",
+            4 => "TimeSlicerStyleDark1",
+            5 => "TimeSlicerStyleLight4",
+            _ => "TimeSlicerStyleLight1",
+        }
+    } else {
+        match preset {
+            1 => "SlicerStyleLight6",
+            2 => "SlicerStyleLight2",
+            3 => "SlicerStyleLight3",
+            4 => "SlicerStyleDark1",
+            5 => "SlicerStyleLight4",
+            _ => "SlicerStyleLight1",
+        }
+    }
+}
+
 fn drawing_frame(s: &PivotSlicerSpec, name: &str, id: u32) -> String {
     let (tag, uri) = if s.timeline {
         (
@@ -427,7 +484,7 @@ fn drawing_frame(s: &PivotSlicerSpec, name: &str, id: u32) -> String {
         )
     };
     let from = marker("from", s.pos[0], s.pos[1]);
-    let to = marker("to", s.pos[0] + s.width, s.pos[1] + 160.);
+    let to = marker("to", s.pos[0] + s.width, s.pos[1] + s.height.max(60.));
     format!(
         r#"<xdr:twoCellAnchor xmlns:xdr="{XDR}" xmlns:a="{DRAW}">{from}{to}<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{uri}"><sle:{tag} xmlns:sle="{uri}" name="{name}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#
     )
@@ -602,14 +659,16 @@ pub(crate) fn save(
             .collect();
         let member_keys: Vec<_> = items.children().filter(|n| n.is_element())
             .filter_map(|n| cache_member(n, wb.date_system)).collect();
-        let keep = model
+        let keep: &[String] = model
             .spec
             .filters
             .iter()
             .find(|f| f.col == s.col)
             .map(|f| f.keep.as_slice())
+            .or_else(|| model.options.slicer_filters.get(&s.col).map(Vec::as_slice))
             .unwrap_or(&[]);
         let selected = keep.iter().map(String::as_str).collect::<std::collections::HashSet<_>>();
+        let style_name = style_name_for_preset(s.timeline, s.style_preset);
         let (data, attrs) = if s.timeline {
             let has_dates = member_keys.iter().any(|k| crate::pivot::member_date(k).is_some());
             let parsed: Vec<(&String, Option<String>)> = labels.iter().zip(&member_keys)
@@ -627,12 +686,15 @@ pub(crate) fn save(
                 .filter(|(_, key)| member_is_selected(key, &selected))
                 .filter_map(|((_, d), _)| d.as_ref())
                 .collect();
-            let filt =
-                if let (Some(lo), Some(hi)) = (selection.iter().min(), selection.iter().max()) {
-                    format!(r#"<selection startDate="{lo}" endDate="{hi}"/>"#)
-                } else {
-                    String::new()
-                };
+            let filt = if let Some((lo, hi)) = &s.timeline_range {
+                let lo_iso = if lo.contains('T') { lo.clone() } else { format!("{lo}T00:00:00") };
+                let hi_iso = if hi.contains('T') { hi.clone() } else { format!("{hi}T00:00:00") };
+                format!(r#"<selection startDate="{lo_iso}" endDate="{hi_iso}"/>"#)
+            } else if let (Some(lo), Some(hi)) = (selection.iter().min(), selection.iter().max()) {
+                format!(r#"<selection startDate="{lo}" endDate="{hi}"/>"#)
+            } else {
+                String::new()
+            };
             let range = items.range();
             let all_dates = valid_dates.len() == labels.len();
             let field_items = parsed
@@ -660,11 +722,12 @@ pub(crate) fn save(
                     ),
                 );
             }
+            let lvl = s.timeline_level.min(3);
             (
                 format!(
                     r#"<state minimalRefreshVersion="6" lastRefreshVersion="6" pivotCacheId="{extended_id}" filterType="unknown">{filt}<bounds startDate="{min}" endDate="{max}"/></state>"#
                 ),
-                format!(r#"level="2" selectionLevel="2" scrollPosition="{min}""#),
+                format!(r#"level="{lvl}" selectionLevel="{lvl}" scrollPosition="{min}" styleName="{style_name}""#),
             )
         } else {
             let items = member_keys
@@ -682,7 +745,7 @@ pub(crate) fn save(
                     r#"<data><tabular pivotCacheId="{extended_id}"><items count="{}">{items}</items></tabular></data>"#,
                     member_keys.len()
                 ),
-                format!(r#"rowHeight="209550" columnCount="{}""#, s.columns.max(1)),
+                format!(r#"rowHeight="209550" columnCount="{}" styleName="{style_name}""#, s.columns.max(1)),
             )
         };
         let mut peers = Vec::new();
@@ -779,10 +842,11 @@ pub(crate) fn save(
                 let w = component(to, "col").unwrap_or(0.) * 64.
                     + component(to, "colOff").unwrap_or(0.) / 9525.
                     - x;
-                if (x - s.pos[0]).abs() + (y - s.pos[1]).abs() + (w - s.width).abs() > 1. {
+                let want_h = s.height.max(60.);
+                if (x - s.pos[0]).abs() + (y - s.pos[1]).abs() + (w - s.width).abs() + (h - want_h).abs() > 1. {
                     let markers = [
                         (from, s.pos[0], s.pos[1]),
-                        (to, s.pos[0] + s.width, s.pos[1] + h.max(40.)),
+                        (to, s.pos[0] + s.width, s.pos[1] + want_h),
                     ];
                     let mut changes = Vec::new();
                     for (node, x, y) in markers {

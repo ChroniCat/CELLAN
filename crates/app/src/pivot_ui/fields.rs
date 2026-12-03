@@ -84,6 +84,50 @@ pub(super) fn field_placement_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_zone_chip_menu(
+    ui: &mut egui::Ui,
+    action: &mut ChipAct,
+    placement: &mut Option<Placement>,
+    payload: impl Fn() -> PivotDragPayload,
+    (zone, index, count): (PivotZone, usize, usize),
+) {
+    if ui
+        .button(if zone == PivotZone::Value {
+            "值字段设置…"
+        } else {
+            "字段设置…"
+        })
+        .clicked()
+    {
+        *action = ChipAct::Click;
+        ui.close_menu();
+    }
+    ui.separator();
+    if let Some(target) = field_placement_menu(ui, Some(zone)) {
+        *placement = Some((payload(), target, None));
+    }
+    if count > 1 {
+        ui.separator();
+        for (title, at, enabled) in [
+            ("上移", index.saturating_sub(1), index > 0),
+            ("下移", index + 2, index + 1 < count),
+            ("移至开头", 0, index > 0),
+            ("移至末尾", count, index + 1 < count),
+        ] {
+            if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+                *placement = Some((payload(), zone, Some(at)));
+                ui.close_menu();
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("移除字段").clicked() {
+        *action = ChipAct::Remove;
+        ui.close_menu();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_zone_chip(
     ui: &mut egui::Ui,
     text: &str,
@@ -131,6 +175,30 @@ pub(super) fn draw_zone_chip(
                 {
                     action = ChipAct::Remove;
                 }
+                let menu_id = ui.make_persistent_id(("pivot_chip_menu", zone as u8, index, col));
+                let drop_btn = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("▾").size(10.5).color(pal.text_weak))
+                            .frame(false),
+                    )
+                    .on_hover_text(if zone == PivotZone::Value {
+                        "值字段菜单（设置 / 移动 / 移除）"
+                    } else {
+                        "字段菜单（设置 / 移动 / 移除）"
+                    });
+                if drop_btn.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(menu_id));
+                }
+                egui::popup_below_widget(
+                    ui,
+                    menu_id,
+                    &drop_btn,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        ui.set_min_width(136.0);
+                        draw_zone_chip_menu(ui, &mut action, placement, payload, (zone, index, count));
+                    },
+                );
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let label = ui.add_sized(
                         [ui.available_width(), ui.spacing().interact_size.y],
@@ -154,46 +222,112 @@ pub(super) fn draw_zone_chip(
                         action = ChipAct::Click;
                     }
                     label.context_menu(|ui| {
-                        if ui
-                            .button(if zone == PivotZone::Value {
-                                "值字段设置…"
-                            } else {
-                                "字段设置…"
-                            })
-                            .clicked()
-                        {
-                            action = ChipAct::Click;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if let Some(target) = field_placement_menu(ui, Some(zone)) {
-                            *placement = Some((payload(), target, None));
-                        }
-                        if count > 1 {
-                            ui.separator();
-                            for (title, at, enabled) in [
-                                ("上移", index.saturating_sub(1), index > 0),
-                                ("下移", index + 2, index + 1 < count),
-                                ("移至开头", 0, index > 0),
-                                ("移至末尾", count, index + 1 < count),
-                            ] {
-                                if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
-                                    *placement = Some((payload(), zone, Some(at)));
-                                    ui.close_menu();
-                                }
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("移除字段").clicked() {
-                            action = ChipAct::Remove;
-                            ui.close_menu();
-                        }
+                        draw_zone_chip_menu(ui, &mut action, placement, payload, (zone, index, count));
                     });
                 });
             });
         });
     ui.add_space(3.0);
     (action, frame.response.rect.center().y)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_values_virtual_chip(
+    ui: &mut egui::Ui,
+    text: &str,
+    drag: &mut Option<PivotDragPayload>,
+    zone: PivotZone,
+    visual_index: usize,
+    visual_count: usize,
+    placement: &mut Option<Placement>,
+) -> f32 {
+    let pal = theme::palette();
+    let payload = || PivotDragPayload {
+        source: PivotDragSource::ValuesVirtual,
+        col: u32::MAX,
+        label: text.to_owned(),
+    };
+    let draw_menu = |ui: &mut egui::Ui, placement: &mut Option<Placement>| {
+        let other = if zone == PivotZone::Row {
+            (PivotZone::Col, "列")
+        } else {
+            (PivotZone::Row, "行")
+        };
+        if ui.button(format!("移动到「{}」", other.1)).clicked() {
+            *placement = Some((payload(), other.0, None));
+            ui.close_menu();
+        }
+        if visual_count > 1 {
+            ui.separator();
+            for (title, at, enabled) in [
+                ("上移", visual_index.saturating_sub(1), visual_index > 0),
+                ("下移", visual_index + 2, visual_index + 1 < visual_count),
+                ("移至开头", 0, visual_index > 0),
+                ("移至末尾", visual_count, visual_index + 1 < visual_count),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+                    *placement = Some((payload(), zone, Some(at)));
+                    ui.close_menu();
+                }
+            }
+        }
+    };
+    let frame = egui::Frame::NONE
+        .fill(pal.accent_tint)
+        .stroke(egui::Stroke::new(1.0, pal.accent))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(24.0));
+            let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let menu_id = ui.make_persistent_id(("pivot_val_virtual_menu", zone as u8, visual_index));
+                let drop_btn = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("▾").size(10.5).color(pal.accent))
+                            .frame(false),
+                    )
+                    .on_hover_text("移动 Σ 值位置（行 / 列 / 排序）");
+                if drop_btn.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(menu_id));
+                }
+                egui::popup_below_widget(
+                    ui,
+                    menu_id,
+                    &drop_btn,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        ui.set_min_width(136.0);
+                        draw_menu(ui, placement);
+                    },
+                );
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let label = ui.add_sized(
+                        [ui.available_width(), ui.spacing().interact_size.y],
+                        egui::Label::new(
+                            egui::RichText::new(text)
+                                .size(11.0)
+                                .strong()
+                                .color(pal.accent),
+                        )
+                        .truncate()
+                        .selectable(false)
+                        .sense(egui::Sense::click_and_drag()),
+                    );
+                    if label.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if label.drag_started() {
+                        *drag = Some(payload());
+                    }
+                    label.context_menu(|ui| {
+                        draw_menu(ui, placement);
+                    });
+                });
+            });
+        });
+    ui.add_space(3.0);
+    frame.response.rect.center().y
 }
 
 pub(super) fn remap_value_indices(
@@ -435,6 +569,37 @@ pub(super) fn apply_field_drop(
     source: &Sheet,
     styles: &StyleTable,
 ) -> bool {
+    if payload.source == PivotDragSource::ValuesVirtual {
+        let target_axis = match target {
+            PivotZone::Row => sheetcore::pivot_engine::ValuesAxis::Row,
+            PivotZone::Col => sheetcore::pivot_engine::ValuesAxis::Col,
+            _ => return false,
+        };
+        let axis_len = if target_axis == sheetcore::pivot_engine::ValuesAxis::Row {
+            model.spec.rows.len()
+        } else {
+            model.spec.cols.len()
+        };
+        let same_axis = model.options.values_axis == target_axis;
+        let old_pos = model.options.values_pos.unwrap_or(axis_len).min(axis_len);
+        let new_pos = if let Some(boundary) = insert_at {
+            if same_axis {
+                boundary.saturating_sub(usize::from(boundary > old_pos)).min(axis_len)
+            } else {
+                boundary.min(axis_len)
+            }
+        } else {
+            axis_len
+        };
+        if same_axis && new_pos == old_pos {
+            return false;
+        }
+        model.options.values_axis = target_axis;
+        model.options.values_pos = Some(new_pos);
+        PivotZone::Row.invalidate_collapsed_paths(model, 0);
+        PivotZone::Col.invalidate_collapsed_paths(model, 0);
+        return true;
+    }
     let col = payload.col;
     let origin = match payload.source {
         PivotDragSource::Zone(zone, i) if zone.col_at(model, i) == Some(col) => Some((zone, i)),

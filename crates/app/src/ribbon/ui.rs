@@ -94,11 +94,12 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let app = &mut *guard.app;
     let mut tabs: Vec<_> = ribbon.tabs.iter().enumerate().skip(1).collect();
     let pivot = app.active_pivot().is_some();
+    let ext_pivot = !pivot && app.external_pivot_at(app.sel).is_some();
     for (id, index, present) in [
         ("TabSetTableTools", 100, app.table_at_sel().is_some()),
         ("TabSetChartTools", 101, app.chart_at_sel().is_some()),
         ("TabSetSparklineTools", 102, app.spark_at_sel().is_some()),
-        ("TabSetPivotAnalyze", 103, pivot),
+        ("TabSetPivotAnalyze", 103, pivot || ext_pivot),
         ("TabSetPivotDesign", 104, pivot),
     ] {
         if present {
@@ -116,6 +117,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let active_width = tabs.iter().position(|(i, _)| *i == app.ribbon_tab).map_or(0.0, |i| layouts[i].1);
     let mut remaining = available - 28.0 - active_width;
     let mut hidden = Vec::new();
+    let mut pivot_ctx_rect: Option<Rect> = None;
     for ((i, tab), layout) in tabs.into_iter().zip(layouts) {
         let (_, width) = &layout;
         let active = i == app.ribbon_tab;
@@ -126,7 +128,13 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         if !active {
             remaining -= width;
         }
-        let resp = ui.push_id(i, |ui| ui_kit::tab_ex(ui, layout, active, false)).inner;
+        let resp = ui.push_id(i, |ui| ui_kit::tab_ex(ui, layout, active, !active && i >= 100)).inner;
+        if i == 103 || i == 104 {
+            pivot_ctx_rect = Some(match pivot_ctx_rect {
+                Some(r) => r.union(resp.rect),
+                None => resp.rect,
+            });
+        }
         ui_kit::a11y_role(&resp, &tab.label, egui::accesskit::Role::Tab, Some(active));
         ui_kit::tab_focus_ring(ui, &resp, resp.rect.shrink2(Vec2::new(2.0, 3.0)), 5.0, active);
         if app.keytips && app.keytip_tab.is_none() {
@@ -146,6 +154,29 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
                 false
             };
             select_tab(app, i, collapse);
+        }
+    }
+    // WPS 风格上下文分组顶栏条：「透视表分析 + 透视表设计」共用上方强调顶条与角标
+    if let Some(cr) = pivot_ctx_rect {
+        let pal = crate::theme::palette();
+        let bar = Rect::from_min_max(
+            egui::pos2(cr.left() + 2.0, cr.top()),
+            egui::pos2(cr.right() - 2.0, cr.top() + 2.5),
+        );
+        ui.painter().rect_filled(bar, 1.0, pal.accent);
+        if cr.width() >= 120.0 {
+            let tag_rect = Rect::from_center_size(
+                egui::pos2(cr.center().x, cr.top() + 1.5),
+                Vec2::new(78.0, 11.0),
+            );
+            ui.painter().rect_filled(tag_rect, 2.0, pal.accent);
+            ui.painter().text(
+                tag_rect.center(),
+                Align2::CENTER_CENTER,
+                "数据透视表工具",
+                FontId::proportional(8.5),
+                pal.on_accent(),
+            );
         }
     }
     let menu_id = ui.make_persistent_id("tab_overflow");
@@ -242,7 +273,9 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         if app.ribbon_tab == 102 && app.spark_at_sel().is_none() {
             app.ribbon_tab = 1;
         }
-        if (app.ribbon_tab == 103 || app.ribbon_tab == 104) && app.active_pivot().is_none() {
+        if (app.ribbon_tab == 103 && app.active_pivot().is_none() && app.external_pivot_at(app.sel).is_none())
+            || (app.ribbon_tab == 104 && app.active_pivot().is_none())
+        {
             app.ribbon_tab = 1;
         }
     }
@@ -412,21 +445,165 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
 
 fn group(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Group, dbg: bool) {
     let before = if dbg { ui.min_rect() } else { Rect::NOTHING };
-    match &g.launcher {
-        Some(l) => {
-            let hit = ui_kit::group_l(ui, &g.label, &g.id, |ui| nodes_auto(app, ui, rc, &g.children));
-            if hit {
-                let action = l.action().to_string();
-                app.ribbon_action(&action, ui.ctx());
+    if g.id == "GroupPivotStyles" {
+        ui_kit::group(ui, &g.label, |ui| draw_pivot_style_gallery_group(app, ui));
+    } else {
+        match &g.launcher {
+            Some(l) => {
+                let hit = ui_kit::group_l(ui, &g.label, &g.id, |ui| nodes_auto(app, ui, rc, &g.children));
+                if hit {
+                    let action = l.action().to_string();
+                    app.ribbon_action(&action, ui.ctx());
+                }
             }
-        }
-        None => {
-            ui_kit::group(ui, &g.label, |ui| nodes_auto(app, ui, rc, &g.children));
+            None => {
+                ui_kit::group(ui, &g.label, |ui| nodes_auto(app, ui, rc, &g.children));
+            }
         }
     }
     if dbg {
         let after = ui.min_rect();
         eprintln!("[group] {:22} h={:.0}", g.label, after.height() - before.height());
+    }
+}
+
+/// 绘制 WPS 风格 21 套 OOXML 透视表样式可视化缩略图画廊（内置 7 格预览 + `▾` 展开 浅色/中等深浅/深色 + 清除样式）
+fn draw_pivot_style_swatch(
+    ui: &mut egui::Ui,
+    ooxml_name: &str,
+    label: &str,
+    active: bool,
+    size: Vec2,
+) -> egui::Response {
+    use sheetcore::pivot_engine::{PivotStyleTheme, pivot_style_palette};
+    let pal = crate::theme::palette();
+    let p = pivot_style_palette(Some(ooxml_name), PivotStyleTheme::Blue);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter();
+    let bg = Color32::WHITE;
+    let hdr = Color32::from_rgb(p.header_bg[0], p.header_bg[1], p.header_bg[2]);
+    let band = Color32::from_rgb(p.banded_bg[0], p.banded_bg[1], p.banded_bg[2]);
+    let tot = Color32::from_rgb(p.grand_bg[0], p.grand_bg[1], p.grand_bg[2]);
+    let brd = Color32::from_rgb(p.border[0], p.border[1], p.border[2]);
+
+    painter.rect_filled(rect, 3.0, bg);
+    let inner = rect.shrink(3.0);
+    let row_h = inner.height() / 4.0;
+    // 标题行
+    painter.rect_filled(
+        Rect::from_min_max(inner.min, egui::pos2(inner.right(), inner.top() + row_h)),
+        1.0,
+        hdr,
+    );
+    // 镶边行
+    painter.rect_filled(
+        Rect::from_min_max(
+            egui::pos2(inner.left(), inner.top() + row_h * 2.0),
+            egui::pos2(inner.right(), inner.top() + row_h * 3.0),
+        ),
+        0.0,
+        band,
+    );
+    // 总计行
+    painter.rect_filled(
+        Rect::from_min_max(
+            egui::pos2(inner.left(), inner.top() + row_h * 3.0),
+            inner.max,
+        ),
+        1.0,
+        tot,
+    );
+    // 网格细线
+    painter.rect_stroke(inner, 1.0, egui::Stroke::new(0.7_f32, brd), egui::StrokeKind::Inside);
+    // 选中或悬停外框
+    let stroke = if active {
+        egui::Stroke::new(2.0_f32, pal.accent)
+    } else if resp.hovered() {
+        egui::Stroke::new(1.5_f32, pal.accent)
+    } else {
+        egui::Stroke::new(1.0_f32, pal.card_border)
+    };
+    painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+    resp.on_hover_text(format!("{label} ({ooxml_name})"))
+}
+
+fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
+    use sheetcore::pivot_engine::PIVOT_STYLE_GALLERY;
+    let cur_name = app
+        .active_pivot()
+        .and_then(|p| p.options.style_name.clone())
+        .unwrap_or_else(|| {
+            app.active_pivot()
+                .map(|p| p.options.style_theme.ooxml_name().to_string())
+                .unwrap_or_default()
+        });
+    let mut picked: Option<String> = None;
+    let mut clear_style = false;
+    let pal = crate::theme::palette();
+
+    // 精选 7 套代表性样式内联展示（覆盖浅色 / 中等深浅 / 深色），右侧 `▾` 展开全部 21 套
+    const INLINE_NAMES: [&str; 7] = [
+        "PivotStyleLight16",
+        "PivotStyleLight17",
+        "PivotStyleMedium9",
+        "PivotStyleMedium10",
+        "PivotStyleMedium14",
+        "PivotStyleDark2",
+        "PivotStyleDark7",
+    ];
+    let swatch_sz = Vec2::new(40.0, 32.0);
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        egui::Frame::NONE
+            .fill(pal.page_bg)
+            .stroke(egui::Stroke::new(1.0, pal.card_border))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(5, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for &name in &INLINE_NAMES {
+                        if let Some(preset) = PIVOT_STYLE_GALLERY.iter().find(|p| p.ooxml_name == name) {
+                            let active = cur_name.eq_ignore_ascii_case(preset.ooxml_name);
+                            if draw_pivot_style_swatch(ui, preset.ooxml_name, preset.label, active, swatch_sz).clicked() {
+                                picked = Some(preset.ooxml_name.to_string());
+                            }
+                        }
+                    }
+                });
+            });
+
+        ui.menu_button("▾", |ui| {
+            ui.set_min_width(350.0);
+            for &(cat_id, cat_title) in &[(0u8, "浅色（Light）"), (1u8, "中等深浅（Medium）"), (2u8, "深色（Dark）")] {
+                ui.label(egui::RichText::new(cat_title).strong().size(11.5).color(pal.text_weak));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    for preset in PIVOT_STYLE_GALLERY.iter().filter(|p| p.group == cat_id) {
+                        let active = cur_name.eq_ignore_ascii_case(preset.ooxml_name);
+                        if draw_pivot_style_swatch(ui, preset.ooxml_name, preset.label, active, Vec2::new(44.0, 34.0)).clicked() {
+                            picked = Some(preset.ooxml_name.to_string());
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            ui.separator();
+            if ui.button("清除样式（无底纹极简线）").clicked() {
+                clear_style = true;
+                ui.close_menu();
+            }
+        })
+        .response
+        .on_hover_text("展开全部 21 套数据透视表内置样式（浅色 / 中等深浅 / 深色）");
+    });
+
+    if let Some(name) = picked {
+        app.ribbon_action(&format!("PivotApplyStyle:{name}"), ui.ctx());
+    } else if clear_style {
+        app.ribbon_action("PivotClearStyle", ui.ctx());
     }
 }
 

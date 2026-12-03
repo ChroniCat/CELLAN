@@ -54,6 +54,7 @@ pub(crate) struct ChartCreateWizard {
     pub show_growth_badge: bool,
     pub show_summary_bar: bool,
     pub gallery_cat: usize,
+    pub pivot_source: String,
     pub preview_chart: Chart,
 }
 
@@ -343,13 +344,23 @@ impl SheetApp {
 
     /// 打开「智能新建图表向导」：单格自动扩选当前数据区，支持未保存的空白工作簿！
     pub(crate) fn open_chart_create_wizard(&mut self, preset_kind: Option<ChartKind>) {
-        let mut rect = self.sel_rect();
-        if rect.0 == rect.2 && rect.1 == rect.3 {
-            let expanded = Self::current_region_fast(self.wb.sheet(self.sheet_idx), rect.0, rect.1);
-            if expanded.2 > expanded.0 || expanded.3 > expanded.1 {
-                rect = expanded;
+        // WPS 对齐：若当前光标落在已构建的数据透视表内，插入图表自动绑定为联动数据透视图
+        let pivot_binding = self
+            .active_pivot()
+            .cloned()
+            .and_then(|p| self.pivot_chart_rect_and_source(&p));
+        let (mut rect, pivot_source) = if let Some((pr, ps)) = pivot_binding {
+            (pr, ps)
+        } else {
+            let mut r = self.sel_rect();
+            if r.0 == r.2 && r.1 == r.3 {
+                let expanded = Self::current_region_fast(self.wb.sheet(self.sheet_idx), r.0, r.1);
+                if expanded.2 > expanded.0 || expanded.3 > expanded.1 {
+                    r = expanded;
+                }
             }
-        }
+            (r, String::new())
+        };
         if rect.2 <= rect.0 && rect.3 <= rect.1 {
             self.status = "请先选中包含数据的区域（或点击数据表内任意单元格）再插入图表".into();
             return;
@@ -377,6 +388,7 @@ impl SheetApp {
             self.wb.date_system,
         );
         preview.style.theme = ChartThemeId::CellanModern;
+        preview.pivot_source = pivot_source.clone();
         let source_text = sheetcore::table::a1(rect);
         let gallery_cat = find_category_index(chosen_kind);
         self.chart_studio.wizard = Some(ChartCreateWizard {
@@ -395,6 +407,7 @@ impl SheetApp {
             show_growth_badge: false,
             show_summary_bar: false,
             gallery_cat,
+            pivot_source,
             preview_chart: preview,
         });
     }
@@ -418,6 +431,7 @@ impl SheetApp {
         ch.analytics.highlight_extrema = w.highlight_extrema;
         ch.analytics.show_growth_badge = w.show_growth_badge;
         ch.analytics.show_summary_bar = w.show_summary_bar;
+        ch.pivot_source = w.pivot_source.clone();
         w.preview_chart = ch;
     }
 

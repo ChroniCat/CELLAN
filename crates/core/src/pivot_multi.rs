@@ -31,6 +31,8 @@ pub enum ShowAs {
     PercentOfParentRow,
     /// 占父列汇总百分比
     PercentOfParentCol,
+    /// 占父级汇总百分比（自定义基准字段）
+    PercentOfParent,
     /// 按行累计汇总
     RunningTotal,
     /// 按行占累计汇总百分比
@@ -56,6 +58,7 @@ impl ShowAs {
         ShowAs::PercentOfColumn,
         ShowAs::PercentOfParentRow,
         ShowAs::PercentOfParentCol,
+        ShowAs::PercentOfParent,
         ShowAs::RunningTotal,
         ShowAs::PercentRunningTotal,
         ShowAs::RankDesc,
@@ -75,6 +78,7 @@ impl ShowAs {
             ShowAs::PercentOfTotal => Some("percentOfTotal"),
             ShowAs::PercentOfParentRow => Some("percentOfParentRow"),
             ShowAs::PercentOfParentCol => Some("percentOfParentCol"),
+            ShowAs::PercentOfParent => Some("percentOfParent"),
             ShowAs::RunningTotal => Some("runTotal"),
             ShowAs::PercentRunningTotal => Some("percentOfRunningTotal"),
             ShowAs::RankDesc => Some("rankDescending"),
@@ -93,6 +97,7 @@ impl ShowAs {
             Some("percentOfTotal") => ShowAs::PercentOfTotal,
             Some("percentOfParentRow") => ShowAs::PercentOfParentRow,
             Some("percentOfParentCol") => ShowAs::PercentOfParentCol,
+            Some("percentOfParent") => ShowAs::PercentOfParent,
             Some("runTotal") => ShowAs::RunningTotal,
             Some("percentOfRunningTotal") => ShowAs::PercentRunningTotal,
             Some("rankDescending") => ShowAs::RankDesc,
@@ -114,6 +119,7 @@ impl ShowAs {
                 | ShowAs::PercentOfTotal
                 | ShowAs::PercentOfParentRow
                 | ShowAs::PercentOfParentCol
+                | ShowAs::PercentOfParent
                 | ShowAs::PercentRunningTotal
                 | ShowAs::PercentDifferencePrev
                 | ShowAs::PercentOfItem
@@ -129,6 +135,7 @@ impl ShowAs {
             ShowAs::PercentOfTotal => "占总计%",
             ShowAs::PercentOfParentRow => "占父行汇总%",
             ShowAs::PercentOfParentCol => "占父列汇总%",
+            ShowAs::PercentOfParent => "占父级汇总%",
             ShowAs::RunningTotal => "累计汇总",
             ShowAs::PercentRunningTotal => "占累计汇总%",
             ShowAs::RankDesc => "降序排名",
@@ -303,6 +310,257 @@ pub fn append_calc_item_expr(
             };
         }
         line[c] = Value::Number(acc);
+    }
+    let at = grid.grand_total_row.unwrap_or(grid.rows.len());
+    grid.rows.insert(at, line);
+    if let Some(g) = grid.grand_total_row.as_mut() {
+        *g += 1;
+    }
+    Some(at)
+}
+
+#[derive(Clone, Debug)]
+enum CalcItemAst {
+    Num(f64),
+    Item(usize),
+    Neg(Box<CalcItemAst>),
+    Bin(ItemOp, Box<CalcItemAst>, Box<CalcItemAst>),
+}
+
+/// 解析并求值完整计算项公式（支持括号、正负号、数字常量、带单引号项名及 `+ - * /` 优先级）。
+///
+/// 项查找优先匹配一级分类汇总行（`"<项> 汇总"`），找不到则返回 `None`。
+/// 除零输出 `#DIV/0!` 错误值（对齐 Excel / WPS）。
+pub fn append_calc_item_formula(
+    grid: &mut PivotGrid,
+    name: &str,
+    expr: &str,
+) -> Option<usize> {
+    let rd = grid.row_depth.max(1);
+    let expr = expr.trim().trim_start_matches('=').trim();
+    if name.trim().is_empty() || expr.is_empty() {
+        return None;
+    }
+    let find = |item: &str| -> Option<usize> {
+        let item = item.trim();
+        let sub_label = format!("{item} 汇总");
+        let is_live = |r: usize| Some(r) != grid.grand_total_row;
+        if let Some(r) = grid.rows.iter().enumerate().position(|(r, row)| {
+            is_live(r) && row.first().is_some_and(|v| v.display() == sub_label)
+        }) {
+            return Some(r);
+        }
+        grid.rows.iter().enumerate().position(|(r, row)| {
+            is_live(r) && row.first().is_some_and(|v| v.display() == item)
+        })
+    };
+
+    #[derive(Clone, Debug)]
+    enum Tok {
+        LParen,
+        RParen,
+        Op(ItemOp),
+        Num(f64),
+        Ident(String),
+    }
+
+    let mut toks = Vec::new();
+    let chars: Vec<char> = expr.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                toks.push(Tok::LParen);
+                i += 1;
+            }
+            ')' => {
+                toks.push(Tok::RParen);
+                i += 1;
+            }
+            '+' => {
+                toks.push(Tok::Op(ItemOp::Add));
+                i += 1;
+            }
+            '-' => {
+                toks.push(Tok::Op(ItemOp::Sub));
+                i += 1;
+            }
+            '*' => {
+                toks.push(Tok::Op(ItemOp::Mul));
+                i += 1;
+            }
+            '/' => {
+                toks.push(Tok::Op(ItemOp::Div));
+                i += 1;
+            }
+            '\'' | '[' => {
+                let end_ch = if ch == '\'' { '\'' } else { ']' };
+                i += 1;
+                let mut buf = String::new();
+                while i < chars.len() {
+                    if chars[i] == end_ch {
+                        if ch == '\'' && i + 1 < chars.len() && chars[i + 1] == '\'' {
+                            buf.push('\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    buf.push(chars[i]);
+                    i += 1;
+                }
+                toks.push(Tok::Ident(buf));
+            }
+            _ => {
+                let start = i;
+                while i < chars.len() && !matches!(chars[i], '+' | '-' | '*' | '/' | '(' | ')') {
+                    i += 1;
+                }
+                let raw: String = chars[start..i].iter().collect();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if find(trimmed).is_some() {
+                    toks.push(Tok::Ident(trimmed.to_owned()));
+                } else if let Ok(n) = trimmed.parse::<f64>()
+                    && n.is_finite()
+                {
+                    toks.push(Tok::Num(n));
+                } else if let Some(stripped) = trimmed.strip_suffix('%')
+                    && let Ok(n) = stripped.trim().parse::<f64>()
+                    && n.is_finite()
+                {
+                    toks.push(Tok::Num(n / 100.0));
+                } else {
+                    toks.push(Tok::Ident(trimmed.to_owned()));
+                }
+            }
+        }
+    }
+    if toks.is_empty() {
+        return None;
+    }
+
+    fn parse_add(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+        let mut lhs = parse_mul(toks, pos, find)?;
+        while let Some(Tok::Op(op @ (ItemOp::Add | ItemOp::Sub))) = toks.get(*pos) {
+            *pos += 1;
+            let rhs = parse_mul(toks, pos, find)?;
+            lhs = CalcItemAst::Bin(*op, Box::new(lhs), Box::new(rhs));
+        }
+        Some(lhs)
+    }
+    fn parse_mul(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+        let mut lhs = parse_unary(toks, pos, find)?;
+        while let Some(Tok::Op(op @ (ItemOp::Mul | ItemOp::Div))) = toks.get(*pos) {
+            *pos += 1;
+            let rhs = parse_unary(toks, pos, find)?;
+            lhs = CalcItemAst::Bin(*op, Box::new(lhs), Box::new(rhs));
+        }
+        Some(lhs)
+    }
+    fn parse_unary(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+        match toks.get(*pos) {
+            Some(Tok::Op(ItemOp::Add)) => {
+                *pos += 1;
+                parse_unary(toks, pos, find)
+            }
+            Some(Tok::Op(ItemOp::Sub)) => {
+                *pos += 1;
+                Some(CalcItemAst::Neg(Box::new(parse_unary(toks, pos, find)?)))
+            }
+            _ => parse_atom(toks, pos, find),
+        }
+    }
+    fn parse_atom(toks: &[Tok], pos: &mut usize, find: &impl Fn(&str) -> Option<usize>) -> Option<CalcItemAst> {
+        match toks.get(*pos)? {
+            Tok::LParen => {
+                *pos += 1;
+                let inner = parse_add(toks, pos, find)?;
+                if !matches!(toks.get(*pos), Some(Tok::RParen)) {
+                    return None;
+                }
+                *pos += 1;
+                Some(inner)
+            }
+            Tok::Num(n) => {
+                *pos += 1;
+                Some(CalcItemAst::Num(*n))
+            }
+            Tok::Ident(s) => {
+                *pos += 1;
+                Some(CalcItemAst::Item(find(s)?))
+            }
+            _ => None,
+        }
+    }
+
+    let mut pos = 0;
+    let ast = parse_add(&toks, &mut pos, &find)?;
+    if pos != toks.len() {
+        return None;
+    }
+
+    fn eval_ast(
+        ast: &CalcItemAst,
+        rows: &[Vec<Value>],
+        col: usize,
+        saw_item_num: &mut bool,
+    ) -> Result<f64, crate::formula::ErrKind> {
+        match ast {
+            CalcItemAst::Num(n) => Ok(*n),
+            CalcItemAst::Item(r) => match rows[*r].get(col) {
+                Some(Value::Number(n)) if n.is_finite() => {
+                    *saw_item_num = true;
+                    Ok(*n)
+                }
+                Some(Value::Error(e)) => {
+                    *saw_item_num = true;
+                    Err(*e)
+                }
+                _ => Ok(0.0),
+            },
+            CalcItemAst::Neg(inner) => Ok(-eval_ast(inner, rows, col, saw_item_num)?),
+            CalcItemAst::Bin(op, a, b) => {
+                let x = eval_ast(a, rows, col, saw_item_num)?;
+                let y = eval_ast(b, rows, col, saw_item_num)?;
+                match op {
+                    ItemOp::Add => Ok(x + y),
+                    ItemOp::Sub => Ok(x - y),
+                    ItemOp::Mul => Ok(x * y),
+                    ItemOp::Div => {
+                        if y == 0.0 {
+                            Err(crate::formula::ErrKind::Div0)
+                        } else {
+                            Ok(x / y)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let width = grid.rows.first().map(|r| r.len()).unwrap_or(0);
+    let mut line = vec![Value::Empty; width];
+    if !line.is_empty() {
+        line[0] = Value::Text(name.trim().into());
+    }
+    let has_item_ref = matches!(ast, CalcItemAst::Item(_))
+        || toks.iter().any(|t| matches!(t, Tok::Ident(_)));
+    for c in rd..width {
+        let mut saw_item_num = !has_item_ref;
+        match eval_ast(&ast, &grid.rows, c, &mut saw_item_num) {
+            Ok(v) if saw_item_num && v.is_finite() => line[c] = Value::Number(v),
+            Err(e) if saw_item_num => line[c] = Value::Error(e),
+            _ => {}
+        }
     }
     let at = grid.grand_total_row.unwrap_or(grid.rows.len());
     grid.rows.insert(at, line);

@@ -502,7 +502,7 @@ fn axis_permute_updates_charts_sparklines_pivots_names_sources_and_sheet_metadat
         pos: [0.0, 0.0],
         width: 100.0,
         columns: 1,
-        native_name: String::new(), cache_name: String::new(), timeline: false, display_sheet: None,
+        ..Default::default()
     });
     wb.pivots.push(p_intact);
 

@@ -240,6 +240,25 @@ fn paginate_axis(
     out
 }
 
+/// 结合工作表上开启了「打印标题（field_print_titles）」的数据透视表，返回有效打印页面配置。
+pub fn effective_page_setup(wb: &Workbook, sheet_idx: usize) -> PageSetup {
+    let mut setup = wb.sheet(sheet_idx).page.clone();
+    if setup.title_rows.is_none()
+        && let Some(p) = wb
+            .pivots
+            .iter()
+            .find(|p| p.target_sheet == sheet_idx && p.options.field_print_titles)
+    {
+        let start = p.anchor.0.saturating_add(p.last_meta.page_filter_rows);
+        let h_rows = p.last_meta.header_rows.max(1);
+        let end = start.saturating_add(h_rows - 1).min(p.rect.2);
+        if start <= end {
+            setup.title_rows = Some((start, end));
+        }
+    }
+    setup
+}
+
 /// 分页：按列宽/行高累加，超出可打印区就换页。
 ///
 /// 完整支持：fitToWidth=0(自动)/fitToHeight=0(自动)、行列号表头占位、
@@ -3804,7 +3823,8 @@ pub fn export_pdf_sheet_with_pack(
     let Some(sheet) = wb.sheets.get(sheet_idx) else {
         anyhow::bail!("没有第 {sheet_idx} 张表");
     };
-    let layout = paginate(sheet, &sheet.page);
+    let eff_setup = effective_page_setup(wb, sheet_idx);
+    let layout = paginate(sheet, &eff_setup);
     let total = layout.pages.len();
     let indices: Vec<usize> = match page_indices {
         Some(list) => list.iter().copied().filter(|&i| i < total).collect(),
@@ -3878,7 +3898,8 @@ pub fn export_workbook_pdf_with_pack(
         if sheet.hidden {
             continue;
         }
-        let layout = paginate(sheet, &sheet.page);
+        let eff_setup = effective_page_setup(wb, si);
+        let layout = paginate(sheet, &eff_setup);
         let first_pdf_page = exported;
         doc.add_bookmark(&sheet.name, first_pdf_page);
         let mut state = PageState::new(wb, si);

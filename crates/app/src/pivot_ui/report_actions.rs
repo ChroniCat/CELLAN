@@ -73,10 +73,19 @@ impl SheetApp {
             p.options.collapsed_cols.clear();
             p.options.calc_fields.clear();
             p.options.calc_items.clear();
+            p.options.solve_order.clear();
+            p.options.slicer_filters.clear();
+            for s in &mut p.options.slicers {
+                s.timeline_range = None;
+            }
             p.ensure_ext_synced();
         } else {
             for field in &mut p.spec.filters {
                 field.keep.clear();
+            }
+            p.options.slicer_filters.clear();
+            for s in &mut p.options.slicers {
+                s.timeline_range = None;
             }
             for ext in p.options.row_ext.iter_mut().chain(&mut p.options.col_ext) {
                 ext.hidden_items.clear();

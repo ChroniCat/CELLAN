@@ -54,6 +54,8 @@ pub struct UiPrefs {
     pub smooth_scroll: bool,
     /// 列记忆式键入自动补全开关（默认开启）。
     pub autocomplete: bool,
+    /// 在公式中点选透视表数值格时自动生成 GETPIVOTDATA（默认开启，对齐 WPS/Excel）。
+    pub generate_getpivotdata: bool,
     /// 最近一次自动探测成功的图形后端（`wgpu` / `glow`；空表示尚未探测或已重置）
     pub gpu_backend: String,
     /// 与 `gpu_backend` 绑定的轻量环境特征（OS-架构 | 主机名 | console/rdp 会话类型）
@@ -82,6 +84,7 @@ impl Default for UiPrefs {
             update_snoozed_until: 0,
             smooth_scroll: true,
             autocomplete: true,
+            generate_getpivotdata: true,
             gpu_backend: String::new(),
             gpu_backend_env: String::new(),
         }
@@ -350,6 +353,7 @@ impl UiPrefs {
                 }
                 "smooth_scroll" => me.smooth_scroll = v == "1",
                 "autocomplete" => me.autocomplete = v == "1",
+                "generate_getpivotdata" => me.generate_getpivotdata = v == "1",
                 "gpu_backend" => {
                     me.gpu_backend = normalize_gpu_backend(v).unwrap_or("").to_string();
                 }
@@ -399,6 +403,7 @@ impl UiPrefs {
             sanitize_ini_value(&self.gpu_backend_env),
         );
         text.push_str(if self.local_history { "local_history=1\n" } else { "local_history=0\n" });
+        text.push_str(if self.generate_getpivotdata { "generate_getpivotdata=1\n" } else { "generate_getpivotdata=0\n" });
         let _ = std::fs::write(p, text);
     }
 

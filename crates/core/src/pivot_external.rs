@@ -58,6 +58,25 @@ impl ExternalPivot {
             && (self.rect.0..=self.rect.2).contains(&row)
             && (self.rect.1..=self.rect.3).contains(&col)
     }
+
+    #[doc(hidden)]
+    pub fn stub_for_test(sheet_id: u64, name: String, part: String, rect: (u32, u32, u32, u32)) -> Self {
+        Self {
+            sheet_id,
+            lookup: Arc::new(lookup::Layout::default()),
+            controls: Vec::new(),
+            name,
+            part,
+            original_rect: rect,
+            rect,
+            cache: Arc::new(ExternalCache {
+                dimensions: Vec::new(),
+                connection_name: String::new(),
+                kind: SourceKind::WorkbookModel,
+                fields: Vec::new(),
+            }),
+        }
+    }
 }
 
 pub(super) fn connections(xml: &[u8]) -> HashMap<u32, (String, SourceKind)> {

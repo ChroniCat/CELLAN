@@ -35,8 +35,8 @@ impl Operation {
     }
 }
 
-#[derive(Default)]
 pub(super) struct DesktopState {
+    pub(super) open: bool,
     op: Operation,
     field: String,
     orientation: i32,
@@ -47,6 +47,24 @@ pub(super) struct DesktopState {
     members: Vec<String>,
     start: String,
     end: String,
+}
+
+impl Default for DesktopState {
+    fn default() -> Self {
+        Self {
+            open: true,
+            op: Operation::default(),
+            field: String::new(),
+            orientation: 0,
+            table: None,
+            pending: None,
+            preview: None,
+            control: String::new(),
+            members: Vec::new(),
+            start: String::new(),
+            end: String::new(),
+        }
+    }
 }
 
 struct DesktopResult {
@@ -66,8 +84,49 @@ impl SheetApp {
     }
 
     pub(super) fn external_pivot_command(&mut self, action: &str) -> bool {
-        if self.external_pivot_at(self.sel).is_none() {
+        let Some(ext) = self.external_pivot_at(self.sel).cloned() else {
             return false;
+        };
+        if action == "PivotFieldList" {
+            self.select_external_pivot();
+            self.pivot_ui.desktop.open = !self.pivot_ui.desktop.open;
+            if self.pivot_ui.desktop.open {
+                self.pivot_ui.desktop.op = Operation::Layout;
+            }
+            return true;
+        }
+        if action == "PivotDelete" {
+            if self.edit_blocked() {
+                return true;
+            }
+            if let Err(reason) = self.check_pivot_write(self.sheet_idx, ext.rect) {
+                self.status = reason;
+                return true;
+            }
+            let (r1, c1, r2, c2) = ext.rect;
+            let si = self.sheet_idx;
+            {
+                let sh = self.wb.sheet_mut(si);
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        sh.remove(r, c);
+                        sh.set_style(r, c, 0);
+                    }
+                }
+                sh.unmerge_range(r1, c1, r2, c2);
+            }
+            self.wb
+                .external_pivots
+                .retain(|p| !(p.sheet_id == ext.sheet_id && p.part == ext.part));
+            if !ext.part.is_empty() && !self.wb.pivots_removed_parts.contains(&ext.part) {
+                self.wb.pivots_removed_parts.push(ext.part.clone());
+            }
+            self.pivot_ui.desktop.table = None;
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.recalc_all_and_deps_adaptive();
+            self.status = format!("已删除外部数据透视表「{}」", ext.name);
+            return true;
         }
         let op = match action {
             "PivotRefresh" => Operation::Refresh,
@@ -75,10 +134,10 @@ impl SheetApp {
             "PivotInsertSlicer" => Operation::Slicer,
             "PivotTimeline" => Operation::Timeline,
             "PivotChart" => Operation::Chart,
-            "PivotFieldList" => Operation::Layout,
             _ => return false,
         };
         self.select_external_pivot();
+        self.pivot_ui.desktop.open = true;
         self.pivot_ui.desktop.op = op;
         true
     }
@@ -96,6 +155,7 @@ impl SheetApp {
                 .map(|f| f.name.clone())
                 .unwrap_or_default();
             let state = &mut self.pivot_ui.desktop;
+            state.open = true;
             state.table = Some(key);
             state.op = Operation::Refresh;
             state.orientation = 1;
@@ -130,6 +190,9 @@ impl SheetApp {
             }
         }
         self.select_external_pivot();
+        if !self.pivot_ui.desktop.open {
+            return false;
+        }
         let Some(p) = self.external_pivot_at(self.sel).cloned() else {
             return false;
         };
@@ -557,7 +620,18 @@ mod tests {
 }
 impl DesktopState {
     fn show(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) -> bool {
-        ui.heading("数据透视表字段");
+        ui.horizontal(|ui| {
+            ui.heading("数据透视表字段");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("×").frame(false))
+                    .on_hover_text("关闭字段列表")
+                    .clicked()
+                {
+                    self.open = false;
+                }
+            });
+        });
         ui.strong(&pivot.name);
         ui.label(match pivot.cache.kind {
             SourceKind::WorkbookModel => "工作簿数据模型",

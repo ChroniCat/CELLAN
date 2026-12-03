@@ -1,0 +1,807 @@
+//! WPS「字段、项目和集」计算套件（Batch 3D）：
+//! - 插入/修改/删除计算字段（支持 IF / IFERROR / ROUND / ABS / MAX / MIN 与嵌套计算字段公式）
+//! - 插入/修改/删除计算项（按轴字段浏览项目并点击「插入项」）
+//! - 求解次序（调整计算项求值优先级）
+//! - 列出公式（生成新工作表列出全部计算字段与计算项，支持 Undo）
+
+use super::{PivotTableModel, pivot_has_fields};
+use crate::{SheetApp, theme, ui_kit};
+use eframe::egui::{self, Color32, Stroke};
+use sheetcore::model::{Cell, Sheet, Value};
+use sheetcore::pivot_engine::{
+    is_valid_calc_formula_with_calcs, source_field_names,
+};
+use sheetcore::undo::PivotUndoEdit;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PivotCalcFieldDialog {
+    pub pivot_id: u64,
+    pub name: String,
+    pub formula: String,
+    pub selected_field_idx: usize,
+    pub error_msg: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PivotCalcItemDialog {
+    pub pivot_id: u64,
+    pub axis_field_idx: usize,
+    pub name: String,
+    pub formula: String,
+    pub selected_item_idx: usize,
+    pub error_msg: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PivotSolveOrderDialog {
+    pub pivot_id: u64,
+    /// 按当前求解次序排列的 `(item_name, expr)` 列表
+    pub entries: Vec<(String, String)>,
+    pub selected: usize,
+}
+
+impl SheetApp {
+    pub(crate) fn open_pivot_calc_field_dialog(&mut self, pid: u64) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
+        self.pivot_ui.calc_field_dialog = Some(PivotCalcFieldDialog {
+            pivot_id: pid,
+            name: format!("字段{next_n}"),
+            formula: "= 0".into(),
+            selected_field_idx: 0,
+            error_msg: None,
+        });
+    }
+
+    pub(crate) fn open_pivot_calc_item_dialog(&mut self, pid: u64) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        let next_n = self.wb.pivots[pidx].options.calc_items.len() + 1;
+        self.pivot_ui.calc_item_dialog = Some(PivotCalcItemDialog {
+            pivot_id: pid,
+            axis_field_idx: 0,
+            name: format!("公式{next_n}"),
+            formula: "= 0".into(),
+            selected_item_idx: 0,
+            error_msg: None,
+        });
+    }
+
+    pub(crate) fn open_pivot_solve_order_dialog(&mut self, pid: u64) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
+            return;
+        };
+        let p = &self.wb.pivots[pidx];
+        let mut ordered: Vec<(usize, (String, String))> =
+            p.options.calc_items.iter().cloned().enumerate().collect();
+        if !p.options.solve_order.is_empty() {
+            ordered.sort_by_key(|(di, (nm, _))| {
+                let ord = p
+                    .options
+                    .solve_order
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(nm))
+                    .map(|(_, o)| *o)
+                    .unwrap_or(i32::MAX);
+                (ord, *di)
+            });
+        }
+        let entries = ordered.into_iter().map(|(_, e)| e).collect();
+        self.pivot_ui.solve_order_dialog = Some(PivotSolveOrderDialog {
+            pivot_id: pid,
+            entries,
+            selected: 0,
+        });
+    }
+
+    /// WPS「列出公式」：新建工作表列出本透视表的全部计算字段和计算项（带格式与 Undo）
+    pub(crate) fn pivot_list_formulas(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        if let Some(reason) = self.sheet_structure_unavailable_reason() {
+            self.status = reason.into();
+            return;
+        }
+        let Some(pidx) = self.active_pivot_index() else {
+            self.status = "请先选中一个数据透视表".into();
+            return;
+        };
+        let model = self.wb.pivots[pidx].clone();
+        if model.options.calc_fields.is_empty() && model.options.calc_items.is_empty() {
+            self.status = "当前数据透视表尚未定义任何计算字段或计算项".into();
+            return;
+        }
+        let sh_name = self.next_unique_pivot_name("透视公式");
+        let pivots_before = self.wb.pivots.clone();
+        let removed_before = self.wb.pivots_removed_parts.clone();
+        let insert_idx = self.wb.sheets.len();
+        let mut sheet = Sheet::new(&sh_name);
+
+        let hdr_st = self.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            fill: Some([217, 229, 247]),
+            color: [23, 54, 93],
+            ..sheetcore::style::CellStyle::default_dark()
+        });
+        let sec_st = self.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..sheetcore::style::CellStyle::default_dark()
+        });
+
+        let mut r = 0u32;
+        sheet.set(r, 0, Cell { value: Value::text(format!("数据透视表公式清单：{}", model.name)), formula: None });
+        sheet.set_style(r, 0, sec_st);
+        r += 2;
+
+        // 计算字段区
+        sheet.set(r, 0, Cell { value: Value::text("计算字段"), formula: None });
+        sheet.set_style(r, 0, sec_st);
+        r += 1;
+        for (c, title) in ["求解次序", "字段", "公式"].into_iter().enumerate() {
+            sheet.set(r, c as u32, Cell { value: Value::text(title), formula: None });
+            sheet.set_style(r, c as u32, hdr_st);
+        }
+        r += 1;
+        for (idx, (name, formula)) in model.options.calc_fields.iter().enumerate() {
+            let f_txt = if formula.trim_start().starts_with('=') {
+                formula.trim().to_string()
+            } else {
+                format!("={}", formula.trim())
+            };
+            sheet.set(r, 0, Cell { value: Value::Number((idx + 1) as f64), formula: None });
+            sheet.set(r, 1, Cell { value: Value::text(name.as_str()), formula: None });
+            sheet.set(r, 2, Cell { value: Value::text(f_txt), formula: None });
+            r += 1;
+        }
+        r += 1;
+
+        // 计算项区
+        sheet.set(r, 0, Cell { value: Value::text("计算项"), formula: None });
+        sheet.set_style(r, 0, sec_st);
+        r += 1;
+        for (c, title) in ["求解次序", "项目", "公式"].into_iter().enumerate() {
+            sheet.set(r, c as u32, Cell { value: Value::text(title), formula: None });
+            sheet.set_style(r, c as u32, hdr_st);
+        }
+        r += 1;
+        let mut ordered_items: Vec<(usize, &(String, String))> =
+            model.options.calc_items.iter().enumerate().collect();
+        if !model.options.solve_order.is_empty() {
+            ordered_items.sort_by_key(|(di, (nm, _))| {
+                let ord = model
+                    .options
+                    .solve_order
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(nm))
+                    .map(|(_, o)| *o)
+                    .unwrap_or(i32::MAX);
+                (ord, *di)
+            });
+        }
+        for (idx, (_, (name, expr))) in ordered_items.into_iter().enumerate() {
+            let f_txt = if expr.trim_start().starts_with('=') {
+                expr.trim().to_string()
+            } else {
+                format!("={}", expr.trim())
+            };
+            sheet.set(r, 0, Cell { value: Value::Number((idx + 1) as f64), formula: None });
+            sheet.set(r, 1, Cell { value: Value::text(name.as_str()), formula: None });
+            sheet.set(r, 2, Cell { value: Value::text(f_txt), formula: None });
+            r += 1;
+        }
+
+        sheet.cols.set(0, 84.0);
+        sheet.cols.set(1, 160.0);
+        sheet.cols.set(2, 320.0);
+
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let sheet_undo = sheet.clone();
+        sheetcore::sheet_ops::insert_sheet(&mut self.wb, insert_idx, sheet);
+        self.load_sheet_view(insert_idx);
+        self.commit_pivot_tx(
+            "列出透视表公式".to_string(),
+            focus,
+            PivotUndoEdit {
+                relocation: None,
+                target_sheet: insert_idx,
+                inserted_sheets: vec![(insert_idx, sheet_undo)],
+                linked_charts: Vec::new(),
+                deltas: Vec::new(),
+                col_widths: Vec::new(),
+                pivots_before,
+                pivots_after: self.wb.pivots.clone(),
+                removed_before,
+                removed_after: self.wb.pivots_removed_parts.clone(),
+            },
+        );
+        self.status = format!("已在工作表「{sh_name}」中列出数据透视表公式");
+    }
+
+    pub(crate) fn draw_pivot_calc_field_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pivot_ui.calc_field_dialog.take() else {
+            return;
+        };
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) else {
+            return;
+        };
+        let model = self.wb.pivots[pidx].clone();
+        let src_names: Vec<String> = self
+            .source_sheet_index_of(&model)
+            .map(|si| source_field_names(self.wb.sheet(si), model.spec.source))
+            .unwrap_or_default();
+        let existing_calcs = model.options.calc_fields.clone();
+        let mut all_insertable: Vec<String> = src_names.clone();
+        for (cn, _) in &existing_calcs {
+            if !all_insertable.iter().any(|s| s.eq_ignore_ascii_case(cn)) {
+                all_insertable.push(cn.clone());
+            }
+        }
+        dlg.selected_field_idx = dlg
+            .selected_field_idx
+            .min(all_insertable.len().saturating_sub(1));
+
+        let pal = theme::palette();
+        let mut open = true;
+        let mut close_now = false;
+        let mut action_add_or_modify = false;
+        let mut action_delete = false;
+
+        let trimmed_name = dlg.name.trim().to_string();
+        let existing_pos = existing_calcs
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(&trimmed_name));
+
+        ui_kit::window(ctx, "插入计算字段", 470.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("pivot_calc_field_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("名称(N)：");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.name)
+                                    .desired_width(220.0),
+                            );
+                            if !existing_calcs.is_empty() {
+                                egui::ComboBox::from_id_salt("pcf_existing_pick")
+                                    .selected_text("已有字段 ▾")
+                                    .width(100.0)
+                                    .show_ui(ui, |ui| {
+                                        for (cn, cf) in &existing_calcs {
+                                            if ui.selectable_label(false, cn).clicked() {
+                                                dlg.name = cn.clone();
+                                                dlg.formula = if cf.trim_start().starts_with('=') {
+                                                    cf.clone()
+                                                } else {
+                                                    format!("={cf}")
+                                                };
+                                                dlg.error_msg = None;
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("公式(F)：");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut dlg.formula)
+                                    .desired_width(330.0)
+                                    .hint_text("如 =IF(销售额>1000, 销售额*0.1, 0) 或 =收入-成本"),
+                            )
+                            .changed()
+                        {
+                            dlg.error_msg = None;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("字段(D)：").strong().size(12.0));
+                    ui.label(
+                        egui::RichText::new("（双击字段或点右侧「插入字段」，支持 IF / ROUND / ABS 等公式）")
+                            .size(11.0)
+                            .color(pal.text_weak),
+                    );
+                });
+                ui.add_space(2.0);
+
+                ui.horizontal(|ui| {
+                    ui_kit::scroll_list_frame(ui, "pcf_fields_list", 150.0, |ui| {
+                        ui.set_min_width(310.0);
+                        for (i, fname) in all_insertable.iter().enumerate() {
+                            let selected = dlg.selected_field_idx == i;
+                            let resp = ui.selectable_label(selected, fname);
+                            if resp.clicked() {
+                                dlg.selected_field_idx = i;
+                            }
+                            if resp.double_clicked() {
+                                dlg.selected_field_idx = i;
+                                append_formula_token(&mut dlg.formula, fname);
+                                dlg.error_msg = None;
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        if ui_kit::secondary_button(ui, "插入字段(I)").clicked()
+                            && let Some(fname) = all_insertable.get(dlg.selected_field_idx)
+                        {
+                            append_formula_token(&mut dlg.formula, fname);
+                            dlg.error_msg = None;
+                        }
+                        ui.add_space(6.0);
+                        let add_lbl = if existing_pos.is_some() {
+                            "修改(M)"
+                        } else {
+                            "添加(A)"
+                        };
+                        if ui_kit::primary_button(ui, add_lbl).clicked() {
+                            action_add_or_modify = true;
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                existing_pos.is_some(),
+                                egui::Button::new("删除(L)").min_size(egui::vec2(88.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            action_delete = true;
+                        }
+                    });
+                });
+
+                if let Some(err) = &dlg.error_msg {
+                    ui.add_space(6.0);
+                    ui.colored_label(pal.err_fg, err);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        close_now = true;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        action_add_or_modify = true;
+                        close_now = true;
+                    }
+                });
+            });
+
+        if action_delete
+            && let Some(pos) = existing_pos
+            && !self.edit_blocked()
+        {
+            self.capture_pivot_undo_before();
+            let removed = self.wb.pivots[pidx].options.calc_fields.remove(pos).0;
+            self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算字段「{removed}」"), true);
+            dlg.name = format!("字段{}", self.wb.pivots[pidx].options.calc_fields.len() + 1);
+            dlg.formula = "= 0".into();
+            dlg.error_msg = None;
+        } else if action_add_or_modify && !self.edit_blocked() {
+            let cname = dlg.name.trim().to_string();
+            let raw_f = dlg.formula.trim().trim_start_matches('=').trim().to_string();
+            if cname.is_empty() {
+                dlg.error_msg = Some("计算字段名称不能为空".into());
+                close_now = false;
+            } else if raw_f.is_empty() {
+                dlg.error_msg = Some("计算字段公式不能为空".into());
+                close_now = false;
+            } else if src_names.iter().any(|s| s.eq_ignore_ascii_case(&cname)) {
+                dlg.error_msg = Some(format!("字段名「{cname}」与数据源现有列名重复"));
+                close_now = false;
+            } else {
+                let prev_names: Vec<String> = self.wb.pivots[pidx]
+                    .options
+                    .calc_fields
+                    .iter()
+                    .take_while(|(n, _)| !n.eq_ignore_ascii_case(&cname))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if !is_valid_calc_formula_with_calcs(&raw_f, &src_names, &prev_names) {
+                    dlg.error_msg = Some("公式语法无效或引用了不存在的字段".into());
+                    close_now = false;
+                } else {
+                    self.capture_pivot_undo_before();
+                    let list = &mut self.wb.pivots[pidx].options.calc_fields;
+                    if let Some(pos) = existing_pos {
+                        list[pos] = (cname.clone(), raw_f);
+                        self.recompute_pivot_by_id(
+                            dlg.pivot_id,
+                            &format!("修改计算字段「{cname}」"),
+                            true,
+                        );
+                    } else {
+                        list.push((cname.clone(), raw_f));
+                        self.recompute_pivot_by_id(
+                            dlg.pivot_id,
+                            &format!("插入计算字段「{cname}」"),
+                            true,
+                        );
+                    }
+                    dlg.error_msg = None;
+                    if !close_now {
+                        dlg.name = format!(
+                            "字段{}",
+                            self.wb.pivots[pidx].options.calc_fields.len() + 1
+                        );
+                        dlg.formula = "= 0".into();
+                    }
+                }
+            }
+        }
+
+        if !close_now && open {
+            self.pivot_ui.calc_field_dialog = Some(dlg);
+        }
+    }
+
+    pub(crate) fn draw_pivot_calc_item_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pivot_ui.calc_item_dialog.take() else {
+            return;
+        };
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) else {
+            return;
+        };
+        let model = self.wb.pivots[pidx].clone();
+        let axis_fields: Vec<(String, u32, sheetcore::pivot::GroupBy)> = model
+            .spec
+            .rows
+            .iter()
+            .chain(&model.spec.cols)
+            .map(|af| (self.field_header_name(&model, af.col), af.col, af.group.clone()))
+            .collect();
+        dlg.axis_field_idx = dlg
+            .axis_field_idx
+            .min(axis_fields.len().saturating_sub(1));
+        let field_items: Vec<String> = axis_fields
+            .get(dlg.axis_field_idx)
+            .map(|(_, col, grp)| {
+                self.distinct_items_for_col(&model, *col, grp)
+                    .into_iter()
+                    .map(|it| it.label)
+                    .collect()
+            })
+            .unwrap_or_default();
+        dlg.selected_item_idx = dlg
+            .selected_item_idx
+            .min(field_items.len().saturating_sub(1));
+
+        let existing_items = model.options.calc_items.clone();
+        let trimmed_name = dlg.name.trim().to_string();
+        let existing_pos = existing_items
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(&trimmed_name));
+
+        let pal = theme::palette();
+        let mut open = true;
+        let mut close_now = false;
+        let mut action_add_or_modify = false;
+        let mut action_delete = false;
+
+        let title = axis_fields
+            .get(dlg.axis_field_idx)
+            .map(|(n, _, _)| format!("在「{n}」中插入计算项"))
+            .unwrap_or_else(|| "插入计算项".into());
+
+        ui_kit::window(ctx, &title, 520.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("pivot_calc_item_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("名称(N)：");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut dlg.name).desired_width(240.0));
+                            if !existing_items.is_empty() {
+                                egui::ComboBox::from_id_salt("pci_existing_pick")
+                                    .selected_text("已有项 ▾")
+                                    .width(100.0)
+                                    .show_ui(ui, |ui| {
+                                        for (cn, ce) in &existing_items {
+                                            if ui.selectable_label(false, cn).clicked() {
+                                                dlg.name = cn.clone();
+                                                dlg.formula = if ce.trim_start().starts_with('=') {
+                                                    ce.clone()
+                                                } else {
+                                                    format!("={ce}")
+                                                };
+                                                dlg.error_msg = None;
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("公式(F)：");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut dlg.formula)
+                                    .desired_width(360.0)
+                                    .hint_text("如 =华东 + 华北 或 =('一月'+'二月')/2"),
+                            )
+                            .changed()
+                        {
+                            dlg.error_msg = None;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("字段(D)：").strong().size(12.0));
+                        ui_kit::scroll_list_frame(ui, "pci_fields_list", 145.0, |ui| {
+                            ui.set_min_width(160.0);
+                            if axis_fields.is_empty() {
+                                ui.label(egui::RichText::new("（请先添加行/列字段）").weak());
+                            }
+                            for (i, (fname, _, _)) in axis_fields.iter().enumerate() {
+                                if ui.selectable_label(dlg.axis_field_idx == i, fname).clicked() {
+                                    dlg.axis_field_idx = i;
+                                    dlg.selected_item_idx = 0;
+                                }
+                            }
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("项目(T)：").strong().size(12.0));
+                        ui_kit::scroll_list_frame(ui, "pci_items_list", 145.0, |ui| {
+                            ui.set_min_width(190.0);
+                            for (i, it_lbl) in field_items.iter().enumerate() {
+                                let resp = ui.selectable_label(dlg.selected_item_idx == i, it_lbl);
+                                if resp.clicked() {
+                                    dlg.selected_item_idx = i;
+                                }
+                                if resp.double_clicked() {
+                                    dlg.selected_item_idx = i;
+                                    append_formula_token(&mut dlg.formula, it_lbl);
+                                    dlg.error_msg = None;
+                                }
+                            }
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        ui.add_space(18.0);
+                        if ui_kit::secondary_button(ui, "插入项(I)").clicked()
+                            && let Some(it) = field_items.get(dlg.selected_item_idx)
+                        {
+                            append_formula_token(&mut dlg.formula, it);
+                            dlg.error_msg = None;
+                        }
+                        ui.add_space(6.0);
+                        let add_lbl = if existing_pos.is_some() {
+                            "修改(M)"
+                        } else {
+                            "添加(A)"
+                        };
+                        if ui_kit::primary_button(ui, add_lbl).clicked() {
+                            action_add_or_modify = true;
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                existing_pos.is_some(),
+                                egui::Button::new("删除(L)").min_size(egui::vec2(88.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            action_delete = true;
+                        }
+                    });
+                });
+
+                if let Some(err) = &dlg.error_msg {
+                    ui.add_space(6.0);
+                    ui.colored_label(pal.err_fg, err);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        close_now = true;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        action_add_or_modify = true;
+                        close_now = true;
+                    }
+                });
+            });
+
+        if action_delete
+            && let Some(pos) = existing_pos
+            && !self.edit_blocked()
+        {
+            self.capture_pivot_undo_before();
+            let removed = self.wb.pivots[pidx].options.calc_items.remove(pos).0;
+            self.wb.pivots[pidx]
+                .options
+                .solve_order
+                .retain(|(n, _)| !n.eq_ignore_ascii_case(&removed));
+            self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算项「{removed}」"), true);
+            dlg.name = format!("公式{}", self.wb.pivots[pidx].options.calc_items.len() + 1);
+            dlg.formula = "= 0".into();
+            dlg.error_msg = None;
+        } else if action_add_or_modify && !self.edit_blocked() {
+            let cname = dlg.name.trim().to_string();
+            let raw_f = dlg.formula.trim().trim_start_matches('=').trim().to_string();
+            if cname.is_empty() {
+                dlg.error_msg = Some("计算项名称不能为空".into());
+                close_now = false;
+            } else if raw_f.is_empty() {
+                dlg.error_msg = Some("计算项公式不能为空".into());
+                close_now = false;
+            } else {
+                self.capture_pivot_undo_before();
+                let list = &mut self.wb.pivots[pidx].options.calc_items;
+                if let Some(pos) = existing_pos {
+                    list[pos] = (cname.clone(), raw_f);
+                    self.recompute_pivot_by_id(
+                        dlg.pivot_id,
+                        &format!("修改计算项「{cname}」"),
+                        true,
+                    );
+                } else {
+                    list.push((cname.clone(), raw_f));
+                    self.recompute_pivot_by_id(
+                        dlg.pivot_id,
+                        &format!("插入计算项「{cname}」"),
+                        true,
+                    );
+                }
+                dlg.error_msg = None;
+                if !close_now {
+                    dlg.name = format!(
+                        "公式{}",
+                        self.wb.pivots[pidx].options.calc_items.len() + 1
+                    );
+                    dlg.formula = "= 0".into();
+                }
+            }
+        }
+
+        if !close_now && open {
+            self.pivot_ui.calc_item_dialog = Some(dlg);
+        }
+    }
+
+    pub(crate) fn draw_pivot_solve_order_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pivot_ui.solve_order_dialog.take() else {
+            return;
+        };
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) else {
+            return;
+        };
+        dlg.selected = dlg.selected.min(dlg.entries.len().saturating_sub(1));
+
+        let mut open = true;
+        let mut close_now = false;
+        let mut changed = false;
+
+        ui_kit::window(ctx, "计算项求解次序", 440.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("求解次序（从上到下依次计算，后项可引用前项结果）：")
+                        .size(12.0),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui_kit::scroll_list_frame(ui, "pso_list", 180.0, |ui| {
+                        ui.set_min_width(310.0);
+                        if dlg.entries.is_empty() {
+                            ui.label(egui::RichText::new("（当前没有计算项）").weak());
+                        }
+                        for (i, (nm, expr)) in dlg.entries.iter().enumerate() {
+                            let lbl = format!("{}. {} = {}", i + 1, nm, expr);
+                            if ui.selectable_label(dlg.selected == i, lbl).clicked() {
+                                dlg.selected = i;
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        if ui
+                            .add_enabled(
+                                dlg.selected > 0 && !dlg.entries.is_empty(),
+                                egui::Button::new("上移(U)").min_size(egui::vec2(84.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            dlg.entries.swap(dlg.selected, dlg.selected - 1);
+                            dlg.selected -= 1;
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                dlg.selected + 1 < dlg.entries.len(),
+                                egui::Button::new("下移(D)").min_size(egui::vec2(84.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            dlg.entries.swap(dlg.selected, dlg.selected + 1);
+                            dlg.selected += 1;
+                            changed = true;
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .add_enabled(
+                                !dlg.entries.is_empty(),
+                                egui::Button::new("删除(L)").min_size(egui::vec2(84.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            dlg.entries.remove(dlg.selected);
+                            dlg.selected = dlg.selected.min(dlg.entries.len().saturating_sub(1));
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::primary_button(ui, "关闭").clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+
+        if changed && !self.edit_blocked() {
+            self.capture_pivot_undo_before();
+            let model = &mut self.wb.pivots[pidx];
+            model.options.calc_items = dlg.entries.clone();
+            model.options.solve_order = dlg
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, (nm, _))| (nm.clone(), (i + 1) as i32))
+                .collect();
+            self.recompute_pivot_by_id(dlg.pivot_id, "调整计算项求解次序", true);
+        }
+
+        if !close_now && open {
+            self.pivot_ui.solve_order_dialog = Some(dlg);
+        }
+    }
+}
+
+fn append_formula_token(formula: &mut String, name: &str) {
+    let token = if name.contains([' ', '+', '-', '*', '/', '(', ')']) {
+        format!("'{name}'")
+    } else {
+        name.to_string()
+    };
+    let trimmed = formula.trim();
+    if trimmed.is_empty() || trimmed == "= 0" || trimmed == "=0" || trimmed == "=" {
+        *formula = format!("={token}");
+    } else {
+        if !formula.ends_with(['=', '+', '-', '*', '/', '(', ',', ' ']) {
+            formula.push(' ');
+        }
+        formula.push_str(&token);
+    }
+}
+
+/// 仅供单测/辅助复用检查计算字段在模型中是否为空
+#[allow(dead_code)]
+pub(super) fn _keep_imports_used(m: &PivotTableModel) -> bool {
+    pivot_has_fields(m) || (Color32::TRANSPARENT != Color32::BLACK && Stroke::NONE.width == 0.0)
+}

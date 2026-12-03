@@ -1414,6 +1414,17 @@ impl CoordTransform {
                             false
                         }
                     });
+                    if !p.options.slicer_filters.is_empty() {
+                        let old = std::mem::take(&mut p.options.slicer_filters);
+                        for (col, keep) in old {
+                            if let Some(nc) = self.map_index(col) {
+                                changed |= nc != col;
+                                p.options.slicer_filters.insert(nc, keep);
+                            } else {
+                                changed = true;
+                            }
+                        }
+                    }
                 }
                 if p.imported_part.is_none() || (is_permute && changed) {
                     p.modified = true;

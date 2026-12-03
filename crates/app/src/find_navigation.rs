@@ -414,6 +414,12 @@ impl SheetApp {
                     conflicts.extend(skip.into_iter().map(|(r,c)| (si,r,c)));
                 }
             }
+            if self.keys_overlap_any_pivot(si, keys) {
+                self.status = "全部替换命中的数据透视表单元格不可修改，请缩小替换范围".into();
+                self.find_scan = None;
+                std::thread::spawn(move || drop(plan));
+                return;
+            }
             if !self.write_preflight_on(si, keys, "全部替换") {
                 self.find_scan = None;
                 std::thread::spawn(move || drop(plan));
