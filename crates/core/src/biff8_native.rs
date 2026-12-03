@@ -87,7 +87,31 @@ fn workbook_stream_from_cf<F: Read + Seek>(
 }
 
 fn workbook_stream(path: &Path) -> Result<(&'static str, Vec<u8>, bool)> {
-    workbook_stream_from_cf(cfb::open(path)?)
+    if let Some(c) = crate::cfb::read_biff_container_file(path, false) {
+        ensure!(
+            !c.has_signatures,
+            "工作簿含整份文档数字签名，请打开原件并使用「保存并重新签名」选择本人的证书"
+        );
+        ensure!(
+            !c.has_data_spaces && !c.has_encrypted_package,
+            "文件含访问控制或加密"
+        );
+        ensure!(
+            word(&c.stream, 0)? == 0x0809
+                && word(&c.stream, 4)? == 0x0600
+                && word(&c.stream, 6)? == 5,
+            "只支持 BIFF8 工作簿"
+        );
+        let part = if c.stream_name.eq_ignore_ascii_case("Workbook") {
+            "/Workbook"
+        } else {
+            "/Book"
+        };
+        return Ok((part, c.stream, c.has_vba));
+    }
+    let file = std::fs::File::open(path)?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    workbook_stream_from_cf(cfb::CompoundFile::open(reader)?)
 }
 
 fn workbook_stream_from_bytes(bytes: &[u8]) -> Result<(&'static str, Vec<u8>, bool)> {
@@ -211,6 +235,38 @@ pub(crate) fn check_source(path: &Path) -> Result<()> {
         "BIFF8 原包没有普通工作表"
     );
     Ok(())
+}
+
+/// Fast-path source check reusing already-preflighted container/stream bytes
+/// (avoids re-opening the `.xls` container from disk with unbuffered 512B syscalls).
+pub(crate) fn check_source_bytes(raw: Option<&[u8]>, stream: &[u8], path: &Path) -> Result<()> {
+    if let Some(raw_bytes) = raw {
+        if let Ok(cf) = cfb::CompoundFile::open(Cursor::new(raw_bytes)) {
+            ensure_unsigned(&cf)?;
+            ensure!(
+                !cf.exists("/\u{6}DataSpaces") && !cf.exists("/EncryptedPackage"),
+                "文件含访问控制或加密"
+            );
+            ensure!(
+                word(stream, 0)? == 0x0809
+                    && word(stream, 4)? == 0x0600
+                    && word(stream, 6)? == 5,
+                "只支持 BIFF8 工作簿"
+            );
+            ensure!(
+                !globals(stream)?.sheets.is_empty(),
+                "BIFF8 原包没有普通工作表"
+            );
+            return Ok(());
+        }
+        let (_, bytes, _) = workbook_stream_from_bytes(raw_bytes)?;
+        ensure!(
+            !globals(&bytes)?.sheets.is_empty(),
+            "BIFF8 原包没有普通工作表"
+        );
+        return Ok(());
+    }
+    check_source(path)
 }
 
 struct SharedText {

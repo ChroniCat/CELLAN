@@ -68,7 +68,10 @@ pub fn has_magic(path: &Path, magic: &[u8]) -> bool {
 /// 是否是 CFB 容器里的 Office 加密文件（按需读 CFB 头与目录扇区，不整包扫描）
 pub fn needs_password(path: &Path) -> bool {
     if !has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0]) { return false; }
-    cfb::open(path).is_ok_and(|mut cf| cf.is_stream("EncryptedPackage") || biff::encrypted(&mut cf))
+    let Ok(file) = std::fs::File::open(path) else { return false; };
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    cfb::CompoundFile::open(reader)
+        .is_ok_and(|mut cf| cf.is_stream("EncryptedPackage") || biff::encrypted(&mut cf))
 }
 
 pub fn needs_password_bytes(bytes: &[u8]) -> bool {
