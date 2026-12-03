@@ -182,7 +182,21 @@ fn tool_definitions() -> Vec<JsonValue> {
         ),
         (
             "run_python",
-            "在隔离 Python 沙箱中执行脚本（始终需用户确认后运行，工作簿写入支持一键撤销）。可用标准库：csv、decimal、re、json、datetime、pathlib、math、statistics、collections、itertools。仅可访问用户已授权的虚拟只读目录（/input、/input_2…）与可选新建输出目录（/output，严禁覆盖或删除已有文件）。可用宿主函数（行/列均从 1 开始；数值请传 int/float，如 Decimal 汇总后转 float(d)，字符串将按纯文本原样写入）：list_files(virtual_dir='/input', recursive=False, exts=None)、read_text(virtual_path, max_bytes=1048576)、read_table(virtual_path, sheet=None, max_rows=5000, max_cols=100)、image_info(virtual_path)、wb_sheets()、wb_read_range(sheet=None, range='A1:Z50')、wb_set_cell(row, col, value, sheet=None, formula=None, format=None, bold=None, fill_hex=None, font_hex=None)、wb_set_cells(edits, sheet=None)、wb_set_row_height(row, px, sheet=None)、wb_set_col_width(col, px, sheet=None)、wb_manage_sheet(op, name, new_name=None)、wb_insert_image(row, col, virtual_path, sheet=None, fit='cell', max_dim_px=1200)、export_new_xlsx(rel_path, sheets_data)、export_sheet_image(rel_path, index_or_cell, sheet=None)。",
+            concat!(
+                "在隔离 Python 沙箱中执行脚本（始终需用户确认后运行，工作簿写入支持一键撤销）。",
+                "尽量将目录检查、数据解析与写入合并为尽可能少的脚本轮次，多格写入优先批量调用 wb_set_cells，减少用户重复确认。",
+                "可用标准库：csv、decimal、re、json、datetime、pathlib、math、statistics、collections、itertools。",
+                "仅可访问用户已授权的虚拟只读目录（/input、/input_2…）与可选新建输出目录（/output，严禁覆盖或删除已有文件）。",
+                "可用宿主函数（行/列均从 1 开始；数值请传 int/float，如 Decimal 汇总后转 float(d)，字符串按纯文本原样写入）：",
+                "1) 读取与检查：list_files(virtual_dir='/input', recursive=False, exts=None)、read_text(virtual_path, max_bytes=1048576)、read_table(virtual_path, sheet=None, max_rows=5000, max_cols=100)、image_info(virtual_path)、wb_sheets()、wb_read_range(sheet=None, range='A1:Z50')。",
+                "2) 写入与排版：wb_set_cell(row, col, value, sheet=None, formula=None, format=None, bold=None, fill_hex=None, font_hex=None)；",
+                "wb_set_cells(edits, sheet=None)（批量写入首选，示例：edits=[{\"row\":2,\"col\":1,\"value\":\"文本\",\"formula\":\"=SUM(B2:B10)\",\"format\":\"0.00\",\"bold\":True,\"fill_hex\":\"#EEF5FF\"}]，也接受 \"cell\":\"A2\"）；",
+                "wb_set_row_height(row, px, sheet=None)、wb_set_col_width(col, px, sheet=None)、wb_manage_sheet(op, name, new_name=None)。",
+                "3) 插图：wb_insert_image(row, col, virtual_path, sheet=None, fit=\"contain\", max_dim_px=1200)——fit=\"contain\"（默认，保持图片原始纵横比居中贴合单元格且不变形）、fit=\"embed\"（WPS/Excel 单元格内嵌 DISPIMG 图片，随行排序筛选）、fit=\"stretch\"（拉伸填满单元格）。",
+                "4) 仅新建导出（写入 /output，不覆盖已有文件）：export_new_xlsx(rel_path, sheets_data)（示例：sheets_data={\"Sheet1\": [[\"列1\",\"列2\"], [\"A\", 100]]}）；",
+                "export_filtered_xlsx(rel_path, row_indices, sheet=None, header_rows=1, include_images=True, values_only=False)（按 1-based row_indices 筛选行新建 .xlsx，完整保留源表样式、列宽、行高、合并单元格与图片）；",
+                "export_sheet_image(rel_path, index_or_cell, sheet=None)。"
+            ),
             json!({
                 "code": {"type": "string", "description": "要在隔离沙箱中执行的 Python 3 脚本源码"},
                 "summary": {"type": "string", "description": "简明中文说明脚本将读取什么、写入哪些工作表/输出文件，展示在执行前确认卡片中"}
@@ -1185,5 +1199,33 @@ mod tests {
         let mut stream = StreamAssembler::new(None);
         let huge = vec![b'a'; MAX_SSE_LINE_BYTES + 16];
         assert!(stream.feed_bytes(&huge, &tx).is_err(), "overlong SSE line must be rejected");
+    }
+
+    #[test]
+    fn ai_run_python_tool_schema_documents_fit_modes_filtered_export_and_batch_examples() {
+        let defs = tool_definitions();
+        let run_py = defs
+            .iter()
+            .find(|t| t["function"]["name"] == "run_python")
+            .expect("run_python tool definition");
+        let desc = run_py["function"]["description"].as_str().unwrap();
+        for needle in [
+            "wb_set_cells(edits, sheet=None)",
+            r#"edits=[{"row":2,"col":1"#,
+            r#""cell":"A2""#,
+            r#"wb_insert_image(row, col, virtual_path, sheet=None, fit="contain", max_dim_px=1200)"#,
+            r#"fit="contain""#,
+            r#"fit="embed""#,
+            r#"fit="stretch""#,
+            "DISPIMG",
+            "export_new_xlsx(rel_path, sheets_data)",
+            r#"sheets_data={"Sheet1":"#,
+            "export_filtered_xlsx(rel_path, row_indices, sheet=None, header_rows=1, include_images=True, values_only=False)",
+        ] {
+            assert!(
+                desc.contains(needle),
+                "run_python description missing `{needle}`:\n{desc}"
+            );
+        }
     }
 }

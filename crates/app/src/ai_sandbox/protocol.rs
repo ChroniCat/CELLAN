@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use monty_types::{ExcType, ResourceLimits};
 use serde::de::DeserializeOwned;
@@ -42,8 +43,121 @@ pub const DEFAULT_HOST_FUNCTIONS: &[&str] = &[
     "wb_manage_sheet",
     "wb_insert_image",
     "export_new_xlsx",
+    "export_filtered_xlsx",
     "export_sheet_image",
 ];
+
+/// Default idle timeout in milliseconds when no worker IPC or host progress occurs.
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 20_000;
+
+fn default_idle_timeout_ms() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_MS
+}
+
+/// Lock-free point-in-time snapshot of live sandbox execution progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxProgressSnapshot {
+    pub elapsed_ms: u64,
+    pub cells_written: usize,
+    pub images_inserted: usize,
+    pub files_exported: usize,
+    pub host_calls: usize,
+}
+
+/// Thread-safe live progress tracker and activity heartbeat shared between
+/// the sandbox runner/watchdog, host bridge, and UI thread.
+#[derive(Debug)]
+pub struct SandboxProgress {
+    started_at: Instant,
+    cells_written: AtomicUsize,
+    images_inserted: AtomicUsize,
+    files_exported: AtomicUsize,
+    host_calls: AtomicUsize,
+    last_activity_ms: AtomicU64,
+}
+
+impl Default for SandboxProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl SandboxProgress {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            cells_written: AtomicUsize::new(0),
+            images_inserted: AtomicUsize::new(0),
+            files_exported: AtomicUsize::new(0),
+            host_calls: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Milliseconds elapsed since this progress tracker was created.
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Milliseconds elapsed since `started_at` at the most recent activity heartbeat.
+    #[must_use]
+    pub fn last_activity_ms(&self) -> u64 {
+        self.last_activity_ms.load(Ordering::Acquire)
+    }
+
+    /// Milliseconds elapsed since the most recent activity heartbeat.
+    #[must_use]
+    pub fn idle_elapsed_ms(&self) -> u64 {
+        self.elapsed_ms().saturating_sub(self.last_activity_ms())
+    }
+
+    /// Refreshes the activity heartbeat monotonically to the current elapsed timestamp.
+    pub fn touch_activity(&self) {
+        let now_ms = self.elapsed_ms();
+        self.last_activity_ms.fetch_max(now_ms, Ordering::AcqRel);
+    }
+
+    /// Adds `n` to the live `cells_written` counter and refreshes activity.
+    pub fn add_cells(&self, n: usize) {
+        if n > 0 {
+            self.cells_written.fetch_add(n, Ordering::Relaxed);
+        }
+        self.touch_activity();
+    }
+
+    /// Increments the live `images_inserted` counter by 1 and refreshes activity.
+    pub fn inc_images(&self) {
+        self.images_inserted.fetch_add(1, Ordering::Relaxed);
+        self.touch_activity();
+    }
+
+    /// Increments the live `files_exported` counter by 1 and refreshes activity.
+    pub fn inc_exported(&self) {
+        self.files_exported.fetch_add(1, Ordering::Relaxed);
+        self.touch_activity();
+    }
+
+    /// Increments the live `host_calls` counter by 1 and refreshes activity.
+    pub fn inc_host_calls(&self) {
+        self.host_calls.fetch_add(1, Ordering::Relaxed);
+        self.touch_activity();
+    }
+
+    /// Captures a lock-free snapshot suitable for polling from the UI thread.
+    #[must_use]
+    pub fn snapshot(&self) -> SandboxProgressSnapshot {
+        SandboxProgressSnapshot {
+            elapsed_ms: self.elapsed_ms(),
+            cells_written: self.cells_written.load(Ordering::Relaxed),
+            images_inserted: self.images_inserted.load(Ordering::Relaxed),
+            files_exported: self.files_exported.load(Ordering::Relaxed),
+            host_calls: self.host_calls.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Mapping from a clean virtual path (e.g. `/input`) to a read-only host folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,13 +167,17 @@ pub struct MountSpec {
 }
 
 /// Resource ceilings enforced by both the Monty interpreter and the parent OS
-/// process guard (Windows Job Object + wall-clock watchdog).
+/// process guard (Windows Job Object + wall-clock/idle watchdog).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxLimits {
     /// Maximum Python execution duration per feed (excluding host wait), in ms.
     pub max_feed_duration_ms: u64,
     /// Maximum end-to-end wall-clock duration for the worker run, in ms.
     pub wall_timeout_ms: u64,
+    /// Maximum duration without worker IPC or host-op progress before aborting, in ms.
+    /// `0` disables the idle check (wall-clock timeout still applies).
+    #[serde(default = "default_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
     /// Soft Monty interpreter memory hint (bytes).
     pub max_memory_bytes: usize,
     /// Hard OS per-process commit memory limit enforced by Windows Job Object (bytes).
@@ -76,11 +194,12 @@ impl Default for SandboxLimits {
     fn default() -> Self {
         Self {
             max_feed_duration_ms: 20_000,
-            wall_timeout_ms: 30_000,
+            wall_timeout_ms: 120_000,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
             max_memory_bytes: 64 * 1024 * 1024,
             max_process_memory_bytes: 192 * 1024 * 1024,
             max_recursion_depth: 256,
-            max_suspensions: 5_000,
+            max_suspensions: 10_000,
             max_stdout_bytes: 64 * 1024,
         }
     }

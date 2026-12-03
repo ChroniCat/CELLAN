@@ -6,8 +6,10 @@
 //! (`create_new(true)` + extension/quota enforcement). No raw host paths are
 //! ever accepted from or leaked back to Python scripts.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::ImageFormat;
@@ -15,7 +17,7 @@ use serde_json::{Value as JsonValue, json};
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
 
 use super::fs_guard::{CreateOnlyOutputDir, CreatedOutputFile, GuardError, ReadOnlyMounts};
-use super::protocol::HostExcType;
+use super::protocol::{HostExcType, SandboxProgress};
 
 pub const DEFAULT_READ_TEXT_MAX_BYTES: usize = 1_048_576;
 pub const MAX_READ_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -33,8 +35,74 @@ pub const MIN_MAX_DIM_PX: u32 = 16;
 pub const HARD_MAX_DIM_PX: u32 = 4096;
 pub const MAX_XLSX_EXPORT_SHEETS: usize = 100;
 pub const MAX_XLSX_EXPORT_CELLS: usize = 200_000;
+pub const MAX_FILTERED_EXPORT_ROWS: usize = 100_000;
+pub const MAX_FILTERED_HEADER_ROWS: u32 = 10_000;
+pub(crate) const EMU_PER_PX: f64 = 9525.0;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Computes OOXML-compliant non-negative EMU offsets `[dx1, dy1, dx2, dy2]` for
+/// a single-cell `twoCellAnchor` (`rect = (r, c, r, c)`) so an image of size
+/// `(img_w, img_h)` is proportionally scaled to fit inside a cell of size
+/// `(cell_w_px, cell_h_px)` with subtle padding and centered H/V without distortion.
+pub(crate) fn compute_contain_picture_off(
+    cell_w_px: f32,
+    cell_h_px: f32,
+    img_w: u32,
+    img_h: u32,
+) -> [i64; 4] {
+    let cw = if cell_w_px.is_finite() && cell_w_px > 0.0 {
+        f64::from(cell_w_px)
+    } else {
+        f64::from(sheetcore::layout::DEFAULT_COL_W)
+    };
+    let ch = if cell_h_px.is_finite() && cell_h_px > 0.0 {
+        f64::from(cell_h_px)
+    } else {
+        f64::from(sheetcore::layout::DEFAULT_ROW_H)
+    };
+    let pad_x = if cw >= 12.0 {
+        2.0
+    } else if cw >= 4.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let pad_y = if ch >= 12.0 {
+        2.0
+    } else if ch >= 4.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let avail_w = (cw - 2.0 * pad_x).max(1.0);
+    let avail_h = (ch - 2.0 * pad_y).max(1.0);
+    let iw = f64::from(img_w.max(1));
+    let ih = f64::from(img_h.max(1));
+    let scale = (avail_w / iw).min(avail_h / ih);
+    let draw_w = (iw * scale).min(avail_w).max(1.0);
+    let draw_h = (ih * scale).min(avail_h).max(1.0);
+    let left_px = ((cw - draw_w) * 0.5).max(0.0);
+    let top_px = ((ch - draw_h) * 0.5).max(0.0);
+    let right_px = (left_px + draw_w).min(cw);
+    let bottom_px = (top_px + draw_h).min(ch);
+
+    let cell_w_emu = (cw * EMU_PER_PX).round().max(2.0) as i64;
+    let cell_h_emu = (ch * EMU_PER_PX).round().max(2.0) as i64;
+    let dx1 = (left_px * EMU_PER_PX)
+        .round()
+        .clamp(0.0, (cell_w_emu - 1) as f64) as i64;
+    let dy1 = (top_px * EMU_PER_PX)
+        .round()
+        .clamp(0.0, (cell_h_emu - 1) as f64) as i64;
+    let dx2 = (right_px * EMU_PER_PX)
+        .round()
+        .clamp((dx1 + 1) as f64, cell_w_emu as f64) as i64;
+    let dy2 = (bottom_px * EMU_PER_PX)
+        .round()
+        .clamp((dy1 + 1) as f64, cell_h_emu as f64) as i64;
+    [dx1, dy1, dx2, dy2]
+}
 
 /// Decoded and optionally downscaled/transcoded image ready for OOXML insertion.
 #[derive(Clone, Debug)]
@@ -548,11 +616,26 @@ pub fn image_info_json(
 
 /// Decode, validate, and optionally downscale/transcode an image from a read-only mount
 /// into an OOXML-safe format (`png`, `jpeg`, `gif`, or `bmp`) suitable for Excel/WPS/CELLAN.
+#[allow(dead_code)]
 pub fn prepare_image_for_workbook(
     mounts: &mut ReadOnlyMounts,
     virtual_path: &str,
     max_dim_px: u32,
 ) -> Result<PreparedImage, GuardError> {
+    prepare_image_for_workbook_with_progress(mounts, virtual_path, max_dim_px, None)
+}
+
+/// Same as [`prepare_image_for_workbook`], emitting activity heartbeats around slow
+/// decode, resize, and encode stages when `progress` is supplied.
+pub(crate) fn prepare_image_for_workbook_with_progress(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    max_dim_px: u32,
+    progress: Option<&SandboxProgress>,
+) -> Result<PreparedImage, GuardError> {
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
     if !(MIN_MAX_DIM_PX..=HARD_MAX_DIM_PX).contains(&max_dim_px) {
         return Err(guard_err(
             HostExcType::ValueError,
@@ -598,6 +681,9 @@ pub fn prepare_image_for_workbook(
         ));
     }
 
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
     // Always decode to ensure the image payload is valid and non-corrupt.
     let decoded = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
@@ -614,6 +700,9 @@ pub fn prepare_image_for_workbook(
                 format!("invalid or corrupt image data in '{virtual_path}'"),
             )
         })?;
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
 
     let needs_resize = orig_width > max_dim_px || orig_height > max_dim_px;
     let is_ooxml_native = matches!(
@@ -637,6 +726,9 @@ pub fn prepare_image_for_workbook(
     } else {
         decoded
     };
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
     let stored_width = resized.width().max(1);
     let stored_height = resized.height().max(1);
 
@@ -665,6 +757,9 @@ pub fn prepare_image_for_workbook(
             })?;
         (cursor.into_inner(), "png".to_owned())
     };
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
 
     Ok(PreparedImage {
         bytes: encoded_bytes,
@@ -894,11 +989,24 @@ fn populate_export_sheet(
 /// - Dict `{ "SheetName": [[v1, v2], ...] }`
 /// - List of sheet specs `[ { "name": "SheetName", "rows": [[...]], "col_widths"?: {...}, "row_heights"?: {...} } ]`
 /// - 2D list of rows `[[v1, v2], ...]` (written to `"Sheet1"`).
+#[allow(dead_code)]
 pub fn export_new_xlsx_file(
     output_dir: &mut CreateOnlyOutputDir,
     rel_path: &str,
     sheets_data: &JsonValue,
 ) -> Result<(CreatedOutputFile, Vec<String>), GuardError> {
+    export_new_xlsx_file_with_progress(output_dir, rel_path, sheets_data, None)
+}
+
+pub(crate) fn export_new_xlsx_file_with_progress(
+    output_dir: &mut CreateOnlyOutputDir,
+    rel_path: &str,
+    sheets_data: &JsonValue,
+    progress: Option<&SandboxProgress>,
+) -> Result<(CreatedOutputFile, Vec<String>), GuardError> {
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
     // Run full path security & create-only validation first before building the workbook.
     let norm_rel = output_dir.validate_new_path(rel_path)?;
     if virtual_ext_lower(&norm_rel) != "xlsx" {
@@ -992,6 +1100,9 @@ pub fn export_new_xlsx_file(
         }
     }
 
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
     let tmp = TempFileGuard::reserve("xlsx")?;
     // Remove the empty placeholder so save_atomic writes a brand-new zip cleanly.
@@ -1003,6 +1114,9 @@ pub fn export_new_xlsx_file(
             format!("failed to generate xlsx '{rel_path}': {clean}"),
         )
     })?;
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
     let bytes = std::fs::read(tmp.path()).map_err(|e| {
         guard_err(
             HostExcType::OSError,
@@ -1013,12 +1127,384 @@ pub fn export_new_xlsx_file(
     Ok((created, sheet_names))
 }
 
+/// Receipt returned by [`export_filtered_xlsx_file`].
+#[derive(Clone, Debug)]
+pub struct FilteredXlsxExportReceipt {
+    pub created: CreatedOutputFile,
+    pub sheet_name: String,
+    pub rows_written: usize,
+    pub images_copied: usize,
+}
+
+fn fvalue_to_value(fv: sheetcore::formula::FValue) -> Value {
+    match fv.scalar() {
+        sheetcore::formula::FValue::Empty => Value::Empty,
+        sheetcore::formula::FValue::Number(n) => Value::Number(n),
+        sheetcore::formula::FValue::Text(s) => Value::Text(s),
+        sheetcore::formula::FValue::Bool(b) => Value::Bool(b),
+        sheetcore::formula::FValue::Error(e) => Value::Error(e),
+        sheetcore::formula::FValue::Array(_) => Value::Empty,
+        sheetcore::formula::FValue::Lambda(_) => Value::Error(sheetcore::formula::ErrKind::Calc),
+    }
+}
+
+/// Export a filtered subset of rows from `src_wb.sheet(sheet_idx)` into a brand-new
+/// `.xlsx` inside the Create-Only output directory, preserving full cell/row/column
+/// formatting, column widths, remapped row heights, wholly-contained contiguous merged
+/// cells, floating pictures (with lazy disk bytes loaded), and referenced `DISPIMG`
+/// embedded cell images.
+#[allow(clippy::too_many_arguments)]
+pub fn export_filtered_xlsx_file(
+    output_dir: &mut CreateOnlyOutputDir,
+    src_wb: &Workbook,
+    sheet_idx: usize,
+    rel_path: &str,
+    row_indices_1based: &[u32],
+    header_rows: u32,
+    include_images: bool,
+    values_only: bool,
+    progress: Option<&SandboxProgress>,
+) -> Result<FilteredXlsxExportReceipt, GuardError> {
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
+    let norm_rel = output_dir.validate_new_path(rel_path)?;
+    if virtual_ext_lower(&norm_rel) != "xlsx" {
+        return Err(guard_err(
+            HostExcType::ValueError,
+            "export_filtered_xlsx requires a relative path ending with '.xlsx'",
+        ));
+    }
+    if sheet_idx >= src_wb.sheets.len() {
+        return Err(guard_err(
+            HostExcType::ValueError,
+            "source worksheet index out of range",
+        ));
+    }
+    if header_rows > MAX_FILTERED_HEADER_ROWS {
+        return Err(guard_err(
+            HostExcType::ValueError,
+            format!("header_rows must be between 0 and {MAX_FILTERED_HEADER_ROWS}"),
+        ));
+    }
+
+    // Build ordered, deduplicated list of 0-based source rows and src->dst lookup map.
+    let est_cap = (header_rows as usize)
+        .saturating_add(row_indices_1based.len())
+        .min(MAX_FILTERED_EXPORT_ROWS);
+    let mut kept_rows: Vec<u32> = Vec::with_capacity(est_cap);
+    let mut src_to_dst: HashMap<u32, u32> = HashMap::with_capacity(est_cap);
+
+    for r in 0..header_rows {
+        if kept_rows.len() >= MAX_FILTERED_EXPORT_ROWS {
+            return Err(guard_err(
+                HostExcType::ValueError,
+                format!(
+                    "export_filtered_xlsx exceeds maximum row limit ({MAX_FILTERED_EXPORT_ROWS})"
+                ),
+            ));
+        }
+        let dst_r = kept_rows.len() as u32;
+        src_to_dst.insert(r, dst_r);
+        kept_rows.push(r);
+    }
+    for &r1 in row_indices_1based {
+        if !(1..=1_048_576).contains(&r1) {
+            return Err(guard_err(
+                HostExcType::ValueError,
+                format!("row index must be in 1..=1048576, got {r1}"),
+            ));
+        }
+        let src_r = r1 - 1;
+        if src_to_dst.contains_key(&src_r) {
+            continue;
+        }
+        if kept_rows.len() >= MAX_FILTERED_EXPORT_ROWS {
+            return Err(guard_err(
+                HostExcType::ValueError,
+                format!(
+                    "export_filtered_xlsx exceeds maximum row limit ({MAX_FILTERED_EXPORT_ROWS})"
+                ),
+            ));
+        }
+        let dst_r = kept_rows.len() as u32;
+        src_to_dst.insert(src_r, dst_r);
+        kept_rows.push(src_r);
+    }
+
+    let src_sh = src_wb.sheet(sheet_idx);
+    let sheet_name = src_sh.name.clone();
+
+    let mut out_wb = Workbook::new_blank();
+    out_wb.styles = src_wb.styles.clone();
+    out_wb.date_system = src_wb.date_system;
+    out_wb.compatibility_version = src_wb.compatibility_version;
+    out_wb.precision_as_displayed = src_wb.precision_as_displayed;
+    out_wb.sheets.clear();
+
+    let mut dst_sh = Sheet::new(sheet_name.clone());
+    dst_sh.cols = src_sh.cols.clone();
+    dst_sh.hidden_cols = src_sh.hidden_cols.clone();
+    dst_sh.col_styles = src_sh.col_styles.clone();
+    if !dst_sh.col_styles.is_empty() {
+        dst_sh.col_styles_dirty = true;
+    }
+
+    dst_sh.rows = sheetcore::layout::Axis::new(src_sh.rows.default_size());
+    for (dst_idx, &src_r) in kept_rows.iter().enumerate() {
+        let dst_r = dst_idx as u32;
+        dst_sh.rows.set(dst_r, src_sh.rows.size(src_r));
+        if let Some(&rsid) = src_sh.row_styles.get(&src_r) {
+            dst_sh.row_styles.insert(dst_r, rsid);
+            dst_sh.row_styles_dirty = true;
+        }
+    }
+    dst_sh.layout_dirty = true;
+
+    if let Some((fr, fc)) = src_sh.freeze
+        && (fr == 0 || fr <= header_rows)
+    {
+        dst_sh.freeze = Some((fr, fc));
+        dst_sh.freeze_dirty = true;
+    }
+
+    // Copy cells, styles, rich text, and referenced embedded DISPIMG cell images.
+    let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
+    let mut copied_cells = 0usize;
+    let mut any_explicit_style = false;
+
+    for (pos, cell_view, explicit_style) in src_sh.iter_with_styles() {
+        let Some(&dst_r) = src_to_dst.get(&pos.row) else {
+            continue;
+        };
+        let c = pos.col;
+
+        if let Some(view) = cell_view {
+            copied_cells += 1;
+            if copied_cells > MAX_XLSX_EXPORT_CELLS {
+                return Err(guard_err(
+                    HostExcType::ValueError,
+                    format!(
+                        "export_filtered_xlsx exceeds maximum cell limit ({MAX_XLSX_EXPORT_CELLS})"
+                    ),
+                ));
+            }
+            let cell = view.to_cell();
+            let local_dispimg = cell
+                .formula
+                .as_deref()
+                .and_then(|f| {
+                    sheetcore::cell_images::resolve(src_wb, sheet_idx, pos.row, c, f)
+                })
+                .filter(|spec| !spec.remote);
+
+            let out_cell = if let Some(spec) = local_dispimg {
+                if include_images
+                    && let Some(asset) = src_wb.cell_images.get(&spec.source)
+                {
+                    out_wb
+                        .cell_images
+                        .entry(spec.source.clone())
+                        .or_insert_with(|| asset.clone());
+                    out_wb.cell_image_catalog.insert(spec.source.clone());
+                    let escaped = spec.source.replace('"', "\"\"");
+                    Cell {
+                        value: cell.value.clone(),
+                        formula: Some(format!("_xlfn.DISPIMG(\"{escaped}\",1)").into()),
+                    }
+                } else {
+                    // Strip excluded/dangling local DISPIMG formula, keeping any alt-text display value.
+                    Cell {
+                        value: cell.value.clone(),
+                        formula: None,
+                    }
+                }
+            } else if values_only {
+                let val = if cell.formula.is_some() && cell.value.is_empty() {
+                    let evaluator =
+                        calc.get_or_insert_with(|| sheetcore::formula::Calc::new(src_wb));
+                    fvalue_to_value(evaluator.cell_value(sheet_idx, pos.row, c))
+                } else {
+                    cell.value.clone()
+                };
+                Cell {
+                    value: val,
+                    formula: None,
+                }
+            } else {
+                cell.clone()
+            };
+
+            if !out_cell.is_blank() {
+                dst_sh.set(dst_r, c, out_cell);
+            }
+            if (!values_only || cell.formula.is_none())
+                && let Some(runs) = src_sh.rich.get(&(pos.row, c))
+            {
+                dst_sh.rich.insert((dst_r, c), runs.clone());
+                dst_sh.rich_dirty = true;
+            }
+        }
+
+        if let Some(sid) = explicit_style
+            && sid != 0
+        {
+            dst_sh.set_style(dst_r, c, sid);
+            any_explicit_style = true;
+        }
+    }
+    if any_explicit_style {
+        dst_sh.styles_dirty = true;
+    }
+
+    // Preserve merged cell ranges lying wholly within header or a contiguous block of kept rows.
+    let mut dst_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for &(r1, c1, r2, c2) in src_sh.merges.iter() {
+        let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
+        let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+        let Some(&dst_r1) = src_to_dst.get(&r_lo) else {
+            continue;
+        };
+        let Some(&dst_r2) = src_to_dst.get(&r_hi) else {
+            continue;
+        };
+        let span = r_hi - r_lo;
+        if dst_r2 < dst_r1 || dst_r2 - dst_r1 != span {
+            continue;
+        }
+        let contiguous =
+            (0..=span).all(|off| src_to_dst.get(&(r_lo + off)) == Some(&(dst_r1 + off)));
+        if !contiguous {
+            continue;
+        }
+        let cand = (dst_r1, c_lo, dst_r2, c_hi);
+        if dst_merges
+            .iter()
+            .any(|m| m.0 <= cand.2 && cand.0 <= m.2 && m.1 <= cand.3 && cand.1 <= m.3)
+        {
+            continue;
+        }
+        dst_merges.push(cand);
+    }
+    if !dst_merges.is_empty() {
+        dst_sh.merges = dst_merges.into();
+        dst_sh.merges_dirty = true;
+    }
+
+    // Copy floating pictures anchored within kept rows (loading lazy disk bytes when needed).
+    let mut floating_copied = 0usize;
+    if include_images {
+        for pic in &src_sh.pictures {
+            let (r1, c1, r2, c2) = pic.rect;
+            let new_rect = if r1 == r2 {
+                // Single-row anchor (e.g. fit="contain" with positive dy2 > dy1)
+                let Some(&dst_r) = src_to_dst.get(&r1) else {
+                    continue;
+                };
+                (dst_r, c1, dst_r, c2)
+            } else if r2 > r1 && pic.off[3] == 0 {
+                // Half-open [r1, r2) spans visual rows r1..=(r2 - 1)
+                let last_vis = r2 - 1;
+                let Some(&dst_r1) = src_to_dst.get(&r1) else {
+                    continue;
+                };
+                let Some(&dst_last) = src_to_dst.get(&last_vis) else {
+                    continue;
+                };
+                let span = last_vis - r1;
+                if dst_last < dst_r1 || dst_last - dst_r1 != span {
+                    continue;
+                }
+                let contiguous =
+                    (0..=span).all(|off| src_to_dst.get(&(r1 + off)) == Some(&(dst_r1 + off)));
+                if !contiguous {
+                    continue;
+                }
+                (dst_r1, c1, dst_r1 + (r2 - r1), c2)
+            } else if r2 > r1 {
+                // Inclusive multi-row range r1..=r2 (positive dy2 in row r2)
+                let Some(&dst_r1) = src_to_dst.get(&r1) else {
+                    continue;
+                };
+                let Some(&dst_r2) = src_to_dst.get(&r2) else {
+                    continue;
+                };
+                let span = r2 - r1;
+                if dst_r2 < dst_r1 || dst_r2 - dst_r1 != span {
+                    continue;
+                }
+                let contiguous =
+                    (0..=span).all(|off| src_to_dst.get(&(r1 + off)) == Some(&(dst_r1 + off)));
+                if !contiguous {
+                    continue;
+                }
+                (dst_r1, c1, dst_r2, c2)
+            } else {
+                continue;
+            };
+
+            let Some(bytes) = load_picture_bytes(src_wb, pic) else {
+                continue;
+            };
+            let part = sheetcore::pic_write::memory_part(&bytes, &pic.ext);
+            dst_sh.pictures.push(sheetcore::pic::Picture {
+                rect: new_rect,
+                off: pic.off,
+                part,
+                data: Some(Arc::new(bytes)),
+                ext: pic.ext.clone(),
+                name: pic.name.clone(),
+                rot_deg: pic.rot_deg,
+                crop: pic.crop,
+            });
+            floating_copied += 1;
+        }
+        if !dst_sh.pictures.is_empty() {
+            dst_sh.pictures_dirty = true;
+        }
+    }
+
+    dst_sh.edited = true;
+    out_wb.sheets.push(dst_sh);
+
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
+    let tmp = TempFileGuard::reserve("xlsx")?;
+    let _ = std::fs::remove_file(tmp.path());
+    sheetcore::xlsx::save_atomic(tmp.path(), &out_wb).map_err(|e| {
+        let clean = tmp.sanitize(&e.to_string(), rel_path);
+        guard_err(
+            HostExcType::RuntimeError,
+            format!("failed to generate filtered xlsx '{rel_path}': {clean}"),
+        )
+    })?;
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
+    let bytes = std::fs::read(tmp.path()).map_err(|e| {
+        guard_err(
+            HostExcType::OSError,
+            format!("failed to read generated filtered xlsx: {}", e.kind()),
+        )
+    })?;
+    let created = output_dir.write_new_file(rel_path, &bytes)?;
+    let images_copied = floating_copied + out_wb.cell_images.len();
+
+    Ok(FilteredXlsxExportReceipt {
+        created,
+        sheet_name,
+        rows_written: kept_rows.len(),
+        images_copied,
+    })
+}
+
 fn load_picture_bytes(wb: &Workbook, pic: &sheetcore::pic::Picture) -> Option<Vec<u8>> {
     if let Some(data) = pic.data.as_ref() {
         return Some(data.as_ref().clone());
     }
-    if let Some(path) = wb.path.as_deref()
-        && !pic.part.is_empty()
+    if !pic.part.is_empty()
+        && let Some(path) = wb.decrypted.as_deref().or(wb.path.as_deref())
     {
         return sheetcore::pic::read_part(path, &pic.part);
     }
@@ -1100,11 +1586,19 @@ fn find_sheet_image_bytes(
         });
     }
     // 2. Containing anchor rect match on floating pictures
-    if let Some(pic) = sh
-        .pictures
-        .iter()
-        .find(|p| r >= p.rect.0 && r < p.rect.2 && c >= p.rect.1 && c < p.rect.3)
-    {
+    if let Some(pic) = sh.pictures.iter().find(|p| {
+        let r_in = if p.rect.2 == p.rect.0 || p.off[3] > 0 {
+            r >= p.rect.0 && r <= p.rect.2
+        } else {
+            r >= p.rect.0 && r < p.rect.2
+        };
+        let c_in = if p.rect.3 == p.rect.1 || p.off[2] > 0 {
+            c >= p.rect.1 && c <= p.rect.3
+        } else {
+            c >= p.rect.1 && c < p.rect.3
+        };
+        r_in && c_in
+    }) {
         return load_picture_bytes(wb, pic).ok_or_else(|| {
             guard_err(
                 HostExcType::RuntimeError,

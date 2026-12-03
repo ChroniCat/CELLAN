@@ -19,7 +19,8 @@ use sheetcore::pic::Picture;
 use super::host_ops::WorkbookBridge;
 use super::{
     HostRequest, HostResponse, OutputDirSpec, SandboxCancel, SandboxConfig, SandboxError,
-    SandboxHost, SandboxLimits, mount_specs_from_paths, run_sandbox_subprocess,
+    SandboxHost, SandboxLimits, SandboxProgress, TimeoutKind, mount_specs_from_paths,
+    run_sandbox_subprocess,
 };
 use crate::SheetApp;
 use crate::test_env::TestEnv;
@@ -236,6 +237,56 @@ fn assert_no_host_path_leak(text: &str, forbidden: &[&str], context: &str) {
     }
 }
 
+/// Verifies a `fit="contain"` floating picture uses OOXML single-cell `twoCellAnchor`
+/// (`rect == (r, c, r, c)` with non-negative EMU `off`), stays strictly inside cell `(r, c)`,
+/// is centered horizontally and vertically, and preserves the image's aspect ratio.
+fn assert_contain_picture_in_cell(
+    sh: &sheetcore::model::Sheet,
+    pic: &Picture,
+    r: u32,
+    c: u32,
+    img_w: u32,
+    img_h: u32,
+    label: &str,
+) {
+    assert_eq!(
+        pic.rect,
+        (r, c, r, c),
+        "{label}: fit='contain' must use OOXML single-cell anchor (r,c,r,c)"
+    );
+    let [dx1, dy1, dx2, dy2] = pic.off;
+    assert!(
+        dx1 >= 0 && dy1 >= 0 && dx2 > dx1 && dy2 > dy1,
+        "{label}: EMU offsets must be non-negative and positive-area, got {:?}",
+        pic.off
+    );
+    let cell_w = f64::from(sh.cols.size(c));
+    let cell_h = f64::from(sh.rows.size(r));
+    let left_px = dx1 as f64 / 9525.0;
+    let top_px = dy1 as f64 / 9525.0;
+    let right_px = dx2 as f64 / 9525.0;
+    let bottom_px = dy2 as f64 / 9525.0;
+    assert!(
+        left_px >= -0.01 && top_px >= -0.01 && right_px <= cell_w + 0.05 && bottom_px <= cell_h + 0.05,
+        "{label}: rendered rect ({left_px:.2},{top_px:.2})-({right_px:.2},{bottom_px:.2}) escaped cell ({cell_w:.2}x{cell_h:.2})"
+    );
+    let draw_w = right_px - left_px;
+    let draw_h = bottom_px - top_px;
+    let expected_aspect = f64::from(img_w) / f64::from(img_h);
+    let actual_aspect = draw_w / draw_h;
+    let rel_err = (actual_aspect - expected_aspect).abs() / expected_aspect;
+    assert!(
+        rel_err < 0.02,
+        "{label}: aspect ratio distorted: expected {expected_aspect:.4} ({img_w}x{img_h}), got {actual_aspect:.4} ({draw_w:.2}x{draw_h:.2} in cell {cell_w:.1}x{cell_h:.1})"
+    );
+    let right_margin = cell_w - right_px;
+    let bottom_margin = cell_h - bottom_px;
+    assert!(
+        (left_px - right_margin).abs() < 0.5 && (top_px - bottom_margin).abs() < 0.5,
+        "{label}: image not centered: margins L={left_px:.2} R={right_margin:.2} T={top_px:.2} B={bottom_margin:.2}"
+    );
+}
+
 // =========================================================================
 // 1. End-to-End Business Scenarios
 // =========================================================================
@@ -434,8 +485,17 @@ print(f"processed {len(inserted)} images")
         Some([0xE8, 0xF0, 0xFE])
     );
     assert_eq!(sh.pictures.len(), 4);
-    for idx in 0..4u32 {
-        assert_eq!(sh.pictures[idx as usize].rect, (idx + 1, 2, idx + 2, 3));
+    let expected_dims = [(120u32, 80u32), (160, 100), (800, 533), (96, 64)];
+    for (idx, &(iw, ih)) in expected_dims.iter().enumerate() {
+        assert_contain_picture_in_cell(
+            sh,
+            &sh.pictures[idx],
+            (idx as u32) + 1,
+            2,
+            iw,
+            ih,
+            &format!("scenario1 live pic[{idx}]"),
+        );
     }
     assert!((sh.cols.size(0) - 220.0).abs() < 0.5);
     assert!((sh.cols.size(1) - 110.0).abs() < 0.5);
@@ -443,7 +503,7 @@ print(f"processed {len(inserted)} images")
     assert!((sh.rows.size(0) - 28.0).abs() < 0.5);
     assert!((sh.rows.size(3) - 133.0).abs() < 1.0);
 
-    // Save to .xlsx and reload cleanly with all 4 images & decoded dimensions intact
+    // Save to .xlsx and reload cleanly with all 4 images, aspect-ratio off & decoded dimensions intact
     let out_xlsx = chat.env.path("saved_catalog.xlsx");
     sheetcore::xlsx::save_atomic(&out_xlsx, &chat.app.wb).unwrap();
     let reloaded = sheetcore::xlsx::load(&out_xlsx).unwrap();
@@ -453,7 +513,18 @@ print(f"processed {len(inserted)} images")
     assert_eq!(rsh.value(3, 0), Value::Text("03_高清展示图_SKU103".into()));
     assert_eq!(rsh.pictures.len(), 4);
     for (idx, pic) in rsh.pictures.iter().enumerate() {
-        assert_eq!(pic.rect, ((idx as u32) + 1, 2, (idx as u32) + 2, 3));
+        let (iw, ih) = expected_dims[idx];
+        assert_eq!(pic.rect, sh.pictures[idx].rect);
+        assert_eq!(pic.off, sh.pictures[idx].off);
+        assert_contain_picture_in_cell(
+            rsh,
+            pic,
+            (idx as u32) + 1,
+            2,
+            iw,
+            ih,
+            &format!("scenario1 reloaded pic[{idx}]"),
+        );
         let raw = pic
             .data
             .as_ref()
@@ -1125,6 +1196,7 @@ fn security_uncatchable_limits_and_real_job_object_small_step_memory_bomb() {
         cfg.limits = SandboxLimits {
             max_feed_duration_ms: 15_000,
             wall_timeout_ms: 15_000,
+            idle_timeout_ms: 15_000,
             max_memory_bytes: 512 * 1024 * 1024, // disable Monty soft hint so OS Job Object proves hard kill!
             max_process_memory_bytes: 96 * 1024 * 1024,
             max_recursion_depth: 256,
@@ -1499,6 +1571,854 @@ logs
     assert!(!out_dir.join("q3.xlsx").exists());
 }
 
+// =========================================================================
+// 3. Sandbox Polish Verification Suite (Image Fit, Embed/DISPIMG, Styled Split,
+//    Live Progress & Idle/Wall Timeouts, Drag-Drop Folder Mount & Quick Chips)
+// =========================================================================
+
+/// Verifies `wb_insert_image` aspect-ratio preservation (`fit="contain"` default &
+/// `fit="cell"` alias), call-order invariance (resize BEFORE vs AFTER insert),
+/// `fit="stretch"` full-cell mode, `.xlsx` save+reload fidelity, and `export_sheet_image`
+/// lookup on single-cell `contain` anchors.
+#[test]
+fn polish_image_aspect_ratio_contain_call_order_invariance_stretch_and_roundtrip() {
+    let env = TestEnv::new("sbx_polish_img_fit");
+    let dir = env.path("photos");
+    let out_dir = env.path("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Landscape 160x90 (16:9) and portrait 90x160 (9:16)
+    let land_png = make_png(160, 90, [30, 140, 210]);
+    let port_png = make_png(90, 160, [210, 70, 50]);
+    std::fs::write(dir.join("landscape.png"), &land_png).unwrap();
+    std::fs::write(dir.join("portrait.png"), &port_png).unwrap();
+
+    let mounts = mount_specs_from_paths(&[dir.clone()]);
+    let out_spec = OutputDirSpec::new(out_dir.clone());
+
+    let ctx = egui::Context::default();
+    let mut app_before = SheetApp::new_with_context(&ctx, None);
+    let mut app_after = SheetApp::new_with_context(&ctx, None);
+
+    // Order A: set col widths & row heights FIRST, THEN insert images
+    let script_resize_first = r#"
+wb_set_col_width(2, 200)
+wb_set_col_width(3, 120)
+wb_set_row_height(2, 120)
+wb_set_row_height(3, 200)
+wb_set_row_height(4, 90)
+m_land_default = wb_insert_image(2, 2, "/input/landscape.png")
+m_port_contain = wb_insert_image(2, 3, "/input/portrait.png", fit="contain")
+m_land_cell = wb_insert_image(3, 2, "/input/landscape.png", fit="cell")
+m_port_cell = wb_insert_image(3, 3, "/input/portrait.png", fit="cell")
+m_stretch = wb_insert_image(4, 2, "/input/landscape.png", fit="stretch")
+exp = export_sheet_image("contain_b2.png", "B2")
+{
+    "fits": [m_land_default["fit"], m_port_contain["fit"], m_land_cell["fit"], m_port_cell["fit"], m_stretch["fit"]],
+    "exported": exp["path"],
+}
+"#;
+
+    // Order B: insert images FIRST (against default cell sizes), THEN set col widths & row heights
+    let script_insert_first = r#"
+m_land_default = wb_insert_image(2, 2, "/input/landscape.png")
+m_port_contain = wb_insert_image(2, 3, "/input/portrait.png", fit="contain")
+m_land_cell = wb_insert_image(3, 2, "/input/landscape.png", fit="cell")
+m_port_cell = wb_insert_image(3, 3, "/input/portrait.png", fit="cell")
+m_stretch = wb_insert_image(4, 2, "/input/landscape.png", fit="stretch")
+wb_set_col_width(2, 200)
+wb_set_col_width(3, 120)
+wb_set_row_height(2, 120)
+wb_set_row_height(3, 200)
+wb_set_row_height(4, 90)
+{
+    "fits": [m_land_default["fit"], m_port_contain["fit"], m_land_cell["fit"], m_port_cell["fit"], m_stretch["fit"]],
+}
+"#;
+
+    let mut bridge_a = WorkbookBridge::from_app(&app_before, &mounts, Some(out_spec.clone())).unwrap();
+    let mut cfg_a = SandboxConfig::new(script_resize_first);
+    cfg_a.input_mounts = mounts.clone();
+    cfg_a.output_dir = Some(out_spec);
+    let res_a = run_sandbox_subprocess(&cfg_a, &mut bridge_a, &SandboxCancel::new()).unwrap();
+    assert_eq!(
+        res_a.value["fits"],
+        json!(["contain", "contain", "contain", "contain", "stretch"])
+    );
+    assert_eq!(res_a.value["exported"], "/output/contain_b2.png");
+    let exported_img =
+        image::load_from_memory(&std::fs::read(out_dir.join("contain_b2.png")).unwrap()).unwrap();
+    assert_eq!((exported_img.width(), exported_img.height()), (160, 90));
+    bridge_a.into_patch().commit_to_app(&mut app_before).unwrap();
+
+    let mut bridge_b = WorkbookBridge::from_app(&app_after, &mounts, None).unwrap();
+    let mut cfg_b = SandboxConfig::new(script_insert_first);
+    cfg_b.input_mounts = mounts;
+    let res_b = run_sandbox_subprocess(&cfg_b, &mut bridge_b, &SandboxCancel::new()).unwrap();
+    assert_eq!(
+        res_b.value["fits"],
+        json!(["contain", "contain", "contain", "contain", "stretch"])
+    );
+    bridge_b.into_patch().commit_to_app(&mut app_after).unwrap();
+
+    let sh_a = app_before.wb.sheet(0);
+    let sh_b = app_after.wb.sheet(0);
+    assert_eq!(sh_a.pictures.len(), 5);
+    assert_eq!(sh_b.pictures.len(), 5);
+
+    // Call-order invariance: Order A and Order B must produce IDENTICAL rect & off for every picture!
+    for i in 0..5 {
+        assert_eq!(
+            sh_a.pictures[i].rect, sh_b.pictures[i].rect,
+            "picture[{i}] rect differs between resize-before vs resize-after"
+        );
+        assert_eq!(
+            sh_a.pictures[i].off, sh_b.pictures[i].off,
+            "picture[{i}] off differs between resize-before vs resize-after"
+        );
+    }
+
+    // Verify all 4 contain/cell pictures preserve aspect ratio inside their target cells
+    let contain_specs = [
+        (0usize, 1u32, 1u32, 160u32, 90u32, "B2 landscape default"),
+        (1, 1, 2, 90, 160, "C2 portrait contain"),
+        (2, 2, 1, 160, 90, "B3 landscape cell-alias"),
+        (3, 2, 2, 90, 160, "C3 portrait cell-alias"),
+    ];
+    for &(idx, r, c, iw, ih, lbl) in &contain_specs {
+        assert_contain_picture_in_cell(sh_a, &sh_a.pictures[idx], r, c, iw, ih, lbl);
+    }
+    // Verify fit="stretch" fills full cell B4 (row 3, col 1 -> (3, 1, 4, 2)) with [0; 4]
+    assert_eq!(sh_a.pictures[4].rect, (3, 1, 4, 2));
+    assert_eq!(sh_a.pictures[4].off, [0; 4]);
+
+    // Save + reload .xlsx and verify every picture's rect, off, aspect ratio, and bytes survive cleanly
+    let xlsx_path = env.path("fit_roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_path, &app_after.wb).unwrap();
+    let reloaded = sheetcore::xlsx::load(&xlsx_path).unwrap();
+    let rsh = &reloaded.sheets[0];
+    assert_eq!(rsh.pictures.len(), 5);
+    for i in 0..5 {
+        assert_eq!(rsh.pictures[i].rect, sh_b.pictures[i].rect);
+        assert_eq!(rsh.pictures[i].off, sh_b.pictures[i].off);
+    }
+    for &(idx, r, c, iw, ih, lbl) in &contain_specs {
+        assert_contain_picture_in_cell(
+            rsh,
+            &rsh.pictures[idx],
+            r,
+            c,
+            iw,
+            ih,
+            &format!("reloaded {lbl}"),
+        );
+    }
+    assert_eq!(rsh.pictures[4].rect, (3, 1, 4, 2));
+    assert_eq!(rsh.pictures[4].off, [0; 4]);
+}
+
+/// Verifies `wb_insert_image(..., fit="embed")` (`DISPIMG`) end-to-end through Mock-LLM ->
+/// Confirmation Card -> Subprocess -> Commit -> `.xlsx` Save & Reload -> One-Click AI Undo,
+/// including MULTIPLE distinct images, duplicate reuse across sheets, and preserving
+/// pre-existing `cell_images` untouched on undo (zero leaked entries!).
+#[test]
+fn polish_embedded_dispimg_multi_image_save_reload_and_clean_one_click_undo() {
+    let mut chat = MockAiSession::new("sbx_polish_embed_undo");
+    let img_dir = chat.env.path("embed_imgs");
+    std::fs::create_dir_all(&img_dir).unwrap();
+
+    let img_a_bytes = make_png(96, 64, [20, 160, 90]);
+    let img_b_bytes = make_jpeg(64, 96, [220, 80, 30]);
+    std::fs::write(img_dir.join("alpha.png"), &img_a_bytes).unwrap();
+    std::fs::write(img_dir.join("beta.jpg"), &img_b_bytes).unwrap();
+
+    // Seed a pre-existing DISPIMG cell image in A1 that MUST survive AI undo untouched!
+    let pre_bytes = make_png(24, 24, [120, 120, 120]);
+    chat.app.wb.cell_images.insert(
+        "ID_PREEXISTING_KEEP".into(),
+        CellImage {
+            data: Arc::new(pre_bytes.clone()),
+            ext: "png".into(),
+            alt: "keep.png".into(),
+            width: 24,
+            height: 24,
+        },
+    );
+    chat.app
+        .wb
+        .cell_image_catalog
+        .insert("ID_PREEXISTING_KEEP".into());
+    chat.app.wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("keep.png".into()),
+            formula: Some("_xlfn.DISPIMG(\"ID_PREEXISTING_KEEP\",1)".into()),
+        },
+    );
+
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, img_dir);
+    chat.app.start_ai_prompt("以单元格嵌入图插入两张图片并新建副表".into());
+    let (req1, _) = chat.next_request_no_auto_confirm(10);
+
+    let script = r##"
+a1 = wb_insert_image(2, 2, "/input/alpha.png", fit="embed")
+wb_set_cell(2, 2, bold=True, fill_hex="#FFF8E1")
+b1 = wb_insert_image(3, 2, "/input/beta.jpg", fit="embed")
+a2 = wb_insert_image(4, 2, "/input/alpha.png", fit="embed")
+wb_manage_sheet("create", "副图册")
+a3 = wb_insert_image(2, 2, "/input/alpha.png", fit="embed")
+{"a1": a1, "b1": b1, "a2_id": a2["image_id"], "a3_id": a3["image_id"]}
+"##;
+    respond_sse(req1, run_python_tool_event("嵌入单元格图片", script));
+
+    chat.poll_until(10, |app| app.ai.pending_python.is_some());
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (req2, req2_body) = chat.next_request_no_auto_confirm(25);
+    let obs_msg = req2_body["messages"].as_array().unwrap().last().unwrap();
+    let obs: JsonValue = serde_json::from_str(obs_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(obs["ok"], true, "embed run failed: {obs}");
+    assert_eq!(obs["value"]["a1"]["fit"], "embed");
+    assert_eq!(obs["value"]["b1"]["fit"], "embed");
+    let id_a = obs["value"]["a1"]["image_id"].as_str().unwrap().to_owned();
+    let id_b = obs["value"]["b1"]["image_id"].as_str().unwrap().to_owned();
+    assert!(id_a.starts_with("ID_"));
+    assert!(id_b.starts_with("ID_"));
+    assert_ne!(id_a, id_b);
+    assert_eq!(obs["value"]["a2_id"], id_a);
+    assert_eq!(obs["value"]["a3_id"], id_a);
+
+    respond_sse(
+        req2,
+        json!({"choices": [{"delta": {"content": "已嵌入单元格图片。"}}]}),
+    );
+    chat.poll_until(10, |app| !app.ai.busy);
+
+    // Live workbook assertions
+    assert_eq!(chat.app.wb.sheets.len(), 2);
+    assert_eq!(chat.app.wb.cell_images.len(), 3);
+    assert!(chat.app.wb.cell_images.contains_key("ID_PREEXISTING_KEEP"));
+    assert_eq!(chat.app.wb.cell_images[&id_a].data.as_slice(), img_a_bytes.as_slice());
+    assert_eq!(chat.app.wb.cell_images[&id_b].data.as_slice(), img_b_bytes.as_slice());
+    let f_b2 = chat.app.wb.sheet(0).get(1, 1).unwrap().formula.as_deref().unwrap().to_owned();
+    let f_b3 = chat.app.wb.sheet(0).get(2, 1).unwrap().formula.as_deref().unwrap().to_owned();
+    let f_b4 = chat.app.wb.sheet(0).get(3, 1).unwrap().formula.as_deref().unwrap().to_owned();
+    let f_s2 = chat.app.wb.sheet(1).get(1, 1).unwrap().formula.as_deref().unwrap().to_owned();
+    assert_eq!(f_b2, format!("_xlfn.DISPIMG(\"{id_a}\",1)"));
+    assert_eq!(f_b3, format!("_xlfn.DISPIMG(\"{id_b}\",1)"));
+    assert_eq!(f_b4, format!("_xlfn.DISPIMG(\"{id_a}\",1)"));
+    assert_eq!(f_s2, format!("_xlfn.DISPIMG(\"{id_a}\",1)"));
+    assert!(chat.app.wb.styles.get(chat.app.wb.sheet(0).style_of(1, 1)).bold);
+
+    // Save to .xlsx & reload cleanly with all embedded cell_images bytes intact
+    let saved_path = chat.env.path("embedded_saved.xlsx");
+    sheetcore::xlsx::save_atomic(&saved_path, &chat.app.wb).unwrap();
+    let reloaded = sheetcore::xlsx::load(&saved_path).unwrap();
+    assert_eq!(reloaded.cell_images.len(), 3);
+    assert_eq!(reloaded.cell_images[&id_a].data.as_slice(), img_a_bytes.as_slice());
+    assert_eq!(reloaded.cell_images[&id_b].data.as_slice(), img_b_bytes.as_slice());
+    assert_eq!(reloaded.cell_images["ID_PREEXISTING_KEEP"].data.as_slice(), pre_bytes.as_slice());
+    assert!(reloaded.sheets[0].get(1, 1).unwrap().formula.as_deref().unwrap().contains(&id_a));
+    assert!(reloaded.sheets[0].get(2, 1).unwrap().formula.as_deref().unwrap().contains(&id_b));
+
+    // One-click AI Undo cleanly removes ALL added formulas, added sheet, AND added cell_images
+    // while keeping pre-existing cell_image 100% intact!
+    assert!(!chat.app.ai.messages.last().unwrap().undo_ids.is_empty());
+    chat.app.undo_last_ai_change();
+    assert_eq!(chat.app.wb.sheets.len(), 1);
+    assert_eq!(chat.app.wb.sheet(0).value(1, 1), Value::Empty);
+    assert!(chat.app.wb.sheet(0).get(1, 1).and_then(|c| c.formula.clone()).is_none());
+    assert!(chat.app.wb.sheet(0).get(2, 1).and_then(|c| c.formula.clone()).is_none());
+    assert!(chat.app.wb.sheet(0).get(3, 1).and_then(|c| c.formula.clone()).is_none());
+    assert!(!chat.app.wb.cell_images.contains_key(&id_a), "id_a leaked in wb.cell_images after undo");
+    assert!(!chat.app.wb.cell_images.contains_key(&id_b), "id_b leaked in wb.cell_images after undo");
+    assert!(!chat.app.wb.cell_image_catalog.contains(&id_a), "id_a leaked in cell_image_catalog");
+    assert!(!chat.app.wb.cell_image_catalog.contains(&id_b), "id_b leaked in cell_image_catalog");
+    assert_eq!(chat.app.wb.cell_images.len(), 1);
+    assert!(chat.app.wb.cell_images.contains_key("ID_PREEXISTING_KEEP"));
+    assert!(
+        chat.app.wb.sheet(0).get(0, 0).unwrap().formula.as_deref().unwrap().contains("ID_PREEXISTING_KEEP")
+    );
+
+    // Resaving after undo prunes undone images on disk too
+    let after_undo_path = chat.env.path("embedded_after_undo.xlsx");
+    sheetcore::xlsx::save_atomic(&after_undo_path, &chat.app.wb).unwrap();
+    let reloaded_undo = sheetcore::xlsx::load(&after_undo_path).unwrap();
+    assert_eq!(reloaded_undo.cell_images.len(), 1);
+    assert!(reloaded_undo.cell_images.contains_key("ID_PREEXISTING_KEEP"));
+}
+
+/// Verifies `export_filtered_xlsx` end-to-end via real subprocess grouping rows by department:
+/// bold colored headers, custom number formats (`#,##0.00`), custom col widths & remapped
+/// row heights, remapped merges (header & contiguous kept data block; non-contiguous dropped),
+/// formulas (`values_only=False` vs `values_only=True`), lazy disk-backed floating `Picture`s
+/// (`contain` & `stretch`), embedded `DISPIMG` `CellImage`, `include_images=False` (with NO
+/// dangling `DISPIMG` formulas), AND Create-Only overwrite protection with zero host path leak.
+#[test]
+fn polish_styled_filtered_export_by_department_full_fidelity_and_create_only() {
+    let env = TestEnv::new("sbx_polish_filtered_export");
+    let root = env.path("split_root");
+    let out_dir = root.join("secret_output_dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Sentinel existing file in /output that MUST NOT be overwritten
+    let existing_sentinel = out_dir.join("existing.xlsx");
+    std::fs::write(&existing_sentinel, b"DO_NOT_OVERWRITE_SENTINEL").unwrap();
+
+    // Build a richly styled source workbook and save+reload from disk so floating pictures are lazy (`data: None`)
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].name = "费用台账".into();
+
+    let mut title_st = sheetcore::style::CellStyle::default();
+    title_st.bold = true;
+    title_st.fill = Some([0x1F, 0x4E, 0x78]);
+    title_st.color = [0xFF, 0xFF, 0xFF];
+    let title_sid = seed.styles.intern(title_st);
+
+    let mut hdr_st = sheetcore::style::CellStyle::default();
+    hdr_st.bold = true;
+    hdr_st.fill = Some([0xE8, 0xF0, 0xFE]);
+    let hdr_sid = seed.styles.intern(hdr_st);
+
+    let mut money_st = sheetcore::style::CellStyle::default();
+    money_st.format = "#,##0.00".into();
+    money_st.fill = Some([0xFF, 0xF7, 0xE6]);
+    let money_sid = seed.styles.intern(money_st);
+
+    let sh = &mut seed.sheets[0];
+    // Row 0 (1-based row 1): merged title A1:F1
+    sh.set(0, 0, Cell { value: Value::Text("2026 部门费用明细".into()), formula: None });
+    for c in 0..6 {
+        sh.set_style(0, c, title_sid);
+    }
+    // Row 1 (1-based row 2): column headers
+    for (c, name) in ["部门", "项目", "单价", "金额", "备注", "凭证"].iter().enumerate() {
+        sh.set(1, c as u32, Cell { value: Value::Text((*name).into()), formula: None });
+        sh.set_style(1, c as u32, hdr_sid);
+    }
+    // Data rows:
+    // Row 2 (1-based 3): 研发部, 云服务器, 100.5, =C3*2 (=201.0), 研发合并备注, [floating contain pic]
+    // Row 3 (1-based 4): 研发部, 域名续费, 49.5,  =C4*2 (=99.0),  (merged with E3), empty
+    // Row 4 (1-based 5): 市场部, 展会物料, 350.0, =C5*2 (=700.0), 市场备注,       [floating stretch pic]
+    // Row 5 (1-based 6): 研发部, 办公外设, 88.25, =C6*2 (=176.5), 外设备注,       [DISPIMG cell image]
+    let rows_data = [
+        (2u32, "研发部", "云服务器", 100.5, "=C3*2", Some("研发合并备注")),
+        (3, "研发部", "域名续费", 49.5, "=C4*2", None),
+        (4, "市场部", "展会物料", 350.0, "=C5*2", Some("市场备注")),
+        (5, "研发部", "办公外设", 88.25, "=C6*2", Some("外设备注")),
+    ];
+    for &(r, dept, item, price, formula, note) in &rows_data {
+        sh.set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+        sh.set(r, 1, Cell { value: Value::Text(item.into()), formula: None });
+        sh.set(r, 2, Cell { value: Value::Number(price), formula: None });
+        sh.set(r, 3, Cell { value: Value::Empty, formula: Some(formula.into()) });
+        if let Some(n) = note {
+            sh.set(r, 4, Cell { value: Value::Text(n.into()), formula: None });
+        }
+        sh.set_style(r, 2, money_sid);
+        sh.set_style(r, 3, money_sid);
+    }
+    sh.styles_dirty = true;
+
+    // Custom column widths and row heights
+    for (c, w) in [(0, 110.0), (1, 140.0), (2, 95.0), (3, 125.0), (4, 135.0), (5, 165.0)] {
+        sh.cols.set(c, w);
+    }
+    for (r, h) in [(0, 34.0), (1, 26.0), (2, 52.0), (3, 44.0), (4, 60.0), (5, 72.0)] {
+        sh.rows.set(r, h);
+    }
+    sh.layout_dirty = true;
+
+    // Merges:
+    // - Header merge A1:F1 (0,0,0,5) -> must appear in every split
+    // - Contiguous data merge E3:E4 (2,4,3,4) -> must remap to (2,4,3,4) in 研发部, absent in 市场部
+    // - Cross-dept merge B4:B5 (3,1,4,1) -> partially split, MUST be dropped in both splits!
+    sh.merges = vec![(0, 0, 0, 5), (2, 4, 3, 4), (3, 1, 4, 1)].into();
+    sh.merges_dirty = true;
+
+    // Floating picture 1 (研发部 row 2, col 5, single-cell contain anchor)
+    let rd_float_png = make_png(80, 40, [25, 130, 210]);
+    sh.pictures.push(Picture {
+        rect: (2, 5, 2, 5),
+        off: [19050, 9525, 1_500_000, 460_000],
+        part: sheetcore::pic_write::memory_part(&rd_float_png, "png"),
+        data: Some(Arc::new(rd_float_png.clone())),
+        ext: "png".into(),
+        name: "rd_float".into(),
+        rot_deg: 0.0,
+        crop: [0.0; 4],
+    });
+    // Floating picture 2 (市场部 row 4, col 5, stretch anchor)
+    let mk_float_png = make_png(48, 48, [220, 110, 40]);
+    sh.pictures.push(Picture {
+        rect: (4, 5, 5, 6),
+        off: [0; 4],
+        part: sheetcore::pic_write::memory_part(&mk_float_png, "png"),
+        data: Some(Arc::new(mk_float_png.clone())),
+        ext: "png".into(),
+        name: "mk_float".into(),
+        rot_deg: 0.0,
+        crop: [0.0; 4],
+    });
+    sh.pictures_dirty = true;
+
+    // Embedded DISPIMG cell image on row 5 (研发部), col 5
+    let rd_disp_png = make_png(36, 36, [180, 40, 140]);
+    seed.cell_images.insert(
+        "ID_VOUCHER_RD".into(),
+        CellImage {
+            data: Arc::new(rd_disp_png.clone()),
+            ext: "png".into(),
+            alt: "rd_voucher.png".into(),
+            width: 36,
+            height: 36,
+        },
+    );
+    seed.cell_image_catalog.insert("ID_VOUCHER_RD".into());
+    seed.sheets[0].set(
+        5,
+        5,
+        Cell {
+            value: Value::Text("rd_voucher.png".into()),
+            formula: Some("_xlfn.DISPIMG(\"ID_VOUCHER_RD\",1)".into()),
+        },
+    );
+
+    // Recalculate formulas, save to disk, and reload so pictures are lazy (`data: None`)!
+    sheetcore::formula::recalc_all(&mut seed);
+    let src_path = root.join("source_styled.xlsx");
+    sheetcore::xlsx::save_atomic(&src_path, &seed).unwrap();
+    let loaded_src = sheetcore::xlsx::load(&src_path).unwrap();
+    assert!(loaded_src.sheets[0].pictures[0].data.is_none());
+
+    let out_spec = OutputDirSpec::new(out_dir.clone());
+    let mut bridge =
+        WorkbookBridge::from_workbook(&loaded_src, 0, &[], Some(out_spec.clone())).unwrap();
+
+    let script = r#"
+rng = wb_read_range("A3:A6")
+groups = {}
+for idx, row in enumerate(rng["values"], start=3):
+    dept = row[0]
+    groups.setdefault(dept, []).append(idx)
+
+exports = {}
+for dept, row_nums in sorted(groups.items()):
+    exports[dept] = export_filtered_xlsx(f"by_dept/{dept}.xlsx", row_nums, header_rows=2, include_images=True, values_only=False)
+
+rd_vals = export_filtered_xlsx("by_dept/研发部_纯值.xlsx", groups["研发部"], header_rows=2, include_images=True, values_only=True)
+rd_noimg = export_filtered_xlsx("by_dept/研发部_无图.xlsx", groups["研发部"], header_rows=2, include_images=False, values_only=False)
+
+def must_exist_err(path, rows):
+    try:
+        export_filtered_xlsx(path, rows, header_rows=2)
+    except FileExistsError as e:
+        return str(e)
+    raise AssertionError(f"expected FileExistsError for {path}")
+
+err_existing = must_exist_err("existing.xlsx", groups["研发部"])
+err_dup = must_exist_err("by_dept/研发部.xlsx", groups["研发部"])
+
+{
+    "exports": exports,
+    "rd_vals": rd_vals,
+    "rd_noimg": rd_noimg,
+    "err_existing": err_existing,
+    "err_dup": err_dup,
+}
+"#;
+
+    let mut cfg = SandboxConfig::new(script);
+    cfg.output_dir = Some(out_spec);
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+
+    // Ensure no host path leaked in errors or responses
+    assert_no_host_path_leak(
+        &res.value.to_string(),
+        &[&root.to_string_lossy(), &out_dir.to_string_lossy(), "secret_output_dir"],
+        "export_filtered_xlsx response",
+    );
+    assert_eq!(res.value["exports"]["研发部"]["rows"], 5); // 2 headers + 3 rows
+    assert_eq!(res.value["exports"]["研发部"]["images"], 2); // 1 floating + 1 DISPIMG
+    assert_eq!(res.value["exports"]["市场部"]["rows"], 3); // 2 headers + 1 row
+    assert_eq!(res.value["exports"]["市场部"]["images"], 1); // 1 floating only
+    assert_eq!(res.value["rd_noimg"]["images"], 0);
+
+    // 1. Reload 研发部.xlsx (values_only=False, include_images=True)
+    let rd_path = out_dir.join("by_dept").join("研发部.xlsx");
+    let rd_wb = sheetcore::xlsx::load(&rd_path).unwrap();
+    let rd_sh = &rd_wb.sheets[0];
+    assert_eq!(rd_sh.name, "费用台账");
+    assert_eq!(rd_sh.value(0, 0), Value::Text("2026 部门费用明细".into()));
+    assert_eq!(rd_sh.value(2, 1), Value::Text("云服务器".into()));
+    assert_eq!(rd_sh.value(3, 1), Value::Text("域名续费".into()));
+    assert_eq!(rd_sh.value(4, 1), Value::Text("办公外设".into())); // src row 5 -> dst row 4!
+    assert_eq!(rd_sh.value(5, 1), Value::Empty);
+    // Preserved styles (bold, fill, number format)
+    let st_title = rd_wb.styles.get(rd_sh.style_of(0, 0));
+    assert!(st_title.bold);
+    assert_eq!(st_title.fill, Some([0x1F, 0x4E, 0x78]));
+    let st_hdr = rd_wb.styles.get(rd_sh.style_of(1, 0));
+    assert!(st_hdr.bold);
+    assert_eq!(st_hdr.fill, Some([0xE8, 0xF0, 0xFE]));
+    let st_money = rd_wb.styles.get(rd_sh.style_of(4, 3));
+    assert_eq!(st_money.format, "#,##0.00");
+    assert_eq!(st_money.fill, Some([0xFF, 0xF7, 0xE6]));
+    // Preserved col widths & remapped row heights (src row 5 height 72.0 -> dst row 4!)
+    assert!((rd_sh.cols.size(1) - 140.0).abs() < 2.0);
+    assert!((rd_sh.cols.size(5) - 165.0).abs() < 2.0);
+    assert!((rd_sh.rows.size(0) - 34.0).abs() < 1.0);
+    assert!((rd_sh.rows.size(2) - 52.0).abs() < 1.0);
+    assert!((rd_sh.rows.size(4) - 72.0).abs() < 1.0);
+    // Remapped merges: A1:F1 & E3:E4 kept, cross-dept B4:B5 dropped!
+    assert!(rd_sh.merges.contains(&(0, 0, 0, 5)));
+    assert!(rd_sh.merges.contains(&(2, 4, 3, 4)));
+    assert_eq!(rd_sh.merges.len(), 2);
+    // Formulas preserved under values_only=False
+    assert!(rd_sh.get(2, 3).unwrap().formula.is_some());
+    assert!(rd_sh.get(4, 3).unwrap().formula.is_some());
+    // Floating picture copied with exact rect, off, and bytes
+    assert_eq!(rd_sh.pictures.len(), 1);
+    assert_eq!(rd_sh.pictures[0].rect, (2, 5, 2, 5));
+    assert_eq!(rd_sh.pictures[0].off, [19050, 9525, 1_500_000, 460_000]);
+    let rd_pic_bytes = sheetcore::pic::read_part(&rd_path, &rd_sh.pictures[0].part).unwrap();
+    assert_eq!(rd_pic_bytes, rd_float_png);
+    // Embedded DISPIMG copied & remapped to dst row 4, col 5
+    assert_eq!(rd_wb.cell_images.len(), 1);
+    assert_eq!(rd_wb.cell_images["ID_VOUCHER_RD"].data.as_slice(), rd_disp_png.as_slice());
+    assert!(
+        rd_sh.get(4, 5).unwrap().formula.as_deref().unwrap().contains("ID_VOUCHER_RD")
+    );
+
+    // 2. Reload 市场部.xlsx
+    let mk_path = out_dir.join("by_dept").join("市场部.xlsx");
+    let mk_wb = sheetcore::xlsx::load(&mk_path).unwrap();
+    let mk_sh = &mk_wb.sheets[0];
+    assert_eq!(mk_sh.value(2, 0), Value::Text("市场部".into()));
+    assert_eq!(mk_sh.value(2, 1), Value::Text("展会物料".into()));
+    assert_eq!(mk_sh.value(3, 0), Value::Empty);
+    assert!((mk_sh.rows.size(2) - 60.0).abs() < 1.0); // src row 4 -> dst row 2!
+    assert_eq!(mk_sh.merges.as_ref(), &[(0, 0, 0, 5)]); // only header merge
+    assert_eq!(mk_sh.pictures.len(), 1);
+    assert_eq!(mk_sh.pictures[0].rect, (2, 5, 3, 6)); // src (4,5,5,6) remapped to (2,5,3,6)!
+    let mk_pic_bytes = sheetcore::pic::read_part(&mk_path, &mk_sh.pictures[0].part).unwrap();
+    assert_eq!(mk_pic_bytes, mk_float_png);
+    assert!(mk_wb.cell_images.is_empty(), "市场部 must not copy 研发部's DISPIMG asset");
+
+    // 3. Reload 研发部_纯值.xlsx (values_only=True, include_images=True)
+    let rdv_wb = sheetcore::xlsx::load(&out_dir.join("by_dept").join("研发部_纯值.xlsx")).unwrap();
+    let rdv_sh = &rdv_wb.sheets[0];
+    assert!(rdv_sh.get(2, 3).unwrap().formula.is_none());
+    assert_eq!(rdv_sh.value(2, 3), Value::Number(201.0));
+    assert!(rdv_sh.get(4, 3).unwrap().formula.is_none());
+    assert_eq!(rdv_sh.value(4, 3), Value::Number(176.5));
+    // DISPIMG formula & asset still preserved when include_images=True!
+    assert_eq!(rdv_wb.cell_images.len(), 1);
+    assert!(rdv_sh.get(4, 5).unwrap().formula.as_deref().unwrap().contains("DISPIMG"));
+
+    // 4. Reload 研发部_无图.xlsx (include_images=False, values_only=False)
+    let rdni_wb = sheetcore::xlsx::load(&out_dir.join("by_dept").join("研发部_无图.xlsx")).unwrap();
+    let rdni_sh = &rdni_wb.sheets[0];
+    assert!(rdni_sh.pictures.is_empty());
+    assert!(rdni_wb.cell_images.is_empty());
+    // Must NOT leave a broken/dangling DISPIMG formula referencing a missing asset!
+    let f_noimg = rdni_sh.get(4, 5).and_then(|c| c.formula.clone());
+    assert!(
+        f_noimg
+            .as_deref()
+            .is_none_or(|f| !f.to_ascii_uppercase().contains("DISPIMG")),
+        "include_images=False must not leave dangling DISPIMG formula, got: {f_noimg:?}"
+    );
+    // Regular formula still preserved since values_only=False
+    assert!(rdni_sh.get(2, 3).unwrap().formula.is_some());
+
+    // Sentinel untouched
+    assert_eq!(std::fs::read(&existing_sentinel).unwrap(), b"DO_NOT_OVERWRITE_SENTINEL");
+}
+
+/// Verifies live `SandboxProgress` counters (`cells_written`, `images_inserted`,
+/// `files_exported`, `host_calls`) update during execution and surface in AI panel
+/// `status_hint`, AND verifies decoupled idle timeout vs active-progress survival vs
+/// wall timeout with zero orphan worker processes.
+#[test]
+fn polish_live_progress_counters_status_hint_and_idle_vs_wall_timeout() {
+    let env = TestEnv::new("sbx_polish_progress_timeouts");
+    let in_dir = env.path("in");
+    let out_dir = env.path("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(in_dir.join("p1.png"), make_png(40, 30, [50, 150, 200])).unwrap();
+    std::fs::write(in_dir.join("p2.png"), make_png(30, 40, [200, 100, 50])).unwrap();
+
+    // Part A: Live progress counters during real WorkbookBridge subprocess run + status_hint formatting
+    {
+        let mounts = mount_specs_from_paths(&[in_dir.clone()]);
+        let out_spec = OutputDirSpec::new(out_dir.clone());
+        let progress = Arc::new(SandboxProgress::new());
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("表头".into()), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Text("数据1".into()), formula: None });
+        let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, Some(out_spec.clone()))
+            .unwrap()
+            .with_progress(Arc::clone(&progress));
+
+        let mut cfg = SandboxConfig::new(
+            r#"
+wb_set_cell(2, 2, 10)
+wb_set_cells([{"row": 3, "col": 1, "value": "数据2"}, {"row": 3, "col": 2, "value": 20}])
+wb_insert_image(2, 3, "/input/p1.png", fit="contain")
+wb_insert_image(3, 3, "/input/p2.png", fit="embed")
+export_filtered_xlsx("f1.xlsx", [2, 3], header_rows=1)
+export_new_xlsx("f2.xlsx", {"S": [["a"]]})
+"ok"
+"#,
+        );
+        cfg.input_mounts = mounts;
+        cfg.output_dir = Some(out_spec);
+        cfg.progress = Some(Arc::clone(&progress));
+
+        let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+        assert_eq!(res.value, "ok");
+
+        let snap = progress.snapshot();
+        assert_eq!(snap.cells_written, 3);
+        assert_eq!(snap.images_inserted, 2);
+        assert_eq!(snap.files_exported, 2);
+        assert_eq!(snap.host_calls, 6, "host_calls must not be double-counted");
+        let hint = crate::ai_agent::format_sandbox_progress(&snap);
+        assert!(hint.contains("已插图 2 张"), "{hint}");
+        assert!(hint.contains("已写 3 格"), "{hint}");
+        assert!(hint.contains("已导出 2 个文件"), "{hint}");
+    }
+
+    // Part B: Active host calls progressing across multiple intervals > idle_timeout_ms SUCCEED!
+    {
+        struct PacedHost {
+            delay_ms: u64,
+            calls: usize,
+        }
+        impl SandboxHost for PacedHost {
+            fn handle_call(&mut self, _req: HostRequest) -> HostResponse {
+                self.calls += 1;
+                std::thread::sleep(Duration::from_millis(self.delay_ms));
+                HostResponse::ok(json!({ "step": self.calls }))
+            }
+        }
+        let mut cfg = SandboxConfig::new(
+            "out = []\nfor _ in range(5):\n    out.append(wb_sheets()['step'])\nout\n",
+        );
+        cfg.limits.idle_timeout_ms = 240;
+        cfg.limits.wall_timeout_ms = 6_000;
+        cfg.limits.max_feed_duration_ms = 6_000;
+
+        let mut host = PacedHost { delay_ms: 110, calls: 0 };
+        let t0 = Instant::now();
+        let res = run_sandbox_subprocess(&cfg, &mut host, &SandboxCancel::new())
+            .expect("active host calls must keep resetting idle_timeout_ms");
+        assert_eq!(res.value, json!([1, 2, 3, 4, 5]));
+        assert_eq!(host.calls, 5);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(450),
+            "expected total run > idle_timeout_ms, elapsed={:?}",
+            t0.elapsed()
+        );
+    }
+
+    // Part C: Truly idle/stalled worker is killed promptly by idle_timeout_ms (TimeoutKind::Idle)
+    {
+        let mut cfg = SandboxConfig::new("wb_sheets()\nwhile True:\n    pass\n");
+        cfg.limits.idle_timeout_ms = 220;
+        cfg.limits.wall_timeout_ms = 10_000;
+        cfg.limits.max_feed_duration_ms = 10_000;
+
+        let t0 = Instant::now();
+        let err = run_sandbox_subprocess(&cfg, &mut CountingHost { calls: 0 }, &SandboxCancel::new())
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, SandboxError::Timeout { kind: TimeoutKind::Idle, .. }),
+            "expected TimeoutKind::Idle, got: {err:?}"
+        );
+        assert!(err.user_message().contains("空闲超时"), "{}", err.user_message());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "idle timeout took too long: {elapsed:?}"
+        );
+    }
+
+    // Part D: Wall timeout STILL terminates even while host calls are continuously active!
+    {
+        struct SlowLoopHost;
+        impl SandboxHost for SlowLoopHost {
+            fn handle_call(&mut self, _req: HostRequest) -> HostResponse {
+                std::thread::sleep(Duration::from_millis(60));
+                HostResponse::ok_none()
+            }
+        }
+        let mut cfg = SandboxConfig::new("while True:\n    wb_sheets()\n");
+        cfg.limits.idle_timeout_ms = 5_000;
+        cfg.limits.wall_timeout_ms = 350;
+        cfg.limits.max_feed_duration_ms = 10_000;
+
+        let t0 = Instant::now();
+        let err = run_sandbox_subprocess(&cfg, &mut SlowLoopHost, &SandboxCancel::new()).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, SandboxError::Timeout { kind: TimeoutKind::Wall, .. }),
+            "expected TimeoutKind::Wall, got: {err:?}"
+        );
+        assert!(err.user_message().contains("总时长上限"), "{}", err.user_message());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "wall timeout took too long: {elapsed:?}"
+        );
+    }
+}
+
+/// Verifies drag-and-drop folder mounting onto AI panel (without disturbing `.xlsx` file drops
+/// onto the grid), quick-action chips reflecting mounted image/table counts & launching prompts,
+/// zero host-path leakage to the LLM request, and `run_python` tool schema documenting
+/// `export_filtered_xlsx`, `fit="contain"|"embed"|"stretch"`, `wb_set_cells`, and `export_new_xlsx`.
+#[test]
+fn polish_drag_drop_folder_mount_quick_chips_tool_schema_and_no_host_leak() {
+    let mut chat = MockAiSession::new("sbx_polish_drag_chips_schema");
+    let root = chat.env.path("private_host_root");
+    let img_dir = root.join("内部机密产品图");
+    let tbl_dir = root.join("内部机密财务表");
+    let out_dir = root.join("内部机密导出");
+    std::fs::create_dir_all(&img_dir).unwrap();
+    std::fs::create_dir_all(&tbl_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(img_dir.join("secret_sku_01.png"), make_png(20, 20, [10, 20, 30])).unwrap();
+    std::fs::write(img_dir.join("secret_sku_02.jpg"), make_jpeg(20, 20, [30, 20, 10])).unwrap();
+    std::fs::write(tbl_dir.join("secret_ledger.csv"), "a,b\n1,2\n").unwrap();
+
+    // Create a real .xlsx file to confirm regular file drop still routes to workbook loader
+    let drop_xlsx = root.join("regular_book.xlsx");
+    sheetcore::xlsx::save_atomic(&drop_xlsx, &Workbook::new_blank()).unwrap();
+
+    // 1. Drop image directory when AI panel is closed -> opens AI panel & mounts /input read-only
+    assert!(!chat.app.ai.open);
+    let mut drop_dir_in = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    drop_dir_in.dropped_files.push(egui::DroppedFile {
+        path: Some(img_dir.clone()),
+        ..Default::default()
+    });
+    let _ = chat.ctx.run(drop_dir_in, |ctx| chat.app.open_dropped_workbooks(ctx));
+    assert!(chat.app.ai.open, "dropping folder should open AI panel");
+    assert_eq!(chat.app.ai.sandbox_mounts, vec![img_dir.clone()]);
+    assert!(chat.app.ai.status_hint.contains("/input"), "{}", chat.app.ai.status_hint);
+    assert!(chat.app.dropped_workbooks.is_empty());
+    assert_eq!(chat.app.ai.mount_hint_stats.image_count, 2);
+    assert_eq!(chat.app.ai.mount_hint_stats.table_count, 0);
+
+    // 2. Drop regular .xlsx file while AI panel is open -> routes to workbook loader, NOT sandbox_mounts!
+    chat.app.dialog_modal = true;
+    let mut drop_xlsx_in = egui::RawInput::default();
+    drop_xlsx_in.dropped_files.push(egui::DroppedFile {
+        path: Some(drop_xlsx.clone()),
+        ..Default::default()
+    });
+    let _ = chat.ctx.run(drop_xlsx_in, |ctx| chat.app.open_dropped_workbooks(ctx));
+    assert_eq!(chat.app.ai.sandbox_mounts.len(), 1, ".xlsx drop must not mount as sandbox folder");
+    assert_eq!(chat.app.dropped_workbooks, vec![drop_xlsx]);
+    chat.app.dropped_workbooks.clear();
+    chat.app.dialog_modal = false;
+
+    // 3. Drop second directory (tables) + authorize /output + populate active sheet -> all 3 quick chips!
+    let mut drop_tbl_in = egui::RawInput::default();
+    drop_tbl_in.dropped_files.push(egui::DroppedFile {
+        path: Some(tbl_dir.clone()),
+        ..Default::default()
+    });
+    let _ = chat.ctx.run(drop_tbl_in, |ctx| chat.app.open_dropped_workbooks(ctx));
+    assert_eq!(chat.app.ai.sandbox_mounts.len(), 2);
+    assert_eq!(chat.app.ai.mount_hint_stats.image_count, 2);
+    assert_eq!(chat.app.ai.mount_hint_stats.table_count, 1);
+
+    chat.app
+        .ai
+        .set_sandbox_output_dir(chat.app.doc_uid, Some(out_dir.clone()));
+    chat.app.wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("部门".into()),
+            formula: None,
+        },
+    );
+    let chips = chat.app.ai.sandbox_quick_actions(true);
+    let chip_labels: Vec<&str> = chips.iter().map(|c| c.label).collect();
+    assert_eq!(
+        chip_labels,
+        vec![
+            "把图片和文件名做成两列表格",
+            "合并汇总目录内所有表格",
+            "按列拆分当前表并保留样式导出",
+        ]
+    );
+
+    // 4. Trigger quick-action chip prompt -> inspect ACTUAL outgoing LLM HTTP request JSON!
+    chat.app.start_ai_prompt(chips[0].prompt.to_string());
+    let (stream, body) = chat.next_request_no_auto_confirm(10);
+    let body_str = body.to_string();
+
+    // Zero host path / folder name / filename leaks in entire LLM request
+    assert_no_host_path_leak(
+        &body_str,
+        &[
+            &root.to_string_lossy(),
+            &img_dir.to_string_lossy(),
+            &tbl_dir.to_string_lossy(),
+            &out_dir.to_string_lossy(),
+            "private_host_root",
+            "内部机密产品图",
+            "内部机密财务表",
+            "内部机密导出",
+            "secret_sku_01",
+            "secret_ledger",
+        ],
+        "outgoing LLM request after folder drag-drop & quick-chip",
+    );
+
+    // Verify `run_python` tool definition in outgoing LLM request documents all required APIs & examples
+    let tools = body["tools"].as_array().expect("tools array in LLM request");
+    let run_python = tools
+        .iter()
+        .find(|t| t["function"]["name"] == "run_python")
+        .expect("run_python tool must be sent to LLM");
+    let desc = run_python["function"]["description"]
+        .as_str()
+        .expect("run_python description");
+    for required in [
+        "export_filtered_xlsx",
+        "fit=\"contain\"",
+        "fit=\"embed\"",
+        "fit=\"stretch\"",
+        "wb_set_cells",
+        "export_new_xlsx",
+        "row_indices",
+        "header_rows",
+        "values_only",
+        "sheets_data",
+    ] {
+        assert!(
+            desc.contains(required),
+            "run_python tool schema missing `{required}` in: {desc}"
+        );
+    }
+
+    respond_sse(stream, json!({"choices": [{"delta": {"content": "收到。"}}]}));
+    chat.poll_until(10, |app| !app.ai.busy);
+}
+
 /// Real static single-file release binary (`target/release/app.exe --sandbox-worker`)
 /// end-to-end smoke, security, Job Object OOM, and cancellation verification.
 ///
@@ -1535,18 +2455,37 @@ fn release_binary_real_subprocess_smoke_security_and_oom() {
     let wb = Workbook::new_blank();
     let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, Some(out_spec.clone())).unwrap();
 
-    // 1. Full happy-path IPC + image insert + export via REAL release `app.exe --sandbox-worker`
+    // 1. Full happy-path IPC + image insert (contain & embed) + styled filtered export via REAL release `app.exe --sandbox-worker`
+    let progress = Arc::new(SandboxProgress::new());
+    bridge.set_progress(Some(Arc::clone(&progress)));
     let mut cfg = SandboxConfig::new(
-        r#"
+        r##"
 files = list_files("/input", exts=["png"])
-wb_set_cell(1, 1, files[0]["stem"])
-img = wb_insert_image(1, 2, files[0]["path"], max_dim_px=40)
+wb_set_cells([
+    {"row": 1, "col": 1, "value": "名称", "bold": True, "fill_hex": "#E8F0FE"},
+    {"row": 1, "col": 2, "value": "图片", "bold": True, "fill_hex": "#E8F0FE"},
+    {"row": 2, "col": 1, "value": files[0]["stem"]},
+])
+wb_set_col_width(2, 160)
+wb_set_row_height(2, 80)
+img = wb_insert_image(2, 2, files[0]["path"], fit="contain", max_dim_px=40)
+emb = wb_insert_image(2, 3, files[0]["path"], fit="embed", max_dim_px=40)
+filt = export_filtered_xlsx("rel_filtered.xlsx", [2], header_rows=1)
 export_new_xlsx("rel_out.xlsx", {"S1": [["ok", img["stored_width"]]]})
-{"stem": files[0]["stem"], "stored_w": img["stored_width"], "stored_h": img["stored_height"]}
-"#,
+{
+    "stem": files[0]["stem"],
+    "stored_w": img["stored_width"],
+    "stored_h": img["stored_height"],
+    "fit": img["fit"],
+    "embed_id": emb["image_id"],
+    "filtered_rows": filt["rows"],
+    "filtered_images": filt["images"],
+}
+"##,
     );
     cfg.input_mounts = mounts.clone();
     cfg.output_dir = Some(out_spec);
+    cfg.progress = Some(Arc::clone(&progress));
     cfg.worker_exe = Some(release_exe.clone());
     let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
     let pid = res.stats.worker_pid.expect("release worker_pid");
@@ -1554,7 +2493,19 @@ export_new_xlsx("rel_out.xlsx", {"S1": [["ok", img["stored_width"]]]})
     assert_eq!(res.value["stem"], "商品_SKU88");
     assert_eq!(res.value["stored_w"], 40);
     assert_eq!(res.value["stored_h"], 20);
+    assert_eq!(res.value["fit"], "contain");
+    assert!(res.value["embed_id"].as_str().unwrap().starts_with("ID_"));
+    assert_eq!(res.value["filtered_rows"], 2);
+    assert_eq!(res.value["filtered_images"], 2);
     assert!(out_dir.join("rel_out.xlsx").exists());
+    assert!(out_dir.join("rel_filtered.xlsx").exists());
+    let rel_filt_wb = sheetcore::xlsx::load(&out_dir.join("rel_filtered.xlsx")).unwrap();
+    assert_eq!(rel_filt_wb.sheets[0].pictures.len(), 1);
+    assert_eq!(rel_filt_wb.cell_images.len(), 1);
+    let snap = progress.snapshot();
+    assert_eq!(snap.cells_written, 3);
+    assert_eq!(snap.images_inserted, 2);
+    assert_eq!(snap.files_exported, 2);
     // Ensure `--sandbox-worker` never touched `%LOCALAPPDATA%\CELLAN`
     assert!(
         !env.profile().join("CELLAN").exists(),
@@ -1588,6 +2539,7 @@ export_new_xlsx("rel_out.xlsx", {"S1": [["ok", img["stored_width"]]]})
     oom_cfg.limits = SandboxLimits {
         max_feed_duration_ms: 15_000,
         wall_timeout_ms: 15_000,
+        idle_timeout_ms: 15_000,
         max_memory_bytes: 512 * 1024 * 1024,
         max_process_memory_bytes: 96 * 1024 * 1024,
         max_recursion_depth: 256,

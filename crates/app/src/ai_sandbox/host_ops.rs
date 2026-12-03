@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use sha2::{Digest, Sha256};
+use sheetcore::cell_images::CellImage;
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
 use sheetcore::pic::Picture;
 use sheetcore::protection::ProtOp;
@@ -33,10 +35,10 @@ use super::fs_guard::{
 };
 use super::io_helpers::{
     self, DEFAULT_MAX_DIM_PX, DEFAULT_READ_TEXT_MAX_BYTES, DEFAULT_TABLE_MAX_COLS,
-    DEFAULT_TABLE_MAX_ROWS, cell_value_to_json, json_to_cell_value, parse_a1_checked,
-    parse_col_0based, parse_hex_rgb, valid_sheet_name,
+    DEFAULT_TABLE_MAX_ROWS, cell_value_to_json, compute_contain_picture_off, json_to_cell_value,
+    parse_a1_checked, parse_col_0based, parse_hex_rgb, valid_sheet_name,
 };
-use super::protocol::{HostExcType, HostRequest, HostResponse, MountSpec};
+use super::protocol::{HostExcType, HostRequest, HostResponse, MountSpec, SandboxProgress};
 use super::SandboxHost;
 
 pub const MAX_TOTAL_CELL_WRITES: usize = 20_000;
@@ -87,6 +89,8 @@ enum StagedSheetOp {
 #[derive(Clone, Debug, Default)]
 struct StagedCellEdit {
     cell: Option<Cell>,
+    /// When `Some(id)`, this cell write references a staged `fit="embed"` `DISPIMG` asset.
+    embed_image_id: Option<String>,
     format: Option<String>,
     bold: Option<bool>,
     /// `None` = leave unchanged, `Some(None)` = clear fill, `Some(Some(rgb))` = set fill.
@@ -105,6 +109,7 @@ impl StagedCellEdit {
     fn merge_from(&mut self, next: StagedCellEdit) {
         if let Some(cell) = next.cell {
             self.cell = Some(cell);
+            self.embed_image_id = next.embed_image_id;
         }
         if let Some(format) = next.format {
             self.format = Some(format);
@@ -136,6 +141,17 @@ impl StagedCellEdit {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StagedPicture {
+    picture: Picture,
+    /// When `Some((stored_w, stored_h))`, this picture uses `fit="contain"` and its
+    /// single-cell EMU `off` is recomputed against the target cell's final pixel size
+    /// whenever row heights / col widths change and again during `into_patch` / `commit_to_app`.
+    contain_dims: Option<(u32, u32)>,
+    /// Index into `working_wb.sheets[si].pictures` so layout edits update live snapshot too.
+    working_pic_idx: usize,
+}
+
 /// Buffered workbook mutations produced during a background sandbox run.
 ///
 /// Apply on the UI thread via [`StagedWorkbookPatch::commit_to_app`] only when
@@ -145,9 +161,10 @@ pub struct StagedWorkbookPatch {
     orig_sheet_ids: Vec<u64>,
     sheet_ops: Vec<StagedSheetOp>,
     cell_edits: BTreeMap<usize, BTreeMap<(u32, u32), StagedCellEdit>>,
+    cell_images: BTreeMap<String, CellImage>,
     row_heights: BTreeMap<usize, BTreeMap<u32, f32>>,
     col_widths: BTreeMap<usize, BTreeMap<u32, f32>>,
-    pictures: BTreeMap<usize, Vec<Picture>>,
+    pictures: BTreeMap<usize, Vec<StagedPicture>>,
     final_active_sheet: Option<usize>,
     stats: HostBridgeStats,
     exported_files: Vec<CreatedOutputFile>,
@@ -158,6 +175,7 @@ impl StagedWorkbookPatch {
     pub fn is_empty(&self) -> bool {
         self.sheet_ops.is_empty()
             && self.cell_edits.values().all(BTreeMap::is_empty)
+            && self.cell_images.is_empty()
             && self.row_heights.values().all(BTreeMap::is_empty)
             && self.col_widths.values().all(BTreeMap::is_empty)
             && self.pictures.values().all(Vec::is_empty)
@@ -297,15 +315,22 @@ impl StagedWorkbookPatch {
             }
         }
 
-        // 5. Preflight picture insertions.
-        let has_pics = self.pictures.values().any(|v| !v.is_empty());
-        if has_pics && app.block_unsynced_guest_edit("AI Python 插入图片") {
+        // 5. Preflight floating picture and embedded cell image insertions.
+        let mut object_sheets: BTreeSet<usize> = self
+            .pictures
+            .iter()
+            .filter(|(_, pics)| !pics.is_empty())
+            .map(|(&si, _)| si)
+            .collect();
+        for (&si, edits) in &self.cell_edits {
+            if edits.values().any(|e| e.embed_image_id.is_some()) {
+                object_sheets.insert(si);
+            }
+        }
+        if !object_sheets.is_empty() && app.block_unsynced_guest_edit("AI Python 插入图片") {
             return Err(app.status.clone());
         }
-        for (&si, pics) in &self.pictures {
-            if pics.is_empty() {
-                continue;
-            }
+        for si in object_sheets {
             if si < orig_count
                 && !app.write_preflight_on_op(
                     si,
@@ -319,6 +344,63 @@ impl StagedWorkbookPatch {
         }
 
         Ok(())
+    }
+
+    fn commit_cell_edits_batch(
+        app: &mut SheetApp,
+        si: usize,
+        edits: Vec<((u32, u32), StagedCellEdit)>,
+        label: &str,
+    ) -> Result<Option<u64>, String> {
+        if edits.is_empty() || si >= app.wb.sheets.len() {
+            return Ok(None);
+        }
+        let mut writes = Vec::with_capacity(edits.len());
+        let mut keys = Vec::with_capacity(edits.len());
+        let mut wire_styles = Vec::new();
+        let need_wire_styles = app.net.is_some();
+
+        for ((r, c), edit) in edits {
+            let style = if edit.has_style() {
+                let sid = app.wb.sheet(si).style_of(r, c);
+                let mut st = app.wb.styles.get(sid).clone();
+                edit.apply_style(&mut st);
+                let nsid = app.wb.styles.intern(st.clone());
+                if need_wire_styles {
+                    wire_styles.push((r, c, st));
+                }
+                Some(nsid)
+            } else {
+                None
+            };
+            if edit.cell.is_some() || style.is_some() {
+                keys.push((r, c));
+                writes.push(CellWrite {
+                    row: r,
+                    col: c,
+                    cell: edit.cell,
+                    style,
+                });
+            }
+        }
+        if writes.is_empty() {
+            return Ok(None);
+        }
+        let focus = (si, keys[0].0, keys[0].1);
+        let intent = CellBatchIntent { sheet: si, writes };
+        let (entry_id, _) = app
+            .execute_cell_batch_tx_opts(intent, Some(label.to_owned()), focus, false, false)
+            .map_err(|e| e.message().to_owned())?;
+        if !wire_styles.is_empty()
+            && let Some(net) = app.net.as_ref()
+        {
+            for chunk in wire_styles.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
+                net.broadcast_style(si, chunk.to_vec());
+            }
+        }
+        let touched: Vec<_> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
+        app.broadcast_cells(&touched);
+        Ok(Some(entry_id))
     }
 
     /// Atomically validate and commit all staged mutations onto `app` on the UI thread.
@@ -395,62 +477,85 @@ impl StagedWorkbookPatch {
             }
         }
 
-        // B. Cell value / formula / style batches (one CellBatch per touched sheet).
+        // B. Cell value / formula / style batches + embedded DISPIMG cell images.
+        // Partition newly introduced embedded image IDs into per-ID commits so each
+        // newly added `CellImage` attaches to its own `UndoStack` entry (`attach_added_image`)
+        // and one-click AI Undo cleanly reverts BOTH formulas AND `wb.cell_images`.
+        let mut regular_edits: BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>> =
+            BTreeMap::new();
+        let mut new_embed_groups: BTreeMap<
+            String,
+            BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>>,
+        > = BTreeMap::new();
+
         for (si, edits) in self.cell_edits {
             if edits.is_empty() || si >= app.wb.sheets.len() {
                 continue;
             }
-            let mut writes = Vec::with_capacity(edits.len());
-            let mut keys = Vec::with_capacity(edits.len());
-            let mut wire_styles = Vec::new();
-            let need_wire_styles = app.net.is_some();
-
             for ((r, c), edit) in edits {
-                let style = if edit.has_style() {
-                    let sid = app.wb.sheet(si).style_of(r, c);
-                    let mut st = app.wb.styles.get(sid).clone();
-                    edit.apply_style(&mut st);
-                    let nsid = app.wb.styles.intern(st.clone());
-                    if need_wire_styles {
-                        wire_styles.push((r, c, st));
-                    }
-                    Some(nsid)
+                if let Some(ref id) = edit.embed_image_id
+                    && self.cell_images.contains_key(id)
+                    && !app.wb.cell_image_catalog.contains(id)
+                {
+                    new_embed_groups
+                        .entry(id.clone())
+                        .or_default()
+                        .entry(si)
+                        .or_default()
+                        .push(((r, c), edit));
                 } else {
-                    None
-                };
-                if edit.cell.is_some() || style.is_some() {
-                    keys.push((r, c));
-                    writes.push(CellWrite {
-                        row: r,
-                        col: c,
-                        cell: edit.cell,
-                        style,
-                    });
+                    regular_edits.entry(si).or_default().push(((r, c), edit));
                 }
             }
-            if writes.is_empty() {
+        }
+
+        for (si, edits) in regular_edits {
+            if Self::commit_cell_edits_batch(app, si, edits, "AI Python 脚本写入")?.is_some() {
+                mutated = true;
+            }
+        }
+
+        for (id, per_sheet) in new_embed_groups {
+            let Some(asset) = self.cell_images.get(&id).cloned() else {
                 continue;
-            }
-            let focus = (si, keys[0].0, keys[0].1);
-            let intent = CellBatchIntent { sheet: si, writes };
-            app.execute_cell_batch_tx_opts(
-                intent,
-                Some("AI Python 脚本写入".into()),
-                focus,
-                false,
-                false,
-            )
-            .map_err(|e| e.message().to_owned())?;
-            if !wire_styles.is_empty()
-                && let Some(net) = app.net.as_ref()
-            {
-                for chunk in wire_styles.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
-                    net.broadcast_style(si, chunk.to_vec());
+            };
+            let existed_in_assets = app.wb.cell_images.contains_key(&id);
+            let was_retired = app.wb.retired_cell_images.remove(&id);
+            app.wb.cell_images.insert(id.clone(), asset.clone());
+            let mut attached = false;
+            for (si, edits) in per_sheet {
+                match Self::commit_cell_edits_batch(app, si, edits, "AI Python 插入单元格图片") {
+                    Ok(Some(entry_id)) => {
+                        if !attached {
+                            if app.wb.cell_image_catalog.insert(id.clone()) {
+                                app.undo.attach_added_image(entry_id, id.clone(), asset.clone());
+                            }
+                            attached = true;
+                        }
+                        mutated = true;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if !attached {
+                            if !existed_in_assets {
+                                app.wb.cell_images.remove(&id);
+                            }
+                            if was_retired {
+                                app.wb.retired_cell_images.insert(id);
+                            }
+                        }
+                        return Err(err);
+                    }
                 }
             }
-            let touched: Vec<_> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
-            app.broadcast_cells(&touched);
-            mutated = true;
+            if !attached {
+                if !existed_in_assets {
+                    app.wb.cell_images.remove(&id);
+                }
+                if was_retired {
+                    app.wb.retired_cell_images.insert(id);
+                }
+            }
         }
 
         // C. Row heights and column widths (one combined MetaEdit per touched sheet).
@@ -528,14 +633,32 @@ impl StagedWorkbookPatch {
         }
 
         // D. Floating OOXML picture insertions (one PictureEdit per touched sheet).
-        for (si, pics) in self.pictures {
-            if pics.is_empty() || si >= app.wb.sheets.len() {
+        // Recompute `fit="contain"` EMU offsets against the FINAL live cell pixel dimensions
+        // (after Step C applied row heights & col widths) so image aspect ratio is invariant
+        // regardless of whether the script resized cells before or after `wb_insert_image`.
+        for (si, staged_pics) in self.pictures {
+            if staged_pics.is_empty() || si >= app.wb.sheets.len() {
                 continue;
             }
             let before = app.wb.sheet(si).pictures.clone();
             {
                 let sh = app.wb.sheet_mut(si);
-                sh.pictures.extend(pics);
+                let mut resolved_pics = Vec::with_capacity(staged_pics.len());
+                for mut sp in staged_pics {
+                    if let Some((img_w, img_h)) = sp.contain_dims {
+                        let r = sp.picture.rect.0;
+                        let c = sp.picture.rect.1;
+                        sp.picture.rect = (r, c, r, c);
+                        sp.picture.off = compute_contain_picture_off(
+                            sh.cols.size(c),
+                            sh.rows.size(r),
+                            img_w,
+                            img_h,
+                        );
+                    }
+                    resolved_pics.push(sp.picture);
+                }
+                sh.pictures.extend(resolved_pics);
                 sh.pictures_dirty = true;
             }
             let after = app.wb.sheet(si).pictures.clone();
@@ -592,7 +715,7 @@ impl StagedWorkbookPatch {
     }
 }
 
-/// Thread-safe (`Send`) host bridge that handles all 14 Python sandbox host calls
+/// Thread-safe (`Send`) host bridge that handles all 15 Python sandbox host calls
 /// against a private CoW workbook snapshot and stages every mutation cleanly.
 pub struct WorkbookBridge {
     working_wb: Workbook,
@@ -602,13 +725,15 @@ pub struct WorkbookBridge {
     output_dir: Option<CreateOnlyOutputDir>,
     sheet_ops: Vec<StagedSheetOp>,
     cell_edits: BTreeMap<usize, BTreeMap<(u32, u32), StagedCellEdit>>,
+    cell_images: BTreeMap<String, CellImage>,
     row_heights: BTreeMap<usize, BTreeMap<u32, f32>>,
     col_widths: BTreeMap<usize, BTreeMap<u32, f32>>,
-    pictures: BTreeMap<usize, Vec<Picture>>,
+    pictures: BTreeMap<usize, Vec<StagedPicture>>,
     final_active_sheet: Option<usize>,
     total_image_bytes: usize,
     layout_edit_count: usize,
     stats: HostBridgeStats,
+    progress: Option<Arc<SandboxProgress>>,
 }
 
 impl WorkbookBridge {
@@ -625,11 +750,15 @@ impl WorkbookBridge {
             None => None,
         };
         let mut working_wb = sheetcore::sync::calc_snapshot_workbook(wb);
-        // `calc_snapshot_workbook` omits drawing pictures; clone Arc-backed Picture headers so
-        // `export_sheet_image` can inspect and export existing anchored pictures too.
+        working_wb.decrypted = wb.decrypted.clone();
+        // `calc_snapshot_workbook` omits drawing pictures, rich text, and freeze panes;
+        // clone these lightweight Arc-backed fields so `export_sheet_image` and
+        // `export_filtered_xlsx` preserve them faithfully.
         for (dst, src) in working_wb.sheets.iter_mut().zip(&wb.sheets) {
             dst.pictures = src.pictures.clone();
             dst.pictures_dirty = src.pictures_dirty;
+            dst.rich = src.rich.clone();
+            dst.freeze = src.freeze;
         }
         let orig_sheet_ids: Vec<u64> = wb.sheets.iter().map(|s| s.identity).collect();
         let active_sheet_idx = if working_wb.sheets.is_empty() {
@@ -645,6 +774,7 @@ impl WorkbookBridge {
             output_dir: output_guard,
             sheet_ops: Vec::new(),
             cell_edits: BTreeMap::new(),
+            cell_images: BTreeMap::new(),
             row_heights: BTreeMap::new(),
             col_widths: BTreeMap::new(),
             pictures: BTreeMap::new(),
@@ -652,6 +782,7 @@ impl WorkbookBridge {
             total_image_bytes: 0,
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
+            progress: None,
         })
     }
 
@@ -663,6 +794,34 @@ impl WorkbookBridge {
         output_dir: Option<OutputDirSpec>,
     ) -> Result<Self, GuardError> {
         Self::from_workbook(&app.wb, app.sheet_idx, input_mounts, output_dir)
+    }
+
+    /// Attach a shared [`SandboxProgress`] tracker so host operations update live
+    /// counters (`cells_written`, `images_inserted`, `files_exported`) and refresh
+    /// the watchdog activity heartbeat during slow image/export operations.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn with_progress(mut self, progress: Arc<SandboxProgress>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Replace or clear the live [`SandboxProgress`] tracker.
+    #[allow(dead_code)]
+    pub fn set_progress(&mut self, progress: Option<Arc<SandboxProgress>>) {
+        self.progress = progress;
+    }
+
+    #[allow(dead_code)]
+    pub fn progress(&self) -> Option<&Arc<SandboxProgress>> {
+        self.progress.as_ref()
+    }
+
+    #[inline]
+    fn touch_progress(&self) {
+        if let Some(p) = &self.progress {
+            p.touch_activity();
+        }
     }
 
     #[allow(dead_code)]
@@ -678,9 +837,42 @@ impl WorkbookBridge {
             .unwrap_or(&[])
     }
 
+    /// Recompute EMU `off` for all staged `fit="contain"` pictures on `si`
+    /// (optionally filtered to a specific row or column) against `working_wb`.
+    fn refresh_contain_pictures(&mut self, si: usize, row_filter: Option<u32>, col_filter: Option<u32>) {
+        let Some(staged_list) = self.pictures.get_mut(&si) else {
+            return;
+        };
+        if si >= self.working_wb.sheets.len() {
+            return;
+        }
+        let sh = self.working_wb.sheet_mut(si);
+        for sp in staged_list.iter_mut() {
+            let Some((img_w, img_h)) = sp.contain_dims else {
+                continue;
+            };
+            let r = sp.picture.rect.0;
+            let c = sp.picture.rect.1;
+            if row_filter.is_some_and(|rf| rf != r) || col_filter.is_some_and(|cf| cf != c) {
+                continue;
+            }
+            let off = compute_contain_picture_off(sh.cols.size(c), sh.rows.size(r), img_w, img_h);
+            sp.picture.rect = (r, c, r, c);
+            sp.picture.off = off;
+            if let Some(wp) = sh.pictures.get_mut(sp.working_pic_idx) {
+                wp.rect = (r, c, r, c);
+                wp.off = off;
+            }
+        }
+    }
+
     /// Consume the bridge and extract the [`StagedWorkbookPatch`].
     /// Call ONLY after the sandbox script succeeds.
-    pub fn into_patch(self) -> StagedWorkbookPatch {
+    pub fn into_patch(mut self) -> StagedWorkbookPatch {
+        let pic_sheets: Vec<usize> = self.pictures.keys().copied().collect();
+        for si in pic_sheets {
+            self.refresh_contain_pictures(si, None, None);
+        }
         let exported_files = self
             .output_dir
             .as_ref()
@@ -690,6 +882,7 @@ impl WorkbookBridge {
             orig_sheet_ids: self.orig_sheet_ids,
             sheet_ops: self.sheet_ops,
             cell_edits: self.cell_edits,
+            cell_images: self.cell_images,
             row_heights: self.row_heights,
             col_widths: self.col_widths,
             pictures: self.pictures,
@@ -1120,6 +1313,7 @@ impl WorkbookBridge {
 
         let edit = StagedCellEdit {
             cell,
+            embed_image_id: None,
             format,
             bold,
             fill,
@@ -1130,6 +1324,9 @@ impl WorkbookBridge {
         }
         self.apply_staged_cell(si, r, c, edit);
         self.stats.cells_written += 1;
+        if let Some(p) = &self.progress {
+            p.add_cells(1);
+        }
         HostResponse::ok_none()
     }
 
@@ -1250,6 +1447,7 @@ impl WorkbookBridge {
             };
             let edit = StagedCellEdit {
                 cell,
+                embed_image_id: None,
                 format,
                 bold,
                 fill,
@@ -1265,6 +1463,9 @@ impl WorkbookBridge {
             self.apply_staged_cell(si, r, c, edit);
         }
         self.stats.cells_written += written;
+        if let Some(p) = &self.progress {
+            p.add_cells(written);
+        }
         HostResponse::ok(json!({ "written": written }))
     }
 
@@ -1299,6 +1500,7 @@ impl WorkbookBridge {
         self.working_wb.sheet_mut(si).rows.set(r, px);
         self.working_wb.sheet_mut(si).layout_dirty = true;
         self.row_heights.entry(si).or_default().insert(r, px);
+        self.refresh_contain_pictures(si, Some(r), None);
         self.layout_edit_count += 1;
         self.stats.row_heights_set += 1;
         HostResponse::ok_none()
@@ -1335,6 +1537,7 @@ impl WorkbookBridge {
         self.working_wb.sheet_mut(si).cols.set(c, px);
         self.working_wb.sheet_mut(si).layout_dirty = true;
         self.col_widths.entry(si).or_default().insert(c, px);
+        self.refresh_contain_pictures(si, None, Some(c));
         self.layout_edit_count += 1;
         self.stats.col_widths_set += 1;
         HostResponse::ok_none()
@@ -1473,16 +1676,22 @@ impl WorkbookBridge {
             Ok(si) => si,
             Err(e) => return e,
         };
-        let fit = match Self::parse_optional_str_param(req, 4, "fit") {
+        let fit_raw = match Self::parse_optional_str_param(req, 4, "fit") {
             Ok(Some(s)) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
-            Ok(_) => "cell".to_owned(),
+            Ok(_) => "contain".to_owned(),
             Err(e) => return e,
         };
-        if !matches!(fit.as_str(), "cell" | "original" | "native") {
-            return HostResponse::value_error(format!(
-                "unsupported fit mode '{fit}'; expected 'cell' or 'original'"
-            ));
-        }
+        let fit_mode = match fit_raw.as_str() {
+            "contain" | "cell" => "contain",
+            "embed" => "embed",
+            "stretch" => "stretch",
+            "original" | "native" => "original",
+            _ => {
+                return HostResponse::value_error(format!(
+                    "unsupported fit mode '{fit_raw}'; expected 'contain', 'embed', or 'stretch'"
+                ));
+            }
+        };
         let max_dim_px = match req.param(5, "max_dim_px") {
             None | Some(JsonValue::Null) => DEFAULT_MAX_DIM_PX,
             Some(v) => match v.as_i64() {
@@ -1492,10 +1701,11 @@ impl WorkbookBridge {
             },
         };
 
-        let prepared = match io_helpers::prepare_image_for_workbook(
+        let prepared = match io_helpers::prepare_image_for_workbook_with_progress(
             &mut self.mounts,
             vpath,
             max_dim_px,
+            self.progress.as_deref(),
         ) {
             Ok(p) => p,
             Err(e) => return e.into(),
@@ -1512,37 +1722,122 @@ impl WorkbookBridge {
             ));
         }
 
-        let rect = if fit == "cell" {
-            (
-                r,
-                c,
-                r.saturating_add(1).min(1_048_575),
-                c.saturating_add(1).min(16_383),
-            )
-        } else {
-            let cols = (prepared.stored_width.saturating_add(63) / 64).max(1);
-            let rows = (prepared.stored_height.saturating_add(19) / 20).max(1);
-            (
-                r,
-                c,
-                r.saturating_add(rows).min(1_048_575),
-                c.saturating_add(cols).min(16_383),
-            )
-        };
-
         let byte_len = prepared.bytes.len();
-        let part = sheetcore::pic_write::memory_part(&prepared.bytes, &prepared.ext);
-        let pic_num = self.working_wb.sheet(si).pictures.len() + 1;
-        let pic_name = vpath
+        let file_label = vpath
             .rsplit(['/', '\\'])
             .next()
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("图片 {pic_num}"));
+            .map(str::to_owned);
+
+        if fit_mode == "embed" {
+            let alt = file_label.unwrap_or_else(|| "image".to_owned());
+            let data_arc = Arc::new(prepared.bytes);
+            let mut hash = Sha256::new();
+            hash.update(data_arc.as_slice());
+            hash.update(alt.as_bytes());
+            let base_id = format!("ID_{}", hex::encode_upper(&hash.finalize()[..16]));
+            let mut id = base_id.clone();
+            let mut suffix = 1u32;
+            while self
+                .working_wb
+                .cell_images
+                .get(&id)
+                .is_some_and(|existing| existing.data.as_slice() != data_arc.as_slice())
+            {
+                id = format!("{base_id}_{suffix}");
+                suffix = suffix.saturating_add(1);
+            }
+            let asset = CellImage {
+                data: data_arc,
+                ext: prepared.ext.clone(),
+                alt: alt.clone(),
+                width: prepared.stored_width,
+                height: prepared.stored_height,
+            };
+            let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
+            let cell = Cell {
+                value: Value::Text(alt.into()),
+                formula: Some(formula.into()),
+            };
+            self.working_wb.cell_images.insert(id.clone(), asset.clone());
+            self.working_wb.cell_image_catalog.insert(id.clone());
+            self.working_wb.retired_cell_images.remove(&id);
+            self.cell_images.entry(id.clone()).or_insert(asset);
+            self.apply_staged_cell(
+                si,
+                r,
+                c,
+                StagedCellEdit {
+                    cell: Some(cell),
+                    embed_image_id: Some(id.clone()),
+                    ..Default::default()
+                },
+            );
+            self.total_image_bytes += byte_len;
+            self.stats.images_inserted += 1;
+            if let Some(p) = &self.progress {
+                p.inc_images();
+            }
+            return HostResponse::ok(json!({
+                "width": prepared.orig_width,
+                "height": prepared.orig_height,
+                "stored_width": prepared.stored_width,
+                "stored_height": prepared.stored_height,
+                "format": prepared.ext,
+                "bytes": byte_len,
+                "fit": "embed",
+                "image_id": id,
+            }));
+        }
+
+        let (rect, off, contain_dims) = match fit_mode {
+            "contain" => {
+                let sh = self.working_wb.sheet(si);
+                let off = compute_contain_picture_off(
+                    sh.cols.size(c),
+                    sh.rows.size(r),
+                    prepared.stored_width,
+                    prepared.stored_height,
+                );
+                (
+                    (r, c, r, c),
+                    off,
+                    Some((prepared.stored_width, prepared.stored_height)),
+                )
+            }
+            "stretch" => (
+                (
+                    r,
+                    c,
+                    r.saturating_add(1).min(1_048_575),
+                    c.saturating_add(1).min(16_383),
+                ),
+                [0; 4],
+                None,
+            ),
+            _ => {
+                let cols = (prepared.stored_width.saturating_add(63) / 64).max(1);
+                let rows = (prepared.stored_height.saturating_add(19) / 20).max(1);
+                (
+                    (
+                        r,
+                        c,
+                        r.saturating_add(rows).min(1_048_575),
+                        c.saturating_add(cols).min(16_383),
+                    ),
+                    [0; 4],
+                    None,
+                )
+            }
+        };
+
+        let part = sheetcore::pic_write::memory_part(&prepared.bytes, &prepared.ext);
+        let pic_num = self.working_wb.sheet(si).pictures.len() + 1;
+        let pic_name = file_label.unwrap_or_else(|| format!("图片 {pic_num}"));
 
         let picture = Picture {
             rect,
-            off: [0; 4],
+            off,
             part,
             data: Some(Arc::new(prepared.bytes)),
             ext: prepared.ext.clone(),
@@ -1551,11 +1846,23 @@ impl WorkbookBridge {
             crop: [0.0; 4],
         };
 
-        self.working_wb.sheet_mut(si).pictures.push(picture.clone());
-        self.working_wb.sheet_mut(si).pictures_dirty = true;
-        self.pictures.entry(si).or_default().push(picture);
+        let working_pic_idx = {
+            let sh = self.working_wb.sheet_mut(si);
+            let idx = sh.pictures.len();
+            sh.pictures.push(picture.clone());
+            sh.pictures_dirty = true;
+            idx
+        };
+        self.pictures.entry(si).or_default().push(StagedPicture {
+            picture,
+            contain_dims,
+            working_pic_idx,
+        });
         self.total_image_bytes += byte_len;
         self.stats.images_inserted += 1;
+        if let Some(p) = &self.progress {
+            p.inc_images();
+        }
 
         HostResponse::ok(json!({
             "width": prepared.orig_width,
@@ -1564,6 +1871,7 @@ impl WorkbookBridge {
             "stored_height": prepared.stored_height,
             "format": prepared.ext,
             "bytes": byte_len,
+            "fit": fit_mode,
         }))
     }
 
@@ -1579,14 +1887,115 @@ impl WorkbookBridge {
         let Some(sheets_data) = req.param(1, "sheets_data") else {
             return HostResponse::type_error("export_new_xlsx requires 'sheets_data'");
         };
-        match io_helpers::export_new_xlsx_file(output_dir, rel_path, sheets_data) {
+        match io_helpers::export_new_xlsx_file_with_progress(
+            output_dir,
+            rel_path,
+            sheets_data,
+            self.progress.as_deref(),
+        ) {
             Ok((created, sheet_names)) => {
                 self.stats.files_exported += 1;
+                if let Some(p) = &self.progress {
+                    p.inc_exported();
+                }
                 HostResponse::ok(json!({
                     "path": created.virtual_path,
                     "relative_path": created.relative_path,
                     "bytes": created.bytes_written,
                     "sheets": sheet_names,
+                }))
+            }
+            Err(e) => e.into(),
+        }
+    }
+
+    fn op_export_filtered_xlsx(&mut self, req: &HostRequest) -> HostResponse {
+        let Some(rel_path) = req.arg_str(0, "rel_path") else {
+            return HostResponse::type_error("export_filtered_xlsx requires 'rel_path' string");
+        };
+        let Some(rows_val) = req.param(1, "row_indices") else {
+            return HostResponse::type_error(
+                "export_filtered_xlsx requires 'row_indices' list of 1-based row integers",
+            );
+        };
+        let Some(rows_arr) = rows_val.as_array() else {
+            return HostResponse::type_error(
+                "row_indices must be a list of 1-based row integers",
+            );
+        };
+        let mut row_indices = Vec::with_capacity(rows_arr.len());
+        for (idx, item) in rows_arr.iter().enumerate() {
+            let Some(r) = item.as_i64() else {
+                return HostResponse::type_error(format!(
+                    "row_indices[{idx}] must be an integer >= 1"
+                ));
+            };
+            if !(1..=MAX_ROW_1BASED).contains(&r) {
+                return HostResponse::value_error(format!(
+                    "row_indices[{idx}] must be in 1..={MAX_ROW_1BASED}, got {r}"
+                ));
+            }
+            row_indices.push(r as u32);
+        }
+        let sheet = match Self::parse_optional_str_param(req, 2, "sheet") {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let si = match self.resolve_sheet_idx(sheet.as_deref()) {
+            Ok(si) => si,
+            Err(e) => return e,
+        };
+        let header_rows = match req.param(3, "header_rows") {
+            None | Some(JsonValue::Null) => 1u32,
+            Some(v) => match v.as_i64() {
+                Some(n) if (0..=i64::from(io_helpers::MAX_FILTERED_HEADER_ROWS)).contains(&n) => {
+                    n as u32
+                }
+                Some(n) => {
+                    return HostResponse::value_error(format!(
+                        "header_rows must be in 0..={}, got {n}",
+                        io_helpers::MAX_FILTERED_HEADER_ROWS
+                    ));
+                }
+                None => return HostResponse::type_error("header_rows must be an integer >= 0"),
+            },
+        };
+        let include_images = match Self::parse_optional_bool_param(req, 4, "include_images") {
+            Ok(v) => v.unwrap_or(true),
+            Err(e) => return e,
+        };
+        let values_only = match Self::parse_optional_bool_param(req, 5, "values_only") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return e,
+        };
+        let Some(output_dir) = self.output_dir.as_mut() else {
+            return HostResponse::permission_error(
+                "create-only output directory is not authorized for this session",
+            );
+        };
+        match io_helpers::export_filtered_xlsx_file(
+            output_dir,
+            &self.working_wb,
+            si,
+            rel_path,
+            &row_indices,
+            header_rows,
+            include_images,
+            values_only,
+            self.progress.as_deref(),
+        ) {
+            Ok(receipt) => {
+                self.stats.files_exported += 1;
+                if let Some(p) = &self.progress {
+                    p.inc_exported();
+                }
+                HostResponse::ok(json!({
+                    "path": receipt.created.virtual_path,
+                    "relative_path": receipt.created.relative_path,
+                    "sheet": receipt.sheet_name,
+                    "rows": receipt.rows_written,
+                    "images": receipt.images_copied,
+                    "bytes": receipt.created.bytes_written,
                 }))
             }
             Err(e) => e.into(),
@@ -1608,20 +2017,26 @@ impl WorkbookBridge {
             Ok(si) => si,
             Err(e) => return e,
         };
+        self.touch_progress();
         let Some(output_dir) = self.output_dir.as_mut() else {
             return HostResponse::permission_error(
                 "create-only output directory is not authorized for this session",
             );
         };
-        match io_helpers::export_sheet_image_file(
+        let result = io_helpers::export_sheet_image_file(
             output_dir,
             &self.working_wb,
             si,
             rel_path,
             index_or_cell,
-        ) {
+        );
+        self.touch_progress();
+        match result {
             Ok((created, fmt)) => {
                 self.stats.files_exported += 1;
+                if let Some(p) = &self.progress {
+                    p.inc_exported();
+                }
                 HostResponse::ok(json!({
                     "path": created.virtual_path,
                     "relative_path": created.relative_path,
@@ -1637,6 +2052,7 @@ impl WorkbookBridge {
 impl SandboxHost for WorkbookBridge {
     fn handle_call(&mut self, req: HostRequest) -> HostResponse {
         self.stats.host_calls += 1;
+        self.touch_progress();
         match req.name.as_str() {
             "list_files" => self.op_list_files(&req),
             "read_text" => self.op_read_text(&req),
@@ -1651,6 +2067,7 @@ impl SandboxHost for WorkbookBridge {
             "wb_manage_sheet" => self.op_wb_manage_sheet(&req),
             "wb_insert_image" => self.op_wb_insert_image(&req),
             "export_new_xlsx" => self.op_export_new_xlsx(&req),
+            "export_filtered_xlsx" => self.op_export_filtered_xlsx(&req),
             "export_sheet_image" => self.op_export_sheet_image(&req),
             other => HostResponse::err(
                 HostExcType::NameError,
@@ -1887,6 +2304,7 @@ mod unit_tests {
         assert_eq!(img1["height"], 100);
         assert_eq!(img1["stored_width"], 100);
         assert_eq!(img1["stored_height"], 50);
+        assert_eq!(img1["fit"], "contain");
 
         let img2 = unwrap_ok(bridge.handle_call(req(
             "wb_insert_image",
@@ -1894,6 +2312,7 @@ mod unit_tests {
             vec![],
         )));
         assert_eq!(img2["format"], "png");
+        assert_eq!(img2["fit"], "contain");
 
         unwrap_ok(bridge.handle_call(req(
             "wb_set_row_height",
@@ -1917,7 +2336,14 @@ mod unit_tests {
         assert_eq!(app.wb.sheets.len(), 2);
         assert_eq!(app.wb.sheets[1].name, "图片清单");
         assert_eq!(app.wb.sheets[1].pictures.len(), 2);
-        assert_eq!(app.wb.sheets[1].pictures[0].rect, (1, 1, 2, 2));
+        // Default fit="contain" anchors inside single cell (1, 1, 1, 1) with non-negative EMU off
+        // recomputed against final cell size 160x90 -> preserves 2:1 aspect ratio!
+        let pic0 = &app.wb.sheets[1].pictures[0];
+        assert_eq!(pic0.rect, (1, 1, 1, 1));
+        assert!(pic0.off[0] >= 0 && pic0.off[2] > pic0.off[0]);
+        assert!(pic0.off[1] >= 0 && pic0.off[3] > pic0.off[1]);
+        let ratio0 = (pic0.off[2] - pic0.off[0]) as f64 / (pic0.off[3] - pic0.off[1]) as f64;
+        assert!((ratio0 - 2.0).abs() < 0.01, "expected 2.0 aspect ratio, got {ratio0}");
         assert!((app.wb.sheets[1].rows.size(1) - 90.0).abs() < 0.5);
         assert!((app.wb.sheets[1].cols.size(1) - 160.0).abs() < 0.5);
 
@@ -1928,6 +2354,8 @@ mod unit_tests {
         assert_eq!(reloaded.sheets.len(), 2);
         assert_eq!(reloaded.sheets[1].name, "图片清单");
         assert_eq!(reloaded.sheets[1].pictures.len(), 2);
+        assert_eq!(reloaded.sheets[1].pictures[0].rect, (1, 1, 1, 1));
+        assert_eq!(reloaded.sheets[1].pictures[0].off, pic0.off);
         assert_eq!(
             reloaded.sheets[1].get(1, 0).unwrap().value,
             Value::Text("大图.png".into())
@@ -2163,5 +2591,514 @@ export_sheet_image("exported_a.png", "B2")
         );
         assert!(out_dir.join("split").join("技术部.xlsx").exists());
         assert!(out_dir.join("exported_a.png").exists());
+    }
+
+    #[test]
+    fn wb_insert_image_contain_call_order_invariance_stretch_and_cell_alias() {
+        let env = crate::test_env::TestEnv::new("sbx-bridge-contain-modes");
+        let in_dir = env.path("imgs");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        std::fs::write(in_dir.join("land.png"), make_png(160, 90)).unwrap();
+        std::fs::write(in_dir.join("port.png"), make_png(90, 160)).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mounts = mount_specs_from_paths(&[in_dir.clone()]);
+        let mut bridge = WorkbookBridge::from_app(&app, &mounts, None).unwrap();
+
+        // Order A: resize FIRST, then insert (rows 2 & 3, col B = 180px, rows = 100px)
+        unwrap_ok(bridge.handle_call(req("wb_set_col_width", vec![json!("B"), json!(180)], vec![])));
+        unwrap_ok(bridge.handle_call(req("wb_set_row_height", vec![json!(2), json!(100)], vec![])));
+        unwrap_ok(bridge.handle_call(req("wb_set_row_height", vec![json!(3), json!(100)], vec![])));
+        let r_a1 = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(2), json!("B"), json!("/input/land.png")],
+            vec![("fit", json!("contain"))],
+        )));
+        let r_a2 = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(3), json!("B"), json!("/input/port.png")],
+            vec![("fit", json!("cell"))], // backward-compatible alias -> "contain"
+        )));
+        assert_eq!(r_a1["fit"], "contain");
+        assert_eq!(r_a2["fit"], "contain");
+
+        // Order B: insert FIRST, then resize (rows 4 & 5, col C = 180px, rows = 100px)
+        unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(4), json!("C"), json!("/input/land.png")],
+            vec![], // default is "contain"
+        )));
+        unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(5), json!("C"), json!("/input/port.png")],
+            vec![("fit", json!("contain"))],
+        )));
+        unwrap_ok(bridge.handle_call(req("wb_set_col_width", vec![json!("C"), json!(180)], vec![])));
+        unwrap_ok(bridge.handle_call(req("wb_set_row_height", vec![json!(4), json!(100)], vec![])));
+        unwrap_ok(bridge.handle_call(req("wb_set_row_height", vec![json!(5), json!(100)], vec![])));
+
+        // fit="stretch" fills full cell (r, c, r+1, c+1) with off = [0; 4]
+        let r_st = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(6), json!("B"), json!("/input/land.png")],
+            vec![("fit", json!("stretch"))],
+        )));
+        assert_eq!(r_st["fit"], "stretch");
+
+        bridge.into_patch().commit_to_app(&mut app).unwrap();
+        let pics = &app.wb.sheets[0].pictures;
+        assert_eq!(pics.len(), 5);
+
+        // Call-order invariance: A1 == B1 (landscape), A2 == B2 (portrait)
+        assert_eq!(pics[0].rect, (1, 1, 1, 1));
+        assert_eq!(pics[2].rect, (3, 2, 3, 2));
+        assert_eq!(pics[0].off, pics[2].off);
+        assert_eq!(pics[1].rect, (2, 1, 2, 1));
+        assert_eq!(pics[3].rect, (4, 2, 4, 2));
+        assert_eq!(pics[1].off, pics[3].off);
+
+        // Aspect ratios & strict cell bounds (180x100 px = 1_714_500 x 952_500 EMU)
+        let check_contain = |off: [i64; 4], expected_ratio: f64| {
+            assert!(off[0] >= 0 && off[2] > off[0] && off[2] <= 180 * 9525);
+            assert!(off[1] >= 0 && off[3] > off[1] && off[3] <= 100 * 9525);
+            let actual = (off[2] - off[0]) as f64 / (off[3] - off[1]) as f64;
+            assert!(
+                (actual - expected_ratio).abs() < 0.005,
+                "aspect ratio mismatch: actual={actual}, expected={expected_ratio}, off={off:?}"
+            );
+        };
+        check_contain(pics[0].off, 160.0 / 90.0);
+        check_contain(pics[1].off, 90.0 / 160.0);
+
+        // Stretch mode fills full cell
+        assert_eq!(pics[4].rect, (5, 1, 6, 2));
+        assert_eq!(pics[4].off, [0, 0, 0, 0]);
+
+        // Round-trip save + reload preserves exact rect and EMU offsets
+        let saved = env.path("contain_roundtrip.xlsx");
+        sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&saved).unwrap();
+        assert_eq!(reloaded.sheets[0].pictures.len(), 5);
+        for (orig, back) in pics.iter().zip(&reloaded.sheets[0].pictures) {
+            assert_eq!(back.rect, orig.rect);
+            assert_eq!(back.off, orig.off);
+        }
+    }
+
+    #[test]
+    fn wb_insert_image_embed_dispimg_save_reload_and_multi_image_undo() {
+        let env = crate::test_env::TestEnv::new("sbx-bridge-embed-undo");
+        let in_dir = env.path("photos");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        let bytes_a = make_png(40, 20);
+        let bytes_b = {
+            let img = image::RgbaImage::from_pixel(24, 36, image::Rgba([220, 60, 40, 255]));
+            let mut cur = Cursor::new(Vec::new());
+            img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+            cur.into_inner()
+        };
+        let bytes_c = make_png(16, 16);
+        std::fs::write(in_dir.join("alpha.png"), &bytes_a).unwrap();
+        std::fs::write(in_dir.join("beta.png"), &bytes_b).unwrap();
+        std::fs::write(in_dir.join("overwritten.png"), &bytes_c).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        app.ai.messages.push(crate::ai_agent::AiMessage {
+            role: crate::ai_agent::AiRole::Assistant,
+            content: String::new(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+        });
+
+        let mounts = mount_specs_from_paths(&[in_dir.clone()]);
+        let mut bridge = WorkbookBridge::from_app(&app, &mounts, None).unwrap();
+
+        let resp_a1 = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(2), json!(2), json!("/input/alpha.png")],
+            vec![("fit", json!("embed"))],
+        )));
+        let resp_b = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(3), json!(2), json!("/input/beta.png")],
+            vec![("fit", json!("embed"))],
+        )));
+        // Duplicate reference to alpha.png on another cell + style-only edit on B2
+        let resp_a2 = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(4), json!(2), json!("/input/alpha.png")],
+            vec![("fit", json!("embed"))],
+        )));
+        unwrap_ok(bridge.handle_call(req(
+            "wb_set_cell",
+            vec![json!(2), json!(2), JsonValue::Null],
+            vec![("fill_hex", json!("#FFF8E1"))],
+        )));
+        // Insert then overwrite cell B5 -> overwritten.png must NOT leak into live wb.cell_images
+        let resp_c = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_image",
+            vec![json!(5), json!(2), json!("/input/overwritten.png")],
+            vec![("fit", json!("embed"))],
+        )));
+        unwrap_ok(bridge.handle_call(req(
+            "wb_set_cell",
+            vec![json!(5), json!(2), json!("replaced")],
+            vec![],
+        )));
+
+        let id_a = resp_a1["image_id"].as_str().unwrap().to_owned();
+        let id_b = resp_b["image_id"].as_str().unwrap().to_owned();
+        let id_c = resp_c["image_id"].as_str().unwrap().to_owned();
+        assert_eq!(resp_a1["fit"], "embed");
+        assert_eq!(resp_a2["image_id"], id_a);
+        assert!(id_a.starts_with("ID_") && id_b.starts_with("ID_") && id_a != id_b);
+
+        let receipt = bridge.into_patch().commit_to_app(&mut app).unwrap();
+        assert!(receipt.mutated_workbook);
+        assert_eq!(app.wb.cell_images.len(), 2);
+        assert!(app.wb.cell_images.contains_key(&id_a));
+        assert!(app.wb.cell_images.contains_key(&id_b));
+        assert!(!app.wb.cell_images.contains_key(&id_c));
+        assert_eq!(
+            app.wb.sheets[0].get(1, 1).unwrap().formula.as_deref(),
+            Some(format!("_xlfn.DISPIMG(\"{id_a}\",1)").as_str())
+        );
+        assert_eq!(
+            app.wb.sheets[0].get(2, 1).unwrap().formula.as_deref(),
+            Some(format!("_xlfn.DISPIMG(\"{id_b}\",1)").as_str())
+        );
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheets[0].style_of(1, 1)).fill,
+            Some([0xFF, 0xF8, 0xE1])
+        );
+
+        // Save to .xlsx & reload cleanly with both embedded images intact
+        let saved = env.path("embed_saved.xlsx");
+        sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&saved).unwrap();
+        assert_eq!(reloaded.cell_images.len(), 2);
+        assert_eq!(reloaded.cell_images[&id_a].data.as_slice(), bytes_a.as_slice());
+        assert_eq!(reloaded.cell_images[&id_b].data.as_slice(), bytes_b.as_slice());
+
+        // One-click AI Undo reverts ALL formulas AND removes ALL newly added cell_images!
+        app.wb.path = Some(saved.clone());
+        app.ai.messages.last_mut().unwrap().undo_ids = receipt.undo_ids;
+        app.undo_last_ai_change();
+        assert!(app.wb.sheets[0].get(1, 1).is_none());
+        assert!(app.wb.sheets[0].get(2, 1).is_none());
+        assert!(app.wb.sheets[0].get(3, 1).is_none());
+        assert!(app.wb.sheets[0].get(4, 1).is_none());
+        assert!(app.wb.cell_images.is_empty(), "cell_images leaked after undo: {:?}", app.wb.cell_images.keys().collect::<Vec<_>>());
+        assert!(app.wb.cell_image_catalog.is_empty());
+
+        // Re-saving after undo prunes retired media from the .xlsx package cleanly
+        sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
+        let reopened_after_undo = sheetcore::xlsx::load(&saved).unwrap();
+        assert!(reopened_after_undo.cell_images.is_empty());
+    }
+
+    #[test]
+    fn export_filtered_xlsx_preserves_styles_merges_layout_images_values_only_and_create_only() {
+        let env = crate::test_env::TestEnv::new("sbx-bridge-filtered-export");
+        let out_dir = env.path("output");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("locked.xlsx"), b"existing-do-not-touch").unwrap();
+
+        // Build richly styled source workbook and save to disk so floating picture is lazy disk-backed
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].name = "费用明细".into();
+        let title_sid = {
+            let mut st = seed.styles.get(0).clone();
+            st.bold = true;
+            st.fill = Some([0x1F, 0x4E, 0x79]);
+            st.color = [0xFF, 0xFF, 0xFF];
+            seed.styles.intern(st)
+        };
+        let header_sid = {
+            let mut st = seed.styles.get(0).clone();
+            st.bold = true;
+            st.fill = Some([0xD9, 0xE1, 0xF2]);
+            seed.styles.intern(st)
+        };
+        let money_sid = {
+            let mut st = seed.styles.get(0).clone();
+            st.format = "#,##0.00".into();
+            seed.styles.intern(st)
+        };
+
+        let sh = &mut seed.sheets[0];
+        // Row 1 (0): merged title A1:E1
+        sh.set(0, 0, Cell { value: Value::Text("2026年费用表".into()), formula: None });
+        sh.set_style(0, 0, title_sid);
+        // Row 2 (1): column headers
+        for (c, h) in ["部门", "数量", "单价", "金额", "凭证"].iter().enumerate() {
+            sh.set(1, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+            sh.set_style(1, c as u32, header_sid);
+        }
+        // Data rows: Row 3 (2) 研发, Row 4 (3) 研发, Row 5 (4) 销售, Row 6 (5) 研发
+        let data = [
+            (2u32, "研发", 2.0, 100.5, "=B3*C3", 201.0),
+            (3, "研发", 3.0, 50.0, "=B4*C4", 150.0),
+            (4, "销售", 5.0, 20.0, "=B5*C5", 100.0),
+            (5, "研发", 1.0, 88.25, "=B6*C6", 88.25),
+        ];
+        for (r, dept, qty, price, fml, val) in data {
+            sh.set(r, 0, Cell { value: Value::Text(dept.into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(qty), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(price), formula: None });
+            sh.set_style(r, 2, money_sid);
+            sh.set(r, 3, Cell { value: Value::Number(val), formula: Some(fml.trim_start_matches('=').into()) });
+            sh.set_style(r, 3, money_sid);
+        }
+        // Custom column widths & row heights
+        sh.cols.set(0, 110.0);
+        sh.cols.set(3, 140.0);
+        sh.rows.set(0, 34.0);
+        sh.rows.set(2, 66.0);
+        sh.rows.set(5, 72.0);
+        sh.layout_dirty = true;
+
+        // Merges: A1:E1 (header), A3:A4 (contiguous in 研发 subset), A5:A6 (split/partial -> MUST drop!)
+        sh.merges = vec![(0, 0, 0, 4), (2, 0, 3, 0), (4, 0, 5, 0)].into();
+        sh.merges_dirty = true;
+
+        // Floating picture on row 3 (0-based r=2, col E=4) with fit="contain" offset
+        let float_png = make_png(64, 32);
+        let float_off = compute_contain_picture_off(72.0, 66.0, 64, 32);
+        sh.pictures.push(Picture {
+            rect: (2, 4, 2, 4),
+            off: float_off,
+            part: sheetcore::pic_write::memory_part(&float_png, "png"),
+            data: Some(Arc::new(float_png.clone())),
+            ext: "png".into(),
+            name: "研发票据".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        // Floating picture on excluded 销售 row 5 (r=4) -> MUST NOT appear in 研发 split
+        let excl_png = make_png(20, 20);
+        sh.pictures.push(Picture {
+            rect: (4, 4, 5, 5),
+            off: [0; 4],
+            part: sheetcore::pic_write::memory_part(&excl_png, "png"),
+            data: Some(Arc::new(excl_png)),
+            ext: "png".into(),
+            name: "销售票据".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        sh.pictures_dirty = true;
+
+        // Embedded DISPIMG cell image on row 6 (0-based r=5, col E=4)
+        let embed_png = make_png(32, 32);
+        seed.cell_images.insert(
+            "ID_RD_RECEIPT".into(),
+            CellImage {
+                data: Arc::new(embed_png.clone()),
+                ext: "png".into(),
+                alt: "rd.png".into(),
+                width: 32,
+                height: 32,
+            },
+        );
+        seed.cell_image_catalog.insert("ID_RD_RECEIPT".into());
+        seed.sheets[0].set(
+            5,
+            4,
+            Cell {
+                value: Value::Text("rd.png".into()),
+                formula: Some("_xlfn.DISPIMG(\"ID_RD_RECEIPT\",1)".into()),
+            },
+        );
+
+        // Save and reload so floating pictures are lazy (`data == None`, backed by disk zip)
+        let src_path = env.path("source_rich.xlsx");
+        sheetcore::xlsx::save_atomic(&src_path, &seed).unwrap();
+        let loaded_src = sheetcore::xlsx::load(&src_path).unwrap();
+        assert!(loaded_src.sheets[0].pictures[0].data.is_none());
+
+        let mut bridge = WorkbookBridge::from_workbook(
+            &loaded_src,
+            0,
+            &[],
+            Some(OutputDirSpec::new(out_dir.clone())),
+        )
+        .unwrap();
+
+        // 1. Export with formulas + images (include header overlap row 1 & duplicate row 3 to test dedup)
+        let exp1 = unwrap_ok(bridge.handle_call(req(
+            "export_filtered_xlsx",
+            vec![json!("split/研发_公式.xlsx"), json!([1, 3, 4, 3, 6])],
+            vec![
+                ("header_rows", json!(2)),
+                ("include_images", json!(true)),
+                ("values_only", json!(false)),
+            ],
+        )));
+        assert_eq!(exp1["path"], "/output/split/研发_公式.xlsx");
+        assert_eq!(exp1["sheet"], "费用明细");
+        assert_eq!(exp1["rows"], 5); // 2 header rows + 3 unique data rows (3, 4, 6)
+        assert_eq!(exp1["images"], 2); // 1 floating pic + 1 DISPIMG cell image
+
+        let back1 = sheetcore::xlsx::load(&out_dir.join("split").join("研发_公式.xlsx")).unwrap();
+        let sh1 = &back1.sheets[0];
+        assert_eq!(sh1.name, "费用明细");
+        // Styles preserved
+        assert!(back1.styles.get(sh1.style_of(0, 0)).bold);
+        assert_eq!(back1.styles.get(sh1.style_of(0, 0)).fill, Some([0x1F, 0x4E, 0x79]));
+        assert_eq!(back1.styles.get(sh1.style_of(1, 0)).fill, Some([0xD9, 0xE1, 0xF2]));
+        assert_eq!(back1.styles.get(sh1.style_of(2, 3)).format, "#,##0.00");
+        // Col widths & remapped row heights preserved
+        assert!((sh1.cols.size(0) - 110.0).abs() < 1.0);
+        assert!((sh1.cols.size(3) - 140.0).abs() < 1.0);
+        assert!((sh1.rows.size(0) - 34.0).abs() < 1.0);
+        assert!((sh1.rows.size(2) - 66.0).abs() < 1.0);
+        assert!((sh1.rows.size(4) - 72.0).abs() < 1.0); // src row 6 (idx 5) -> dst row 5 (idx 4)
+        // Merges: A1:E1 + A3:A4 kept, broken A5:A6 dropped!
+        assert_eq!(sh1.merges.len(), 2);
+        assert!(sh1.merges.contains(&(0, 0, 0, 4)));
+        assert!(sh1.merges.contains(&(2, 0, 3, 0)));
+        // Formula preserved when values_only=False
+        assert!(sh1.get(2, 3).unwrap().formula.is_some());
+        assert_eq!(sh1.get(4, 3).unwrap().value, Value::Number(88.25));
+        // Floating picture copied from lazy disk source & remapped; excluded 销售 pic omitted
+        assert_eq!(sh1.pictures.len(), 1);
+        assert_eq!(sh1.pictures[0].rect, (2, 4, 2, 4));
+        assert_eq!(sh1.pictures[0].off, float_off);
+        // Embedded DISPIMG asset copied cleanly
+        assert_eq!(back1.cell_images.len(), 1);
+        assert_eq!(
+            back1.cell_images["ID_RD_RECEIPT"].data.as_slice(),
+            embed_png.as_slice()
+        );
+        assert!(
+            sh1.get(4, 4)
+                .unwrap()
+                .formula
+                .as_deref()
+                .unwrap()
+                .contains("ID_RD_RECEIPT")
+        );
+
+        // 2. Export with values_only=True & include_images=True: regular formulas become static values, DISPIMG stays!
+        let exp2 = unwrap_ok(bridge.handle_call(req(
+            "export_filtered_xlsx",
+            vec![json!("split/研发_纯值.xlsx"), json!([3, 4, 6])],
+            vec![
+                ("header_rows", json!(2)),
+                ("include_images", json!(true)),
+                ("values_only", json!(true)),
+            ],
+        )));
+        assert_eq!(exp2["rows"], 5);
+        assert_eq!(exp2["images"], 2);
+        let back2 = sheetcore::xlsx::load(&out_dir.join("split").join("研发_纯值.xlsx")).unwrap();
+        let sh2 = &back2.sheets[0];
+        assert!(sh2.get(2, 3).unwrap().formula.is_none());
+        assert_eq!(sh2.get(2, 3).unwrap().value, Value::Number(201.0));
+        assert!(sh2.get(4, 3).unwrap().formula.is_none());
+        assert_eq!(sh2.get(4, 3).unwrap().value, Value::Number(88.25));
+        assert_eq!(back2.cell_images.len(), 1);
+        assert!(sh2.get(4, 4).unwrap().formula.as_deref().unwrap().contains("DISPIMG"));
+
+        // 3. Export with include_images=False & values_only=False omits both floating & embedded images
+        //    AND strips dangling DISPIMG formula while keeping regular formulas intact!
+        let exp3 = unwrap_ok(bridge.handle_call(req(
+            "export_filtered_xlsx",
+            vec![json!("split/研发_无图.xlsx"), json!([3, 6])],
+            vec![
+                ("header_rows", json!(2)),
+                ("include_images", json!(false)),
+                ("values_only", json!(false)),
+            ],
+        )));
+        assert_eq!(exp3["images"], 0);
+        let back3 = sheetcore::xlsx::load(&out_dir.join("split").join("研发_无图.xlsx")).unwrap();
+        assert!(back3.sheets[0].pictures.is_empty());
+        assert!(back3.cell_images.is_empty());
+        // Regular formula still preserved when values_only=False
+        assert!(back3.sheets[0].get(2, 3).unwrap().formula.is_some());
+        // Dangling DISPIMG formula MUST be stripped (keeping alt text display value)
+        let stripped_cell = back3.sheets[0].get(3, 4).unwrap();
+        assert!(
+            stripped_cell.formula.is_none(),
+            "dangling DISPIMG formula must be stripped when include_images=False: {:?}",
+            stripped_cell.formula
+        );
+        assert_eq!(stripped_cell.value, Value::Text("rd.png".into()));
+
+        // 4. Create-Only protection: overwrite existing file fails with FileExistsError & no path leak
+        let (exc, msg) = unwrap_err(bridge.handle_call(req(
+            "export_filtered_xlsx",
+            vec![json!("locked.xlsx"), json!([3])],
+            vec![],
+        )));
+        assert_eq!(exc, HostExcType::FileExistsError);
+        assert!(!msg.contains(&out_dir.to_string_lossy().to_string()));
+        assert_eq!(
+            std::fs::read(out_dir.join("locked.xlsx")).unwrap(),
+            b"existing-do-not-touch"
+        );
+    }
+
+    #[test]
+    fn live_progress_counters_update_without_double_counting_host_calls() {
+        use crate::ai_sandbox::{
+            SandboxCancel, SandboxConfig, SandboxProgress, run_sandbox_subprocess,
+        };
+
+        let env = crate::test_env::TestEnv::new("sbx-bridge-progress");
+        let in_dir = env.path("in");
+        let out_dir = env.path("out");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(in_dir.join("p.png"), make_png(48, 32)).unwrap();
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("名称".into()), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Text("项目A".into()), formula: None });
+
+        let mounts = mount_specs_from_paths(&[in_dir]);
+        let progress = Arc::new(SandboxProgress::new());
+        let mut bridge = WorkbookBridge::from_workbook(
+            &wb,
+            0,
+            &mounts,
+            Some(OutputDirSpec::new(out_dir.clone())),
+        )
+        .unwrap()
+        .with_progress(Arc::clone(&progress));
+
+        let mut cfg = SandboxConfig::new(
+            r#"
+wb_set_cell(2, 2, 100)
+wb_set_cells([{"row": 3, "col": 1, "value": "项目B"}, {"row": 3, "col": 2, "value": 200}])
+wb_insert_image(2, 3, "/input/p.png", fit="contain")
+wb_insert_image(3, 3, "/input/p.png", fit="embed")
+export_filtered_xlsx("part.xlsx", [2, 3], header_rows=1)
+export_new_xlsx("extra.xlsx", {"S1": [["ok"]]})
+"done"
+"#,
+        );
+        cfg.input_mounts = mounts;
+        cfg.output_dir = Some(OutputDirSpec::new(out_dir));
+        cfg.progress = Some(Arc::clone(&progress));
+
+        let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+        assert_eq!(res.value, "done");
+
+        let snap = progress.snapshot();
+        assert_eq!(snap.cells_written, 3);
+        assert_eq!(snap.images_inserted, 2);
+        assert_eq!(snap.files_exported, 2);
+        // 6 host calls in script — must NOT be double-counted (6, not 12)
+        assert_eq!(snap.host_calls, 6);
+        assert_eq!(bridge.stats().host_calls, 6);
     }
 }
