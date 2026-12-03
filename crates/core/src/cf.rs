@@ -3099,6 +3099,21 @@ fn hex_rgb(s: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
+/// Match an unprefixed or SpreadsheetML `x:`-prefixed tag name while rejecting
+/// extension namespaces such as `x14:` or `xm:`.
+#[inline]
+fn is_sml_tag(name: &str, local: &str) -> bool {
+    match name.split_once(':') {
+        None => name == local,
+        Some((prefix, rest)) => rest == local && prefix == "x",
+    }
+}
+
+#[inline]
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
 /// 解析一张工作表里的 <conditionalFormatting>
 /// 是否含本实现未建模的扩展条件格式（x14 的 extLst / x14:conditionalFormatting）
 pub fn xml_has_cf_ext(xml: &str) -> bool {
@@ -3108,7 +3123,10 @@ pub fn xml_has_cf_ext(xml: &str) -> bool {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let n = e.name();
                 let n = n.as_ref();
-                if n.ends_with("extLst") || n.ends_with("conditionalFormatting") && n.contains(':') {
+                let local = xml_local_name(n);
+                if local == "extLst"
+                    || (local == "conditionalFormatting" && !is_sml_tag(n, "conditionalFormatting"))
+                {
                     return true;
                 }
             }
@@ -3141,13 +3159,23 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
     let mut last_color: Option<[u8; 3]> = None;
     let mut text_buf = String::new();
     let mut depth_rule = 0usize;
+    let mut ext_depth = 0usize;
 
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let name = name.as_ref();
-                if name.ends_with("conditionalFormatting") && !name.contains(':') {
+                let local = xml_local_name(name);
+                if ext_depth > 0 {
+                    ext_depth += 1;
+                    continue;
+                }
+                if local == "extLst" {
+                    ext_depth = 1;
+                    continue;
+                }
+                if is_sml_tag(name, "conditionalFormatting") {
                     let mut ranges = Vec::new();
                     for a in e.attributes().flatten() {
                         if a.key.as_ref().ends_with("sqref") {
@@ -3155,7 +3183,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                         }
                     }
                     cur_block = Some(CfBlock { ranges, rules: Vec::new() });
-                } else if name.ends_with("cfRule") && !name.contains(':') {
+                } else if cur_block.is_some() && is_sml_tag(name, "cfRule") {
                     let mut attrs = HashMap::new();
                     for a in e.attributes().flatten() {
                         attrs.insert(a.key.as_ref().to_string(), crate::model::xml_unescape(&a.value.to_string()));
@@ -3171,7 +3199,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                     icon_show = true;
                     cur_rule = Some((String::new(), attrs));
                     depth_rule = 1;
-                } else if depth_rule > 0 && name.ends_with("iconSet") {
+                } else if depth_rule > 0 && local == "iconSet" {
                     depth_rule += 1;
                     for a in e.attributes().flatten() {
                         let k = a.key.as_ref();
@@ -3184,7 +3212,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                             icon_show = v != "0" && v != "false";
                         }
                     }
-                } else if depth_rule > 0 && name.ends_with("dataBar") {
+                } else if depth_rule > 0 && local == "dataBar" {
                     depth_rule += 1;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref().ends_with("showValue") {
@@ -3194,9 +3222,9 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                     }
                 } else if depth_rule > 0 {
                     depth_rule += 1;
-                    if name.ends_with("formula") {
+                    if local == "formula" {
                         text_buf.clear();
-                    } else if name.ends_with("color") {
+                    } else if local == "color" {
                         if let Some(c) = crate::style_theme::resolve_color_attrs(&e, &theme.palette, &indexed) {
                             last_color = Some(c);
                             let rty = cur_rule.as_ref().and_then(|(_, at)| at.get("type").map(|t| t.as_str()));
@@ -3206,7 +3234,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                                 bar_color = Some(c);
                             }
                         }
-                    } else if name.ends_with("cfvo") {
+                    } else if local == "cfvo" {
                         let mut ty = String::new();
                         let mut val_raw: Option<String> = None;
                         for a in e.attributes().flatten() {
@@ -3230,9 +3258,13 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                 }
             }
             Ok(Event::Empty(e)) => {
+                if ext_depth > 0 {
+                    continue;
+                }
                 let name = e.name();
                 let name = name.as_ref();
-                if name.ends_with("cfRule") && !name.contains(':') {
+                let local = xml_local_name(name);
+                if cur_block.is_some() && is_sml_tag(name, "cfRule") {
                     // 自闭合 <cfRule type="duplicateValues" dxfId="0" priority="1"/> 等规则
                     if let Some(block) = cur_block.as_mut() {
                         let mut attrs = HashMap::new();
@@ -3249,7 +3281,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                         }
                     }
                 } else if depth_rule > 0 {
-                    if name.ends_with("color") {
+                    if local == "color" {
                         if let Some(c) = crate::style_theme::resolve_color_attrs(&e, &theme.palette, &indexed) {
                             last_color = Some(c);
                             let rty = cur_rule.as_ref().and_then(|(_, at)| at.get("type").map(|t| t.as_str()));
@@ -3259,7 +3291,7 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                                 bar_color = Some(c);
                             }
                         }
-                    } else if name.ends_with("cfvo") {
+                    } else if local == "cfvo" {
                         let mut ty = String::new();
                         let mut val_raw: Option<String> = None;
                         for a in e.attributes().flatten() {
@@ -3283,21 +3315,26 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
             }
             // quick_xml 把 &gt; / &quot; 单独发成 GeneralRef，必须接住，否则公式里的 > 会丢
             Ok(Event::GeneralRef(e)) => {
-                if depth_rule > 0 {
+                if ext_depth == 0 && depth_rule > 0 {
                     let name: String = e.into_inner().to_string();
                     text_buf.push_str(&crate::model::resolve_entity(&name));
                 }
             }
             Ok(Event::Text(t)) => {
-                if depth_rule > 0 {
+                if ext_depth == 0 && depth_rule > 0 {
                     let raw: &str = &t;
                     text_buf.push_str(&quick_xml::escape::unescape(raw).unwrap_or_else(|_| raw.into()));
                 }
             }
             Ok(Event::End(e)) => {
+                if ext_depth > 0 {
+                    ext_depth -= 1;
+                    continue;
+                }
                 let name = e.name();
                 let name = name.as_ref();
-                if name.ends_with("cfvo") {
+                let local = xml_local_name(name);
+                if depth_rule > 0 && local == "cfvo" {
                     if let Some(mut cv) = cfvo_open.take() {
                         let trimmed = text_buf.trim();
                         if !trimmed.is_empty() {
@@ -3306,7 +3343,8 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                         text_buf.clear();
                         cfvo.push(cv);
                     }
-                } else if name.ends_with("cfRule") {
+                    depth_rule = depth_rule.saturating_sub(1);
+                } else if is_sml_tag(name, "cfRule") {
                     if let (Some((_, attrs)), Some(block)) = (cur_rule.take(), cur_block.as_mut()) {
                         if let Some(mut kind) = build_rule(&attrs, &formulas, &cfvo, &last_color, bar_color, bar_show_value, &icon_set_name, icon_reverse, icon_show) {
                             if let CfKind::Scale { points } = &mut kind {
@@ -3331,12 +3369,12 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                     }
                     depth_rule = 0;
                 } else if depth_rule > 0 {
-                    if name.ends_with("formula") {
+                    if local == "formula" {
                         formulas.push(text_buf.trim().to_string());
                         text_buf.clear();
                     }
                     depth_rule = depth_rule.saturating_sub(1);
-                } else if name.ends_with("conditionalFormatting") {
+                } else if is_sml_tag(name, "conditionalFormatting") {
                     if let Some(b) = cur_block.take() {
                         if !b.rules.is_empty() {
                             out.push(b);
@@ -3521,35 +3559,34 @@ pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -
             return;
         }
         let lname0 = name.to_ascii_lowercase();
-        if *in_font && lname0 == "name" {
+        let local = lname0.rsplit(':').next().unwrap_or("");
+        if *in_font && local == "name" {
             if let Some(v) = attr_val(e, "val") {
                 d.font = Some(crate::style::normalize_font(&v));
             }
             return;
         }
-        if *in_font && (lname0 == "b" || lname0.ends_with(":b")) {
+        if *in_font && local == "b" {
             let off = attr_val(e, "val").is_some_and(|v| v == "0" || v == "false");
             if !off {
                 d.bold = true;
             }
             return;
         }
-        if *in_font && (lname0 == "i" || lname0.ends_with(":i")) {
+        if *in_font && local == "i" {
             let off = attr_val(e, "val").is_some_and(|v| v == "0" || v == "false");
             if !off {
                 d.italic = true;
             }
             return;
         }
-        let lname = name.to_ascii_lowercase();
-        let local = lname.rsplit(':').next().unwrap_or("");
         if *in_border
             && matches!(local, "diagonal" | "vertical" | "horizontal" | "start" | "end")
         {
             *skip_color = true;
             return;
         }
-        if let Some(idx) = side_index(&lname) {
+        if let Some(idx) = side_index(local) {
             if let Some(style) = attr_val(e, "style") {
                 if !style.is_empty() && style != "none" {
                     let color = d
@@ -3566,7 +3603,7 @@ pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -
             }
             return;
         }
-        if lname.ends_with("color") {
+        if lname0.ends_with("color") {
             if let Some(c) = crate::style_theme::resolve_color_attrs(e, palette, indexed_palette) {
                 if *in_font {
                     d.color = Some(c);
@@ -3613,7 +3650,7 @@ pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -
                     skip_color = false;
                 } else if matches!(local, "diagonal" | "vertical" | "horizontal" | "start" | "end") {
                     skip_color = false;
-                } else if side_index(name).is_some() {
+                } else if side_index(&local.to_ascii_lowercase()).is_some() {
                     side = None;
                 } else if name.ends_with("dxf") {
                     side = None;

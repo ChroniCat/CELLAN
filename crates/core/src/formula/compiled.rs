@@ -1182,10 +1182,6 @@ pub(crate) fn encode_relative_formula_key(
 /// Encode fill formulas with relative R1C1 offsets, supporting whitespace, string literals,
 /// TRUE/FALSE, scientific notation, cross-sheet qualifiers (`Sheet!`, `'My Sheet'!`, 3D),
 /// whole-column (`A:C`) and whole-row (`1:3`) references.
-fn relative_key(src: &str, row: u32, col: u32, out: &mut Vec<u8>) -> Option<()> {
-    relative_key_opts(src, row, col, false, out)
-}
-
 fn relative_key_opts(
     src: &str,
     row: u32,
@@ -1602,8 +1598,25 @@ fn relative_key_opts(
     (saw_ref && !need_ref && !after_bang).then_some(())
 }
 
-/// Reuse the parsed template for relative A1 rules. Extended references and strings
-/// retain the text translator's handling of whole axes, sheet names and bounds.
+fn node_has_whole_axis(node: &Node) -> bool {
+    match node {
+        Node::Range(a, b) => {
+            (a.row == 0 && b.row == 1_048_575) || (a.col == 0 && b.col == 16_383)
+        }
+        Node::Func(_, args) => args.iter().any(node_has_whole_axis),
+        Node::Implicit(n) | Node::Percent(n) | Node::Unary(_, n) => node_has_whole_axis(n),
+        Node::Binary(_, a, b) | Node::DynRange(a, b) | Node::Intersect(a, b) => {
+            node_has_whole_axis(a) || node_has_whole_axis(b)
+        }
+        Node::Union(items) => items.iter().any(node_has_whole_axis),
+        _ => false,
+    }
+}
+
+/// Reuse the parsed template for relative A1 rules (including string literals,
+/// sheet-qualified references, booleans, and defined names). Structured table
+/// syntax (`[`), whole-axis ranges, and out-of-bounds shifts fall back to the
+/// text translator.
 #[derive(Default)]
 pub struct RuleFormulas {
     templates: FxHashMap<String, Option<Node>>,
@@ -1613,7 +1626,9 @@ impl RuleFormulas {
     pub fn shifted(&mut self, src: &str, dr: u32, dc: u32) -> Result<Node, ErrKind> {
         let src = src.trim_start_matches('=');
         if !self.templates.contains_key(src) {
-            let parsed = relative_key(src, 0, 0, &mut Vec::new()).and_then(|_| parse(src).ok());
+            let parsed = (!src.as_bytes().contains(&b'['))
+                .then(|| parse(src).ok().filter(|n| !node_has_whole_axis(n)))
+                .flatten();
             self.templates.insert(src.to_owned(), parsed);
         }
         if let Some(mut node) = self.templates.get(src).and_then(Option::as_ref).cloned() {
