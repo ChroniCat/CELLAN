@@ -113,7 +113,7 @@ fn parse_a1_parts(tok: &str) -> Option<(bool, &str, bool, &str)> {
 }
 
 /// UI-11.3：A1 引用判定（列 `A..=XFD`、行 `1..=1_048_576`，$ 可选）。
-fn is_a1_ref(s: &str) -> bool {
+pub(super) fn is_a1_ref(s: &str) -> bool {
     parse_a1_parts(s).is_some()
 }
 
@@ -809,6 +809,115 @@ pub(crate) fn formula_layout_job(
     job
 }
 
+/// Caret-aware formula layout job: highlights A1 references (same palette as `formula_layout_job`),
+/// emphasizes the matched parenthesis pair adjacent to `caret_chars`, and flags unmatched parentheses.
+pub(crate) fn formula_layout_job_with_caret(
+    text: &str,
+    caret_chars: Option<usize>,
+    font: egui::FontId,
+    normal: egui::Color32,
+) -> egui::text::LayoutJob {
+    if !text.starts_with('=') {
+        return formula_layout_job(text, font, normal);
+    }
+    let parens = match caret_chars {
+        Some(c) => super::smart::analyze_formula_parens(text, c),
+        None => {
+            let mut p = super::smart::analyze_formula_parens(text, usize::MAX);
+            p.active_pair = None;
+            p
+        }
+    };
+    if parens.active_pair.is_none() && parens.unmatched.is_empty() {
+        return formula_layout_job(text, font, normal);
+    }
+
+    #[derive(Clone, Copy)]
+    enum SpanKind {
+        Ref(usize),
+        MatchedParen,
+        UnmatchedParen,
+    }
+
+    let refs = ref_byte_spans(text);
+    let mut spans: Vec<(usize, usize, SpanKind)> =
+        Vec::with_capacity(refs.len() + parens.unmatched.len() + 2);
+    for (bs, be, ci) in refs {
+        if bs < be && be <= text.len() {
+            spans.push((bs, be, SpanKind::Ref(ci)));
+        }
+    }
+    if let Some((op, cl)) = parens.active_pair {
+        if op + 1 <= text.len() {
+            spans.push((op, op + 1, SpanKind::MatchedParen));
+        }
+        if cl + 1 <= text.len() {
+            spans.push((cl, cl + 1, SpanKind::MatchedParen));
+        }
+    }
+    for u in parens.unmatched {
+        if u + 1 <= text.len() {
+            spans.push((u, u + 1, SpanKind::UnmatchedParen));
+        }
+    }
+    spans.sort_by_key(|&(s, e, _)| (s, e));
+
+    let pal = crate::theme::palette();
+    let mut job = egui::text::LayoutJob::default();
+    let mut last = 0usize;
+    for (bs, be, kind) in spans {
+        if bs < last || be > text.len() {
+            continue;
+        }
+        if bs > last {
+            job.append(
+                &text[last..bs],
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: normal,
+                    ..Default::default()
+                },
+            );
+        }
+        let fmt = match kind {
+            SpanKind::Ref(ci) => egui::TextFormat {
+                font_id: font.clone(),
+                color: ref_color(ci),
+                ..Default::default()
+            },
+            SpanKind::MatchedParen => egui::TextFormat {
+                font_id: font.clone(),
+                color: pal.accent,
+                background: pal.accent_tint,
+                underline: egui::Stroke::new(1.5, pal.accent),
+                ..Default::default()
+            },
+            SpanKind::UnmatchedParen => egui::TextFormat {
+                font_id: font.clone(),
+                color: pal.err_fg,
+                background: pal.err_bg,
+                underline: egui::Stroke::new(1.5, pal.err_fg),
+                ..Default::default()
+            },
+        };
+        job.append(&text[bs..be], 0.0, fmt);
+        last = be;
+    }
+    if last < text.len() {
+        job.append(
+            &text[last..],
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: normal,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
 /// 判断字节位置 `byte_pos` 是否位于不可按 F4 改写的上下文中：`"..."` 字符串、`'...'` 单引号表名或 `[...]` 结构化/外部引用。
 fn is_inside_non_ref_context(buf: &str, byte_pos: usize) -> bool {
     let bytes = buf.as_bytes();
@@ -1173,4 +1282,30 @@ fn f4_cycles_whole_column_and_row_refs_while_preserving_a1_range_tail() {
     let mut a1 = "=SUM(B2:C3)".to_string();
     assert!(cycle_formula_ref(&mut a1));
     assert_eq!(a1, "=SUM(B2:$C$3)");
+}
+
+#[test]
+fn formula_layout_job_with_caret_highlights_refs_matched_and_unmatched_parens() {
+    let font = egui::FontId::proportional(13.0);
+    let pal = crate::theme::palette();
+
+    // Matched parens around caret + colored ref
+    let src = "=SUM(A1:B2)";
+    let job = formula_layout_job_with_caret(src, Some(5), font.clone(), pal.text);
+    assert_eq!(job.text, src);
+    let open_sec = job.sections.iter().find(|s| s.byte_range == (4..5)).expect("open paren");
+    let close_sec = job.sections.iter().find(|s| s.byte_range == (10..11)).expect("close paren");
+    let ref_sec = job.sections.iter().find(|s| s.byte_range == (5..10)).expect("A1:B2 ref");
+    assert_eq!(open_sec.format.color, pal.accent);
+    assert_eq!(open_sec.format.background, pal.accent_tint);
+    assert_eq!(close_sec.format.color, pal.accent);
+    assert_eq!(close_sec.format.background, pal.accent_tint);
+    assert_eq!(ref_sec.format.color, ref_color(0));
+
+    // Unmatched paren gets error highlight
+    let bad = "=SUM(A1:B2";
+    let bad_job = formula_layout_job_with_caret(bad, Some(5), font, pal.text);
+    let bad_open = bad_job.sections.iter().find(|s| s.byte_range == (4..5)).expect("unmatched open");
+    assert_eq!(bad_open.format.color, pal.err_fg);
+    assert_eq!(bad_open.format.background, pal.err_bg);
 }

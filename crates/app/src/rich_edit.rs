@@ -89,11 +89,12 @@ fn align_runs(runs: &mut Vec<RichRun>, text: &str) {
 pub(super) fn text_job(
     runs: &Runs,
     text: &str,
+    caret: Option<usize>,
     font: FontId,
     color: Color32,
 ) -> egui::text::LayoutJob {
     if text.starts_with('=') {
-        return crate::formula_layout_job(text, font, color);
+        return crate::formula_layout_job_with_caret(text, caret, font, color);
     }
     let mut draft = runs.borrow_mut();
     let Some(runs) = draft.as_mut() else {
