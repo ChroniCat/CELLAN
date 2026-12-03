@@ -1919,6 +1919,36 @@ mod tests {
         app.wb.sheets[0].set_style(4, 0, red_font_id);
         app.ensure_navigation(false);
         assert_eq!(app.current_find_hits().unwrap().len(), 2);
+
+        // 格式过滤 + 单格替换：光标落在文本匹配但底色不匹配的普通格上时，不得误改，应跳向匹配格
+        let yellow = [255, 245, 180];
+        let yellow_id = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some(yellow);
+            app.wb.styles.intern(st)
+        };
+        app.wb.sheets[0].set(6, 0, text("foo"));
+        app.wb.sheets[0].set(7, 0, text("foo"));
+        app.wb.sheets[0].set_style(7, 0, yellow_id);
+        app.find.find = "foo".into();
+        app.find.replace = "bar".into();
+        app.find.match_font_color = None;
+        app.find.match_fill = Some(Some(yellow));
+        app.sel = (6, 0);
+        app.sel_end = (6, 0);
+        app.replace_current();
+        assert_eq!(
+            app.wb.sheets[0].value(6, 0),
+            Value::Text("foo".into()),
+            "底色不匹配的普通格不得被单格替换覆盖"
+        );
+        assert_eq!(app.sel, (7, 0), "应自动跳到下一个满足底色条件的命中格");
+        app.replace_current();
+        assert_eq!(
+            app.wb.sheets[0].value(7, 0),
+            Value::Text("bar".into()),
+            "满足底色条件的命中格应被正常替换"
+        );
     }
 
     #[test]

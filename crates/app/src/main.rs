@@ -13767,6 +13767,14 @@ impl SheetApp {
                 return;
             }
         }
+        if self.find.has_format_filter() {
+            let opts = self.search_opts();
+            let norm = sheetcore::search::normalize_needle(&self.find.find, &opts);
+            if !sheetcore::search::cell_matches(&self.wb, si, r, c, &norm, &opts) {
+                self.find_next(false);
+                return;
+            }
+        }
         if self.find.in_comments {
             let needle = self.find.find.clone();
             let replace = self.find.replace.clone();
