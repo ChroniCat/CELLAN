@@ -6,11 +6,52 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
-    io::{BufWriter, Write},
+    hash::{BuildHasherDefault, Hasher},
+    io::{BufWriter, Read, Write},
     ops::Range,
     path::Path,
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+#[derive(Default)]
+pub(super) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let v = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let v = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// Every valid in-memory worksheet is supported by the native streaming writer.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -279,7 +320,7 @@ fn filter_xml_for_sheet(sheet: &Sheet) -> String {
     }
 }
 
-fn patch_auto_filter(
+pub(super) fn patch_auto_filter(
     root_open_tag: &str,
     footer: &str,
     af_xml: &str,
@@ -333,7 +374,7 @@ fn patch_auto_filter(
     out
 }
 
-fn patch_merge_cells(
+pub(super) fn patch_merge_cells(
     root_open_tag: &str,
     footer: &str,
     merges: &[(u32, u32, u32, u32)],
@@ -1109,6 +1150,113 @@ pub(super) struct XmlCheckState {
     failed: bool,
 }
 
+#[inline(always)]
+fn sse2_memchr(needle: u8, hay: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let len = hay.len();
+        let ptr = hay.as_ptr();
+        let mut i = 0usize;
+        if len >= 16 {
+            let vn = unsafe { _mm_set1_epi8(needle as i8) };
+            while i + 16 <= len {
+                let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
+                let mask = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vn)) } as u32;
+                if mask != 0 {
+                    return Some(i + mask.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+        }
+        while i < len {
+            if unsafe { *ptr.add(i) } == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        hay.iter().position(|&b| b == needle)
+    }
+}
+
+#[inline(always)]
+fn sse2_memchr2(n1: u8, n2: u8, hay: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let len = hay.len();
+        let ptr = hay.as_ptr();
+        let mut i = 0usize;
+        if len >= 16 {
+            let v1 = unsafe { _mm_set1_epi8(n1 as i8) };
+            let v2 = unsafe { _mm_set1_epi8(n2 as i8) };
+            while i + 16 <= len {
+                let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
+                let eq = unsafe { _mm_or_si128(_mm_cmpeq_epi8(chunk, v1), _mm_cmpeq_epi8(chunk, v2)) };
+                let mask = unsafe { _mm_movemask_epi8(eq) } as u32;
+                if mask != 0 {
+                    return Some(i + mask.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+        }
+        while i < len {
+            let b = unsafe { *ptr.add(i) };
+            if b == n1 || b == n2 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        hay.iter().position(|&b| b == n1 || b == n2)
+    }
+}
+
+#[inline(always)]
+fn sse2_memchr3(n1: u8, n2: u8, n3: u8, hay: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let len = hay.len();
+        let ptr = hay.as_ptr();
+        let mut i = 0usize;
+        if len >= 16 {
+            let v1 = unsafe { _mm_set1_epi8(n1 as i8) };
+            let v2 = unsafe { _mm_set1_epi8(n2 as i8) };
+            let v3 = unsafe { _mm_set1_epi8(n3 as i8) };
+            while i + 16 <= len {
+                let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
+                let eq12 = unsafe { _mm_or_si128(_mm_cmpeq_epi8(chunk, v1), _mm_cmpeq_epi8(chunk, v2)) };
+                let eq = unsafe { _mm_or_si128(eq12, _mm_cmpeq_epi8(chunk, v3)) };
+                let mask = unsafe { _mm_movemask_epi8(eq) } as u32;
+                if mask != 0 {
+                    return Some(i + mask.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+        }
+        while i < len {
+            let b = unsafe { *ptr.add(i) };
+            if b == n1 || b == n2 || b == n3 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        hay.iter().position(|&b| b == n1 || b == n2 || b == n3)
+    }
+}
+
 impl XmlCheckState {
     pub(super) fn new_document() -> Self {
         Self {
@@ -1198,7 +1346,7 @@ impl XmlCheckState {
         while i < len {
             match self.mode {
                 XmlMode::Text => {
-                    let next = bytes[i..].iter().position(|&b| b == b'<');
+                    let next = sse2_memchr(b'<', &bytes[i..]);
                     let end = next.map_or(len, |p| i + p);
                     if !self.fragment && self.depth == 0 {
                         if bytes[i..end]
@@ -1279,10 +1427,13 @@ impl XmlCheckState {
                     }
                 }
                 XmlMode::InOpenTag => {
-                    if let Some(rel) = bytes[i..]
-                        .iter()
-                        .position(|&b| matches!(b, b'>' | b'/' | b'"' | b'\'' | b'<'))
-                    {
+                    // Most attributes are double-quoted; inline SSE2 finds `>`, `"`, `/`
+                    // with zero AVX2 call/vzeroupper overhead on short XML attribute runs.
+                    let slice = &bytes[i..];
+                    let fast = sse2_memchr3(b'>', b'"', b'/', slice);
+                    let search_end = fast.unwrap_or(slice.len());
+                    let rare = sse2_memchr2(b'\'', b'<', &slice[..search_end]);
+                    if let Some(rel) = rare.or(fast) {
                         i += rel;
                         let b = bytes[i];
                         i += 1;
@@ -1306,7 +1457,7 @@ impl XmlCheckState {
                     }
                 }
                 XmlMode::AttrQuote(q) => {
-                    if let Some(rel) = bytes[i..].iter().position(|&b| b == q || b == b'<') {
+                    if let Some(rel) = sse2_memchr2(q, b'<', &bytes[i..]) {
                         i += rel;
                         if bytes[i] == b'<' {
                             self.failed = true;
@@ -1331,7 +1482,7 @@ impl XmlCheckState {
                     self.mode = XmlMode::Text;
                 }
                 XmlMode::CloseTagName => {
-                    if let Some(rel) = bytes[i..].iter().position(|&b| b == b'>' || b == b'<') {
+                    if let Some(rel) = sse2_memchr2(b'>', b'<', &bytes[i..]) {
                         i += rel;
                         if bytes[i] == b'<' {
                             self.failed = true;
@@ -1377,7 +1528,7 @@ impl XmlCheckState {
                     self.mode = XmlMode::Comment;
                 }
                 XmlMode::Comment => {
-                    if let Some(rel) = bytes[i..].iter().position(|&b| b == b'-') {
+                    if let Some(rel) = sse2_memchr(b'-', &bytes[i..]) {
                         i += rel + 1;
                         self.mode = XmlMode::CommentEnd1;
                     } else {
@@ -1544,11 +1695,12 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
     use std::sync::{Arc, Condvar, Mutex, mpsc};
 
     const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+    const IN_MEM_COMPRESSED_CAP: u64 = 32 * 1024 * 1024;
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
         .saturating_sub(1)
-        .clamp(1, 7);
+        .clamp(1, 8);
 
     struct QueueState {
         items: VecDeque<(usize, Arc<Vec<u8>>, bool)>,
@@ -1644,9 +1796,11 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         not_full: Condvar::new(),
         max_depth: workers * 2,
     };
-    // Compression may finish out of order. Workers retain at most one result
-    // each while the next block is written to an anonymous staging file.
+    // Compression may finish out of order. Keep compressed chunks in memory up to
+    // IN_MEM_COMPRESSED_CAP (avoiding TempDir + disk tempfile round-trip on Windows),
+    // spilling seamlessly to an anonymous staging file only for giant entries.
     struct StagedEntry {
+        mem_chunks: Vec<Vec<u8>>,
         file: Option<File>,
         scratch: Option<tempfile::TempDir>,
         sequence: usize,
@@ -1656,7 +1810,14 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
         error: Option<anyhow::Error>,
     }
     let staged = (Mutex::new(StagedEntry {
-        file: None, scratch: None, sequence: 0, crc: 0, bytes: 0, compressed: 0, error: None,
+        mem_chunks: Vec::new(),
+        file: None,
+        scratch: None,
+        sequence: 0,
+        crc: 0,
+        bytes: 0,
+        compressed: 0,
+        error: None,
     }), Condvar::new());
 
     let mut single_buf: Option<Vec<u8>> = None;
@@ -1665,7 +1826,7 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
 
     std::thread::scope(|scope| -> Result<()> {
         // Workers are only spawned once input actually exceeds CHUNK_BYTES, keeping small sheets zero-overhead.
-        let (xml, xml_chunks) = mpsc::sync_channel(2);
+        let (xml, xml_chunks) = mpsc::sync_channel(8);
         let pw = PipeWriter {
             queue: &queue,
             current: Vec::with_capacity(64 * 1024),
@@ -1716,17 +1877,30 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
                             if entry.error.is_none() {
                                 let written = (|| -> Result<()> {
                                     let (compressed, crc) = result?;
-                                    if entry.file.is_none() {
-                                        let scratch = super::private_workbook_dir()?;
-                                        let mut file = tempfile::tempfile_in(scratch.path())?;
-                                        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(header_bytes))?;
-                                        entry.file = Some(file);
-                                        entry.scratch = Some(scratch);
+                                    let comp_len = compressed.len() as u64;
+                                    if entry.file.is_none()
+                                        && entry.compressed + comp_len <= IN_MEM_COMPRESSED_CAP
+                                    {
+                                        entry.mem_chunks.push(compressed);
+                                    } else {
+                                        if entry.file.is_none() {
+                                            let scratch = super::private_workbook_dir()?;
+                                            let mut file = tempfile::tempfile_in(scratch.path())?;
+                                            std::io::Seek::seek(
+                                                &mut file,
+                                                std::io::SeekFrom::Start(header_bytes),
+                                            )?;
+                                            for prev in entry.mem_chunks.drain(..) {
+                                                file.write_all(&prev)?;
+                                            }
+                                            entry.file = Some(file);
+                                            entry.scratch = Some(scratch);
+                                        }
+                                        entry.file.as_mut().unwrap().write_all(&compressed)?;
                                     }
-                                    entry.file.as_mut().unwrap().write_all(&compressed)?;
                                     entry.crc = crc32_combine(entry.crc, crc, raw_len);
                                     entry.bytes += raw_len;
-                                    entry.compressed += compressed.len() as u64;
+                                    entry.compressed += comp_len;
                                     Ok(())
                                 })();
                                 entry.error = written.err();
@@ -1842,14 +2016,20 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
 
     let entry = staged.0.into_inner().unwrap();
     if let Some(error) = entry.error { return Err(error); }
-    let mut file = entry.file.context("压缩工作表未生成 ZIP 条目")?;
-    let (header, directory) = deflate_zip_envelope(part, entry.crc, entry.bytes, entry.compressed)?;
-    file.write_all(&directory)?;
-    std::io::Seek::rewind(&mut file)?;
-    file.write_all(&header)?;
-    std::io::Seek::rewind(&mut file)?;
-    let mut mini_zip = ZipArchive::new(file)?;
-    out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+    if let Some(mut file) = entry.file {
+        let (header, directory) = deflate_zip_envelope(part, entry.crc, entry.bytes, entry.compressed)?;
+        file.write_all(&directory)?;
+        std::io::Seek::rewind(&mut file)?;
+        file.write_all(&header)?;
+        std::io::Seek::rewind(&mut file)?;
+        let mut mini_zip = ZipArchive::new(file)?;
+        out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+    } else {
+        anyhow::ensure!(!entry.mem_chunks.is_empty(), "压缩工作表未生成 ZIP 条目");
+        let mini = build_single_entry_zip(part, entry.crc, entry.bytes, &entry.mem_chunks)?;
+        let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
+        out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+    }
     Ok(Some(xml_ok.load(std::sync::atomic::Ordering::Relaxed).then_some((entry.crc, entry.bytes))))
 }
 
@@ -2013,9 +2193,15 @@ fn declare_sst(xml: &mut String, part: &str) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct SheetSstLookup<'a> {
-    str_map: &'a HashMap<&'a str, u32>,
-    ptr_map: &'a HashMap<(usize, usize), u32>,
+pub(super) enum SheetSstLookup<'a> {
+    Std {
+        str_map: &'a HashMap<&'a str, u32>,
+        ptr_map: &'a HashMap<(usize, usize), u32>,
+    },
+    Fx {
+        str_map: &'a FxHashMap<&'a str, u32>,
+        ptr_map: &'a FxHashMap<(usize, usize), u32>,
+    },
 }
 
 impl<'a> SheetSstLookup<'a> {
@@ -2024,29 +2210,38 @@ impl<'a> SheetSstLookup<'a> {
         str_map: &'a HashMap<&'a str, u32>,
         ptr_map: &'a HashMap<(usize, usize), u32>,
     ) -> Self {
-        Self { str_map, ptr_map }
+        Self::Std { str_map, ptr_map }
     }
 
     #[inline]
     pub(super) fn get_arc(&self, s: &std::sync::Arc<str>) -> Option<u32> {
         let key = (s.as_ptr() as usize, s.len());
-        if let Some(&idx) = self.ptr_map.get(&key) {
-            return Some(idx);
+        match self {
+            Self::Std { str_map, ptr_map } => ptr_map
+                .get(&key)
+                .copied()
+                .or_else(|| str_map.get(s.as_ref()).copied()),
+            Self::Fx { str_map, ptr_map } => ptr_map
+                .get(&key)
+                .copied()
+                .or_else(|| str_map.get(s.as_ref()).copied()),
         }
-        self.str_map.get(s.as_ref()).copied()
     }
 
     #[inline]
     pub(super) fn get_str(&self, s: &str) -> Option<u32> {
-        self.str_map.get(s).copied()
+        match self {
+            Self::Std { str_map, .. } => str_map.get(s).copied(),
+            Self::Fx { str_map, .. } => str_map.get(s).copied(),
+        }
     }
 }
 
 struct FreshSst<'a> {
-    indices: HashMap<&'a str, u32>,
-    large_indices: HashMap<&'a str, u32>,
-    indices_ptr: HashMap<(usize, usize), u32>,
-    large_indices_ptr: HashMap<(usize, usize), u32>,
+    indices: FxHashMap<&'a str, u32>,
+    large_indices: FxHashMap<&'a str, u32>,
+    indices_ptr: FxHashMap<(usize, usize), u32>,
+    large_indices_ptr: FxHashMap<(usize, usize), u32>,
     xml: Vec<u8>,
     existed_in_zip: bool,
     modified: bool,
@@ -2055,98 +2250,157 @@ struct FreshSst<'a> {
 impl<'a> FreshSst<'a> {
     fn map_for(&self, sheet: &Sheet) -> SheetSstLookup<'_> {
         if sheet.len() < 16_384 {
-            SheetSstLookup {
+            SheetSstLookup::Fx {
                 str_map: &self.indices,
                 ptr_map: &self.indices_ptr,
             }
         } else {
-            SheetSstLookup {
+            SheetSstLookup::Fx {
                 str_map: &self.large_indices,
                 ptr_map: &self.large_indices_ptr,
             }
         }
     }
 
+    fn scan_sheet_ptrs(sheet: &'a Sheet) -> (bool, FxHashMap<(usize, usize), (u32, &'a str)>, Vec<(usize, usize)>) {
+        // Fast FxHashMap defined at module top.
+        let is_small = sheet.len() < 16_384;
+        let has_spilled = !sheet.spilled.is_empty();
+        let has_rich = !sheet.rich.is_empty();
+        let mut ptr_counts: FxHashMap<(usize, usize), (u32, &'a str)> = FxHashMap::default();
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        let mut record_arc = |s: &'a crate::model::CellText| {
+            if s.unpaired_units().is_some() {
+                return;
+            }
+            let text: &'a str = s.as_ref();
+            let pkey = (text.as_ptr() as usize, text.len());
+            match ptr_counts.entry(pkey) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let cnt = &mut e.get_mut().0;
+                    if *cnt < 2 {
+                        *cnt += 1;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((1, text));
+                    order.push(pkey);
+                }
+            }
+        };
+        for (pi, page) in sheet.cells().iter_pages() {
+            let base = pi * crate::store::PAGE_ROWS;
+            for (col, slab) in page.cols.iter_entries() {
+                match slab.as_ref() {
+                    crate::store::ColSlab::Numbers(_) => continue,
+                    crate::store::ColSlab::Values(vs) => {
+                        for (r_off, val) in vs.iter().enumerate() {
+                            let Value::Text(s) = val else { continue };
+                            if has_spilled || has_rich {
+                                let row = base + r_off as u32;
+                                if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
+                                    || (has_rich
+                                        && sheet
+                                            .rich
+                                            .get(&(row, col))
+                                            .is_some_and(|runs| !runs.is_empty()))
+                                {
+                                    continue;
+                                }
+                            }
+                            record_arc(s);
+                        }
+                    }
+                    crate::store::ColSlab::Mixed(cs) => {
+                        for (r_off, cell) in cs.iter().enumerate() {
+                            if cell.formula.is_some() {
+                                continue;
+                            }
+                            let Value::Text(s) = &cell.value else { continue };
+                            if has_spilled || has_rich {
+                                let row = base + r_off as u32;
+                                if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
+                                    || (has_rich
+                                        && sheet
+                                            .rich
+                                            .get(&(row, col))
+                                            .is_some_and(|runs| !runs.is_empty()))
+                                {
+                                    continue;
+                                }
+                            }
+                            record_arc(s);
+                        }
+                    }
+                }
+            }
+        }
+        (is_small, ptr_counts, order)
+    }
+
     fn build(
         zip: Option<&mut ZipArchive<File>>,
         ordered_sheets: &[(&str, &'a Sheet)],
     ) -> Result<Option<Self>> {
-        let mut large_counts: HashMap<&'a str, u32> = HashMap::new();
-        let mut large_ptr_counts: HashMap<(usize, usize), (u32, &'a str)> = HashMap::new();
+        // Fast FxHashMap/FxHashSet defined at module top.
+
+        // Pass 1: Pointer-dedup scan per sheet (parallel when multiple sheets & >= 32k cells).
+        let total_cells: usize = ordered_sheets.iter().map(|(_, s)| s.len()).sum();
+        let per_sheet: Vec<(bool, FxHashMap<(usize, usize), (u32, &'a str)>, Vec<(usize, usize)>)> =
+            if ordered_sheets.len() >= 2 && total_cells >= 32_768 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(12)
+                    .min(ordered_sheets.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let slots: Vec<std::sync::Mutex<Option<(bool, FxHashMap<(usize, usize), (u32, &'a str)>, Vec<(usize, usize)>)>>> =
+                    (0..ordered_sheets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        let next_idx = &next_idx;
+                        let slots = &slots;
+                        s.spawn(move || loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(_, sheet)) = ordered_sheets.get(i) else { break };
+                            *slots[i].lock().unwrap() = Some(Self::scan_sheet_ptrs(sheet));
+                        });
+                    }
+                });
+                slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+            } else {
+                ordered_sheets.iter().map(|&(_, s)| Self::scan_sheet_ptrs(s)).collect()
+            };
+
+        let mut large_counts: FxHashMap<&'a str, u32> = FxHashMap::default();
+        let mut large_ptr_seen: FxHashMap<(usize, usize), &'a str> = FxHashMap::default();
         let mut large_repeated: Vec<&'a str> = Vec::new();
-        let mut small_seen: HashSet<&'a str> = HashSet::new();
-        let mut small_ptr_seen: HashMap<(usize, usize), &'a str> = HashMap::new();
+        let mut small_seen: FxHashSet<&'a str> = FxHashSet::default();
+        let mut small_ptr_seen: FxHashMap<(usize, usize), &'a str> = FxHashMap::default();
         let mut small_order: Vec<&'a str> = Vec::new();
 
-        for &(_, sheet) in ordered_sheets {
-            let is_small = sheet.len() < 16_384;
-            let has_spilled = !sheet.spilled.is_empty();
-            let has_rich = !sheet.rich.is_empty();
-            let mut record_arc = |s: &'a crate::model::CellText| {
-                if s.unpaired_units().is_some() { return; }
-                let text: &'a str = s.as_ref();
-                let pkey = (text.as_ptr() as usize, text.len());
-                if is_small {
-                    if let std::collections::hash_map::Entry::Vacant(v) = small_ptr_seen.entry(pkey)
-                    {
+        for (is_small, ptr_counts, order) in per_sheet {
+            if is_small {
+                small_ptr_seen.reserve(order.len());
+                for pkey in order {
+                    let (_, text) = ptr_counts[&pkey];
+                    if let std::collections::hash_map::Entry::Vacant(v) = small_ptr_seen.entry(pkey) {
                         v.insert(text);
                         if small_seen.insert(text) {
                             small_order.push(text);
                         }
                     }
-                } else {
-                    let entry = large_ptr_counts.entry(pkey).or_insert((0, text));
-                    if entry.0 >= 2 {
-                        return;
-                    }
-                    entry.0 += 1;
-                    let sc = large_counts.entry(text).or_insert(0);
-                    *sc += 1;
-                    if *sc == 2 {
-                        large_repeated.push(text);
-                    }
                 }
-            };
-            for (pi, page) in sheet.cells().iter_pages() {
-                let base = pi * crate::store::PAGE_ROWS;
-                for (col, slab) in page.cols.iter_entries() {
-                    match slab.as_ref() {
-                        crate::store::ColSlab::Numbers(_) => continue, // O(1) skip: zero strings!
-                        crate::store::ColSlab::Values(vs) => {
-                            for (r_off, val) in vs.iter().enumerate() {
-                                let Value::Text(s) = val else { continue };
-                                let row = base + r_off as u32;
-                                if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
-                                    || (has_rich
-                                        && sheet
-                                            .rich
-                                            .get(&(row, col))
-                                            .is_some_and(|runs| !runs.is_empty()))
-                                {
-                                    continue;
-                                }
-                                record_arc(s);
-                            }
-                        }
-                        crate::store::ColSlab::Mixed(cs) => {
-                            for (r_off, cell) in cs.iter().enumerate() {
-                                if cell.formula.is_some() {
-                                    continue;
-                                }
-                                let Value::Text(s) = &cell.value else { continue };
-                                let row = base + r_off as u32;
-                                if (has_spilled && sheet.spilled.contains(&CellRef::new(row, col)))
-                                    || (has_rich
-                                        && sheet
-                                            .rich
-                                            .get(&(row, col))
-                                            .is_some_and(|runs| !runs.is_empty()))
-                                {
-                                    continue;
-                                }
-                                record_arc(s);
-                            }
-                        }
+            } else {
+                large_ptr_seen.reserve(order.len());
+                for pkey in order {
+                    let (cnt, text) = ptr_counts[&pkey];
+                    large_ptr_seen.entry(pkey).or_insert(text);
+                    let sc = large_counts.entry(text).or_insert(0);
+                    let was_below = *sc < 2;
+                    *sc = sc.saturating_add(cnt);
+                    if was_below && *sc >= 2 {
+                        large_repeated.push(text);
                     }
                 }
             }
@@ -2158,8 +2412,8 @@ impl<'a> FreshSst<'a> {
 
         let mut all_needed: Vec<&'a str> =
             Vec::with_capacity(large_repeated.len() + small_order.len());
-        let mut needed_seen: HashSet<&'a str> =
-            HashSet::with_capacity(large_repeated.len() + small_order.len());
+        let mut needed_seen: FxHashSet<&'a str> = FxHashSet::default();
+        needed_seen.reserve(large_repeated.len() + small_order.len());
         for s in &large_repeated {
             if needed_seen.insert(*s) {
                 all_needed.push(*s);
@@ -2176,7 +2430,7 @@ impl<'a> FreshSst<'a> {
             .is_some_and(|z| z.index_for_name(SST_PART).is_some());
         let mut xml = String::new();
         let mut next_idx: u32 = 0;
-        let mut existing_plain: HashMap<String, u32> = HashMap::new();
+        let mut existing_plain: FxHashMap<String, u32> = FxHashMap::default();
         let mut sst_prefix = String::new();
         let mut root_close = String::from("</sst>");
 
@@ -2326,7 +2580,8 @@ impl<'a> FreshSst<'a> {
             );
         }
 
-        let mut indices = HashMap::with_capacity(all_needed.len());
+        let mut indices: FxHashMap<&'a str, u32> = FxHashMap::default();
+        indices.reserve(all_needed.len());
         let mut appended_any = false;
         for s in all_needed {
             if let Some(&idx) = existing_plain.get(s) {
@@ -2357,21 +2612,24 @@ impl<'a> FreshSst<'a> {
             xml.push_str("si>");
         }
 
-        let mut large_indices = HashMap::with_capacity(large_repeated.len());
+        let mut large_indices: FxHashMap<&'a str, u32> = FxHashMap::default();
+        large_indices.reserve(large_repeated.len());
         for s in large_repeated {
             if let Some(&idx) = indices.get(s) {
                 large_indices.insert(s, idx);
             }
         }
 
-        let mut indices_ptr = HashMap::with_capacity(small_ptr_seen.len() + large_ptr_counts.len());
-        let mut large_indices_ptr = HashMap::with_capacity(large_ptr_counts.len());
+        let mut indices_ptr: FxHashMap<(usize, usize), u32> = FxHashMap::default();
+        indices_ptr.reserve(small_ptr_seen.len() + large_ptr_seen.len());
+        let mut large_indices_ptr: FxHashMap<(usize, usize), u32> = FxHashMap::default();
+        large_indices_ptr.reserve(large_ptr_seen.len());
         for (pkey, text) in small_ptr_seen {
             if let Some(&idx) = indices.get(text) {
                 indices_ptr.insert(pkey, idx);
             }
         }
-        for (pkey, (_, text)) in large_ptr_counts {
+        for (pkey, text) in large_ptr_seen {
             if let Some(&idx) = indices.get(text) {
                 indices_ptr.insert(pkey, idx);
             }
@@ -4596,9 +4854,21 @@ fn write_sheet(
 
     let shared = SharedFormulaPlan::build(sheet, &arrays);
 
-    // Direct empty-<sheetData/> fast path: stream all cells + styles + row metadata directly!
+    // Direct empty-<sheetData/> (or empty layout-only <row .../> stubs) fast path:
+    // stream all cells + styles + row metadata directly!
+    let only_empty_layout_rows = data.children().all(|n| {
+        !n.is_element()
+            || (n.has_tag_name((namespace, "row"))
+                && !n.children().any(|c| c.is_element())
+                && n.attributes().all(|a| {
+                    matches!(
+                        a.name(),
+                        "r" | "ht" | "customHeight" | "hidden" | "outlineLevel" | "s" | "customFormat" | "spans"
+                    )
+                }))
+    });
     if let Some(dxf) = direct_xf
-        && !data.children().any(|n| n.is_element())
+        && only_empty_layout_rows
     {
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(b"<sheetData>");
@@ -4975,7 +5245,18 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
         .children()
         .find(|n| n.has_tag_name((namespace, "sheetData")))
         .context("新建工作表缺少 sheetData")?;
-    if data.children().any(|n| n.is_element()) {
+    let only_empty_layout_rows = data.children().all(|n| {
+        !n.is_element()
+            || (n.has_tag_name((namespace, "row"))
+                && !n.children().any(|c| c.is_element())
+                && n.attributes().all(|a| {
+                    matches!(
+                        a.name(),
+                        "r" | "ht" | "customHeight" | "hidden" | "outlineLevel" | "s" | "customFormat" | "spans"
+                    )
+                }))
+    });
+    if !only_empty_layout_rows {
         return Ok(None);
     }
     let styled_bounds = sheet_styled_bounds(sheet);
@@ -5033,7 +5314,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
         .map(|n| n.get())
         .unwrap_or(2)
         .min(max_bands.max(1))
-        .clamp(1, 8);
+        .clamp(1, 16);
     let (row_xfs, row_levels) = prepare_row_meta_vecs(sheet, direct_xf)?;
     let row_xfs_ref = row_xfs.as_slice();
     let row_levels_ref = row_levels.as_slice();
@@ -5572,9 +5853,9 @@ pub(super) fn write(
                 let avail = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(2)
-                    .min(8);
+                    .min(16);
                 let workers = avail.min(large_jobs.len());
-                let inner_bands = (avail / large_jobs.len()).max(1);
+                let inner_bands = (avail / large_jobs.len()).max(2);
                 let next_job = std::sync::atomic::AtomicUsize::new(0);
                 let results: std::sync::Mutex<
                     Vec<Result<(usize, Option<(Vec<u8>, Option<(u32, u64)>)>)>>,
@@ -5638,14 +5919,18 @@ pub(super) fn write(
         }
     }
     if small_jobs.len() >= 2 {
+        enum SmallOut {
+            Mem(Vec<u8>),
+            File(tempfile::TempPath),
+        }
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .min(8)
+            .min(16)
             .min(small_jobs.len());
         let next_job = std::sync::atomic::AtomicUsize::new(0);
         let results: std::sync::Mutex<
-            Vec<Result<(String, tempfile::TempPath, Option<(u32, u64)>)>>,
+            Vec<Result<(String, SmallOut, Option<(u32, u64)>)>>,
         > = std::sync::Mutex::new(Vec::with_capacity(small_jobs.len()));
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -5657,38 +5942,73 @@ pub(super) fn write(
                     let Some((part, shell, sheet)) = jobs_ref.get(idx) else {
                         break;
                     };
-                    let one = (|| -> Result<(String, tempfile::TempPath, Option<(u32, u64)>)> {
-                        let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
-                        let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
-                        zw.start_file(
-                            part.as_str(),
-                            SimpleFileOptions::default()
-                                .compression_method(CompressionMethod::Deflated)
-                                .compression_level(Some(2)),
-                        )?;
-                        let mut vw = VerifiedXmlWriter::new(&mut zw);
-                        write_sheet(
-                            &mut vw,
-                            shell,
-                            sheet,
-                            sst_ref.map(|s| s.map_for(sheet)),
-                            direct_xf,
-                            formula_names_ref,
-                        )?;
-                        let sig = vw.finish(Some("worksheet"))?;
-                        zw.finish()?.flush()?;
-                        Ok((part.clone(), tp, sig))
+                    let one = (|| -> Result<(String, SmallOut, Option<(u32, u64)>)> {
+                        if sheet_estimated_work(sheet) < 131_072 {
+                            let mut cur = std::io::Cursor::new(Vec::with_capacity(
+                                (sheet.len().saturating_mul(24)).clamp(1024, 512 * 1024),
+                            ));
+                            let sig = {
+                                let mut zw = ZipWriter::new(&mut cur);
+                                zw.start_file(
+                                    part.as_str(),
+                                    SimpleFileOptions::default()
+                                        .compression_method(CompressionMethod::Deflated)
+                                        .compression_level(Some(2)),
+                                )?;
+                                let mut vw = VerifiedXmlWriter::new(&mut zw);
+                                write_sheet(
+                                    &mut vw,
+                                    shell,
+                                    sheet,
+                                    sst_ref.map(|s| s.map_for(sheet)),
+                                    direct_xf,
+                                    formula_names_ref,
+                                )?;
+                                let sig = vw.finish(Some("worksheet"))?;
+                                zw.finish()?;
+                                sig
+                            };
+                            Ok((part.clone(), SmallOut::Mem(cur.into_inner()), sig))
+                        } else {
+                            let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+                            let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
+                            zw.start_file(
+                                part.as_str(),
+                                SimpleFileOptions::default()
+                                    .compression_method(CompressionMethod::Deflated)
+                                    .compression_level(Some(2)),
+                            )?;
+                            let mut vw = VerifiedXmlWriter::new(&mut zw);
+                            write_sheet(
+                                &mut vw,
+                                shell,
+                                sheet,
+                                sst_ref.map(|s| s.map_for(sheet)),
+                                direct_xf,
+                                formula_names_ref,
+                            )?;
+                            let sig = vw.finish(Some("worksheet"))?;
+                            zw.finish()?.flush()?;
+                            Ok((part.clone(), SmallOut::File(tp), sig))
+                        }
                     })();
                     res_ref.lock().unwrap().push(one);
                 });
             }
         });
         for item in results.into_inner().unwrap() {
-            let (part, tp, sig) = item?;
+            let (part, out_part, sig) = item?;
             if let Some(s) = sig {
                 trusted_parts.insert(part.clone(), s);
             }
-            parallel_parts.insert(part, tp);
+            match out_part {
+                SmallOut::Mem(mini) => {
+                    parallel_minis.insert(part, mini);
+                }
+                SmallOut::File(tp) => {
+                    parallel_parts.insert(part, tp);
+                }
+            }
         }
     }
 
@@ -6380,7 +6700,7 @@ fn try_parallel_rebuild_from_clean_shell(
         &direct_xf,
         orig_xf_ctx.as_ref(),
         formula_names,
-        8,
+        12,
         cm_index,
         false,
     )?
@@ -6400,10 +6720,9 @@ fn write_rebuilt_sheet(
     sheet: &Sheet,
     sst: Option<SheetSstLookup<'_>>,
     cm_index: Option<u32>,
-    style_appender: &mut Option<StyleAppender>,
-    base_styles_xml: &mut Option<String>,
+    formula_names: &crate::FormulaNames,
+    style_state: &std::sync::Mutex<(Option<StyleAppender>, Option<String>)>,
 ) -> Result<(bool, bool)> {
-    let formula_names = crate::collect_formula_names(wb);
     let src = sheet
         .source_cells
         .as_ref()
@@ -6423,13 +6742,15 @@ fn write_rebuilt_sheet(
         if let Some(xf) = src.and_then(|s| s.existing_xf(sid, &wb.styles)) {
             return Ok(xf);
         }
-        if style_appender.is_none() {
-            let xml = base_styles_xml
+        let mut guard = style_state.lock().unwrap();
+        if guard.0.is_none() {
+            let xml = guard
+                .1
                 .take()
                 .unwrap_or_else(|| minimal_styles_xml().to_owned());
-            *style_appender = Some(StyleAppender::new(xml)?);
+            guard.0 = Some(StyleAppender::new(xml)?);
         }
-        style_appender.as_mut().unwrap().intern_style(wb, sid)
+        guard.0.as_mut().unwrap().intern_style(wb, sid)
     };
 
     let mut header = if scanned.root_was_empty {
@@ -6791,8 +7112,10 @@ pub(super) fn rebuild_from_base(
         buckets.insert(part, SheetBucket::Rebuild);
     }
 
-    // Determine dynamic array metadata handling.
-    let has_existing_meta = zip.index_for_name(super::dynamic::PART).is_some();
+    // Determine dynamic array metadata handling (check both standard xl/metadata.xml
+    // and relationship-resolved paths like xl/metadata1.xml).
+    let has_existing_meta = zip.index_for_name(super::dynamic::PART).is_some()
+        || wb_rels_orig.contains("relationships/sheetMetadata");
     let any_rebuilt_dynamic = rebuild_ordered.iter().any(|(_, s)| has_dynamic(s));
     let (cm_index, create_metadata) = if has_existing_meta {
         (super::dynamic::editable(&mut zip), false)
@@ -6865,6 +7188,7 @@ pub(super) fn rebuild_from_base(
 
     // Pre-write rebuilt sheets into single-entry ZIPs so style_appender finishes
     // BEFORE we emit xl/styles.xml (which can appear before sheets in the base ZIP!).
+    #[allow(dead_code)]
     enum RebuiltZip {
         File(tempfile::TempPath),
         Mem(Vec<u8>),
@@ -6876,6 +7200,7 @@ pub(super) fn rebuild_from_base(
     let mut handled_layout_sheets: HashSet<u64> = HashSet::new();
     let mut handled_filter_sheets: HashSet<u64> = HashSet::new();
     let mut handled_freeze_sheets: HashSet<u64> = HashSet::new();
+    let mut fallback_jobs: Vec<(String, &Sheet)> = Vec::new();
     for (part, sheet) in rebuild_ordered {
         if let Some((mini, sig, h_layout, h_filter, h_freeze)) = try_parallel_rebuild_from_clean_shell(
             &part,
@@ -6902,56 +7227,154 @@ pub(super) fn rebuild_from_base(
             rebuilt_zips.insert(part, RebuiltZip::Mem(mini));
             continue;
         }
-        let base_xml = super::read_zip_text(&mut zip, &part)?;
-        let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
-        let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
+        fallback_jobs.push((part, sheet));
+    }
+
+    let allow_nested_parallel_deflate = fallback_jobs.len() <= 2;
+    let style_state = std::sync::Mutex::new((style_appender, base_styles_xml));
+    let build_one_fallback = |part: &str,
+                              sheet: &Sheet,
+                              base_xml: &str|
+     -> Result<(RebuiltZip, Option<(u32, u64)>, bool, bool)> {
+        let est = sheet_estimated_work(sheet);
         let mut h_layout = false;
         let mut h_filter = false;
-        if sheet_estimated_work(sheet) >= 32_768 || base_xml.len() >= 2 * 1024 * 1024 {
-            if let Some(Some(sig)) =
-                write_parallel_deflate_entry(&mut zw, part.as_str(), 2, Some("worksheet"), |w| {
+        if allow_nested_parallel_deflate && (est >= 32_768 || base_xml.len() >= 2 * 1024 * 1024) {
+            let mut cur = std::io::Cursor::new(Vec::with_capacity(
+                (base_xml.len() / 6).clamp(8192, 4 * 1024 * 1024),
+            ));
+            let sig = {
+                let mut zw = ZipWriter::new(&mut cur);
+                let s = write_parallel_deflate_entry(&mut zw, part, 2, Some("worksheet"), |w| {
                     let (hl, hf) = write_rebuilt_sheet(
                         w,
-                        &base_xml,
-                        &part,
+                        base_xml,
+                        part,
                         wb,
                         sheet,
                         sst_ref.map(|s| s.map_for(sheet)),
                         cm_index,
-                        &mut style_appender,
-                        &mut base_styles_xml,
+                        &formula_names,
+                        &style_state,
                     )?;
                     h_layout = hl;
                     h_filter = hf;
                     Ok(true)
                 })?
-            {
-                trusted_parts.insert(part.clone(), sig);
-            }
+                .flatten();
+                zw.finish()?;
+                s
+            };
+            Ok((RebuiltZip::Mem(cur.into_inner()), sig, h_layout, h_filter))
         } else {
-            zw.start_file(
-                part.as_str(),
-                SimpleFileOptions::default()
-                    .compression_method(CompressionMethod::Deflated)
-                    .compression_level(Some(2)),
-            )?;
-            let mut vw = VerifiedXmlWriter::new(&mut zw);
-            let (hl, hf) = write_rebuilt_sheet(
-                &mut vw,
-                &base_xml,
-                &part,
-                wb,
-                sheet,
-                sst_ref.map(|s| s.map_for(sheet)),
-                cm_index,
-                &mut style_appender,
-                &mut base_styles_xml,
-            )?;
-            h_layout = hl;
-            h_filter = hf;
-            if let Some(sig) = vw.finish(Some("worksheet"))? {
-                trusted_parts.insert(part.clone(), sig);
+            let mut cur = std::io::Cursor::new(Vec::with_capacity(
+                (base_xml.len() / 5).clamp(1024, 512 * 1024),
+            ));
+            let sig = {
+                let mut zw = ZipWriter::new(&mut cur);
+                zw.start_file(
+                    part,
+                    SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Deflated)
+                        .compression_level(Some(2)),
+                )?;
+                let mut vw = VerifiedXmlWriter::new(&mut zw);
+                let (hl, hf) = write_rebuilt_sheet(
+                    &mut vw,
+                    base_xml,
+                    part,
+                    wb,
+                    sheet,
+                    sst_ref.map(|s| s.map_for(sheet)),
+                    cm_index,
+                    &formula_names,
+                    &style_state,
+                )?;
+                h_layout = hl;
+                h_filter = hf;
+                let s = vw.finish(Some("worksheet"))?;
+                zw.finish()?;
+                s
+            };
+            Ok((RebuiltZip::Mem(cur.into_inner()), sig, h_layout, h_filter))
+        }
+    };
+
+    if fallback_jobs.len() >= 2 {
+        // Sort largest sheets first for optimal parallel load balance across cores.
+        fallback_jobs.sort_unstable_by(|a, b| {
+            sheet_estimated_work(b.1).cmp(&sheet_estimated_work(a.1))
+        });
+        let base_archive = super::sheets::ArchiveBytes::open(base)?;
+        let base_slice = base_archive.as_slice();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(16)
+            .min(fallback_jobs.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let jobs_ref = &fallback_jobs;
+        let build_ref = &build_one_fallback;
+        let out_slots: Vec<
+            std::sync::Mutex<Option<Result<(String, u64, RebuiltZip, Option<(u32, u64)>, bool, bool)>>>,
+        > = (0..fallback_jobs.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_idx = &next_idx;
+                let out_slots = &out_slots;
+                scope.spawn(move || {
+                    let mut local_zip = match ZipArchive::new(std::io::Cursor::new(base_slice)) {
+                        Ok(z) => z,
+                        Err(e) => {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx < out_slots.len() {
+                                *out_slots[idx].lock().unwrap() = Some(Err(anyhow::Error::from(e)));
+                            }
+                            return;
+                        }
+                    };
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((part, sheet)) = jobs_ref.get(idx) else {
+                            break;
+                        };
+                        let one = (|| -> Result<(String, u64, RebuiltZip, Option<(u32, u64)>, bool, bool)> {
+                            let mut entry = local_zip
+                                .by_name(part)
+                                .with_context(|| format!("读取基准工作表失败: {part}"))?;
+                            let mut raw = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
+                            entry.read_to_end(&mut raw)?;
+                            let base_xml = super::patch_xml_text(&raw, part)?;
+                            let (rz, sig, hl, hf) = build_ref(part, sheet, &base_xml)?;
+                            Ok((part.clone(), sheet.identity, rz, sig, hl, hf))
+                        })();
+                        *out_slots[idx].lock().unwrap() = Some(one);
+                    }
+                });
             }
+        });
+        for slot in out_slots {
+            if let Some(res) = slot.into_inner().unwrap() {
+                let (part, identity, rz, sig, h_layout, h_filter) = res?;
+                if let Some(sig) = sig {
+                    trusted_parts.insert(part.clone(), sig);
+                }
+                if h_layout {
+                    handled_layout_sheets.insert(identity);
+                }
+                if h_filter {
+                    handled_filter_sheets.insert(identity);
+                }
+                rebuilt_zips.insert(part, rz);
+            }
+        }
+    } else if let Some((part, sheet)) = fallback_jobs.pop() {
+        let base_xml = super::read_zip_text(&mut zip, &part)?;
+        let (rz, sig, h_layout, h_filter) = build_one_fallback(&part, sheet, &base_xml)?;
+        if let Some(sig) = sig {
+            trusted_parts.insert(part.clone(), sig);
         }
         if h_layout {
             handled_layout_sheets.insert(sheet.identity);
@@ -6959,10 +7382,10 @@ pub(super) fn rebuild_from_base(
         if h_filter {
             handled_filter_sheets.insert(sheet.identity);
         }
-        zw.finish()?.flush()?;
-        rebuilt_zips.insert(part, RebuiltZip::File(tp));
+        rebuilt_zips.insert(part, rz);
     }
 
+    let (style_appender, _) = style_state.into_inner().unwrap();
     let updated_styles = style_appender.and_then(StyleAppender::finish);
     if let Some(bytes) = &updated_styles {
         let mut crc = flate2::Crc::new();

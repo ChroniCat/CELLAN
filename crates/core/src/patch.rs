@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -185,11 +185,11 @@ pub fn sheet_targets(path: &Path) -> Result<HashMap<String, String>> {
     let workbook = "xl/workbook.xml";
     let relations = "xl/_rels/workbook.xml.rels";
     let (wb_xml_opt, rels_xml_opt) = if staged_here {
-        let read = |part| crate::fixups::read_part(path, part)
+        let read = |part| stage_read_part(path, part)
             .map(|bytes| crate::xlsx::patch_xml_text(&bytes,part).map(|xml| xml.into_owned())).transpose();
         (read(workbook)?, read(relations)?)
     } else {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?))?;
         let mut read = |part| zip.index_for_name(part).map(|_| crate::xlsx::read_zip_text(&mut zip,part)).transpose();
         (read(workbook)?, read(relations)?)
     };
@@ -286,7 +286,7 @@ pub(crate) fn rewrite_zip_borrowed(
     mut update: impl FnMut(&str, &[u8]) -> Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     if stage_active_for(path) {
-        let names = crate::fixups::entries_of(path);
+        let names = stage_entries(path);
         for name in names {
             if !pred(&name) {
                 continue;
@@ -295,7 +295,7 @@ pub(crate) fn rewrite_zip_borrowed(
                 Some(Some(body)) => body,
                 Some(None) => continue,
                 None => {
-                    let buf = crate::fixups::read_part_file(path, &name)
+                    let buf = stage_read_disk_part(path, &name)
                         .with_context(|| format!("无法读取待更新的 ZIP 部件 {name}"))?;
                     std::rc::Rc::new(buf)
                 }
@@ -307,7 +307,7 @@ pub(crate) fn rewrite_zip_borrowed(
         return Ok(());
     }
     let file = std::fs::File::open(path).with_context(|| format!("打开 {}", path.display()))?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let mut any_match = false;
     for i in 0..zip.len() {
         let name = zip.by_index_raw(i)?.name().to_string();
@@ -836,6 +836,7 @@ pub fn replace_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn filter_database_tracks_moved_range_in_the_correct_sheet_scope() {
@@ -1654,6 +1655,14 @@ pub fn write_manual_hidden(
 }
 
 fn write_manual_hidden_encoded(path: &Path, text: &str) -> Result<()> {
+    if text.is_empty() {
+        if let Some(bytes) = stage_read_part(path, "xl/workbook.xml")
+            && let Ok(xml) = std::str::from_utf8(&bytes)
+            && !xml.contains(MANUAL_HIDDEN_NAME)
+        {
+            return Ok(());
+        }
+    }
     rewrite_zip_where(
         path,
         |n| n == "xl/workbook.xml",
@@ -2128,6 +2137,102 @@ thread_local! {
         std::cell::RefCell::new(None);
     static STAGE_TARGETS: std::cell::RefCell<Option<(std::path::PathBuf, HashMap<String, String>)>> =
         const { std::cell::RefCell::new(None) };
+    static STAGE_ZIP: std::cell::RefCell<Option<(std::path::PathBuf, zip::ZipArchive<BufReader<std::fs::File>>)>> =
+        const { std::cell::RefCell::new(None) };
+    static STAGE_ENTRIES: std::cell::RefCell<Option<(std::path::PathBuf, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn drop_stage_io() {
+    STAGE_ZIP.with(|z| {
+        let _ = z.borrow_mut().take();
+    });
+    STAGE_ENTRIES.with(|e| {
+        let _ = e.borrow_mut().take();
+    });
+}
+
+fn with_stage_zip<T>(
+    path: &Path,
+    f: impl FnOnce(&mut zip::ZipArchive<BufReader<std::fs::File>>) -> T,
+) -> Option<T> {
+    STAGE_ZIP.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let needs_open = guard.as_ref().is_none_or(|(p, _)| p != path);
+        if needs_open {
+            *guard = None;
+            let file = std::fs::File::open(path).ok()?;
+            let zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file)).ok()?;
+            *guard = Some((path.to_path_buf(), zip));
+        }
+        let (_, zip) = guard.as_mut()?;
+        Some(f(zip))
+    })
+}
+
+fn stage_read_disk_part(path: &Path, name: &str) -> Option<Vec<u8>> {
+    if stage_active_for(path) {
+        return with_stage_zip(path, |zip| {
+            let mut e = zip.by_name(name).ok()?;
+            crate::fixups::read_zip_entry_limited(&mut e, crate::fixups::MAX_SHEET_PART_BYTES).ok()
+        })
+        .flatten();
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file)).ok()?;
+    let mut e = zip.by_name(name).ok()?;
+    crate::fixups::read_zip_entry_limited(&mut e, crate::fixups::MAX_SHEET_PART_BYTES).ok()
+}
+
+pub(crate) fn stage_read_part(path: &Path, name: &str) -> Option<Vec<u8>> {
+    if let Some(v) = staged_at(path, name) {
+        return v;
+    }
+    stage_read_disk_part(path, name)
+}
+
+pub(crate) fn stage_entries(path: &Path) -> Vec<String> {
+    let deleted = staged_deleted_at(path);
+    let base: Vec<String> = if stage_active_for(path) {
+        STAGE_ENTRIES.with(|cell| {
+            let cached = cell
+                .borrow()
+                .as_ref()
+                .filter(|(p, _)| p == path)
+                .map(|(_, v)| v.clone());
+            if let Some(v) = cached {
+                return v;
+            }
+            let list = with_stage_zip(path, |zip| {
+                (0..zip.len())
+                    .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+            *cell.borrow_mut() = Some((path.to_path_buf(), list.clone()));
+            list
+        })
+    } else {
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, f)).ok())
+            .map(|zip| {
+                (0..zip.len())
+                    .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut list: Vec<String> = base
+        .into_iter()
+        .filter(|n| !deleted.contains(n))
+        .collect();
+    for n in staged_names_at(path) {
+        if !list.contains(&n) {
+            list.push(n);
+        }
+    }
+    list
 }
 
 /// 开始攒改动（嵌套调用只认最外层）
@@ -2135,6 +2240,7 @@ pub fn begin_stage() {
     STAGE.with(|s| {
         let mut b = s.borrow_mut();
         if b.is_none() {
+            drop_stage_io();
             *b = Some((None, std::collections::HashMap::new()));
         }
     });
@@ -2145,6 +2251,7 @@ pub fn begin_stage_for(path: &Path) {
     STAGE.with(|s| {
         let mut b = s.borrow_mut();
         if b.is_none() {
+            drop_stage_io();
             *b = Some((Some(path.to_path_buf()), std::collections::HashMap::new()));
         }
     });
@@ -2251,6 +2358,7 @@ pub fn staged_deleted_at(path: &Path) -> std::collections::HashSet<String> {
 
 /// 异常中断或错误退出时清空线程局部暂存与原样搬运队列，防止污染同线程后续保存
 pub fn clear_stage() {
+    drop_stage_io();
     STAGE_TARGETS.with(|cache| cache.borrow_mut().take());
     STAGE.with(|s| {
         let _ = s.borrow_mut().take();
@@ -2274,6 +2382,9 @@ pub(crate) fn commit_stage_with_raw_copies(path: &Path, src: &Path) -> Result<us
 fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> Result<usize> {
     use std::collections::{hash_map::Entry, HashMap};
 
+    // Release cached reader handles before opening or persisting `path` (mandatory on Windows).
+    drop_stage_io();
+
     enum Part {
         Write(std::rc::Rc<Vec<u8>>),
         Remove,
@@ -2292,7 +2403,7 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
     if let Some(src) = raw_source {
         let copies = RAW_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
         if !copies.is_empty() {
-            let zip = zip::ZipArchive::new(std::fs::File::open(src)?)?;
+            let zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(src)?))?;
             for (from, to) in copies.into_iter().rev() {
                 if let Entry::Vacant(dest) = pending.entry(to) {
                     let index = zip.index_for_name(&from)
@@ -2306,7 +2417,7 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
     let count = pending.len();
     if count == 0 { return Ok(0); }
 
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?))?;
     let temp = tempfile::NamedTempFile::new_in(path.parent()
         .filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     let (file, temp) = temp.into_parts();
@@ -3209,6 +3320,17 @@ pub(crate) fn apply_layout_except(
     wb: &crate::model::Workbook,
     handled: &std::collections::HashSet<u64>,
 ) -> anyhow::Result<()> {
+    apply_layout_except_cols_only_for(path, wb, handled, &std::collections::HashSet::new())
+}
+
+/// 同 `apply_layout_except`，对 `cols_only` 集合中的工作表只补列宽/隐藏列，
+/// 跳过 `<row>` 壳写入（适用于流式 Fresh 写盘前，`RowMetaCursor` 会在写盘时写出全部行属性）。
+pub(crate) fn apply_layout_except_cols_only_for(
+    path: &std::path::Path,
+    wb: &crate::model::Workbook,
+    handled: &std::collections::HashSet<u64>,
+    cols_only: &std::collections::HashSet<u64>,
+) -> anyhow::Result<()> {
     if !wb
         .sheets
         .iter()
@@ -3223,8 +3345,21 @@ pub(crate) fn apply_layout_except(
         .iter()
         .filter(|s| s.layout_dirty && !handled.contains(&s.identity))
     {
+        let mut ch = layout_xml::Changes::from_sheet(
+            sheet,
+            sheet.source_cells.as_ref().map(|s| &s.layout),
+        );
+        if cols_only.contains(&sheet.identity) {
+            ch.rows.clear();
+        }
+        if ch.rows.is_empty() && ch.cols.is_empty() {
+            continue;
+        }
         let part = targets.get(&sheet.name).with_context(|| format!("缺少工作表 {}", sheet.name))?;
-        changes.insert(part.clone(), layout_xml::Changes::from_sheet(sheet, sheet.source_cells.as_ref().map(|s| &s.layout)));
+        changes.insert(part.clone(), ch);
+    }
+    if changes.is_empty() {
+        return Ok(());
     }
     rewrite_zip_borrowed(path, |name| changes.contains_key(name), |name, buf| {
         layout_xml::apply_bytes(buf, &changes[name]).with_context(|| format!("{name}: 写入工作表布局失败"))
@@ -3573,7 +3708,7 @@ pub fn apply_workbook_protection(
         return Ok(());
     }
     let part = "xl/workbook.xml";
-    let bytes = crate::fixups::read_part(path, part).context("缺少工作簿部件")?;
+    let bytes = stage_read_part(path, part).context("缺少工作簿部件")?;
     let xml = crate::xlsx::patch_xml_text(&bytes, part)?;
     let next = set_workbook_protection(&xml, wb.protection.as_ref());
     if next != xml {
@@ -3786,7 +3921,7 @@ pub fn apply_sheet_states(path: &std::path::Path, wb: &crate::model::Workbook) -
         return Ok(());
     }
     let part = "xl/workbook.xml";
-    let bytes = crate::fixups::read_part(path,part).context("缺少工作簿部件")?;
+    let bytes = stage_read_part(path, part).context("缺少工作簿部件")?;
     let xml = crate::xlsx::patch_xml_text(&bytes, part)?;
     // 至少要留一张可见表
     if !wb.sheets.iter().any(|s| !s.is_hidden()) {

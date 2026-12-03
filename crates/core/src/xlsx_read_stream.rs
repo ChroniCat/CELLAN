@@ -2243,8 +2243,27 @@ impl Rows {
         for ((r, c), cell) in self.cells {
             out.sheet.set(r, c, cell);
         }
-        for (key, id) in self.styles {
-            out.sheet.styles.insert(key, id);
+        let mut si = 0usize;
+        while si < self.styles.len() {
+            let (k0, id) = self.styles[si];
+            let col = k0.col;
+            let r1 = k0.row;
+            let mut r2 = r1;
+            si += 1;
+            while si < self.styles.len() {
+                let (kn, idn) = self.styles[si];
+                if kn.col == col && kn.row == r2 + 1 && idn == id {
+                    r2 = kn.row;
+                    si += 1;
+                } else {
+                    break;
+                }
+            }
+            if r2 > r1 {
+                out.sheet.styles.insert_rect(r1, col, r2, col, id);
+            } else {
+                out.sheet.styles.insert(k0, id);
+            }
         }
         for (key, raw_xf) in self.non_canon_xfs {
             out.non_canonical_xfs.insert(key, raw_xf);
@@ -2680,7 +2699,7 @@ pub(super) fn worksheet_with_styles(
                 loop {
                     let next = rx_work.lock().unwrap().recv();
                     let Ok((seq, chunk)) = next else { break };
-                    let cols = col_has_xf.read().unwrap().clone();
+                    let cols = col_has_xf.read().unwrap();
                     let res = Rows::decode(
                         chunk,
                         table,
@@ -2691,6 +2710,7 @@ pub(super) fn worksheet_with_styles(
                         part_ref,
                         &mut text_interner,
                     );
+                    drop(cols);
                     if tx_done.send((seq, OrderedEvent::Rows(res))).is_err() {
                         break;
                     }
