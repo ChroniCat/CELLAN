@@ -37,6 +37,10 @@ pub struct FileTree {
     children: HashMap<PathBuf, Arc<Vec<Entry>>>,
     expanded: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
+    requests: Option<Sender<PathBuf>>,
+    pending_location: Option<PathBuf>,
+    roots_to_probe: Vec<PathBuf>,
+    probes: HashSet<PathBuf>,
     tx: Sender<(PathBuf, Option<Arc<Vec<Entry>>>)>,
     rx: Receiver<(PathBuf, Option<Arc<Vec<Entry>>>)>,
     quick_rx: Option<Receiver<Vec<(String, PathBuf)>>>,
@@ -158,6 +162,10 @@ impl FileTree {
             children: HashMap::new(),
             expanded: HashSet::new(),
             loading: HashSet::new(),
+            requests: None,
+            pending_location: None,
+            roots_to_probe: Vec::new(),
+            probes: HashSet::new(),
             tx,
             rx,
             quick_rx: Some(quick_rx),
@@ -180,30 +188,75 @@ impl FileTree {
         self.recent = list;
     }
 
-    /// 打开某个文件时把它的祖先目录展开，切过去就能看到
+    /// 只记录展开与选中状态。侧栏未显示时不扫描文件所在目录或其祖先。
+    /// 读取由 ui 在显示已展开的节点时发起。
     pub fn locate(&mut self, path: &Path) {
-        let mut dir = path.parent().map(|p| p.to_path_buf());
         if crate::debug_flags::tree_log() {
             eprintln!("[tree] locate {}", path.display());
         }
-        while let Some(d) = dir {
-            self.expanded.insert(d.clone());
-            self.request(d.clone());
-            dir = d.parent().map(|p| p.to_path_buf());
-        }
+        self.expanded
+            .extend(path.ancestors().skip(1).map(Path::to_path_buf));
+        self.pending_location = Some(path.to_path_buf());
         self.selected = Some(path.to_path_buf());
+    }
+
+    // Reuse readers for both startup drive discovery and interactive expansion.
+    // Only recv holds the lock. A stalled share must not serialize all other reads.
+    pub fn prepare_readers(&mut self, ctx: &egui::Context) {
+        if self.requests.is_some() {
+            return;
+        }
+        let (send, requests) = channel::<PathBuf>();
+        let requests = Arc::new(std::sync::Mutex::new(requests));
+        for _ in 0..4 {
+            let requests = requests.clone();
+            let results = self.tx.clone();
+            let wake = ctx.clone();
+            std::thread::spawn(move || loop {
+                let next = requests.lock().unwrap().recv();
+                let Ok(path) = next else { break };
+                let entries = read_dir_entries(&path);
+                if results.send((path, entries)).is_err() {
+                    break;
+                }
+                wake.request_repaint();
+            });
+        }
+        self.requests = Some(send);
     }
 
     fn request(&mut self, path: PathBuf) {
         if self.children.contains_key(&path) || self.loading.contains(&path) {
             return;
         }
-        self.loading.insert(path.clone());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let entries = read_dir_entries(&path);
-            let _ = tx.send((path, entries));
-        });
+        if let Some(requests) = &self.requests {
+            if requests.send(path.clone()).is_ok() {
+                self.loading.insert(path);
+            }
+        }
+    }
+
+    fn request_visible_directories(&mut self) {
+        // Queue all ancestors before filtering, even when opening a second document.
+        if let Some(path) = self.pending_location.take() {
+            let parents: Vec<_> = path.ancestors().skip(1).collect();
+            for dir in parents.into_iter().rev() {
+                self.request(dir.to_path_buf());
+            }
+        }
+        if !self.started {
+            self.started = true;
+            self.roots_to_probe = self.roots.iter().rev().cloned().collect();
+        }
+        // Leave two readers available for interactive navigation even if mapped
+        // drives are offline. An explicit request can jump ahead of queued roots.
+        while self.probes.len() < 2 {
+            let Some(root) = self.roots_to_probe.pop() else { break };
+            if !self.loading.contains(&root) && !self.children.contains_key(&root) {
+                self.request(root.clone());
+                self.probes.insert(root);
+            }
+        }
     }
 
     fn poll_quick(&mut self) {
@@ -225,6 +278,7 @@ impl FileTree {
         self.poll_quick();
         while let Ok((path, entries)) = self.rx.try_recv() {
             self.loading.remove(&path);
+            self.probes.remove(&path);
             match entries {
                 Some(list) => {
                     self.children.insert(path, list);
@@ -288,6 +342,7 @@ impl FileTree {
     // ---------------------------------------------------------------- 绘制
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        self.prepare_readers(ui.ctx());
         self.poll_quick();
         let mut open: Option<PathBuf> = None;
 
@@ -385,12 +440,7 @@ impl FileTree {
         }
         ui_kit::hairline(ui);
 
-        if !self.started {
-            self.started = true;
-            for r in self.roots.clone() {
-                self.request(r);
-            }
-        }
+        self.request_visible_directories();
 
         // 树本体
         let filter_lower = self.filter.trim().to_lowercase();
@@ -522,6 +572,9 @@ impl FileTree {
 
         if is_dir {
             let expanded = self.expanded.contains(path);
+            if expanded && !self.children.contains_key(path) {
+                self.request(path.to_path_buf());
+            }
             let loading = self.loading.contains(path);
             let kind = if loading {
                 RowKind::Loading
@@ -794,6 +847,60 @@ fn copy(ui: &egui::Ui, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locate_waits_for_sidebar_and_loads_new_ancestors_before_filtering() {
+        let env = crate::test_env::TestEnv::new("tree-locate");
+        let root = env.path("root");
+        let dir = root.join("sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("report.xlsx");
+        std::fs::write(&file, b"x").unwrap();
+        let mut tree = FileTree::new();
+        tree.roots = vec![root.clone()];
+        // Never enumerate anything outside the test fixture.
+        for parent in root.ancestors().skip(1) {
+            tree.children.insert(parent.to_path_buf(), Arc::new(Vec::new()));
+        }
+        tree.prepare_readers(&egui::Context::default());
+        tree.locate(&root.join("first.xlsx"));
+        assert!(tree.loading.is_empty());
+        tree.request_visible_directories();
+        tree.filter = "report".into();
+        tree.locate(&file);
+        assert!(!tree.loading.contains(&dir));
+        tree.request_visible_directories();
+        assert!(tree.loading.contains(&dir));
+        assert_eq!(tree.selected.as_ref(), Some(&file));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !tree.loading.is_empty() {
+            tree.pump();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(tree.children[&dir][0].path, file);
+        assert!(tree.hit(&tree.children[&root][0], &tree.filter));
+    }
+
+    #[test]
+    fn root_discovery_reserves_capacity_for_navigation() {
+        let env = crate::test_env::TestEnv::new("tree-probes");
+        let mut tree = FileTree::new();
+        tree.roots = (0..6).map(|n| env.path(&n.to_string())).collect();
+        let (tx, rx) = channel();
+        tree.requests = Some(tx);
+        tree.request_visible_directories();
+        tree.request(tree.roots[5].clone());
+        tree.request_visible_directories();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![
+            tree.roots[0].clone(), tree.roots[1].clone(), tree.roots[5].clone(),
+        ]);
+        tree.tx.send((tree.roots[0].clone(), Some(Arc::new(vec![])))).unwrap();
+        tree.pump();
+        tree.request_visible_directories();
+        assert_eq!(rx.try_recv().unwrap(), tree.roots[2]);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn lists_dirs_first_and_hides_system_entries() {

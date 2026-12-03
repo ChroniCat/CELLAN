@@ -534,7 +534,11 @@ pub fn request_async(names: &[String], ctx: &egui::Context) {
     if to_load.is_empty() {
         return;
     }
-    let tx = ASYNC_LOADER.get_or_init(|| {
+    let _ = async_loader().send((to_load, ctx.clone()));
+}
+
+pub(super) fn async_loader() -> &'static std::sync::mpsc::Sender<(Vec<String>, egui::Context)> {
+    ASYNC_LOADER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<(Vec<String>, egui::Context)>();
         std::thread::spawn(move || {
             while let Ok((batch, wake)) = rx.recv() {
@@ -545,8 +549,7 @@ pub fn request_async(names: &[String], ctx: &egui::Context) {
             }
         });
         tx
-    });
-    let _ = tx.send((to_load, ctx.clone()));
+    })
 }
 
 /// 检查后台线程是否已完成新字体字节加载并等待挂载到 `egui::Context`。

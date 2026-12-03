@@ -43,6 +43,41 @@ mod tests {
     }
 
     #[test]
+    fn prepared_open_workers_stay_idle_then_serve_the_first_document() {
+        let env = crate::test_env::TestEnv::new("glow-open-workers");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.prepare_glow_open_workers(&ctx);
+        assert!(!app.diagnostics.is_busy());
+        assert!(app.diagnostics.worker.is_some());
+        let writer = app.revision_writer.handle.as_ref().unwrap().thread().id();
+        let monitor = app.session_monitor.as_ref().unwrap();
+        assert!(monitor.last_cfg.path.is_none());
+        app.prepare_glow_open_workers(&ctx);
+
+        let path = env.path("first.xlsx");
+        app.wb.path = Some(path.clone());
+        app.tick_session_monitor(&ctx);
+        let monitor = app.session_monitor.as_ref().unwrap();
+        assert_eq!(monitor.last_cfg.path.as_ref(), Some(&path));
+        assert_eq!(monitor.last_cfg.doc_uid, app.doc_uid);
+        app.record_revision("first edit", &[]);
+        app.revision_writer.flush();
+        assert_eq!(writer, app.revision_writer.handle.as_ref().unwrap().thread().id());
+        assert_eq!(sheetcore::revision::load_audit(&path, 500).len(), 1);
+
+        for row in 0..1_000 {
+            let value = if row == 3 { Value::Text("123".into()) } else { Value::Number(1.0) };
+            app.wb.sheets[0].set(row, 0, Cell { value, formula: None });
+        }
+        app.ec.background = true;
+        app.ec.check_text = true;
+        settle(&mut app, &ctx);
+        assert!(app.error_marks.contains(&(3, 0)));
+    }
+
+    #[test]
     fn delayed_marks_and_cycles_cannot_replace_new_inputs_or_a_new_sheet() {
         let _env = crate::test_env::TestEnv::new("delayed-diagnostic-results");
         let ctx = egui::Context::default();
@@ -486,6 +521,11 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
+    #[cfg(any(feature = "glow", test))]
+    pub(super) fn prepare_worker(&mut self) {
+        self.worker.get_or_insert_with(Worker::new);
+    }
+
     pub(super) fn reset_marks(&mut self) {
         self.seen = None;
     }

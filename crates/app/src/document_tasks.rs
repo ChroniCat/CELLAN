@@ -660,6 +660,11 @@ impl DocumentTasks {
     }
 
     pub fn poll_base_hash(&mut self, wb: &Workbook, wb_base_hash: &mut String) -> Option<String> {
+        // The hash and Loaded travel on separate channels. Until Loaded installs
+        // the new workbook, even a matching path may belong to a previous open.
+        if self.open_rx.is_some() && self.open_label.is_some() {
+            return None;
+        }
         let rx = self.base_hash_rx.as_ref()?;
         match rx.try_recv() {
             Ok((path, hash)) => {

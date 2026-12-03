@@ -2956,7 +2956,33 @@ impl FrameProbe {
 
 impl SheetApp {
     fn new_with_paths(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
-        Self::new_with_context_paths(&cc.egui_ctx, initial_paths)
+        let app = Self::new_with_context_paths(&cc.egui_ctx, initial_paths);
+        #[cfg(feature = "glow")]
+        if cc.gl.is_some() && (app.tasks.open_rx.is_some() || app.wb.path.is_some()) {
+            let mut app = app;
+            app.prepare_glow_open_workers(&cc.egui_ctx);
+            return app;
+        }
+        app
+    }
+
+    // On Windows/Glow the first OS thread created after presenting the window can
+    // stall the next GL synchronization for 100+ ms. Start the real consumers
+    // before the first present. No directory, session or workbook work is sent
+    // until the usual UI paths have a request for it.
+    #[cfg(any(feature = "glow", test))]
+    fn prepare_glow_open_workers(&mut self, ctx: &egui::Context) {
+        sheetcore::formula::prepare_workers();
+        system_fonts::async_loader();
+        disposal_worker();
+        self.diagnostics.prepare_worker();
+        if self.revision_writer.tx.is_none() {
+            self.revision_writer.spawn_worker();
+        }
+        self.session_monitor.get_or_insert_with(|| {
+            SessionMonitor::start(SessionMonitorConfig::default(), ctx.clone())
+        });
+        self.tree.prepare_readers(ctx);
     }
 
     fn new_with_context_paths(ctx: &egui::Context, initial_paths: Vec<PathBuf>) -> Self {
@@ -4047,6 +4073,7 @@ impl SheetApp {
                                     .unwrap_or_default();
                                 open_formulas::OpenAuxConfig {
                                     aux_tx,
+                                    worker: None,
                                     path: wb_path,
                                     my_pubkey: cached_pubkey.clone(),
                                     protected: wb.encryption.is_some()
@@ -4074,34 +4101,17 @@ impl SheetApp {
                 return;
             }
             let hash_path = path.clone();
-            let hash_job = std::thread::spawn(move || session_lock::file_base_hash(&hash_path));
+            let hash_job = open_formulas::OpenIoWorker::start(move || {
+                session_lock::file_base_hash(&hash_path)
+            });
             match sheetcore::xlsx::load_diag_with_control(&path, Some(ctrl_bg)) {
                 Ok((wb, diag)) => {
                     if prof {
                         eprintln!("[open] load {:.2}s", t0.elapsed().as_secs_f64());
                     }
                     let need_hash = diag.is_complete() && !wb.load_incomplete;
-                    let resolve_hash = |block: bool,
-                                        job: std::thread::JoinHandle<String>,
-                                        p: &std::path::Path,
-                                        htx: std::sync::mpsc::Sender<(PathBuf, String)>|
-                     -> String {
-                        if !need_hash {
-                            return String::new();
-                        }
-                        if block || job.is_finished() {
-                            return job.join().unwrap_or_default();
-                        }
-                        let p = p.to_path_buf();
-                        std::thread::spawn(move || {
-                            let h = job.join().unwrap_or_default();
-                            if !h.is_empty() {
-                                let _ = htx.send((p, h));
-                            }
-                        });
-                        String::new()
-                    };
-                    let base_hash = resolve_hash(wait_hash_for_share, hash_job, &path, hash_tx);
+                    let (base_hash, aux_worker) =
+                        hash_job.resolve(need_hash, wait_hash_for_share, &path, hash_tx);
                     let aux = aux_tx.map(|aux_tx| {
                         let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
                         let views_key = wb_path
@@ -4110,6 +4120,7 @@ impl SheetApp {
                             .unwrap_or_default();
                         open_formulas::OpenAuxConfig {
                             aux_tx,
+                            worker: aux_worker,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
                             protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
@@ -4198,6 +4209,7 @@ impl SheetApp {
                             .unwrap_or_default();
                         open_formulas::OpenAuxConfig {
                             aux_tx,
+                            worker: None,
                             path: wb_path,
                             my_pubkey: cached_pubkey.clone(),
                             protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
@@ -6094,6 +6106,10 @@ impl SheetApp {
                     self.status = "后台打开/重算任务意外中止".into();
                 }
             }
+            if self.tasks.open_label.is_some() {
+                // No Loaded message installed the workbook associated with this hash.
+                self.tasks.base_hash_rx = None;
+            }
             self.tasks.open_rx = None;
             self.tasks.open_aux_rx = None;
             self.tasks.open_aux_pending = false;
@@ -6396,6 +6412,9 @@ impl SheetApp {
                     doc.tasks.needs_full = true;
                 }
                 doc.tasks.busy = false;
+                if doc.tasks.open_label.is_some() {
+                    doc.tasks.base_hash_rx = None;
+                }
                 doc.tasks.open_rx = None;
                 doc.tasks.open_aux_rx = None;
                 doc.tasks.open_aux_pending = false;
@@ -34858,7 +34877,7 @@ impl Drop for HostHeartbeat {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct SessionMonitorConfig {
     doc_uid: u64,
     path: Option<PathBuf>,
@@ -38914,34 +38933,52 @@ unsafe extern "C" {
     fn mi_collect(force: bool);
 }
 
+fn dispose_and_collect(value: Box<dyn Send>) {
+    drop(value);
+    #[cfg(all(windows, not(debug_assertions)))]
+    unsafe {
+        mi_collect(true);
+    }
+}
+
+// Cached formula results can replace a large audit snapshot during first paint.
+// Keep the UI nonblocking without retaining an unbounded queue of old workbooks.
+fn disposal_worker() -> &'static std::sync::mpsc::SyncSender<Box<dyn Send>> {
+    static WORKER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
+        std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        std::thread::spawn(move || {
+            for value in rx {
+                dispose_and_collect(value);
+            }
+        });
+        tx
+    })
+}
+
+fn dispose_large(value: Box<dyn Send>) {
+    use std::sync::mpsc::TrySendError;
+    match disposal_worker().try_send(value) {
+        Ok(()) => {}
+        Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => {
+            std::thread::spawn(move || dispose_and_collect(value));
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
     if total_cells >= 32_768 {
-        std::thread::spawn(move || {
-            drop(wb);
-            #[cfg(all(windows, not(debug_assertions)))]
-            unsafe {
-                mi_collect(true);
-            }
-        });
-    } else {
-        drop(wb);
+        dispose_large(Box::new(wb));
     }
 }
 
 #[inline]
 pub(crate) fn drop_large_deps_and_collect(deps: std::sync::Arc<sheetcore::formula::deps::Deps>) {
     if std::sync::Arc::strong_count(&deps) == 1 && !deps.is_empty() {
-        std::thread::spawn(move || {
-            drop(deps);
-            #[cfg(all(windows, not(debug_assertions)))]
-            unsafe {
-                mi_collect(true);
-            }
-        });
-    } else {
-        drop(deps);
+        dispose_large(Box::new(deps));
     }
 }
 

@@ -572,28 +572,29 @@ fn collect_issues_filtered(
 
     let chunk_size = pages.len().div_ceil(n_threads);
     let mut parts: Vec<Vec<(u32, u32, IssueKind)>> = vec![Vec::new(); n_threads];
-    std::thread::scope(|s| {
-        for (chunk, dst) in pages.chunks(chunk_size).zip(parts.iter_mut()) {
-            let text_fmt_ref = &text_fmt_styles;
-            s.spawn(move || {
-                for &(pi, page) in chunk {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    scan_page_issues(
-                        sheet,
-                        pi,
-                        page,
-                        text_fmt_ref,
-                        any_text_fmt,
-                        has_ignored,
-                        check_text,
-                        check_errors,
-                        stop,
-                        dst,
-                    );
-                }
-            });
+    // A helper may join late or not at all. Hand out disjoint chunks dynamically
+    // and keep their output slots in page order, including on a single worker.
+    let work = std::sync::Mutex::new(pages.chunks(chunk_size).zip(parts.iter_mut()));
+    crate::formula::pool::run_parallel(n_threads, |_| loop {
+        let Some((chunk, dst)) = work.lock().unwrap().next() else {
+            break;
+        };
+        for &(pi, page) in chunk {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            scan_page_issues(
+                sheet,
+                pi,
+                page,
+                &text_fmt_styles,
+                any_text_fmt,
+                has_ignored,
+                check_text,
+                check_errors,
+                stop,
+                dst,
+            );
         }
     });
     if stop.load(Ordering::Relaxed) {
@@ -1084,6 +1085,36 @@ mod tests {
             );
         }
         s
+    }
+
+    #[test]
+    fn parallel_marks_cover_all_pages_and_respect_filters_and_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut wb = crate::Workbook::new_blank();
+        let mut numbers = std::collections::HashSet::new();
+        let mut errors = std::collections::HashSet::new();
+        for row in 0..33_017 {
+            let value = match row % 257 {
+                0 => {
+                    numbers.insert((row, 0));
+                    Value::Text("123".into())
+                }
+                1 => {
+                    errors.insert((row, 0));
+                    Value::Text("#REF!".into())
+                }
+                _ => Value::Number(1.0),
+            };
+            wb.sheets[0].set(row, 0, Cell { value, formula: None });
+        }
+        assert!(wb.sheets[0].cells().iter_pages().count() >= 16);
+        let stop = AtomicBool::new(false);
+        assert_eq!(mark_positions(&wb, 0, true, false, &stop), numbers);
+        assert_eq!(mark_positions(&wb, 0, false, true, &stop), errors);
+        numbers.extend(errors);
+        assert_eq!(mark_positions(&wb, 0, true, true, &stop), numbers);
+        stop.store(true, Ordering::Relaxed);
+        assert!(mark_positions(&wb, 0, true, true, &stop).is_empty());
     }
 
     #[test]

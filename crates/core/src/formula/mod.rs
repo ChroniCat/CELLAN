@@ -19,7 +19,12 @@ mod conditional_index;
 mod criteria_ranges;
 mod func_id;
 mod fxhash;
-mod pool;
+pub(crate) mod pool;
+
+/// Initialize the persistent calculation workers before a latency-sensitive frame.
+pub fn prepare_workers() {
+    pool::max_workers();
+}
 #[cfg(test)]
 mod performance_tests;
 pub(crate) use compiled::compile_at;

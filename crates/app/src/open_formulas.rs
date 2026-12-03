@@ -25,8 +25,150 @@ fn calculate_with_open_inputs(
     wb.links = original;
 }
 
+/// The file hash runs alongside parsing. Once ready, reuse that same thread
+/// for audit/revision I/O instead of starting another one after first present.
+/// A dropped job sender ends the worker on a failed or pure-data open.
+pub(super) struct OpenIoWorker {
+    ready: std::sync::mpsc::Receiver<String>,
+    next: Sender<Box<dyn FnOnce(String) + Send>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl OpenIoWorker {
+    pub(super) fn start(hash: impl FnOnce() -> String + Send + 'static) -> Self {
+        let (done, ready) = std::sync::mpsc::channel();
+        let (next, jobs) = std::sync::mpsc::channel::<Box<dyn FnOnce(String) + Send>>();
+        let handle = std::thread::spawn(move || {
+            let hash = hash();
+            // Even if the parser stopped waiting, it may have queued a late delivery.
+            let _ = done.send(hash.clone());
+            if let Ok(job) = jobs.recv() {
+                job(hash);
+            }
+        });
+        Self { ready, next, handle }
+    }
+
+    pub(super) fn resolve(
+        self,
+        needed: bool,
+        wait: bool,
+        path: &Path,
+        late: Sender<(PathBuf, String)>,
+    ) -> (String, Option<Self>) {
+        if !needed {
+            return (String::new(), None);
+        }
+        let hash = if wait {
+            self.ready.recv().ok()
+        } else {
+            self.ready.try_recv().ok()
+        };
+        if let Some(hash) = hash {
+            return (hash, Some(self));
+        }
+        // Never make a non-shared open wait for a slow file or network drive.
+        let path = path.to_path_buf();
+        let _ = self.next.send(Box::new(move |hash| {
+            if !hash.is_empty() {
+                let _ = late.send((path, hash));
+            }
+        }));
+        (String::new(), None)
+    }
+
+    fn submit(self, cfg: OpenAuxConfig, wb: Option<Workbook>) -> std::thread::JoinHandle<()> {
+        // Only called after receiving a hash, while the worker waits for this job.
+        if let Err(unsent) = self.next.send(Box::new(move |_| run_open_aux(cfg, wb))) {
+            (unsent.0)(String::new());
+        }
+        self.handle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+
+    #[test]
+    fn shared_open_gets_hash_and_reuses_the_same_worker() {
+        let env = crate::test_env::TestEnv::new("open-hash-ready");
+        let (late, updates) = channel();
+        let (id_tx, id_rx) = channel();
+        let worker = OpenIoWorker::start(move || {
+            id_tx.send(std::thread::current().id()).unwrap();
+            "ready".into()
+        });
+        let (hash, worker) = worker.resolve(true, true, &env.path("a.xlsx"), late);
+        assert_eq!(hash, "ready");
+        let worker = worker.unwrap();
+        assert_eq!(worker.handle.thread().id(), id_rx.recv().unwrap());
+        let (aux_tx, results) = channel();
+        let cfg = OpenAuxConfig {
+            aux_tx,
+            worker: None,
+            path: None,
+            my_pubkey: None,
+            protected: false,
+            views_key: String::new(),
+            legacy_rev: false,
+        };
+        worker.submit(cfg, None).join().unwrap();
+        assert!(results.try_recv().is_ok());
+        assert!(updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn early_hash_waits_for_loaded_even_when_reopening_the_same_path() {
+        let env = crate::test_env::TestEnv::new("open-hash-order");
+        let mut wb = Workbook::new_blank();
+        let path = env.path("a.xlsx");
+        wb.path = Some(path.clone());
+        let (late, updates) = channel();
+        let mut tasks = crate::document_tasks::DocumentTasks::default();
+        tasks.open_rx = Some(channel().1);
+        tasks.open_label = Some("a.xlsx".into());
+        tasks.base_hash_rx = Some(updates);
+        late.send((path, "new".into())).unwrap();
+        let mut hash = String::from("old");
+        assert!(tasks.poll_base_hash(&wb, &mut hash).is_none());
+        assert_eq!(hash, "old");
+        tasks.open_label = None;
+        hash.clear();
+        assert_eq!(tasks.poll_base_hash(&wb, &mut hash).as_deref(), Some("new"));
+        assert_eq!(hash, "new");
+        assert!(tasks.base_hash_rx.is_none());
+    }
+
+    #[test]
+    fn slow_hash_is_forwarded_only_for_complete_workbooks_without_blocking_open() {
+        let env = crate::test_env::TestEnv::new("open-hash-late");
+        let path = env.path("a.xlsx");
+        for needed in [false, true] {
+            let (late, updates) = channel();
+            let (send, release) = channel();
+            let worker = OpenIoWorker::start(move || {
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+                "late".into()
+            });
+            let (hash, worker) = worker.resolve(needed, false, &path, late);
+            assert!(hash.is_empty() && worker.is_none());
+            send.send(()).unwrap();
+            let result = updates.recv_timeout(Duration::from_secs(5));
+            if needed {
+                assert_eq!(result.unwrap(), (path.clone(), "late".into()));
+            } else {
+                assert_eq!(result, Err(RecvTimeoutError::Disconnected));
+            }
+        }
+    }
+}
+
 pub(super) struct OpenAuxConfig {
     pub aux_tx: Sender<OpenAuxData>,
+    pub worker: Option<OpenIoWorker>,
     pub path: Option<PathBuf>,
     pub my_pubkey: Option<String>,
     pub protected: bool,
@@ -223,9 +365,12 @@ pub(super) fn finish_open_with_aux_xlinks(
     // never blocks on full-workbook SHA-256 / ECDSA / disk I/O after `OpenMsg::Loaded`.
     // For `.xls` / legacy binary files and un-audited `.xlsx` without a prior local path
     // watermark, skip cloning `wb` and loading DPAPI keypairs.
-    let mut aux_guard = JoinOnDrop(aux.map(|cfg| {
+    let mut aux_guard = JoinOnDrop(aux.map(|mut cfg| {
         let wb_aux = (!skip_audit_verify).then(|| wb.clone());
-        std::thread::spawn(move || run_open_aux(cfg, wb_aux))
+        match cfg.worker.take() {
+            Some(worker) => worker.submit(cfg, wb_aux),
+            None => std::thread::spawn(move || run_open_aux(cfg, wb_aux)),
+        }
     }));
 
     // The external references in a retained BIFF8 file are opened offline.
