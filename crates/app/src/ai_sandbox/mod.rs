@@ -34,8 +34,9 @@ pub use fs_guard::{
 };
 #[allow(unused_imports)]
 pub use protocol::{
-    DEFAULT_HOST_FUNCTIONS, HostExcType, HostRequest, HostResponse, MountSpec, SANDBOX_WORKER_FLAG,
-    SandboxLimits, SandboxStats,
+    DEFAULT_HOST_FUNCTIONS, DEFAULT_IDLE_TIMEOUT_MS, HostExcType, HostRequest, HostResponse,
+    MountSpec, SANDBOX_WORKER_FLAG, SandboxLimits, SandboxProgress, SandboxProgressSnapshot,
+    SandboxStats,
 };
 pub use worker::run_worker_stdio;
 
@@ -47,8 +48,13 @@ const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 const KILL_NONE: u8 = 0;
 const KILL_CANCELLED: u8 = 1;
-const KILL_TIMEOUT: u8 = 2;
-const KILL_OOM: u8 = 3;
+const KILL_WALL_TIMEOUT: u8 = 2;
+const KILL_IDLE_TIMEOUT: u8 = 3;
+const KILL_OOM: u8 = 4;
+
+fn record_kill_reason(slot: &AtomicU8, reason: u8) {
+    let _ = slot.compare_exchange(KILL_NONE, reason, Ordering::SeqCst, Ordering::SeqCst);
+}
 
 #[cfg(test)]
 const TEST_WORKER_ENV: &str = "CELLAN_SANDBOX_TEST_WORKER";
@@ -60,6 +66,9 @@ pub struct SandboxConfig {
     pub input_mounts: Vec<MountSpec>,
     pub output_dir: Option<OutputDirSpec>,
     pub limits: SandboxLimits,
+    /// Optional live progress tracker & activity heartbeat shared between the
+    /// sandbox runner/watchdog, host bridge, and UI thread.
+    pub progress: Option<Arc<SandboxProgress>>,
     /// Optional worker executable override (e.g. pointing to a built release `CELLAN.exe`).
     /// When `None`, production spawns `current_exe() --sandbox-worker`, while `#[cfg(test)]`
     /// spawns a real child process via the built-in test worker trampoline.
@@ -78,6 +87,7 @@ impl SandboxConfig {
             input_mounts: Vec::new(),
             output_dir: None,
             limits: SandboxLimits::default(),
+            progress: None,
             worker_exe: None,
             worker_args: Vec::new(),
         }
@@ -126,6 +136,17 @@ pub struct SandboxResult {
     pub stats: SandboxStats,
 }
 
+/// Distinguishes why a sandbox execution timed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutKind {
+    /// Total end-to-end wall-clock timeout (`wall_timeout_ms`) exceeded.
+    Wall,
+    /// Idle/inactivity timeout (`idle_timeout_ms`) exceeded without worker IPC or host progress.
+    Idle,
+    /// Single Python compute feed timeout (`max_feed_duration_ms`) exceeded.
+    Feed,
+}
+
 /// Failure outcomes of a sandboxed Python execution.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -134,6 +155,7 @@ pub enum SandboxError {
     Timeout {
         elapsed_ms: u64,
         stdout: String,
+        kind: TimeoutKind,
     },
     MemoryLimitExceeded {
         message: String,
@@ -169,9 +191,19 @@ impl SandboxError {
     pub fn user_message(&self) -> String {
         match self {
             Self::Cancelled => "Python 沙箱执行已取消。".into(),
-            Self::Timeout { elapsed_ms, .. } => {
-                format!("Python 沙箱执行超时（已耗时 {elapsed_ms} ms），子进程已安全终止。")
-            }
+            Self::Timeout {
+                elapsed_ms, kind, ..
+            } => match kind {
+                TimeoutKind::Idle => format!(
+                    "Python 沙箱长时间无响应（空闲超时，总耗时 {elapsed_ms} ms），子进程已安全终止。"
+                ),
+                TimeoutKind::Wall => format!(
+                    "Python 沙箱执行超过总时长上限（已耗时 {elapsed_ms} ms），子进程已安全终止。"
+                ),
+                TimeoutKind::Feed => format!(
+                    "Python 沙箱单步计算超时（已耗时 {elapsed_ms} ms），子进程已安全终止。"
+                ),
+            },
             Self::MemoryLimitExceeded { message, .. } => message.clone(),
             Self::ScriptError { message, .. } => message.clone(),
             Self::InvalidConfig(msg) => format!("沙箱配置无效：{msg}"),
@@ -184,9 +216,22 @@ impl fmt::Display for SandboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => write!(f, "Cancelled: sandbox execution was cancelled"),
-            Self::Timeout { elapsed_ms, .. } => {
-                write!(f, "TimeoutError: execution time limit exceeded ({elapsed_ms} ms)")
-            }
+            Self::Timeout {
+                elapsed_ms, kind, ..
+            } => match kind {
+                TimeoutKind::Idle => write!(
+                    f,
+                    "TimeoutError: sandbox idle timeout exceeded without worker/host activity (elapsed {elapsed_ms} ms)"
+                ),
+                TimeoutKind::Wall => write!(
+                    f,
+                    "TimeoutError: sandbox wall-clock time limit exceeded ({elapsed_ms} ms)"
+                ),
+                TimeoutKind::Feed => write!(
+                    f,
+                    "TimeoutError: Python feed execution time limit exceeded ({elapsed_ms} ms)"
+                ),
+            },
             Self::MemoryLimitExceeded { message, .. } => write!(f, "{message}"),
             Self::ScriptError { message, .. } => write!(f, "{message}"),
             Self::InvalidConfig(msg) => write!(f, "InvalidConfig: {msg}"),
@@ -215,6 +260,16 @@ pub fn run_sandbox_subprocess(
 
     let started = Instant::now();
     let wall_timeout = Duration::from_millis(config.limits.wall_timeout_ms.max(50));
+    let idle_timeout_ms = if config.limits.idle_timeout_ms == 0 {
+        None
+    } else {
+        Some(config.limits.idle_timeout_ms.max(50))
+    };
+    let progress = config
+        .progress
+        .clone()
+        .unwrap_or_else(|| Arc::new(SandboxProgress::new()));
+    progress.touch_activity();
     let (exe_path, worker_args, is_test_trampoline) = resolve_worker_command(config)?;
 
     let mut cmd = Command::new(&exe_path);
@@ -294,14 +349,18 @@ pub fn run_sandbox_subprocess(
         .ok();
 
     // Start watchdog thread to immediately terminate the worker on cancel, wall-clock timeout,
-    // or OS kernel Job Object memory-limit violation (uncatchable even by `except BaseException`).
+    // idle timeout, or OS kernel Job Object memory-limit violation (uncatchable even by
+    // `except BaseException`).
     let done_flag = Arc::new(AtomicBool::new(false));
     let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
+    progress.touch_activity();
     let watchdog_handle = spawn_watchdog(
         Arc::clone(&guard),
         cancel.clone(),
         started,
         wall_timeout,
+        idle_timeout_ms,
+        Arc::clone(&progress),
         Arc::clone(&done_flag),
         Arc::clone(&kill_reason),
     );
@@ -314,7 +373,10 @@ pub fn run_sandbox_subprocess(
 
         // Read initial Ready handshake (skipping any tiny preamble such as libtest header).
         let worker_pid = match read_frame::<_, WorkerMsg>(&mut reader, true)? {
-            Some(WorkerMsg::Ready { pid }) => pid,
+            Some(WorkerMsg::Ready { pid }) => {
+                progress.touch_activity();
+                pid
+            }
             Some(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -327,16 +389,26 @@ pub fn run_sandbox_subprocess(
         // Main lockstep HostCall <-> HostReply loop.
         loop {
             if cancel.is_cancelled() {
-                kill_reason.store(KILL_CANCELLED, Ordering::SeqCst);
+                record_kill_reason(&kill_reason, KILL_CANCELLED);
                 guard.terminate();
                 return Ok(Err(SandboxError::Cancelled));
             }
             if started.elapsed() >= wall_timeout {
-                kill_reason.store(KILL_TIMEOUT, Ordering::SeqCst);
+                record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
                 guard.terminate();
                 return Ok(Err(SandboxError::Timeout {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     stdout: String::new(),
+                    kind: TimeoutKind::Wall,
+                }));
+            }
+            if idle_timeout_ms.is_some_and(|lim| progress.idle_elapsed_ms() >= lim) {
+                record_kill_reason(&kill_reason, KILL_IDLE_TIMEOUT);
+                guard.terminate();
+                return Ok(Err(SandboxError::Timeout {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stdout: String::new(),
+                    kind: TimeoutKind::Idle,
                 }));
             }
 
@@ -349,17 +421,36 @@ pub fn run_sandbox_subprocess(
 
             match msg {
                 WorkerMsg::HostCall { id, op } => {
+                    progress.inc_host_calls();
                     if cancel.is_cancelled() {
-                        kill_reason.store(KILL_CANCELLED, Ordering::SeqCst);
+                        record_kill_reason(&kill_reason, KILL_CANCELLED);
                         guard.terminate();
                         return Ok(Err(SandboxError::Cancelled));
                     }
                     let reply = host.handle_call(op);
                     if cancel.is_cancelled() {
-                        kill_reason.store(KILL_CANCELLED, Ordering::SeqCst);
+                        record_kill_reason(&kill_reason, KILL_CANCELLED);
                         guard.terminate();
                         return Ok(Err(SandboxError::Cancelled));
                     }
+                    let reason = kill_reason.load(Ordering::SeqCst);
+                    if reason == KILL_IDLE_TIMEOUT {
+                        return Ok(Err(SandboxError::Timeout {
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            stdout: String::new(),
+                            kind: TimeoutKind::Idle,
+                        }));
+                    }
+                    if reason == KILL_WALL_TIMEOUT || started.elapsed() >= wall_timeout {
+                        record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
+                        guard.terminate();
+                        return Ok(Err(SandboxError::Timeout {
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            stdout: String::new(),
+                            kind: TimeoutKind::Wall,
+                        }));
+                    }
+                    progress.touch_activity();
                     write_frame(&mut child_stdin, &ParentMsg::HostReply { id, result: reply })?;
                 }
                 WorkerMsg::Finished {
@@ -369,6 +460,7 @@ pub fn run_sandbox_subprocess(
                     error,
                     mut stats,
                 } => {
+                    progress.touch_activity();
                     stats.worker_pid = Some(worker_pid);
                     stats.elapsed_ms = started.elapsed().as_millis() as u64;
                     stats.peak_process_memory_bytes = guard.peak_memory_bytes();
@@ -428,10 +520,20 @@ pub fn run_sandbox_subprocess(
                 return Err(SandboxError::Cancelled);
             }
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            if reason == KILL_TIMEOUT || (reason != KILL_OOM && !oom_violated && started.elapsed() >= wall_timeout) {
+            if reason == KILL_IDLE_TIMEOUT {
                 return Err(SandboxError::Timeout {
                     elapsed_ms,
                     stdout: String::new(),
+                    kind: TimeoutKind::Idle,
+                });
+            }
+            if reason == KILL_WALL_TIMEOUT
+                || (reason != KILL_OOM && !oom_violated && started.elapsed() >= wall_timeout)
+            {
+                return Err(SandboxError::Timeout {
+                    elapsed_ms,
+                    stdout: String::new(),
+                    kind: TimeoutKind::Wall,
                 });
             }
 
@@ -493,6 +595,16 @@ pub fn run_sandbox_in_process(
 
     let started = Instant::now();
     let wall_timeout = Duration::from_millis(config.limits.wall_timeout_ms.max(50));
+    let idle_timeout_ms = if config.limits.idle_timeout_ms == 0 {
+        None
+    } else {
+        Some(config.limits.idle_timeout_ms.max(50))
+    };
+    let progress = config
+        .progress
+        .clone()
+        .unwrap_or_else(|| Arc::new(SandboxProgress::new()));
+    progress.touch_activity();
     let (p2w_tx, p2w_rx) = memory_pipe();
     let (w2p_tx, w2p_rx) = memory_pipe();
 
@@ -519,7 +631,9 @@ pub fn run_sandbox_in_process(
         })?;
 
         match read_frame::<_, WorkerMsg>(&mut parent_reader, false) {
-            Ok(Some(WorkerMsg::Ready { .. })) => {}
+            Ok(Some(WorkerMsg::Ready { .. })) => {
+                progress.touch_activity();
+            }
             Ok(_) => {
                 return Err(SandboxError::WorkerFailed {
                     message: "expected Ready from in-process worker".into(),
@@ -544,6 +658,14 @@ pub fn run_sandbox_in_process(
                 return Err(SandboxError::Timeout {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     stdout: String::new(),
+                    kind: TimeoutKind::Wall,
+                });
+            }
+            if idle_timeout_ms.is_some_and(|lim| progress.idle_elapsed_ms() >= lim) {
+                return Err(SandboxError::Timeout {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stdout: String::new(),
+                    kind: TimeoutKind::Idle,
                 });
             }
 
@@ -567,7 +689,9 @@ pub fn run_sandbox_in_process(
 
             match msg {
                 WorkerMsg::HostCall { id, op } => {
+                    progress.inc_host_calls();
                     let reply = host.handle_call(op);
+                    progress.touch_activity();
                     write_frame(&mut parent_writer, &ParentMsg::HostReply { id, result: reply })
                         .map_err(|e| SandboxError::WorkerFailed {
                             message: e.to_string(),
@@ -582,6 +706,7 @@ pub fn run_sandbox_in_process(
                     error,
                     mut stats,
                 } => {
+                    progress.touch_activity();
                     stats.elapsed_ms = started.elapsed().as_millis() as u64;
                     return classify_finished(ok, value_json, stdout, error, stats);
                 }
@@ -646,6 +771,7 @@ fn classify_finished(
         Err(SandboxError::Timeout {
             elapsed_ms: stats.elapsed_ms,
             stdout,
+            kind: TimeoutKind::Feed,
         })
     } else {
         Err(SandboxError::ScriptError {
@@ -765,11 +891,14 @@ fn capture_bounded_stderr(stderr: Option<std::process::ChildStderr>) -> String {
     String::from_utf8_lossy(&captured).into_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_watchdog(
     guard: Arc<ProcessGuard>,
     cancel: SandboxCancel,
     started: Instant,
     wall_timeout: Duration,
+    idle_timeout_ms: Option<u64>,
+    progress: Arc<SandboxProgress>,
     done_flag: Arc<AtomicBool>,
     kill_reason: Arc<AtomicU8>,
 ) -> Option<thread::JoinHandle<()>> {
@@ -778,20 +907,32 @@ fn spawn_watchdog(
         .spawn(move || {
             while !done_flag.load(Ordering::SeqCst) {
                 if cancel.is_cancelled() {
-                    kill_reason.store(KILL_CANCELLED, Ordering::SeqCst);
+                    record_kill_reason(&kill_reason, KILL_CANCELLED);
                     guard.terminate();
                     break;
                 }
                 if started.elapsed() >= wall_timeout {
-                    kill_reason.store(KILL_TIMEOUT, Ordering::SeqCst);
+                    record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
                     guard.terminate();
                     break;
                 }
-                let remaining = wall_timeout.saturating_sub(started.elapsed());
-                let wait = remaining.min(WATCHDOG_POLL_INTERVAL);
+                if let Some(idle_lim_ms) = idle_timeout_ms {
+                    if progress.idle_elapsed_ms() >= idle_lim_ms {
+                        record_kill_reason(&kill_reason, KILL_IDLE_TIMEOUT);
+                        guard.terminate();
+                        break;
+                    }
+                }
+                let wall_remaining = wall_timeout.saturating_sub(started.elapsed());
+                let mut wait = wall_remaining.min(WATCHDOG_POLL_INTERVAL);
+                if let Some(idle_lim_ms) = idle_timeout_ms {
+                    let idle_remaining_ms = idle_lim_ms.saturating_sub(progress.idle_elapsed_ms());
+                    wait = wait.min(Duration::from_millis(idle_remaining_ms));
+                }
+                let wait = wait.max(Duration::from_millis(1));
                 match guard.wait_for_job_event(wait) {
                     JobWaitOutcome::MemoryLimitExceeded => {
-                        kill_reason.store(KILL_OOM, Ordering::SeqCst);
+                        record_kill_reason(&kill_reason, KILL_OOM);
                         guard.terminate();
                         break;
                     }
@@ -1420,5 +1561,266 @@ except BaseException:
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn core_protocol_defaults_progress_and_serde_compat() {
+        assert!(
+            DEFAULT_HOST_FUNCTIONS.contains(&"export_filtered_xlsx"),
+            "DEFAULT_HOST_FUNCTIONS must register export_filtered_xlsx"
+        );
+
+        let limits = SandboxLimits::default();
+        assert_eq!(limits.wall_timeout_ms, 120_000);
+        assert_eq!(limits.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
+        assert_eq!(limits.idle_timeout_ms, 20_000);
+        assert_eq!(limits.max_feed_duration_ms, 20_000);
+        assert_eq!(limits.max_suspensions, 10_000);
+
+        // Serde backward compatibility: legacy payload without `idle_timeout_ms` defaults cleanly.
+        let legacy_json = r#"{
+            "max_feed_duration_ms": 15000,
+            "wall_timeout_ms": 60000,
+            "max_memory_bytes": 67108864,
+            "max_process_memory_bytes": 201326592,
+            "max_recursion_depth": 256,
+            "max_suspensions": 5000,
+            "max_stdout_bytes": 65536
+        }"#;
+        let parsed: SandboxLimits = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
+        assert_eq!(parsed.wall_timeout_ms, 60_000);
+
+        // Lock-free SandboxProgress counters and monotonic activity heartbeat.
+        let progress = SandboxProgress::new();
+        progress.add_cells(12);
+        progress.add_cells(8);
+        progress.inc_images();
+        progress.inc_images();
+        progress.inc_exported();
+        progress.inc_host_calls();
+        progress.touch_activity();
+        let snap = progress.snapshot();
+        assert_eq!(snap.cells_written, 20);
+        assert_eq!(snap.images_inserted, 2);
+        assert_eq!(snap.files_exported, 1);
+        assert_eq!(snap.host_calls, 1);
+    }
+
+    #[test]
+    fn core_subprocess_idle_timeout_kills_hung_worker() {
+        let _env = TestEnv::new("sbx_core_idle_timeout");
+        // Complete one host call so subprocess startup is finished before measuring idle spin.
+        let mut cfg = SandboxConfig::new("echo_add(1, 2)\nwhile True:\n    pass\n");
+        cfg.limits.idle_timeout_ms = 400;
+        cfg.limits.wall_timeout_ms = 10_000;
+        cfg.limits.max_feed_duration_ms = 10_000;
+
+        let progress = Arc::new(SandboxProgress::new());
+        cfg.progress = Some(Arc::clone(&progress));
+
+        let t0 = Instant::now();
+        let mut host = EchoHost { calls: 0 };
+        let err = run_sandbox_subprocess(&cfg, &mut host, &SandboxCancel::new())
+            .expect_err("hung worker must be killed by idle_timeout_ms");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(host.calls, 1);
+        assert_eq!(progress.snapshot().host_calls, 1);
+        assert!(
+            matches!(
+                err,
+                SandboxError::Timeout {
+                    kind: TimeoutKind::Idle,
+                    ..
+                }
+            ),
+            "expected TimeoutKind::Idle, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("idle timeout"),
+            "Display should distinguish idle timeout: {err}"
+        );
+        assert!(
+            err.user_message().contains("空闲超时"),
+            "user_message should distinguish idle timeout: {}",
+            err.user_message()
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "idle timeout took too long (expected well below 10s wall cap): {elapsed:?}"
+        );
+    }
+
+    struct SlowProgressHost {
+        progress: Arc<SandboxProgress>,
+        sleep_per_call: Duration,
+        heartbeat_chunks: usize,
+    }
+
+    impl SandboxHost for SlowProgressHost {
+        fn exported_functions(&self) -> Vec<String> {
+            vec!["slow_step".into(), "heartbeat_op".into()]
+        }
+
+        fn handle_call(&mut self, req: HostRequest) -> HostResponse {
+            match req.name.as_str() {
+                "slow_step" => {
+                    let i = req.arg_i64(0, "i").unwrap_or(0);
+                    thread::sleep(self.sleep_per_call);
+                    self.progress.add_cells(10);
+                    HostResponse::ok(json!({ "i": i }))
+                }
+                "heartbeat_op" => {
+                    for _ in 0..self.heartbeat_chunks {
+                        thread::sleep(self.sleep_per_call);
+                        self.progress.inc_images();
+                    }
+                    HostResponse::ok(json!({ "chunks": self.heartbeat_chunks }))
+                }
+                other => HostResponse::err(HostExcType::NameError, format!("unknown: {other}")),
+            }
+        }
+    }
+
+    #[test]
+    fn core_subprocess_active_host_calls_survive_past_idle_timeout() {
+        let _env = TestEnv::new("sbx_core_idle_alive");
+        let progress = Arc::new(SandboxProgress::new());
+        let mut cfg = SandboxConfig::new(
+            r#"
+total = 0
+for i in range(6):
+    total += slow_step(i)["i"]
+total
+"#,
+        );
+        cfg.limits.idle_timeout_ms = 350;
+        cfg.limits.wall_timeout_ms = 10_000;
+        cfg.limits.max_feed_duration_ms = 10_000;
+        cfg.progress = Some(Arc::clone(&progress));
+
+        let mut host = SlowProgressHost {
+            progress: Arc::clone(&progress),
+            sleep_per_call: Duration::from_millis(120),
+            heartbeat_chunks: 0,
+        };
+        let t0 = Instant::now();
+        let out = run_sandbox_subprocess(&cfg, &mut host, &SandboxCancel::new())
+            .expect("active host calls must keep refreshing idle deadline");
+
+        assert!(
+            t0.elapsed() > Duration::from_millis(500),
+            "expected total duration to exceed idle_timeout_ms (350ms), elapsed={:?}",
+            t0.elapsed()
+        );
+        assert_eq!(out.value, json!(15));
+        let snap = progress.snapshot();
+        assert_eq!(snap.host_calls, 6);
+        assert_eq!(snap.cells_written, 60);
+    }
+
+    #[test]
+    fn core_subprocess_slow_host_op_with_heartbeat_survives_idle_timeout() {
+        let _env = TestEnv::new("sbx_core_host_heartbeat");
+        let progress = Arc::new(SandboxProgress::new());
+        let mut cfg = SandboxConfig::new(r#"heartbeat_op()["chunks"]"#);
+        cfg.limits.idle_timeout_ms = 350;
+        cfg.limits.wall_timeout_ms = 10_000;
+        cfg.limits.max_feed_duration_ms = 10_000;
+        cfg.progress = Some(Arc::clone(&progress));
+
+        let mut host = SlowProgressHost {
+            progress: Arc::clone(&progress),
+            sleep_per_call: Duration::from_millis(100),
+            heartbeat_chunks: 6,
+        };
+        let t0 = Instant::now();
+        let out = run_sandbox_subprocess(&cfg, &mut host, &SandboxCancel::new())
+            .expect("slow host op calling progress.touch_activity()/inc_images() must survive");
+
+        assert!(
+            t0.elapsed() > Duration::from_millis(450),
+            "expected total duration to exceed idle_timeout_ms (350ms), elapsed={:?}",
+            t0.elapsed()
+        );
+        assert_eq!(out.value, json!(6));
+        let snap = progress.snapshot();
+        assert_eq!(snap.host_calls, 1);
+        assert_eq!(snap.images_inserted, 6);
+    }
+
+    #[test]
+    fn core_subprocess_wall_timeout_enforced_despite_active_host_calls() {
+        let _env = TestEnv::new("sbx_core_wall_timeout");
+        let progress = Arc::new(SandboxProgress::new());
+        let mut cfg = SandboxConfig::new("while True:\n    slow_step(1)\n");
+        cfg.limits.idle_timeout_ms = 5_000;
+        cfg.limits.wall_timeout_ms = 500;
+        cfg.limits.max_feed_duration_ms = 5_000;
+        cfg.progress = Some(Arc::clone(&progress));
+
+        let mut host = SlowProgressHost {
+            progress: Arc::clone(&progress),
+            sleep_per_call: Duration::from_millis(40),
+            heartbeat_chunks: 0,
+        };
+        let err = run_sandbox_subprocess(&cfg, &mut host, &SandboxCancel::new())
+            .expect_err("wall_timeout_ms must fire even when host calls stay active");
+
+        assert!(
+            matches!(
+                err,
+                SandboxError::Timeout {
+                    kind: TimeoutKind::Wall,
+                    ..
+                }
+            ),
+            "expected TimeoutKind::Wall, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("wall-clock"),
+            "Display should distinguish wall-clock timeout: {err}"
+        );
+        assert!(
+            err.user_message().contains("总时长上限"),
+            "user_message should distinguish wall-clock timeout: {}",
+            err.user_message()
+        );
+    }
+
+    struct DefaultExportCheckHost;
+
+    impl SandboxHost for DefaultExportCheckHost {
+        fn handle_call(&mut self, req: HostRequest) -> HostResponse {
+            if req.name == "export_filtered_xlsx" {
+                HostResponse::ok(json!({
+                    "path": req.arg_str(0, "rel_path").unwrap_or(""),
+                    "rows": req.param(1, "row_indices").and_then(|v| v.as_array()).map_or(0, Vec::len),
+                    "header_rows": req.arg_i64(3, "header_rows").unwrap_or(1),
+                }))
+            } else {
+                HostResponse::err(HostExcType::NameError, format!("unexpected op: {}", req.name))
+            }
+        }
+    }
+
+    #[test]
+    fn core_subprocess_exposes_export_filtered_xlsx_by_default() {
+        let _env = TestEnv::new("sbx_core_export_filtered_fn");
+        let cfg = SandboxConfig::new(
+            r#"export_filtered_xlsx("/output/sales.xlsx", [2, 4, 5], header_rows=2)"#,
+        );
+        let mut host = DefaultExportCheckHost;
+        let out = run_sandbox_subprocess(&cfg, &mut host, &SandboxCancel::new())
+            .expect("export_filtered_xlsx should be registered in DEFAULT_HOST_FUNCTIONS");
+        assert_eq!(
+            out.value,
+            json!({
+                "path": "/output/sales.xlsx",
+                "rows": 3,
+                "header_rows": 2,
+            })
+        );
     }
 }

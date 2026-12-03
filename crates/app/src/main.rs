@@ -3747,8 +3747,54 @@ impl SheetApp {
 
     fn open_dropped_workbooks(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-        for file in dropped {
-            if let Some(path) = file.path {
+        if !dropped.is_empty() {
+            let mut dropped_dirs = Vec::new();
+            let mut dropped_files = Vec::new();
+            for file in dropped {
+                if let Some(path) = file.path {
+                    if path.is_dir() {
+                        dropped_dirs.push(path);
+                    } else {
+                        dropped_files.push(path);
+                    }
+                }
+            }
+            if !dropped_dirs.is_empty() {
+                let drop_pos =
+                    ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+                let dropped_on_ai = self
+                    .ai
+                    .ai_panel_rect
+                    .is_some_and(|r| drop_pos.is_some_and(|p| r.contains(p)));
+                let only_dirs = dropped_files.is_empty();
+                if self.ai.open || dropped_on_ai || only_dirs {
+                    if !self.ai.open {
+                        self.ai.open = true;
+                        self.show_start = false;
+                        self.backstage = false;
+                        self.has_open_workbook = true;
+                    }
+                    if self.ai.busy {
+                        self.ai.status_hint = "AI 正在执行任务，请等待完成后再拖入文件夹".into();
+                    } else {
+                        let mounted = self
+                            .ai
+                            .mount_dropped_sandbox_dirs(self.doc_uid, dropped_dirs);
+                        if !mounted.is_empty() {
+                            self.ai.status_hint = format!(
+                                "已挂载只读目录：{}（拖入文件夹不会修改原文件）",
+                                mounted.join("、")
+                            );
+                        }
+                    }
+                    ctx.request_repaint();
+                } else {
+                    for dir in dropped_dirs {
+                        self.status = format!("无法作为工作簿打开 {}", dir.display());
+                    }
+                }
+            }
+            for path in dropped_files {
                 let supported = path
                     .extension()
                     .and_then(|s| s.to_str())
@@ -38364,6 +38410,8 @@ impl eframe::App for SheetApp {
         }
         if !self.show_start && !self.backstage && self.ai.open {
             self.draw_ai_panel(ctx);
+        } else {
+            self.ai.ai_panel_rect = None;
         }
         if !self.show_start && !self.backstage && self.comments_panel.open {
             self.draw_comments_panel(ctx);

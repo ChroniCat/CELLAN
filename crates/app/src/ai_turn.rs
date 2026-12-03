@@ -584,6 +584,30 @@ type SandboxWorkerOutcome = Result<
 struct PendingSandboxJob {
     rx: mpsc::Receiver<SandboxWorkerOutcome>,
     cancel: crate::ai_sandbox::SandboxCancel,
+    progress: Arc<crate::ai_sandbox::SandboxProgress>,
+}
+
+pub(crate) fn format_sandbox_progress(
+    snap: &crate::ai_sandbox::SandboxProgressSnapshot,
+) -> String {
+    let secs = snap.elapsed_ms as f64 / 1000.0;
+    let mut parts = Vec::with_capacity(3);
+    if snap.images_inserted > 0 {
+        parts.push(format!("已插图 {} 张", snap.images_inserted));
+    }
+    if snap.cells_written > 0 {
+        parts.push(format!("已写 {} 格", snap.cells_written));
+    }
+    if snap.files_exported > 0 {
+        parts.push(format!("已导出 {} 个文件", snap.files_exported));
+    }
+    if !parts.is_empty() {
+        format!("沙箱执行中 ({secs:.1}s)：{}", parts.join(" · "))
+    } else if snap.host_calls > 0 {
+        format!("沙箱执行中 ({secs:.1}s)：已执行 {} 次宿主调用", snap.host_calls)
+    } else {
+        format!("正在隔离沙箱中执行脚本 ({secs:.1}s)…")
+    }
 }
 
 impl Drop for PendingSandboxJob {
@@ -662,6 +686,10 @@ pub(super) struct ActiveTurn {
 }
 
 impl ActiveTurn {
+    pub(super) fn is_sandbox_running(&self) -> bool {
+        matches!(self.calculation, Some(PendingCalculation::PythonSandbox { .. }))
+    }
+
     #[cfg(test)]
     pub(super) fn has_pending_calculation(&self) -> bool {
         self.calculation.is_some()
@@ -1449,7 +1477,8 @@ impl SheetApp {
                 }
                 match job.rx.try_recv() {
                     Err(TryRecvError::Empty) => {
-                        self.ai.status_hint = "正在独立沙箱中运行 Python 脚本…".into();
+                        let snap = job.progress.snapshot();
+                        self.ai.status_hint = format_sandbox_progress(&snap);
                         if let Some(turn) = self.ai.active_round.as_mut() {
                             turn.calculation = Some(PendingCalculation::PythonSandbox {
                                 call,
@@ -1458,7 +1487,7 @@ impl SheetApp {
                                 job,
                             });
                         }
-                        ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(120));
                         return;
                     }
                     Err(TryRecvError::Disconnected) => {
@@ -2938,9 +2967,12 @@ impl SheetApp {
             }
         };
 
+        let progress = Arc::new(crate::ai_sandbox::SandboxProgress::new());
+        let bridge = bridge.with_progress(progress.clone());
         let mut config = crate::ai_sandbox::SandboxConfig::new(code);
         config.input_mounts = input_mounts;
         config.output_dir = output_dir;
+        config.progress = Some(progress.clone());
 
         let expected_revision = self.ai_calc_revision();
         let cancel = crate::ai_sandbox::SandboxCancel::new();
@@ -2971,16 +3003,20 @@ impl SheetApp {
             return;
         }
 
+        self.ai.status_hint = format_sandbox_progress(&progress.snapshot());
         if let Some(turn) = self.ai.active_round.as_mut() {
             turn.calculation = Some(PendingCalculation::PythonSandbox {
                 call,
                 summary,
                 expected_revision,
-                job: PendingSandboxJob { rx, cancel },
+                job: PendingSandboxJob {
+                    rx,
+                    cancel,
+                    progress,
+                },
             });
         }
-        self.ai.status_hint = "正在独立沙箱中运行 Python 脚本…".into();
-        ctx.request_repaint_after(std::time::Duration::from_millis(32));
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
 
     pub(super) fn commit_ai_python_patch(
@@ -3997,6 +4033,88 @@ mod tests {
         assert!(!app2.ai.busy);
         assert!(t0.elapsed() < Duration::from_secs(2));
         assert_eq!(app2.wb.sheet(0).value(0, 0), Value::Empty);
+    }
+
+    #[test]
+    fn ai_sandbox_live_progress_formats_counters_and_updates_status_hint_while_polling() {
+        let _env = crate::test_env::TestEnv::new("ai_sandbox_live_progress");
+        assert_eq!(
+            format_sandbox_progress(&crate::ai_sandbox::SandboxProgressSnapshot {
+                elapsed_ms: 1200,
+                cells_written: 0,
+                images_inserted: 0,
+                files_exported: 0,
+                host_calls: 0,
+            }),
+            "正在隔离沙箱中执行脚本 (1.2s)…"
+        );
+        assert_eq!(
+            format_sandbox_progress(&crate::ai_sandbox::SandboxProgressSnapshot {
+                elapsed_ms: 3200,
+                cells_written: 90,
+                images_inserted: 45,
+                files_exported: 0,
+                host_calls: 46,
+            }),
+            "沙箱执行中 (3.2s)：已插图 45 张 · 已写 90 格"
+        );
+        assert_eq!(
+            format_sandbox_progress(&crate::ai_sandbox::SandboxProgressSnapshot {
+                elapsed_ms: 4500,
+                cells_written: 0,
+                images_inserted: 0,
+                files_exported: 3,
+                host_calls: 4,
+            }),
+            "沙箱执行中 (4.5s)：已导出 3 个文件"
+        );
+        assert_eq!(
+            format_sandbox_progress(&crate::ai_sandbox::SandboxProgressSnapshot {
+                elapsed_ms: 800,
+                cells_written: 0,
+                images_inserted: 0,
+                files_exported: 0,
+                host_calls: 2,
+            }),
+            "沙箱执行中 (0.8s)：已执行 2 次宿主调用"
+        );
+
+        // Live poll_ai surfaces atomic SandboxProgress updates into self.ai.status_hint
+        let ctx = egui::Context::default();
+        let mut app = pending_app(&ctx);
+        let progress = Arc::new(crate::ai_sandbox::SandboxProgress::new());
+        let (_tx, rx) = mpsc::channel::<SandboxWorkerOutcome>();
+        let cancel = crate::ai_sandbox::SandboxCancel::new();
+        let rev = app.ai_calc_revision();
+        app.ai.active_round.as_mut().unwrap().calculation =
+            Some(PendingCalculation::PythonSandbox {
+                call: call("py_live", "run_python", json!({"summary": "进度测试", "code": "1"})),
+                summary: "进度测试".into(),
+                expected_revision: rev,
+                job: PendingSandboxJob {
+                    rx,
+                    cancel,
+                    progress: progress.clone(),
+                },
+            });
+
+        app.poll_ai(&ctx);
+        assert!(
+            app.ai.status_hint.starts_with("正在隔离沙箱中执行脚本 ("),
+            "{}",
+            app.ai.status_hint
+        );
+
+        progress.add_cells(12);
+        progress.inc_images();
+        progress.inc_images();
+        progress.inc_exported();
+        app.poll_ai(&ctx);
+        assert!(app.ai.status_hint.contains("沙箱执行中 ("), "{}", app.ai.status_hint);
+        assert!(app.ai.status_hint.contains("已插图 2 张"), "{}", app.ai.status_hint);
+        assert!(app.ai.status_hint.contains("已写 12 格"), "{}", app.ai.status_hint);
+        assert!(app.ai.status_hint.contains("已导出 1 个文件"), "{}", app.ai.status_hint);
+        app.stop_ai_generation();
     }
 }
 
