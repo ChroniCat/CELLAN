@@ -1157,3 +1157,205 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
     let Value::Text(copied) = unpaired.without_character_formatting() else { panic!("text value") };
     assert_eq!(copied.unpaired_units(), Some(&[0xd800][..]));
 }
+
+#[test]
+fn data_validation_copies_via_fill_handle_shortcuts_and_reapply_options() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let _env = TestEnv::new("dv-fill-all-directions");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let list_rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+    app.wb.sheet_mut(0).dv.push(list_rule.clone());
+
+    // 1) Drag fill handle down on blank cells + reapply fill options (ValuesOnly <-> CopyCells) + Undo/Redo.
+    app.sel = (11, 14);
+    app.sel_end = (11, 14);
+    app.smart_fill_to_mode(14, true, FillMode::Smart, true);
+    for r in 11..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&list_rule)), "row {r}");
+    }
+    app.reapply_last_fill(FillMode::ValuesOnly);
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_some());
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_none(), "ValuesOnly must restore row {r}");
+    }
+    app.reapply_last_fill(FillMode::FormatsOnly);
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    }
+    app.do_undo(false);
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 14).is_none());
+    }
+    app.do_undo(true);
+    assert!(dv::find(&app.wb.sheet(0).dv, 14, 14).is_some_and(|d| d.same_rule(&list_rule)));
+
+    // 2) Multi-row upward drag preserves alternating phase and relative formulas while skipping hidden rows.
+    let mut app2 = SheetApp::new_with_context(&ctx, None);
+    app2.wb.sheet_mut(0).dv.push(DataValidation {
+        ranges: vec![(5, 2, 5, 2)],
+        kind: DvKind::Custom,
+        f1: "=C6>0".into(),
+        ..Default::default()
+    });
+    app2.wb.sheet_mut(0).hidden_rows.insert(3); // hide row 4 (index 3)
+    app2.sel = (4, 2);
+    app2.sel_end = (5, 2); // C5 (no DV) + C6 (DV =C6>0)
+    app2.smart_fill_to_mode(0, true, FillMode::CopyCells, false);
+    // Visible rows above C5 are [0, 1, 2]: idx0=row2 gets row5 (DV), idx1=row1 gets row4 (none), idx2=row0 gets row5 (DV).
+    assert!(dv::find(&app2.wb.sheet(0).dv, 3, 2).is_none(), "hidden row must stay untouched");
+    assert!(dv::find(&app2.wb.sheet(0).dv, 1, 2).is_none());
+    assert_eq!(dv::find(&app2.wb.sheet(0).dv, 2, 2).unwrap().f1, "=C3>0");
+    assert_eq!(dv::find(&app2.wb.sheet(0).dv, 0, 2).unwrap().f1, "=C1>0");
+    app2.do_undo(false);
+    assert!(dv::find(&app2.wb.sheet(0).dv, 2, 2).is_none());
+    assert!(dv::find(&app2.wb.sheet(0).dv, 0, 2).is_none());
+
+    // 3) Horizontal right & left drag fill (single coalesced range per fill with anchor-relative formula).
+    app2.sel = (5, 2);
+    app2.sel_end = (5, 2);
+    app2.smart_fill_to_mode(4, false, FillMode::CopyCells, false);
+    let right_rule = dv::find(&app2.wb.sheet(0).dv, 5, 4).unwrap();
+    assert_eq!(right_rule.ranges, [(5, 3, 5, 4)]);
+    assert_eq!(right_rule.f1, "=D6>0");
+    let (ar, ac) = dv::range_anchor(right_rule, 5, 4);
+    assert_eq!(
+        sheetcore::refs::translate(&right_rule.f1, i64::from(5 - ar), i64::from(4 - ac), &app2.wb.sheet(0).name),
+        "=E6>0"
+    );
+    app2.sel = (5, 2);
+    app2.sel_end = (5, 2);
+    app2.smart_fill_to_mode(0, false, FillMode::CopyCells, false);
+    let left_rule = dv::find(&app2.wb.sheet(0).dv, 5, 0).unwrap();
+    assert_eq!(left_rule.ranges, [(5, 0, 5, 1)]);
+    assert_eq!(left_rule.f1, "=A6>0");
+
+    // 4) Ctrl+D (single-row, dense multi-row blank, and CoW batch > threshold) + Ctrl+R + fill_down + fill_up + fill_left.
+    let mut app3 = SheetApp::new_with_context(&ctx, None);
+    app3.wb.sheet_mut(0).dv.push(list_rule.clone());
+    // Single-row Ctrl+D on O13 copies O12.
+    app3.sel = (12, 14);
+    app3.sel_end = (12, 14);
+    app3.fill_cmd(true);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 12, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app3.do_undo(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 12, 14).is_none());
+    // Multi-row blank Ctrl+D on O12:O15.
+    app3.sel = (11, 14);
+    app3.sel_end = (14, 14);
+    app3.fill_cmd(true);
+    for r in 12..=14 {
+        assert!(dv::find(&app3.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    }
+    // Single-col Ctrl+R on P12:P15 copies O12:O15.
+    app3.sel = (11, 15);
+    app3.sel_end = (14, 15);
+    app3.fill_cmd(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 14, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    // Multi-col blank Ctrl+R on O12:R12.
+    app3.sel = (11, 14);
+    app3.sel_end = (11, 17);
+    app3.fill_cmd(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 11, 17).is_some_and(|d| d.same_rule(&list_rule)));
+    // fill_up & fill_left on blank cells.
+    app3.sel = (9, 14);
+    app3.sel_end = (11, 14);
+    app3.fill_up();
+    assert!(dv::find(&app3.wb.sheet(0).dv, 9, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app3.sel = (11, 12);
+    app3.sel_end = (11, 14);
+    app3.fill_left();
+    assert!(dv::find(&app3.wb.sheet(0).dv, 11, 12).is_some_and(|d| d.same_rule(&list_rule)));
+    // fill_down directly.
+    app3.sel = (11, 12);
+    app3.sel_end = (13, 12);
+    app3.fill_down();
+    assert!(dv::find(&app3.wb.sheet(0).dv, 13, 12).is_some_and(|d| d.same_rule(&list_rule)));
+    // CoW batch Ctrl+D on 20,000 blank rows (O12:O20011).
+    app3.sel = (11, 14);
+    app3.sel_end = (20_011, 14);
+    app3.fill_cmd(true);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 20_011, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app3.do_undo(false);
+    assert!(dv::find(&app3.wb.sheet(0).dv, 20_011, 14).is_none());
+}
+
+#[test]
+fn data_validation_copies_via_whole_column_paste_ribbon_variants_and_drag_move() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let env = TestEnv::new("dv-whole-col-ribbon-move");
+    let ctx = egui::Context::default();
+    // Start from a native BIFF8 .xls workbook (matching the reported .xls workflow).
+    let xls_path = env.path("source.xls");
+    let mut seed_wb = sheetcore::Workbook::new_blank();
+    seed_wb.sheet_mut(0).set(11, 10, sheetcore::Cell { value: Value::Text("普通常规1".into()), formula: None });
+    sheetcore::xlsx::save_atomic(&xls_path, &seed_wb).unwrap();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb = sheetcore::xlsx::load(&xls_path).unwrap();
+    let list_rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+    assert!(app.replace_validation_rule((11, 14, 11, 14), Some(list_rule.clone())));
+    app.wb.sheet_mut(0).hidden_rows.insert(15); // AutoFilter hides row 16 (index 15).
+
+    // Copy O12 and Ctrl+V onto O13:O1048576 (Ctrl+Shift+Down on an empty column > 500k rows!).
+    app.sel = (11, 14);
+    app.sel_end = (11, 14);
+    app.clip_copy(false, &ctx);
+    app.sel = (12, 14);
+    app.sel_end = (1_048_575, 14);
+    app.clip_paste(false, None);
+    assert!(dv::find(&app.wb.sheet(0).dv, 12, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    assert!(dv::find(&app.wb.sheet(0).dv, 15, 14).is_none(), "filtered hidden row must be skipped");
+    assert!(dv::find(&app.wb.sheet(0).dv, 1_048_575, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 12, 14).is_none());
+    assert!(dv::find(&app.wb.sheet(0).dv, 1_048_575, 14).is_none());
+
+    // Paste Special -> Validation (ps_kind = 9) onto whole column P:P (1,048,576 rows).
+    app.sel = (0, 15);
+    app.sel_end = (1_048_575, 15);
+    app.ps_kind = 9;
+    app.ps_op = 0;
+    app.ps_skip_blanks = false;
+    app.ps_transpose = false;
+    app.paste_special_apply_text(&ctx, None);
+    assert!(dv::find(&app.wb.sheet(0).dv, 0, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    assert!(dv::find(&app.wb.sheet(0).dv, 15, 15).is_none(), "filtered hidden row must be skipped");
+    assert!(dv::find(&app.wb.sheet(0).dv, 1_048_575, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 0, 15).is_none());
+
+    // Ribbon Paste Variants (NoBorders / ColWidths) tile onto multi-cell selection.
+    app.sel = (12, 16);
+    app.sel_end = (14, 16);
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clip_stamp.clone(), None);
+    for r in 12..=14 {
+        assert!(dv::find(&app.wb.sheet(0).dv, r, 16).is_some_and(|d| d.same_rule(&list_rule)), "row {r}");
+    }
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 14, 16).is_none());
+
+    // Border drag-move moves DV from source to destination and undoes/redoes atomically.
+    app.sel = (11, 14);
+    app.sel_end = (11, 14);
+    assert!(app.move_selection_with_history(2, 1, true), "{}", app.status); // O12 -> P14
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_none());
+    assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_some_and(|d| d.same_rule(&list_rule)));
+    app.do_undo(false);
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_some_and(|d| d.same_rule(&list_rule)));
+    assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_none());
+    app.do_undo(true);
+    assert!(dv::find(&app.wb.sheet(0).dv, 11, 14).is_none());
+    assert!(dv::find(&app.wb.sheet(0).dv, 13, 15).is_some_and(|d| d.same_rule(&list_rule)));
+}

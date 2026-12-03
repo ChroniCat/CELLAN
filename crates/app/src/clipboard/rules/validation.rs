@@ -1,5 +1,6 @@
 use super::{
-    Rect, compact, mapped_ranges, physical_runs, remaining_ranges, target_ranges, touches_cuts,
+    Rect, compact, mapped_ranges, physical_runs, remaining_ranges, repeated, target_ranges,
+    touches_cuts,
 };
 use sheetcore::{
     Sheet,
@@ -46,6 +47,158 @@ impl CopiedValidations {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub(crate) fn rotate_rows(&self, tile_h: u32, offset: u32) -> Self {
+        let offset = if tile_h <= 1 { 0 } else { offset % tile_h };
+        if offset == 0 || self.0.is_empty() {
+            return self.clone();
+        }
+        let out = self
+            .0
+            .iter()
+            .map(|entry| {
+                let mut ranges = Vec::with_capacity(entry.ranges.len());
+                for &(origin, (a, b, c, d)) in &entry.ranges {
+                    for (na, nc) in rotate_interval(a, c, tile_h, offset) {
+                        ranges.push((origin, (na, b, nc, d)));
+                    }
+                }
+                CopiedValidation {
+                    rule: entry.rule.clone(),
+                    ranges,
+                }
+            })
+            .collect();
+        Self(out)
+    }
+
+    pub(crate) fn rotate_cols(&self, tile_w: u32, offset: u32) -> Self {
+        let offset = if tile_w <= 1 { 0 } else { offset % tile_w };
+        if offset == 0 || self.0.is_empty() {
+            return self.clone();
+        }
+        let out = self
+            .0
+            .iter()
+            .map(|entry| {
+                let mut ranges = Vec::with_capacity(entry.ranges.len());
+                for &(origin, (a, b, c, d)) in &entry.ranges {
+                    for (nb, nd) in rotate_interval(b, d, tile_w, offset) {
+                        ranges.push((origin, (a, nb, c, nd)));
+                    }
+                }
+                CopiedValidation {
+                    rule: entry.rule.clone(),
+                    ranges,
+                }
+            })
+            .collect();
+        Self(out)
+    }
+
+    pub(crate) fn touches_row_intervals(
+        &self,
+        dest: &Sheet,
+        col: u32,
+        dst_w: u32,
+        intervals: &[(u32, u32)],
+    ) -> bool {
+        if intervals.is_empty() || dst_w == 0 {
+            return false;
+        }
+        if !self.is_empty() {
+            return true;
+        }
+        if dest.dv.is_empty() {
+            return false;
+        }
+        let cuts: Vec<Rect> = intervals
+            .iter()
+            .map(|&(r1, r2)| (r1, col, r2, col + dst_w - 1))
+            .collect();
+        dest.dv
+            .iter()
+            .flat_map(|rule| &rule.ranges)
+            .any(|&r| touches_cuts(r, &cuts))
+    }
+
+    pub(crate) fn paste_row_intervals(
+        &self,
+        sh: &mut Sheet,
+        col: u32,
+        tile_w: u32,
+        dst_w: u32,
+        intervals: &[(u32, u32)],
+    ) {
+        if intervals.is_empty() || tile_w == 0 || dst_w == 0 {
+            return;
+        }
+        let cuts: Vec<Rect> = intervals
+            .iter()
+            .map(|&(r1, r2)| (r1, col, r2, col + dst_w - 1))
+            .collect();
+        remove_validations(sh, &cuts);
+        for entry in &self.0 {
+            let mut incoming = Vec::new();
+            for &(origin, (_, b, _, d)) in &entry.ranges {
+                let columns = repeated(b, d, tile_w, dst_w);
+                for &(r1, r2) in intervals {
+                    for &(left, right) in &columns {
+                        let part = (r1, col + left, r2, col + right);
+                        let bounds = bounds_at(&entry.rule, origin, (part.0, part.1), &sh.name, None);
+                        push_rule(&mut incoming, &entry.rule, part, bounds);
+                    }
+                }
+            }
+            sh.dv_dirty |= !incoming.is_empty();
+            sh.dv.extend(incoming);
+        }
+    }
+
+    pub(crate) fn touches_horizontal_intervals(
+        sh: &Sheet,
+        src_col: u32,
+        dst_c1: u32,
+        dst_c2: u32,
+        intervals: &[(u32, u32)],
+    ) -> bool {
+        if intervals.is_empty() || dst_c1 > dst_c2 || sh.dv.is_empty() {
+            return false;
+        }
+        let src_cuts: Vec<Rect> = intervals
+            .iter()
+            .map(|&(r1, r2)| (r1, src_col, r2, src_col))
+            .collect();
+        let dst_cuts: Vec<Rect> = intervals
+            .iter()
+            .map(|&(r1, r2)| (r1, dst_c1, r2, dst_c2))
+            .collect();
+        sh.dv
+            .iter()
+            .flat_map(|rule| &rule.ranges)
+            .any(|&r| touches_cuts(r, &src_cuts) || touches_cuts(r, &dst_cuts))
+    }
+
+    pub(crate) fn fill_horizontal_intervals(
+        sh: &mut Sheet,
+        src_col: u32,
+        dst_c1: u32,
+        dst_c2: u32,
+        intervals: &[(u32, u32)],
+    ) {
+        if intervals.is_empty() || dst_c1 > dst_c2 {
+            return;
+        }
+        let dst_w = dst_c2 - dst_c1 + 1;
+        let captured: Vec<_> = intervals
+            .iter()
+            .map(|&(r1, r2)| (r1, r2, Self::capture(sh, (r1, src_col, r2, src_col), None, None)))
+            .collect();
+        for (r1, r2, dv) in captured {
+            let h = r2 - r1 + 1;
+            dv.paste(sh, dst_c1, (h, 1), (h, dst_w), |i| r1 + i, false, None);
+        }
     }
 
     pub(crate) fn touches(
@@ -204,6 +357,20 @@ impl CopiedValidations {
         }
         remove_validations(sh, &cuts);
     }
+}
+
+fn rotate_interval(lo: u32, hi: u32, tile: u32, offset: u32) -> Vec<(u32, u32)> {
+    if offset == 0 || tile <= 1 || (lo == 0 && hi + 1 == tile) {
+        return vec![(lo, hi)];
+    }
+    let mut out = Vec::with_capacity(2);
+    if hi >= offset {
+        out.push((lo.max(offset) - offset, hi - offset));
+    }
+    if lo < offset {
+        out.push((lo + tile - offset, hi.min(offset - 1) + tile - offset));
+    }
+    out
 }
 
 fn literal_list(kind: DvKind, formula: &str) -> bool {

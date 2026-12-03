@@ -257,9 +257,10 @@ impl SheetApp {
 
     /// WPS：拒绝录入重复项（=COUNTIF($A$1:$A$100,A1)<=1 数据验证）
     pub(crate) fn reject_duplicates(&mut self) {
-        if self.edit_blocked() {
+        if self.edit_blocked() || !self.can_paste_validations(true) {
             return;
         }
+        let room_original = self.room_paste_original(true);
         let (r1, c1, mut r2, mut c2) = self.sel_rect();
         if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
             if let Some((_, _, ur2, uc2)) = self.wb.sheet(self.sheet_idx).used_bounds() {
@@ -300,6 +301,10 @@ impl SheetApp {
             prompt_msg: String::new(),
         });
         sh.dv_dirty = true;
+        if let Some(original) = room_original {
+            self.submit_room_paste(original, false, false);
+            return;
+        }
         let after_dv = sh.dv.clone();
         self.commit_meta_tx(
             "拒绝录入重复项",
@@ -587,7 +592,7 @@ impl SheetApp {
         true
     }
 
-    /// 4 向智能填充：支持向下 / 向上 / 向右 / 向左拖拽填充，保留 `$` 引用、样式、日期及中文序列。
+    /// 4 向智能填充：支持向下 / 向上 / 向右 / 向左拖拽填充，保留 `$` 引用、样式、数据验证、日期及中文序列。
     pub(crate) fn smart_fill_to_mode(
         &mut self,
         target: u32,
@@ -595,8 +600,19 @@ impl SheetApp {
         mode: FillMode,
         record_last: bool,
     ) {
+        self.smart_fill_to_mode_impl(target, vertical, mode, record_last, None);
+    }
+
+    fn smart_fill_to_mode_impl(
+        &mut self,
+        target: u32,
+        vertical: bool,
+        mode: FillMode,
+        record_last: bool,
+        reapply: Option<(&[(u32, u32, Option<Cell>, u16)], Option<&[sheetcore::dv::DataValidation]>)>,
+    ) -> bool {
         if self.edit_blocked() {
-            return;
+            return false;
         }
         let (r1, c1, r2, c2) = self.sel_rect();
         let fill_rect = if vertical {
@@ -605,45 +621,146 @@ impl SheetApp {
             } else if target < r1 {
                 (target, c1, r1 - 1, c2)
             } else {
-                return;
+                return false;
             }
         } else if target > c2 {
             (r1, c2 + 1, r2, target)
         } else if target < c1 {
             (r1, target, r2, c1 - 1)
         } else {
-            return;
+            return false;
         };
 
         let (fr1, fc1, fr2, fc2) = fill_rect;
         if self.rect_overlaps_any_pivot(self.sheet_idx, fill_rect) {
             self.status = "不能在数据透视表区域内进行智能填充".into();
-            return;
+            return false;
         }
         if (fr2 - fr1 + 1) as u64 * (fc2 - fc1 + 1) as u64 > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
             self.status = "填充区域超过 50 万格，请缩小拖拽范围".into();
-            return;
+            return false;
         }
-        if !self.fill_source_available((r1, c1, r2, c2)) { return; }
-        let has_hidden = !self.wb.sheet(self.sheet_idx).hidden_rows.is_empty();
+        if !self.fill_source_available((r1, c1, r2, c2)) { return false; }
+        let si = self.sheet_idx;
+        let has_hidden = !self.wb.sheet(si).hidden_rows.is_empty();
         let mut keys = sheetcore::undo::rect_keys(fr1, fc1, fr2, fc2);
         if has_hidden {
-            let sh = self.wb.sheet(self.sheet_idx);
+            let sh = self.wb.sheet(si);
             keys.retain(|&(r, _)| !sh.hidden_rows.contains(&r));
         }
         if keys.is_empty() {
             self.status = "目标区域没有可填充的可见行（筛选隐藏行已保留）".into();
-            return;
+            return false;
         }
-        if !self.write_preflight(&keys, "智能填充") {
-            return;
+        let preflight_label = if reapply.is_some() { "填充选项" } else { "智能填充" };
+        if !self.write_preflight(&keys, preflight_label) {
+            return false;
         }
+
+        let dv_plan: Option<(crate::clipboard::CopiedValidations, (u32, u32), (u32, u32), Option<Vec<u32>>)> =
+            if mode != FillMode::ValuesOnly {
+                let sh = self.wb.sheet(si);
+                if vertical {
+                    let down = target > r2;
+                    let win_r1 = if down && r2 - r1 >= 1024 { r2 - 1023 } else { r1 };
+                    let win_r2 = if !down && r2 - r1 >= 1024 { r1 + 1023 } else { r2 };
+                    let src_vis = has_hidden.then(|| {
+                        (win_r1..=win_r2).filter(|r| !sh.hidden_rows.contains(r)).collect::<Vec<_>>()
+                    });
+                    let dst_vis = has_hidden.then(|| {
+                        (fr1..=fr2).filter(|r| !sh.hidden_rows.contains(r)).collect::<Vec<_>>()
+                    });
+                    let src_h = src_vis.as_ref().map_or(win_r2 - win_r1 + 1, |v| v.len() as u32);
+                    let dst_h = dst_vis.as_ref().map_or(fr2 - fr1 + 1, |v| v.len() as u32);
+                    let w = c2 - c1 + 1;
+                    if src_h > 0 && dst_h > 0 {
+                        let captured = crate::clipboard::CopiedValidations::capture(
+                            sh,
+                            (win_r1, c1, win_r2, c2),
+                            src_vis.as_deref(),
+                            None,
+                        );
+                        let offset = if down || src_h <= 1 {
+                            0
+                        } else {
+                            (src_h - (dst_h % src_h)) % src_h
+                        };
+                        Some((captured.rotate_rows(src_h, offset), (src_h, w), (dst_h, w), dst_vis))
+                    } else {
+                        None
+                    }
+                } else {
+                    let right = target > c2;
+                    let win_c1 = if right && c2 - c1 >= 1024 { c2 - 1023 } else { c1 };
+                    let win_c2 = if !right && c2 - c1 >= 1024 { c1 + 1023 } else { c2 };
+                    let vis_rows = has_hidden.then(|| {
+                        (r1..=r2).filter(|r| !sh.hidden_rows.contains(r)).collect::<Vec<_>>()
+                    });
+                    let h = vis_rows.as_ref().map_or(r2 - r1 + 1, |v| v.len() as u32);
+                    let src_w = win_c2 - win_c1 + 1;
+                    let dst_w = fc2 - fc1 + 1;
+                    if h > 0 && dst_w > 0 {
+                        let captured = crate::clipboard::CopiedValidations::capture(
+                            sh,
+                            (r1, win_c1, r2, win_c2),
+                            vis_rows.as_deref(),
+                            None,
+                        );
+                        let offset = if right || src_w <= 1 {
+                            0
+                        } else {
+                            (src_w - (dst_w % src_w)) % src_w
+                        };
+                        Some((captured.rotate_cols(src_w, offset), (h, src_w), (h, dst_w), vis_rows))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+        let restore_dv = reapply.and_then(|(_, dv)| dv);
+        let dv_restore_differs = restore_dv.is_some_and(|orig| orig != self.wb.sheet(si).dv.as_slice());
+        let carry_dv = dv_restore_differs
+            || dv_plan.as_ref().is_some_and(|(clip, tile, size, rows)| {
+                clip.touches(
+                    self.wb.sheet(si),
+                    fc1,
+                    *tile,
+                    *size,
+                    |i| rows.as_ref().map_or(fr1 + i, |v| v[i as usize]),
+                    false,
+                    None,
+                )
+            });
+        if !self.can_paste_validations(carry_dv) {
+            return false;
+        }
+        let room_original = self.room_paste_original(carry_dv);
+        let before_dv_undo = carry_dv.then(|| self.wb.sheet(si).dv.clone());
+        let before_dv_snap = record_last.then(|| std::sync::Arc::new(self.wb.sheet(si).dv.clone()));
 
         let mut formulas = sheetcore::refs::FillFormulas::default();
         let txn = self.txn_begin(&keys);
         let before_snap = if record_last {
             txn.iter().map(|d| (d.row, d.col, (!d.before.is_blank()).then(|| d.before.clone()), d.before_style)).collect()
         } else { Vec::new() };
+        if let Some((before_cells, before_dv)) = reapply {
+            for (rr, cc, cell, sid) in before_cells {
+                match cell {
+                    Some(c) => self.wb.sheet_mut(si).set(*rr, *cc, c.clone()),
+                    None => {
+                        let _ = self.wb.sheet_mut(si).remove(*rr, *cc);
+                    }
+                }
+                self.wb.sheet_mut(si).set_style(*rr, *cc, *sid);
+            }
+            if let Some(orig_dv) = before_dv {
+                let sh = self.wb.sheet_mut(si);
+                sh.dv = orig_dv.to_vec();
+                sh.dv_dirty = true;
+            }
+        }
         let mut touched_cells = Vec::with_capacity(keys.len());
 
         let mut apply_cell = |app: &mut SheetApp,
@@ -889,11 +1006,60 @@ impl SheetApp {
             }
         }
 
+        if let Some((dv_clip, tile, size, rows)) = dv_plan {
+            let sh = self.wb.sheet_mut(si);
+            dv_clip.paste(
+                sh,
+                fc1,
+                tile,
+                size,
+                |i| rows.as_ref().map_or(fr1 + i, |v| v[i as usize]),
+                false,
+                None,
+            );
+        }
+
+        if let Some(original) = room_original {
+            let submitted = self.submit_room_paste(original, false, false);
+            if submitted {
+                self.sel = (r1.min(fr1), c1.min(fc1));
+                self.sel_end = (r2.max(fr2), c2.max(fc2));
+                self.last_fill = None;
+            }
+            return submitted;
+        }
+
         // 扩选整个源+目标矩形
         self.sel = (r1.min(fr1), c1.min(fc1));
         self.sel_end = (r2.max(fr2), c2.max(fc2));
 
-        self.txn_end("智能填充", txn);
+        if let Some(old_dv) = before_dv_undo.filter(|old| *old != self.wb.sheet(si).dv) {
+            let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+            if !deltas.is_empty() {
+                self.record_revision("智能填充", &deltas);
+            }
+            let mut refs = sheetcore::undo::MoveReferences::default();
+            refs.record_pasted_dv(self.wb.sheet(si), old_dv);
+            self.undo.push_with_move_references(
+                sheetcore::undo::Action {
+                    label: "智能填充".into(),
+                    deltas,
+                    focus: (si, self.sel.0, self.sel.1),
+                    merges: None,
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    pictures: None,
+                    shapes: None,
+                    refresh_sizes: None,
+                },
+                None,
+                refs,
+            );
+            self.invalid_gen = u64::MAX;
+        } else {
+            self.txn_end("智能填充", txn);
+        }
         self.recalc_and_broadcast(&touched_cells);
         if mode != FillMode::ValuesOnly {
             self.broadcast_cell_styles(&touched_cells);
@@ -901,18 +1067,23 @@ impl SheetApp {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         if record_last {
+            let after_dv = self.wb.sheet(si).dv.clone();
+            let track_dv = before_dv_snap.as_ref().is_some_and(|b| !b.is_empty()) || !after_dv.is_empty();
             self.last_fill = Some(LastFillState {
                 src_rect: (r1, c1, r2, c2),
                 fill_rect,
                 target,
                 vertical,
                 mode,
-                sheet_idx: self.sheet_idx,
+                sheet_idx: si,
                 before: before_snap,
+                before_dv: track_dv.then(|| before_dv_snap.unwrap()),
+                expected_dv: track_dv.then(|| std::sync::Arc::new(after_dv)),
                 popup_open: false,
             });
         }
         self.status = "已填充".into();
+        true
     }
 
     /// 切换「自动填充选项」并重算结果
@@ -927,31 +1098,44 @@ impl SheetApp {
             self.last_fill = Some(lf);
             return;
         }
+        let si = self.sheet_idx;
+        if lf.expected_dv.as_ref().is_some_and(|exp| exp.as_ref() != &self.wb.sheet(si).dv) {
+            self.status = "目标数据验证已更改，请重新填充".into();
+            return;
+        }
         let restore_keys: Vec<_> = lf.before.iter().map(|&(r, c, _, _)| (r, c)).collect();
         if !self.write_preflight(&restore_keys, "填充选项") { self.last_fill = Some(lf); return; }
-        // 恢复目标格原始快照后再重填
-        for (rr, cc, cell, sid) in &lf.before {
-            match cell {
-                Some(c) => self.wb.sheet_mut(self.sheet_idx).set(*rr, *cc, c.clone()),
-                None => {
-                    let _ = self.wb.sheet_mut(self.sheet_idx).remove(*rr, *cc);
-                }
-            }
-            self.wb.sheet_mut(self.sheet_idx).set_style(*rr, *cc, *sid);
-        }
+        let prev_sel = (self.sel, self.sel_end);
         self.sel = (lf.src_rect.0, lf.src_rect.1);
         self.sel_end = (lf.src_rect.2, lf.src_rect.3);
-        self.smart_fill_to_mode(lf.target, lf.vertical, mode, false);
-        self.last_fill = Some(LastFillState {
-            src_rect: lf.src_rect,
-            fill_rect: lf.fill_rect,
-            target: lf.target,
-            vertical: lf.vertical,
+        let ok = self.smart_fill_to_mode_impl(
+            lf.target,
+            lf.vertical,
             mode,
-            sheet_idx: lf.sheet_idx,
-            before: lf.before,
-            popup_open: false,
-        });
+            false,
+            Some((&lf.before, lf.before_dv.as_deref().map(Vec::as_slice))),
+        );
+        if !ok {
+            self.sel = prev_sel.0;
+            self.sel_end = prev_sel.1;
+            self.last_fill = Some(lf);
+            return;
+        }
+        if self.net.is_none() {
+            let track_dv = lf.before_dv.is_some() || !self.wb.sheet(si).dv.is_empty();
+            self.last_fill = Some(LastFillState {
+                src_rect: lf.src_rect,
+                fill_rect: lf.fill_rect,
+                target: lf.target,
+                vertical: lf.vertical,
+                mode,
+                sheet_idx: lf.sheet_idx,
+                before: lf.before,
+                before_dv: lf.before_dv,
+                expected_dv: track_dv.then(|| std::sync::Arc::new(self.wb.sheet(si).dv.clone())),
+                popup_open: false,
+            });
+        }
     }
 
     /// 切换浮动「粘贴选项」：0=保留源格式 1=仅值 2=仅公式 3=仅格式 4=转置 5=值和数字格式 6=值和源格式 7=无边框粘贴

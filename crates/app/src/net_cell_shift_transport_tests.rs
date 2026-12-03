@@ -541,6 +541,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             reorder_tx: true,
             table_image_sync: true,
             pivot_sync: true,
+            validation_sync: true,
             sort_permutation: true,
             structural_ack: true,
             thread_changes: true,
@@ -843,6 +844,52 @@ fn room_cell_images_require_support_before_a_legacy_member_can_join_or_edit() {
     reply.send(Ok(patch)).unwrap();
     wait_event(&host, |e| {
         matches!(e, NetEvent::RoomTxCommitted { id: 8, .. })
+    });
+    host.finish_structure();
+    let (_, _, _, denied) = handshake_room_with_features(port, 2, true, true);
+    assert_eq!(denied["t"], "Denied");
+    assert!(denied["reason"].as_str().unwrap().contains("升级"));
+}
+
+#[test]
+fn room_validations_require_support_before_a_legacy_member_can_join_or_edit() {
+    use sheetcore::{
+        cell_shift_patch::ConditionalPastePatch,
+        dv::{DataValidation, DvKind},
+    };
+    let _env = crate::test_env::TestEnv::new("validation-sync-capabilities");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let (before, _) = seed(&host);
+    let mut after = before.clone();
+    after.sheet_mut(0).dv.push(DataValidation {
+        ranges: vec![(11, 14, 14, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    });
+    let patch = Arc::new(RoomTxPatch::ConditionalPaste(
+        ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap(),
+    ));
+    let (reader, writer, _, welcome) = handshake_room_with_features(port, 2, true, true);
+    assert_eq!(welcome["validation_sync"], true);
+    wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+    host.request_room_tx(17, CellShiftPhase::Forward, patch.clone())
+        .unwrap();
+    let ev = wait_event(&host, |e| matches!(e, NetEvent::StructuralRejected(_)));
+    assert!(matches!(ev, NetEvent::StructuralRejected(s) if s.contains("升级")));
+    host.finish_structure();
+    drop((reader, writer));
+    wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+    host.request_room_tx(18, CellShiftPhase::Forward, patch.clone())
+        .unwrap();
+    let NetEvent::CheckRoomTx { reply, .. } =
+        wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+    else {
+        unreachable!()
+    };
+    reply.send(Ok(patch)).unwrap();
+    wait_event(&host, |e| {
+        matches!(e, NetEvent::RoomTxCommitted { id: 18, .. })
     });
     host.finish_structure();
     let (_, _, _, denied) = handshake_room_with_features(port, 2, true, true);

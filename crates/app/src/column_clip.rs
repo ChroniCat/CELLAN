@@ -384,7 +384,7 @@ impl SheetApp {
         self.last_paste = None;
         let count = changes.len();
         if count > 0 || carry_cf || carry_dv {
-            let room_original = self.room_paste_original(carry_cf);
+            let room_original = self.room_paste_original(carry_cf || carry_dv);
             let before = (carry_cf || carry_dv).then(|| self.wb.sheet(si).clone());
             let before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,changes.iter());
             let mut value_keys = Vec::new();

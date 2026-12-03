@@ -220,6 +220,71 @@ impl SheetApp {
         let (sel_r1, sel_c1, sel_r2, sel_c2) = self.sel_rect();
         let sel_h = sel_r2 - sel_r1 + 1;
         let sel_w = sel_c2 - sel_c1 + 1;
+        // 整列/超大选区（>50 万格）「选择性粘贴 → 数据验证」：仅改规则不物化百万单元格矩阵
+        if self.ps_kind == 9
+            && use_internal
+            && self.clip_metadata_captured
+            && !self.ps_skip_blanks
+            && base_rows == 1
+            && base_cols > 0
+            && (!self.ps_transpose || base_cols == 1)
+            && sel_w % base_cols == 0
+            && (sel_h > 1 || sel_w > base_cols)
+            && u64::from(sel_h) * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
+        {
+            let vis_intervals = super::paste::visible_paste_row_intervals(self.wb.sheet(si_cur), sel_r1, sel_r2);
+            let total_vis_rows: u64 = vis_intervals.iter().map(|&(a, b)| u64::from(b - a + 1)).sum();
+            if total_vis_rows == 0 {
+                self.status = "所选区域内没有可粘贴的可见单元格".into();
+                return;
+            }
+            if self.rect_overlaps_any_pivot(si_cur, (sel_r1, sel_c1, sel_r2, sel_c2)) {
+                self.status = "不能粘贴覆盖数据透视表区域".into();
+                return;
+            }
+            let carry_dv = self.clip_dv.touches_row_intervals(
+                self.wb.sheet(si_cur),
+                sel_c1,
+                sel_w,
+                &vis_intervals,
+            );
+            if !self.can_paste_validations(carry_dv) {
+                return;
+            }
+            let room_original = self.room_paste_original(carry_dv);
+            let before_dv = self.wb.sheet(si_cur).dv.clone();
+            if carry_dv {
+                self.clip_dv.paste_row_intervals(
+                    self.wb.sheet_mut(si_cur),
+                    sel_c1,
+                    base_cols,
+                    sel_w,
+                    &vis_intervals,
+                );
+            }
+            if let Some(original) = room_original {
+                self.submit_room_paste(original, false, false);
+                return;
+            }
+            let after_dv = self.wb.sheet(si_cur).dv.clone();
+            if before_dv != after_dv {
+                self.commit_meta_tx(
+                    "选择性粘贴数据验证",
+                    (si_cur, sel_r1, sel_c1),
+                    sheetcore::undo::MetaEdit {
+                        sheet: si_cur,
+                        dv: Some((before_dv, after_dv)),
+                        ..Default::default()
+                    },
+                    sheetcore::tx::RecalcScope::None,
+                    true,
+                    Vec::new(),
+                );
+            }
+            self.last_paste = None;
+            self.status = format!("已选择性粘贴数据验证（{total_vis_rows} 行 × {sel_w} 列）");
+            return;
+        }
         let sh_ref = self.wb.sheet(si_cur);
         let sel_has_filter_hidden = !sh_ref.hidden_rows.is_empty()
             && sel_h <= sheetcore::undo::MAX_DENSE_RECT_KEYS as u32

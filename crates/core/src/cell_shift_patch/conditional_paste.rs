@@ -14,6 +14,8 @@ pub struct PasteSheet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_edit: Option<TableEdit>,
     pub rules: Option<(CfSheet, CfSheet)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validations: Option<(Vec<crate::dv::DataValidation>, Vec<crate::dv::DataValidation>)>,
     pub merges: Option<(Vec<Rect>, Vec<Rect>)>,
     pub notes: Vec<ShiftPoint<Option<Note>>>,
     pub threads: Vec<ShiftPoint<Option<ThreadedComment>>>,
@@ -275,6 +277,35 @@ impl PasteSheet {
         ranges.dedup();
         ranges
     }
+
+    pub fn changed_validation_ranges(&self) -> Vec<Rect> {
+        let mut ranges = Vec::new();
+        if let Some((before, after)) = &self.validations {
+            if before.len() + after.len() <= 256 {
+                for rule in before.iter().filter(|r| !after.contains(r)) {
+                    ranges.extend(rule.ranges.iter().copied());
+                }
+                for rule in after.iter().filter(|r| !before.contains(r)) {
+                    ranges.extend(rule.ranges.iter().copied());
+                }
+            } else {
+                for i in 0..before.len().max(after.len()) {
+                    let a = before.get(i);
+                    let b = after.get(i);
+                    if a != b {
+                        ranges.extend(
+                            a.into_iter()
+                                .chain(b)
+                                .flat_map(|v| v.ranges.iter().copied()),
+                        );
+                    }
+                }
+            }
+        }
+        ranges.sort_unstable();
+        ranges.dedup();
+        ranges
+    }
 }
 fn valid_rules(cf: &CfSheet) -> bool {
     cf.dxfs.len() <= MAX_ENTRIES
@@ -284,6 +315,22 @@ fn valid_rules(cf: &CfSheet) -> bool {
                 && b.rules
                     .iter()
                     .all(|r| r.kind.dxf_id().is_none_or(|i| i < cf.dxfs.len()))
+        })
+}
+fn valid_validations(rules: &[crate::dv::DataValidation]) -> bool {
+    let mut total_ranges = 0usize;
+    rules.len() <= MAX_ENTRIES
+        && rules.iter().all(|d| {
+            total_ranges = total_ranges.saturating_add(d.ranges.len());
+            !d.ranges.is_empty()
+                && total_ranges <= MAX_ENTRIES
+                && d.ranges.iter().all(valid_rect)
+                && d.f1.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES
+                && d.f2.len() <= crate::sync::MAX_COMPACT_TEXT_BYTES
+                && d.prompt_title.len() <= crate::sync::MAX_SHORT_TEXT
+                && d.prompt_msg.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
+                && d.error_title.len() <= crate::sync::MAX_SHORT_TEXT
+                && d.error_msg.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
         })
 }
 
@@ -379,6 +426,7 @@ impl ConditionalPastePatch {
             let notes = changes(&a.notes, &b.notes);
             let threads = changes(&a.threads, &b.threads);
             let rules = (a.cf != b.cf).then(|| (a.cf.clone(), b.cf.clone()));
+            let validations = (a.dv != b.dv).then(|| (a.dv.clone(), b.dv.clone()));
             let merges = (a.merges != b.merges).then(|| (a.merges.to_vec(), b.merges.to_vec()));
             let widths = if a.cols != b.cols {
                 (0..crate::sync::MAX_COLS)
@@ -395,6 +443,7 @@ impl ConditionalPastePatch {
                 || reference_sheets.contains(&sheet)
                 || start != cells.len()
                 || rules.is_some()
+                || validations.is_some()
                 || merges.is_some()
                 || !notes.is_empty()
                 || !threads.is_empty()
@@ -407,6 +456,7 @@ impl ConditionalPastePatch {
                     name: a.name.clone(),
                     table_edit,
                     rules,
+                    validations,
                     merges,
                     notes,
                     threads,
@@ -476,9 +526,13 @@ impl ConditionalPastePatch {
             || s.threads.iter().any(|p| (p.row, p.col) == (r, c))
             || s.widths.iter().any(|(col, ..)| *col == c)
             || s.changed_format_ranges().iter().any(covers)
+            || s.changed_validation_ranges().iter().any(covers)
     }
     pub fn uses_table_or_image(&self) -> bool {
         !self.images.is_empty() || self.sheets.iter().any(|s| s.table_edit.is_some())
+    }
+    pub fn uses_validations(&self) -> bool {
+        self.sheets.iter().any(|s| s.validations.is_some())
     }
     pub fn image_assets(&self) -> impl Iterator<Item = (&String, &crate::cell_images::CellImage)> {
         self.images.iter()
@@ -537,6 +591,9 @@ impl ConditionalPastePatch {
                     && s.rules
                         .as_ref()
                         .is_none_or(|(a, b)| valid_rules(a) && valid_rules(b))
+                    && s.validations
+                        .as_ref()
+                        .is_none_or(|(a, b)| valid_validations(a) && valid_validations(b))
                     && s.merges.as_ref().is_none_or(|(a, b)| {
                         a.len() <= MAX_ENTRIES
                             && b.len() <= MAX_ENTRIES
@@ -632,6 +689,9 @@ impl ConditionalPastePatch {
                     && s.rules
                         .as_ref()
                         .is_none_or(|(a, b)| &sh.cf == pick(a, b, !forward))
+                    && s.validations
+                        .as_ref()
+                        .is_none_or(|(a, b)| &sh.dv == pick(a, b, !forward))
                     && s.merges.as_ref().is_none_or(|(a, b)| {
                         sh.merges.as_slice() == pick(a, b, !forward).as_slice()
                     })
@@ -701,6 +761,10 @@ impl ConditionalPastePatch {
                 sh.cf_dirty = true;
                 sh.bump_display_style_revision();
             }
+            if let Some((a, b)) = &s.validations {
+                sh.dv.clone_from(pick(a, b, forward));
+                sh.dv_dirty = true;
+            }
             if let Some((a, b)) = &s.merges {
                 sh.merges = pick(a, b, forward).clone().into();
                 sh.merges_dirty = true;
@@ -738,6 +802,7 @@ impl ConditionalPastePatch {
             && self.sheets.iter().all(|s| {
                 s.table_edit.is_none()
                     && s.rules.is_none()
+                    && s.validations.is_none()
                     && s.merges.is_none()
                     && s.notes.is_empty()
                     && s.threads.is_empty()
@@ -757,6 +822,19 @@ impl ConditionalPastePatch {
             "编辑富文本"
         } else if self.cut {
             "剪切粘贴"
+        } else if self.cells.is_empty()
+            && self.sheets.iter().any(|s| s.validations.is_some())
+            && self.sheets.iter().all(|s| {
+                s.rules.is_none()
+                    && s.merges.is_none()
+                    && s.notes.is_empty()
+                    && s.threads.is_empty()
+                    && s.hyperlinks.is_empty()
+                    && s.rich.is_empty()
+                    && s.widths.is_empty()
+            })
+        {
+            "数据验证"
         } else {
             "粘贴"
         }
@@ -1065,4 +1143,49 @@ fn image_package_keeps_inactive_selector_assets_after_save_and_snapshot() {
         assert_eq!(replica.cell_images[&selected.source].alt, "PhotoB");
         assert!(!used_assets(replica).contains_key("UndoOnly"));
     }
+}
+
+#[test]
+fn validations_patch_round_trips_validates_and_reverts() {
+    use crate::dv::{DataValidation, DvKind};
+    let mut before = Workbook::new_blank();
+    let base_rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+    before.sheet_mut(0).dv.push(base_rule.clone());
+    let mut after = before.clone();
+    let pasted_rule = DataValidation {
+        ranges: vec![(12, 14, 14, 14)],
+        ..base_rule.clone()
+    };
+    after.sheet_mut(0).dv.push(pasted_rule.clone());
+
+    let generated = ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap();
+    let patch: ConditionalPastePatch =
+        serde_json::from_slice(&serde_json::to_vec(&generated).unwrap()).unwrap();
+    assert!(patch.uses_validations());
+    assert!(!patch.is_empty());
+    assert_eq!(patch.label(), "数据验证");
+    assert_eq!(patch.sheets[0].changed_validation_ranges(), [(12, 14, 14, 14)]);
+    assert!(patch.affects_metadata(0, 13, 14));
+    assert!(!patch.affects_metadata(0, 11, 14));
+
+    let mut invalid = patch.clone();
+    invalid.sheets[0].validations.as_mut().unwrap().1[1].ranges.clear();
+    assert!(!invalid.wire_valid());
+
+    let mut concurrent = before.clone();
+    concurrent.sheet_mut(0).dv[0].f1 = r#""已修改""#.into();
+    assert!(!patch.apply(&mut concurrent, true));
+
+    let mut replica = before.clone();
+    assert!(patch.apply(&mut replica, true));
+    assert_eq!(replica.sheet(0).dv, [base_rule.clone(), pasted_rule.clone()]);
+    assert!(patch.apply(&mut replica, false));
+    assert_eq!(replica.sheet(0).dv, [base_rule.clone()]);
+    assert!(patch.apply(&mut replica, true));
+    assert_eq!(replica.sheet(0).dv, [base_rule, pasted_rule]);
 }

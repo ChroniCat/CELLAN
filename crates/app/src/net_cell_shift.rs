@@ -88,6 +88,7 @@ pub(super) struct ShiftJournal {
     used_conditional_paste: bool,
     used_reorder_tx: bool,
     used_table_image_sync: bool,
+    used_validation_sync: bool,
     used_full_overlay_tx: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
@@ -239,6 +240,7 @@ impl CellShiftHost {
         conditional_paste: bool,
         reorder_tx: bool,
         table_image_sync: bool,
+        validation_sync: bool,
     ) -> Result<(), String> {
         let roster = lock_unpoison(&self.roster);
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
@@ -253,6 +255,9 @@ impl CellShiftHost {
         }
         if table_image_sync && roster.peers.iter().any(|(site, (id, ..))| roster.table_image_sync_members.get(site) != Some(id)) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
+        }
+        if validation_sync && roster.peers.iter().any(|(site, (id, ..))| roster.validation_sync_members.get(site) != Some(id)) {
+            return Err("房间中有旧版本客户端，请所有成员升级后再同步数据验证".into());
         }
         if reorder_tx && roster.peers.iter().any(|(site, (id, ..))| roster.reorder_tx_members.get(site) != Some(id)) {
             return Err("房间中有旧版本客户端，请升级后再执行共享数据重排".into());
@@ -664,6 +669,7 @@ impl CellShiftHost {
                 matches!(*patch, RoomTxPatch::ConditionalPaste(_)),
                 patch.needs_record_move_sync(),
                 patch.needs_table_image_sync(),
+                patch.needs_validation_sync(),
             )?;
             self.check_room_tx_locks(site, phase, &patch)?;
             let journal = lock_unpoison(&self.transactions);
@@ -705,6 +711,7 @@ impl CellShiftHost {
             matches!(*canonical, RoomTxPatch::ConditionalPaste(_)),
             canonical.needs_record_move_sync(),
             canonical.needs_table_image_sync(),
+            canonical.needs_validation_sync(),
         )?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -822,6 +829,7 @@ impl CellShiftHost {
         journal.seq = seq;
         journal.used_room_tx = true;
         journal.used_table_image_sync |= canonical.needs_table_image_sync();
+        journal.used_validation_sync |= canonical.needs_validation_sync();
         journal.used_reorder_tx |= canonical.needs_record_move_sync();
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         if canonical_requires_full_overlay {
@@ -1410,6 +1418,7 @@ impl CellShiftHost {
         conditional_paste: bool,
         reorder_tx: bool,
         table_image_sync: bool,
+        validation_sync: bool,
         overlay_unicode_labels: bool,
     ) -> Result<(MutexGuard<'a, ()>, ShiftIntro), String> {
         // Older clients send remove-duplicates as unlabelled individual edits.
@@ -1422,6 +1431,9 @@ impl CellShiftHost {
                 let j = lock_unpoison(&self.transactions);
                 if j.used_table_image_sync && !table_image_sync {
                     return Err("房间已使用表格或单元格图片同步，请升级客户端后加入".into());
+                }
+                if j.used_validation_sync && !validation_sync {
+                    return Err("房间已使用数据验证同步，请升级客户端后加入".into());
                 }
                 if j.used_reorder_tx && !(conditional_paste && full_tx_overlay_capable && room_tx_capable && capable) {
                     return Err("该房间已执行共享数据重排，请升级客户端后加入".into());
@@ -1693,6 +1705,9 @@ impl Net {
         }
         if patch.needs_table_image_sync() && !self.table_image_sync_cap.load(Ordering::Acquire) {
             return Err("协作宿主版本较旧，请升级后再同步表格和单元格图片".into());
+        }
+        if patch.needs_validation_sync() && !self.supports_validation_sync() {
+            return Err("协作宿主版本较旧，请升级后再同步数据验证".into());
         }
         fingerprint_room_tx(&patch)?;
         if self.pending_structure.swap(true, Ordering::AcqRel) {

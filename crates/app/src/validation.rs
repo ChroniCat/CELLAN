@@ -250,13 +250,10 @@ pub(crate) fn subtract_rect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) ->
 impl SheetApp {
     pub(super) fn replace_validation_rule(&mut self, rect: (u32, u32, u32, u32),
                                           rule: Option<dv::DataValidation>) -> bool {
-        if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
-            self.status = "工作表受保护，无法更改数据验证".into();
+        if !self.can_paste_validations(true) {
             return false;
         }
-        if self.block_unsynced_guest_edit("数据验证") {
-            return false;
-        }
+        let room_original = self.room_paste_original(true);
         let si = self.sheet_idx;
         let before_dv = self.wb.sheet(si).dv.clone();
         let sheet = self.wb.sheet_mut(si);
@@ -284,6 +281,9 @@ impl SheetApp {
             "清除数据验证"
         };
         sheet.dv_dirty = true;
+        if let Some(original) = room_original {
+            return self.submit_room_paste(original, false, false);
+        }
         let after_dv = sheet.dv.clone();
         self.commit_meta_tx(
             label,
@@ -304,13 +304,10 @@ impl SheetApp {
         if rects.is_empty() {
             return false;
         }
-        if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
-            self.status = "工作表受保护，无法更改数据验证".into();
+        if !self.can_paste_validations(true) {
             return false;
         }
-        if self.block_unsynced_guest_edit("清除数据验证") {
-            return false;
-        }
+        let room_original = self.room_paste_original(true);
         let si = self.sheet_idx;
         let before_dv = self.wb.sheet(si).dv.clone();
         let sheet = self.wb.sheet_mut(si);
@@ -335,6 +332,9 @@ impl SheetApp {
         }
         sheet.dv.retain(|d| !d.ranges.is_empty());
         sheet.dv_dirty = true;
+        if let Some(original) = room_original {
+            return self.submit_room_paste(original, false, false);
+        }
         let after_dv = sheet.dv.clone();
         let focus = (si, self.sel.0, self.sel.1);
         self.commit_meta_tx(

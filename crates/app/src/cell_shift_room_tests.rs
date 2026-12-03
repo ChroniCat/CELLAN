@@ -4016,3 +4016,81 @@ fn room_image_redo_after_local_undo_sends_only_on_explicit_redo() {
     assert!(host.apply_undo(true),"{}",host.status);
     until(&mut host,&mut guest,|h,g|h.wb.cell_image_catalog.len()==1 && h.wb.cell_images==g.wb.cell_images);
 }
+
+#[test]
+fn room_data_validation_set_copy_paste_whole_column_fill_move_and_undo_converge() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::dv::{self, DataValidation, DvKind};
+    let env = crate::test_env::TestEnv::new("room-dv-sync");
+    let ctx = eframe::egui::Context::default();
+    let (mut host, mut guest) = sort_apps(&env);
+    let rule = DataValidation {
+        ranges: vec![(11, 14, 11, 14)],
+        kind: DvKind::List,
+        f1: r#""普通常规,普通常规1""#.into(),
+        ..Default::default()
+    };
+
+    // 1) Host sets DV on O12 -> converges on both Host and Guest.
+    host.sel = (11, 14);
+    host.sel_end = (11, 14);
+    assert!(host.replace_validation_rule((11, 14, 11, 14), Some(rule.clone())), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 11, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 2) Host copies O12 and pastes to O13:O15 -> converges on Guest.
+    host.clip_copy(false, &ctx);
+    host.sel = (12, 14);
+    host.sel_end = (14, 14);
+    host.clip_paste(false, host.clip_stamp.clone());
+    until(&mut host, &mut guest, |h, g| {
+        (12..=14).all(|r| dv::find(&h.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&rule)))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 3) Guest copies O15 and fills down via drag fill handle to O17 -> converges on Host, plus Undo/Redo.
+    guest.sel = (14, 14);
+    guest.sel_end = (14, 14);
+    guest.smart_fill_to_mode(16, true, FillMode::CopyCells, false);
+    until(&mut host, &mut guest, |h, g| {
+        (15..=16).all(|r| dv::find(&h.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&rule)))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 16, 14).is_none() && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 16, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 4) Host pastes blank O12 dropdown to O18:O1048576 (Ctrl+Shift+Down > 500k rows) in a collab room!
+    host.sel = (11, 14);
+    host.sel_end = (11, 14);
+    host.clip_copy(false, &ctx);
+    host.sel = (17, 14);
+    host.sel_end = (1_048_575, 14);
+    host.clip_paste(false, host.clip_stamp.clone());
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 1_048_575, 14).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+
+    // 5) Host drag-moves O12 to P12 -> converges on Guest and Late joiner.
+    host.sel = (11, 14);
+    host.sel_end = (11, 14);
+    assert!(host.move_selection_with_history(0, 1, true), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        dv::find(&h.wb.sheet(0).dv, 11, 14).is_none()
+            && dv::find(&h.wb.sheet(0).dv, 11, 15).is_some_and(|d| d.same_rule(&rule))
+            && h.wb.sheet(0).dv == g.wb.sheet(0).dv
+    });
+    let mut late = late_join(&env, &guest, |_| {});
+    until(&mut host, &mut late, |h, l| {
+        l.joined_doc && !l.in_snapshot && l.wb.sheet(0).dv == h.wb.sheet(0).dv
+    });
+}
