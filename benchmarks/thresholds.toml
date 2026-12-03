@@ -4,3 +4,5 @@ warning_pct = 10
 severe_pct = 20
 floor_ms = 1.0
 floor_mib = 2.0
+# Do not rate a metric when the spread exceeds this share of the median and twice the floor.
+spread_pct = 25

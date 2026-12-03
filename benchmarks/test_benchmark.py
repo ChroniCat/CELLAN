@@ -18,7 +18,7 @@ def fixture():
                 mode="Quick", repeats=3, warmups=1, baseline=None, warnings=[], metrics=[],
                 environment=dict(os="Windows", cpu="CPU", logical_cpus=8, rustc="rustc",
                                  backend="glow", profile="bench"), cases=["example"],
-                rounds=[{"example": {"time_ms": t}} for t in (10, 12, 200)])
+                rounds=[{"example": {"time_ms": t}} for t in (11, 12, 13)])
 
 
 CASE = Job("perf_wave_bench", [], {"example": ("<script>alert(1)</script>", "time_ms")})
@@ -118,7 +118,15 @@ class ComparisonTests(unittest.TestCase):
         html = render(result)
         self.assertNotIn("<script>alert(1)", html)
         self.assertIn("&lt;script&gt;", html)
-        self.assertIn("10 · 12 · 200", html)
+        self.assertIn("11 · 12 · 13", html)
+
+    def test_repository_baseline_covers_all_tiers(self):
+        reference = baseline("Reference", None, {})
+        self.assertFalse(reference["dirty"])
+        self.assertGreaterEqual(reference["repeats"], 3)
+        expected = {f"{key}.{field}" for job in jobs("Full")
+                    for key, (_, fields) in job.cases.items() for field in fields.split()}
+        self.assertEqual(reference["values"].keys(), expected)
 
     def test_previous_and_compatible_references(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,6 +159,18 @@ class ComparisonTests(unittest.TestCase):
             summarize(current, [CASE], ref)
             self.assertEqual(current["metrics"][0]["status"], "incomparable")
             self.assertIsNone(current["metrics"][0]["change_pct"])
+
+    def test_noisy_measurements_do_not_trigger_a_regression(self):
+        old = fixture()
+        old["rounds"][-1]["example"]["time_ms"] = 200
+        summarize(old, [CASE], None)
+        self.assertEqual(old["metrics"][0]["median"], 12)
+        self.assertEqual(old["metrics"][0]["status"], "noisy")
+        ref = compact(old)
+        self.assertEqual(ref["noisy"], ["example.time_ms"])
+        current = fixture()
+        summarize(current, [CASE], ref)
+        self.assertEqual(current["metrics"][0]["status"], "noisy")
 
     def test_smoke_samples_are_never_rated(self):
         result = fixture()

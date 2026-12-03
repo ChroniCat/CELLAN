@@ -11,6 +11,7 @@ _STATUS = {
     "notice": ("轻微退化", "slower"),
     "improved": ("改善", "improved"),
     "stable": ("稳定", "stable"),
+    "noisy": ("需复测", "unrated"),
     "incomparable": ("不可比", "unrated"),
     "new": ("无基线", "unrated"),
 }

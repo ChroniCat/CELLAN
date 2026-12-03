@@ -32,10 +32,17 @@ def classify(value, base, unit):
     return status, pct
 
 
+def noisy(metric):
+    samples = metric["samples"]
+    floor = LIMITS["floor_ms" if metric["unit"] == "ms" else "floor_mib"]
+    return (max(samples) - min(samples) > max(2 * floor, metric["median"] * LIMITS["spread_pct"] / 100))
+
+
 def compact(result):
     ref = {k: result[k] for k in ("schema", "version", "commit", "dirty", "started", "mode",
                                    "environment", "warmups", "repeats")}
     ref["values"] = {f"{m['scenario']}.{m['metric']}": m["median"] for m in result["metrics"]}
+    ref["noisy"] = [f"{m['scenario']}.{m['metric']}" for m in result["metrics"] if noisy(m)]
     return ref
 
 
@@ -53,6 +60,8 @@ def validate(ref, path):
     values = ref.get("values")
     if (not isinstance(values, dict) or not values
             or not all(valid_number(v) and (v > 0 or not k.endswith("_mb")) for k, v in values.items())
+            or not isinstance(ref.get("noisy", []), list)
+            or not all(isinstance(k, str) and k in values for k in ref.get("noisy", []))
             or not isinstance(ref.get("environment"), dict)):
         raise ValueError(f"Invalid baseline in {path}")
     return ref
@@ -76,10 +85,11 @@ def baseline(choice, history, current):
         try:
             run = json.loads(path.read_text(encoding="utf-8"))
             ref = validate(run, path)
-        except (ValueError, OSError, KeyError, TypeError, OverflowError):
+        except (ValueError, OSError, KeyError, TypeError, OverflowError, AttributeError):
             current["warnings"].append(f"已跳过无效的历史结果 {path.parent.name}。")
             continue
-        if run.get("cases") != current["cases"] or ref["environment"] != current["environment"]:
+        if (run.get("cases") != current["cases"] or ref["environment"] != current["environment"]
+                or ref["warmups"] != current["warmups"] or ref["repeats"] != current["repeats"]):
             continue
         if key == "previous":
             return ref
@@ -109,18 +119,26 @@ def summarize(result, selected, ref):
     if result["repeats"] < 3:
         incompatible = True
         warnings.append("采样不足三轮，仅适合检查运行流程。")
+    noisy_reference = set(ref.get("noisy", ())) if ref else set()
+    noisy_count = 0
     for job in selected:
         for key, (label, fields) in job.cases.items():
             for field in fields.split():
                 samples = [r[key][field] for r in result["rounds"]]
                 median = statistics.median(samples)
                 unit = "MiB" if field.endswith("_mb") else "ms"
-                base = values.get(f"{key}.{field}")
+                name = f"{key}.{field}"
+                base = values.get(name)
+                metric = dict(scenario=key, label=label, metric=field, unit=unit,
+                              samples=samples, median=median, reference=base)
                 status, pct = classify(median, base, unit)
-                if incompatible and base is not None:
+                if noisy(metric) or name in noisy_reference:
+                    noisy_count += 1
+                    status, pct = "noisy", None
+                elif incompatible and base is not None:
                     status, pct = "incomparable", None
-                result["metrics"].append(dict(scenario=key, label=label, metric=field, unit=unit,
-                                              samples=samples, median=median, reference=base,
-                                              status=status, change_pct=pct))
+                result["metrics"].append(dict(metric, status=status, change_pct=pct))
+    if noisy_count:
+        warnings.append(f"{noisy_count} 项指标在本次或基线采样中波动较大，标为需复测，未参与评级。")
     if ref and not any(m["reference"] is not None for m in result["metrics"]):
         warnings.append("本次场景与基线没有共同指标。")
