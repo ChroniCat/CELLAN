@@ -1437,7 +1437,12 @@ impl SheetApp {
         );
         let previous = pivots_before.iter().find(|p| p.id == pivot_id);
         let old_name = previous.map_or(name.as_str(), |p| p.name.as_str());
-        let linked_charts = self.update_pivot_charts(pidx, old_name, target_sheet, record_undo);
+        let linked_charts = self.update_pivot_charts(
+            pidx,
+            old_name,
+            target_sheet,
+            record_undo || self.net.is_some() || self.room_lost,
+        );
 
         let deltas = build_rect_deltas(
             target_sheet,
@@ -1539,7 +1544,7 @@ impl SheetApp {
         true
     }
 
-    fn update_pivot_charts(&mut self, pidx: usize, old_name: &str, old_sheet: usize, record_undo: bool) -> Vec<sheetcore::undo::PivotChartData> {
+    fn update_pivot_charts(&mut self, pidx: usize, old_name: &str, old_sheet: usize, collect_links: bool) -> Vec<sheetcore::undo::PivotChartData> {
         let target_sheet = self.wb.pivots[pidx].target_sheet;
         let report_sheet = self.wb.sheets[target_sheet].name.clone();
         let name = self.wb.pivots[pidx].name.clone();
@@ -1597,7 +1602,7 @@ impl SheetApp {
                 std::mem::replace(&mut ch.series, series),
                 std::mem::replace(&mut ch.pivot_source, new_link),
             );
-            if record_undo {
+            if collect_links {
                 linked_charts.push(sheetcore::undo::PivotChartData {
                     sheet_id: target.identity,
                     chart_id: ch.uid.raw(),

@@ -9,6 +9,7 @@ use sheetcore::pivot_multi::{AxisField, FilterField, ShowAs, ValueField};
 use sheetcore::pivot_sync::pivots_digest;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn cell_text(s: &str) -> Cell {
@@ -426,7 +427,7 @@ fn pivot_collab_multi_user_three_peers_full_matrix_and_undo_redo() {
     });
     assert_peers_converged(&host, &guest_b, "after guest A list formulas");
 
-    // 5) Host shows report filter pages (multiple new sheets) -> all 3 peers converge!
+    // 5) Host shows report filter pages (multiple new sheets) -> Undo -> Redo -> all 3 peers converge!
     let sheets_before_fp = host.wb.sheets.len();
     let pages = host.show_pivot_filter_pages(pid_host, 1).unwrap();
     assert!(pages >= 2);
@@ -441,7 +442,40 @@ fn pivot_collab_multi_user_three_peers_full_matrix_and_undo_redo() {
     });
     assert_peers_converged(&host, &guest_a, "after host filter pages");
 
-    // 6) Guest A moves Pivot 1 on existing sheet (`J1`), clears filters, deletes Pivot 2 -> Undo -> Redo!
+    // Host Undo of Filter Pages while current (removes multiple newly inserted sheets!) -> ALL 3 peers converge!
+    assert!(
+        host.apply_undo(false),
+        "host undo of filter pages must succeed while current"
+    );
+    assert_eq!(host.wb.sheets.len(), sheets_before_fp);
+    let host_undo_sheets = sheet_names(&host);
+    let host_undo_digest = pivots_digest(&host.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        sheet_names(apps[1]) == host_undo_sheets
+            && sheet_names(apps[2]) == host_undo_sheets
+            && pivots_digest(&apps[1].wb) == host_undo_digest
+            && pivots_digest(&apps[2].wb) == host_undo_digest
+    });
+    assert_peers_converged(&host, &guest_a, "after host undo filter pages");
+    assert_peers_converged(&host, &guest_b, "after host undo filter pages (B)");
+
+    // Host Redo of Filter Pages -> ALL 3 peers converge!
+    assert!(
+        host.apply_undo(true),
+        "host redo of filter pages must succeed while current"
+    );
+    assert_eq!(host.wb.sheets.len(), sheets_before_fp + pages);
+    let host_redo_sheets = sheet_names(&host);
+    let host_redo_digest = pivots_digest(&host.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        sheet_names(apps[1]) == host_redo_sheets
+            && sheet_names(apps[2]) == host_redo_sheets
+            && pivots_digest(&apps[1].wb) == host_redo_digest
+            && pivots_digest(&apps[2].wb) == host_redo_digest
+    });
+    assert_peers_converged(&host, &guest_a, "after host redo filter pages");
+
+    // 6) Guest A moves Pivot 1 on existing sheet (`J1`), deletes Pivot 2 -> Undo -> Redo!
     let idx_p1 = guest_a
         .wb
         .pivots
@@ -497,19 +531,22 @@ fn pivot_collab_multi_user_three_peers_full_matrix_and_undo_redo() {
     assert!(!host.wb.pivots.iter().any(|p| p.id == pid_guest_new));
     assert_peers_converged(&host, &guest_b, "after guest A redo delete pivot");
 
-    // Host Undo of Filter Pages (removes multiple newly inserted sheets!) -> ALL 3 peers converge!
-    let sheets_before_host_undo = host.wb.sheets.len();
+    // 7) Host's Filter Pages undo is now STALE after Guest A moved Pivot 1 & deleted Pivot 2:
+    //    `apply_undo(false)` must refuse cleanly without clobbering peers or resurrecting Pivot 2!
+    let sheets_before_stale = sheet_names(&host);
+    let digest_before_stale = pivots_digest(&host.wb);
     assert!(
-        host.apply_undo(false),
-        "host undo of filter pages must succeed"
+        !host.apply_undo(false),
+        "stale multi-peer host pivot undo must be refused rather than clobbering guest edits"
     );
-    assert_eq!(host.wb.sheets.len(), sheets_before_host_undo - pages);
-    let host_undo_sheets = sheet_names(&host);
-    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
-        sheet_names(apps[1]) == host_undo_sheets && sheet_names(apps[2]) == host_undo_sheets
-    });
-    assert_peers_converged(&host, &guest_a, "after host undo filter pages");
-    assert_peers_converged(&host, &guest_b, "after host undo filter pages (B)");
+    assert_eq!(sheet_names(&host), sheets_before_stale);
+    assert_eq!(pivots_digest(&host.wb), digest_before_stale);
+    assert!(
+        !host.wb.pivots.iter().any(|p| p.id == pid_guest_new),
+        "refused stale undo must never resurrect deleted Pivot 2"
+    );
+    assert_peers_converged(&host, &guest_a, "after refused stale host undo");
+    assert_peers_converged(&host, &guest_b, "after refused stale host undo (B)");
 
     guest_a.leave_session();
     guest_b.leave_session();
@@ -972,4 +1009,578 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
 
     guest.leave_session();
     let _ = server.join();
+}
+
+#[test]
+fn pivot_collab_stale_multi_peer_undo_refused_without_clobbering_peer_pivots() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-stale-undo-refused");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot && sheet_names(apps[1]) == sheet_names(apps[0])
+    });
+
+    // Host creates Pivot 1 on existing sheet; converges to Guest.
+    let pid_host = create_pivot_via_wizard(&mut host, false, "E1");
+    let d1 = pivots_digest(&host.wb);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        pivots_digest(&apps[1].wb) == d1
+    });
+
+    // Guest creates Pivot 2 on a new sheet; converges to Host.
+    let pid_guest = create_pivot_via_wizard(&mut guest, true, "");
+    let d2 = pivots_digest(&guest.wb);
+    let s2 = sheet_names(&guest);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && pivots_digest(&apps[0].wb) == d2
+            && sheet_names(apps[0]) == s2
+    });
+
+    // Host's top undo entry is stale (captured before Guest's Pivot 2 + new sheet).
+    // Calling `host.apply_undo(false)` must refuse cleanly and preserve BOTH pivots & sheets.
+    assert!(
+        !host.apply_undo(false),
+        "stale host pivot undo must be refused"
+    );
+    assert_eq!(pivots_digest(&host.wb), d2);
+    assert_eq!(sheet_names(&host), s2);
+    assert!(host.wb.pivots.iter().any(|p| p.id == pid_host));
+    assert!(host.wb.pivots.iter().any(|p| p.id == pid_guest));
+    assert!(
+        host.undo.next_is_pivot(false),
+        "refused stale undo must leave undo stack intact"
+    );
+
+    // Guest deletes Pivot 2, undoes delete (putting Delete Pivot 2 on Guest's redo stack),
+    // then Host modifies Pivot 1 -> Guest's stale redo must also be refused cleanly!
+    guest.delete_pivot_by_id(pid_guest);
+    let d3 = pivots_digest(&guest.wb);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty() && pivots_digest(&apps[0].wb) == d3
+    });
+    assert!(guest.apply_undo(false), "fresh guest undo must succeed");
+    let d4 = pivots_digest(&guest.wb);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty() && pivots_digest(&apps[0].wb) == d4
+    });
+
+    let hidx = host.wb.pivots.iter().position(|p| p.id == pid_host).unwrap();
+    host.wb.pivots[hidx].options.banded_rows = !host.wb.pivots[hidx].options.banded_rows;
+    assert!(host.recompute_pivot_by_id_checked(pid_host, "切换斑马纹", true));
+    let d5 = pivots_digest(&host.wb);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        pivots_digest(&apps[1].wb) == d5
+    });
+
+    assert!(
+        !guest.apply_undo(true),
+        "stale guest pivot redo must be refused after peer mutated another pivot"
+    );
+    assert_eq!(pivots_digest(&guest.wb), d5);
+    assert!(guest.wb.pivots.iter().any(|p| p.id == pid_guest));
+    assert_peers_converged(&host, &guest, "after refused stale redo");
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_removed_pivot_sheet_structural_tombstones_allow_late_join() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-struct-tombstone-late-join");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+
+    // 1) Host creates a pivot on a NEW sheet (inserted at index 0 or 1).
+    let pid = create_pivot_via_wizard(&mut host, true, "");
+    assert_eq!(host.wb.sheets.len(), 2);
+    let pivot_sheet = host
+        .wb
+        .pivots
+        .iter()
+        .find(|p| p.id == pid)
+        .unwrap()
+        .target_sheet;
+
+    // 2) Execute a structural `InsertRows` on the newly created pivot sheet so host's
+    //    `structs` log contains an entry referencing `pivot_sheet`.
+    host.sheet_idx = pivot_sheet;
+    host.sel = (0, 0);
+    host.sel_end = (0, 0);
+    host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    assert_eq!(host.net.as_ref().unwrap().structure_seen(), 1);
+
+    // 3) Undo the structural op on local workbook? No — undo the NEW-SHEET pivot creation
+    //    directly by creating a second new-sheet pivot, running `InsertRows` on that sheet,
+    //    wait: `structural` pushed a structural undo entry above the pivot undo!
+    //    Instead, remove that pivot sheet cleanly via a committed host `PivotSyncPatch`
+    //    (exact same path as undoing a new-sheet pivot when another peer ran `InsertRows` on it!),
+    //    which tombstones the `structs` entry to `usize::MAX`.
+    let removed_sheet_idx = pivot_sheet;
+    host.wb.sheets.remove(removed_sheet_idx);
+    host.wb.pivots.retain(|p| p.target_sheet != removed_sheet_idx);
+    for p in &mut host.wb.pivots {
+        if p.target_sheet > removed_sheet_idx {
+            p.target_sheet -= 1;
+        }
+    }
+    host.sheet_idx = 0;
+    let remove_patch = sheetcore::pivot_sync::PivotSyncPatch {
+        label: "移除透视工作表".into(),
+        removed_sheets: vec![removed_sheet_idx],
+        pivots: host
+            .wb
+            .pivots
+            .iter()
+            .map(|p| sheetcore::pivot_sync::PortablePivotModel::from_model(p, &host.wb))
+            .collect(),
+        ..Default::default()
+    };
+    host.broadcast_pivot_sync(remove_patch, vec!["Data".into(), "透视表1".into()], true);
+    assert_eq!(host.wb.sheets.len(), 1);
+    let host_srev = host.net.as_ref().unwrap().structure_seen();
+    assert_eq!(host_srev, 1);
+
+    // 4) Late joiner joins AFTER host `structs` contains a `usize::MAX` tombstone!
+    //    Must NOT fail `Msg::wire_valid()` or disconnect, and `structure_seen` must match host!
+    let mut late = join_room_guest(Workbook::new_blank(), 2, "Late", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut late], |apps| {
+        apps[1].joined_doc
+            && !apps[1].in_snapshot
+            && apps[1].net.as_ref().is_some_and(|n| n.structure_seen() == host_srev)
+    });
+    assert_eq!(sheet_names(&late), sheet_names(&host));
+
+    // 5) Late joiner creates a new-sheet pivot right away -> passes host `revision == structs.len()`!
+    let pid2 = create_pivot_via_wizard(&mut late, true, "");
+    let d2 = pivots_digest(&late.wb);
+    let s2 = sheet_names(&late);
+    poll_all(&mut [&mut host, &mut late], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && pivots_digest(&apps[0].wb) == d2
+            && sheet_names(apps[0]) == s2
+    });
+    assert!(host.wb.pivots.iter().any(|p| p.id == pid2));
+    assert_peers_converged(&host, &late, "after late joiner pivot post-tombstone");
+
+    late.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_disk_backed_guest_sheet_shrink_on_resync_clamps_sheet_idx() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-disk-guest-sheet-clamp");
+    let xlsx_path = env.path("shared_sales.xlsx");
+    let mut initial = make_sales_workbook();
+    sheetcore::xlsx::save(&xlsx_path, &initial).expect("save fixture xlsx");
+    initial.path = Some(xlsx_path.clone());
+    initial.dirty = false;
+
+    let (mut host, addr) = start_room_host(initial.clone(), 1, "Host", "pw");
+    let mut guest_wb = sheetcore::xlsx::load(&xlsx_path).expect("load fixture xlsx");
+    guest_wb.path = Some(xlsx_path.clone());
+    guest_wb.dirty = false;
+    let mut guest = join_room_guest(guest_wb, 2, "Guest", &addr, "pw", "shared_sales.xlsx");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot && apps[1].wb.path.is_some()
+    });
+
+    // Advance host's pivot state WITHOUT letting guest poll yet so guest's optimistic
+    // new-sheet pivot creation fails host's `base_pivots_digest` CAS and triggers full resync!
+    let _host_pid = create_pivot_via_wizard(&mut host, false, "E1");
+    let host_digest = pivots_digest(&host.wb);
+    assert_eq!(host.wb.sheets.len(), 1);
+
+    // Disk-backed guest optimistically creates a pivot on a NEW sheet (moving `guest.sheet_idx` to 1).
+    let _guest_pid = create_pivot_via_wizard(&mut guest, true, "");
+    assert_eq!(guest.wb.sheets.len(), 2);
+    guest.sheet_idx = 1;
+    assert_eq!(guest.sheet_idx, 1);
+
+    // Poll until guest's request is rejected and resync shrinks `guest.wb.sheets` back to 1!
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        !apps[1].in_snapshot
+            && apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && apps[1].wb.sheets.len() == 1
+            && pivots_digest(&apps[1].wb) == host_digest
+    });
+    assert_eq!(
+        guest.sheet_idx, 0,
+        "disk-backed guest must clamp sheet_idx cleanly when resync shrinks wb.sheets"
+    );
+    // Must never panic when indexing active sheet after shrink!
+    assert_eq!(guest.wb.sheet(guest.sheet_idx).name, "Data");
+    assert_peers_converged(&host, &guest, "after disk-backed guest sheet shrink resync");
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_delta_reconnect_rehydrates_pivots_and_avoids_spurious_autorefresh() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-delta-reconnect-rehydrate");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let pid = create_pivot_via_wizard(&mut host, false, "E1");
+    let idx = host.wb.pivots.iter().position(|p| p.id == pid).unwrap();
+    host.wb.pivots[idx].options.auto_refresh = true;
+    assert!(host.recompute_pivot_by_id_checked(pid, "启用自动刷新", true));
+
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc
+            && !apps[1].in_snapshot
+            && pivots_digest(&apps[1].wb) == pivots_digest(&apps[0].wb)
+    });
+
+    // Drop guest TCP socket so guest temporarily disconnects while host updates source + auto-refreshes.
+    guest.net.as_ref().unwrap().disconnect_socket_for_test();
+    poll_all(&mut [&mut host, &mut guest], |apps| apps[1].room_lost);
+
+    // While guest is offline, host edits source amount C2: 100 -> 500 and runs auto-refresh.
+    host.wb.sheet_mut(0).set(1, 2, cell_num(500.0));
+    host.broadcast_cells(&[(0, 1, 2)]);
+    host.tick_pivot_auto_refresh();
+    let r = host.wb.pivots[0].rect;
+    assert_eq!(host.wb.sheet(0).value(r.2, r.3 - 1), Value::Number(900.0));
+    let expected_digest = pivots_digest(&host.wb);
+
+    // Wait for guest's automatic delta reconnect to finish!
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        !apps[1].room_lost
+            && !apps[1].in_snapshot
+            && apps[1].joined_doc
+            && pivots_digest(&apps[1].wb) == expected_digest
+            && apps[1].wb.sheet(0).value(r.2, r.3 - 1) == Value::Number(900.0)
+    });
+
+    // Pivot metadata must be rehydrated against the post-delta cells (non-empty buttons/row_kinds),
+    // and `tick_pivot_auto_refresh()` must NOT emit a spurious ping-pong `PivotSyncRequest`!
+    assert!(
+        !guest.wb.pivots[0].last_meta.row_kinds.is_empty(),
+        "delta reconnect must rehydrate pivot metadata after delta cells arrive"
+    );
+    guest.tick_pivot_auto_refresh();
+    assert!(
+        guest.shift_intro.pending_pivot_sync.is_empty(),
+        "delta reconnect must sync last_source_rev after delta_keys to avoid spurious auto-refresh"
+    );
+    assert_peers_converged(&host, &guest, "after delta reconnect rehydration");
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_double_disconnect_preserves_inflight_outbox_replay_chain() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-double-disconnect-outbox");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot && sheet_names(apps[1]) == sheet_names(apps[0])
+    });
+
+    // Disconnect #1: guest performs 2 sequential offline pivot mutations (new sheet + option update).
+    guest.room_lost = true;
+    let pid = create_pivot_via_wizard(&mut guest, true, "");
+    let idx = guest.wb.pivots.iter().position(|p| p.id == pid).unwrap();
+    guest.wb.pivots[idx].options.banded_rows = !guest.wb.pivots[idx].options.banded_rows;
+    assert!(guest.recompute_pivot_by_id_checked(pid, "离线切换斑马纹", true));
+    let expected_sheets = sheet_names(&guest);
+    let expected_digest = pivots_digest(&guest.wb);
+    assert!(
+        guest.rejoin_pivot_outbox.len() >= 2,
+        "offline guest must have queued multi-step pivot outbox"
+    );
+    let total_queued = guest.rejoin_pivot_outbox.len();
+
+    // Simulate Reconnect #1 draining outbox into `replay_pivot_queue` and sending Op #1 in-flight
+    // (`PendingPivotSync { already_local: false }`), THEN dropping connection #2 BEFORE Host commits Op #1!
+    let drained = std::mem::take(&mut guest.rejoin_pivot_outbox);
+    guest.shift_intro.replay_pivot_queue.extend(drained);
+    let first = guest.shift_intro.replay_pivot_queue.pop_front().unwrap();
+    let id = guest.shift_intro.alloc_pivot_sync_id();
+    guest
+        .shift_intro
+        .pending_pivot_sync
+        .push_back(crate::cell_shift::PendingPivotSync {
+            id,
+            already_local: false,
+            local_doc_gen: None,
+            base_sheet_names: first.base_sheet_names,
+            after_sheet_names: first.after_sheet_names,
+            patch: first.patch,
+        });
+    assert_eq!(guest.shift_intro.pending_pivot_sync.len(), 1);
+    assert_eq!(guest.shift_intro.replay_pivot_queue.len(), total_queued - 1);
+
+    // Disconnect #2 fires while Op #1 (`already_local == false`) is in-flight!
+    guest.rescue_pending_pivot_sync_on_disconnect();
+    assert!(guest.shift_intro.pending_pivot_sync.is_empty());
+    assert!(guest.shift_intro.replay_pivot_queue.is_empty());
+    assert_eq!(
+        guest.rejoin_pivot_outbox.len(),
+        total_queued,
+        "rescue must preserve BOTH in-flight already_local==false replay AND remaining queued entries in order"
+    );
+
+    // Reconnect cleanly to Host -> entire rescued causal chain replays and converges bit-for-bit!
+    guest.net.as_ref().unwrap().disconnect_socket_for_test();
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        !apps[1].room_lost
+            && !apps[1].in_snapshot
+            && apps[1].rejoin_pivot_outbox.is_empty()
+            && apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && apps[1].shift_intro.replay_pivot_queue.is_empty()
+            && sheet_names(apps[0]) == expected_sheets
+            && pivots_digest(&apps[0].wb) == expected_digest
+    });
+    assert_peers_converged(&host, &guest, "after double-disconnect rescued outbox replay");
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_protected_sheet_and_lock_validation_across_sheet_changes() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-prot-lock-sheet-remap");
+    let (mut host, _addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let pid = create_pivot_via_wizard(&mut host, false, "E1");
+    let orig_pivot = host.wb.pivots[0].clone();
+
+    // Protect Sheet 0 ("Data") denying `ProtOp::PivotTables`.
+    let mut prot = sheetcore::protection::SheetProtection::default();
+    prot.sheet = true;
+    prot.perms.pivot_tables = false;
+    host.wb.sheets[0].protection = Some(prot);
+
+    // Case A: Sheet-changing patch (`inserted_sheets` at index 0, shifting protected Data to index 1)
+    // that also modifies/moves the pivot on protected Data -> MUST be rejected (not bypassed)!
+    let mut moved_portable =
+        sheetcore::pivot_sync::PortablePivotModel::from_model(&orig_pivot, &host.wb);
+    moved_portable.target_sheet = 0; // moved onto inserted sheet 0, clearing old pivot on protected sheet 0!
+    let prot_bypass_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+        label: "越权移走受保护表上的透视表".into(),
+        inserted_sheets: vec![sheetcore::pivot_sync::PortableNewSheet {
+            index: 0,
+            name: "PivotNew".into(),
+            cells: Vec::new(),
+            col_spans: Vec::new(),
+            row_spans: Vec::new(),
+            merges: Vec::new(),
+            filter: None,
+            freeze: None,
+            show_gridlines: true,
+            show_headings: true,
+            tab_color: None,
+            hidden: false,
+        }],
+        pivots: vec![moved_portable],
+        ..Default::default()
+    });
+    let err = host
+        .validate_pivot_sync_request(2, prot_bypass_patch)
+        .expect_err("sheet-changing pivot patch touching protected existing sheet must be rejected");
+    assert!(
+        err.contains("保护"),
+        "expected sheet protection rejection, got: {err}"
+    );
+
+    // Case B: Remove protection, hold a local edit lease on pre-change Sheet 0 cell (0, 5) (F1),
+    // and validate a patch inserting sheet 0 (shifting Data to post-index 1) that writes cell (1, 0, 5).
+    host.wb.sheets[0].protection = None;
+    let now = host.lock_now();
+    let _ = host.locks.request(0, 0, 5, 1, "Host", now);
+    let lock_conflict_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+        label: "跨表插入后写入被锁定的旧表单元格".into(),
+        inserted_sheets: vec![sheetcore::pivot_sync::PortableNewSheet {
+            index: 0,
+            name: "PivotNew2".into(),
+            cells: Vec::new(),
+            col_spans: Vec::new(),
+            row_spans: Vec::new(),
+            merges: Vec::new(),
+            filter: None,
+            freeze: None,
+            show_gridlines: true,
+            show_headings: true,
+            tab_color: None,
+            hidden: false,
+        }],
+        cells: vec![sheetcore::pivot_sync::PivotCellPatch {
+            sheet: 1, // post-insert index 1 maps back to pre-change Sheet 0!
+            row: 0,
+            col: 5,
+            value: sheetcore::cell_shift_patch::ShiftValue {
+                value: sheetcore::sync::ValueWire::Text("X".into()),
+                formula: None,
+            },
+            style_idx: None,
+        }],
+        pivots: vec![{
+            let mut p =
+                sheetcore::pivot_sync::PortablePivotModel::from_model(&orig_pivot, &host.wb);
+            p.target_sheet = 1;
+            p
+        }],
+        ..Default::default()
+    });
+    let lock_err = host
+        .validate_pivot_sync_request(2, lock_conflict_patch)
+        .expect_err("post-insert cell index 1 must map back to locked pre-change sheet 0");
+    assert!(
+        lock_err.contains("F1") || lock_err.contains("其他成员编辑"),
+        "expected edit lock conflict on F1, got: {lock_err}"
+    );
+    assert!(host.wb.pivots.iter().any(|p| p.id == pid));
+
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-pivot-chart-and-autorefresh");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let pid = create_pivot_via_wizard(&mut host, false, "E1");
+    let p_anchor = host.wb.pivots[0].anchor;
+    host.wb.pivots[0].options.auto_refresh = true;
+    assert!(host.recompute_pivot_by_id_checked(pid, "启用自动刷新", true));
+
+    // Insert a linked PivotChart AND a regular non-pivot Chart on Host.
+    host.sheet_idx = 0;
+    host.sel = p_anchor;
+    host.sel_end = p_anchor;
+    assert!(host.run_pivot_command("PivotChart"));
+    assert_eq!(host.wb.sheet(0).charts.len(), 1);
+    assert!(!host.wb.sheet(0).charts[0].pivot_source.is_empty());
+
+    let mut plain_chart = sheetcore::charts::Chart::default();
+    plain_chart.title = "PlainChart".into();
+    plain_chart.anchor = (18, 4, 28, 10);
+    assert!(host.insert_chart_in_memory(plain_chart).is_some());
+    assert_eq!(host.wb.sheet(0).charts.len(), 2);
+
+    // Save a disk-backed copy so Guest opens the same workbook with both charts present
+    // (mirroring real shared-file collaboration where existing charts load from the file).
+    let xlsx_path = env.path("pivot_chart_room.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &host.wb).expect("save pivot chart fixture");
+    let mut guest_wb = sheetcore::xlsx::load(&xlsx_path).expect("load pivot chart fixture");
+    guest_wb.path = Some(xlsx_path.clone());
+    guest_wb.dirty = false;
+    // Align chart part/index with host so `PivotSyncPatch::linked_charts` updates the exact chart.
+    let mut guest = join_room_guest(guest_wb, 2, "Guest", &addr, "pw", "pivot_chart_room.xlsx");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc
+            && !apps[1].in_snapshot
+            && apps[1].wb.sheet(0).charts.len() == 2
+            && pivots_digest(&apps[1].wb) == pivots_digest(&apps[0].wb)
+    });
+    // Ensure guest's PivotChart has the exact `pivot_source` link from host (in-memory link).
+    guest.wb.sheet_mut(0).charts[0].pivot_source = host.wb.sheet(0).charts[0].pivot_source.clone();
+    guest.wb.sheet_mut(0).charts[0].part = host.wb.sheet(0).charts[0].part.clone();
+
+    // 1) Auto-refresh linked PivotChart sync: add a new Region row ("West", "Widget", 400.0)
+    //    on Host -> expand source range -> auto-refresh (`record_undo == false`) -> Guest's
+    //    linked PivotChart `source_range` and `series` must update to match Host!
+    let range_before = guest.wb.sheet(0).charts[0].source_range.clone();
+    host.wb.sheet_mut(0).set(4, 0, cell_text("West"));
+    host.wb.sheet_mut(0).set(4, 1, cell_text("Widget"));
+    host.wb.sheet_mut(0).set(4, 2, cell_num(400.0));
+    host.wb.pivots[0].spec.source = (0, 0, 4, 2);
+    host.broadcast_cells(&[(0, 4, 0), (0, 4, 1), (0, 4, 2)]);
+    host.tick_pivot_auto_refresh();
+    let expected_range = host.wb.sheet(0).charts[0].source_range.clone();
+    let expected_series = host.wb.sheet(0).charts[0].series.clone();
+    assert_ne!(
+        expected_range, range_before,
+        "host auto-refresh must expand linked PivotChart source_range"
+    );
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.sheet(0).charts[0].source_range == expected_range
+            && apps[1].wb.sheet(0).charts[0].series == expected_series
+    });
+
+    // 2) Connected Guest: PivotChart (index 0) mutate, reorder, drag, delete ALL succeed
+    //    while regular non-pivot Chart remains gated by `object_edit_allowed`!
+    assert!(
+        guest.mutate_chart_at(0, "修改透视图标题", |ch| {
+            ch.title = "GuestPivotTitle".into();
+            true
+        }),
+        "connected guest must be able to mutate PivotChart"
+    );
+    assert_eq!(guest.wb.sheet(0).charts[0].title, "GuestPivotTitle");
+    assert!(
+        !guest.mutate_chart_at(1, "修改普通图表标题", |ch| {
+            ch.title = "Blocked".into();
+            true
+        }),
+        "regular non-pivot chart must remain gated for guests"
+    );
+    // Reorder PivotChart to front (moves from idx 0 to idx 1).
+    guest.reorder_chart(0, true);
+    assert!(
+        !guest.wb.sheet(0).charts[1].pivot_source.is_empty(),
+        "connected guest must be able to reorder PivotChart"
+    );
+    // Drag PivotChart on connected guest via `finish_chart_drag`.
+    let old_anchor = guest.wb.sheet(0).charts[1].anchor;
+    let uid_raw = guest.wb.sheet(0).charts[1].uid.raw();
+    let new_anchor = (old_anchor.0 + 1, old_anchor.1 + 1, old_anchor.2 + 1, old_anchor.3 + 1);
+    guest.bind_layout_drag();
+    guest.finish_chart_drag(ChartDrag {
+        idx: 1,
+        mode: 0,
+        start: egui::Pos2::ZERO,
+        rect: (0.0, 0.0, 100.0, 100.0),
+        anchor: old_anchor,
+        uid: uid_raw,
+        preview: Some(new_anchor),
+    });
+    assert_eq!(
+        guest.wb.sheet(0).charts[1].anchor,
+        new_anchor,
+        "connected guest must be able to drag PivotChart"
+    );
+
+    // 3) Offline (`room_lost`) Guest: PivotChart edit & delete STILL succeed, while sheet protection
+    //    (`ProtOp::EditObjects` denied) is still respected!
+    guest.room_lost = true;
+    let mut prot = sheetcore::protection::SheetProtection::default();
+    prot.sheet = true;
+    prot.perms.edit_objects = false;
+    guest.wb.sheets[0].protection = Some(prot);
+    assert!(
+        !guest.mutate_chart_at(1, "受保护修改透视图", |ch| {
+            ch.title = "ShouldFail".into();
+            true
+        }),
+        "ProtOp::EditObjects must still be enforced for PivotCharts"
+    );
+    guest.wb.sheets[0].protection = None;
+    assert!(
+        guest.mutate_chart_at(1, "离线修改透视图", |ch| {
+            ch.title = "OfflinePivotTitle".into();
+            true
+        }),
+        "room_lost guest must be able to mutate PivotChart"
+    );
+    guest.delete_chart_at(1);
+    assert_eq!(
+        guest.wb.sheet(0).charts.len(),
+        1,
+        "room_lost guest must be able to delete PivotChart"
+    );
+    assert!(
+        guest.wb.sheet(0).charts[0].pivot_source.is_empty(),
+        "remaining chart must be the non-pivot chart"
+    );
+    // Attempting to delete the regular non-pivot chart while `room_lost` remains blocked.
+    guest.delete_chart_at(0);
+    assert_eq!(
+        guest.wb.sheet(0).charts.len(),
+        1,
+        "regular non-pivot chart must remain gated when room_lost"
+    );
+
+    guest.leave_session();
+    host.leave_session();
 }

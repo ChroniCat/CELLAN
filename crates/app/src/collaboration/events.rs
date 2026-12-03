@@ -93,7 +93,7 @@ impl SheetApp {
                 net::NetEvent::CheckRoomTx { site, phase, patch, reply } => {
                     let _ = reply.send(self.validate_room_tx_request(site, phase, patch));
                 }
-                net::NetEvent::CheckPivotSync { site, id: _, patch, reply } => {
+                net::NetEvent::CheckPivotSync { site, patch, reply } => {
                     let _ = reply.send(self.validate_pivot_sync_request(site, patch));
                 }
                 net::NetEvent::PivotSyncCommitted { site, id, first_ts, seq, patch } => {
@@ -865,11 +865,15 @@ impl SheetApp {
                         && !self.wb.dirty
                         && self.rejoin_outbox.is_none()
                         && !self.has_doc_rejoin_pivot_outbox();
+                    let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
                     if !self.snapshot_is_delta
                         && let Some((_, ref overlay)) = pending_overlay
                     {
                         let preserve_local_extras = self.wb.path.is_some();
                         let _ = overlay.reconcile_sheets(&mut self.wb, preserve_local_extras);
+                        if !self.wb.sheets.is_empty() && self.sheet_idx >= self.wb.sheets.len() {
+                            self.sheet_idx = self.wb.sheets.len() - 1;
+                        }
                     }
                     if !self.snapshot_is_delta {
                         if let Some(snap) = self.net.as_ref().and_then(|n| n.take_prepared_snapshot()) {
@@ -944,6 +948,24 @@ impl SheetApp {
                                 if was_clean_remote_book {
                                     self.wb.dirty = false;
                                 }
+                            } else if !self.wb.sheets.is_empty() {
+                                let resolved = prev_sheet_id
+                                    .and_then(|id| {
+                                        self.wb.sheets.iter().position(|s| s.identity == id)
+                                    })
+                                    .filter(|&i| !self.wb.sheets[i].hidden);
+                                if let Some(new_idx) = resolved {
+                                    self.sheet_idx = new_idx;
+                                } else {
+                                    let target_idx = self
+                                        .wb
+                                        .sheets
+                                        .iter()
+                                        .position(|s| !s.hidden)
+                                        .unwrap_or(0);
+                                    self.drop_merge_confirmation();
+                                    self.load_sheet_view(target_idx);
+                                }
                             }
                             overlay_needs_full_recalc = self.wb.names != names_before
                                 || self.wb.sheets.len() != tables_before.len()
@@ -998,6 +1020,12 @@ impl SheetApp {
                             self.recalc_all_and_deps_adaptive();
                         } else {
                             self.ensure_deps_ready_or_bg();
+                        }
+                        if !self.wb.pivots.is_empty() && (overlay_applied || !delta_keys.is_empty()) {
+                            sheetcore::pivot_sync::rehydrate_workbook_pivots(&mut self.wb);
+                            if overlay_applied {
+                                self.sync_pivot_auto_refresh_markers();
+                            }
                         }
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                     } else {

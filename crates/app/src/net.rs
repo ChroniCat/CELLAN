@@ -102,7 +102,6 @@ pub enum NetEvent {
     RoomTxCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, seq: u64, first_ts:u64, snapshot: bool },
     CheckPivotSync {
         site: u32,
-        id: u64,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
         reply: Sender<Result<Arc<sheetcore::pivot_sync::PivotSyncPatch>, String>>,
     },
@@ -7216,7 +7215,12 @@ fn host_initialized(
                                             .unwrap(),
                                         ));
                                     }
+                                    let mut skipped_tombstone = false;
                                     for &(sh_i, ref op) in &hist[delta_srev..] {
+                                        if sh_i >= sheetcore::sync::MAX_SHEET_INDEX {
+                                            skipped_tombstone = true;
+                                            continue;
+                                        }
                                         let _ = tx.send(IntroFrame::Line(
                                             serde_json::to_string(&Msg::Structural {
                                                 site: 0,
@@ -7226,13 +7230,41 @@ fn host_initialized(
                                             .unwrap(),
                                         ));
                                     }
-                                } else if !is_delta && !hist.is_empty() {
-                                    if std::env::var("SC_DBG").is_ok() {
-                                        eprintln!("[dbg] 下发结构历史 {} 条", hist.len());
+                                    if skipped_tombstone {
+                                        let _ = tx.send(IntroFrame::Line(
+                                            serde_json::to_string(&Msg::StructureRevision {
+                                                revision: struct_rev,
+                                            })
+                                            .unwrap(),
+                                        ));
                                     }
-                                    let _ = tx.send(IntroFrame::Line(
-                                        serde_json::to_string(&Msg::StructuralLog { items: hist }).unwrap(),
-                                    ));
+                                } else if !is_delta && !hist.is_empty() {
+                                    let total_hist = hist.len();
+                                    let filtered: Vec<_> = hist
+                                        .into_iter()
+                                        .filter(|(sh_i, _)| *sh_i < sheetcore::sync::MAX_SHEET_INDEX)
+                                        .collect();
+                                    let had_tombstones = filtered.len() != total_hist;
+                                    if std::env::var("SC_DBG").is_ok() {
+                                        eprintln!(
+                                            "[dbg] 下发结构历史 {} 条（跳过已删表墓碑 {} 条）",
+                                            filtered.len(),
+                                            total_hist - filtered.len()
+                                        );
+                                    }
+                                    if !filtered.is_empty() {
+                                        let _ = tx.send(IntroFrame::Line(
+                                            serde_json::to_string(&Msg::StructuralLog { items: filtered }).unwrap(),
+                                        ));
+                                    }
+                                    if had_tombstones {
+                                        let _ = tx.send(IntroFrame::Line(
+                                            serde_json::to_string(&Msg::StructureRevision {
+                                                revision: struct_rev,
+                                            })
+                                            .unwrap(),
+                                        ));
+                                    }
                                 }
                                 // 整行 / 整列默认样式快照（全量握手发全部非零轴样式，水位重连仅发断线期间增量）
                                 {

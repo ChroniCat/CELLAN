@@ -14017,6 +14017,92 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 Some((lbl.to_string(), edit.clone(), base_sheets))
             })
             .flatten();
+        // Multi-peer / offline safety: `PivotUndoEdit::apply` replaces whole `wb.pivots`
+        // and `wb.pivots_removed_parts` lists and removes/inserts sheets by index.
+        // Pre-validate that current workbook pivot state & sheet layout still match the
+        // undo/redo precondition before mutating `self.wb` or popping undo history.
+        if let Some((_, ref edit, _)) = pivot_undo_snapshot {
+            let expected_models = if redo {
+                &edit.pivots_before
+            } else {
+                &edit.pivots_after
+            };
+            let expected_removed = if redo {
+                &edit.removed_before
+            } else {
+                &edit.removed_after
+            };
+            let expected_digest = sheetcore::pivot_sync::pivots_digest_parts(
+                expected_models,
+                expected_removed,
+                &self.wb.pivot_calc_fields,
+                &self.wb.pivot_shifts,
+                &self.wb,
+                &edit.inserted_sheets,
+            );
+            let digest_ok = expected_digest == sheetcore::pivot_sync::pivots_digest(&self.wb);
+            let sheets_ok = if !edit.inserted_sheets.is_empty() {
+                let structure_locked = self
+                    .wb
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.lock_structure);
+                if structure_locked {
+                    false
+                } else if !redo {
+                    edit.inserted_sheets.len() < self.wb.sheets.len()
+                        && edit.inserted_sheets.iter().all(|(idx, sh)| {
+                            self.wb
+                                .sheets
+                                .get(*idx)
+                                .is_some_and(|cur| cur.identity == sh.identity)
+                        })
+                } else {
+                    let mut sim: Vec<String> = self
+                        .wb
+                        .sheets
+                        .iter()
+                        .map(|s| s.name.to_ascii_lowercase())
+                        .collect();
+                    let mut ok = true;
+                    for (idx, sh) in &edit.inserted_sheets {
+                        let lower = sh.name.to_ascii_lowercase();
+                        if *idx > sim.len() || sim.contains(&lower) {
+                            ok = false;
+                            break;
+                        }
+                        sim.insert(*idx, lower);
+                    }
+                    ok
+                }
+            } else {
+                edit.target_sheet < self.wb.sheets.len()
+                    && edit.deltas.iter().all(|d| d.sheet < self.wb.sheets.len())
+            };
+            let prot_ok = if edit.inserted_sheets.is_empty() {
+                let mut touched_sheets = std::collections::BTreeSet::new();
+                touched_sheets.insert(edit.target_sheet);
+                for d in &edit.deltas {
+                    touched_sheets.insert(d.sheet);
+                }
+                touched_sheets.into_iter().all(|si| {
+                    self.wb.sheets.get(si).is_none_or(|sh| {
+                        sh.protection
+                            .as_ref()
+                            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::PivotTables))
+                    })
+                })
+            } else {
+                true
+            };
+            if !digest_ok || !sheets_ok || !prot_ok {
+                self.status = format!(
+                    "无法{}透视表操作：工作表或透视表已由其他成员更新，已保留当前内容和历史记录",
+                    if redo { "重做" } else { "撤销" }
+                );
+                return false;
+            }
+        }
         // 协作时：只回退仍然是我改成的样子的格子
         let site = self.net.as_ref().map(|n| n.site);
         let owner = self.peer.as_ref();

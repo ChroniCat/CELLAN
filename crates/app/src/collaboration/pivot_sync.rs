@@ -231,24 +231,23 @@ impl SheetApp {
         }
     }
 
-    /// Move any in-flight optimistic `pending_pivot_sync` entries into `rejoin_pivot_outbox`
-    /// when a live guest connection drops mid-flight (`NetEvent::Disconnected`).
+    /// Move any in-flight `pending_pivot_sync` entries (both optimistic local edits
+    /// and in-flight offline outbox replays) back into `rejoin_pivot_outbox` in causal
+    /// order ahead of remaining `replay_pivot_queue` entries on `NetEvent::Disconnected`.
     pub(crate) fn rescue_pending_pivot_sync_on_disconnect(&mut self) {
         let pending = std::mem::take(&mut self.shift_intro.pending_pivot_sync);
         let queued = std::mem::take(&mut self.shift_intro.replay_pivot_queue);
         let mut rescued = false;
         let coord = self.current_outbox_coord();
         for p in pending {
-            if p.already_local {
-                self.rejoin_pivot_outbox.push(cell_shift::RejoinPivotEntry {
-                    doc_uid: self.doc_uid,
-                    coord: coord.clone(),
-                    base_sheet_names: p.base_sheet_names,
-                    after_sheet_names: p.after_sheet_names,
-                    patch: p.patch,
-                });
-                rescued = true;
-            }
+            self.rejoin_pivot_outbox.push(cell_shift::RejoinPivotEntry {
+                doc_uid: self.doc_uid,
+                coord: coord.clone(),
+                base_sheet_names: p.base_sheet_names,
+                after_sheet_names: p.after_sheet_names,
+                patch: p.patch,
+            });
+            rescued = true;
         }
         for q in queued {
             self.rejoin_pivot_outbox.push(q);
@@ -312,11 +311,16 @@ impl SheetApp {
                     self.stamp_pivot_sync_peer_ops(site, first_ts, &patch_arc);
                     if has_recompute {
                         let mut touched = Vec::new();
-                        for p in &self.wb.pivots {
-                            if patch_arc
-                                .recompute_targets
-                                .iter()
-                                .any(|t| t.pivot_id == Some(p.id))
+                        for t in &patch_arc.recompute_targets {
+                            if let Some(old_rect) = t.old_rect {
+                                for r in old_rect.0..=old_rect.2 {
+                                    for c in old_rect.1..=old_rect.3 {
+                                        touched.push((t.old_sheet, r, c));
+                                    }
+                                }
+                            }
+                            if let Some(pid) = t.pivot_id
+                                && let Some(p) = self.wb.pivots.iter().find(|p| p.id == pid)
                             {
                                 for r in p.rect.0..=p.rect.2 {
                                     for c in p.rect.1..=p.rect.3 {
@@ -326,6 +330,8 @@ impl SheetApp {
                             }
                         }
                         if !touched.is_empty() {
+                            touched.sort_unstable();
+                            touched.dedup();
                             self.sync_host_recomputed_pivot_cells(site, &touched);
                         }
                     }
@@ -506,23 +512,102 @@ impl SheetApp {
             return Err("透视表工作表索引超出范围，已自动同步最新状态".into());
         }
 
-        // Check sheet protection (`ProtOp::PivotTables`) and local edit leases on touched existing cells.
+        // Check sheet protection (`ProtOp::PivotTables`) and local edit leases in pre-change
+        // host sheet coordinates (mapping every post-change index back via `map_post_sheet_to_pre`).
         let mut touched_existing_sheets = std::collections::BTreeSet::new();
         for c in &patch.cells {
-            if self.locks.is_locked_by_other(c.sheet, c.row, c.col, site) {
+            let Some(pre_sh) = patch.map_post_sheet_to_pre(c.sheet) else {
+                continue;
+            };
+            if self.locks.is_locked_by_other(pre_sh, c.row, c.col, site) {
                 return Err(format!(
                     "目标单元格 {} 正由其他成员编辑，请稍后重试",
                     sheetcore::model::cell_name(c.row, c.col)
                 ));
             }
-            if !patch.inserted_sheets.iter().any(|ins| ins.index == c.sheet) {
-                touched_existing_sheets.insert(c.sheet);
+            touched_existing_sheets.insert(pre_sh);
+        }
+        let now_ms = self.lock_now();
+        for t in &patch.recompute_targets {
+            if let Some(old_rect) = t.old_rect
+                && let Some(pre_sh) = patch.map_post_sheet_to_pre(t.old_sheet)
+            {
+                if let Some(((r, c), _)) = self.locks.conflicts_rect(
+                    pre_sh,
+                    old_rect.0,
+                    old_rect.1,
+                    old_rect.2,
+                    old_rect.3,
+                    site,
+                    now_ms,
+                ) {
+                    return Err(format!(
+                        "目标单元格 {} 正由其他成员编辑，请稍后重试",
+                        sheetcore::model::cell_name(r, c)
+                    ));
+                }
+                touched_existing_sheets.insert(pre_sh);
+            }
+            if let Some(pid) = t.pivot_id
+                && let Some(p) = patch.pivots.iter().find(|p| p.id == pid)
+                && let Some(pre_sh) = patch.map_post_sheet_to_pre(p.target_sheet)
+            {
+                if let Some(((r, c), _)) = self.locks.conflicts_rect(
+                    pre_sh,
+                    p.rect.0,
+                    p.rect.1,
+                    p.rect.2,
+                    p.rect.3,
+                    site,
+                    now_ms,
+                ) {
+                    return Err(format!(
+                        "目标单元格 {} 正由其他成员编辑，请稍后重试",
+                        sheetcore::model::cell_name(r, c)
+                    ));
+                }
+                touched_existing_sheets.insert(pre_sh);
+            }
+        }
+        for &(post_sh, _, _) in &patch.col_widths {
+            if let Some(pre_sh) = patch.map_post_sheet_to_pre(post_sh) {
+                touched_existing_sheets.insert(pre_sh);
+            }
+        }
+        // Catch metadata-only pivot edits, moves, and deletions on protected existing sheets
+        // even when `patch.cells` is empty or `patch.changes_sheets()` is true.
+        for p in &patch.pivots {
+            let Some(pre_sh) = patch.map_post_sheet_to_pre(p.target_sheet) else {
+                continue;
+            };
+            let unchanged = self.wb.pivots.iter().find(|old| old.id == p.id).is_some_and(|old| {
+                let mut cur = sheetcore::pivot_sync::PortablePivotModel::from_model(old, &self.wb);
+                patch.map_pre_sheet_to_post(cur.target_sheet).is_some_and(|mapped| {
+                    cur.target_sheet = mapped;
+                    cur == *p
+                })
+            });
+            if !unchanged {
+                touched_existing_sheets.insert(pre_sh);
+            }
+        }
+        for old in &self.wb.pivots {
+            if patch.removed_sheets.contains(&old.target_sheet) {
+                continue;
+            }
+            let still_same = patch.pivots.iter().find(|p| p.id == old.id).is_some_and(|p| {
+                let mut cur = sheetcore::pivot_sync::PortablePivotModel::from_model(old, &self.wb);
+                patch.map_pre_sheet_to_post(cur.target_sheet).is_some_and(|mapped| {
+                    cur.target_sheet = mapped;
+                    cur == *p
+                })
+            });
+            if !still_same {
+                touched_existing_sheets.insert(old.target_sheet);
             }
         }
         for si in touched_existing_sheets {
-            // Map post-change index back to current host sheet if unchanged, or check directly when !changes_sheets.
-            if !patch.changes_sheets()
-                && let Some(sh) = self.wb.sheets.get(si)
+            if let Some(sh) = self.wb.sheets.get(si)
                 && sh
                     .protection
                     .as_ref()

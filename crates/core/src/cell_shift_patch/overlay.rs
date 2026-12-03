@@ -2037,6 +2037,15 @@ impl CellShiftOverlay {
             wb.cell_image_catalog = assets.keys().cloned().collect();
             wb.cell_images.clone_from(assets);
         }
+        if let Some(d1904) = self.date_system_1904 {
+            wb.date_system = if d1904 {
+                crate::model::DateSystem::D1904
+            } else {
+                crate::model::DateSystem::D1900
+            };
+        } else if adopt_sheets {
+            wb.date_system = crate::model::DateSystem::D1900;
+        }
         let palette: Vec<_> = self
             .palette
             .iter()
@@ -2109,15 +2118,6 @@ impl CellShiftOverlay {
                 dst.pictures_dirty = true;
             }
             dst.coordinates_shifted();
-        }
-        if let Some(d1904) = self.date_system_1904 {
-            wb.date_system = if d1904 {
-                crate::model::DateSystem::D1904
-            } else {
-                crate::model::DateSystem::D1900
-            };
-        } else if adopt_sheets {
-            wb.date_system = crate::model::DateSystem::D1900;
         }
         // 仅当新版宿主显式携带计算模式字段（Some）时才覆盖；旧版 1.90 宿主省略字段（None）时，
         // 已有本地文件的访客必须保留其本地计算设置，仅空白单文件访客按默认初始化。

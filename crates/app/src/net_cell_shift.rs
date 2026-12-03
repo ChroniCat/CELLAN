@@ -872,17 +872,59 @@ impl CellShiftHost {
         site: u32,
         patch: &sheetcore::pivot_sync::PivotSyncPatch,
     ) -> Result<(), String> {
-        if patch.cells.is_empty() {
+        if patch.cells.is_empty() && patch.recompute_targets.is_empty() {
             return Ok(());
         }
         let locks = lock_unpoison(&self.locks);
         let now = self.t0.elapsed().as_millis() as u64;
         for c in &patch.cells {
-            if let Some(holder) = locks.holder_other(c.sheet, c.row, c.col, site, now) {
+            let Some(pre_sh) = patch.map_post_sheet_to_pre(c.sheet) else {
+                continue;
+            };
+            if let Some(holder) = locks.holder_other(pre_sh, c.row, c.col, site, now) {
                 return Err(format!(
                     "{} 正在编辑 {}，请稍后再操作透视表",
                     holder.name,
                     sheetcore::model::cell_name(c.row, c.col)
+                ));
+            }
+        }
+        for t in &patch.recompute_targets {
+            if let Some(old_rect) = t.old_rect
+                && let Some(pre_sh) = patch.map_post_sheet_to_pre(t.old_sheet)
+                && let Some(((r, c), holder)) = locks.conflicts_rect(
+                    pre_sh,
+                    old_rect.0,
+                    old_rect.1,
+                    old_rect.2,
+                    old_rect.3,
+                    site,
+                    now,
+                )
+            {
+                return Err(format!(
+                    "{} 正在编辑 {}，请稍后再操作透视表",
+                    holder.name,
+                    sheetcore::model::cell_name(r, c)
+                ));
+            }
+            if let Some(pid) = t.pivot_id
+                && let Some(p) = patch.pivots.iter().find(|p| p.id == pid)
+                && let Some(pre_sh) = patch.map_post_sheet_to_pre(p.target_sheet)
+                && let Some(((r, c), holder)) = locks.conflicts_rect(
+                    pre_sh,
+                    p.rect.0,
+                    p.rect.1,
+                    p.rect.2,
+                    p.rect.3,
+                    site,
+                    now,
+                )
+            {
+                return Err(format!(
+                    "{} 正在编辑 {}，请稍后再操作透视表",
+                    holder.name,
+                    sheetcore::model::cell_name(r, c)
                 ));
             }
         }
@@ -1234,7 +1276,6 @@ impl CellShiftHost {
             self.events
                 .send(NetEvent::CheckPivotSync {
                     site,
-                    id,
                     patch: patch.clone(),
                     reply: tx,
                 })

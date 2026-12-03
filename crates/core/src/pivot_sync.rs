@@ -348,7 +348,9 @@ impl PortablePivotModel {
             model.source_sheet_id = Some(src.identity);
             model.last_source_rev = src.cell_revision();
             if has_spec {
-                let mut computed = compute_table_with_styles(src, &wb.styles, model);
+                let mut computed = crate::formula::with_date_system(wb.date_system, || {
+                    compute_table_with_styles(src, &wb.styles, model)
+                });
                 // Always preserve the authoritative rendered footprint even when source data
                 // changed without an explicit pivot refresh (or on unmodified imported pivots).
                 computed.meta.anchor = model.anchor;
@@ -544,6 +546,23 @@ impl PortablePivotModel {
                         .is_some_and(|c| c < MAX_COLS)
             })
     }
+}
+
+/// Rehydrate interactive metadata (`filter_buttons`, `collapse_buttons`,
+/// `row_kinds`, `drill_filter_at`, `written_style_ids`) for every pivot in `wb`
+/// against the current cells & `wb.date_system`, preserving each pivot's
+/// authoritative rendered footprint, label merges, and date reference day.
+pub fn rehydrate_workbook_pivots(wb: &mut Workbook) {
+    let portables: Vec<PortablePivotModel> = wb
+        .pivots
+        .iter()
+        .map(|p| PortablePivotModel::from_model(p, wb))
+        .collect();
+    let mut models = std::mem::take(&mut wb.pivots);
+    for (portable, model) in portables.iter().zip(&mut models) {
+        portable.rehydrate_meta(model, wb);
+    }
+    wb.pivots = models;
 }
 
 /// Deterministic SHA-256 over all workbook pivot state (`wb.pivots`,
@@ -1199,6 +1218,42 @@ impl PivotSyncPatch {
         !self.removed_sheets.is_empty() || !self.inserted_sheets.is_empty()
     }
 
+    /// Map a post-patch sheet index back to its pre-patch sheet index, returning
+    /// `None` if `post_sheet` is one of `self.inserted_sheets`.
+    pub fn map_post_sheet_to_pre(&self, post_sheet: usize) -> Option<usize> {
+        let mut si = post_sheet;
+        for ins in self.inserted_sheets.iter().rev() {
+            if si == ins.index {
+                return None;
+            }
+            if si > ins.index {
+                si -= 1;
+            }
+        }
+        for &rem in &self.removed_sheets {
+            if rem <= si {
+                si += 1;
+            }
+        }
+        Some(si)
+    }
+
+    /// Map a pre-patch sheet index forward to its post-patch sheet index, returning
+    /// `None` if `pre_sheet` is removed by `self.removed_sheets`.
+    pub fn map_pre_sheet_to_post(&self, pre_sheet: usize) -> Option<usize> {
+        if self.removed_sheets.contains(&pre_sheet) {
+            return None;
+        }
+        let mut si = pre_sheet
+            .saturating_sub(self.removed_sheets.iter().filter(|&&r| r < pre_sheet).count());
+        for ins in &self.inserted_sheets {
+            if ins.index <= si {
+                si += 1;
+            }
+        }
+        Some(si)
+    }
+
     /// Build a [`PivotSyncPatch`] representing a newly inserted detail/drill-down sheet
     /// (with no pivot model change, just preserving current `wb.pivots`).
     pub fn for_inserted_sheet(label: impl Into<String>, index: usize, wb_after: &Workbook) -> Option<Self> {
@@ -1432,11 +1487,11 @@ impl PivotSyncPatch {
             let new_reports = &wb_after.pivots;
             let mut targets = Vec::new();
             let mut covered_sheets: HashSet<usize> = HashSet::new();
-            // New or modified pivots -> clear old rect (if any) and recompute.
+            // New or modified pivots -> clear old rect (if any, mapped to post-change sheet index) and recompute.
             for np in new_reports {
                 let prev = old_reports.iter().find(|op| op.id == np.id);
                 let changed = prev.is_none_or(|op| {
-                    op.target_sheet != np.target_sheet
+                    patch.map_pre_sheet_to_post(op.target_sheet) != Some(np.target_sheet)
                         || op.anchor != np.anchor
                         || op.rect != np.rect
                         || op.spec != np.spec
@@ -1444,25 +1499,30 @@ impl PivotSyncPatch {
                 });
                 if changed || patch.cells.iter().any(|c| c.sheet == np.target_sheet) {
                     covered_sheets.insert(np.target_sheet);
-                    if let Some(op) = prev {
-                        covered_sheets.insert(op.target_sheet);
+                    let mapped_old = prev.and_then(|op| {
+                        patch
+                            .map_pre_sheet_to_post(op.target_sheet)
+                            .map(|sh| (sh, op.rect))
+                    });
+                    if let Some((old_sh, _)) = mapped_old {
+                        covered_sheets.insert(old_sh);
                     }
                     targets.push(PivotRecomputeTarget {
                         pivot_id: Some(np.id),
-                        old_sheet: prev.map_or(np.target_sheet, |op| op.target_sheet),
-                        old_rect: prev.map(|op| op.rect),
+                        old_sheet: mapped_old.map_or(np.target_sheet, |(sh, _)| sh),
+                        old_rect: mapped_old.map(|(_, r)| r),
                     });
                 }
             }
-            // Deleted pivots -> clear old rect without recomputing.
+            // Deleted pivots -> clear old rect (mapped to post-change sheet index) without recomputing.
             for op in old_reports {
                 if !new_reports.iter().any(|np| np.id == op.id)
-                    && !patch.removed_sheets.contains(&op.target_sheet)
+                    && let Some(mapped_sh) = patch.map_pre_sheet_to_post(op.target_sheet)
                 {
-                    covered_sheets.insert(op.target_sheet);
+                    covered_sheets.insert(mapped_sh);
                     targets.push(PivotRecomputeTarget {
                         pivot_id: None,
-                        old_sheet: op.target_sheet,
+                        old_sheet: mapped_sh,
                         old_rect: Some(op.rect),
                     });
                 }
@@ -1921,8 +1981,9 @@ impl PivotSyncPatch {
                     && dst_idx < wb.sheets.len()
                 {
                     let model_clone = wb.pivots[pos].clone();
-                    let computed =
-                        compute_table_with_styles(&wb.sheets[si], &wb.styles, &model_clone);
+                    let computed = crate::formula::with_date_system(wb.date_system, || {
+                        compute_table_with_styles(&wb.sheets[si], &wb.styles, &model_clone)
+                    });
                     let src_rev = wb.sheets[si].cell_revision();
                     let new_rect = write_table_styled(
                         &mut wb.sheets[dst_idx],
@@ -2536,5 +2597,307 @@ mod tests {
         assert!(remove_last.wire_valid());
         assert!(remove_last.apply_to_workbook(&mut wb).is_err());
         assert_eq!(wb.sheets.len(), 1);
+    }
+
+    #[test]
+    fn pivot_sync_sheet_index_mapping_helpers_roundtrip() {
+        let make_ins = |index: usize, name: &str| PortableNewSheet {
+            index,
+            name: name.into(),
+            cells: Vec::new(),
+            col_spans: Vec::new(),
+            row_spans: Vec::new(),
+            merges: Vec::new(),
+            filter: None,
+            freeze: None,
+            show_gridlines: true,
+            show_headings: true,
+            tab_color: None,
+            hidden: false,
+        };
+        // Pre sheets: [0:A, 1:B, 2:C, 3:D]
+        // Remove [1] -> [0:A, 1:C, 2:D]
+        // Insert at [0:"X", 2:"Y"] -> [0:X, 1:A, 2:Y, 3:C, 4:D]
+        let patch = PivotSyncPatch {
+            removed_sheets: vec![1],
+            inserted_sheets: vec![make_ins(0, "X"), make_ins(2, "Y")],
+            ..PivotSyncPatch::default()
+        };
+        assert_eq!(patch.map_pre_sheet_to_post(0), Some(1));
+        assert_eq!(patch.map_pre_sheet_to_post(1), None);
+        assert_eq!(patch.map_pre_sheet_to_post(2), Some(3));
+        assert_eq!(patch.map_pre_sheet_to_post(3), Some(4));
+
+        assert_eq!(patch.map_post_sheet_to_pre(0), None);
+        assert_eq!(patch.map_post_sheet_to_pre(1), Some(0));
+        assert_eq!(patch.map_post_sheet_to_pre(2), None);
+        assert_eq!(patch.map_post_sheet_to_pre(3), Some(2));
+        assert_eq!(patch.map_post_sheet_to_pre(4), Some(3));
+
+        // Multiple insertions (Filter Pages): [0:Sales] + insert [1:North, 2:South]
+        let fp = PivotSyncPatch {
+            inserted_sheets: vec![make_ins(1, "North"), make_ins(2, "South")],
+            ..PivotSyncPatch::default()
+        };
+        assert_eq!(fp.map_pre_sheet_to_post(0), Some(0));
+        assert_eq!(fp.map_post_sheet_to_pre(0), Some(0));
+        assert_eq!(fp.map_post_sheet_to_pre(1), None);
+        assert_eq!(fp.map_post_sheet_to_pre(2), None);
+    }
+
+    #[test]
+    fn pivot_sync_1904_date_system_overlay_and_recompute_parity() {
+        use crate::cell_shift_patch::CellShiftOverlay;
+        use crate::model::DateSystem;
+
+        let make_date_wb = |ds: DateSystem| {
+            let mut wb = Workbook::new_blank();
+            wb.date_system = ds;
+            wb.sheets[0].name = "Dates".into();
+            wb.sheets[0].set(0, 0, Cell { value: Value::text("Date"), formula: None });
+            wb.sheets[0].set(0, 1, Cell { value: Value::text("Amount"), formula: None });
+            // Serial 10.0 is 1904-01-11 in D1904 vs 1900-01-10 in D1900.
+            wb.sheets[0].set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            wb.sheets[0].set(1, 1, Cell { value: Value::Number(120.0), formula: None });
+            wb.sheets[0].set(2, 0, Cell { value: Value::Number(400.0), formula: None });
+            wb.sheets[0].set(2, 1, Cell { value: Value::Number(80.0), formula: None });
+            wb
+        };
+
+        let mut host = make_date_wb(DateSystem::D1904);
+        let src_id = host.sheets[0].identity;
+        let spec = PivotSpec2 {
+            source: (0, 0, 2, 1),
+            rows: vec![AxisField {
+                col: 0,
+                group: GroupBy::Year,
+            }],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "DatePivot".into(),
+            "Dates".into(),
+            Some(src_id),
+            0,
+            (0, 4),
+            spec,
+        );
+        let computed = crate::formula::with_date_system(host.date_system, || {
+            compute_table_with_styles(&host.sheets[0], &host.styles, &model)
+        });
+        let rect = write_table_styled(
+            &mut host.sheets[0],
+            &mut host.styles,
+            model.anchor,
+            &computed,
+            &model,
+        );
+        model.rect = rect;
+        model.last_meta = computed.meta;
+        model.last_meta.rect = rect;
+        model.last_meta.record_written_styles(&host.sheets[0]);
+        host.pivots.push(model.clone());
+        // Host renders 1904 (not 1900!).
+        assert_eq!(host.sheets[0].value(1, 4), Value::text("1904"));
+
+        // 1) CellShiftOverlay capture on D1904 host -> apply onto fresh D1900 guest must apply
+        //    `date_system_1904` BEFORE pivot rehydration so `drill_filter_at` uses D1904!
+        let overlay = CellShiftOverlay::capture(&host);
+        let mut guest_join = make_date_wb(DateSystem::D1900);
+        // Copy rendered cells as snapshot would.
+        for r in model.rect.0..=model.rect.2 {
+            for c in model.rect.1..=model.rect.3 {
+                if let Some(cell) = host.sheets[0].get(r, c) {
+                    guest_join.sheets[0].set(r, c, cell.into_owned());
+                }
+            }
+        }
+        assert!(overlay.apply_to_adopting_sheets(&mut guest_join));
+        assert_eq!(guest_join.date_system, DateSystem::D1904);
+        assert_eq!(guest_join.pivots.len(), 1);
+        assert!(
+            host.pivots[0].last_meta.drill_filter_at(1, 5).is_some(),
+            "host data cell must carry 1904 drill filter"
+        );
+        assert_eq!(
+            guest_join.pivots[0].last_meta.drill_filter_at(1, 5),
+            host.pivots[0].last_meta.drill_filter_at(1, 5),
+            "overlay pivot rehydration must run under host's D1904 date system"
+        );
+
+        // 2) Oversize `recompute_targets` patch applied onto D1904 guest must compute "1904" (not "1900")!
+        let mut guest_recompute = make_date_wb(DateSystem::D1904);
+        let patch = PivotSyncPatch {
+            label: "1904大透视表重算".into(),
+            pivots: vec![PortablePivotModel::from_model(&model, &host)],
+            recompute_targets: vec![PivotRecomputeTarget {
+                pivot_id: Some(model.id),
+                old_sheet: 0,
+                old_rect: None,
+            }],
+            ..PivotSyncPatch::default()
+        };
+        patch.apply_to_workbook(&mut guest_recompute).expect("apply D1904 recompute");
+        assert_eq!(
+            guest_recompute.sheets[0].value(1, 4),
+            Value::text("1904"),
+            "oversize recompute_targets must compute under wb.date_system (D1904)"
+        );
+        assert_eq!(
+            guest_recompute.sheets[0].value(2, 4),
+            Value::text("1905"),
+        );
+    }
+
+    #[test]
+    fn pivot_sync_oversize_recompute_targets_remap_across_sheet_changes() {
+        let mut host = sample_source_workbook();
+        let old_model = build_rendered_pivot(&mut host, 0, (0, 5));
+        host.pivots.push(old_model.clone());
+        let mut guest = host.clone();
+
+        // Move pivot from sheet 0 (Sales) to newly inserted sheet at index 0 ("透视表1"),
+        // shifting Sales from pre-index 0 to post-index 1!
+        let pivots_before = host.pivots.clone();
+        let new_sheet = Sheet::new("透视表1");
+        crate::sheet_ops::insert_sheet(&mut host, 0, new_sheet);
+        // Clear old pivot cells on Sales (now sheet 1).
+        for r in old_model.rect.0..=old_model.rect.2 {
+            for c in old_model.rect.1..=old_model.rect.3 {
+                host.sheets[1].set(r, c, Cell::default());
+            }
+        }
+        let mut moved = old_model.clone();
+        moved.target_sheet = 0;
+        moved.anchor = (0, 0);
+        let computed = compute_table_with_styles(&host.sheets[1], &host.styles, &moved);
+        let rect = write_table_styled(
+            &mut host.sheets[0],
+            &mut host.styles,
+            moved.anchor,
+            &computed,
+            &moved,
+        );
+        moved.rect = rect;
+        moved.last_meta = computed.meta;
+        moved.last_meta.rect = rect;
+        moved.last_meta.record_written_styles(&host.sheets[0]);
+        host.pivots = vec![moved.clone()];
+
+        // Force oversize fallback (> MAX_PIVOT_SYNC_CELLS deltas).
+        let huge_deltas: Vec<crate::undo::CellDelta> = (0..=(MAX_PIVOT_SYNC_CELLS as u32))
+            .map(|i| crate::undo::CellDelta {
+                dynamic: None,
+                sheet: 1,
+                row: i,
+                col: 10,
+                before: Cell::default(),
+                after: Cell::default(),
+                before_style: 0,
+                after_style: 0,
+            })
+            .collect();
+        let edit = crate::undo::PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: vec![(0, host.sheets[0].clone())],
+            linked_charts: Vec::new(),
+            deltas: huge_deltas,
+            col_widths: Vec::new(),
+            pivots_before,
+            pivots_after: host.pivots.clone(),
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+
+        let patch = PivotSyncPatch::from_undo_edit("移动大透视表至新工作表", &edit, &host, true);
+        assert!(patch.wire_valid());
+        assert_eq!(patch.recompute_targets.len(), 1);
+        assert_eq!(
+            patch.recompute_targets[0].old_sheet, 1,
+            "old_sheet must be remapped from pre-index 0 to post-index 1 after inserting sheet 0"
+        );
+        assert_eq!(patch.recompute_targets[0].old_rect, Some(old_model.rect));
+        assert!(patch.cells.is_empty());
+
+        let wire: PivotSyncPatch =
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        wire.apply_to_workbook(&mut guest)
+            .expect("apply oversize cross-sheet move");
+        assert_eq!(guest.sheets.len(), 2);
+        assert_eq!(guest.sheets[0].name, "透视表1");
+        assert_eq!(guest.sheets[1].name, "Sales");
+        // Old rect on Sales (post-index 1) must be cleared, and new sheet 0 must have the recomputed pivot!
+        for r in old_model.rect.0..=old_model.rect.2 {
+            for c in old_model.rect.1..=old_model.rect.3 {
+                assert_eq!(
+                    guest.sheets[1].value(r, c),
+                    Value::Empty,
+                    "old pivot cell on shifted sheet 1 must be cleared"
+                );
+            }
+        }
+        assert_eq!(guest.sheets[0].value(0, 0), host.sheets[0].value(0, 0));
+        assert_eq!(pivots_digest(&guest), pivots_digest(&host));
+
+        // Now test Forward + Undo of a huge new-sheet pivot where the pivot's own sheet is inserted then removed!
+        let mut undo_host = sample_source_workbook();
+        crate::sheet_ops::insert_sheet(&mut undo_host, 0, Sheet::new("透视表_大"));
+        let mut p_on_new = old_model.clone();
+        p_on_new.target_sheet = 0;
+        p_on_new.anchor = (0, 0);
+        let comp2 = compute_table_with_styles(&undo_host.sheets[1], &undo_host.styles, &p_on_new);
+        let rect2 = write_table_styled(
+            &mut undo_host.sheets[0],
+            &mut undo_host.styles,
+            (0, 0),
+            &comp2,
+            &p_on_new,
+        );
+        p_on_new.rect = rect2;
+        p_on_new.last_meta = comp2.meta;
+        p_on_new.last_meta.rect = rect2;
+        // Add >MAX_PIVOT_SYNC_CELLS cells onto the new sheet to trigger oversize fallback on Forward.
+        for i in 0..=(MAX_PIVOT_SYNC_CELLS as u32) {
+            undo_host.sheets[0].set(i + 20, 0, Cell { value: Value::Number(i as f64), formula: None });
+        }
+        undo_host.pivots = vec![p_on_new.clone()];
+        let undo_edit = crate::undo::PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: vec![(0, undo_host.sheets[0].clone())],
+            linked_charts: Vec::new(),
+            deltas: Vec::new(),
+            col_widths: Vec::new(),
+            pivots_before: Vec::new(),
+            pivots_after: vec![p_on_new],
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        let fwd_huge_patch = PivotSyncPatch::from_undo_edit("新建大透视表", &undo_edit, &undo_host, true);
+        assert!(fwd_huge_patch.wire_valid());
+        assert_eq!(fwd_huge_patch.inserted_sheets.len(), 1);
+        assert!(fwd_huge_patch.inserted_sheets[0].cells.is_empty());
+        assert_eq!(fwd_huge_patch.recompute_targets.len(), 1);
+        assert_eq!(fwd_huge_patch.recompute_targets[0].old_rect, None);
+
+        // After undo, sheet 0 ("透视表_大") is removed and wb_post_undo has only Sales at sheet 0.
+        let wb_post_undo = sample_source_workbook();
+        let undo_patch = PivotSyncPatch::from_undo_edit("撤销新建大透视表", &undo_edit, &wb_post_undo, false);
+        assert!(undo_patch.wire_valid());
+        assert_eq!(undo_patch.removed_sheets, vec![0]);
+        assert!(
+            undo_patch.recompute_targets.is_empty(),
+            "deleted pivot on a removed sheet must not emit a bogus recompute target onto surviving sheet 0"
+        );
     }
 }
