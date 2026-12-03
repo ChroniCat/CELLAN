@@ -611,6 +611,7 @@ impl CoordParticipant {
                             || f.criteria.keys().any(|&c| overflows(c))
                             || f.date_groups.keys().any(|&c| overflows(c))
                             || f.color_filters.keys().any(|&c| overflows(c))
+                            || f.multi_color_filters.keys().any(|&c| overflows(c))
                             || f.top_filters.keys().any(|&c| overflows(c))
                             || f.dynamic_filters.keys().any(|&c| overflows(c))))
             }),

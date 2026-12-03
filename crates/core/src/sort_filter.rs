@@ -1987,7 +1987,7 @@ impl DateGroupItem {
     }
 }
 
-/// 筛选列里的日期树（年 -> 月 -> 日）、各日期/颜色计数和唯一填充/字体颜色。
+/// 筛选列里的日期树（年 -> 月 -> 日）、各日期/颜色计数、唯一填充/字体颜色及空白格状态。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnFilterMeta {
     pub dates: std::collections::BTreeMap<i32, std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>>>,
@@ -1999,9 +1999,13 @@ pub struct ColumnFilterMeta {
     pub font_colors: Vec<[u8; 3]>,
     /// 与 `font_colors` 一一对应的单元格行数
     pub font_color_counts: Vec<u32>,
+    /// 该列数据区内（含合并数据格展开与级联隐藏语义）是否存在空白值。
+    pub has_blanks: bool,
+    /// 该列数据区内（含合并数据格展开与级联隐藏语义）空白值的行数计数。
+    pub blank_count: u32,
 }
 
-/// 一个筛选器：区域 + 每列允许的值 / 条件 / 日期分组 / 颜色筛选 / Top10 / 动态筛选
+/// 一个筛选器：区域 + 每列允许的值 / 条件 / 日期分组 / 颜色筛选 / 多色筛选 / Top10 / 动态筛选
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
     pub range: (u32, u32, u32, u32),
@@ -2011,12 +2015,45 @@ pub struct Filter {
     pub criteria: HashMap<u32, Criterion>,
     /// 列号 → 允许的日期层级分组（年 / 月 / 日）
     pub date_groups: HashMap<u32, Vec<DateGroupItem>>,
-    /// 列号 → 按单元格填充色或字体色筛选
+    /// 列号 → 单色按单元格填充色或字体色筛选（OOXML 兼容）
     pub color_filters: HashMap<u32, ColorFilter>,
+    /// 列号 → 多色按单元格填充色或字体色筛选（命中任一颜色即保留，OR 语义）
+    pub multi_color_filters: HashMap<u32, Vec<ColorFilter>>,
     /// 列号 → 前/后 N 项或 N% 筛选
     pub top_filters: HashMap<u32, TopFilter>,
     /// 列号 → 高于/低于平均或动态日期筛选
     pub dynamic_filters: HashMap<u32, DynamicFilter>,
+}
+
+/// 将筛选数据区内的合并单元格坐标 `(row, col)` 解析为其左上锚点 `(mr1, mc1)`。
+/// 仅处理起始行严格位于表头行之下（`mr1 > header_row && (mr2 > mr1 || col > mc1)`）的数据区合并格；
+/// 表头行及以上的合并格（如多级分组表头 `A1:A2`）绝不改写。
+#[inline]
+pub fn filter_data_merge_anchor(
+    sheet: &Sheet,
+    header_row: u32,
+    row: u32,
+    col: u32,
+) -> (u32, u32) {
+    if sheet.merges.is_empty() || row <= header_row {
+        return (row, col);
+    }
+    if let Some((mr1, mc1, mr2, _mc2)) = sheet.merges.at(row, col)
+        && mr1 > header_row
+        && (mr2 > mr1 || col > mc1)
+    {
+        return (mr1, mc1);
+    }
+    (row, col)
+}
+
+#[inline]
+fn is_value_blank(v: &Value) -> bool {
+    match v {
+        Value::Empty => true,
+        Value::Text(s) => s.is_empty(),
+        _ => false,
+    }
 }
 
 #[inline]
@@ -2324,6 +2361,7 @@ impl Filter {
             criteria: HashMap::new(),
             date_groups: HashMap::new(),
             color_filters: HashMap::new(),
+            multi_color_filters: HashMap::new(),
             top_filters: HashMap::new(),
             dynamic_filters: HashMap::new(),
         }
@@ -2331,6 +2369,8 @@ impl Filter {
 
     /// Compute hidden rows directly as coalesced intervals (`HiddenIndices`),
     /// matching native `&Value` without per-cell `display() -> parse::<f64>()` formatting.
+    /// Automatically resolves data merges (`mr1 > r1`) to their anchor
+    /// with zero overhead when `sheet.merges.is_empty()`.
     fn hidden_row_intervals_skip(&self, sheet: &Sheet, skip_allows_cols: Option<&HashSet<u32>>) -> crate::layout::HiddenIndices {
         let (r1, c1, r2_raw, c2) = self.range;
         if (self.allows.is_empty() && self.criteria.is_empty()) || r1 >= r2_raw {
@@ -2354,6 +2394,7 @@ impl Filter {
             return crate::layout::HiddenIndices::default();
         }
 
+        let first = r1 + 1;
         struct ColRule<'a> {
             col: u32,
             allows: Option<&'a HashSet<String>>,
@@ -2402,7 +2443,6 @@ impl Filter {
             })
             .collect();
 
-        let first = r1 + 1;
         if rules.iter().any(|r| !r.merges.is_empty()) {
             let mut intervals: Vec<(u32, u32)> = Vec::new();
             for r in first..=r2 {
@@ -2422,6 +2462,7 @@ impl Filter {
             }
             return crate::layout::HiddenIndices::from_intervals(intervals);
         }
+
         if let Some(req_idx) = rules.iter().position(|r| !r.empty_ok) {
             let req = &rules[req_idx];
             let mut intervals: Vec<(u32, u32)> = Vec::new();
@@ -2473,15 +2514,18 @@ impl Filter {
         out
     }
 
-    /// 支持日期分组、颜色、Top-N 与动态筛选的完整隐藏行区间计算（需要样式表与日期体系）。
+    /// 支持日期分组、单/多颜色、Top-N 与动态筛选的完整隐藏行区间计算（需要样式表与日期体系）。
     pub fn hidden_row_intervals_with_styles(
         &self,
         sheet: &Sheet,
         styles: &crate::style::StyleTable,
         sys: crate::model::DateSystem,
     ) -> crate::layout::HiddenIndices {
-        if self.date_groups.is_empty()
+        let has_date_groups = self.date_groups.values().any(|g| !g.is_empty());
+        let has_multi_colors = self.multi_color_filters.values().any(|v| !v.is_empty());
+        if !has_date_groups
             && self.color_filters.is_empty()
+            && !has_multi_colors
             && self.top_filters.is_empty()
             && self.dynamic_filters.is_empty()
         {
@@ -2515,6 +2559,7 @@ impl Filter {
                 .date_groups
                 .keys()
                 .chain(self.color_filters.keys())
+                .chain(self.multi_color_filters.keys())
                 .chain(self.top_filters.keys())
                 .chain(self.dynamic_filters.keys())
             {
@@ -2527,9 +2572,13 @@ impl Filter {
             }
         }
         let resolve_cell = |r: u32, col: u32| -> (u32, u32) {
-            col_merges
-                .get(&col)
-                .map_or((r, col), |cm| cm.resolve(r, col))
+            if col_merges.is_empty() {
+                (r, col)
+            } else {
+                col_merges
+                    .get(&col)
+                    .map_or((r, col), |cm| cm.resolve(r, col))
+            }
         };
 
         // 预计算 Top-N 阈值与 Above/Below Average 均值（仅扫描非空格 + O(N) select_nth_unstable_by）
@@ -2613,7 +2662,7 @@ impl Filter {
             }
         }
 
-        let mut is_date_style_cache: Vec<Option<bool>> = if self.date_groups.is_empty() {
+        let mut is_date_style_cache: Vec<Option<bool>> = if !has_date_groups {
             Vec::new()
         } else {
             vec![None; styles.len().max(1)]
@@ -2668,6 +2717,23 @@ impl Filter {
                         ColorFilter::Fill(target) => st.fill == target,
                         ColorFilter::Font(target) => st.color == target,
                     };
+                    if !matched {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep && has_multi_colors {
+                for (&col, cfs) in &self.multi_color_filters {
+                    if col < c1 || col > c2 || cfs.is_empty() {
+                        continue;
+                    }
+                    let (er, ec) = resolve_cell(r, col);
+                    let st = styles.get(sheet.style_of(er, ec));
+                    let matched = cfs.iter().any(|cf| match *cf {
+                        ColorFilter::Fill(target) => st.fill == target,
+                        ColorFilter::Font(target) => st.color == target,
+                    });
                     if !matched {
                         keep = false;
                         break;
@@ -2747,26 +2813,101 @@ impl Filter {
         out
     }
 
+    /// 获取某列全部活动的颜色筛选（合并 `color_filters` 与 `multi_color_filters`，去重保序）。
+    pub fn col_colors(&self, col: u32) -> Vec<ColorFilter> {
+        let mut out = Vec::new();
+        if let Some(&cf) = self.color_filters.get(&col) {
+            out.push(cf);
+        }
+        if let Some(list) = self.multi_color_filters.get(&col) {
+            for &cf in list {
+                if !out.contains(&cf) {
+                    out.push(cf);
+                }
+            }
+        }
+        out
+    }
+
+    /// 设置某列的颜色筛选：
+    /// - 0 个颜色：同时清除 `color_filters` 和 `multi_color_filters`；
+    /// - 1 个颜色：写入 `color_filters`（保持 OOXML 单色兼容）并移除 `multi_color_filters`；
+    /// - 2+ 个颜色：去重后写入 `multi_color_filters`（OR 语义）并移除 `color_filters`。
+    pub fn set_col_colors(&mut self, col: u32, colors: Vec<ColorFilter>) {
+        let mut dedup = Vec::with_capacity(colors.len());
+        for c in colors {
+            if !dedup.contains(&c) {
+                dedup.push(c);
+            }
+        }
+        match dedup.len() {
+            0 => {
+                self.color_filters.remove(&col);
+                self.multi_color_filters.remove(&col);
+            }
+            1 => {
+                self.color_filters.insert(col, dedup[0]);
+                self.multi_color_filters.remove(&col);
+            }
+            _ => {
+                self.color_filters.remove(&col);
+                self.multi_color_filters.insert(col, dedup);
+            }
+        }
+    }
+
+    /// 清除指定列上的全部 7 类筛选条件。
+    pub fn clear_col_all(&mut self, col: u32) {
+        self.allows.remove(&col);
+        self.criteria.remove(&col);
+        self.date_groups.remove(&col);
+        self.color_filters.remove(&col);
+        self.multi_color_filters.remove(&col);
+        self.top_filters.remove(&col);
+        self.dynamic_filters.remove(&col);
+    }
+
+    /// 清除所有列上的全部 7 类筛选条件（保留 `range`）。
+    pub fn clear_all_criteria(&mut self) {
+        self.allows.clear();
+        self.criteria.clear();
+        self.date_groups.clear();
+        self.color_filters.clear();
+        self.multi_color_filters.clear();
+        self.top_filters.clear();
+        self.dynamic_filters.clear();
+    }
+
     /// 构造去掉 `except_col` 筛选条件后的副本，用于级联筛选（仅展示其他列已放行行里的候选项）。
     pub fn without_col(&self, except_col: u32) -> Self {
         let mut f = self.clone();
-        f.allows.remove(&except_col);
-        f.criteria.remove(&except_col);
-        f.date_groups.remove(&except_col);
-        f.color_filters.remove(&except_col);
-        f.top_filters.remove(&except_col);
-        f.dynamic_filters.remove(&except_col);
+        f.clear_col_all(except_col);
         f
     }
 
-    /// 这列有没有任何筛选（值列表、条件、日期分组、颜色、Top10 或动态筛选）
+    /// 这列有没有任何筛选（值列表、条件、日期分组、单/多颜色、Top10 或动态筛选）
     pub fn is_filtered(&self, col: u32) -> bool {
         self.allows.get(&col).map(|a| !a.is_empty()).unwrap_or(false)
             || self.criteria.contains_key(&col)
             || self.date_groups.get(&col).is_some_and(|g| !g.is_empty())
             || self.color_filters.contains_key(&col)
+            || self
+                .multi_color_filters
+                .get(&col)
+                .is_some_and(|v| !v.is_empty())
             || self.top_filters.contains_key(&col)
             || self.dynamic_filters.contains_key(&col)
+    }
+
+    /// 这列是否存在活动筛选条目（包含显式空 `allows` 集与多色筛选）。
+    pub fn has_col(&self, col: u32) -> bool {
+        self.is_filtered(col) || self.allows.contains_key(&col)
+    }
+
+    /// 任意列是否存在单色或多色颜色筛选。
+    pub fn has_any_color_filter(&self) -> bool {
+        !self.color_filters.is_empty()
+            || self.multi_color_filters.values().any(|v| !v.is_empty())
     }
 
     /// 任意列是否存在活动筛选
@@ -2775,6 +2916,7 @@ impl Filter {
             || !self.criteria.is_empty()
             || self.date_groups.values().any(|g| !g.is_empty())
             || !self.color_filters.is_empty()
+            || self.multi_color_filters.values().any(|v| !v.is_empty())
             || !self.top_filters.is_empty()
             || !self.dynamic_filters.is_empty()
     }
@@ -3059,7 +3201,8 @@ pub fn advanced_filter(
     }
 }
 
-/// 扫描筛选列内的日期层级（年 -> 月 -> 日）、各日期/颜色计数以及出现的填充色/字体色。
+/// 扫描筛选列内的日期层级（年 -> 月 -> 日）、各日期/颜色计数、出现的填充色/字体色以及空白格状态。
+/// 自动识别数据区内的合并格（起始行 `> r1`），按左上锚点解析值、空白与样式。
 pub fn collect_column_dates_and_colors(
     sheet: &Sheet,
     styles: &crate::style::StyleTable,
@@ -3094,7 +3237,7 @@ pub fn collect_column_dates_and_colors_for_filter(
     )
 }
 
-/// 在已预计算 `other_hidden` 的前提下扫描筛选列内的日期层级（含每日计数）与颜色（含每色计数）。
+/// 在已预计算 `other_hidden` 的前提下扫描筛选列内的日期层级（含每日计数）、空白格计数与颜色（含每色计数）。
 pub fn collect_column_dates_and_colors_with_hidden(
     sheet: &Sheet,
     styles: &crate::style::StyleTable,
@@ -3167,12 +3310,15 @@ pub fn collect_column_dates_and_colors_with_hidden(
             }
             let (er, ec) = merges.resolve(r, col);
             let sid = sheet.style_of(er, ec);
-            if record_sid_n(sid, 1)
-                && let Value::Number(n) = sheet.value_ref(er, ec).as_ref()
-            {
+            let is_date = record_sid_n(sid, 1);
+            let v = sheet.value_ref(er, ec);
+            if is_value_blank(v.as_ref()) {
+                meta.blank_count = meta.blank_count.saturating_add(1);
+            } else if is_date && let Value::Number(n) = v.as_ref() {
                 record_date(*n);
             }
         }
+        meta.has_blanks = meta.blank_count > 0;
         for (day, cnt) in day_counts {
             if let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, day as f64) {
                 meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
@@ -3202,6 +3348,120 @@ pub fn collect_column_dates_and_colors_with_hidden(
         let page_r_lo = base + lo as u32;
         let page_r_hi = base + hi as u32;
         let page_hidden = other_hidden.filter(|h| h.intersects_range(page_r_lo, page_r_hi));
+        let visible_rows = match page_hidden {
+            Some(h) => h
+                .complement_in(page_r_lo, page_r_hi)
+                .into_iter()
+                .map(|(a, b)| b - a + 1)
+                .sum::<u32>(),
+            None => (hi - lo + 1) as u32,
+        };
+        if visible_rows == 0 {
+            continue;
+        }
+        let page_blanks = match col_slabs[page_idx] {
+            None => visible_rows,
+            Some(slab) => {
+                if let Some(h) = page_hidden {
+                    let mut blanks = 0u32;
+                    for (a, b) in h.complement_in(page_r_lo, page_r_hi) {
+                        for r in a..=b {
+                            let r_off = r - base;
+                            if slab
+                                .value_ref(r_off)
+                                .is_none_or(|v| is_value_blank(v.as_ref()))
+                            {
+                                blanks = blanks.saturating_add(1);
+                            }
+                        }
+                    }
+                    blanks
+                } else {
+                    let end = (hi + 1).min(slab.len());
+                    let nonblank = if lo >= end {
+                        0
+                    } else {
+                        match slab {
+                            crate::store::ColSlab::Numbers(ns) => {
+                                crate::store::NumberSlab::present_count_in(
+                                    &ns.present,
+                                    lo,
+                                    end - lo,
+                                ) as u32
+                            }
+                            crate::store::ColSlab::Values(vs) => {
+                                if let Some((codes, dict)) = vs.dict_text() {
+                                    if !dict.iter().skip(1).any(is_value_blank) {
+                                        crate::store::NumberSlab::present_count_in(
+                                            &vs.present,
+                                            lo,
+                                            end - lo,
+                                        ) as u32
+                                    } else {
+                                        codes[lo..end]
+                                            .iter()
+                                            .filter(|&&code| {
+                                                code != 0 && !is_value_blank(&dict[code as usize])
+                                            })
+                                            .count() as u32
+                                    }
+                                } else {
+                                    let hi_idx = end - 1;
+                                    let mut nb = 0u32;
+                                    for w in (lo / 64)..=(hi_idx / 64) {
+                                        let mut bits = vs.present[w];
+                                        if w == lo / 64 {
+                                            bits &= !0u64 << (lo % 64);
+                                        }
+                                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                        }
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            if vs
+                                                .get_val(w * 64 + tz)
+                                                .is_some_and(|v| !is_value_blank(v))
+                                            {
+                                                nb += 1;
+                                            }
+                                        }
+                                    }
+                                    nb
+                                }
+                            }
+                            crate::store::ColSlab::Mixed(cs) => {
+                                let pm = cs.row_mask();
+                                let hi_idx = end - 1;
+                                let mut nb = 0u32;
+                                for w in (lo / 64)..=(hi_idx / 64) {
+                                    let mut bits = pm[w];
+                                    if w == lo / 64 {
+                                        bits &= !0u64 << (lo % 64);
+                                    }
+                                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                    }
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        if cs
+                                            .get_cell(w * 64 + tz)
+                                            .is_some_and(|c| !is_value_blank(&c.value))
+                                        {
+                                            nb += 1;
+                                        }
+                                    }
+                                }
+                                nb
+                            }
+                        }
+                    };
+                    visible_rows.saturating_sub(nonblank)
+                }
+            }
+        };
+        meta.blank_count = meta.blank_count.saturating_add(page_blanks);
         let sc = sheet.styles.page_col(pi, col);
         let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
             Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
@@ -3209,17 +3469,6 @@ pub fn collect_column_dates_and_colors_with_hidden(
             _ => None,
         };
         if let Some(sid) = uniform_sid {
-            let visible_rows = match page_hidden {
-                Some(h) => h
-                    .complement_in(page_r_lo, page_r_hi)
-                    .into_iter()
-                    .map(|(a, b)| b - a + 1)
-                    .sum::<u32>(),
-                None => (hi - lo + 1) as u32,
-            };
-            if visible_rows == 0 {
-                continue;
-            }
             let is_date = record_sid_n(sid, visible_rows);
             if !is_date {
                 continue;
@@ -3325,6 +3574,7 @@ pub fn collect_column_dates_and_colors_with_hidden(
             }
         }
     }
+    meta.has_blanks = meta.blank_count > 0;
     for (day, cnt) in day_counts {
         if let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, day as f64) {
             meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
@@ -4657,5 +4907,255 @@ mod tests {
         for r in 14..=19 {
             assert!(hid_color.contains(&r));
         }
+    }
+
+    #[test]
+    fn vertical_data_merge_autofilter_choices_cascading_and_header_merge_preservation() {
+        let txt = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        let num = |n: f64| Cell { value: Value::Number(n), formula: None };
+        let mut styles = crate::style::StyleTable::new();
+        let yellow = [255u8, 255, 0];
+        let blue = [180u8, 210, 255];
+        let green = [190u8, 240, 190];
+        let yellow_sid = styles.intern(crate::style::CellStyle { fill: Some(yellow), ..Default::default() });
+        let blue_sid = styles.intern(crate::style::CellStyle { fill: Some(blue), ..Default::default() });
+        let green_sid = styles.intern(crate::style::CellStyle { fill: Some(green), ..Default::default() });
+
+        let mut sh = Sheet::new("MergedData");
+        // Multi-row header (rows 0..=1): A1:A2 vertical header merge, B1:C1 grouped banner, row 1 = filter header
+        sh.set(0, 0, txt("客户"));
+        sh.merge_range(0, 0, 1, 0);
+        sh.set(0, 1, txt("明细"));
+        sh.merge_range(0, 1, 0, 2);
+        sh.set(1, 1, txt("型号"));
+        sh.set(1, 2, txt("金额"));
+
+        // Data rows 2..=10:
+        // - Rows 2..=5: Col A vertically merged "客户甲" (yellow fill)
+        sh.set(2, 0, txt("客户甲"));
+        sh.set_style(2, 0, yellow_sid);
+        sh.merge_range(2, 0, 5, 0);
+        // - Rows 6..=8: Col A vertically merged "客户乙" (blue fill)
+        sh.set(6, 0, txt("客户乙"));
+        sh.set_style(6, 0, blue_sid);
+        sh.merge_range(6, 0, 8, 0);
+        // - Row 9: unmerged "客户丙" (green fill)
+        sh.set(9, 0, txt("客户丙"));
+        sh.set_style(9, 0, green_sid);
+        // - Row 10: unmerged blank in Col A
+
+        for (i, r) in (2..=10u32).enumerate() {
+            sh.set(r, 1, txt(&format!("M{}", i + 1)));
+            sh.set(r, 2, num(((i + 1) * 10) as f64));
+        }
+
+        // 1. Header merge A1:A2 (mr1=0 <= header_row=1) must NOT be treated as a data merge.
+        assert_eq!(filter_data_merge_anchor(&sh, 1, 1, 0), (1, 0));
+        assert_eq!(filter_data_merge_anchor(&sh, 1, 4, 0), (2, 0));
+
+        // 2. Filter Col A == "客户甲" keeps ALL merged detail rows 2..=5 and hides 6..=10 (header row 1 untouched).
+        let mut f = Filter::new(1, 0, 10, 2);
+        f.allows.insert(0, ["客户甲".to_string()].into_iter().collect());
+        let hid = f.hidden_row_intervals(&sh);
+        for r in 1..=5u32 {
+            assert!(!hid.contains(&r), "row {r} must remain visible for merged 客户甲");
+        }
+        for r in 6..=10u32 {
+            assert!(hid.contains(&r), "row {r} must be hidden");
+        }
+
+        // 3. Filter Col A == "" OR "客户丙" (`empty_ok == true`) must NOT treat slave rows 3..=5, 7..=8 as blank!
+        let mut f_blanks = Filter::new(1, 0, 10, 2);
+        f_blanks.allows.insert(0, ["".to_string(), "客户丙".to_string()].into_iter().collect());
+        let hid_b = f_blanks.hidden_row_intervals(&sh);
+        for r in 2..=8u32 {
+            assert!(hid_b.contains(&r), "merged non-blank row {r} must be hidden when filtering blanks+客户丙");
+        }
+        assert!(!hid_b.contains(&9), "客户丙 row 9 visible");
+        assert!(!hid_b.contains(&10), "true blank row 10 visible");
+
+        // 4. Compound filter: Col A == "客户甲" AND Col C > 25 -> keeps only rows 4 (30) and 5 (40).
+        let mut f_combo = Filter::new(1, 0, 10, 2);
+        f_combo.allows.insert(0, ["客户甲".to_string()].into_iter().collect());
+        f_combo.criteria.insert(2, Criterion::new(CmpOp::Gt, "25"));
+        let hid_c = f_combo.hidden_row_intervals(&sh);
+        assert!(hid_c.contains(&2) && hid_c.contains(&3));
+        assert!(!hid_c.contains(&4) && !hid_c.contains(&5));
+        for r in 6..=10u32 {
+            assert!(hid_c.contains(&r));
+        }
+
+        // 5. Color filter on Col A = yellow fill keeps ALL merged rows 2..=5!
+        let mut f_col = Filter::new(1, 0, 10, 2);
+        f_col.set_col_colors(0, vec![ColorFilter::Fill(Some(yellow))]);
+        let hid_col = f_col.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
+        for r in 2..=5u32 {
+            assert!(!hid_col.contains(&r), "merged yellow row {r} must stay visible");
+        }
+        for r in 6..=10u32 {
+            assert!(hid_col.contains(&r));
+        }
+
+        // 6. FilterColumn::choices on rows 2..=9 (no true blanks) must NOT emit a spurious empty choice.
+        let (choices_no_blank, _) = FilterColumn::new(&sh, (1, 0, 9, 2), 0).choices();
+        assert!(!choices_no_blank.iter().any(String::is_empty), "no spurious blank in {choices_no_blank:?}");
+        assert_eq!(choices_no_blank.len(), 3);
+        let (choices_with_blank, _) = FilterColumn::new(&sh, (1, 0, 10, 2), 0).choices();
+        assert!(choices_with_blank.iter().any(String::is_empty), "true blank row 10 must appear");
+
+        // 7. Cascading choices: filter Col B to "M3" (row 4, a non-anchor slave row in A3:A6) -> Col A shows "客户甲"!
+        let mut f_casc = Filter::new(1, 0, 10, 2);
+        f_casc.allows.insert(1, ["M3".to_string()].into_iter().collect());
+        let (casc_a, _) = cascading_column_choices(&sh, &f_casc, 0, &styles, crate::model::DateSystem::D1900);
+        assert_eq!(casc_a, vec![("客户甲".to_string(), "客户甲".to_string())]);
+
+        // 8. collect_column_dates_and_colors inherits anchor styles and reports exact has_blanks.
+        let meta_no_blank = collect_column_dates_and_colors(
+            &sh,
+            &styles,
+            crate::model::DateSystem::D1900,
+            (1, 0, 9, 2),
+            0,
+        );
+        assert!(!meta_no_blank.has_blanks);
+        assert_eq!(meta_no_blank.fill_colors, vec![Some(yellow), Some(blue), Some(green)]);
+        let meta_with_blank = collect_column_dates_and_colors(
+            &sh,
+            &styles,
+            crate::model::DateSystem::D1900,
+            (1, 0, 10, 2),
+            0,
+        );
+        assert!(meta_with_blank.has_blanks);
+    }
+
+    #[test]
+    fn multi_color_filter_or_semantics_and_helpers() {
+        let mut styles = crate::style::StyleTable::new();
+        let yellow = [255u8, 255, 0];
+        let blue = [180u8, 210, 255];
+        let red_font = [220u8, 0, 0];
+        let s_yellow = styles.intern(crate::style::CellStyle { fill: Some(yellow), ..Default::default() });
+        let s_blue = styles.intern(crate::style::CellStyle { fill: Some(blue), ..Default::default() });
+        let s_red = styles.intern(crate::style::CellStyle { color: red_font, ..Default::default() });
+
+        let mut sh = Sheet::new("Colors");
+        sh.set(0, 0, Cell { value: Value::Text("项目".into()), formula: None });
+        for r in 1..=4u32 {
+            sh.set(r, 0, Cell { value: Value::Text(format!("R{r}").into()), formula: None });
+        }
+        sh.set_style(1, 0, s_yellow);
+        sh.set_style(2, 0, s_blue);
+        sh.set_style(3, 0, s_red);
+        // row 4 default style
+
+        let mut f = Filter::new(0, 0, 4, 0);
+        // 1 color -> stored in `color_filters` (OOXML compatible)
+        f.set_col_colors(0, vec![ColorFilter::Fill(Some(yellow))]);
+        assert_eq!(f.color_filters.get(&0), Some(&ColorFilter::Fill(Some(yellow))));
+        assert!(f.multi_color_filters.is_empty());
+        assert_eq!(f.col_colors(0), vec![ColorFilter::Fill(Some(yellow))]);
+        assert!(f.has_col(0) && f.is_filtered(0) && f.has_any_active() && f.has_any_color_filter());
+
+        // 2+ colors (with duplicate) -> deduplicated in `multi_color_filters`, removed from `color_filters`
+        f.set_col_colors(
+            0,
+            vec![
+                ColorFilter::Fill(Some(yellow)),
+                ColorFilter::Fill(Some(blue)),
+                ColorFilter::Fill(Some(yellow)),
+            ],
+        );
+        assert!(f.color_filters.is_empty());
+        assert_eq!(
+            f.col_colors(0),
+            vec![ColorFilter::Fill(Some(yellow)), ColorFilter::Fill(Some(blue))]
+        );
+        let hid = f.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
+        assert!(!hid.contains(&1), "yellow row kept");
+        assert!(!hid.contains(&2), "blue row kept");
+        assert!(hid.contains(&3), "red-font row hidden");
+        assert!(hid.contains(&4), "default row hidden");
+
+        // Mixed fill + font multi-color OR semantics
+        f.set_col_colors(0, vec![ColorFilter::Fill(Some(yellow)), ColorFilter::Font(red_font)]);
+        let hid_mix = f.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
+        assert!(!hid_mix.contains(&1) && !hid_mix.contains(&3));
+        assert!(hid_mix.contains(&2) && hid_mix.contains(&4));
+
+        // 0 colors -> clears both
+        f.set_col_colors(0, vec![]);
+        assert!(!f.has_col(0) && !f.has_any_active() && !f.has_any_color_filter());
+
+        // clear_col_all & clear_all_criteria clear all 7 filter maps
+        f.allows.insert(0, ["R1".into()].into_iter().collect());
+        f.criteria.insert(0, Criterion::new(CmpOp::Contains, "R"));
+        f.date_groups.insert(0, vec![DateGroupItem { year: 2026, month: None, day: None }]);
+        f.color_filters.insert(0, ColorFilter::Fill(Some(yellow)));
+        f.multi_color_filters.insert(0, vec![ColorFilter::Fill(Some(blue)), ColorFilter::Font(red_font)]);
+        f.top_filters.insert(0, TopFilter { top: true, count: 2, percent: false });
+        f.dynamic_filters.insert(0, DynamicFilter::AboveAverage);
+        assert!(!f.without_col(0).has_any_active());
+
+        let mut f2 = f.clone();
+        f2.clear_col_all(0);
+        assert!(!f2.has_col(0) && !f2.has_any_active());
+
+        f.clear_all_criteria();
+        assert!(!f.has_any_active());
+        assert_eq!(f.range, (0, 0, 4, 0));
+    }
+
+    #[test]
+    fn date_filter_blanks_meta_and_or_filtering() {
+        let mut styles = crate::style::StyleTable::new();
+        let date_sid = styles.intern(crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let mut sh = Sheet::new("Dates");
+        sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+        // 2026-07-12 = 46215, 2026-08-05 = 46239, 2025-12-01 = 45992
+        let d_jul = crate::formula::functions::date_to_serial_in(crate::model::DateSystem::D1900, 2026, 7, 12).unwrap();
+        let d_aug = crate::formula::functions::date_to_serial_in(crate::model::DateSystem::D1900, 2026, 8, 5).unwrap();
+        let d_old = crate::formula::functions::date_to_serial_in(crate::model::DateSystem::D1900, 2025, 12, 1).unwrap();
+
+        // Rows 1..=2 vertically merged 2026-07-12
+        sh.set(1, 0, Cell { value: Value::Number(d_jul), formula: None });
+        sh.set_style(1, 0, date_sid);
+        sh.merge_range(1, 0, 2, 0);
+        // Row 3: 2026-08-05
+        sh.set(3, 0, Cell { value: Value::Number(d_aug), formula: None });
+        sh.set_style(3, 0, date_sid);
+        // Row 4: 2025-12-01
+        sh.set(4, 0, Cell { value: Value::Number(d_old), formula: None });
+        sh.set_style(4, 0, date_sid);
+        // Row 5: blank date, non-empty col B
+        sh.set(5, 1, Cell { value: Value::Text("空白行".into()), formula: None });
+
+        let meta_full = collect_column_dates_and_colors(&sh, &styles, crate::model::DateSystem::D1900, (0, 0, 4, 1), 0);
+        assert!(!meta_full.has_blanks, "rows 1..=4 are all populated (with 1..=2 merged)");
+        assert!(meta_full.dates.get(&2026).and_then(|m| m.get(&7)).is_some_and(|ds| ds.contains(&12)));
+
+        let meta_with_blank = collect_column_dates_and_colors(&sh, &styles, crate::model::DateSystem::D1900, (0, 0, 5, 1), 0);
+        assert!(meta_with_blank.has_blanks, "row 5 blank must set has_blanks=true");
+
+        // (a) date_groups (2026-07) + allows {""} -> keeps merged rows 1, 2 AND blank row 5; hides 3, 4!
+        let mut f_or = Filter::new(0, 0, 5, 1);
+        f_or.date_groups.insert(0, vec![DateGroupItem { year: 2026, month: Some(7), day: None }]);
+        f_or.allows.insert(0, [String::new()].into_iter().collect());
+        let hid_or = f_or.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
+        assert!(!hid_or.contains(&1) && !hid_or.contains(&2), "2026-07 merged rows kept");
+        assert!(hid_or.contains(&3) && hid_or.contains(&4), "other dates hidden");
+        assert!(!hid_or.contains(&5), "blank row kept via OR");
+
+        // (b) date_groups empty + allows {""} -> keeps ONLY blank row 5; hides 1..=4 (including merged slave row 2)!
+        let mut f_blanks_only = Filter::new(0, 0, 5, 1);
+        f_blanks_only.allows.insert(0, [String::new()].into_iter().collect());
+        let hid_bo = f_blanks_only.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
+        for r in 1..=4u32 {
+            assert!(hid_bo.contains(&r), "populated date row {r} must be hidden");
+        }
+        assert!(!hid_bo.contains(&5), "blank row 5 kept");
     }
 }

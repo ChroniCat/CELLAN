@@ -20,6 +20,15 @@ fn col_name_abs(c: u32) -> String {
     format!("${}", sheetcore::col_label(c))
 }
 
+fn cell_anchor_in_sheet(sh: &sheetcore::Sheet, r: u32, c: u32) -> (u32, u32) {
+    for &(mr1, mc1, mr2, mc2) in &sh.merges {
+        if r >= mr1 && r <= mr2 && c >= mc1 && c <= mc2 {
+            return (mr1, mc1);
+        }
+    }
+    (r, c)
+}
+
 impl SheetApp {
     /// 记录最近颜色（去重，最多保留 8 个）
     pub(crate) fn push_recent_color(&mut self, rgb: [u8; 3]) {
@@ -157,11 +166,12 @@ impl SheetApp {
         let (r, c) = self.sel;
         let (val_text, disp_text) = {
             let sh = self.wb.sheet(self.sheet_idx);
-            let cell = sh.get(r, c);
+            let (ar, ac) = cell_anchor_in_sheet(sh, r, c);
+            let cell = sh.get(ar, ac);
             match cell {
                 Some(cell) => {
                     let raw = cell.value.display();
-                    let st = self.wb.styles.get(sh.style_of(r, c));
+                    let st = self.wb.styles.get(sh.style_of(ar, ac));
                     let disp = sheetcore::style::format_value_in(
                         self.wb.date_system,
                         &cell.value,
@@ -172,6 +182,8 @@ impl SheetApp {
                 None => (String::new(), String::new()),
             }
         };
+        let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+        let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if sh.filter.is_none() {
             let Some(reg) = sheetcore::sort_filter::infer_autofilter_range(sh, (r, c), (r, c)) else {
@@ -180,19 +192,24 @@ impl SheetApp {
             };
             sh.filter = Some(sheetcore::sort_filter::Filter::new(reg.0, reg.1, reg.2, reg.3));
         }
+        let mut applied = false;
         if let Some(f) = sh.filter.as_mut() {
             if c >= f.range.1 && c <= f.range.3 {
-                f.criteria.remove(&c);
-                f.date_groups.remove(&c);
-                f.color_filters.remove(&c);
+                f.clear_col_all(c);
                 let mut set = std::collections::HashSet::new();
                 set.insert(val_text.clone());
                 f.allows.insert(c, set);
                 sh.filter_dirty = true;
+                applied = true;
             }
+        }
+        if !applied {
+            self.status = "当前单元格不在筛选区域内".into();
+            return;
         }
         self.clear_notice_tag("filter_err");
         self.recalc_filter_hidden();
+        self.record_filter_undo("按单元格值筛选", before_filter, before_hidden);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         let disp = if disp_text.is_empty() {
@@ -201,6 +218,99 @@ impl SheetApp {
             disp_text.as_str()
         };
         self.status = format!("已按所选值 \"{disp}\" 筛选");
+    }
+
+    /// WPS：按所选单元格的填充色筛选
+    pub(crate) fn filter_by_cell_fill_color(&mut self) {
+        self.filter_by_cell_color(false);
+    }
+
+    /// WPS：按所选单元格的字体色筛选
+    pub(crate) fn filter_by_cell_font_color(&mut self) {
+        self.filter_by_cell_color(true);
+    }
+
+    fn filter_by_cell_color(&mut self, by_font: bool) {
+        if self.edit_blocked() {
+            return;
+        }
+        if self.prot_denied(sheetcore::protection::ProtOp::AutoFilter, "使用自动筛选") {
+            return;
+        }
+        let (sr1, sc1, sr2, sc2) = self.sel_rect();
+        let whole_axis = (sr1 == 0 && sr2 >= sheetcore::sync::MAX_ROWS - 1)
+            || (sc1 == 0 && sc2 >= sheetcore::sync::MAX_COLS - 1);
+        if whole_axis {
+            self.set_notice(crate::NoticeBanner {
+                level: crate::NoticeLevel::Warn,
+                title: if by_font {
+                    "无法按所选单元格的字体色筛选"
+                } else {
+                    "无法按所选单元格的填充色筛选"
+                }
+                .into(),
+                detail: "请先选中数据区里的某一个单元格，或直接点击「筛选」按钮".into(),
+                actions: Vec::new(),
+                tag: Some("filter_err"),
+                target_doc_uid: Some(self.doc_uid),
+            });
+            return;
+        }
+        let (r, c) = self.sel;
+        let (cf, color_desc) = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let (ar, ac) = cell_anchor_in_sheet(sh, r, c);
+            let st = self.wb.styles.get(sh.style_of(ar, ac));
+            if by_font {
+                let fc = st.color;
+                (
+                    sheetcore::sort_filter::ColorFilter::Font(fc),
+                    format!("字体色 #{:02X}{:02X}{:02X}", fc[0], fc[1], fc[2]),
+                )
+            } else {
+                let desc = match st.fill {
+                    Some([rr, gg, bb]) => format!("填充色 #{rr:02X}{gg:02X}{bb:02X}"),
+                    None => "无填充".into(),
+                };
+                (sheetcore::sort_filter::ColorFilter::Fill(st.fill), desc)
+            }
+        };
+        let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
+        let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+        let sh = self.wb.sheet_mut(self.sheet_idx);
+        if sh.filter.is_none() {
+            let Some(reg) = sheetcore::sort_filter::infer_autofilter_range(sh, (r, c), (r, c)) else {
+                self.status = "数据区域太小，无法按颜色筛选".into();
+                return;
+            };
+            sh.filter = Some(sheetcore::sort_filter::Filter::new(reg.0, reg.1, reg.2, reg.3));
+        }
+        let mut applied = false;
+        if let Some(f) = sh.filter.as_mut() {
+            if c >= f.range.1 && c <= f.range.3 {
+                f.clear_col_all(c);
+                f.set_col_colors(c, vec![cf]);
+                sh.filter_dirty = true;
+                applied = true;
+            }
+        }
+        if !applied {
+            self.status = "当前单元格不在筛选区域内".into();
+            return;
+        }
+        self.clear_notice_tag("filter_err");
+        self.recalc_filter_hidden();
+        self.record_filter_undo(
+            if by_font { "按字体色筛选" } else { "按填充色筛选" },
+            before_filter,
+            before_hidden,
+        );
+        self.wb.dirty = true;
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        self.status = match self.filter_match_summary() {
+            Some(summary) => format!("已按所选{color_desc}筛选（{summary}）"),
+            None => format!("已按所选{color_desc}筛选"),
+        };
     }
 
     /// 稀疏页感知的「当前区域」探测：直接委托底层 `Store` 页级 `row_mask` / `col_nonempty` 位图实现，

@@ -121,9 +121,40 @@ pub(super) struct Choices {
     query: String,
     pub(super) numeric: bool,
     pub(super) wake: Option<egui::Context>,
+    /// 搜索非空时的「将当前所选内容添加到筛选器」选项（默认 false）
+    pub(super) add_search_to_selection: bool,
+    /// 搜索模式中用户在当前搜索结果里主动取消勾选的原始下标集合（搜索词改变时清空，默认全选搜索结果）
+    search_unchecked: HashSet<usize>,
+    /// 当前是否处于非空搜索结果模式
+    search_active: bool,
+    /// 日期层级筛选：是否勾选「(空白)」
+    pub(super) date_include_blanks: bool,
+    /// 日期层级筛选搜索模式：上次去空白小写搜索词
+    pub(super) date_search_query: String,
+    /// 日期层级筛选搜索模式：用户在搜索结果中取消勾选的日期集合
+    pub(super) date_search_unchecked: HashSet<(i32, u32, u32)>,
+    /// 日期层级筛选搜索模式：用户在搜索结果中取消勾选「(空白)」
+    pub(super) date_search_blank_unchecked: bool,
+    /// 筛选弹窗当前宽度（<= 0.0 表示使用默认宽度）
+    pub(super) popup_width: f32,
+    /// 筛选弹窗列表区域自定义高度（拖拽下边/右下角缩放时更新）
+    pub(super) popup_list_height: Option<f32>,
 }
 
 impl Choices {
+    pub(super) fn preserve_ui_state(&mut self, prev: &Self) {
+        self.add_search_to_selection = prev.add_search_to_selection;
+        self.date_include_blanks = prev.date_include_blanks;
+        self.date_search_query = prev.date_search_query.clone();
+        self.date_search_unchecked = prev.date_search_unchecked.clone();
+        self.date_search_blank_unchecked = prev.date_search_blank_unchecked;
+        self.popup_width = prev.popup_width;
+        self.popup_list_height = prev.popup_list_height;
+        if self.wake.is_none() {
+            self.wake = prev.wake.clone();
+        }
+    }
+
     #[inline]
     pub(super) fn item_checked(&self, idx: usize) -> bool {
         let base = self.default_override.unwrap_or(self.items[idx].1);
@@ -136,11 +167,90 @@ impl Choices {
     }
 
     #[inline]
-    fn shown_len(&self) -> usize {
+    pub(super) fn shown_len(&self) -> usize {
         if self.all_shown {
             self.items.len()
         } else {
             self.shown.len()
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_search_active(&self) -> bool {
+        self.search_active
+    }
+
+    #[inline]
+    pub(super) fn search_checked_count(&self) -> usize {
+        if self.search_active {
+            self.shown.len().saturating_sub(self.search_unchecked.len())
+        } else {
+            self.checked_total
+        }
+    }
+
+    #[inline]
+    pub(super) fn search_checked_rows(&self) -> u64 {
+        if !self.search_active {
+            return self.checked_rows_total;
+        }
+        let unchecked_rows: u64 = self
+            .search_unchecked
+            .iter()
+            .map(|&idx| u64::from(self.item_count(idx)))
+            .sum();
+        self.shown_rows.saturating_sub(unchecked_rows)
+    }
+
+    /// 预览点击「确定」后将保留的总行数
+    #[inline]
+    pub(super) fn preview_apply_rows(&self) -> u64 {
+        if !self.search_active {
+            self.checked_rows_total
+        } else if !self.add_search_to_selection {
+            self.search_checked_rows()
+        } else {
+            let checked_in_shown: u64 = self
+                .shown
+                .iter()
+                .filter(|&&idx| self.item_checked(idx))
+                .map(|&idx| u64::from(self.item_count(idx)))
+                .sum();
+            self.checked_rows_total.saturating_sub(checked_in_shown) + self.search_checked_rows()
+        }
+    }
+
+    /// 预览点击「确定」后将保留的唯一值数量（O(1)）
+    #[inline]
+    pub(super) fn preview_apply_count(&self) -> usize {
+        if !self.search_active {
+            self.checked_total
+        } else if !self.add_search_to_selection {
+            self.shown.len().saturating_sub(self.search_unchecked.len())
+        } else {
+            self.checked_total.saturating_sub(self.checked)
+                + self.shown.len().saturating_sub(self.search_unchecked.len())
+        }
+    }
+
+    /// 同步搜索框输入（自动忽略首尾空白）：
+    /// - 搜索词从空变非空或变化时，重置 `search_unchecked` 使所有匹配搜索结果默认勾选（对齐 Excel/WPS）；
+    /// - 搜索词清空时退出搜索模式并保留原始勾选状态不变。
+    pub(super) fn sync_search(&mut self, search: &str) {
+        let trimmed = search.trim();
+        if trimmed.is_empty() {
+            if !self.all_shown || !self.query.is_empty() || self.search_active {
+                self.search("");
+                self.search_unchecked.clear();
+                self.search_active = false;
+                self.add_search_to_selection = false;
+            }
+            return;
+        }
+        if !self.search_active || self.query != trimmed {
+            self.search(trimmed);
+            self.search_unchecked.clear();
+            self.search_active = true;
         }
     }
 
@@ -218,6 +328,67 @@ impl Choices {
             }
         }
         out
+    }
+
+    /// 消费选项表按 Excel/WPS 语义生成最终 `(放行集合, 是否全选, 保留项数)`：
+    /// - 搜索词为空：保持原全量列表行为；
+    /// - 搜索词非空且 `!add_search_to_selection`：仅保留当前可见搜索结果中被勾选的项（排除所有未匹配项）；
+    /// - 搜索词非空且 `add_search_to_selection`：将搜索结果中已勾选项与搜索外原本已勾选项求并集。
+    pub(super) fn into_allowed_set_for_apply(
+        mut self,
+        search: &str,
+    ) -> (HashSet<String>, bool, usize) {
+        self.sync_search(search);
+        let total = self.items.len();
+        if !self.search_active {
+            let count = self.checked_total;
+            let all_on = count == total;
+            let set = if all_on {
+                HashSet::new()
+            } else {
+                self.into_allowed_set()
+            };
+            return (set, all_on, count);
+        }
+        if !self.add_search_to_selection {
+            let count = self.shown.len().saturating_sub(self.search_unchecked.len());
+            let all_on = count == total;
+            if all_on {
+                return (HashSet::new(), true, count);
+            }
+            let mut out = HashSet::with_capacity(count);
+            for &idx in &self.shown {
+                if !self.search_unchecked.contains(&idx) {
+                    out.insert(std::mem::take(&mut self.items[idx].0));
+                }
+            }
+            return (out, false, count);
+        }
+        let mut in_shown = vec![false; total];
+        for &idx in &self.shown {
+            in_shown[idx] = true;
+        }
+        let default_override = self.default_override;
+        let toggled = self.toggled;
+        let search_unchecked = self.search_unchecked;
+        let expected = self.checked_total.saturating_sub(self.checked)
+            + self.shown.len().saturating_sub(search_unchecked.len());
+        if expected == total {
+            return (HashSet::new(), true, expected);
+        }
+        let mut out = HashSet::with_capacity(expected);
+        for (i, (v, base)) in self.items.into_iter().enumerate() {
+            let keep = if in_shown[i] {
+                !search_unchecked.contains(&i)
+            } else {
+                default_override.unwrap_or(base) ^ toggled.contains(&i)
+            };
+            if keep {
+                out.insert(v);
+            }
+        }
+        let count = out.len();
+        (out, count == total, count)
     }
 
     fn prepare(
@@ -326,69 +497,94 @@ impl Choices {
         search: &str,
         changes: &mut Arc<HashMap<String, bool>>,
     ) {
-        self.search(search);
+        self.sync_search(search);
         let visible_len = self.shown_len();
+        let search_active = self.search_active;
+        let show_empty_hint = search_active && visible_len == 0;
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("filter_list")
             .max_height(height)
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show_rows(ui, 20.0, 1 + visible_len, |ui, rows| {
+            .show_rows(ui, 20.0, 1 + visible_len + usize::from(show_empty_hint), |ui, rows| {
                 for row in rows {
                     if row == 0 {
-                        let all = visible_len > 0 && self.checked == visible_len;
-                        let all_label = if self.all_shown {
-                            "(全选)"
-                        } else {
-                            "(全选搜索结果)"
-                        };
                         let all_count = ui_kit::format_count(self.shown_rows);
-                        if checkbox_with_count(
-                            ui,
-                            all_label,
-                            Some(all_count.as_str()),
-                            all,
-                            self.checked > 0 && !all,
-                        ) {
-                            let target = !all;
-                            if self.all_shown {
-                                // O(1) 全选/取消全选：零循环、零 String 克隆！
-                                self.default_override = Some(target);
-                                self.toggled.clear();
-                                self.bulk_draft = Some(target);
-                                Arc::make_mut(changes).clear();
-                                self.checked = if target { visible_len } else { 0 };
-                                self.checked_total = self.checked;
-                                self.checked_rows_total = if target { self.total_rows } else { 0 };
-                            } else {
-                                for pos in 0..visible_len {
-                                    let i = self.shown[pos];
-                                    if self.item_checked(i) != target {
-                                        if !self.toggled.insert(i) {
-                                            self.toggled.remove(&i);
-                                        }
-                                        let c = u64::from(self.item_count(i));
-                                        if target {
-                                            self.checked_rows_total += c;
-                                        } else {
-                                            self.checked_rows_total =
-                                                self.checked_rows_total.saturating_sub(c);
-                                        }
-                                    }
-                                    if visible_len <= 4_096 {
-                                        Arc::make_mut(changes)
-                                            .insert(self.items[i].0.clone(), target);
-                                    }
+                        if search_active {
+                            let sel = self.search_checked_count();
+                            let all = visible_len > 0 && sel == visible_len;
+                            if checkbox_with_count(
+                                ui,
+                                "(全选搜索结果)",
+                                Some(all_count.as_str()),
+                                all,
+                                sel > 0 && !all,
+                            ) {
+                                if all {
+                                    self.search_unchecked.extend(self.shown.iter().copied());
+                                } else {
+                                    self.search_unchecked.clear();
                                 }
-                                self.checked_total -= self.checked;
-                                self.checked = if target { visible_len } else { 0 };
-                                self.checked_total += self.checked;
+                            }
+                        } else {
+                            let all = visible_len > 0 && self.checked == visible_len;
+                            if checkbox_with_count(
+                                ui,
+                                "(全选)",
+                                Some(all_count.as_str()),
+                                all,
+                                self.checked > 0 && !all,
+                            ) {
+                                let target = !all;
+                                if self.all_shown {
+                                    // O(1) 全选/取消全选：零循环、零 String 克隆！
+                                    self.default_override = Some(target);
+                                    self.toggled.clear();
+                                    self.bulk_draft = Some(target);
+                                    Arc::make_mut(changes).clear();
+                                    self.checked = if target { visible_len } else { 0 };
+                                    self.checked_total = self.checked;
+                                    self.checked_rows_total =
+                                        if target { self.total_rows } else { 0 };
+                                } else {
+                                    for pos in 0..visible_len {
+                                        let i = self.shown[pos];
+                                        if self.item_checked(i) != target {
+                                            if !self.toggled.insert(i) {
+                                                self.toggled.remove(&i);
+                                            }
+                                            let c = u64::from(self.item_count(i));
+                                            if target {
+                                                self.checked_rows_total += c;
+                                            } else {
+                                                self.checked_rows_total =
+                                                    self.checked_rows_total.saturating_sub(c);
+                                            }
+                                        }
+                                        if visible_len <= 4_096 {
+                                            Arc::make_mut(changes)
+                                                .insert(self.items[i].0.clone(), target);
+                                        }
+                                    }
+                                    self.checked_total -= self.checked;
+                                    self.checked = if target { visible_len } else { 0 };
+                                    self.checked_total += self.checked;
+                                }
                             }
                         }
+                    } else if show_empty_hint && row == 1 {
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("无匹配项").size(12.0).weak());
+                        });
                     } else {
                         let i = self.shown_index(row - 1);
-                        let on = self.item_checked(i);
+                        let on = if search_active {
+                            !self.search_unchecked.contains(&i)
+                        } else {
+                            self.item_checked(i)
+                        };
                         let value = &self.items[i].0;
                         let label =
                             choice_display_label(value.as_str(), self.labels.get(i).map(String::as_str));
@@ -396,30 +592,215 @@ impl Choices {
                         let cnt_text = (cnt > 0).then(|| ui_kit::format_count(u64::from(cnt)));
                         if checkbox_with_count(ui, label.as_ref(), cnt_text.as_deref(), on, false) {
                             let next = !on;
-                            if !self.toggled.insert(i) {
-                                self.toggled.remove(&i);
-                            }
-                            if self.default_override.is_none() {
-                                self.toggled.remove(&i);
-                                self.items[i].1 = next;
-                            }
-                            Arc::make_mut(changes).insert(self.items[i].0.clone(), next);
-                            let c = u64::from(cnt);
-                            if next {
-                                self.checked += 1;
-                                self.checked_total += 1;
-                                self.checked_rows_total += c;
+                            if search_active {
+                                if next {
+                                    self.search_unchecked.remove(&i);
+                                } else {
+                                    self.search_unchecked.insert(i);
+                                }
                             } else {
-                                self.checked -= 1;
-                                self.checked_total -= 1;
-                                self.checked_rows_total =
-                                    self.checked_rows_total.saturating_sub(c);
+                                if !self.toggled.insert(i) {
+                                    self.toggled.remove(&i);
+                                }
+                                if self.default_override.is_none() {
+                                    self.toggled.remove(&i);
+                                    self.items[i].1 = next;
+                                }
+                                Arc::make_mut(changes).insert(self.items[i].0.clone(), next);
+                                let c = u64::from(cnt);
+                                if next {
+                                    self.checked += 1;
+                                    self.checked_total += 1;
+                                    self.checked_rows_total += c;
+                                } else {
+                                    self.checked -= 1;
+                                    self.checked_total -= 1;
+                                    self.checked_rows_total =
+                                        self.checked_rows_total.saturating_sub(c);
+                                }
                             }
                         }
                     }
                 }
             });
     }
+}
+
+/// 日期层级筛选：判断查询词是否匹配「(空白)」项。
+pub(crate) fn date_blank_matches_query(raw_query: &str) -> bool {
+    let q = raw_query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let q_clean = q.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）'));
+    if q_clean.is_empty() {
+        return false;
+    }
+    "空白".contains(q_clean)
+        || (q_clean.len() >= 2 && ("blank".starts_with(q_clean) || "empty".starts_with(q_clean)))
+}
+
+/// 日期层级筛选：灵活匹配年/月/日查询词（支持 `2026`、`2026年`、`2026-07`、`2026/7`、`2026/7/12`、`7月`、`12日`、`7月12日` 等）。
+pub(crate) fn date_day_matches_query(year: i32, month: u32, day: u32, raw_query: &str) -> bool {
+    let q = raw_query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    // 1. 中文结构化日期词（如 "2026年"、"7月"、"12日"、"2026年7月12日"、"7月12日"）
+    if q.contains('年') || q.contains('月') || q.contains('日') || q.contains('号') {
+        let mut rest = q.as_str();
+        let mut matched_any = false;
+        let mut parsed_ok = true;
+        let mut want_y: Option<i32> = None;
+        let mut want_m: Option<u32> = None;
+        let mut want_d: Option<u32> = None;
+        let mut leading_zero_m = false;
+        let mut leading_zero_d = false;
+        while !rest.is_empty() {
+            let num_end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if num_end == 0 {
+                parsed_ok = false;
+                break;
+            }
+            let num_str = &rest[..num_end];
+            rest = &rest[num_end..];
+            if let Some(after) = rest.strip_prefix('年') {
+                match num_str.parse::<i32>() {
+                    Ok(v) if want_y.is_none() => {
+                        want_y = Some(v);
+                        matched_any = true;
+                        rest = after.trim_start();
+                    }
+                    _ => {
+                        parsed_ok = false;
+                        break;
+                    }
+                }
+            } else if let Some(after) = rest.strip_prefix('月') {
+                match num_str.parse::<u32>() {
+                    Ok(v) if want_m.is_none() => {
+                        want_m = Some(v);
+                        matched_any = true;
+                        rest = after.trim_start();
+                    }
+                    _ => {
+                        parsed_ok = false;
+                        break;
+                    }
+                }
+            } else if let Some(after) = rest.strip_prefix('日').or_else(|| rest.strip_prefix('号')) {
+                match num_str.parse::<u32>() {
+                    Ok(v) if want_d.is_none() => {
+                        want_d = Some(v);
+                        matched_any = true;
+                        rest = after.trim_start();
+                    }
+                    _ => {
+                        parsed_ok = false;
+                        break;
+                    }
+                }
+            } else if rest.is_empty() {
+                if want_y.is_some() && want_m.is_none() {
+                    if num_str == "0" {
+                        leading_zero_m = true;
+                        matched_any = true;
+                    } else if let Ok(v) = num_str.parse::<u32>() {
+                        want_m = Some(v);
+                        matched_any = true;
+                    } else {
+                        parsed_ok = false;
+                    }
+                } else if want_m.is_some() && want_d.is_none() {
+                    if num_str == "0" {
+                        leading_zero_d = true;
+                        matched_any = true;
+                    } else if let Ok(v) = num_str.parse::<u32>() {
+                        want_d = Some(v);
+                        matched_any = true;
+                    } else {
+                        parsed_ok = false;
+                    }
+                } else {
+                    parsed_ok = false;
+                }
+                break;
+            } else {
+                parsed_ok = false;
+                break;
+            }
+        }
+        if parsed_ok && matched_any {
+            return want_y.is_none_or(|y| y == year)
+                && want_m.is_none_or(|m| m == month)
+                && (!leading_zero_m || (1..=9).contains(&month))
+                && want_d.is_none_or(|d| d == day)
+                && (!leading_zero_d || (1..=9).contains(&day));
+        }
+    }
+
+    // 2. 分隔符日期词（如 "2026-07"、"2026/7"、"2026/7/12"、"2026.7.12"、"7/12"）
+    if q.contains('-') || q.contains('/') || q.contains('.') {
+        let parts: Vec<&str> = q.split(['-', '/', '.']).collect();
+        if (2..=3).contains(&parts.len())
+            && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+            && !parts[0].is_empty()
+        {
+            if parts[0].len() == 4 {
+                let Ok(qy) = parts[0].parse::<i32>() else {
+                    return false;
+                };
+                if year != qy {
+                    return false;
+                }
+                if parts[1].is_empty() {
+                    return true;
+                }
+                if parts[1] == "0" {
+                    if !(1..=9).contains(&month) {
+                        return false;
+                    }
+                } else {
+                    let Ok(qm) = parts[1].parse::<u32>() else {
+                        return false;
+                    };
+                    if month != qm {
+                        return false;
+                    }
+                }
+                if parts.len() == 2 || parts[2].is_empty() {
+                    return true;
+                }
+                if parts[2] == "0" {
+                    return (1..=9).contains(&day);
+                }
+                return parts[2].parse::<u32>().ok() == Some(day);
+            } else if parts.len() == 2 && parts[0].len() <= 2 && parts[1].len() <= 2 {
+                let Ok(qm) = parts[0].parse::<u32>() else {
+                    return false;
+                };
+                if month != qm {
+                    return false;
+                }
+                if parts[1].is_empty() {
+                    return true;
+                }
+                if parts[1] == "0" {
+                    return (1..=9).contains(&day);
+                }
+                return parts[1].parse::<u32>().ok() == Some(day);
+            }
+        }
+    }
+
+    // 3. 普通子串匹配（如 "2026"、"07"）
+    format!("{year}-{month:02}-{day:02}").contains(&q)
+        || format!("{year}/{month}/{day}").contains(&q)
+        || format!("{year}/{month:02}/{day:02}").contains(&q)
+        || format!("{year}年{month}月{day}日").contains(&q)
+        || format!("{year}年{month:02}月{day:02}日").contains(&q)
 }
 
 fn checkbox_with_count(
@@ -730,6 +1111,7 @@ impl FilterPopup {
         if range.2.saturating_sub(range.0) <= 2048 {
             if let Some(mut list) = prepare() {
                 list.wake = wake;
+                list.preserve_ui_state(&self.list);
                 self.list = list;
             }
             self.loading = None;
@@ -1629,5 +2011,691 @@ mod tests {
             |ctx| app.filter_dialog(ctx),
         );
         assert_eq!(app.filter_popup.as_ref().unwrap().list.shown_rows, 1);
+    }
+
+    #[test]
+    fn filter_search_then_ok_excludes_non_matching_and_supports_add_to_selection() {
+        let mut sheet = Sheet::new("SearchOK");
+        sheet.set(0, 0, Cell { value: Value::Text("单号".into()), formula: None });
+        sheet.set(1, 0, Cell { value: Value::Text("CE2868-A".into()), formula: None });
+        sheet.set(2, 0, Cell { value: Value::Text("CE2868-B".into()), formula: None });
+        for r in 3..=50u32 {
+            sheet.set(r, 0, Cell { value: Value::Text(format!("OTHER-{r}").into()), formula: None });
+        }
+
+        // 1. Unfiltered column: searching "CE2868" + OK keeps ONLY the 2 matches (not all 50!)
+        let col = FilterColumn::new(&sheet, (0, 0, 50, 0), 0);
+        let choices =
+            Choices::prepare(col.clone(), None, &HashMap::new(), None, &AtomicBool::new(false))
+                .unwrap();
+        let (allowed, all_on, count) = choices.into_allowed_set_for_apply("CE2868");
+        assert!(!all_on, "search-then-OK must not treat all 50 items as selected");
+        assert_eq!(count, 2);
+        assert_eq!(
+            allowed,
+            ["CE2868-A".to_string(), "CE2868-B".to_string()].into_iter().collect()
+        );
+
+        // 2. Unchecking one match inside search results honors the partial selection
+        let mut choices =
+            Choices::prepare(col.clone(), None, &HashMap::new(), None, &AtomicBool::new(false))
+                .unwrap();
+        choices.sync_search("CE2868");
+        assert_eq!(choices.shown_len(), 2);
+        assert_eq!(choices.search_checked_count(), 2);
+        let idx_b = choices
+            .shown
+            .iter()
+            .copied()
+            .find(|&i| choices.items[i].0 == "CE2868-B")
+            .unwrap();
+        choices.search_unchecked.insert(idx_b);
+        assert_eq!(choices.search_checked_count(), 1);
+        assert_eq!(choices.preview_apply_count(), 1);
+        let (allowed, all_on, count) = choices.into_allowed_set_for_apply("CE2868");
+        assert!(!all_on);
+        assert_eq!(count, 1);
+        assert_eq!(allowed, ["CE2868-A".to_string()].into_iter().collect());
+
+        // 3. Already-filtered column + add_search_to_selection unions checked search results with prior outside-search items
+        let prev: HashSet<String> = ["OTHER-5".to_string()].into_iter().collect();
+        let mut choices =
+            Choices::prepare(col.clone(), Some(&prev), &HashMap::new(), None, &AtomicBool::new(false))
+                .unwrap();
+        choices.sync_search("CE2868");
+        let idx_b = choices
+            .shown
+            .iter()
+            .copied()
+            .find(|&i| choices.items[i].0 == "CE2868-B")
+            .unwrap();
+        choices.search_unchecked.insert(idx_b);
+        choices.add_search_to_selection = true;
+        assert_eq!(choices.preview_apply_count(), 2);
+        let (allowed, all_on, count) = choices.into_allowed_set_for_apply("CE2868");
+        assert!(!all_on);
+        assert_eq!(count, 2);
+        assert_eq!(
+            allowed,
+            ["OTHER-5".to_string(), "CE2868-A".to_string()].into_iter().collect()
+        );
+
+        // 4. Clearing search restores original base selection without corruption
+        let mut choices =
+            Choices::prepare(col, Some(&prev), &HashMap::new(), None, &AtomicBool::new(false))
+                .unwrap();
+        choices.sync_search("CE2868");
+        choices.add_search_to_selection = true;
+        choices.sync_search("   ");
+        assert!(!choices.is_search_active());
+        assert!(!choices.add_search_to_selection);
+        assert_eq!(choices.checked_total, 1);
+        let (allowed, all_on, count) = choices.into_allowed_set_for_apply("");
+        assert!(!all_on);
+        assert_eq!(count, 1);
+        assert_eq!(allowed, prev);
+    }
+
+    #[test]
+    fn filter_popup_enter_in_search_box_applies_and_undoes() {
+        let _env = crate::test_env::TestEnv::new("filter_enter_apply");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("款号".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("CE2868-1".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("CE2868-2".into()), formula: None });
+            sh.set(3, 0, Cell { value: Value::Text("XY9999".into()), formula: None });
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.start_filter();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0),
+            &app.wb.styles,
+            app.wb.date_system,
+            app.doc_gen,
+            0,
+            egui::pos2(80.0, 60.0),
+            Some(ctx.clone()),
+        );
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.filter_dialog(ctx));
+        };
+        // Initial frames focus the search input and verify default wider width (280px)
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        let dd_rect = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))).unwrap();
+        assert!(dd_rect.width() >= 278.0, "default filter popup width should be ~280, got {}", dd_rect.width());
+        // Type "CE2868" into focused search box and press Enter
+        run(&mut app, vec![egui::Event::Text("CE2868".into())]);
+        assert_eq!(app.filter_popup.as_ref().unwrap().search, "CE2868");
+        run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.filter_popup.is_none(), "pressing Enter in search box must apply and close popup");
+        let sh = app.wb.sheet(0);
+        assert!(!sh.hidden_rows.contains(&1), "CE2868-1 must stay visible");
+        assert!(!sh.hidden_rows.contains(&2), "CE2868-2 must stay visible");
+        assert!(sh.hidden_rows.contains(&3), "XY9999 must be hidden");
+        // Undo restores visibility
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+    }
+
+    #[test]
+    fn filter_date_flexible_search_and_blanks_handling() {
+        assert!(date_day_matches_query(2026, 7, 12, "2026"));
+        assert!(!date_day_matches_query(2025, 7, 12, "2026"));
+        assert!(date_day_matches_query(2026, 7, 12, "2026年"));
+        assert!(date_day_matches_query(2026, 7, 12, "2026-07"));
+        assert!(date_day_matches_query(2026, 7, 12, "2026/7"));
+        assert!(!date_day_matches_query(2026, 8, 12, "2026/7"));
+        assert!(date_day_matches_query(2026, 7, 12, "2026/7/12"));
+        assert!(!date_day_matches_query(2026, 7, 13, "2026/7/12"));
+        assert!(date_day_matches_query(2026, 7, 12, "7月"));
+        assert!(!date_day_matches_query(2026, 8, 12, "7月"));
+        assert!(date_day_matches_query(2026, 1, 5, "1月"));
+        assert!(!date_day_matches_query(2026, 11, 5, "1月"));
+        assert!(date_day_matches_query(2026, 7, 12, "12日"));
+        assert!(date_day_matches_query(2026, 7, 2, "2日"));
+        assert!(!date_day_matches_query(2026, 7, 12, "2日"));
+        assert!(date_day_matches_query(2026, 7, 12, "7月12日"));
+        assert!(!date_day_matches_query(2026, 7, 12, "空白"));
+        assert!(date_blank_matches_query("空白"));
+        assert!(date_blank_matches_query("(空白)"));
+        assert!(date_blank_matches_query("blank"));
+        assert!(!date_blank_matches_query("2026"));
+
+        // Headless egui test: date column with 2 dates + 1 blank row
+        let _env = crate::test_env::TestEnv::new("filter_date_blanks");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let date_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let d1 = sheetcore::formula::functions::date_to_serial_in(app.wb.date_system, 2025, 1, 15).unwrap();
+        let d2 = sheetcore::formula::functions::date_to_serial_in(app.wb.date_system, 2026, 7, 12).unwrap();
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("日期".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("备注".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(d1), formula: None });
+            sh.set_style(1, 0, date_sid);
+            sh.set(1, 1, Cell { value: Value::Text("r1".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(d2), formula: None });
+            sh.set_style(2, 0, date_sid);
+            sh.set(2, 1, Cell { value: Value::Text("r2".into()), formula: None });
+            // Row 3 has empty date cell, non-empty col B so row 3 is inside filter range
+            sh.set(3, 1, Cell { value: Value::Text("r3-blank".into()), formula: None });
+            sh.filter = Some(Filter::new(0, 0, 3, 1));
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.filter_dialog(ctx));
+        };
+        let enter_ev = || egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Case A: Search "空白" + Enter -> blanks only!
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
+        );
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        assert!(app.filter_popup.as_ref().unwrap().date_mode);
+        assert!(app.filter_popup.as_ref().unwrap().list.date_include_blanks);
+        run(&mut app, vec![egui::Event::Text("空白".into())]);
+        run(&mut app, vec![enter_ev()]);
+        assert!(app.filter_popup.is_none());
+        {
+            let sh = app.wb.sheet(0);
+            let f = sh.filter.as_ref().unwrap();
+            assert!(!f.date_groups.contains_key(&0), "blanks-only must clear date_groups");
+            assert_eq!(f.allows.get(&0), Some(&[String::new()].into_iter().collect()));
+            assert!(sh.hidden_rows.contains(&1));
+            assert!(sh.hidden_rows.contains(&2));
+            assert!(!sh.hidden_rows.contains(&3), "blank row 3 must stay visible");
+        }
+
+        // Case B: Reopen popup on blanks-only column -> date_selected empty, date_include_blanks true;
+        // then select (2026, 7, 12) + Enter -> dates OR blanks!
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
+        );
+        run(&mut app, vec![]);
+        {
+            let pop = app.filter_popup.as_mut().unwrap();
+            assert!(pop.date_selected.is_empty(), "blanks-only filter must not pre-check dates");
+            assert!(pop.list.date_include_blanks);
+            pop.date_selected.insert((2026, 7, 12));
+        }
+        run(&mut app, vec![]);
+        run(&mut app, vec![enter_ev()]);
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1), "2025-01-15 must be hidden");
+            assert!(!sh.hidden_rows.contains(&2), "2026-07-12 must stay visible");
+            assert!(!sh.hidden_rows.contains(&3), "blank row 3 must stay visible with dates+blanks");
+        }
+
+        // Case C: Search "2026/7/12" + Enter -> ONLY 2026-07-12 visible (blank hidden!)
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
+        );
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![egui::Event::Text("2026/7/12".into())]);
+        run(&mut app, vec![enter_ev()]);
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1));
+            assert!(!sh.hidden_rows.contains(&2));
+            assert!(sh.hidden_rows.contains(&3), "blank row must be hidden when searching 2026/7/12");
+        }
+    }
+
+    #[test]
+    fn filter_by_cell_value_fill_font_color_and_stale_cleanup_with_undo() {
+        let _env = crate::test_env::TestEnv::new("filter_cell_val_color_undo");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let yellow_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([255, 242, 204]),
+            color: [0, 0, 0],
+            ..Default::default()
+        });
+        let blue_red_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([217, 225, 242]),
+            color: [192, 0, 0],
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(100.0), formula: None });
+            sh.set_style(1, 0, yellow_sid);
+            sh.set(2, 0, Cell { value: Value::Number(200.0), formula: None });
+            sh.set_style(2, 0, blue_red_sid);
+            sh.set(3, 0, Cell { value: Value::Number(100.0), formula: None });
+            sh.set_style(3, 0, blue_red_sid);
+        }
+
+        // 1. Whole-axis selection is guarded for color filters
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
+        app.filter_by_cell_fill_color();
+        assert!(app.wb.sheet(0).filter.is_none());
+
+        // 2. filter_by_cell_fill_color infers range, filters to yellow only, and undoes cleanly
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.filter_by_cell_fill_color();
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&3));
+        assert!(app.apply_undo(false), "Ctrl+Z must undo filter_by_cell_fill_color");
+        assert!(app.wb.sheet(0).filter.is_none());
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+
+        // 3. filter_by_cell_font_color infers range, filters to red font rows 2 & 3, and undoes cleanly
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        app.filter_by_cell_font_color();
+        assert!(app.wb.sheet(0).hidden_rows.contains(&1));
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&3));
+        assert!(app.apply_undo(false), "Ctrl+Z must undo filter_by_cell_font_color");
+        assert!(app.wb.sheet(0).filter.is_none());
+
+        // 4. filter_by_cell_value clears stale top/dynamic/date/color filters and undoes cleanly
+        {
+            let sh = app.wb.sheet_mut(0);
+            let mut f = Filter::new(0, 0, 3, 0);
+            f.top_filters.insert(0, sheetcore::sort_filter::TopFilter { top: true, percent: false, count: 1 });
+            f.dynamic_filters.insert(0, sheetcore::sort_filter::DynamicFilter::AboveAverage);
+            f.date_groups.insert(0, vec![sheetcore::sort_filter::DateGroupItem { year: 2026, month: None, day: None }]);
+            f.set_col_colors(
+                0,
+                vec![
+                    sheetcore::sort_filter::ColorFilter::Fill(Some([255, 242, 204])),
+                    sheetcore::sort_filter::ColorFilter::Fill(Some([217, 225, 242])),
+                ],
+            );
+            sh.filter = Some(f);
+        }
+        app.recalc_filter_hidden();
+        let before_hidden = app.wb.sheet(0).hidden_rows.clone();
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.filter_by_cell_value();
+        {
+            let sh = app.wb.sheet(0);
+            let f = sh.filter.as_ref().unwrap();
+            assert!(f.top_filters.is_empty());
+            assert!(f.dynamic_filters.is_empty());
+            assert!(f.date_groups.is_empty());
+            assert!(f.color_filters.is_empty());
+            assert!(f.multi_color_filters.is_empty());
+            assert!(!sh.hidden_rows.contains(&1));
+            assert!(sh.hidden_rows.contains(&2));
+            assert!(!sh.hidden_rows.contains(&3));
+        }
+        assert!(app.apply_undo(false), "Ctrl+Z must undo filter_by_cell_value");
+        assert_eq!(app.wb.sheet(0).hidden_rows, before_hidden);
+        assert!(app.wb.sheet(0).filter.as_ref().unwrap().top_filters.contains_key(&0));
+    }
+
+    #[test]
+    fn filter_switching_to_dynamic_or_custom_clears_stale_date_groups() {
+        let _env = crate::test_env::TestEnv::new("filter_clear_stale_date_groups");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("数值".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(50.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(90.0), formula: None });
+            sh.filter = Some(Filter::new(0, 0, 3, 0));
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            )
+        };
+        let a11y_pos = |out: &egui::FullOutput, want: &str, exclude: Option<egui::Rect>| -> Option<egui::Pos2> {
+            let upd = out.platform_output.accesskit_update.as_ref()?;
+            upd.nodes
+                .iter()
+                .rev()
+                .filter(|(_, n)| n.label() == Some(want))
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                .find(|p| exclude.is_none_or(|r| !r.contains(*p)))
+        };
+        let click = |app: &mut SheetApp, pos: egui::Pos2| {
+            let _ = run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let _ = run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+        let seed_stale_date_group = |app: &mut SheetApp| {
+            let f = app.wb.sheet_mut(0).filter.as_mut().unwrap();
+            f.date_groups.insert(
+                0,
+                vec![sheetcore::sort_filter::DateGroupItem {
+                    year: 2026,
+                    month: Some(1),
+                    day: Some(1),
+                }],
+            );
+            app.recalc_filter_hidden();
+        };
+
+        // 1. Custom width is honored + dynamic filter ("高于平均值") clears stale date_groups
+        seed_stale_date_group(&mut app);
+        let mut pop = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, egui::pos2(60.0, 60.0)).unwrap();
+        pop.list.popup_width = 360.0;
+        pop.ops_open = true;
+        app.filter_popup = Some(pop);
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let dd_rect = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))).unwrap();
+        assert!(dd_rect.width() >= 358.0, "resized popup_width should widen filter_dd, got {}", dd_rect.width());
+        let above_avg_pos = a11y_pos(&out, "高于平均值", None).expect("高于平均值 menu item should exist");
+        click(&mut app, above_avg_pos);
+        {
+            let f = app.wb.sheet(0).filter.as_ref().unwrap();
+            assert!(!f.date_groups.contains_key(&0), "dyn_req must clear stale date_groups");
+            assert!(f.dynamic_filters.contains_key(&0));
+            assert!(!app.wb.sheet(0).hidden_rows.contains(&3), "90 is above average and must be visible");
+        }
+
+        // 2. Top-N filter clears stale date_groups
+        seed_stale_date_group(&mut app);
+        let mut pop = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, egui::pos2(20.0, 20.0)).unwrap();
+        pop.top_dlg = Some((true, false, 1));
+        app.filter_popup = Some(pop);
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let dd_rect = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))).unwrap();
+        let ok_pos = a11y_pos(&out, "确定", Some(dd_rect)).expect("top_dlg 确定 button should exist");
+        click(&mut app, ok_pos);
+        {
+            let f = app.wb.sheet(0).filter.as_ref().unwrap();
+            assert!(!f.date_groups.contains_key(&0), "top_req must clear stale date_groups");
+            assert!(f.top_filters.contains_key(&0));
+            assert!(!app.wb.sheet(0).hidden_rows.contains(&3));
+        }
+
+        // 3. Custom criterion filter clears stale date_groups
+        seed_stale_date_group(&mut app);
+        let mut pop = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, egui::pos2(20.0, 20.0)).unwrap();
+        pop.crit_dlg = Some((CmpOp::Ge, "50".into(), String::new()));
+        app.filter_popup = Some(pop);
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let dd_rect = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))).unwrap();
+        let ok_pos = a11y_pos(&out, "确定", Some(dd_rect)).expect("crit_dlg 确定 button should exist");
+        click(&mut app, ok_pos);
+        {
+            let f = app.wb.sheet(0).filter.as_ref().unwrap();
+            assert!(!f.date_groups.contains_key(&0), "crit_req must clear stale date_groups");
+            assert!(f.criteria.contains_key(&0));
+            assert!(app.wb.sheet(0).hidden_rows.contains(&1));
+            assert!(!app.wb.sheet(0).hidden_rows.contains(&2));
+            assert!(!app.wb.sheet(0).hidden_rows.contains(&3));
+        }
+    }
+
+    #[test]
+    fn filter_multi_color_popup_toggle_or_semantics_and_clear() {
+        let _env = crate::test_env::TestEnv::new("filter_multi_color_popup");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let y_rgb = [255, 242, 204];
+        let b_rgb = [217, 225, 242];
+        let g_rgb = [226, 239, 218];
+        let r_font = [192, 0, 0];
+        let y_sid = app.wb.styles.intern(sheetcore::style::CellStyle { fill: Some(y_rgb), ..Default::default() });
+        let b_sid = app.wb.styles.intern(sheetcore::style::CellStyle { fill: Some(b_rgb), ..Default::default() });
+        let g_sid = app.wb.styles.intern(sheetcore::style::CellStyle { fill: Some(g_rgb), ..Default::default() });
+        let r_sid = app.wb.styles.intern(sheetcore::style::CellStyle { color: r_font, ..Default::default() });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("结转".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("7月".into()), formula: None });
+            sh.set_style(1, 0, y_sid);
+            sh.set(2, 0, Cell { value: Value::Text("8月".into()), formula: None });
+            sh.set_style(2, 0, b_sid);
+            sh.set(3, 0, Cell { value: Value::Text("9月".into()), formula: None });
+            sh.set_style(3, 0, g_sid);
+            sh.set(4, 0, Cell { value: Value::Text("预警".into()), formula: None });
+            sh.set_style(4, 0, r_sid);
+            sh.filter = Some(Filter::new(0, 0, 4, 0));
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            )
+        };
+        let a11y_contains = |out: &egui::FullOutput, needle: &str| -> Option<egui::Pos2> {
+            let upd = out.platform_output.accesskit_update.as_ref()?;
+            upd.nodes
+                .iter()
+                .filter(|(_, n)| n.label().is_some_and(|l| l.contains(needle)))
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                .next()
+        };
+        let click = |app: &mut SheetApp, pos: egui::Pos2| {
+            let _ = run(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            let _ = run(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        };
+
+        let mut pop = FilterPopup::open_with_styles(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
+        ).unwrap();
+        pop.color_open = true;
+        app.filter_popup = Some(pop);
+
+        // 1. Single-click yellow swatch applies immediately AND keeps popup open
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let y_pos = a11y_contains(&out, "#FFF2CC").expect("yellow swatch should exist");
+        click(&mut app, y_pos);
+        assert!(app.filter_popup.is_some(), "popup stays open for multi-color selection");
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&3));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&4));
+
+        // 2. Click blue swatch -> OR filter (yellow + blue both visible!)
+        let out = run(&mut app, vec![]);
+        let b_pos = a11y_contains(&out, "#D9E1F2").expect("blue swatch should exist");
+        click(&mut app, b_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter.as_ref().unwrap().col_colors(0).len(), 2);
+            assert!(!sh.hidden_rows.contains(&1), "yellow row must stay visible");
+            assert!(!sh.hidden_rows.contains(&2), "blue row must stay visible");
+            assert!(sh.hidden_rows.contains(&3), "green row must be hidden");
+            assert!(sh.hidden_rows.contains(&4), "red-font row must be hidden");
+        }
+
+        // 3. Click red font swatch -> OR filter across fill + font colors!
+        let out = run(&mut app, vec![]);
+        let r_pos = a11y_contains(&out, "#C00000").expect("red font swatch should exist");
+        click(&mut app, r_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter.as_ref().unwrap().col_colors(0).len(), 3);
+            assert!(!sh.hidden_rows.contains(&1));
+            assert!(!sh.hidden_rows.contains(&2));
+            assert!(sh.hidden_rows.contains(&3));
+            assert!(!sh.hidden_rows.contains(&4), "red-font row must now be visible");
+        }
+
+        // 4. Clicking yellow swatch again toggles it OFF
+        let out = run(&mut app, vec![]);
+        let y_pos = a11y_contains(&out, "#FFF2CC").expect("yellow swatch should still exist");
+        click(&mut app, y_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter.as_ref().unwrap().col_colors(0).len(), 2);
+            assert!(sh.hidden_rows.contains(&1), "yellow row should be hidden after toggling off");
+            assert!(!sh.hidden_rows.contains(&2));
+            assert!(!sh.hidden_rows.contains(&4));
+        }
+
+        // 5. Clicking "清除" clears all color filters
+        let out = run(&mut app, vec![]);
+        let clr_pos = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|upd| {
+                upd.nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("清除"))
+                    .and_then(|(_, n)| n.bounds())
+                    .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+            })
+            .expect("清除 button should exist");
+        click(&mut app, clr_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.filter.as_ref().unwrap().col_colors(0).is_empty());
+            assert!(sh.hidden_rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn filter_vertical_data_merge_popup_choices_and_filter_apply() {
+        let _env = crate::test_env::TestEnv::new("filter_vertical_merge_app");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("客户".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            // Customer A merged vertically across rows 1..=3
+            sh.set(1, 0, Cell { value: Value::Text("客户甲".into()), formula: None });
+            sh.merge_range(1, 0, 3, 0);
+            sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(3, 1, Cell { value: Value::Number(30.0), formula: None });
+            // Customer B merged vertically across rows 4..=5
+            sh.set(4, 0, Cell { value: Value::Text("客户乙".into()), formula: None });
+            sh.merge_range(4, 0, 5, 0);
+            sh.set(4, 1, Cell { value: Value::Number(40.0), formula: None });
+            sh.set(5, 1, Cell { value: Value::Number(50.0), formula: None });
+            sh.filter = Some(Filter::new(0, 0, 5, 1));
+        }
+
+        // 1. Popup cascading choices resolve vertical merges without bogus blanks
+        let pop = FilterPopup::open_with_styles(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
+        ).unwrap();
+        let keys: HashSet<&str> = pop.list.items.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(keys, HashSet::from(["客户甲", "客户乙"]));
+
+        // 2. Filtering to "客户甲" via search + Enter keeps ALL 3 merged detail rows (1, 2, 3)!
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| app.filter_dialog(ctx),
+            );
+        };
+        app.filter_popup = Some(pop);
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![egui::Event::Text("客户甲".into())]);
+        run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        {
+            let sh = app.wb.sheet(0);
+            assert!(!sh.hidden_rows.contains(&1));
+            assert!(!sh.hidden_rows.contains(&2), "merged slave row 2 must stay visible");
+            assert!(!sh.hidden_rows.contains(&3), "merged slave row 3 must stay visible");
+            assert!(sh.hidden_rows.contains(&4));
+            assert!(sh.hidden_rows.contains(&5));
+        }
+
+        // 3. Right-click filter_by_cell_value on a merged slave cell (row 5, col 0 -> anchor "客户乙")
+        app.sel = (5, 0);
+        app.sel_end = (5, 0);
+        app.filter_by_cell_value();
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1));
+            assert!(sh.hidden_rows.contains(&2));
+            assert!(sh.hidden_rows.contains(&3));
+            assert!(!sh.hidden_rows.contains(&4));
+            assert!(!sh.hidden_rows.contains(&5));
+        }
     }
 }

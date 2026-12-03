@@ -1276,10 +1276,7 @@ impl SheetApp {
         self.painter_double = false;
         self.find_scan = None;
         self.find_navigation = None;
-        self.find.session_rect = None;
-        self.find.session_rects.clear();
-        self.find.find_all = Default::default();
-        self.find.find_all_open = false;
+        self.find.clear_session_transient();
         // 无界面验收：SC_SEL/SC_SEL2 给定了选区就保留（否则打开文件后会被清掉）。
         // 格式是「行,列」（0 起），和别处的钩子一致。
         let rc = |name: &str| -> Option<(u32, u32)> {

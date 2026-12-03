@@ -2609,7 +2609,7 @@ pub(super) fn write_with_style_receipt(
             if sheet
                 .filter
                 .as_ref()
-                .is_none_or(|f| f.color_filters.is_empty())
+                .is_none_or(|f| !f.has_any_color_filter())
             {
                 changes.filter_xml = Some(filter_xml_for_sheet(sheet));
                 any_filter = true;
@@ -3096,7 +3096,7 @@ pub(super) fn write_with_style_receipt(
         s.filter_dirty
             && s.filter
                 .as_ref()
-                .is_some_and(|f| !f.color_filters.is_empty())
+                .is_some_and(|f| f.has_any_color_filter())
     });
     Ok(DeltaSummary {
         patched: true,

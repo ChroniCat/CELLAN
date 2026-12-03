@@ -109,12 +109,7 @@ fn filter_plan(sh: &Sheet, rect: Region, args: &JsonValue) -> Result<RulePlan, S
         .filter
         .clone()
         .unwrap_or_else(|| Filter::new(rect.0, rect.1, rect.2, rect.3));
-    f.allows.remove(&c);
-    f.criteria.remove(&c);
-    f.date_groups.remove(&c);
-    f.color_filters.remove(&c);
-    f.top_filters.remove(&c);
-    f.dynamic_filters.remove(&c);
+    f.clear_col_all(c);
     match op {
         "values" => {
             f.allows

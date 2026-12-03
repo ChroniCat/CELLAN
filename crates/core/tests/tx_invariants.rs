@@ -766,6 +766,7 @@ fn assert_physical_bounds(wb: &Workbook, trace: &Trace, step: usize, label: &str
                 .chain(f.criteria.keys())
                 .chain(f.date_groups.keys())
                 .chain(f.color_filters.keys())
+                .chain(f.multi_color_filters.keys())
                 .chain(f.top_filters.keys())
                 .chain(f.dynamic_filters.keys())
             {
