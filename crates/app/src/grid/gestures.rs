@@ -50,7 +50,7 @@ impl SheetApp {
                     } else {
                         view.y.index_at(p.y)
                     };
-                    let shift = ui.input(|i| i.modifiers.shift);
+                    let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
                     if shift
                         && self.pick_header_axis.is_some_and(|(was_col, _)| was_col == is_col)
                         && self.pick_span.is_some()
@@ -91,7 +91,11 @@ impl SheetApp {
                         let label = self.qualify_ref(&core);
                         let mut span = None;
                         if let Some(ed) = self.editing.as_mut() {
-                            let (buf, caret) = insert_reference(&ed.buf, ed.caret, &label);
+                            let (buf, caret) = if ctrl {
+                                insert_reference_ctrl(&ed.buf, ed.caret, &label)
+                            } else {
+                                insert_reference(&ed.buf, ed.caret, &label)
+                            };
                             ed.buf = buf;
                             ed.caret = caret;
                             ed.caret_override = Some(caret);
@@ -425,8 +429,8 @@ impl SheetApp {
                     && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                     && !(self.editing.is_some() && pointer_over_formula_help(ctx, p))
             });
-        let dragging_sel = body_drag
-            || (self.grid_press.is_some() && ui.input(|i| i.pointer.primary_down()));
+        let dragging_sel = !matches!(self.grid_press_mode, GridPressMode::Hyperlink)
+            && (body_drag || (self.grid_press.is_some() && ui.input(|i| i.pointer.primary_down())));
         if grid_input_enabled
             && !self.drag_cancelled_until_release
             && (self.editing.is_none() || self.wiz_pick.is_some())
@@ -457,11 +461,51 @@ impl SheetApp {
                     );
                     let c = view.x.index_at(cp.x);
                     let r = view.y.index_at(cp.y);
-                    // 拖选按整块检查：起点和终点都允许不代表中间没有禁选格
-                    if self.rect_sel_blocked(self.sel, (r, c)) {
-                        self.block_selection();
-                    } else {
-                        self.sel_end = (r, c);
+                    match self.grid_press_mode.clone() {
+                        GridPressMode::CtrlDeselect {
+                            anchor,
+                            before_sel,
+                            before_sel_end,
+                            before_extra,
+                            before_rects,
+                        } => {
+                            let mut cut = normalize_cell_rect(anchor, (r, c));
+                            if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(anchor.0, anchor.1) {
+                                cut = (cut.0.min(mr1), cut.1.min(mc1), cut.2.max(mr2), cut.3.max(mc2));
+                            }
+                            if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+                                cut = (cut.0.min(mr1), cut.1.min(mc1), cut.2.max(mr2), cut.3.max(mc2));
+                            }
+                            self.apply_deselect_from_snapshot(
+                                &before_rects,
+                                cut,
+                                before_sel,
+                                before_sel_end,
+                                &before_extra,
+                            );
+                            ctx.request_repaint();
+                        }
+                        GridPressMode::ShiftExtend => {
+                            if self.rect_sel_blocked(self.sel_end, (r, c)) {
+                                self.block_selection();
+                            } else if self.sel != (r, c) {
+                                self.sel = (r, c);
+                                ctx.request_repaint();
+                            }
+                        }
+                        GridPressMode::Replace
+                        | GridPressMode::CtrlAdd
+                        | GridPressMode::CtrlShiftExtend
+                        | GridPressMode::None => {
+                            // 拖选按整块检查：起点和终点都允许不代表中间没有禁选格
+                            if self.rect_sel_blocked(self.sel, (r, c)) {
+                                self.block_selection();
+                            } else if self.sel_end != (r, c) {
+                                self.sel_end = (r, c);
+                                ctx.request_repaint();
+                            }
+                        }
+                        GridPressMode::Hyperlink => {}
                     }
                 }
             }
@@ -593,8 +637,9 @@ impl SheetApp {
                     .ctx()
                     .input(|i| i.pointer.press_origin())
                     .or_else(|| resp.interact_pointer_pos());
-                let (shift_held, ctrl_held) =
-                    ui.ctx().input(|i| (i.modifiers.shift, i.modifiers.command));
+                let (shift_held, ctrl_held) = ui.ctx().input(|i| {
+                    (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl)
+                });
                 if let Some(p) = press {
                     let in_col_head = view.in_col_header(p);
                     let in_row_head = view.in_row_header(p);
@@ -645,15 +690,39 @@ impl SheetApp {
                                     // Shift+按下未选列标并拖动：以原锚点连续扩选多列（防止手抖误触发移列）
                                     let anchor = self.sel.1;
                                     if self.select_axis_header(c, true, ctrl_held, true) {
-                                        self.header_sel_drag = Some((false, anchor));
+                                        self.header_sel_drag = Some(HeaderSelDrag {
+                                            is_row: false,
+                                            anchor,
+                                            deselect: None,
+                                        });
+                                        ctx.request_repaint();
                                     }
                                 } else {
-                                    // WPS/Excel 默认：列头拖选连续多列（按住 Ctrl 时保留已有选区）
+                                    // WPS/Excel 默认：列头拖选连续多列（按住 Ctrl 时保留已有选区；落在已选整列上则进入反选拖选）
+                                    let target = (0, c, sheetcore::sync::MAX_ROWS - 1, c);
+                                    let deselect_snap = if ctrl_held && self.wiz_pick.is_none() {
+                                        let before_rects = self.expanded_sel_rects();
+                                        rect_fully_covered_by(target, &before_rects).then(|| {
+                                            HeaderDeselectSnapshot {
+                                                before_sel: self.sel,
+                                                before_sel_end: self.sel_end,
+                                                before_extra: self.extra_sel.clone(),
+                                                before_rects,
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     if self.select_axis_header(c, true, ctrl_held, false) {
-                                        self.header_sel_drag = Some((false, c));
+                                        self.header_sel_drag = Some(HeaderSelDrag {
+                                            is_row: false,
+                                            anchor: c,
+                                            deselect: deselect_snap,
+                                        });
                                         if self.wiz_pick.is_some() {
                                             self.wiz_pick_armed = true;
                                         }
+                                        ctx.request_repaint();
                                     }
                                 }
                             }
@@ -707,15 +776,39 @@ impl SheetApp {
                                     // Shift+按下未选行号并拖动：以原锚点连续扩选多行（防止手抖误触发移行）
                                     let anchor = self.sel.0;
                                     if self.select_axis_header(r, false, ctrl_held, true) {
-                                        self.header_sel_drag = Some((true, anchor));
+                                        self.header_sel_drag = Some(HeaderSelDrag {
+                                            is_row: true,
+                                            anchor,
+                                            deselect: None,
+                                        });
+                                        ctx.request_repaint();
                                     }
                                 } else {
-                                    // WPS/Excel 默认：行头拖选连续多行（按住 Ctrl 时保留已有选区）
+                                    // WPS/Excel 默认：行头拖选连续多行（按住 Ctrl 时保留已有选区；落在已选整行上则进入反选拖选）
+                                    let target = (r, 0, r, sheetcore::sync::MAX_COLS - 1);
+                                    let deselect_snap = if ctrl_held && self.wiz_pick.is_none() {
+                                        let before_rects = self.expanded_sel_rects();
+                                        rect_fully_covered_by(target, &before_rects).then(|| {
+                                            HeaderDeselectSnapshot {
+                                                before_sel: self.sel,
+                                                before_sel_end: self.sel_end,
+                                                before_extra: self.extra_sel.clone(),
+                                                before_rects,
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     if self.select_axis_header(r, false, ctrl_held, false) {
-                                        self.header_sel_drag = Some((true, r));
+                                        self.header_sel_drag = Some(HeaderSelDrag {
+                                            is_row: true,
+                                            anchor: r,
+                                            deselect: deselect_snap,
+                                        });
                                         if self.wiz_pick.is_some() {
                                             self.wiz_pick_armed = true;
                                         }
+                                        ctx.request_repaint();
                                     }
                                 }
                             }
@@ -723,7 +816,7 @@ impl SheetApp {
                     }
                 }
             }
-            if let Some((is_row_hdr, anchor)) = self.header_sel_drag {
+            if let Some(drag) = self.header_sel_drag.clone() {
                 if ui.ctx().input(|i| i.pointer.any_down()) {
                     if let Some(p) = ui.ctx().pointer_interact_pos() {
                         let content_rect = Rect::from_min_max(
@@ -732,26 +825,40 @@ impl SheetApp {
                         );
                         let dt = ui.input(|i| i.stable_dt);
                         let delta = edge_autoscroll(p, content_rect, dt);
-                        if is_row_hdr {
+                        let anchor = drag.anchor;
+                        if drag.is_row {
                             if delta.y.abs() > 0.01 {
                                 self.scroll_target = None;
                                 self.scroll.y = (self.scroll.y + delta.y).max(0.0);
                                 ctx.request_repaint();
                             }
                             let cur = view.y.index_at(p.y.clamp(content_rect.top() + 1.0, content_rect.bottom() - 1.0));
-                            let new_sel = (anchor, 0);
-                            let new_end = (cur, sheetcore::sync::MAX_COLS - 1);
-                            if self.rect_sel_blocked(new_sel, new_end) {
-                                self.block_selection();
-                            } else {
-                                self.sel = new_sel;
-                                self.sel_end = new_end;
+                            if let Some(snap) = &drag.deselect {
                                 let (r1, r2) = (anchor.min(cur), anchor.max(cur));
-                                self.status = if r1 == r2 {
-                                    format!("已选中第 {} 行", r1 + 1)
+                                self.apply_deselect_from_snapshot(
+                                    &snap.before_rects,
+                                    (r1, 0, r2, sheetcore::sync::MAX_COLS - 1),
+                                    snap.before_sel,
+                                    snap.before_sel_end,
+                                    &snap.before_extra,
+                                );
+                                ctx.request_repaint();
+                            } else {
+                                let new_sel = (anchor, 0);
+                                let new_end = (cur, sheetcore::sync::MAX_COLS - 1);
+                                if self.rect_sel_blocked(new_sel, new_end) {
+                                    self.block_selection();
                                 } else {
-                                    format!("已选中第 {}–{} 行", r1 + 1, r2 + 1)
-                                };
+                                    self.sel = new_sel;
+                                    self.sel_end = new_end;
+                                    let (r1, r2) = (anchor.min(cur), anchor.max(cur));
+                                    self.status = if r1 == r2 {
+                                        format!("已选中第 {} 行", r1 + 1)
+                                    } else {
+                                        format!("已选中第 {}–{} 行", r1 + 1, r2 + 1)
+                                    };
+                                    ctx.request_repaint();
+                                }
                             }
                         } else {
                             if delta.x.abs() > 0.01 {
@@ -760,19 +867,32 @@ impl SheetApp {
                                 ctx.request_repaint();
                             }
                             let cur = view.x.index_at(p.x.clamp(content_rect.left() + 1.0, content_rect.right() - 1.0));
-                            let new_sel = (0, anchor);
-                            let new_end = (sheetcore::sync::MAX_ROWS - 1, cur);
-                            if self.rect_sel_blocked(new_sel, new_end) {
-                                self.block_selection();
-                            } else {
-                                self.sel = new_sel;
-                                self.sel_end = new_end;
+                            if let Some(snap) = &drag.deselect {
                                 let (c1, c2) = (anchor.min(cur), anchor.max(cur));
-                                self.status = if c1 == c2 {
-                                    format!("已选中 {} 列", col_label(c1))
+                                self.apply_deselect_from_snapshot(
+                                    &snap.before_rects,
+                                    (0, c1, sheetcore::sync::MAX_ROWS - 1, c2),
+                                    snap.before_sel,
+                                    snap.before_sel_end,
+                                    &snap.before_extra,
+                                );
+                                ctx.request_repaint();
+                            } else {
+                                let new_sel = (0, anchor);
+                                let new_end = (sheetcore::sync::MAX_ROWS - 1, cur);
+                                if self.rect_sel_blocked(new_sel, new_end) {
+                                    self.block_selection();
                                 } else {
-                                    format!("已选中 {}–{} 列", col_label(c1), col_label(c2))
-                                };
+                                    self.sel = new_sel;
+                                    self.sel_end = new_end;
+                                    let (c1, c2) = (anchor.min(cur), anchor.max(cur));
+                                    self.status = if c1 == c2 {
+                                        format!("已选中 {} 列", col_label(c1))
+                                    } else {
+                                        format!("已选中 {}–{} 列", col_label(c1), col_label(c2))
+                                    };
+                                    ctx.request_repaint();
+                                }
                             }
                         }
                     }
@@ -810,10 +930,10 @@ impl SheetApp {
             }
         }
 
-        // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加多选、Ctrl+Shift 组合；编辑公式时点表头用于插入引用，绝不篡改 self.sel）
+        // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加/反选、Ctrl+Shift 组合；编辑公式时点表头用于插入引用，绝不篡改 self.sel）
         if grid_input_enabled && (resp.clicked() || resp.double_clicked()) && !header_ref_done && !editing_formula {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                let (ctrl, shift) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
                 if view.in_select_all_corner(pos) {
                     if self.rect_sel_blocked((0, 0), (1_048_575, 16_383)) {
                         self.block_selection();
@@ -823,6 +943,7 @@ impl SheetApp {
                         self.sel = (0, 0);
                         self.sel_end = (1_048_575, 16_383);
                         self.status = "已选中全表".into();
+                        ctx.request_repaint();
                     }
                 } else if view.in_col_header(pos) {
                     let gaps = hidden_gaps.col_gaps_at(view, pos.x);
@@ -857,7 +978,9 @@ impl SheetApp {
                         }
                         None => {
                             let c = view.x.index_at((pos.x - 1.0).max(origin.x + head_w));
-                            self.select_axis_header(c, true, ctrl, shift);
+                            if self.select_axis_header(c, true, ctrl, shift) {
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 } else if view.in_row_header(pos) {
@@ -893,7 +1016,9 @@ impl SheetApp {
                         }
                         None => {
                             let r = view.y.index_at((pos.y - 1.0).max(origin.y + hh));
-                            self.select_axis_header(r, false, ctrl, shift);
+                            if self.select_axis_header(r, false, ctrl, shift) {
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 }
@@ -906,16 +1031,13 @@ impl SheetApp {
                 return true;
             }
             if let Some(p) = resp.interact_pointer_pos() {
-                // Excel：右击不在选区里的格子会先把选区挪过去，再弹菜单
+                // Excel：右击不在任意选区（含 Ctrl 多选区）里的格子时，才把选区挪过去再弹菜单
                 if p.x > origin.x + head_w && p.y > origin.y + hh {
                     let (cr, cc) = (view.y.index_at(p.y), view.x.index_at(p.x));
-                    let (mut r1, mut c1, mut r2, mut c2) = self.sel_rect();
-                    if r1 == r2 && c1 == c2 {
-                        if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r1, c1) {
-                            (r1, c1, r2, c2) = (mr1, mc1, mr2, mc2);
-                        }
-                    }
-                    if cr < r1 || cr > r2 || cc < c1 || cc > c2 {
+                    let in_selection = self.expanded_sel_rects().into_iter().any(|rect| {
+                        rect_contains_cell(rect, (cr, cc))
+                    });
+                    if !in_selection {
                         let hit = match self.cf_inputs.merges.at(cr, cc) {
                             Some((mr1, mc1, _, _)) => (mr1, mc1),
                             None => (cr, cc),
@@ -1022,7 +1144,7 @@ impl SheetApp {
                         && self.fill_drag.is_none()
                         && self.header_move.is_none()
                     {
-                        let copy = ui.input(|i| i.modifiers.command);
+                        let copy = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                         let raw_start = (view.y.index_at(p.y), view.x.index_at(p.x));
                         self.cell_move_armed =
                             Some(CellMoveDrag::begin(sel_visual_rect, raw_start, p, copy));
@@ -1043,7 +1165,7 @@ impl SheetApp {
                     {
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
-                        let shift = ui.input(|i| i.modifiers.shift);
+                        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
                         let pick_is_whole_axis = self.pick_rect.is_some_and(|(r1, c1, r2, c2)| {
                             (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383)
                         });
@@ -1073,8 +1195,8 @@ impl SheetApp {
                                 Some((a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c)));
                             self.status = format!("已插入引用 {label}");
                         } else {
-                            // UI-11.6：跨表取引用时标签带工作表名（Sheet2!A1）
-                            self.insert_pick_reference(r, c);
+                            // UI-11.6：跨表取引用时标签带工作表名（Sheet2!A1）；Ctrl+点自动补逗号追加非连续引用
+                            self.insert_pick_reference_with_ctrl(r, c, ctrl);
                         }
                     }
                     // 正在编辑时不在按下这一拍改选区：草稿被数据验证拒绝时要留在原格；
@@ -1092,36 +1214,28 @@ impl SheetApp {
                             Some((mr1, mc1, _, _)) => (mr1, mc1),
                             None => (r, c),
                         };
-                        let shift = ui.input(|i| i.modifiers.shift);
-                        let ctrl = ui.input(|i| i.modifiers.command);
-                        if !shift && !ctrl {
-                            self.extra_sel.clear();
-                        }
-                        self.nav_rect = None;
-                        let blocked = if shift {
-                            // Shift+按下：先按整块检查，别等松开才拒绝
-                            self.rect_sel_blocked(self.sel_end, hit)
-                        } else {
-                            self.sel_blocked_at(hit.0, hit.1)
-                        };
-                        if blocked {
-                            self.block_selection();
-                        } else {
-                            self.sel = hit;
-                            if !shift {
-                                self.sel_end = hit;
-                            }
-                            self.grid_press = Some(hit);
-                            if self.wiz_pick.is_some() {
-                                self.wiz_pick_armed = true;
+                        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                        if let Some(mode) = self.apply_cell_selection_press(hit, ctrl, shift) {
+                            if matches!(mode, GridPressMode::Hyperlink) {
+                                self.grid_press = None;
+                                self.grid_press_mode = mode;
+                            } else {
+                                self.grid_press = Some(hit);
+                                self.grid_press_mode = mode;
+                                if self.wiz_pick.is_some() {
+                                    self.wiz_pick_armed = true;
+                                }
+                                ctx.request_repaint();
                             }
                         }
                     }
                 }
             }
         }
+        let press_mode_at_release = self.grid_press_mode.clone();
+        let armed_ctrl_copy = self.cell_move_armed.is_some_and(|a| a.copy);
         if ui.input(|i| i.pointer.any_released()) {
-            self.grid_press = None;
+            self.clear_grid_press();
             self.cell_move_armed = None;
         } else if !ui.input(|i| i.pointer.primary_down()) {
             self.cell_move_armed = None;
@@ -1221,69 +1335,46 @@ impl SheetApp {
                         None => (r, c),
                     };
                     // Ctrl+点击：打开超链接（含静态超链接与 `=HYPERLINK(...)` 公式链接，不移动选区）
-                    let ctrl_click = ui.input(|i| i.modifiers.command);
-                    let link = self
-                        .wb
-                        .sheet(self.sheet_idx)
-                        .hyperlinks
-                        .get(&hit)
-                        .cloned()
-                        .or_else(|| {
-                            self.formula_hyperlink_target(hit.0, hit.1).map(|target| {
-                                let is_internal = target.starts_with('#');
-                                sheetcore::hyperlinks::Hyperlink {
-                                    external: !is_internal,
-                                    target: if is_internal { String::new() } else { target.clone() },
-                                    location: if is_internal {
-                                        target.trim_start_matches('#').to_string()
-                                    } else {
-                                        String::new()
-                                    },
-                                    ..Default::default()
-                                }
-                            })
-                        });
+                    let ctrl_click = ui.input(|i| i.modifiers.command || i.modifiers.ctrl) || armed_ctrl_copy;
                     let shift = ui.input(|i| i.modifiers.shift);
-                    if ctrl_click {
-                        if self.sel_blocked_at(hit.0, hit.1) {
-                            self.block_selection();
-                        } else if let Some(link) = link {
+                    if matches!(press_mode_at_release, GridPressMode::Hyperlink) {
+                        if let Some(link) = self.hyperlink_at_cell(hit) {
                             self.open_hyperlink(&link);
-                        } else {
-                            // Ctrl+点击：把当前选区固定下来，再从点中的格子起新选区
-                            let cur = self.sel_rect();
-                            if !self.extra_sel.contains(&cur) {
-                                self.extra_sel.push(cur);
+                        }
+                    } else if matches!(press_mode_at_release, GridPressMode::None)
+                        && !self.drag_cancelled_until_release
+                    {
+                        // 单帧合成点击测试、边框/填充柄未拖动点按、或提交非公式编辑后的首次落点：
+                        // 按下帧未执行选区变更时，在松开点击这里走同一套多选/反选逻辑。
+                        if ctrl_click && !shift && self.wiz_pick.is_none() {
+                            if self.sel_blocked_at(hit.0, hit.1) {
+                                self.block_selection();
+                            } else if let Some(link) = self.hyperlink_at_cell(hit) {
+                                self.open_hyperlink(&link);
+                            } else if self.apply_cell_selection_press(hit, true, false).is_some() {
+                                ctx.request_repaint();
                             }
-                            self.sel = hit;
-                            self.sel_end = hit;
-                            self.status = format!("已选 {} 块区域", self.extra_sel.len() + 1);
-                        }
-                    } else if shift {
-                        // Shift+点击：从原锚点扩到点中的格子，整块过门禁
-                        if self.rect_sel_blocked(self.sel_end, hit) {
-                            self.block_selection();
-                            // 按下帧可能已经把活动格挪到 hit，这里退回锚点，
-                            // 否则 sel/sel_end 仍然组成一个含禁选格的矩形
-                            self.sel = self.sel_end;
-                        } else {
-                            self.extra_sel.clear();
-                            self.sel = hit;
-                        }
-                    } else {
-                        self.extra_sel.clear();
-                        if self.sel_blocked_at(hit.0, hit.1) {
-                            self.block_selection();
-                        } else {
-                            self.sel = hit;
-                            self.sel_end = hit;
+                        } else if self.apply_cell_selection_press(hit, ctrl_click, shift).is_some() {
+                            ctx.request_repaint();
                         }
                     }
                     if self.format_painter.is_some() {
                         self.apply_format_painter();
                     }
-                    // 双击单元格：透视表可折叠行/列标签先切换展开/折叠，数据格下钻明细，其余可重命名标题进入原地编辑
+                    // 双击单元格：透视表可折叠行/列标签先切换展开/折叠，数据格下钻明细，其余可重命名标题进入原地编辑。
+                    // Ctrl/Shift 修饰点击（如连续 Ctrl 点选/反选同一格）绝不误触发格内编辑。
+                    let modifier_click = ctrl_click
+                        || shift
+                        || matches!(
+                            press_mode_at_release,
+                            GridPressMode::CtrlAdd
+                                | GridPressMode::CtrlDeselect { .. }
+                                | GridPressMode::ShiftExtend
+                                | GridPressMode::CtrlShiftExtend
+                                | GridPressMode::Hyperlink
+                        );
                     let body_double = resp.double_clicked()
+                        && !modifier_click
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh;
                     if body_double {
@@ -1339,5 +1430,114 @@ impl SheetApp {
                 }
             }
         }
+    }
+
+    fn hyperlink_at_cell(&self, hit: (u32, u32)) -> Option<sheetcore::hyperlinks::Hyperlink> {
+        self.wb
+            .sheet(self.sheet_idx)
+            .hyperlinks
+            .get(&hit)
+            .cloned()
+            .or_else(|| {
+                self.formula_hyperlink_target(hit.0, hit.1).map(|target| {
+                    let is_internal = target.starts_with('#');
+                    sheetcore::hyperlinks::Hyperlink {
+                        external: !is_internal,
+                        target: if is_internal { String::new() } else { target.clone() },
+                        location: if is_internal {
+                            target.trim_start_matches('#').to_string()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    }
+                })
+            })
+    }
+
+    /// 统一的单元格按下/点选处理：
+    /// - 普通：清空 `extra_sel`，单选 `hit`；
+    /// - Shift：清空 `extra_sel`，以原锚点 `sel_end` 连续扩选到 `hit`；
+    /// - Ctrl+Shift：保留 `extra_sel`，以当前活动格锚点 `sel` 连续扩选到 `hit`；
+    /// - Ctrl：超链接不移选区；落在已选单元格上进入反选（扣除该格/合并块，拖动可连续反选）；
+    ///   落在未选单元格上立即把旧选区固入 `extra_sel`，再以 `hit` 起新块（支持点击与拖动多段选择）。
+    fn apply_cell_selection_press(
+        &mut self,
+        hit: (u32, u32),
+        ctrl: bool,
+        shift: bool,
+    ) -> Option<GridPressMode> {
+        if ctrl && !shift {
+            if self.sel_blocked_at(hit.0, hit.1) {
+                self.block_selection();
+                return None;
+            }
+            if self.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
+                return Some(GridPressMode::Hyperlink);
+            }
+            let before_rects = self.expanded_sel_rects();
+            let already_selected = self.wiz_pick.is_none()
+                && before_rects.iter().any(|&rect| rect_contains_cell(rect, hit));
+            if already_selected {
+                let before_sel = self.sel;
+                let before_sel_end = self.sel_end;
+                let before_extra = self.extra_sel.clone();
+                let hit_rect = self.expand_single_merge_rect((hit.0, hit.1, hit.0, hit.1));
+                self.apply_deselect_from_snapshot(
+                    &before_rects,
+                    hit_rect,
+                    before_sel,
+                    before_sel_end,
+                    &before_extra,
+                );
+                return Some(GridPressMode::CtrlDeselect {
+                    anchor: hit,
+                    before_sel,
+                    before_sel_end,
+                    before_extra,
+                    before_rects,
+                });
+            }
+            let previous = self.expand_single_merge_rect(self.sel_rect());
+            if !self.extra_sel.contains(&previous) {
+                self.extra_sel.push(previous);
+            }
+            self.nav_rect = None;
+            self.sel = hit;
+            self.sel_end = hit;
+            self.status = format!("已选 {} 块区域", self.extra_sel.len() + 1);
+            return Some(GridPressMode::CtrlAdd);
+        }
+        if ctrl && shift {
+            if self.rect_sel_blocked(self.sel, hit) {
+                self.block_selection();
+                return None;
+            }
+            self.nav_rect = None;
+            self.sel_end = hit;
+            if !self.extra_sel.is_empty() {
+                self.status = format!("已选 {} 块区域", self.extra_sel.len() + 1);
+            }
+            return Some(GridPressMode::CtrlShiftExtend);
+        }
+        if shift {
+            if self.rect_sel_blocked(self.sel_end, hit) {
+                self.block_selection();
+                return None;
+            }
+            self.extra_sel.clear();
+            self.nav_rect = None;
+            self.sel = hit;
+            return Some(GridPressMode::ShiftExtend);
+        }
+        if self.sel_blocked_at(hit.0, hit.1) {
+            self.block_selection();
+            return None;
+        }
+        self.extra_sel.clear();
+        self.nav_rect = None;
+        self.sel = hit;
+        self.sel_end = hit;
+        Some(GridPressMode::Replace)
     }
 }

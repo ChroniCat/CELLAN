@@ -40,9 +40,9 @@ use formula_edit::{
 };
 use formula_edit::references::{
     cycle_formula_ref_at, cycle_formula_ref_span, formula_layout_job, insert_reference,
-    parse_local_ref_token, pick_header_label, pick_range_label, range_label, ref_byte_spans,
-    ref_color, ref_spans, replace_char_span, sheet_ref_name, whole_col_label, whole_row_label,
-    wiz_range_label,
+    insert_reference_ctrl, parse_local_ref_token, pick_header_label, pick_range_label, range_label,
+    ref_byte_spans, ref_color, ref_spans, replace_char_span, sheet_ref_name, whole_col_label,
+    whole_row_label, wiz_range_label,
 };
 #[cfg(test)]
 use formula_edit::{
@@ -1761,6 +1761,8 @@ struct SheetApp {
     nav_rect: Option<(u32, u32, u32, u32)>,
     /// 表格上按下的那一刻锚定的格子（松开清空）：拖动扩选区靠它立即生效
     grid_press: Option<(u32, u32)>,
+    /// 表格上按下时的多选/反选手势模式（与 `grid_press` 同步清空）
+    grid_press_mode: grid::GridPressMode,
     /// UI-11.3：编辑公式时点选单元格建立的引用框（虚线/细框，不改变选区）
     pick_rect: Option<(u32, u32, u32, u32)>,
     /// UI-11.5：拖动拾取引用时的锚点，以及已插入那串文本在缓冲里的字符区间
@@ -2025,7 +2027,7 @@ struct SheetApp {
     // ---- WPS UX/UI 状态 ----
     file_menu_open: bool,
     file_menu_anchor: Option<egui::Pos2>,
-    header_sel_drag: Option<(bool, u32)>,
+    header_sel_drag: Option<grid::HeaderSelDrag>,
     last_fill_color: [u8; 3],
     last_font_color: [u8; 3],
     recent_colors: Vec<[u8; 3]>,
@@ -3328,6 +3330,7 @@ impl SheetApp {
             stats_worker: None,
             nav_rect: None,
             grid_press: None,
+            grid_press_mode: grid::GridPressMode::None,
             pick_rect: None,
             pick_anchor: None,
             pick_header_axis: None,
@@ -15502,17 +15505,26 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
     /// UI-11.6：在表格上点一格 = 往公式缓冲里插引用（跨表时带表名；透视表数值格默认自动生成 GETPIVOTDATA）。
     fn insert_pick_reference(&mut self, r: u32, c: u32) -> String {
+        self.insert_pick_reference_with_ctrl(r, c, false)
+    }
+
+    /// 公式点选引用（支持 `ctrl = true` 时自动补 `,` 追加非连续引用段，如 `=SUM(A1:A3,C1:C3`）。
+    fn insert_pick_reference_with_ctrl(&mut self, r: u32, c: u32, ctrl: bool) -> String {
         let label = self
             .build_getpivotdata_formula_at(r, c)
             .unwrap_or_else(|| self.qualify_ref(&crate::cell_name(r, c)));
         let mut span = None;
         if let Some(ed) = self.editing.as_mut() {
-            let (buf, caret) = insert_reference(&ed.buf, ed.caret, &label);
+            let (buf, caret) = if ctrl {
+                insert_reference_ctrl(&ed.buf, ed.caret, &label)
+            } else {
+                insert_reference(&ed.buf, ed.caret, &label)
+            };
             ed.buf = buf;
             ed.caret = caret;
             ed.caret_override = Some(caret);
             ed.focus_requested = true;
-            span = Some((caret - label.chars().count(), caret));
+            span = Some((caret.saturating_sub(label.chars().count()), caret));
         }
         self.pick_anchor = Some((r, c));
         self.pick_header_axis = None;
@@ -16570,7 +16582,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.cell_move_armed = None;
             self.fill_drag = None;
             self.header_move = None;
-            self.grid_press = None;
+            self.clear_grid_press();
             if ctx.input(|i| i.pointer.any_down()) {
                 self.drag_cancelled_until_release = true;
             }
@@ -17489,7 +17501,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
     /// 选中或按 Shift/Ctrl 扩展/追加整列或整行表头选区：
     /// - 普通点击：单选目标行/列；
     /// - Shift+点击：以当前锚点（`self.sel`）连续扩选到目标行/列，再次 Shift+点击仍保持原锚点；
-    /// - Ctrl+点击：保留已有选区并追加目标行/列；
+    /// - Ctrl+点击：未完全选中时追加目标行/列；已完全选中时反选扣除（保留至少 1 格）；
     /// - Ctrl+Shift+点击：保留 `extra_sel`，并从当前锚点连续扩选到目标行/列。
     fn select_axis_header(&mut self, index: u32, columns: bool, add: bool, extend: bool) -> bool {
         use sheetcore::sync::{MAX_COLS, MAX_ROWS};
@@ -17509,7 +17521,22 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             return false;
         }
         if add && !extend {
-            let previous = self.sel_rect();
+            let target = grid::normalize_cell_rect(new_sel, new_end);
+            let before_rects = self.expanded_sel_rects();
+            if grid::rect_fully_covered_by(target, &before_rects) {
+                let before_sel = self.sel;
+                let before_sel_end = self.sel_end;
+                let before_extra = self.extra_sel.clone();
+                self.apply_deselect_from_snapshot(
+                    &before_rects,
+                    target,
+                    before_sel,
+                    before_sel_end,
+                    &before_extra,
+                );
+                return true;
+            }
+            let previous = self.expand_single_merge_rect(self.sel_rect());
             if !self.extra_sel.contains(&previous) {
                 self.extra_sel.push(previous);
             }
@@ -17535,6 +17562,84 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             }
         };
         true
+    }
+
+    pub(crate) fn clear_grid_press(&mut self) {
+        self.grid_press = None;
+        self.grid_press_mode = grid::GridPressMode::None;
+    }
+
+    pub(crate) fn expand_single_merge_rect(&self, rect: grid::CellRect) -> grid::CellRect {
+        if rect.0 == rect.2 && rect.1 == rect.3 {
+            self.cf_inputs
+                .merges
+                .at(rect.0, rect.1)
+                .or_else(|| self.wb.sheet(self.sheet_idx).merge_at(rect.0, rect.1))
+                .unwrap_or(rect)
+        } else {
+            rect
+        }
+    }
+
+    pub(crate) fn expanded_sel_rects(&self) -> Vec<grid::CellRect> {
+        self.sel_rects()
+            .into_iter()
+            .map(|r| self.expand_single_merge_rect(r))
+            .collect()
+    }
+
+    /// 从多选区快照中扣除 `cut`；若扣除后为空则保持原选区不变，确保选区永不为空。
+    pub(crate) fn apply_deselect_from_snapshot(
+        &mut self,
+        before_rects: &[grid::CellRect],
+        cut: grid::CellRect,
+        before_sel: (u32, u32),
+        before_sel_end: (u32, u32),
+        before_extra: &[grid::CellRect],
+    ) {
+        let mut remaining = grid::subtract_rect_from_all(before_rects, cut);
+        if remaining.is_empty() {
+            self.nav_rect = None;
+            self.sel = before_sel;
+            self.sel_end = before_sel_end;
+            self.extra_sel = before_extra.to_vec();
+            return;
+        }
+        if remaining.len() <= 64 {
+            let mut pruned = Vec::with_capacity(remaining.len());
+            for (i, &r) in remaining.iter().enumerate() {
+                let redundant = remaining.iter().enumerate().any(|(j, &o)| {
+                    if i == j {
+                        return false;
+                    }
+                    let contained = o.0 <= r.0 && o.1 <= r.1 && o.2 >= r.2 && o.3 >= r.3;
+                    contained && (o != r || j < i)
+                });
+                if !redundant {
+                    pruned.push(r);
+                }
+            }
+            if !pruned.is_empty() {
+                remaining = pruned;
+            }
+        }
+        let active_idx = remaining
+            .iter()
+            .rposition(|&(r1, c1, r2, c2)| before_sel == (r1, c1) || before_sel == (r2, c2))
+            .unwrap_or(remaining.len() - 1);
+        let (r1, c1, r2, c2) = remaining.remove(active_idx);
+        self.nav_rect = None;
+        if before_sel == (r2, c2) {
+            self.sel = (r2, c2);
+            self.sel_end = (r1, c1);
+        } else {
+            self.sel = (r1, c1);
+            self.sel_end = (r2, c2);
+        }
+        self.extra_sel = remaining;
+        if !self.extra_sel.is_empty() {
+            self.status = format!("已选 {} 块区域", self.extra_sel.len() + 1);
+        }
     }
 
     fn axis_drag_targets(

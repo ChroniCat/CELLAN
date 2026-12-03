@@ -16,8 +16,52 @@ mod editor;
 mod overlays;
 mod canvas;
 use geometry::{GridViewport, SelectionHitZones, GRID_DRAG_SELECT_DEADZONE_PX};
-pub(crate) use geometry::CellMoveDrag;
+pub(crate) use geometry::{
+    CellMoveDrag, CellRect, normalize_cell_rect, rect_contains_cell, rect_fully_covered_by,
+    subtract_rect_from_all,
+};
 use super::*;
+
+/// 按下表格单元格时的选择手势模式（与 `grid_press` 同步置位与清空）。
+#[derive(Clone, Debug, Default)]
+pub(crate) enum GridPressMode {
+    #[default]
+    None,
+    /// 普通点选/框选：`sel` 为锚点，`sel_end` 随拖动更新。
+    Replace,
+    /// Ctrl 追加非连续选区：按下时已把上一选区存入 `extra_sel`，`sel` 为新锚点，`sel_end` 随拖动更新。
+    CtrlAdd,
+    /// Ctrl 反选/取消选中：以按下前选区快照为底，拖动时实时按 `anchor..=cur` 扣除。
+    CtrlDeselect {
+        anchor: (u32, u32),
+        before_sel: (u32, u32),
+        before_sel_end: (u32, u32),
+        before_extra: Vec<(u32, u32, u32, u32)>,
+        before_rects: Vec<(u32, u32, u32, u32)>,
+    },
+    /// Shift+按下连续扩选：保留原锚点 `sel_end`，`sel` 随拖动更新。
+    ShiftExtend,
+    /// Ctrl+Shift+按下连续扩选：保留 `extra_sel` 与原锚点 `sel`，`sel_end` 随拖动更新。
+    CtrlShiftExtend,
+    /// Ctrl+按下超链接：交由松开点击打开链接，不移动选区也不进入拖选。
+    Hyperlink,
+}
+
+/// 行号/列标拖选进行态（支持普通/Ctrl 追加拖选与 Ctrl 反选拖选）。
+#[derive(Clone, Debug)]
+pub(crate) struct HeaderSelDrag {
+    pub(crate) is_row: bool,
+    pub(crate) anchor: u32,
+    pub(crate) deselect: Option<HeaderDeselectSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HeaderDeselectSnapshot {
+    pub(crate) before_sel: (u32, u32),
+    pub(crate) before_sel_end: (u32, u32),
+    pub(crate) before_extra: Vec<(u32, u32, u32, u32)>,
+    pub(crate) before_rects: Vec<(u32, u32, u32, u32)>,
+}
 
 const PAGE_GAP: f32 = 26.0;
 const PAGE_PAD: f32 = 18.0;
@@ -299,7 +343,7 @@ impl SheetApp {
             self.drag_cancelled_until_release = false;
         }
         if self.dialog_modal {
-            self.grid_press = None;
+            self.clear_grid_press();
             self.cell_move = None;
             self.cell_move_armed = None;
             self.fill_drag = None;
@@ -1478,7 +1522,7 @@ impl SheetApp {
                     }
                     if drag.dragged() || drag.drag_started() || drag.drag_stopped() || (drag.hovered() && ctx.input(|i| i.pointer.primary_pressed())) {
                         dragging_page_break = true;
-                        self.grid_press = None;
+                        self.clear_grid_press();
                         self.cell_move_armed = None;
                     }
                     if let Some(p) = drag.interact_pointer_pos() {
@@ -1494,7 +1538,7 @@ impl SheetApp {
                 }
             }
             if dragging_page_break {
-                self.grid_press = None;
+                self.clear_grid_press();
                 self.cell_move_armed = None;
             }
             if dumping { dump.push(format!("page-breaks x={} y={}", breaks.0.len(), breaks.1.len())); }
@@ -2380,7 +2424,7 @@ impl SheetApp {
         // Ctrl 悬停在超链接单元格上时给出手型指针提示可直接点击跳转
         if !surface.readonly
             && self.editing.is_none()
-            && ui.input(|i| i.modifiers.command)
+            && ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
         {
             let r = surface.view.y.index_at(p.y);
             let c = surface.view.x.index_at(p.x);

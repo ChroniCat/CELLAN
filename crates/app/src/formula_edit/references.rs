@@ -353,9 +353,7 @@ pub(crate) fn sheet_ref_name(name: &str) -> String {
     }
 }
 
-pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String, usize) {
-    let chars: Vec<char> = buf.chars().collect();
-    let caret = caret.min(chars.len());
+fn preceding_ref_start(chars: &[char], caret: usize) -> usize {
     // 1) 先向左扫描尾部引用本体（A1 / $A$1:$B$2 / A:A / $A:$C / 1:5）
     let mut ref_start = caret;
     while ref_start > 0 {
@@ -367,7 +365,7 @@ pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String,
         }
     }
     let tail: String = chars[ref_start..caret].iter().collect();
-    let replace_start = if looks_like_ref(&tail) {
+    if looks_like_ref(&tail) {
         if ref_start > 0 && chars[ref_start - 1] == '!' {
             let bang = ref_start - 1;
             if bang > 0 && chars[bang - 1] == '\'' {
@@ -413,11 +411,33 @@ pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String,
         }
     } else {
         caret
-    };
+    }
+}
+
+pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String, usize) {
+    let chars: Vec<char> = buf.chars().collect();
+    let caret = caret.min(chars.len());
+    let replace_start = preceding_ref_start(&chars, caret);
     let mut out: String = chars[..replace_start].iter().collect();
     out.push_str(label);
     out.extend(chars[caret..].iter());
     (out, replace_start + label.chars().count())
+}
+
+/// Ctrl+点选/拖选公式引用：若光标紧跟在已有引用之后，自动补 `,` 追加下一段引用
+/// （如 `=SUM(D384:D385` → `=SUM(D384:D385,D388`）；否则与 `insert_reference` 一致。
+pub(crate) fn insert_reference_ctrl(buf: &str, caret: usize, label: &str) -> (String, usize) {
+    let chars: Vec<char> = buf.chars().collect();
+    let caret = caret.min(chars.len());
+    let replace_start = preceding_ref_start(&chars, caret);
+    let mut out: String = chars[..caret].iter().collect();
+    let added_comma = replace_start < caret;
+    if added_comma {
+        out.push(',');
+    }
+    out.push_str(label);
+    out.extend(chars[caret..].iter());
+    (out, caret + usize::from(added_comma) + label.chars().count())
 }
 
 /// UI-11.5：把缓冲里的 [s,e) 换成 text，返回新缓冲与新光标。
@@ -1253,6 +1273,31 @@ fn insert_reference_replaces_whole_axis_and_quoted_sheet_refs_cleanly() {
     assert_eq!(pick_header_label(None, true, 3, 1), "B:D");
     assert_eq!(pick_header_label(Some("Sheet 2"), true, 1, 3), "'Sheet 2'!B:D");
     assert_eq!(pick_header_label(Some("Sheet2"), false, 4, 1), "Sheet2!2:5");
+}
+
+#[test]
+fn insert_reference_ctrl_appends_comma_after_refs_only() {
+    assert_eq!(insert_reference_ctrl("=SUM(", 5, "D384"), ("=SUM(D384".into(), 9));
+    assert_eq!(
+        insert_reference_ctrl("=SUM(D384", 9, "D386"),
+        ("=SUM(D384,D386".into(), 14)
+    );
+    assert_eq!(
+        insert_reference_ctrl("=SUM(D384:D385", 14, "D388"),
+        ("=SUM(D384:D385,D388".into(), 19)
+    );
+    assert_eq!(
+        insert_reference_ctrl("=SUM(D384,)", 9, "D386"),
+        ("=SUM(D384,D386,)".into(), 14)
+    );
+    assert_eq!(
+        insert_reference_ctrl("=SUM(D384,", 10, "D386"),
+        ("=SUM(D384,D386".into(), 14)
+    );
+    assert_eq!(
+        insert_reference_ctrl("=SUM(A:A", 8, "C:C"),
+        ("=SUM(A:A,C:C".into(), 12)
+    );
 }
 
 #[test]
