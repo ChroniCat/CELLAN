@@ -14318,6 +14318,13 @@ impl SheetApp {
         self.find.record_history();
         let si = self.sheet_idx;
         let (r, c) = self.sel;
+        // 结果跳转会锁定原选区。用户随后可在非模态窗口外移动活动格。
+        if self.find.scope == 2
+            && !self.find_rects().iter().any(|&rect| grid::rect_contains_cell(rect, (r, c)))
+        {
+            self.find_next(false);
+            return;
+        }
         if self.find.skip_hidden {
             let sh = self.wb.sheet(si);
             if sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r) {
@@ -15203,7 +15210,15 @@ impl SheetApp {
                             self.wb
                                 .sheets
                                 .get(*idx)
-                                .is_some_and(|cur| cur.identity == sh.identity)
+                                .is_some_and(|cur| {
+                                    use sheetcore::pivot_sync::pivot_sheet_removal_digest;
+                                    cur.identity == sh.identity
+                                        && pivot_sheet_removal_digest(&self.wb, *idx, sh)
+                                            .is_some_and(|expected| {
+                                                pivot_sheet_removal_digest(&self.wb, *idx, cur)
+                                                    == Some(expected)
+                                            })
+                                })
                         })
                 } else {
                     let mut sim: Vec<String> = self

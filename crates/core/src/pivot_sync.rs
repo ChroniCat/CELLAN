@@ -1122,6 +1122,13 @@ pub struct PivotSyncPatch {
     /// Sheet indices removed by this operation (stored strictly ascending, applied descending).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_sheets: Vec<usize>,
+    /// Creation snapshots for collaborative undo, in the same order as removed_sheets.
+    /// Older senders do not supply this precondition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_sheet_digests: Vec<[u8; 32]>,
+    /// The last offline edit may carry rendered values from before the reconnect snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_after_replay: bool,
     /// Newly inserted sheets (stored strictly ascending by `index`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inserted_sheets: Vec<PortableNewSheet>,
@@ -1202,6 +1209,33 @@ impl<'a> PaletteBuilder<'a> {
     }
 }
 
+/// A pivot-created sheet can be removed only while it still matches the original
+/// portable sheet. Content outside that format (e.g. notes added by a peer)
+/// cannot be restored by redo, so refuse deletion when any is present.
+pub fn pivot_sheet_removal_digest(wb: &Workbook, index: usize, sh: &Sheet) -> Option<[u8; 32]> {
+    if !sh.notes.is_empty() || !sh.threads.is_empty() || !sh.rich.is_empty()
+        || !sh.hyperlinks.is_empty() || !sh.charts.is_empty() || !sh.pictures.is_empty()
+        || !sh.textboxes.is_empty() || !sh.sparklines.is_empty() || !sh.tables.is_empty()
+        || !sh.dv.is_empty() || !sh.cf.blocks.is_empty() || !sh.arrays.is_empty()
+        || !sh.row_styles.is_empty() || !sh.col_styles.is_empty() || !sh.scenarios.is_empty()
+        || !sh.hidden_rows_user.is_empty() || !sh.hidden_cols.is_empty()
+        || !sh.row_levels.is_empty() || !sh.col_levels.is_empty() || sh.protection.is_some()
+        || !sh.protected_ranges.is_empty() || sh.very_hidden
+    {
+        return None;
+    }
+    // Assign palette indices in coordinate order, independent of process-local style IDs
+    // and the iteration order of the sparse style map.
+    let mut portable = PortableNewSheet::capture(index, sh, |sid| sid);
+    let mut styles = PaletteBuilder::new(wb);
+    for cell in &mut portable.cells {
+        cell.style_idx = cell.style_idx.map(|sid| styles.intern(sid));
+    }
+    portable.merges.sort_unstable();
+    let bytes = serde_json::to_vec(&(portable, styles.palette)).ok()?;
+    Some(Sha256::digest(bytes).into())
+}
+
 impl PivotSyncPatch {
     /// Number of cell payloads directly embedded in this patch (for `first_ts` range bounds).
     pub fn cell_op_count(&self) -> usize {
@@ -1268,6 +1302,8 @@ impl PivotSyncPatch {
         Some(Self {
             label: label.into(),
             removed_sheets: Vec::new(),
+            removed_sheet_digests: Vec::new(),
+            refresh_after_replay: false,
             inserted_sheets: vec![portable],
             style_palette: pb.palette,
             cells: Vec::new(),
@@ -1457,9 +1493,16 @@ impl PivotSyncPatch {
             &edit.inserted_sheets,
         ));
 
+        let removed_sheet_digests = removed_sheets.iter().map(|&index| {
+            edit.inserted_sheets.iter().find(|(i, _)| *i == index)
+                .and_then(|(_, sh)| pivot_sheet_removal_digest(wb_after, index, sh))
+                .unwrap_or_default()
+        }).collect();
         let mut patch = Self {
             label: label.into(),
             removed_sheets,
+            removed_sheet_digests,
+            refresh_after_replay: false,
             inserted_sheets,
             style_palette: pb.palette,
             cells,
@@ -1548,6 +1591,8 @@ impl PivotSyncPatch {
     pub fn wire_valid(&self) -> bool {
         if self.label.len() > MAX_SHORT_TEXT
             || self.removed_sheets.len() > MAX_PIVOT_NEW_SHEETS
+            || (!self.removed_sheet_digests.is_empty()
+                && self.removed_sheet_digests.len() != self.removed_sheets.len())
             || self.inserted_sheets.len() > MAX_PIVOT_NEW_SHEETS
             || self.style_palette.len() > u16::MAX as usize
             || self.pivots.len() > MAX_PIVOT_MODELS_PER_BOOK

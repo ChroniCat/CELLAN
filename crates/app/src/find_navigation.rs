@@ -1537,6 +1537,31 @@ mod tests {
     }
 
     #[test]
+    fn replace_current_outside_locked_selection_only_navigates_to_a_match() {
+        let _env = crate::test_env::TestEnv::new("find-replace-locked-selection");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for c in [1, 2] {
+            app.wb.sheet_mut(0).set(1, c, text("旧值"));
+        }
+        app.find.find = "旧值".into();
+        app.find.replace = "新值".into();
+        assert!(app.select_axis_header(1, true, false, false));
+        app.find_open_new_session();
+        app.jump_to_find_hit(app.find_hits()[0], Some((0, 1)));
+        app.sel = (1, 2);
+        app.sel_end = app.sel;
+        app.sync_find_scope_with_grid_selection();
+
+        app.replace_current();
+        assert_eq!(app.sel, (1, 1));
+        assert_eq!(app.wb.sheet(0).value(1, 2), text("旧值").value);
+        assert_eq!(app.wb.sheet(0).value(1, 1), text("旧值").value);
+        app.replace_current();
+        assert_eq!(app.wb.sheet(0).value(1, 1), text("新值").value);
+        assert_eq!(app.wb.sheet(0).value(1, 2), text("旧值").value);
+    }
+
+    #[test]
     fn find_switching_grid_selection_while_dialog_open_updates_scope_and_preserves_lock() {
         let _env = crate::test_env::TestEnv::new("find-live-grid-selection");
         let ctx = egui::Context::default();

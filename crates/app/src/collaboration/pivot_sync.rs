@@ -467,6 +467,20 @@ impl SheetApp {
             return Err("工作簿结构已受保护，无法增删工作表".into());
         }
 
+        // A peer may have edited the new sheet while its creator was offline, or
+        // after the creator checked undo locally. Compare against the host before commit.
+        if patch.removed_sheets.len() != patch.removed_sheet_digests.len() {
+            return Err("无法核对待撤销工作表的原始内容，请升级客户端后重试".into());
+        }
+        for (&index, expected) in patch.removed_sheets.iter().zip(&patch.removed_sheet_digests) {
+            let actual = self.wb.sheets.get(index).and_then(|sh| {
+                sheetcore::pivot_sync::pivot_sheet_removal_digest(&self.wb, index, sh)
+            });
+            if actual.as_ref() != Some(expected) {
+                return Err("透视表工作表已被修改，已保留工作表及其中的数据".into());
+            }
+        }
+
         // Pre-validate sheet removals & insertions on simulated sheet names.
         for &idx in &patch.removed_sheets {
             if idx >= self.wb.sheets.len() {
@@ -800,6 +814,16 @@ impl SheetApp {
 
         // Prevent auto-refresh ping-pong across peers!
         self.sync_pivot_auto_refresh_markers();
+        if patch.refresh_after_replay && !is_guest {
+            // Offline output may predate host edits to source cells. Defer one refresh
+            // to the host's normal tick (after the entire replay chain and recalc).
+            for p in &mut self.wb.pivots {
+                if p.options.auto_refresh {
+                    p.last_source_rev = p.last_source_rev.wrapping_sub(1);
+                    self.pivot_ui.last_auto_check_rev.remove(&p.id);
+                }
+            }
+        }
 
         if apply_res.sheets_changed {
             self.shift_intro.record_live_shift(
@@ -921,7 +945,12 @@ impl SheetApp {
             return;
         }
         let id = self.shift_intro.alloc_pivot_sync_id();
-        let patch = entry.patch;
+        let mut patch = entry.patch;
+        if self.shift_intro.replay_pivot_queue.is_empty()
+            && patch.pivots.iter().any(|p| p.options.auto_refresh)
+        {
+            Arc::make_mut(&mut patch).refresh_after_replay = true;
+        }
         if self
             .net
             .as_ref()

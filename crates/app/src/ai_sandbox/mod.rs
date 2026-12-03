@@ -6,6 +6,7 @@
 //! over bounded framed JSON-lines stdio pipes, and supports instant cancellation
 //! and wall-clock deadline enforcement with zero orphan processes.
 
+mod filtered_formulas;
 pub mod fs_guard;
 pub mod host_ops;
 pub mod io_helpers;
