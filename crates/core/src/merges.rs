@@ -230,6 +230,7 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
         std::collections::HashMap::new();
     let mut af_color_filters: std::collections::HashMap<u32, crate::sort_filter::ColorFilter> =
         std::collections::HashMap::new();
+    let mut af_multi_colors = std::collections::HashMap::new();
     let mut af_top_filters: std::collections::HashMap<u32, crate::sort_filter::TopFilter> =
         std::collections::HashMap::new();
     let mut af_dynamic_filters: std::collections::HashMap<u32, crate::sort_filter::DynamicFilter> =
@@ -697,11 +698,14 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                     {
                         let mut dxf_id: Option<usize> = None;
                         let mut cell_color = true;
+                        let mut colors = None;
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
                             let v = crate::model::xml_unescape(&a.value.to_string());
                             if k.ends_with("dxfId") {
                                 dxf_id = v.parse().ok();
+                            } else if k == "cln:colors" {
+                                colors = serde_json::from_str::<Vec<crate::sort_filter::ColorFilter>>(&v).ok();
                             } else if k.ends_with("cellColor") {
                                 cell_color = v != "0" && !v.eq_ignore_ascii_case("false");
                             }
@@ -718,6 +722,12 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                             }
                         } else if let Some(rgb) = dxf_id.and_then(|id| dxfs.get(id)).and_then(|d| d.color) {
                             af_color_filters.insert(key, crate::sort_filter::ColorFilter::Font(rgb));
+                        }
+                        // An external editor may have changed the standard color.
+                        if let Some(colors) = colors
+                            && colors.len() > 1 && colors.first() == af_color_filters.get(&key)
+                        {
+                            af_multi_colors.insert(key, colors);
                         }
                     }
                 } else if name.ends_with("pane") {
@@ -758,6 +768,9 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
         f.criteria = af_criteria;
         f.date_groups = af_date_groups;
         f.color_filters = af_color_filters;
+        for (col, colors) in af_multi_colors {
+            f.set_col_colors(col, colors);
+        }
         f.top_filters = af_top_filters;
         f.dynamic_filters = af_dynamic_filters;
         out.filter = Some(f);

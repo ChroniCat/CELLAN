@@ -1155,7 +1155,8 @@ fn history_preference_and_failed_storage_do_not_lose_a_successful_save() {
 
 #[test]
 fn xls_save_as_uses_native_format_history_and_its_owning_tab() {
-    let dir = crate::test_env::scratch("sheetflow-app-xls-save");
+    let env = crate::test_env::TestEnv::new("sheetflow-app-xls-save");
+    let dir = env.root();
     let source = dir.join("source.xlsx");
     let target = dir.join("book.XLS");
     sheetcore::xlsx::save_atomic(&source, &book(11.0)).unwrap();
@@ -1188,8 +1189,8 @@ fn xls_save_as_uses_native_format_history_and_its_owning_tab() {
 
 #[test]
 fn xls_save_with_formula_succeeds() {
-    let dir = crate::test_env::scratch("sheetflow-app-xls-formula");
-    let target = dir.join("book.xls");
+    let env = crate::test_env::TestEnv::new("sheetflow-app-xls-formula");
+    let target = env.path("book.xls");
     sheetcore::xls_write::write(&target, &book(11.0)).unwrap();
     let mut app = app();
     app.wb = sheetcore::xlsx::load(&target).unwrap();

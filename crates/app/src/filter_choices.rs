@@ -858,10 +858,35 @@ impl FilterPopup {
             date_selected: std::collections::HashSet::new(),
             date_mode: false,
             color_open: false,
-            use_cascading: range.2.saturating_sub(range.0) <= 100_000,
+            use_cascading: range.2.saturating_sub(range.0) <= 100_000
+                || filter.has_active_except_col(col),
         };
+        popup.prepare_styled_choices(sheet, filter, styles, sys);
+        Some(popup)
+    }
+
+    fn prepare_styled_choices(
+        &mut self,
+        sheet: &Sheet,
+        filter: &Filter,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+    ) {
+        let popup = self;
+        let col = popup.col;
+        let range = filter.range;
+        let wake = popup.list.wake.clone();
+        popup.meta = None;
+        popup.meta_loading = None;
+        popup.date_mode = false;
         if popup.use_cascading {
-            let build_cascading = |sheet: &Sheet,
+            popup.cancel_load.store(true, Ordering::Relaxed);
+            popup.cancel_load = Arc::default();
+            popup.loading = None;
+            let allows = popup.initial_allows.clone();
+            let changes = popup.changed_choices.clone();
+            let bulk_draft = popup.list.bulk_draft;
+            let build_cascading = move |sheet: &Sheet,
                                    range: (u32, u32, u32, u32),
                                    col: u32,
                                    styles: &sheetcore::style::StyleTable,
@@ -894,6 +919,7 @@ impl FilterPopup {
                     folded_spans: Vec::with_capacity(pairs.len()),
                     label_folded_spans: Vec::with_capacity(pairs.len()),
                     all_shown: true,
+                    bulk_draft,
                     wake,
                     ..Choices::default()
                 };
@@ -901,7 +927,8 @@ impl FilterPopup {
                     if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let checked = allows.is_none_or(|a| a.contains(&raw));
+                    let checked = changes.get(&raw).copied().or(bulk_draft)
+                        .unwrap_or_else(|| allows.is_none_or(|a| a.contains(&raw)));
                     list.checked += usize::from(checked);
                     let cnt64 = u64::from(cnt);
                     list.total_rows += cnt64;
@@ -1010,7 +1037,7 @@ impl FilterPopup {
                 } else {
                     None
                 };
-                if let Some(list) = build_cascading(
+                if let Some(mut list) = build_cascading(
                     sheet,
                     range,
                     col,
@@ -1021,13 +1048,33 @@ impl FilterPopup {
                     wake,
                     &popup.cancel_load,
                 ) {
+                    list.preserve_ui_state(&popup.list);
                     popup.list = list;
                 }
             }
         } else {
             popup.prepare_choices();
+            // 保留单列页快照快路径，整列日期与颜色统计同样在后台完成。
+            if let Some(ctx) = wake {
+                let mut snapshot = sheet.search_snapshot();
+                snapshot.merges = sheet.merges.clone();
+                let styles = styles.clone();
+                let cancel = popup.cancel_load.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
+                        &snapshot, &styles, sys, range, col,
+                    );
+                    if tx.send(meta).is_ok() {
+                        ctx.request_repaint();
+                    }
+                });
+                popup.meta_loading = Some(rx);
+            }
         }
-        Some(popup)
     }
 
     pub(super) fn open_with_ctx(
@@ -1073,7 +1120,13 @@ impl FilterPopup {
         Some(popup)
     }
 
-    pub(super) fn refresh_source(&mut self, sheet: &Sheet, doc_gen: u64) -> bool {
+    pub(super) fn refresh_source(
+        &mut self,
+        sheet: &Sheet,
+        doc_gen: u64,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+    ) -> bool {
         let Some(filter) = &sheet.filter else {
             return false;
         };
@@ -1088,12 +1141,17 @@ impl FilterPopup {
         self.source.2 = doc_gen;
         let updated = FilterColumn::new(sheet, range, self.col);
         let allowed = filter.allows.get(&self.col);
-        if self.column_snapshot.same_pages(&updated) && self.initial_allows.as_deref() == allowed {
+        // 级联列表依赖其他列的单元格、样式和筛选条件，不能只比较当前列的页。
+        let other_active = filter.has_active_except_col(self.col);
+        if !self.use_cascading && !other_active
+            && self.column_snapshot.same_pages(&updated) && self.initial_allows.as_deref() == allowed
+        {
             return true;
         }
         self.column_snapshot = updated;
         self.initial_allows = allowed.cloned().map(Arc::new);
-        self.prepare_choices();
+        self.use_cascading = range.2.saturating_sub(range.0) <= 100_000 || other_active;
+        self.prepare_styled_choices(sheet, filter, styles, sys);
         true
     }
 
@@ -1606,20 +1664,75 @@ mod tests {
         popup.list.items[index].1 = false;
         sheet.set(1, 1, text("unrelated"));
         let old = popup.cancel_load.clone();
-        assert!(popup.refresh_source(&sheet, 1));
+        let styles = sheetcore::style::StyleTable::new();
+        let sys = sheetcore::model::DateSystem::D1900;
+        assert!(popup.refresh_source(&sheet, 1, &styles, sys));
         assert!(Arc::ptr_eq(&old, &popup.cancel_load));
         sheet.set(2, 0, text("B"));
-        assert!(popup.refresh_source(&sheet, 2));
+        assert!(popup.refresh_source(&sheet, 2, &styles, sys));
         assert!(old.load(Ordering::Relaxed));
         assert!(popup.list.items.contains(&("A".into(), false)));
         assert!(popup.list.items.contains(&("B".into(), true)));
         sheet.filter.as_mut().unwrap().range.2 = 100_000;
-        assert!(!popup.refresh_source(&sheet, 3));
+        assert!(!popup.refresh_source(&sheet, 3, &styles, sys));
         let popup = FilterPopup::open(&sheet, 3, 0, egui::Pos2::ZERO).unwrap();
         let flag = popup.cancel_load.clone();
         assert!(popup.loading.is_some());
         drop(popup);
         assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn large_filter_popup_cascades_past_200k_and_refreshes_other_column_changes() {
+        let _env = crate::test_env::TestEnv::new("large-filter-popup-cascade");
+        let ctx = egui::Context::default();
+        let mut sheet = Sheet::new("Data");
+        let styles = sheetcore::style::StyleTable::new();
+        let sys = sheetcore::model::DateSystem::D1900;
+        let last = 200_003;
+        let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        for r in 1..=last {
+            sheet.set(r, 0, Cell {
+                value: Value::Number(if r == 1 || r == last { 1.0 } else { 0.0 }),
+                formula: None,
+            });
+        }
+        for r in [1, 100_001, last] {
+            sheet.set(r, 1, text("east"));
+        }
+        let mut filter = Filter::new(0, 0, last, 1);
+        filter.allows.insert(1, ["east".to_owned()].into_iter().collect());
+        assert!(!filter.has_active_except_col(1));
+        sheet.filter = Some(filter);
+        let mut popup = FilterPopup::open_with_styles(
+            &sheet, &styles, sys, 0, 1, egui::Pos2::ZERO, Some(ctx),
+        ).unwrap();
+        assert!(!popup.use_cascading);
+        let load = |popup: &mut FilterPopup| {
+            let rx = popup.loading.take().unwrap();
+            popup.list = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            popup.list.sync_search("east");
+        };
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 3);
+        sheet.filter.as_mut().unwrap().allows.insert(0, ["1".to_owned()].into_iter().collect());
+        assert!(popup.refresh_source(&sheet, 1, &styles, sys));
+        assert!(popup.use_cascading);
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 2);
+        assert_eq!(popup.list.total_rows, 2);
+
+        Arc::make_mut(&mut popup.changed_choices).insert("east".into(), false);
+        sheet.set(1, 0, text("no"));
+        assert!(popup.refresh_source(&sheet, 2, &styles, sys));
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 1);
+        assert_eq!(popup.list.checked_rows_total, 0);
+        sheet.filter.as_mut().unwrap().allows.remove(&0);
+        assert!(popup.refresh_source(&sheet, 3, &styles, sys));
+        assert!(!popup.use_cascading);
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 3);
     }
 
     #[test]

@@ -710,7 +710,11 @@ impl SheetApp {
             .as_ref()
             .map(|f| f.dynamic_filters.contains_key(&col))
             .unwrap_or(false);
-        // 接收后台并行预计算的日期层级树与单元格颜色元数据；小表或非级联弹窗再按需懒扫描
+        let sh = self.wb.sheet(self.sheet_idx);
+        if !st.refresh_source(sh, self.doc_gen, &self.wb.styles, self.wb.date_system) {
+            return;
+        }
+        // 先刷新数据源，再接收同一批次的日期层级和颜色，避免使用过期的筛选条件。
         let apply_filter_meta = |st: &mut crate::FilterPopup,
                                  sh: &sheetcore::Sheet,
                                  meta: sheetcore::sort_filter::ColumnFilterMeta| {
@@ -782,10 +786,6 @@ impl SheetApp {
                 };
                 apply_filter_meta(&mut st, sh, meta);
             }
-        }
-        let sh = self.wb.sheet(self.sheet_idx);
-        if !st.refresh_source(sh, self.doc_gen) {
-            return;
         }
         if let Some(rx) = &st.loading {
             match rx.try_recv() {

@@ -18608,6 +18608,7 @@ impl SheetApp {
                     target,
                     before_sel,
                     before_sel_end,
+                    self.nav_rect,
                     &before_extra,
                 );
                 return true;
@@ -18671,11 +18672,12 @@ impl SheetApp {
         cut: grid::CellRect,
         before_sel: (u32, u32),
         before_sel_end: (u32, u32),
+        before_nav_rect: Option<grid::CellRect>,
         before_extra: &[grid::CellRect],
     ) {
         let mut remaining = grid::subtract_rect_from_all(before_rects, cut);
         if remaining.is_empty() {
-            self.nav_rect = None;
+            self.nav_rect = before_nav_rect;
             self.sel = before_sel;
             self.sel_end = before_sel_end;
             self.extra_sel = before_extra.to_vec();

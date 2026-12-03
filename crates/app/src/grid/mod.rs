@@ -36,6 +36,7 @@ pub(crate) enum GridPressMode {
         anchor: (u32, u32),
         before_sel: (u32, u32),
         before_sel_end: (u32, u32),
+        before_nav_rect: Option<CellRect>,
         before_extra: Vec<(u32, u32, u32, u32)>,
         before_rects: Vec<(u32, u32, u32, u32)>,
     },
@@ -59,6 +60,7 @@ pub(crate) struct HeaderSelDrag {
 pub(crate) struct HeaderDeselectSnapshot {
     pub(crate) before_sel: (u32, u32),
     pub(crate) before_sel_end: (u32, u32),
+    pub(crate) before_nav_rect: Option<CellRect>,
     pub(crate) before_extra: Vec<(u32, u32, u32, u32)>,
     pub(crate) before_rects: Vec<(u32, u32, u32, u32)>,
 }

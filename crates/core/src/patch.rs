@@ -1340,10 +1340,20 @@ pub fn auto_filter_xml_with_dxfs(
             .get(&col)
             .or_else(|| f.multi_color_filters.get(&col).and_then(|v| v.first()))
         {
+            // OOXML exposes one color per column. Keep the standard first color and
+            // preserve the full OR selection in an ignorable extension for CELLAN.
+            let extra = f.multi_color_filters.get(&col)
+                .filter(|colors| colors.len() > 1 && colors.first() == Some(cf))
+                .and_then(|colors| serde_json::to_string(colors).ok())
+                .map(|json| format!(
+                    r#" xmlns:cln="urn:cellan:filter:1" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="cln" cln:colors="{}""#,
+                    esc(&json)
+                ))
+                .unwrap_or_default();
             match cf {
                 crate::sort_filter::ColorFilter::Fill(None) => {
                     out.push_str(&format!(
-                        "<filterColumn colId=\"{col_id}\"><colorFilter cellColor=\"1\"/></filterColumn>"
+                        "<filterColumn colId=\"{col_id}\"><colorFilter{extra} cellColor=\"1\"/></filterColumn>"
                     ));
                 }
                 crate::sort_filter::ColorFilter::Fill(Some(rgb)) => {
@@ -1355,7 +1365,7 @@ pub fn auto_filter_xml_with_dxfs(
                         },
                     );
                     out.push_str(&format!(
-                        "<filterColumn colId=\"{col_id}\"><colorFilter dxfId=\"{id}\" cellColor=\"1\"/></filterColumn>"
+                        "<filterColumn colId=\"{col_id}\"><colorFilter{extra} dxfId=\"{id}\" cellColor=\"1\"/></filterColumn>"
                     ));
                 }
                 crate::sort_filter::ColorFilter::Font(rgb) => {
@@ -1367,7 +1377,7 @@ pub fn auto_filter_xml_with_dxfs(
                         },
                     );
                     out.push_str(&format!(
-                        "<filterColumn colId=\"{col_id}\"><colorFilter dxfId=\"{id}\" cellColor=\"0\"/></filterColumn>"
+                        "<filterColumn colId=\"{col_id}\"><colorFilter{extra} dxfId=\"{id}\" cellColor=\"0\"/></filterColumn>"
                     ));
                 }
             }

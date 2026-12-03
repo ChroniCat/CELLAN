@@ -7174,6 +7174,41 @@ mod tests {
     }
 
     #[test]
+    fn multi_color_filter_retains_all_matches_across_fresh_and_delta_saves() {
+        use crate::sort_filter::{ColorFilter::{Fill, Font}, Filter};
+        let path = std::env::temp_dir().join("cellan_multi_color_filter_rt.xlsx");
+        let mut wb = Workbook::new_blank();
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        let green = [0, 128, 0];
+        for (row, fill) in [None, Some(red), Some(blue), Some(green), None].into_iter().enumerate() {
+            let sid = wb.styles.intern(crate::style::CellStyle {
+                fill, color: if row == 2 { blue } else { [0, 0, 0] }, ..Default::default()
+            });
+            wb.sheet_mut(0).set(row as u32, 1, Cell { value: Value::Number(row as f64), formula: None });
+            wb.sheet_mut(0).set_style(row as u32, 1, sid);
+        }
+        wb.sheet_mut(0).filter = Some(Filter::new(0, 1, 4, 1));
+        for (colors, hidden_rows) in [
+            (vec![Fill(Some(red)), Fill(Some(blue))], vec![3, 4]),
+            (vec![Font(blue), Fill(None)], vec![1, 3]),
+            (vec![Fill(None), Fill(Some(green))], vec![1, 2]),
+        ] {
+            let sh = wb.sheet_mut(0);
+            sh.filter.as_mut().unwrap().set_col_colors(1, colors.clone());
+            sh.filter_dirty = true;
+            save_atomic_with_receipt(&path, &wb).unwrap().adopt_document(&mut wb, &path, true);
+            let back = load(&path).unwrap();
+            let sh = back.sheet(0);
+            let filter = sh.filter.as_ref().unwrap();
+            assert_eq!(filter.col_colors(1), colors);
+            let hidden = filter.hidden_row_intervals_with_styles(sh, &back.styles, back.date_system);
+            assert_eq!((1..=4).filter(|r| hidden.contains(r)).collect::<Vec<_>>(), hidden_rows);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn date_group_and_color_filter_roundtrip_fresh_and_delta_saves() {
         let dir = std::env::temp_dir().join("sheets_native_filter_rt");
         std::fs::create_dir_all(&dir).unwrap();

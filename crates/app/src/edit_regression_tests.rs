@@ -19214,6 +19214,25 @@ fn ctrl_click_and_drag_deselect_splits_range_and_never_empties_selection() {
 }
 
 #[test]
+fn ctrl_deselect_entire_selection_preserves_tab_and_enter_navigation_rect() {
+    let _env = crate::test_env::TestEnv::new("ctrl-deselect-nav-rect");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    for columns in [true, false] {
+        assert!(app.select_axis_header(0, columns, false, false));
+        let original = app.sel_rect();
+        let (dr, dc) = if columns { (1, 0) } else { (0, 1) };
+        app.advance_active(dr, dc);
+        let active = app.sel;
+        assert_ne!(active, (0, 0));
+        assert!(app.select_axis_header(0, columns, true, false));
+        assert_eq!(app.sel_rect(), original);
+        assert_eq!(app.sel, active);
+        app.advance_active(-dr, -dc);
+        assert_eq!(app.sel, (0, 0));
+    }
+}
+
+#[test]
 fn ctrl_header_click_and_drag_toggle_deselect_and_update_stats() {
     let _env = crate::test_env::TestEnv::new("ctrl-header-toggle-deselect");
     let ctx = egui::Context::default();
