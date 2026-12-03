@@ -1784,18 +1784,17 @@ impl TxAction {
         Some((applied, !edit.is_empty(), syncs, needs_recalc))
     }
 
-    fn apply_workbook(&mut self, wb: &mut Workbook, redo: bool) -> Option<(Applied, bool)> {
+    fn apply_workbook(&mut self, wb: &mut Workbook, redo: bool, full_touched: bool) -> Option<(Applied, bool)> {
         use crate::tx::{SheetTabChange, TxDelta};
         match &mut self.delta {
             TxDelta::Structure(history) => {
                 let (before, after) = history.snapshots()?;
-                let touched = if redo {
-                    restore_structure(wb, after, before)?
+                let (touched, total_touched) = if redo {
+                    restore_structure(wb, after, before, full_touched)?
                 } else {
-                    restore_structure(wb, before, after)?
+                    restore_structure(wb, before, after, full_touched)?
                 };
                 wb.bump_coord_epoch();
-                let total_touched = touched.len();
                 Some((
                     Applied {
                         touched,
@@ -2113,6 +2112,119 @@ struct CowBatchAction {
     permutation: Option<crate::data_tools::LinePermutation>,
 }
 
+fn build_col_slab_from_cells(entries: &[(u32, &Cell)]) -> (crate::store::ColSlab, [u64; 4], bool, bool) {
+    let mut all_numbers = true;
+    let mut has_formula = false;
+    let mut has_qual_formula = false;
+    let mut mask = [0u64; 4];
+    for &(ro, cell) in entries {
+        let r = ro as usize;
+        mask[r / 64] |= 1u64 << (r % 64);
+        if let Some(f) = cell.formula.as_deref() {
+            all_numbers = false;
+            has_formula = true;
+            if f.contains('!') {
+                has_qual_formula = true;
+            }
+        } else if !matches!(cell.value, crate::model::Value::Number(_)) {
+            all_numbers = false;
+        }
+    }
+    let mut slab = if all_numbers {
+        crate::store::ColSlab::new_numbers()
+    } else if !has_formula {
+        crate::store::ColSlab::new_values()
+    } else {
+        crate::store::ColSlab::new_mixed()
+    };
+    for &(ro, cell) in entries {
+        slab.set(ro, cell.clone());
+    }
+    (slab, mask, has_formula, has_qual_formula)
+}
+
+fn build_store_from_col_pages(
+    by_col: std::collections::BTreeMap<u32, Vec<(u32, Vec<(u32, &Cell)>)>>,
+    p_lo: u32,
+    p_hi: u32,
+) -> crate::store::Store {
+    let mut store = crate::store::Store::default();
+    if by_col.is_empty() {
+        return store;
+    }
+    let n_pages = (p_hi - p_lo + 1) as usize;
+    let mut cols: Vec<crate::store::GatheredColumn> = Vec::with_capacity(by_col.len());
+    for (col, page_groups) in by_col {
+        let mut slabs: Vec<Option<crate::store::GatheredSlab>> = (0..n_pages).map(|_| None).collect();
+        let mut len_delta = 0isize;
+        let mut has_formula = false;
+        let mut has_qual_formula = false;
+        for (pi, entries) in page_groups {
+            if entries.is_empty() {
+                continue;
+            }
+            len_delta += entries.len() as isize;
+            let (slab, row_mask, hf, hqf) = build_col_slab_from_cells(&entries);
+            has_formula |= hf;
+            has_qual_formula |= hqf;
+            slabs[(pi - p_lo) as usize] = Some(crate::store::GatheredSlab {
+                cells: std::sync::Arc::new(slab),
+                row_mask,
+            });
+        }
+        cols.push(crate::store::GatheredColumn {
+            col,
+            slabs,
+            len_delta,
+            has_formula,
+            has_qual_formula,
+            vacated_masks: Vec::new(),
+            occupied_masks: Vec::new(),
+        });
+    }
+    let mut dummy = crate::model::CellJournal::default();
+    store.install_gathered_columns(p_lo, p_hi, cols, &mut dummy);
+    store
+}
+
+#[inline]
+fn same_input_views(
+    a: Option<crate::store::CellView<'_>>,
+    b: Option<crate::store::CellView<'_>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.same_input(&y),
+        (Some(x), None) | (None, Some(x)) => x.is_blank(),
+    }
+}
+
+fn slab_has_biff_text(slab: &crate::store::ColSlab) -> bool {
+    match slab {
+        crate::store::ColSlab::Numbers(_) => false,
+        crate::store::ColSlab::Values(vs) => {
+            let mut has = false;
+            vs.for_each_occupied(|_, v| {
+                if let crate::model::Value::Text(t) = v
+                    && t.biff_text().is_some()
+                {
+                    has = true;
+                }
+            });
+            has
+        }
+        crate::store::ColSlab::Mixed(cs) => {
+            let mut has = false;
+            cs.for_each_occupied(|_, c| {
+                if c.biff_text().is_some() {
+                    has = true;
+                }
+            });
+            has
+        }
+    }
+}
+
 impl CowBatchAction {
     fn from_action(action: &Action) -> Option<(Self, usize)> {
         Self::from_action_with_notes(action, None)
@@ -2148,43 +2260,140 @@ impl CowBatchAction {
         let mut before_dynamic = crate::model::CellSet::default();
         let mut after_dynamic = crate::model::CellSet::default();
 
-        // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`.
-        let mut seen = crate::model::CellJournal::default();
-        for d in &action.deltas {
-            let key = CellRef::new(d.row, d.col);
-            let first_visit = seen.insert(key);
-            let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
-            if first_visit && old_dynamic {
-                before_dynamic.insert(key);
+        let unique_order = action
+            .deltas
+            .windows(2)
+            .all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col))
+            || action
+                .deltas
+                .windows(2)
+                .all(|w| (w[0].col, w[0].row) < (w[1].col, w[1].row));
+
+        let mut p_lo = u32::MAX;
+        let mut p_hi = 0u32;
+        if unique_order {
+            for d in &action.deltas {
+                let pi = d.row / crate::store::PAGE_ROWS;
+                p_lo = p_lo.min(pi);
+                p_hi = p_hi.max(pi);
             }
-            if new_dynamic {
-                after_dynamic.insert(key);
-            } else {
-                after_dynamic.remove_if_present(&key);
-            }
-            if old_dynamic != new_dynamic || !d.before.same_input(&d.after) || cell_mask.contains(&key) {
-                if first_visit && !d.before.is_blank() {
-                    heap_text_bytes += cell_heap_bytes(&d.before);
-                    before_cells.set(d.row, d.col, d.before.clone());
+        }
+
+        if unique_order && p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+            let mut before_by_col: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, Vec<(u32, &Cell)>>> =
+                std::collections::BTreeMap::new();
+            let mut after_by_col: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, Vec<(u32, &Cell)>>> =
+                std::collections::BTreeMap::new();
+            let mut cell_masks: std::collections::BTreeMap<(u32, u32), [u64; 4]> =
+                std::collections::BTreeMap::new();
+            let mut style_masks: std::collections::BTreeMap<(u32, u32), [u64; 4]> =
+                std::collections::BTreeMap::new();
+
+            for d in &action.deltas {
+                let key = CellRef::new(d.row, d.col);
+                let pi = d.row / crate::store::PAGE_ROWS;
+                let ro = d.row % crate::store::PAGE_ROWS;
+                let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
+                if old_dynamic {
+                    before_dynamic.insert(key);
                 }
-                if d.after.is_blank() {
-                    after_cells.remove(d.row, d.col);
-                } else {
-                    heap_text_bytes += cell_heap_bytes(&d.after);
-                    after_cells.set(d.row, d.col, d.after.clone());
+                if new_dynamic {
+                    after_dynamic.insert(key);
                 }
-                cell_mask.insert(key);
-            }
-            if d.before_style != d.after_style || style_mask.contains(&key) {
-                if first_visit {
+                if old_dynamic != new_dynamic || !d.before.same_input(&d.after) {
+                    if !d.before.is_blank() {
+                        heap_text_bytes += cell_heap_bytes(&d.before);
+                        before_by_col
+                            .entry(d.col)
+                            .or_default()
+                            .entry(pi)
+                            .or_default()
+                            .push((ro, &d.before));
+                    }
+                    if !d.after.is_blank() {
+                        heap_text_bytes += cell_heap_bytes(&d.after);
+                        after_by_col
+                            .entry(d.col)
+                            .or_default()
+                            .entry(pi)
+                            .or_default()
+                            .push((ro, &d.after));
+                    }
+                    let bits = cell_masks.entry((pi, d.col)).or_insert([0; 4]);
+                    bits[(ro / 64) as usize] |= 1u64 << (ro % 64);
+                }
+                if d.before_style != d.after_style {
                     before_styles.insert(key, d.before_style);
+                    after_styles.insert(key, d.after_style);
+                    let bits = style_masks.entry((pi, d.col)).or_insert([0; 4]);
+                    bits[(ro / 64) as usize] |= 1u64 << (ro % 64);
                 }
-                after_styles.insert(key, d.after_style);
-                style_mask.insert(key);
+            }
+            for ((pi, col), bits) in cell_masks {
+                cell_mask.or_page_mask(pi, col, bits);
+            }
+            for ((pi, col), bits) in style_masks {
+                style_mask.or_page_mask(pi, col, bits);
+            }
+            if !before_by_col.is_empty() {
+                let flattened: std::collections::BTreeMap<u32, Vec<(u32, Vec<(u32, &Cell)>)>> =
+                    before_by_col
+                        .into_iter()
+                        .map(|(col, pages)| (col, pages.into_iter().collect()))
+                        .collect();
+                before_cells = build_store_from_col_pages(flattened, p_lo, p_hi);
+            }
+            if !after_by_col.is_empty() {
+                let flattened: std::collections::BTreeMap<u32, Vec<(u32, Vec<(u32, &Cell)>)>> =
+                    after_by_col
+                        .into_iter()
+                        .map(|(col, pages)| (col, pages.into_iter().collect()))
+                        .collect();
+                after_cells = build_store_from_col_pages(flattened, p_lo, p_hi);
+            }
+        } else {
+            // Replay in forward order so duplicate coordinates in `deltas` keep first `before` and last `after`.
+            let mut seen = crate::model::CellJournal::default();
+            for d in &action.deltas {
+                let key = CellRef::new(d.row, d.col);
+                let first_visit = seen.insert(key);
+                let (old_dynamic, new_dynamic) = d.dynamic.unwrap_or_default();
+                if first_visit && old_dynamic {
+                    before_dynamic.insert(key);
+                }
+                if new_dynamic {
+                    after_dynamic.insert(key);
+                } else {
+                    after_dynamic.remove_if_present(&key);
+                }
+                if old_dynamic != new_dynamic || !d.before.same_input(&d.after) || cell_mask.contains(&key) {
+                    if first_visit && !d.before.is_blank() {
+                        heap_text_bytes += cell_heap_bytes(&d.before);
+                        before_cells.set(d.row, d.col, d.before.clone());
+                    }
+                    if d.after.is_blank() {
+                        if !after_cells.is_empty() {
+                            after_cells.remove(d.row, d.col);
+                        }
+                    } else {
+                        heap_text_bytes += cell_heap_bytes(&d.after);
+                        after_cells.set(d.row, d.col, d.after.clone());
+                    }
+                    cell_mask.insert(key);
+                }
+                if d.before_style != d.after_style || style_mask.contains(&key) {
+                    if first_visit {
+                        before_styles.insert(key, d.before_style);
+                    }
+                    after_styles.insert(key, d.after_style);
+                    style_mask.insert(key);
+                }
             }
         }
         let mut all_mask = cell_mask.clone();
-        all_mask.union_from(&style_mask);
+        if !style_mask.is_empty() {
+            all_mask.union_from(&style_mask);
+        }
         if all_mask.is_empty() {
             return None;
         }
@@ -2659,39 +2868,134 @@ impl CowBatchAction {
         // 1) Validate per-cell changes before mutating inherited row/col styles or merges.
         let mut accepted: Vec<(CellRef, bool, bool)> =
             Vec::with_capacity(self.all_mask.len().saturating_sub(self.excluded.len()));
+        let mut accepted_cell_slabs: Vec<(u32, u32, [u64; 4])> = Vec::new();
+        let mut accepted_cell_count = 0usize;
         let mut newly_excluded: Vec<CellRef> = Vec::new();
-        for k in self.all_mask.iter() {
-            if self.excluded.contains(&k) {
+        let track_any_dynamic = self.from_snapshots
+            || !expected_dynamic.is_empty()
+            || !target_dynamic.is_empty();
+        let has_styles_in_batch = !self.style_mask.is_empty();
+        let has_excl = !self.excluded.is_empty();
+        let has_rich_conflicts = !rich_conflicts.is_empty();
+        for (&(pi, col), &all_bits) in self.all_mask.page_masks() {
+            let excl_bits = if has_excl {
+                self.excluded
+                    .page_masks()
+                    .get(&(pi, col))
+                    .copied()
+                    .unwrap_or([0; 4])
+            } else {
+                [0; 4]
+            };
+            let active = [
+                all_bits[0] & !excl_bits[0],
+                all_bits[1] & !excl_bits[1],
+                all_bits[2] & !excl_bits[2],
+                all_bits[3] & !excl_bits[3],
+            ];
+            if active == [0; 4] {
                 continue;
             }
-            let has_cell = self.cell_mask.contains(&k);
-            let has_style = self.style_mask.contains(&k);
-            let current = sheet.get(k.row, k.col);
-            let current = current.as_deref().unwrap_or(&blank);
-            let ok_cell = !has_cell || {
-                let expected = exp_cells.get(k.row, k.col);
-                let expected = expected.as_deref().unwrap_or(&blank);
-                current.same_input(expected)
-                    && (!tracks_declaration(&k)
-                        || sheet.is_declared_dynamic_formula(k.row, k.col) == expected_dynamic.contains(&k))
+            let cell_bits = if !has_styles_in_batch {
+                all_bits
+            } else {
+                self.cell_mask
+                    .page_masks()
+                    .get(&(pi, col))
+                    .copied()
+                    .unwrap_or([0; 4])
             };
-            let ok_style = !has_style || {
-                let expected_st =
-                    effective_snapshot_style(exp_styles, exp_row_styles, exp_col_styles, k.row, k.col);
-                sheet.style_of(k.row, k.col) == expected_st
-                    && (!restore_explicit || sheet.explicit_style_of(k.row, k.col) == exp_styles.get(&k).copied())
+            let style_bits = if !has_styles_in_batch {
+                [0; 4]
+            } else {
+                self.style_mask
+                    .page_masks()
+                    .get(&(pi, col))
+                    .copied()
+                    .unwrap_or([0; 4])
             };
-            if !ok_cell || !ok_style || (!rich_conflicts.is_empty() && rich_conflicts.contains(&(self.sheet, (k.row, k.col))))
-                || !guard(self.sheet, k.row, k.col, current) {
-                if self.dv.is_some() { return None; }
-                if self.merges.is_some() {
-                    applied.merge_conflict = true;
-                    return Some((applied, true, Vec::new()));
+            let sheet_slab = sheet.cells().page(pi).and_then(|p| p.cols.get(col));
+            let exp_slab = exp_cells.page(pi).and_then(|p| p.cols.get(col));
+            let base = pi * crate::store::PAGE_ROWS;
+            let mut acc_cell_bits = [0u64; 4];
+            for w in 0..4usize {
+                let mut bits = active[w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let bit = 1u64 << tz;
+                    let ro = (w as u32) * 64 + tz;
+                    let row = base + ro;
+                    let k = CellRef::new(row, col);
+                    let has_cell = (cell_bits[w] & bit) != 0;
+                    let has_style = (style_bits[w] & bit) != 0;
+                    let cur_view = sheet_slab.and_then(|s| s.get_view(ro));
+                    let ok_cell = !has_cell || {
+                        let exp_view = exp_slab.and_then(|s| s.get_view(ro));
+                        same_input_views(cur_view, exp_view)
+                            && (!track_any_dynamic
+                                || !tracks_declaration(&k)
+                                || sheet.is_declared_dynamic_formula(row, col)
+                                    == expected_dynamic.contains(&k))
+                    };
+                    let ok_style = !has_style || {
+                        let expected_st = effective_snapshot_style(
+                            exp_styles,
+                            exp_row_styles,
+                            exp_col_styles,
+                            row,
+                            col,
+                        );
+                        sheet.style_of(row, col) == expected_st
+                            && (!restore_explicit
+                                || sheet.explicit_style_of(row, col) == exp_styles.get(&k).copied())
+                    };
+                    let guard_ok = if !ok_cell
+                        || !ok_style
+                        || (has_rich_conflicts && rich_conflicts.contains(&(self.sheet, (row, col))))
+                    {
+                        false
+                    } else {
+                        match cur_view {
+                            None => guard(self.sheet, row, col, &blank),
+                            Some(crate::store::CellView::Cell(c)) => guard(self.sheet, row, col, c),
+                            Some(crate::store::CellView::Number(n)) => {
+                                let tmp = Cell {
+                                    value: crate::model::Value::Number(n),
+                                    formula: None,
+                                };
+                                guard(self.sheet, row, col, &tmp)
+                            }
+                            Some(crate::store::CellView::Value(v)) => {
+                                let tmp = Cell {
+                                    value: v.clone(),
+                                    formula: None,
+                                };
+                                guard(self.sheet, row, col, &tmp)
+                            }
+                        }
+                    };
+                    if !guard_ok {
+                        if self.dv.is_some() {
+                            return None;
+                        }
+                        if self.merges.is_some() {
+                            applied.merge_conflict = true;
+                            return Some((applied, true, Vec::new()));
+                        }
+                        newly_excluded.push(k);
+                        continue;
+                    }
+                    if has_cell {
+                        acc_cell_bits[w] |= bit;
+                        accepted_cell_count += 1;
+                    }
+                    accepted.push((k, has_cell, has_style));
                 }
-                newly_excluded.push(k);
-                continue;
             }
-            accepted.push((k, has_cell, has_style));
+            if acc_cell_bits != [0; 4] {
+                accepted_cell_slabs.push((pi, col, acc_cell_bits));
+            }
         }
 
         // A range paste with metadata must replay its cell and axis edits together.
@@ -2799,6 +3103,7 @@ impl CowBatchAction {
             && self.col_style_deltas.is_empty()
             && sheet.styles == *exp_styles;
 
+        let mut bulk_cells_applied = can_fast_cells;
         if can_fast_cells {
             *sheet.cells_mut() = tgt_cells.clone();
             let had_cleared = !sheet.cleared.is_empty();
@@ -2831,6 +3136,192 @@ impl CowBatchAction {
             if !sheet.loading {
                 sheet.edited = true;
             }
+        } else if !accepted_cell_slabs.is_empty()
+            && accepted_cell_count > 64
+            && sheet.spilled.is_empty()
+            && sheet.rich.is_empty()
+            && sheet.declared_dynamic_formulas.is_empty()
+            && expected_dynamic.is_empty()
+            && target_dynamic.is_empty()
+        {
+            let mut p_lo = u32::MAX;
+            let mut p_hi = 0u32;
+            for &(pi, _, _) in &accepted_cell_slabs {
+                p_lo = p_lo.min(pi);
+                p_hi = p_hi.max(pi);
+            }
+            if p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+                let mut by_col: std::collections::BTreeMap<u32, Vec<(u32, [u64; 4])>> =
+                    std::collections::BTreeMap::new();
+                let mut has_biff = false;
+                for &(pi, col, acc_bits) in &accepted_cell_slabs {
+                    if let Some(ts) = tgt_cells.page(pi).and_then(|p| p.cols.get(col))
+                        && slab_has_biff_text(ts)
+                    {
+                        has_biff = true;
+                        break;
+                    }
+                    by_col.entry(col).or_default().push((pi, acc_bits));
+                }
+                if !has_biff {
+                    let n_pages = (p_hi - p_lo + 1) as usize;
+                    let mut gathered_cols: Vec<crate::store::GatheredColumn> =
+                        Vec::with_capacity(by_col.len());
+                    for (col, page_ops) in by_col {
+                        let mut slabs: Vec<Option<crate::store::GatheredSlab>> =
+                            Vec::with_capacity(n_pages);
+                        let mut has_formula = false;
+                        let mut has_qual_formula = false;
+                        for pi in p_lo..=p_hi {
+                            let existing =
+                                sheet.cells().page(pi).and_then(|p| p.cols.get(col)).cloned();
+                            if let Some(ref s) = existing
+                                && let crate::store::ColSlab::Mixed(m) = s.as_ref()
+                                && m.has_formulas()
+                            {
+                                has_formula = true;
+                                has_qual_formula = true;
+                            }
+                            slabs.push(existing.map(|s| {
+                                let row_mask = s.row_mask();
+                                crate::store::GatheredSlab { cells: s, row_mask }
+                            }));
+                        }
+                        let mut len_delta = 0isize;
+                        let mut vacated_masks: Vec<(u32, [u64; 4])> = Vec::new();
+                        let mut occupied_masks: Vec<(u32, [u64; 4])> = Vec::new();
+                        for (pi, acc_bits) in page_ops {
+                            let idx = (pi - p_lo) as usize;
+                            let old_slab = slabs[idx].as_ref().map(|g| &g.cells);
+                            let old_mask = slabs[idx].as_ref().map_or([0; 4], |g| g.row_mask);
+                            let old_cnt = old_slab.map_or(0, |s| s.occupied_count());
+                            let tgt_slab = tgt_cells.page(pi).and_then(|p| p.cols.get(col));
+                            let tgt_mask = tgt_slab.map_or([0; 4], |s| s.row_mask());
+
+                            if tgt_slab.is_none()
+                                && (old_mask[0] & !acc_bits[0]) == 0
+                                && (old_mask[1] & !acc_bits[1]) == 0
+                                && (old_mask[2] & !acc_bits[2]) == 0
+                                && (old_mask[3] & !acc_bits[3]) == 0
+                            {
+                                if old_cnt > 0 {
+                                    len_delta -= old_cnt as isize;
+                                    vacated_masks.push((pi, old_mask));
+                                }
+                                slabs[idx] = None;
+                                continue;
+                            }
+                            if old_slab.is_none()
+                                && let Some(ts) = tgt_slab
+                                && (tgt_mask[0] & !acc_bits[0]) == 0
+                                && (tgt_mask[1] & !acc_bits[1]) == 0
+                                && (tgt_mask[2] & !acc_bits[2]) == 0
+                                && (tgt_mask[3] & !acc_bits[3]) == 0
+                            {
+                                let new_cnt = ts.occupied_count();
+                                len_delta += new_cnt as isize;
+                                if tgt_mask != [0; 4] {
+                                    occupied_masks.push((pi, tgt_mask));
+                                }
+                                if let crate::store::ColSlab::Mixed(m) = ts.as_ref()
+                                    && m.has_formulas()
+                                {
+                                    has_formula = true;
+                                    has_qual_formula = true;
+                                }
+                                slabs[idx] = Some(crate::store::GatheredSlab {
+                                    cells: std::sync::Arc::clone(ts),
+                                    row_mask: tgt_mask,
+                                });
+                                continue;
+                            }
+
+                            let mut next_slab = match old_slab {
+                                Some(s) => (**s).clone(),
+                                None => match tgt_slab.map(std::sync::Arc::as_ref) {
+                                    Some(crate::store::ColSlab::Values(_)) => {
+                                        crate::store::ColSlab::new_values()
+                                    }
+                                    Some(crate::store::ColSlab::Mixed(_)) => {
+                                        crate::store::ColSlab::new_mixed()
+                                    }
+                                    _ => crate::store::ColSlab::new_numbers(),
+                                },
+                            };
+                            for w in 0..4usize {
+                                let mut bits = acc_bits[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros();
+                                    bits &= bits - 1;
+                                    let ro = (w as u32) * 64 + tz;
+                                    if let Some(view) = tgt_slab.and_then(|ts| ts.get_view(ro)) {
+                                        next_slab.set(ro, view.to_cell());
+                                    } else {
+                                        next_slab.remove(ro);
+                                    }
+                                }
+                            }
+                            let new_mask = next_slab.row_mask();
+                            let new_cnt = next_slab.occupied_count();
+                            len_delta += new_cnt as isize - old_cnt as isize;
+                            let vac = [
+                                old_mask[0] & !new_mask[0],
+                                old_mask[1] & !new_mask[1],
+                                old_mask[2] & !new_mask[2],
+                                old_mask[3] & !new_mask[3],
+                            ];
+                            if vac != [0; 4] {
+                                vacated_masks.push((pi, vac));
+                            }
+                            let occ = [
+                                new_mask[0] & acc_bits[0],
+                                new_mask[1] & acc_bits[1],
+                                new_mask[2] & acc_bits[2],
+                                new_mask[3] & acc_bits[3],
+                            ];
+                            if occ != [0; 4] {
+                                occupied_masks.push((pi, occ));
+                            }
+                            if next_slab.is_empty() {
+                                slabs[idx] = None;
+                            } else {
+                                if let crate::store::ColSlab::Mixed(m) = &next_slab
+                                    && m.has_formulas()
+                                {
+                                    has_formula = true;
+                                    has_qual_formula = true;
+                                }
+                                slabs[idx] = Some(crate::store::GatheredSlab {
+                                    cells: std::sync::Arc::new(next_slab),
+                                    row_mask: new_mask,
+                                });
+                            }
+                        }
+                        gathered_cols.push(crate::store::GatheredColumn {
+                            col,
+                            slabs,
+                            len_delta,
+                            has_formula,
+                            has_qual_formula,
+                            vacated_masks,
+                            occupied_masks,
+                        });
+                    }
+                    sheet.finish_metadata_cell_edit();
+                    let mut cleared = std::mem::take(&mut sheet.cleared);
+                    sheet.cells_mut().install_gathered_columns(
+                        p_lo,
+                        p_hi,
+                        gathered_cols,
+                        &mut cleared,
+                    );
+                    sheet.cleared = cleared;
+                    if !sheet.loading {
+                        sheet.edited = true;
+                    }
+                    bulk_cells_applied = true;
+                }
+            }
         }
         if can_fast_styles {
             sheet.styles = tgt_styles.clone();
@@ -2842,46 +3333,54 @@ impl CowBatchAction {
             }
         }
 
-        for (k, has_cell, has_style) in accepted {
-            if has_cell && !can_fast_cells {
-                if let Some(tgt) = tgt_cells.get(k.row, k.col) {
-                    sheet.set(k.row, k.col, tgt.into_owned());
-                } else {
-                    sheet.remove(k.row, k.col);
-                }
+        if bulk_cells_applied && !has_styles_in_batch && !track_any_dynamic {
+            applied.touched.reserve(accepted.len());
+            for (k, _, _) in accepted {
+                applied.touched.push((self.sheet, k.row, k.col));
             }
-            if has_cell && tracks_declaration(&k) {
-                sheet.set_dynamic_formula_declaration(k.row, k.col, target_dynamic.contains(&k));
-            }
-            if has_style {
-                if !can_fast_styles && restore_explicit {
-                    let target = tgt_styles.get(&k).copied();
-                    if sheet.explicit_style_of(k.row, k.col) != target {
-                        if let Some(id) = target {
-                            sheet.styles.insert(k, id);
-                        } else {
-                            sheet.styles.remove(&k);
-                        }
-                        sheet.style_edits.insert(k);
-                        sheet.bump_display_style_revision();
-                        if !sheet.loading {
-                            sheet.edited = true;
-                            sheet.styles_dirty = true;
-                        }
+        } else {
+            applied.touched.reserve(accepted.len());
+            for (k, has_cell, has_style) in accepted {
+                if has_cell && !bulk_cells_applied {
+                    if let Some(tgt) = tgt_cells.get(k.row, k.col) {
+                        sheet.set(k.row, k.col, tgt.into_owned());
+                    } else {
+                        sheet.remove(k.row, k.col);
                     }
-                } else if !can_fast_styles {
-                    let tgt_st = effective_snapshot_style(
-                        tgt_styles,
-                        tgt_row_styles,
-                        tgt_col_styles,
-                        k.row,
-                        k.col,
-                    );
-                    sheet.set_style(k.row, k.col, tgt_st);
                 }
-                applied.style_changes.push((self.sheet, k.row, k.col));
+                if has_cell && track_any_dynamic && tracks_declaration(&k) {
+                    sheet.set_dynamic_formula_declaration(k.row, k.col, target_dynamic.contains(&k));
+                }
+                if has_style {
+                    if !can_fast_styles && restore_explicit {
+                        let target = tgt_styles.get(&k).copied();
+                        if sheet.explicit_style_of(k.row, k.col) != target {
+                            if let Some(id) = target {
+                                sheet.styles.insert(k, id);
+                            } else {
+                                sheet.styles.remove(&k);
+                            }
+                            sheet.style_edits.insert(k);
+                            sheet.bump_display_style_revision();
+                            if !sheet.loading {
+                                sheet.edited = true;
+                                sheet.styles_dirty = true;
+                            }
+                        }
+                    } else if !can_fast_styles {
+                        let tgt_st = effective_snapshot_style(
+                            tgt_styles,
+                            tgt_row_styles,
+                            tgt_col_styles,
+                            k.row,
+                            k.col,
+                        );
+                        sheet.set_style(k.row, k.col, tgt_st);
+                    }
+                    applied.style_changes.push((self.sheet, k.row, k.col));
+                }
+                applied.touched.push((self.sheet, k.row, k.col));
             }
-            applied.touched.push((self.sheet, k.row, k.col));
         }
         applied.total_touched = applied.touched.len();
 
@@ -3370,7 +3869,12 @@ fn changed_names(current: &[DefinedName], expected: &[DefinedName], desired: &[D
     Some(updates)
 }
 
-fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &StructureSnapshot) -> Option<Vec<(usize, u32, u32)>> {
+fn restore_structure(
+    wb: &mut Workbook,
+    snap: &StructureSnapshot,
+    expected: &StructureSnapshot,
+    full_touched: bool,
+) -> Option<(Vec<(usize, u32, u32)>, usize)> {
     if !expected.matches_live(wb, snap) { return None; }
     let mut source_indexes = Vec::with_capacity(expected.sources.len());
     for source in &expected.sources {
@@ -3431,16 +3935,154 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
     target.view_dirty = current.view_dirty;
     let mut cleared = std::mem::take(&mut target.cleared);
     cleared.union_from(&current.cleared);
-    current
-        .cells()
-        .diff_both_sides(target.cells(), snap.sheet, &mut cleared, &mut touched);
+    const OFFLINE_TOUCHED_CAP: usize = 2_001;
+    let offline_capped = !full_touched && current.cells().len().max(target.cells().len()) > 4_096;
+    let mut total_touched = 0usize;
+    if offline_capped {
+        let cur_pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
+            current.cells().iter_pages().collect();
+        let tgt_pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
+            target.cells().iter_pages().collect();
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut handle_pair = |pi: u32,
+                               pa: Option<&std::sync::Arc<crate::store::Page>>,
+                               pb: Option<&std::sync::Arc<crate::store::Page>>| {
+            if let (Some(a), Some(b)) = (pa, pb)
+                && std::sync::Arc::ptr_eq(a, b)
+            {
+                return;
+            }
+            let base = pi * crate::store::PAGE_ROWS;
+            let mut it_a = pa.into_iter().flat_map(|p| p.cols.iter_entries()).peekable();
+            let mut it_b = pb.into_iter().flat_map(|p| p.cols.iter_entries()).peekable();
+            loop {
+                let (col, ca, cb) = match (it_a.peek(), it_b.peek()) {
+                    (None, None) => break,
+                    (Some(&(ca_col, _)), None) => {
+                        let (_, sa) = it_a.next().unwrap();
+                        (ca_col, Some(sa), None)
+                    }
+                    (None, Some(&(cb_col, _))) => {
+                        let (_, sb) = it_b.next().unwrap();
+                        (cb_col, None, Some(sb))
+                    }
+                    (Some(&(ca_col, _)), Some(&(cb_col, _))) => match ca_col.cmp(&cb_col) {
+                        std::cmp::Ordering::Less => {
+                            let (_, sa) = it_a.next().unwrap();
+                            (ca_col, Some(sa), None)
+                        }
+                        std::cmp::Ordering::Greater => {
+                            let (_, sb) = it_b.next().unwrap();
+                            (cb_col, None, Some(sb))
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let (_, sa) = it_a.next().unwrap();
+                            let (_, sb) = it_b.next().unwrap();
+                            (ca_col, Some(sa), Some(sb))
+                        }
+                    },
+                };
+                if let (Some(xa), Some(xb)) = (ca, cb)
+                    && std::sync::Arc::ptr_eq(xa, xb)
+                {
+                    continue;
+                }
+                let cur_mask = ca.map_or([0; 4], |s| s.row_mask());
+                let tgt_mask = cb.map_or([0; 4], |s| s.row_mask());
+                let vac = [
+                    cur_mask[0] & !tgt_mask[0],
+                    cur_mask[1] & !tgt_mask[1],
+                    cur_mask[2] & !tgt_mask[2],
+                    cur_mask[3] & !tgt_mask[3],
+                ];
+                if vac != [0; 4] {
+                    cleared.or_page_mask(pi, col, vac);
+                }
+                if touched.len() < OFFLINE_TOUCHED_CAP {
+                    for w in 0..4usize {
+                        let mut bits = cur_mask[w] | tgt_mask[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = (w as u32) * 64 + tz;
+                            let a_cell = ca.and_then(|s| s.get_view(ro));
+                            let b_cell = cb.and_then(|s| s.get_view(ro));
+                            let differs = match (a_cell, b_cell) {
+                                (None, None) => false,
+                                (Some(_), None) | (None, Some(_)) => true,
+                                (Some(ac), Some(bc)) => !ac.same_cell(&bc),
+                            };
+                            if differs {
+                                total_touched += 1;
+                                if touched.len() < OFFLINE_TOUCHED_CAP {
+                                    touched.push((snap.sheet, base + ro, col));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let diff_hint = (0..4)
+                        .map(|w| (cur_mask[w] ^ tgt_mask[w]).count_ones() as usize)
+                        .sum::<usize>();
+                    let union_cnt = (0..4)
+                        .map(|w| (cur_mask[w] | tgt_mask[w]).count_ones() as usize)
+                        .sum::<usize>();
+                    total_touched += if diff_hint > 0 { diff_hint } else { union_cnt };
+                }
+            }
+        };
+        while i < cur_pages.len() || j < tgt_pages.len() {
+            match (cur_pages.get(i), tgt_pages.get(j)) {
+                (Some(&(pi_a, pa)), Some(&(pi_b, pb))) => match pi_a.cmp(&pi_b) {
+                    std::cmp::Ordering::Less => {
+                        handle_pair(pi_a, Some(pa), None);
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        handle_pair(pi_b, None, Some(pb));
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        handle_pair(pi_a, Some(pa), Some(pb));
+                        i += 1;
+                        j += 1;
+                    }
+                },
+                (Some(&(pi_a, pa)), None) => {
+                    handle_pair(pi_a, Some(pa), None);
+                    i += 1;
+                }
+                (None, Some(&(pi_b, pb))) => {
+                    handle_pair(pi_b, None, Some(pb));
+                    j += 1;
+                }
+                (None, None) => break,
+            }
+        }
+    } else {
+        current
+            .cells()
+            .diff_both_sides(target.cells(), snap.sheet, &mut cleared, &mut touched);
+        total_touched = touched.len();
+    }
     target.cleared = cleared;
     target.style_edits.union_from(&current.style_edits);
     let mut style_diff = crate::model::CellJournal::default();
     current.styles.diff_into_journal(&target.styles, &mut style_diff);
     target.style_edits.union_from(&style_diff);
-    touched.extend(style_diff.iter().map(|k| (snap.sheet, k.row, k.col)));
-    if current.row_styles != target.row_styles {
+    if offline_capped {
+        let style_n = style_diff.len();
+        if style_n > 0 {
+            total_touched = total_touched.max(style_n);
+            if touched.len() < OFFLINE_TOUCHED_CAP {
+                let rem = OFFLINE_TOUCHED_CAP - touched.len();
+                touched.extend(style_diff.iter().take(rem).map(|k| (snap.sheet, k.row, k.col)));
+            }
+        }
+    } else {
+        touched.extend(style_diff.iter().map(|k| (snap.sheet, k.row, k.col)));
+    }
+    if current.row_styles != target.row_styles && (!offline_capped || touched.len() < OFFLINE_TOUCHED_CAP) {
         let mut changed_rows: Vec<u32> = current
             .row_styles
             .keys()
@@ -3450,15 +4092,18 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
             .collect();
         changed_rows.sort_unstable();
         changed_rows.dedup();
-        for r in changed_rows {
+        'rows: for r in changed_rows {
             for (k, _) in target.iter_rect((r, 0, r, u32::MAX)) {
                 if target.style_of(k.row, k.col) != current.style_of(k.row, k.col) {
                     touched.push((snap.sheet, k.row, k.col));
+                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
+                        break 'rows;
+                    }
                 }
             }
         }
     }
-    if current.col_styles != target.col_styles {
+    if current.col_styles != target.col_styles && (!offline_capped || touched.len() < OFFLINE_TOUCHED_CAP) {
         let mut changed_cols: Vec<u32> = current
             .col_styles
             .keys()
@@ -3468,7 +4113,7 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
             .collect();
         changed_cols.sort_unstable();
         changed_cols.dedup();
-        for c in changed_cols {
+        'cols: for c in changed_cols {
             for (base_row, slice) in target.cells().column_typed_slices(0, u32::MAX, c) {
                 match slice {
                     crate::store::ColSlice::Numbers { present, start, values } => {
@@ -3478,6 +4123,9 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
                                 let r = base_row + i as u32;
                                 if target.style_of(r, c) != current.style_of(r, c) {
                                     touched.push((snap.sheet, r, c));
+                                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
+                                        break 'cols;
+                                    }
                                 }
                             }
                         }
@@ -3488,6 +4136,9 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
                                 let r = base_row + i as u32;
                                 if target.style_of(r, c) != current.style_of(r, c) {
                                     touched.push((snap.sheet, r, c));
+                                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
+                                        break 'cols;
+                                    }
                                 }
                             }
                         }
@@ -3498,6 +4149,9 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
                                 let r = base_row + i as u32;
                                 if target.style_of(r, c) != current.style_of(r, c) {
                                     touched.push((snap.sheet, r, c));
+                                    if offline_capped && touched.len() >= OFFLINE_TOUCHED_CAP {
+                                        break 'cols;
+                                    }
                                 }
                             }
                         }
@@ -3594,7 +4248,12 @@ fn restore_structure(wb: &mut Workbook, snap: &StructureSnapshot, expected: &Str
     wb.dirty = true;
     touched.sort_unstable();
     touched.dedup();
-    Some(touched)
+    let total = if offline_capped {
+        total_touched.max(touched.len())
+    } else {
+        touched.len()
+    };
+    Some((touched, total))
 }
 
 impl Default for UndoStack {
@@ -4554,7 +5213,7 @@ impl UndoStack {
                 return None;
             }
             let Some(Entry::Tx(_, action)) = self.done.last_mut() else { unreachable!() };
-            let (applied, needs_recalc) = action.apply_workbook(wb, false)?;
+            let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             self.undone.push(self.done.pop()?);
             return Some(applied);
@@ -4594,7 +5253,7 @@ impl UndoStack {
         }
         if self.done.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) { return None; }
         if let Some(Entry::Tx(_, action)) = self.done.last_mut() {
-            let (applied, needs_recalc) = action.apply_workbook(wb, false)?;
+            let (applied, needs_recalc) = action.apply_workbook(wb, false, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             self.undone.push(self.done.pop()?);
             return Some(applied);
@@ -4614,7 +5273,7 @@ impl UndoStack {
                 return None;
             }
             let Some(Entry::Tx(_, action)) = self.undone.last_mut() else { unreachable!() };
-            let (applied, needs_recalc) = action.apply_workbook(wb, true)?;
+            let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             self.done.push(self.undone.pop()?);
             return Some(applied);
@@ -4654,7 +5313,7 @@ impl UndoStack {
         }
         if self.undone.last().is_some_and(|a| a.by_site() != 0 && self.site != 0 && a.by_site() != self.site) { return None; }
         if let Some(Entry::Tx(_, action)) = self.undone.last_mut() {
-            let (applied, needs_recalc) = action.apply_workbook(wb, true)?;
+            let (applied, needs_recalc) = action.apply_workbook(wb, true, self.site != 0)?;
             self.last_needs_recalc |= needs_recalc;
             self.done.push(self.undone.pop()?);
             return Some(applied);

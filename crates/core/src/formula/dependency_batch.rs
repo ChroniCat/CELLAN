@@ -519,8 +519,19 @@ fn collect_slot_prerequisites(
         key,
         formula_arc,
         |area| {
-            if areas_ok && !index.collect(area, local_vcache, shared_vcache, direct_slots, virt_keys) {
-                areas_ok = false;
+            if areas_ok {
+                if area.sheet == si
+                    && area.r1 <= i64::from(row)
+                    && i64::from(row) <= area.r2
+                    && area.c1 <= i64::from(col)
+                    && i64::from(col) <= area.c2
+                {
+                    areas_ok = false;
+                    return;
+                }
+                if !index.collect(area, local_vcache, shared_vcache, direct_slots, virt_keys) {
+                    areas_ok = false;
+                }
             }
         },
     );
@@ -1071,6 +1082,60 @@ struct DagQueue {
     active: usize,
 }
 
+/// Cheap O(1) 32-sample pre-screen for dirty batches: avoids spending 3+ ms building
+/// a parallel CSR plan when almost every dirty cell is unschedulable or self-looping
+/// (e.g. `VLOOKUP(B16529, B:C, 2, FALSE)` placed inside column `C`).
+fn dirty_batch_has_parallel_work(wb: &Workbook, keys: &[CellKey]) -> bool {
+    if keys.len() < 64 {
+        return true;
+    }
+    let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
+    let sheet_index = super::SheetNameIndex::build_if_needed(wb);
+    let sheet_ix_ref = sheet_index.as_ref();
+    let name_index = NameIndex::build_if_needed(wb);
+    let name_ix_ref = name_index.as_ref();
+    let step = (keys.len() / 32).max(1);
+    let mut schedulable = 0usize;
+    let mut idx = 0usize;
+    let mut sampled = 0usize;
+    while idx < keys.len() && sampled < 32 {
+        let key = keys[idx];
+        let (si, row, col) = key;
+        if let Some(formula_arc) = wb.sheets.get(si).and_then(|s| s.formula_arc_of(row, col)) {
+            let may_use_table_ref = has_tables && formula_arc.as_bytes().contains(&b'[');
+            let mut self_loop = false;
+            let ok = deps::visit_parallel_inputs_arc(
+                wb,
+                sheet_ix_ref,
+                name_ix_ref,
+                may_use_table_ref,
+                key,
+                formula_arc,
+                |area| {
+                    if !self_loop
+                        && area.sheet == si
+                        && area.r1 <= i64::from(row)
+                        && i64::from(row) <= area.r2
+                        && area.c1 <= i64::from(col)
+                        && i64::from(col) <= area.c2
+                    {
+                        self_loop = true;
+                    }
+                },
+            );
+            if ok && !self_loop {
+                schedulable += 1;
+                if schedulable >= 2 {
+                    return true;
+                }
+            }
+        }
+        sampled += 1;
+        idx += step;
+    }
+    false
+}
+
 fn evaluate_with_workers<'a>(
     wb: &'a Workbook,
     keys: &[CellKey],
@@ -1084,6 +1149,12 @@ fn evaluate_with_workers<'a>(
 ) -> Option<Batch> {
     let pending = initial.as_ref().map_or(keys.len(), |b| b.pending.len());
     if workers < 2 || cancelled(cancel) || estimate_workload(wb, keys, pending) < MIN_WEIGHTED_WORK {
+        return initial;
+    }
+    if initial.is_none()
+        && keys.len() <= 32_768
+        && !dirty_batch_has_parallel_work(wb, keys)
+    {
         return initial;
     }
     let owned_shared;
