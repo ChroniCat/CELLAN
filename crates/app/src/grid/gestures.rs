@@ -285,11 +285,27 @@ impl SheetApp {
             // 没有移动状态时不做处理（留给其它分支）
         }
 
-        // 拖动选区边框 = 移动单元格（Excel 的基础操作；编辑中与取消态不抢拖动）
+        // 拖动选区边框 = 移动单元格（Excel 的基础操作；仅允许消费按下当帧已命中既有选区边框的快照，
+        // 编辑中、取消态或已进入普通点选/框选按下态均不得抢夺拖动）
+        if self.drag_cancelled_until_release
+            || self.editing.is_some()
+            || !grid_input_enabled
+            || self.grid_press.is_some()
+            || self.col_drag.is_some()
+            || self.row_drag.is_some()
+            || self.chart_drag.is_some()
+            || self.pic_drag.is_some()
+            || self.tb_drag.is_some()
+            || self.fill_drag.is_some()
+            || self.header_move.is_some()
+        {
+            self.cell_move_armed = None;
+        }
         if grid_input_enabled
             && !self.drag_cancelled_until_release
             && self.editing.is_none()
             && resp.drag_started()
+            && self.grid_press.is_none()
             && self.col_drag.is_none()
             && self.row_drag.is_none()
             && self.chart_drag.is_none()
@@ -298,29 +314,19 @@ impl SheetApp {
             && self.fill_drag.is_none()
             && self.header_move.is_none()
         {
-            // drag_started 在指针已经移动后才触发：必须用「按下时」的位置判边框，
-            // 且与悬停光标、按下拦截共用同一套 SelectionHitZones，彻底消除盲带。
-            let press = ui
-                .ctx()
-                .input(|i| i.pointer.press_origin())
-                .or_else(|| resp.interact_pointer_pos());
-            if let Some(p) = press {
-                let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
-                    || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
-                    || ui_kit::pointer_over_floating_window(ctx, p)
-                    || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
-                    || ui
-                        .ctx()
-                        .layer_id_at(p)
-                        .is_some_and(|lid| lid.order > ui.layer_id().order);
-                if !over_overlay
-                    && !self.pointer_over_canvas_object(view, tb_rects, p)
-                    && hit_zones.hit_selection_border(p)
-                {
-                    let copy = ui.input(|i| i.modifiers.command);
-                    let raw_start = (view.y.index_at(p.y), view.x.index_at(p.x));
-                    self.cell_move = Some(CellMoveDrag::begin(sel_visual_rect, raw_start, p, copy));
+            if let Some(mut armed) = self.cell_move_armed.take() {
+                if armed.origin_rect == sel_visual_rect {
+                    armed.copy = armed.copy || ui.input(|i| i.modifiers.command);
+                    self.cell_move = Some(armed);
                 }
+            }
+        }
+        if self.cell_move.is_none() && self.cell_move_armed.is_some() {
+            if ui.input(|i| i.pointer.primary_down()) {
+                // 已按在既有选区边框上、尚未跨过 egui 6px 拖动阈值前保持四向抓取光标，避免 3~6px 之间闪回十字
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else {
+                self.cell_move_armed = None;
             }
         }
         if let Some(mut drag) = self.cell_move {
@@ -409,11 +415,13 @@ impl SheetApp {
         // a press that began in the cell area (not on border/handle/overlay/object) may extend selection.
         let press_origin = ui.input(|i| i.pointer.press_origin());
         let body_drag = resp.dragged()
+            && self.cell_move_armed.is_none()
             && press_origin.is_some_and(|p| {
                 p.x >= origin.x + head_w
                     && p.y >= origin.y + hh
-                    && !(self.editing.is_none()
-                        && (hit_zones.hit_selection_border(p) || hit_zones.hit_fill_handle(p)))
+                    && (self.grid_press.is_some()
+                        || !(self.editing.is_none()
+                            && (hit_zones.hit_selection_border(p) || hit_zones.hit_fill_handle(p))))
                     && !self.pointer_over_canvas_object(view, tb_rects, p)
                     && !self.ctx_rects.iter().any(|r| r.contains(p))
                     && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
@@ -461,10 +469,12 @@ impl SheetApp {
             }
         }
 
-        // 悬停在选区边框：给四向移动光标（与上面触发移动的 SelectionHitZones 完全一致，所见即所得）
+        // 悬停在选区边框：给四向移动光标（与按下锁定移动的 SelectionHitZones 完全一致，所见即所得）
         if grid_input_enabled
             && self.editing.is_none()
+            && self.grid_press.is_none()
             && self.cell_move.is_none()
+            && self.cell_move_armed.is_none()
             && self.fill_drag.is_none()
             && self.col_drag.is_none()
             && self.row_drag.is_none()
@@ -938,7 +948,7 @@ impl SheetApp {
     pub(super) fn handle_cell_pointer(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         grid_input_enabled: bool, chart_ui_consumed: bool, tb_rects: &[(usize, Rect)], active: (f32,f32,f32,f32),
-        hit_zones: &SelectionHitZones,
+        hit_zones: &SelectionHitZones, sel_visual_rect: (u32, u32, u32, u32),
     ) {
         let painter = surface.painter;
         let view = surface.view;
@@ -958,6 +968,7 @@ impl SheetApp {
                 && !self.file_menu_open
                 && ui.input(|i| i.pointer.primary_pressed());
             if pressed {
+                self.cell_move_armed = None;
                 if let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()) {
                     let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
                         || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
@@ -997,6 +1008,30 @@ impl SheetApp {
                                 );
                                 ed_rect.contains(p)
                             });
+                    // 只有在按下当帧就已经命中既有选区外框时，才锁定本次手势为「边框移动单元格」；
+                    // 若按下在未选中单元格的列/行交界线上，这里 on_border 为 false，后续绝不会被新选区边框反劫持。
+                    if !over_overlay
+                        && resp.rect.contains(p)
+                        && !self.drag_cancelled_until_release
+                        && self.editing.is_none()
+                        && on_border
+                        && !on_handle
+                        && !on_canvas_object
+                        && !on_editor
+                        && self.col_drag.is_none()
+                        && self.row_drag.is_none()
+                        && self.chart_drag.is_none()
+                        && self.pic_drag.is_none()
+                        && self.tb_drag.is_none()
+                        && self.fill_drag.is_none()
+                        && self.header_move.is_none()
+                    {
+                        let copy = ui.input(|i| i.modifiers.command);
+                        let raw_start = (view.y.index_at(p.y), view.x.index_at(p.x));
+                        self.cell_move_armed =
+                            Some(CellMoveDrag::begin(sel_visual_rect, raw_start, p, copy));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
                     // UI-11.3：编辑公式时点选单元格 = 在光标处建立引用（Excel 行为），
                     // 不提交草稿、也不改选区；Esc 仍取消整次编辑。
                     let editing_formula = self
@@ -1091,6 +1126,9 @@ impl SheetApp {
         }
         if ui.input(|i| i.pointer.any_released()) {
             self.grid_press = None;
+            self.cell_move_armed = None;
+        } else if !ui.input(|i| i.pointer.primary_down()) {
+            self.cell_move_armed = None;
         }
 
         // 图表浮在单元格之上：先判断点是否落在图表里（直接借用只读切片，消除 `charts.clone()` 深拷贝）

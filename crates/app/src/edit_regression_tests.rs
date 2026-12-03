@@ -17771,6 +17771,233 @@ fn excel_merged_cell_border_and_fill_handle_match_visual_bounds() {
     let _ = my0;
 }
 
+#[test]
+fn excel_drag_from_unselected_column_seam_selects_range_without_moving_cell() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].set(1, 1, text("B2值"));
+    app.wb.sheets[0].set(1, 2, text("C2值"));
+    app.wb.sheets[0].set(1, 3, text("D2值"));
+    app.wb.sheets[0].set(2, 2, text("C3值"));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+
+    let (cols, rows) = app.view_axes();
+    let col_c_left = HEAD_W + cols.pos(2);
+    let row2_mid = HEAD_H + rows.pos(1) + rows.size(1) * 0.5;
+    let cell_center = |r: u32, c: u32| {
+        egui::pos2(
+            HEAD_W + cols.pos(c) + cols.size(c) * 0.5,
+            HEAD_H + rows.pos(r) + rows.size(r) * 0.5,
+        )
+    };
+    let primary = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+
+    // Case A: 选中 A1 时，把十字光标停在 B2|C2 两列交界线中间按下并拖选大范围到 E4
+    let seam_right = egui::pos2(col_c_left, row2_mid);
+    let micro_move = egui::pos2(col_c_left + 2.0, row2_mid);
+    let past_drag_threshold = egui::pos2(col_c_left + 8.0, row2_mid);
+    let target_e4 = cell_center(3, 4);
+
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(seam_right)]),
+        egui::CursorIcon::Cell
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(seam_right, true)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.cell_move_armed.is_none());
+    assert!(app.grid_press.is_some());
+    // 拖动前 2px（仍在新选区 3px 边框带内、未过 6px 拖动阈值）：光标保持十字，不闪四箭头
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(micro_move)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.cell_move.is_none());
+    // 跨过 6px 触发 drag_started()：绝不能被新选区 C2 的左边框劫持成 cell_move
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(past_drag_threshold)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.cell_move.is_none());
+    // 继续拖到 E4 并松开：应完整框选 C2:E4，且原格内容丝毫未动
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.cell_move.is_none());
+    assert_eq!(app.sel_rect(), (1, 2, 3, 4));
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4), primary(target_e4, false)]);
+    assert_eq!(app.sel_rect(), (1, 2, 3, 4));
+    assert_eq!(app.wb.sheets[0].value(1, 2).display(), "C2值");
+    assert_eq!(app.wb.sheets[0].value(1, 1).display(), "B2值");
+    assert_eq!(app.wb.sheets[0].value(3, 4), Value::Empty);
+
+    // Case B: 落在交界线偏左 0.5px（选中 B2）后单帧快速向右下拖到 D4
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+    let seam_left = egui::pos2(col_c_left - 0.5, row2_mid);
+    let target_d4 = cell_center(3, 3);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(seam_left)]),
+        egui::CursorIcon::Cell
+    );
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(seam_left, true)]);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.cell_move.is_none());
+    assert_eq!(app.sel_rect(), (1, 1, 3, 3));
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4), primary(target_d4, false)]);
+    assert_eq!(app.wb.sheets[0].value(1, 1).display(), "B2值");
+
+    // Case C: 大选区 A1:E5 内部的列交界线 B3|C3 按下拖选到 E5，不应把 C3 拖走
+    app.sel = (0, 0);
+    app.sel_end = (4, 4);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+    let row3_mid = HEAD_H + rows.pos(2) + rows.size(2) * 0.5;
+    let inner_seam = egui::pos2(col_c_left, row3_mid);
+    let target_e5 = cell_center(4, 4);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(inner_seam)]),
+        egui::CursorIcon::Cell
+    );
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(inner_seam, true)]);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e5)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.cell_move.is_none());
+    assert_eq!(app.sel_rect(), (2, 2, 4, 4));
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e5), primary(target_e5, false)]);
+    assert_eq!(app.wb.sheets[0].value(2, 2).display(), "C3值");
+
+    // Case D: 选中 B2 时，在紧邻的 C2 内侧 2.5px（悬停已显示十字）按下拖选到 D4，绝不误拖 C2
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+    let neighbor_edge = egui::pos2(col_c_left + 2.5, row2_mid);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(neighbor_edge)]),
+        egui::CursorIcon::Cell
+    );
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(neighbor_edge, true)]);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.cell_move.is_none());
+    assert_eq!(app.sel_rect(), (1, 2, 3, 3));
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4), primary(target_d4, false)]);
+    assert_eq!(app.wb.sheets[0].value(1, 2).display(), "C2值");
+    assert_eq!(app.wb.sheets[0].value(1, 1).display(), "B2值");
+
+    // Case E: 未选中格 C2 的右下角附近按下并拖选：不能闪出填充柄细十字，也不能触发 fill_drag/cell_move
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+    let c2_br = egui::pos2(
+        HEAD_W + cols.pos(3) - 1.0,
+        HEAD_H + rows.pos(2) - 1.0,
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(c2_br)]),
+        egui::CursorIcon::Cell
+    );
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(c2_br, true)]);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(c2_br.x + 2.0, c2_br.y + 1.0))]),
+        egui::CursorIcon::Cell
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4)]),
+        egui::CursorIcon::Cell
+    );
+    assert!(app.fill_drag.is_none());
+    assert!(app.cell_move.is_none());
+    assert_eq!(app.sel_rect(), (1, 2, 3, 4));
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4), primary(target_e4, false)]);
+    assert_eq!(app.wb.sheets[0].value(1, 2).display(), "C2值");
+}
+
+#[test]
+fn excel_selected_border_press_keeps_grabbing_before_threshold_and_editing_border_never_hijacks() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].set(1, 1, text("原值"));
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+
+    let (cols, rows) = app.view_axes();
+    let x0 = HEAD_W + cols.pos(1);
+    let y0 = HEAD_H + rows.pos(1);
+    let w = cols.size(1);
+    let h = rows.size(1);
+    let primary = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    let esc_key = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1) 已选中 B2：在右边框按下后向内微移 3.5px（超过 3px 边框带但未满 6px 拖动阈值），光标必须持续保持 Grabbing，不闪回 Cell
+    let right_border = egui::pos2(x0 + w - 0.5, y0 + h * 0.5);
+    let inward_3_5 = egui::pos2(right_border.x - 3.5, right_border.y);
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(right_border)]),
+        egui::CursorIcon::Grab
+    );
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(right_border, true)]),
+        egui::CursorIcon::Grabbing
+    );
+    assert!(app.cell_move_armed.is_some());
+    assert_eq!(
+        run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(inward_3_5)]),
+        egui::CursorIcon::Grabbing
+    );
+    // 在 6px 阈值前按 Esc 也能干净取消，后续拖到更远不会搬走 B2 或误框选
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![esc_key]);
+    assert!(app.cell_move_armed.is_none());
+    assert!(app.drag_cancelled_until_release);
+    let far = egui::pos2(right_border.x + 80.0, right_border.y);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(far)]);
+    assert!(app.cell_move.is_none());
+    assert_eq!(app.sel_rect(), (1, 1, 1, 1));
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(far), primary(far, false)]);
+    assert_eq!(app.wb.sheets[0].value(1, 1).display(), "原值");
+
+    // 2) 编辑 B2 期间按在 B2 右边框并拖入 C2：应提交编辑而不把 B2 拖走
+    app.begin_edit(Some("编辑后".into()));
+    run_grid_frame_with_cursor(&mut app, &ctx, Vec::new());
+    let drag_to_c2 = egui::pos2(x0 + w + 35.0, y0 + h * 0.5);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(right_border)]);
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(right_border, true)]);
+    assert!(app.cell_move_armed.is_none());
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(drag_to_c2)]);
+    assert!(app.cell_move.is_none());
+    run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(drag_to_c2), primary(drag_to_c2, false)]);
+    assert_eq!(app.wb.sheets[0].value(1, 1).display(), "编辑后");
+    assert_eq!(app.wb.sheets[0].value(1, 2), Value::Empty);
+}
+
 // ---------------------------------------------------------------- WPS 风格右键删除 & 清除内容分栏
 
 fn ctx_row_center_y(rows: &[CtxRow], target_idx: usize, menu_top: f32) -> f32 {
