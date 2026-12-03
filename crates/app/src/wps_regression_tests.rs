@@ -4199,3 +4199,303 @@ fn reject_duplicates_multi_col_replace_single_cell_custom_dv_and_xlsx_roundtrip(
     app2.begin_edit(Some("10".into()));
     assert!(!app2.commit_edit(None), "重载后 H:J 仍必须拦截与 H2 重复的 10");
 }
+
+#[test]
+fn cross_workbook_tab_point_pick_xlookup_vlookup_fill_and_wizard() {
+    let env = crate::test_env::TestEnv::new("cross-workbook-tab-pick");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+
+    // Tab 0: 未保存的新工作簿「未命名」（复现用户截图场景：F 列为单据参考，J 列写 XLOOKUP）
+    app.wb.sheet_mut(0).set(0, 5, Cell { value: Value::Text("单据参考".into()), formula: None });
+    app.wb.sheet_mut(0).set(1, 5, Cell { value: Value::Text("H7546".into()), formula: None });
+    app.wb.sheet_mut(0).set(2, 5, Cell { value: Value::Text("F7547".into()), formula: None });
+    app.wb.sheet_mut(0).set(3, 5, Cell { value: Value::Text("BH749".into()), formula: None });
+
+    // Tab 1: 另一目录中的「货柜跟踪表.xlsx」，且在打开后还有尚未保存的内存修改
+    let sub_dir = env.path("other_folder");
+    std::fs::create_dir_all(&sub_dir).expect("创建子目录");
+    let tracker_path = sub_dir.join("货柜跟踪表.xlsx");
+    let mut tracker = Workbook::new_blank();
+    tracker.sheets[0].name = "Sheet1".into();
+    tracker.sheets.push(sheetcore::model::Sheet::new("明细（1）"));
+    tracker.sheets[0].set(0, 0, Cell { value: Value::Text("单据参考".into()), formula: None });
+    tracker.sheets[0].set(0, 2, Cell { value: Value::Text("柜号".into()), formula: None });
+    tracker.sheets[0].set(0, 3, Cell { value: Value::Text("目的港".into()), formula: None });
+    tracker.sheets[0].set(1, 0, Cell { value: Value::Text("H7546".into()), formula: None });
+    tracker.sheets[0].set(1, 2, Cell { value: Value::Text("MSCU8888".into()), formula: None });
+    tracker.sheets[0].set(1, 3, Cell { value: Value::Text("洛美".into()), formula: None });
+    tracker.sheets[0].set(2, 0, Cell { value: Value::Text("F7547".into()), formula: None });
+    tracker.sheets[0].set(2, 2, Cell { value: Value::Text("TGBU9999".into()), formula: None });
+    tracker.sheets[0].set(2, 3, Cell { value: Value::Text("阿比让".into()), formula: None });
+    tracker.sheets[1].set(0, 0, Cell { value: Value::Text("BH749".into()), formula: None });
+    tracker.sheets[1].set(0, 1, Cell { value: Value::Text("已放行".into()), formula: None });
+    sheetcore::xlsx::save_atomic(&tracker_path, &tracker).expect("保存货柜跟踪表");
+
+    app.open_in_new_tab(tracker_path.clone());
+    // 等待异步或同步打开完成
+    for _ in 0..50 {
+        wps_frame(&mut app, &ctx, Vec::new(), egui::Modifiers::NONE);
+        if app.tasks.open_rx.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active_tab, 1);
+    // 在 Tab 1 新增一行内存未保存数据（验证无需保存源标签页也能实时跨表匹配）
+    app.wb.sheet_mut(0).set(3, 0, Cell { value: Value::Text("BH749".into()), formula: None });
+    app.wb.sheet_mut(0).set(3, 2, Cell { value: Value::Text("CMAU7777".into()), formula: None });
+    app.wb.sheet_mut(0).set(3, 3, Cell { value: Value::Text("杜阿拉".into()), formula: None });
+    app.wb.dirty = true;
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+
+    // 切回 Tab 0「未命名」，在 J2 (row=1, col=9) 输入 `=XLOOKUP(F2,`
+    app.switch_tab(0);
+    assert_eq!(app.active_tab, 0);
+    app.sel = (1, 9);
+    app.sel_end = (1, 9);
+    app.begin_edit(Some("=XLOOKUP(F2,".into()));
+
+    // 1) 点击顶部 Tab 1「货柜跟踪表.xlsx」：绝不能提前把 `=XLOOKUP(F2,` 提交成 `#VALUE!`！
+    app.switch_tab_for_ref(1);
+    assert_eq!(app.active_tab, 1);
+    assert!(app.editing.is_some(), "公式编辑中切换工作簿标签必须保持编辑态");
+    assert_eq!(app.editing.as_ref().unwrap().spot, crate::EditSpot::FormulaBar);
+    assert!(!app.is_on_edit_origin_doc());
+
+    // 先验证按 Esc 取消：应切回原标签页 J2 且不写入任何错误值
+    app.cancel_edit();
+    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.sel, (1, 9));
+    assert!(app.wb.sheet(0).value(1, 9).is_empty());
+
+    // 2) 再次从 Tab 0 J2 输入 `=XLOOKUP(F2,` → 切到 Tab 1 点选 A 列、输入逗号、点选 C 列 → 回车提交
+    app.begin_edit(Some("=XLOOKUP(F2,".into()));
+    app.switch_tab_for_ref(1);
+    let col_a = app.qualify_pick_header(true, 0, 0);
+    assert_eq!(col_a, "[货柜跟踪表.xlsx]Sheet1!$A:$A");
+    {
+        let ed = app.editing.as_mut().unwrap();
+        let (b, c) = crate::formula_edit::references::insert_reference(&ed.buf, ed.caret, &col_a);
+        ed.buf = format!("{b},");
+        ed.caret = c + 1;
+    }
+    let col_c = app.qualify_pick_header(true, 2, 2);
+    assert_eq!(col_c, "[货柜跟踪表.xlsx]Sheet1!$C:$C");
+    {
+        let ed = app.editing.as_mut().unwrap();
+        let (b, c) = crate::formula_edit::references::insert_reference(&ed.buf, ed.caret, &col_c);
+        ed.buf = b;
+        ed.caret = c;
+    }
+    assert!(app.commit_edit(Some((1, 0))), "回车提交跨工作簿 XLOOKUP 应成功");
+    assert_eq!(app.active_tab, 0, "提交后应自动切回原工作簿标签页");
+    assert_eq!(app.wb.sheet(0).value(1, 9).display(), "MSCU8888");
+    assert_eq!(
+        app.wb.sheet(0).formula_of(1, 9),
+        Some("=XLOOKUP(F2,[1]Sheet1!$A:$A,[1]Sheet1!$C:$C)")
+    );
+    assert_eq!(
+        app.format_cell_edit_text(1, 9),
+        "=XLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!$A:$A,[货柜跟踪表.xlsx]Sheet1!$C:$C)"
+    );
+
+    // 3) 选中 J2:J4 用 Ctrl+Enter 批量填充（含 Tab 1 未落盘的内存新行 BH749 → CMAU7777）
+    app.sel = (1, 9);
+    app.sel_end = (3, 9);
+    let f_j2 = app.format_cell_edit_text(1, 9);
+    app.begin_edit(Some(f_j2));
+    assert!(app.commit_edit_fill_selection());
+    assert_eq!(app.wb.sheet(0).value(1, 9).display(), "MSCU8888");
+    assert_eq!(app.wb.sheet(0).value(2, 9).display(), "TGBU9999");
+    assert_eq!(app.wb.sheet(0).value(3, 9).display(), "CMAU7777");
+
+    // 4) 对已建立链接的同一工作簿继续写第二条公式，引用之前未缓存过的 D 列与第二张表「明细（1）」
+    app.sel = (1, 10);
+    app.sel_end = (1, 10);
+    app.begin_edit(Some("=VLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!$A:$D,4,0)".into()));
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(0).value(1, 10).display(), "洛美");
+
+    app.sel = (3, 11);
+    app.sel_end = (3, 11);
+    app.begin_edit(Some("=XLOOKUP(F4,".into()));
+    app.switch_tab_for_ref(1);
+    assert!(app.switch_sheet_for_ref(1), "在目标工作簿内切换工作表也应保持公式点选");
+    let sh2_a = app.qualify_pick_header(true, 0, 0);
+    let sh2_b = app.qualify_pick_header(true, 1, 1);
+    assert_eq!(sh2_a, "'[货柜跟踪表.xlsx]明细（1）'!$A:$A");
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.buf = format!("=XLOOKUP(F4,{sh2_a},{sh2_b}");
+        ed.caret = ed.buf.chars().count();
+    }
+    assert!(app.commit_edit(None));
+    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.wb.sheet(0).value(3, 11).display(), "已放行");
+
+    // 5) 函数向导 fx (`wiz_pick`) 跨工作簿拾取
+    app.sel = (2, 10);
+    app.sel_end = (2, 10);
+    app.open_fn_wizard();
+    if let Some(w) = app.fn_wizard.as_mut() {
+        w.name = "XLOOKUP".into();
+        w.args = vec!["F3".into(), String::new(), String::new()];
+    }
+    app.wiz_pick = Some(1);
+    app.switch_tab_for_ref(1);
+    app.switch_sheet_view(0);
+    app.sel = (0, 0);
+    app.sel_end = (1_048_575, 0);
+    assert_eq!(
+        app.apply_wiz_pick_selection().as_deref(),
+        Some("[货柜跟踪表.xlsx]Sheet1!$A:$A")
+    );
+    assert_eq!(app.active_tab, 0, "向导拾取松手后应自动切回原工作簿");
+    app.wiz_pick = Some(2);
+    app.switch_tab_for_ref(1);
+    app.sel = (0, 3);
+    app.sel_end = (1_048_575, 3);
+    assert_eq!(
+        app.apply_wiz_pick_selection().as_deref(),
+        Some("[货柜跟踪表.xlsx]Sheet1!$D:$D")
+    );
+    let wiz_snapshot = app.fn_wizard.take().unwrap();
+    app.apply_fn_wizard(&wiz_snapshot);
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(0).value(2, 10).display(), "阿比让");
+
+    // 6) 保存「未命名」并重新打开，验证外部链接与缓存完整持久化
+    let saved_main = env.path("预收汇总.xlsx");
+    sheetcore::xlsx::save_atomic(&saved_main, &app.wb).expect("保存汇总工作簿");
+    let reloaded = sheetcore::xlsx::load(&saved_main).expect("重新加载汇总工作簿");
+    assert_eq!(reloaded.links.len(), 1);
+    assert_eq!(reloaded.sheets[0].value(1, 9).display(), "MSCU8888");
+    assert_eq!(reloaded.sheets[0].value(3, 9).display(), "CMAU7777");
+    assert_eq!(reloaded.sheets[0].value(1, 10).display(), "洛美");
+    assert_eq!(reloaded.sheets[0].value(2, 10).display(), "阿比让");
+    assert_eq!(reloaded.sheets[0].value(3, 11).display(), "已放行");
+}
+
+#[test]
+fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
+    use egui::accesskit::Role;
+    let env = crate::test_env::TestEnv::new("cross-workbook-ui-frame");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = wps_app(&ctx);
+
+    // Tab 0: 未命名；Tab 1: 另一个未保存的新建标签页（随后另存为真实路径）
+    app.wb.sheet_mut(0).set(1, 5, Cell { value: Value::Text("K7624".into()), formula: None }); // F2
+    app.wb.dirty = false;
+
+    app.open_in_new_tab(PathBuf::new());
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active_tab, 1);
+    app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("单据参考".into()), formula: None });
+    app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Text("客户名".into()), formula: None });
+    app.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Text("K7624".into()), formula: None });
+    app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Text("Kone女儿-科特迪瓦".into()), formula: None });
+    app.wb.dirty = true;
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+    let tab1_uid = app.doc_uid;
+
+    app.switch_tab(0);
+    app.sel = (1, 9);
+    app.sel_end = (1, 9);
+    app.begin_edit(Some("=XLOOKUP(F2,".into()));
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0));
+    let mut run = |app: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+
+    let _ = run(&mut app, vec![], egui::Modifiers::NONE);
+    let out = run(&mut app, vec![], egui::Modifiers::NONE);
+    // 在顶部标签栏定位第二个工作簿标签（AccessKit Role::Tab，包含“未命名（有未保存的修改）”）并真实鼠标点击
+    let tab1_rect = dialog_control(&out, Role::Tab, "未命名（有未保存的修改）");
+    let pos = egui::pos2(tab1_rect.left() + 24.0, tab1_rect.center().y);
+    let _ = run(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = run(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+
+    assert_eq!(app.active_tab, 1, "点击顶栏工作簿标签应切到目标标签页");
+    assert_eq!(app.doc_uid, tab1_uid);
+    assert!(app.editing.is_some(), "点击顶栏工作簿标签绝不能提前提交未写完的公式");
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(F2,");
+    assert_eq!(app.editing.as_ref().unwrap().spot, crate::EditSpot::FormulaBar);
+
+    // 点选两列并按 Enter 键提交（验证编辑栏在目标标签页保持焦点并直接响应键盘输入与回车）
+    let col_a = app.qualify_pick_header(true, 0, 0);
+    let col_b = app.qualify_pick_header(true, 1, 1);
+    {
+        let ed = app.editing.as_mut().unwrap();
+        let (b1, c1) = crate::formula_edit::references::insert_reference(&ed.buf, ed.caret, &col_a);
+        let with_comma = format!("{b1},");
+        let (b2, c2) = crate::formula_edit::references::insert_reference(&with_comma, c1 + 1, &col_b);
+        ed.buf = b2;
+        ed.caret = c2;
+        ed.caret_override = Some(c2);
+        ed.focus_requested = true;
+    }
+    let _ = run(&mut app, vec![], egui::Modifiers::NONE);
+    let _ = run(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+
+    assert!(app.editing.is_none(), "在编辑栏按回车应完成跨工作簿公式提交");
+    assert_eq!(app.active_tab, 0, "提交后应切回原工作簿标签页");
+    assert_eq!(app.wb.sheet(0).value(1, 9).display(), "Kone女儿-科特迪瓦");
+
+    // 随后将源未保存标签页保存为真实文件，切回原标签页后外部链接路径应自动升级为真实文件名
+    app.switch_tab(1);
+    let saved_src = env.path("客户台账.xlsx");
+    sheetcore::xlsx::save_atomic(&saved_src, &app.wb).expect("保存源工作簿");
+    app.wb.path = Some(saved_src.clone());
+    app.wb.dirty = false;
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+
+    app.switch_tab(0);
+    assert_eq!(app.wb.links[0].file_name(), "客户台账.xlsx");
+    assert_eq!(
+        app.format_cell_edit_text(1, 9),
+        "=XLOOKUP(F2,[客户台账.xlsx]Sheet1!$A:$A,[客户台账.xlsx]Sheet1!$B:$B)"
+    );
+}

@@ -39,10 +39,12 @@ use formula_edit::{
     pointer_over_formula_help, sync_text_edit_cursor,
 };
 use formula_edit::references::{
-    cycle_formula_ref_at, cycle_formula_ref_span, formula_layout_job, insert_reference,
-    parse_local_ref_token, pick_header_label, pick_range_label, range_label, ref_byte_spans,
-    ref_color, ref_spans, replace_char_span, sheet_ref_name, whole_col_label, whole_row_label,
-    wiz_range_label,
+    abs_cell_name, abs_range_label, abs_whole_col_label, abs_whole_row_label,
+    cycle_formula_ref_at, cycle_formula_ref_span, external_sheet_ref_name,
+    foreign_ref_highlights, formula_layout_job, insert_reference, parse_local_ref_token,
+    pick_header_label, pick_qualified_header_label, pick_qualified_range_label, pick_range_label,
+    range_label, ref_byte_spans, ref_color, ref_spans, replace_char_span, sheet_ref_name,
+    whole_col_label, whole_row_label, wiz_range_label, wiz_range_label_with_abs,
 };
 #[cfg(test)]
 use formula_edit::{
@@ -561,11 +563,12 @@ struct EditState {
     >,
     /// 缓存格内浮层宽度测量 `(buf, font_size_bits, max_line_w)`。
     cached_max_line_w: std::cell::RefCell<Option<(String, u32, f32)>>,
-    /// 缓存本表公式多引用彩色高亮框 `(buf, sheet_idx, Arc<Vec<((u32, u32, u32, u32), usize)>>)`。
+    /// 缓存当前工作簿+工作表公式多引用彩色高亮框 `(buf, doc_uid, sheet_idx, Arc<Vec<...>>)`。
     reference_resize: Option<formula_edit::references::ReferenceResize>,
     cached_local_refs: std::cell::RefCell<
         Option<(
             String,
+            u64,
             usize,
             std::sync::Arc<Vec<((u32, u32, u32, u32), usize, usize, usize)>>,
         )>,
@@ -729,10 +732,14 @@ struct FnWizard {
     editing: bool,
     /// 类别筛选；空/"全部" 表示不过滤
     cat: String,
+    /// 打开向导时的原始文档 `doc_uid`，跨工作簿拾取后自动切回并补工作簿限定前缀
+    orig_doc_uid: u64,
     /// 打开向导时的原始工作表下标，跨表拾取完区域后还原并自动补表名前缀
     orig_sheet: usize,
     /// 打开向导时的原始目标格，拾取完区域后还原，防止覆写源格
     orig_sel: (u32, u32),
+    /// 向导拾取期间记录的外部工作簿名 → `doc_uid` 精确映射（确认插入公式后保留给提交阶段注册链接）
+    picked_books: std::collections::HashMap<String, u64>,
     /// 编辑已有公式打开向导时，当前函数调用在缓冲里的字符区间 `[start, end)`，确认时原地替换避免重复拼接
     replace_span: Option<(usize, usize)>,
 }
@@ -1772,9 +1779,14 @@ struct SheetApp {
     wiz_pick: Option<usize>,
     wiz_pick_time: f64,
     wiz_pick_armed: bool,
-    /// UI-11.6：编辑会话所属工作表与目标格（跨表取引用时视图会切到别的表）
+    /// UI-11.6：编辑会话所属文档、工作表与目标格（跨工作簿/跨表取引用时视图会切到别的标签页或工作表）
+    edit_doc_uid: Option<u64>,
     edit_sheet: Option<usize>,
     edit_sel: Option<(u32, u32)>,
+    /// 跨工作簿点选引用切离编辑原文档时暂存的本机协作锁 `(my_lock, requested_lock)`，回到原文档时恢复
+    edit_origin_locks: Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)>,
+    /// 本次公式编辑期间点选过的外部工作簿名称（小写）→ 源标签页 `doc_uid`
+    edit_picked_books: std::collections::HashMap<String, u64>,
     /// 单元格右键菜单
     ctx_menu: Option<CtxMenuState>,
     /// 本帧菜单占用的矩形（判断点击是否落在外面）
@@ -1812,9 +1824,10 @@ struct SheetApp {
     /// 外部链接对话框与后台全自动监控状态
     xlink_dlg: bool,
     xlink_last_check: Option<std::time::Instant>,
-    xlink_stamps: std::collections::HashMap<(u64, usize), Option<(PathBuf, u64, u128)>>,
+    xlink_stamps: std::collections::HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
     xlink_resolved: std::collections::HashMap<(u64, usize), Option<PathBuf>>,
-    xlink_tab_gens: std::collections::HashMap<(u64, usize), (u64, u64)>,
+    xlink_tab_gens: std::collections::HashMap<(u64, usize), (u64, u64, u64)>,
+    xlink_tab_uids: std::collections::HashMap<(u64, usize), u64>,
     xlink_bg_rx: Option<std::sync::mpsc::Receiver<XlinkWatchResult>>,
     xlinks_trusted_docs: std::collections::HashSet<u64>,
     /// UI-11.4：函数向导（插入函数）
@@ -2260,7 +2273,7 @@ struct XlinkWatchResult {
     resolved: std::collections::HashMap<usize, Option<PathBuf>>,
     updates: Vec<(
         usize,
-        (PathBuf, u64, u128),
+        (PathBuf, u64, u128, u64),
         (
             Vec<String>,
             std::collections::BTreeMap<(usize, u32, u32), sheetcore::model::Value>,
@@ -3335,8 +3348,11 @@ impl SheetApp {
             wiz_pick: None,
             wiz_pick_time: 0.0,
             wiz_pick_armed: false,
+            edit_doc_uid: None,
             edit_sheet: None,
             edit_sel: None,
+            edit_origin_locks: None,
+            edit_picked_books: std::collections::HashMap::new(),
             ctx_menu: None,
             ctx_rects: Vec::new(),
             cell_move: None,
@@ -3366,6 +3382,7 @@ impl SheetApp {
             xlink_stamps: std::collections::HashMap::new(),
             xlink_resolved: std::collections::HashMap::new(),
             xlink_tab_gens: std::collections::HashMap::new(),
+            xlink_tab_uids: std::collections::HashMap::new(),
             xlink_bg_rx: None,
             xlinks_trusted_docs: std::collections::HashSet::new(),
             fn_wizard: None,
@@ -9588,6 +9605,9 @@ impl SheetApp {
         if keys.is_empty() {
             return;
         }
+        if !self.wb.links.is_empty() {
+            let _ = self.sync_xlinks_from_open_tabs_inline();
+        }
         if self.tasks.open_rx.is_some() && !self.deps_built && !self.joined_doc && !self.in_snapshot {
             if !self.open_edited_keys_overflow {
                 // Verify no untracked mutation occurred on any sheet outside `keys`, then advance
@@ -15317,6 +15337,140 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.status = format!("找不到名称：{text}");
     }
 
+    #[inline]
+    pub(crate) fn is_on_edit_origin_doc(&self) -> bool {
+        self.edit_doc_uid.is_none_or(|u| u == self.doc_uid)
+    }
+
+    #[inline]
+    pub(crate) fn is_on_edit_origin(&self) -> bool {
+        self.is_on_edit_origin_doc() && self.edit_sheet.is_none_or(|es| es == self.sheet_idx)
+    }
+
+    pub(crate) fn current_doc_book_name(&self) -> String {
+        self.wb
+            .path
+            .as_ref()
+            .or(self.tasks.open_path.as_ref())
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .or_else(|| {
+                self.net
+                    .as_ref()
+                    .filter(|n| !n.hosting)
+                    .and_then(|n| n.connected_doc_title())
+            })
+            .unwrap_or_else(|| "未命名".into())
+    }
+
+    pub(crate) fn doc_book_name_by_uid(&self, uid: u64) -> Option<String> {
+        if self.doc_uid == uid {
+            return Some(self.current_doc_book_name());
+        }
+        for tab in &self.tabs {
+            if let TabSlot::Parked(doc) = tab
+                && doc.doc_uid == uid
+            {
+                return Some(
+                    doc.wb
+                        .path
+                        .as_ref()
+                        .or(doc.tasks.open_path.as_ref())
+                        .and_then(|p| p.file_name())
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| doc.title.clone()),
+                );
+            }
+        }
+        None
+    }
+
+    pub(crate) fn note_current_picked_book(&mut self) {
+        if !self.is_on_edit_origin_doc() {
+            let book = self.current_doc_book_name();
+            self.edit_picked_books.insert(book.to_lowercase(), self.doc_uid);
+        }
+    }
+
+    pub(crate) fn current_ref_prefix(&self) -> (Option<String>, bool) {
+        if !self.is_on_edit_origin_doc() {
+            let book = self.current_doc_book_name();
+            let sheet = self
+                .wb
+                .sheets
+                .get(self.sheet_idx)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Sheet1");
+            (Some(external_sheet_ref_name(&book, sheet)), true)
+        } else if self.edit_sheet.is_some_and(|es| es != self.sheet_idx) {
+            let sheet = self
+                .wb
+                .sheets
+                .get(self.sheet_idx)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Sheet1");
+            (Some(sheet_ref_name(sheet)), false)
+        } else {
+            (None, false)
+        }
+    }
+
+    pub(crate) fn qualify_pick_cell(&mut self, r: u32, c: u32) -> String {
+        self.note_current_picked_book();
+        let (prefix, abs) = self.current_ref_prefix();
+        pick_qualified_range_label(prefix.as_deref(), abs, (r, c), (r, c))
+    }
+
+    pub(crate) fn qualify_pick_range(&mut self, a: (u32, u32), b: (u32, u32)) -> String {
+        self.note_current_picked_book();
+        let (prefix, abs) = self.current_ref_prefix();
+        pick_qualified_range_label(prefix.as_deref(), abs, a, b)
+    }
+
+    pub(crate) fn qualify_pick_header(&mut self, is_col: bool, a: u32, b: u32) -> String {
+        self.note_current_picked_book();
+        let (prefix, abs) = self.current_ref_prefix();
+        pick_qualified_header_label(prefix.as_deref(), abs, is_col, a, b)
+    }
+
+    fn edit_origin_label(&self) -> String {
+        let Some((r, c)) = self.edit_sel else {
+            return String::new();
+        };
+        let Some(es) = self.edit_sheet else {
+            return cell_name(r, c);
+        };
+        if self.is_on_edit_origin_doc() {
+            return self
+                .wb
+                .sheets
+                .get(es)
+                .map(|s| format!("{}!{}", sheet_ref_name(&s.name), cell_name(r, c)))
+                .unwrap_or_else(|| cell_name(r, c));
+        }
+        let Some(origin_uid) = self.edit_doc_uid else {
+            return cell_name(r, c);
+        };
+        let book = self
+            .doc_book_name_by_uid(origin_uid)
+            .unwrap_or_else(|| "未命名".into());
+        let sheet_name = self
+            .tabs
+            .iter()
+            .find_map(|tab| match tab {
+                TabSlot::Parked(doc) if doc.doc_uid == origin_uid => {
+                    doc.wb.sheets.get(es).map(|s| s.name.as_str())
+                }
+                _ => None,
+            })
+            .unwrap_or("Sheet1");
+        format!(
+            "{}!{}",
+            external_sheet_ref_name(&book, sheet_name),
+            cell_name(r, c)
+        )
+    }
+
     /// UI-11.6：公式编辑中切工作表只换视图、不提交（Excel 里点另一张表页是接着取引用）。
     fn switch_sheet_for_ref(&mut self, idx: usize) -> bool {
         if self.wb.sheets.get(idx).is_none_or(|sh| sh.hidden) { return false; }
@@ -15330,19 +15484,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         if !formula_edit {
             return self.switch_sheet_view(idx);
         }
+        self.edit_doc_uid.get_or_insert(self.doc_uid);
         self.edit_sheet.get_or_insert(self.sheet_idx);
         self.edit_sel.get_or_insert(self.sel);
         self.remember_sheet_view();
         self.load_sheet_view(idx);
-        let back = match (self.edit_sheet, self.edit_sel) {
-            (Some(es), Some((r, c))) => self
-                .wb
-                .sheets
-                .get(es)
-                .map(|s| format!("{}!{}", sheet_ref_name(&s.name), cell_name(r, c)))
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
+        let back = self.edit_origin_label();
         // 跨表后原锚点在别的表上，引用区间不能横跨两张表：
         // 清掉锚点，让这张表上的第一次点选/拖动重新立锚（Excel 同样把新表当起点）
         self.pick_anchor = None;
@@ -15350,32 +15497,23 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.pick_span = None;
         self.pick_rect = None;
         // 切离源表时将焦点平滑切到顶部编辑栏（Excel 同款），防止格内编辑框悬浮遮挡目标表 A1 等格子
-        if self.show_formula_bar && self.edit_sheet.is_some_and(|es| es != self.sheet_idx) {
-            if let Some(ed) = self.editing.as_mut() {
-                if ed.spot == EditSpot::Grid {
-                    ed.spot = EditSpot::FormulaBar;
-                    ed.focus_requested = true;
-                    ed.caret_override = Some(ed.caret);
-                }
+        let move_to_fx = self.show_formula_bar && !self.is_on_edit_origin();
+        if let Some(ed) = self.editing.as_mut() {
+            if move_to_fx && ed.spot == EditSpot::Grid {
+                ed.spot = EditSpot::FormulaBar;
             }
+            ed.focus_requested = true;
+            ed.caret_override = Some(ed.caret);
         }
         self.status = format!("点选引用（回车写回 {back}）");
         true
     }
 
-    /// UI-11.6：跨表引用要带上工作表名；名字含空格/符号时按 Excel 规则加单引号。
+    /// UI-11.6：跨工作簿/跨表引用限定符。
     fn qualify_ref(&self, label: &str) -> String {
-        match self.edit_sheet {
-            Some(es) if es != self.sheet_idx => {
-                let name = self
-                    .wb
-                    .sheets
-                    .get(self.sheet_idx)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                format!("{}!{label}", sheet_ref_name(&name))
-            }
-            _ => label.to_string(),
+        match self.current_ref_prefix() {
+            (Some(prefix), _) => format!("{prefix}!{label}"),
+            (None, _) => label.to_string(),
         }
     }
 
@@ -15500,11 +15638,13 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         ctx.request_repaint();
     }
 
-    /// UI-11.6：在表格上点一格 = 往公式缓冲里插引用（跨表时带表名；透视表数值格默认自动生成 GETPIVOTDATA）。
+    /// UI-11.6：在表格上点一格 = 往公式缓冲里插引用（跨工作簿/跨表带限定符；本工作簿透视表数值格自动生成 GETPIVOTDATA）。
     fn insert_pick_reference(&mut self, r: u32, c: u32) -> String {
         let label = self
-            .build_getpivotdata_formula_at(r, c)
-            .unwrap_or_else(|| self.qualify_ref(&crate::cell_name(r, c)));
+            .is_on_edit_origin_doc()
+            .then(|| self.build_getpivotdata_formula_at(r, c))
+            .flatten()
+            .unwrap_or_else(|| self.qualify_pick_cell(r, c));
         let mut span = None;
         if let Some(ed) = self.editing.as_mut() {
             let (buf, caret) = insert_reference(&ed.buf, ed.caret, &label);
@@ -15518,6 +15658,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.pick_header_axis = None;
         self.pick_span = span;
         self.pick_rect = Some((r, c, r, c));
+        let _ = self.qualify_ref("");
         self.status = format!("已插入引用 {label}");
         label
     }
@@ -15563,15 +15704,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         } else {
             ((nr, nc), (nr, nc, nr, nc))
         };
-        let ref_txt = if rect.0 == rect.2 && rect.1 == rect.3 {
-            self.qualify_ref(&crate::cell_name(rect.0, rect.1))
-        } else {
-            self.qualify_ref(&format!(
-                "{}:{}",
-                crate::cell_name(rect.0, rect.1),
-                crate::cell_name(rect.2, rect.3)
-            ))
-        };
+        let ref_txt = self.qualify_pick_range((rect.0, rect.1), (rect.2, rect.3));
         if let Some(ed) = self.editing.as_mut() {
             if let Some((start, end)) = self.pick_span {
                 let chars: Vec<char> = ed.buf.chars().collect();
@@ -16683,6 +16816,18 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     }
                     ctx.memory_mut(|m| m.stop_text_input());
                 }
+            } else if self.tabs.len() > 1
+                && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+                && ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab))
+                && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
+            {
+                let n = self.tabs.len();
+                let rev = ctx.input(|i| i.modifiers.shift);
+                let next = (self.active_tab + if rev { n - 1 } else { 1 }) % n;
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Tab, pressed: true, .. }));
+                });
+                self.switch_tab_for_ref(next);
             } else if ctx.input(|i| {
                 i.modifiers.command
                     && !i.modifiers.shift
@@ -16813,7 +16958,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             let n = self.tabs.len();
             let rev = ctx.input(|i| i.modifiers.shift);
             let next = (self.active_tab + if rev { n - 1 } else { 1 }) % n;
-            self.switch_tab(next);
+            self.switch_tab_for_ref(next);
             return;
         }
         if ctrl_shortcut && ctx.input(|i| (i.modifiers.shift && i.key_pressed(Key::Semicolon)) || i.key_pressed(Key::Colon)) {
@@ -30612,8 +30757,57 @@ impl SheetApp {
         out
     }
 
+    fn paths_match_for_xlink(a: &std::path::Path, b: &std::path::Path) -> bool {
+        if a == b {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let sa = a.to_string_lossy().replace('/', "\\");
+            let sb = b.to_string_lossy().replace('/', "\\");
+            sa.eq_ignore_ascii_case(&sb)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// 查找同窗口其它已打开标签页中与某条外部链接匹配的文档下标
     fn find_open_tab_for_link(&self, link: &sheetcore::xlinks::ExternalBook) -> Option<usize> {
+        if let Some(&src_uid) = self.xlink_tab_uids.get(&(self.doc_uid, link.index)) {
+            if let Some(ti) = self.tabs.iter().position(|tab| {
+                matches!(tab, TabSlot::Parked(doc) if doc.doc_uid == src_uid)
+            }) {
+                return Some(ti);
+            }
+        }
+        let abs_path = link
+            .abs
+            .as_deref()
+            .and_then(|a| {
+                url::Url::parse(a)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .or_else(|| {
+                        let p = std::path::Path::new(a);
+                        p.is_absolute().then(|| p.to_path_buf())
+                    })
+            })
+            .or_else(|| sheetcore::xlinks::resolve_link_path(&self.wb, link));
+        if let Some(ref want_path) = abs_path {
+            if let Some(ti) = self.tabs.iter().position(|tab| match tab {
+                TabSlot::Parked(doc) => doc
+                    .wb
+                    .path
+                    .as_deref()
+                    .or(doc.tasks.open_path.as_deref())
+                    .is_some_and(|p| Self::paths_match_for_xlink(p, want_path)),
+                _ => false,
+            }) {
+                return Some(ti);
+            }
+        }
         let want_name = link.file_name().to_lowercase();
         if want_name.is_empty() {
             return None;
@@ -30624,6 +30818,7 @@ impl SheetApp {
                 .wb
                 .path
                 .as_ref()
+                .or(doc.tasks.open_path.as_ref())
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().to_lowercase() == want_name)
                 .unwrap_or_else(|| {
@@ -30637,13 +30832,14 @@ impl SheetApp {
         None
     }
 
-    /// 从同窗口其它已打开标签页的内存模型中实时同步外部链接（无需等待源标签页落盘保存）
-    pub(crate) fn sync_xlinks_from_open_tabs(&mut self, ctx: Option<&egui::Context>) -> Vec<String> {
+    /// 仅从已打开标签页更新外部链接缓存（不触发异步后台重算，供 `fast_recalc_cells` 与公式首次写入前直接调用）。
+    pub(crate) fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String> {
         if self.wb.links.is_empty() {
             return Vec::new();
         }
         let filters = sheetcore::xlinks::build_book_filters(&self.wb);
         let uid = self.doc_uid;
+        let wb_path = self.wb.path.clone();
         let mut changed_names = Vec::new();
         for li in 0..self.wb.links.len() {
             let link_idx = self.wb.links[li].index;
@@ -30653,15 +30849,29 @@ impl SheetApp {
             let TabSlot::Parked(ref src_doc) = self.tabs[ti] else {
                 continue;
             };
-            let src_stamp = (src_doc.doc_uid, src_doc.doc_gen);
-            if self.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp) {
+            self.xlink_tab_uids.insert((uid, link_idx), src_doc.doc_uid);
+            if let Some(ref p) = src_doc.wb.path {
+                self.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
+                if self.wb.links[li].abs.is_none() || self.wb.links[li].target == "未命名" {
+                    if let Some((target, abs)) = Self::xlink_file_targets(wb_path.as_deref(), p) {
+                        self.wb.links[li].target = target;
+                        self.wb.links[li].abs = Some(abs);
+                    }
+                }
+            }
+            let filter_fp = filters[li].fingerprint();
+            let src_stamp = (src_doc.doc_uid, src_doc.doc_gen, filter_fp);
+            if self.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp)
+                && self.wb.links[li].refreshed
+            {
                 continue;
             }
             self.xlink_tab_gens.insert((uid, link_idx), src_stamp);
-            if let Some(ref p) = src_doc.wb.path {
-                self.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
-            }
             if !filters[li].any_ref {
+                if self.wb.links[li].sheets.is_empty() {
+                    self.wb.links[li].sheets =
+                        src_doc.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                }
                 continue;
             }
             let lbl = sheetcore::xlinks::label(&self.wb.links[li]);
@@ -30673,6 +30883,12 @@ impl SheetApp {
                 changed_names.push(lbl);
             }
         }
+        changed_names
+    }
+
+    /// 从同窗口其它已打开标签页的内存模型中实时同步外部链接（无需等待源标签页落盘保存）
+    pub(crate) fn sync_xlinks_from_open_tabs(&mut self, ctx: Option<&egui::Context>) -> Vec<String> {
+        let changed_names = self.sync_xlinks_from_open_tabs_inline();
         if !changed_names.is_empty() {
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.cf_stats_gen = u64::MAX;
@@ -30684,6 +30900,214 @@ impl SheetApp {
             }
         }
         changed_names
+    }
+
+    /// 登记公式里引用的外部工作簿：优先匹配同窗口已打开标签页（支持未保存工作簿、跨目录工作簿及未保存修改），
+    /// 返回本次新登记的外部工作簿数量。
+    pub(crate) fn register_external_books_for_formula(&mut self, formula: &str) -> usize {
+        let mut added = 0usize;
+        let uid = self.doc_uid;
+        let wb_path = self.wb.path.clone();
+        for name in sheetcore::xlinks::books_in_formula(formula) {
+            if name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let name_lower = name.to_lowercase();
+            let want_fname = name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&name)
+                .to_lowercase();
+            let picked_uid = self.edit_picked_books.get(&name_lower).copied();
+            let matched_tab = picked_uid
+                .and_then(|suid| {
+                    self.tabs
+                        .iter()
+                        .position(|tab| matches!(tab, TabSlot::Parked(d) if d.doc_uid == suid))
+                })
+                .or_else(|| {
+                    self.tabs.iter().position(|tab| {
+                        let TabSlot::Parked(doc) = tab else {
+                            return false;
+                        };
+                        if let Some(p) = doc.wb.path.as_ref().or(doc.tasks.open_path.as_ref()) {
+                            if p.to_string_lossy().eq_ignore_ascii_case(&name) {
+                                return true;
+                            }
+                            if let Some(fnm) = p.file_name()
+                                && fnm.to_string_lossy().to_lowercase() == want_fname
+                            {
+                                return true;
+                            }
+                        }
+                        let t = doc.title.to_lowercase();
+                        t == want_fname || format!("{t}.xlsx") == want_fname
+                    })
+                });
+            let existing = matched_tab
+                .and_then(|ti| match &self.tabs[ti] {
+                    TabSlot::Parked(d) => Some(d.doc_uid),
+                    _ => None,
+                })
+                .and_then(|suid| {
+                    self.wb.links.iter().position(|l| {
+                        self.xlink_tab_uids.get(&(uid, l.index)) == Some(&suid)
+                    })
+                })
+                .or_else(|| sheetcore::xlinks::resolve_book(&self.wb, &name));
+
+            if let Some(li) = existing {
+                if let Some(ti) = matched_tab
+                    && let TabSlot::Parked(ref src_doc) = self.tabs[ti]
+                {
+                    let link_idx = self.wb.links[li].index;
+                    self.xlink_tab_uids.insert((uid, link_idx), src_doc.doc_uid);
+                    if self.wb.links[li].sheets.is_empty() {
+                        self.wb.links[li].sheets =
+                            src_doc.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                    }
+                    if let Some(ref p) = src_doc.wb.path {
+                        self.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
+                        if self.wb.links[li].abs.is_none() || self.wb.links[li].target == "未命名" {
+                            if let Some((target, abs)) =
+                                Self::xlink_file_targets(wb_path.as_deref(), p)
+                            {
+                                self.wb.links[li].target = target;
+                                self.wb.links[li].abs = Some(abs);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let new_idx = self.wb.links.len() + 1;
+            if let Some(ti) = matched_tab
+                && let TabSlot::Parked(ref src_doc) = self.tabs[ti]
+            {
+                let (target, abs) = if let Some(ref p) = src_doc.wb.path {
+                    self.xlink_resolved.insert((uid, new_idx), Some(p.clone()));
+                    Self::xlink_file_targets(wb_path.as_deref(), p)
+                        .map(|(t, a)| (t, Some(a)))
+                        .unwrap_or_else(|| {
+                            let fnm = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| name.clone());
+                            (fnm, None)
+                        })
+                } else {
+                    (src_doc.title.clone(), None)
+                };
+                let sheets = src_doc.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                let defined_names = src_doc.wb.names.clone();
+                self.xlink_tab_uids.insert((uid, new_idx), src_doc.doc_uid);
+                self.wb.links.push(sheetcore::xlinks::ExternalBook {
+                    index: new_idx,
+                    target,
+                    abs,
+                    sheets,
+                    defined_names,
+                    ..Default::default()
+                });
+                added += 1;
+            } else {
+                let fname = name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&name)
+                    .to_string();
+                if fname.is_empty() {
+                    continue;
+                }
+                self.wb.links.push(sheetcore::xlinks::ExternalBook {
+                    index: new_idx,
+                    target: fname,
+                    ..Default::default()
+                });
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// 公式写入单元格后、首次求值前，立即按最新被引用范围填充外部链接缓存：
+    /// 1) 已打开标签页直接从内存零延迟同步；
+    /// 2) 未打开的本地文件按安全目录/已信任提示从磁盘按需读取被引用范围。
+    pub(crate) fn sync_external_links_after_formula_write(&mut self) {
+        if self.wb.links.is_empty() {
+            return;
+        }
+        let _ = self.sync_xlinks_from_open_tabs_inline();
+        let filters = sheetcore::xlinks::build_book_filters(&self.wb);
+        let uid = self.doc_uid;
+        let trusted = self.xlinks_trusted_docs.contains(&uid);
+        let base = self
+            .wb
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let hints = if trusted {
+            self.xlink_hint_paths()
+        } else {
+            Vec::new()
+        };
+        for li in 0..self.wb.links.len() {
+            let bf = &filters[li];
+            if !bf.any_ref {
+                continue;
+            }
+            if self.find_open_tab_for_link(&self.wb.links[li]).is_some() {
+                continue;
+            }
+            let link_idx = self.wb.links[li].index;
+            let filter_fp = bf.fingerprint();
+            let already_covered = self.wb.links[li].refreshed
+                && self
+                    .xlink_stamps
+                    .get(&(uid, link_idx))
+                    .and_then(|o| o.as_ref())
+                    .is_some_and(|(_, _, _, fp)| *fp == filter_fp);
+            if already_covered {
+                continue;
+            }
+            let found = if trusted {
+                sheetcore::xlinks::resolve_path_with_hints(&self.wb.links[li], &base, &hints)
+            } else {
+                sheetcore::xlinks::resolve_safe_local_path(&self.wb.links[li], &base)
+            };
+            self.xlink_resolved.insert((uid, link_idx), found.clone());
+            let Some(p) = found else {
+                continue;
+            };
+            if let Ok((new_sheets, new_cache, new_dnames)) =
+                sheetcore::xlinks::load_link_snapshot_filtered(
+                    &p,
+                    &self.wb.links[li].sheets,
+                    Some(bf),
+                )
+            {
+                let link = &mut self.wb.links[li];
+                link.sheets = new_sheets;
+                link.cache = sheetcore::xlinks::ExternalCache::from_map(new_cache);
+                if !new_dnames.is_empty() {
+                    link.defined_names = new_dnames;
+                }
+                link.refreshed = true;
+                if let Ok(md) = std::fs::metadata(&p) {
+                    let ns = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    self.xlink_stamps
+                        .insert((uid, link_idx), Some((p, md.len(), ns, filter_fp)));
+                }
+            }
+        }
     }
 
     /// 后台无阻塞外部链接文件监控与自动热更新：
@@ -30922,7 +31346,7 @@ impl SheetApp {
             usize,
             sheetcore::xlinks::ExternalBook,
             sheetcore::xlinks::BookFilter,
-            Option<(PathBuf, u64, u128)>,
+            Option<(PathBuf, u64, u128, u64)>,
             Option<PathBuf>,
         )> = self
             .wb
@@ -30977,7 +31401,7 @@ impl SheetApp {
                                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                                     .map(|d| d.as_nanos())
                                     .unwrap_or(0);
-                                let stamp = (p.clone(), md.len(), ns);
+                                let stamp = (p.clone(), md.len(), ns, bf.fingerprint());
                                 if prev_stamp.as_ref() != Some(&stamp) {
                                     if let Ok(snap) = sheetcore::xlinks::load_link_snapshot_filtered(
                                         p,
@@ -34296,6 +34720,10 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 把一份挂起的文档装到 self 上
     fn activate_parked(&mut self, doc: Box<ParkedDoc>) {
+        self.activate_parked_inner(doc, false);
+    }
+
+    fn activate_parked_inner(&mut self, doc: Box<ParkedDoc>, preserve_edit: bool) {
         self.pivot_ui.clear_transient_on_doc_switch();
         self.clear_cancelled_offline_drafts();
         self.drop_merge_confirmation();
@@ -34374,11 +34802,90 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.wb_epoch = self.wb_epoch.wrapping_add(1);
         self.history_last_epoch = self.wb_epoch;
         self.last_seen_coord_epoch = self.wb.coord_epoch();
-        self.cancel_edit();
+        if !preserve_edit {
+            self.cancel_edit();
+        }
         self.cf_stats_gen = u64::MAX;
         self.confirm_close_target = None;
-        if self.net.is_none() {
+        if !preserve_edit && self.net.is_none() {
             self.try_auto_join();
+        }
+    }
+
+    /// 跨工作簿公式点选 / 向导拾取期间切换活动文档槽位（不中断编辑态，并妥善保存/恢复源文档单元格协作锁）。
+    pub(crate) fn swap_active_tab_preserving_edit(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
+        }
+        if idx == self.active_tab {
+            return true;
+        }
+        if self.edit_doc_uid == Some(self.doc_uid) {
+            self.edit_origin_locks = Some((self.my_lock.take(), self.requested_lock.take()));
+        }
+        self.drop_merge_confirmation();
+        self.cancel_bg_recalc_on_switch();
+        let parked = self.park_current();
+        self.tabs[self.active_tab] = TabSlot::Parked(parked);
+        let target = std::mem::replace(&mut self.tabs[idx], TabSlot::Active);
+        self.active_tab = idx;
+        if let TabSlot::Parked(doc) = target {
+            self.activate_parked_inner(doc, true);
+        }
+        if self.edit_doc_uid == Some(self.doc_uid) {
+            if let Some((my_l, req_l)) = self.edit_origin_locks.take() {
+                self.my_lock = my_l;
+                self.requested_lock = req_l;
+            }
+        }
+        self.xlink_bg_rx = None;
+        self.xlink_last_check = None;
+        true
+    }
+
+    /// 顶部工作簿标签点击与 `Ctrl+Tab` 入口：
+    /// 公式编辑中（以 `=` 开头）或函数向导区域拾取中切换标签页时保持编辑态，进入跨工作簿点选引用模式。
+    pub(crate) fn switch_tab_for_ref(&mut self, idx: usize) {
+        if idx == self.active_tab || idx >= self.tabs.len() {
+            return;
+        }
+        let formula_edit = self
+            .editing
+            .as_ref()
+            .is_some_and(|ed| ed.buf.starts_with('='));
+        let wiz_picking = self.wiz_pick.is_some();
+        if !formula_edit && !wiz_picking {
+            self.switch_tab(idx);
+            return;
+        }
+        if formula_edit {
+            self.edit_doc_uid.get_or_insert(self.doc_uid);
+            self.edit_sheet.get_or_insert(self.sheet_idx);
+            self.edit_sel.get_or_insert(self.sel);
+        }
+        if !self.swap_active_tab_preserving_edit(idx) {
+            return;
+        }
+        self.clear_formula_pick_state();
+        if formula_edit {
+            let move_to_fx = self.show_formula_bar && !self.is_on_edit_origin();
+            if let Some(ed) = self.editing.as_mut() {
+                if move_to_fx && ed.spot == EditSpot::Grid {
+                    ed.spot = EditSpot::FormulaBar;
+                }
+                ed.focus_requested = true;
+                ed.caret_override = Some(ed.caret);
+            }
+            let title = self.tab_title(idx);
+            if self.is_on_edit_origin_doc() {
+                self.status = format!("已切回 {title}（继续编辑公式）");
+            } else {
+                let back = self.edit_origin_label();
+                self.status = format!("跨工作簿点选引用（回车写回 {back}）");
+            }
+        } else {
+            let title = self.tab_title(idx);
+            self.status = format!("已切到 {title}（拖选区域后松手填入参数）");
         }
     }
 
@@ -34624,7 +35131,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.force_close_tab(idx);
     }
 
-    pub(crate) fn force_close_tab(&mut self, idx: usize) {
+    pub(crate) fn force_close_tab(&mut self, mut idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -34632,12 +35139,43 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
             return;
         }
-        if let Some(uid) = self.tab_uid(idx) {
-            self.split_grids.retain(|(doc, _), _| *doc != uid);
-            self.image_links.forget(uid);
-            self.synced_tables.retain(|&(doc, _), _| doc != uid);
-            self.synced_record_metadata.retain(|&(doc, _), _| doc != uid);
-            self.rejoin_pivot_outbox.retain(|e| e.doc_uid != uid);
+        if let Some(closing_uid) = self.tab_uid(idx) {
+            if self.edit_doc_uid == Some(closing_uid) {
+                self.cancel_edit();
+            } else if idx == self.active_tab && self.editing.is_some() && !self.is_on_edit_origin_doc() {
+                self.return_to_edit_origin();
+                self.edit_doc_uid = Some(self.doc_uid);
+                self.edit_sheet = Some(self.sheet_idx);
+                self.edit_sel = Some(self.sel);
+            }
+            if self.fn_wizard.as_ref().is_some_and(|w| w.orig_doc_uid == closing_uid) {
+                self.fn_wizard = None;
+                self.wiz_pick = None;
+                self.wiz_pick_armed = false;
+            } else if idx == self.active_tab
+                && self.wiz_pick.is_some()
+                && let Some(orig_uid) = self.fn_wizard.as_ref().map(|w| w.orig_doc_uid)
+                && orig_uid != closing_uid
+                && let Some(orig_ti) = self.find_tab_by_uid(orig_uid)
+            {
+                let _ = self.swap_active_tab_preserving_edit(orig_ti);
+            }
+            let Some(new_idx) = self.find_tab_by_uid(closing_uid) else {
+                return;
+            };
+            idx = new_idx;
+            self.split_grids.retain(|(doc, _), _| *doc != closing_uid);
+            self.image_links.forget(closing_uid);
+            self.synced_tables.retain(|&(doc, _), _| doc != closing_uid);
+            self.synced_record_metadata.retain(|&(doc, _), _| doc != closing_uid);
+            self.rejoin_pivot_outbox.retain(|e| e.doc_uid != closing_uid);
+            self.xlink_stamps.retain(|&(doc, _), _| doc != closing_uid);
+            self.xlink_resolved.retain(|&(doc, _), _| doc != closing_uid);
+            self.xlink_tab_gens
+                .retain(|&(doc, _), (src, _, _)| doc != closing_uid && *src != closing_uid);
+            self.xlink_tab_uids
+                .retain(|&(doc, _), src| doc != closing_uid && *src != closing_uid);
+            self.xlinks_trusted_docs.remove(&closing_uid);
         }
         if idx == self.active_tab {
             self.clear_cancelled_offline_drafts();
@@ -37203,7 +37741,11 @@ impl eframe::App for SheetApp {
                 let mut commit_fill_sel = false;
                 let mut cancel = false;
                 let mut fx_click = false;
-                let locked_by_other = self.lock_holder(r, c);
+                let locked_by_other = if self.editing.is_some() && !self.is_on_edit_origin() {
+                    None
+                } else {
+                    self.lock_holder(r, c)
+                };
                 let editing = self.editing.is_some();
                 let btn_kinds: &[&str] = &["cancel", "ok", "fx"];
                 let slot = |kind: &str| -> f32 {
@@ -37722,7 +38264,7 @@ impl eframe::App for SheetApp {
                                 ui.ctx().input_mut(|i| {
                                     i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Escape, pressed: true, .. }));
                                 });
-                            } else if !show_suggestions0 && !picked && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                            } else if !show_suggestions0 && !picked && !ctrl && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
                                 commit = true;
                                 commit_adv = Some((0, if shift { -1 } else { 1 }));
                                 ui.ctx().input_mut(|i| {

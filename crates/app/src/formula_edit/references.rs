@@ -8,47 +8,104 @@ use std::collections::HashMap;
 
 /// 拖动扩区域时的引用文本：跨表带 `表名!`，同表就是 `A1:B2`
 pub(crate) fn pick_range_label(sheet: Option<&str>, a: (u32, u32), b: (u32, u32)) -> String {
+    let prefix = sheet.map(sheet_ref_name);
+    pick_qualified_range_label(prefix.as_deref(), false, a, b)
+}
+
+/// 通用点选区域引用格式化：`prefix` 为已格式化的表/跨工作簿限定符（不含 `!`），`abs` 为真时使用绝对坐标。
+pub(crate) fn pick_qualified_range_label(
+    prefix: Option<&str>,
+    abs: bool,
+    a: (u32, u32),
+    b: (u32, u32),
+) -> String {
     // 单格不写 A1:A1（Excel 也只写 A1）
     let core = if a == b {
-        cell_name(a.0, a.1)
+        if abs {
+            abs_cell_name(a.0, a.1)
+        } else {
+            cell_name(a.0, a.1)
+        }
+    } else if abs {
+        abs_range_label(a, b)
     } else {
         range_label(a, b)
     };
-    match sheet {
-        Some(n) => format!("{}!{}", sheet_ref_name(n), core),
+    match prefix {
+        Some(p) => format!("{p}!{core}"),
         None => core,
     }
 }
 
 /// 拖动/Shift 点选列标或行号时的引用文本：同表 `B:D` / `2:5`，跨表 `Sheet2!B:D` / `'Sheet 2'!2:5`。
 pub(crate) fn pick_header_label(sheet: Option<&str>, is_col: bool, a: u32, b: u32) -> String {
+    let prefix = sheet.map(sheet_ref_name);
+    pick_qualified_header_label(prefix.as_deref(), false, is_col, a, b)
+}
+
+/// 通用点选整列/整行引用格式化：`prefix` 为已格式化的表/跨工作簿限定符（不含 `!`），`abs` 为真时使用绝对坐标。
+pub(crate) fn pick_qualified_header_label(
+    prefix: Option<&str>,
+    abs: bool,
+    is_col: bool,
+    a: u32,
+    b: u32,
+) -> String {
     let (lo, hi) = (a.min(b), a.max(b));
     let core = if is_col {
-        format!("{}:{}", col_label(lo), col_label(hi))
+        if abs {
+            format!("${}:${}", col_label(lo), col_label(hi))
+        } else {
+            format!("{}:{}", col_label(lo), col_label(hi))
+        }
+    } else if abs {
+        format!("${}:${}", lo + 1, hi + 1)
     } else {
         format!("{}:{}", lo + 1, hi + 1)
     };
-    match sheet {
-        Some(n) => format!("{}!{}", sheet_ref_name(n), core),
+    match prefix {
+        Some(p) => format!("{p}!{core}"),
         None => core,
     }
 }
 
 /// 选区 → 「A1」、「A1:B2」、「A:C」或「2:5」（向导拾取用）
 pub(crate) fn wiz_range_label(a: (u32, u32), b: (u32, u32)) -> String {
+    wiz_range_label_with_abs(a, b, false)
+}
+
+/// 向导拾取选区格式化，支持跨工作簿拾取时自动生成绝对坐标（`$A$1` / `$A$1:$B$2` / `$A:$C` / `$2:$5`）。
+pub(crate) fn wiz_range_label_with_abs(a: (u32, u32), b: (u32, u32), abs: bool) -> String {
     let (r1, c1) = (a.0.min(b.0), a.1.min(b.1));
     let (r2, c2) = (a.0.max(b.0), a.1.max(b.1));
     if r1 == 0 && r2 == 1_048_575 && !(c1 == 0 && c2 == 16_383) {
-        return format!("{}:{}", col_label(c1), col_label(c2));
+        return if abs {
+            format!("${}:${}", col_label(c1), col_label(c2))
+        } else {
+            format!("{}:{}", col_label(c1), col_label(c2))
+        };
     }
     if c1 == 0 && c2 == 16_383 && !(r1 == 0 && r2 == 1_048_575) {
-        return format!("{}:{}", r1 + 1, r2 + 1);
+        return if abs {
+            format!("${}:${}", r1 + 1, r2 + 1)
+        } else {
+            format!("{}:{}", r1 + 1, r2 + 1)
+        };
     }
-    let head = sheetcore::model::cell_name(r1, c1);
+    let head = if abs {
+        abs_cell_name(r1, c1)
+    } else {
+        sheetcore::model::cell_name(r1, c1)
+    };
     if (r1, c1) == (r2, c2) {
         head
     } else {
-        format!("{}:{}", head, sheetcore::model::cell_name(r2, c2))
+        let tail = if abs {
+            abs_cell_name(r2, c2)
+        } else {
+            sheetcore::model::cell_name(r2, c2)
+        };
+        format!("{head}:{tail}")
     }
 }
 
@@ -353,6 +410,37 @@ pub(crate) fn sheet_ref_name(name: &str) -> String {
     }
 }
 
+/// 跨工作簿限定名：`[货柜跟踪表.xlsx]Sheet1` 或 `'[货柜 跟踪表.xlsx]Sheet 1'`。
+/// 任一部分含空格、标点/特殊字符，或表名以数字/点开头、形如 A1/R1C1/布尔值时统一加单引号。
+pub(crate) fn external_sheet_ref_name(book: &str, sheet: &str) -> String {
+    let book_plain = !book.is_empty()
+        && !book.chars().all(|c| c.is_ascii_digit())
+        && book
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'));
+    let sheet_plain = !sheet.is_empty()
+        && sheet
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && sheet
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+        && !sheet.eq_ignore_ascii_case("TRUE")
+        && !sheet.eq_ignore_ascii_case("FALSE")
+        && sheetcore::formula::parse_a1(sheet).is_none()
+        && !is_r1c1_like_sheet_name(sheet);
+    if book_plain && sheet_plain {
+        format!("[{book}]{sheet}")
+    } else {
+        format!(
+            "'[{}]{}'",
+            book.replace('\'', "''"),
+            sheet.replace('\'', "''")
+        )
+    }
+}
+
 pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String, usize) {
     let chars: Vec<char> = buf.chars().collect();
     let caret = caret.min(chars.len());
@@ -371,7 +459,7 @@ pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String,
         if ref_start > 0 && chars[ref_start - 1] == '!' {
             let bang = ref_start - 1;
             if bang > 0 && chars[bang - 1] == '\'' {
-                // 带单引号工作表名（允许空格、标点与 `''` 转义），向前回溯到开引号
+                // 带单引号工作表名（含跨工作簿 `'[Book.xlsx]Sheet 1'!`、空格、标点与 `''` 转义），向前回溯到开引号
                 let mut p = bang - 1;
                 let mut opened = None;
                 while p > 0 {
@@ -387,14 +475,30 @@ pub(crate) fn insert_reference(buf: &str, caret: usize, label: &str) -> (String,
                 }
                 opened.unwrap_or(caret)
             } else {
-                // 无引号工作表名
+                // 无引号工作表名（或 `[工作簿]工作表!`）
                 let mut p = bang;
                 while p > 0
                     && (chars[p - 1].is_alphanumeric() || matches!(chars[p - 1], '_' | '.'))
                 {
                     p -= 1;
                 }
-                if p < bang
+                if p < bang && p > 0 && chars[p - 1] == ']' {
+                    let mut q = p - 1;
+                    let mut found = None;
+                    while q > 0 {
+                        q -= 1;
+                        if chars[q] == '[' {
+                            if q == 0
+                                || !(chars[q - 1].is_alphanumeric()
+                                    || matches!(chars[q - 1], '_' | '.'))
+                            {
+                                found = Some(q);
+                            }
+                            break;
+                        }
+                    }
+                    found.unwrap_or(caret)
+                } else if p < bang
                     && (p == 0 || !matches!(chars[p - 1], '\'' | ']'))
                 {
                     p
@@ -429,6 +533,27 @@ pub(crate) fn replace_char_span(buf: &str, span: (usize, usize), text: &str) -> 
     out.push_str(text);
     out.extend(chars[e..].iter());
     (out, s + text.chars().count())
+}
+
+/// 绝对单元格引用：`$A$1`。
+pub(crate) fn abs_cell_name(r: u32, c: u32) -> String {
+    format!("${}${}", col_label(c), r + 1)
+}
+
+/// 绝对区域引用：`$A$1:$B$2`（锚点在前，与 `range_label` 一致）。
+pub(crate) fn abs_range_label(a: (u32, u32), b: (u32, u32)) -> String {
+    format!("{}:{}", abs_cell_name(a.0, a.1), abs_cell_name(b.0, b.1))
+}
+
+/// 绝对整列引用：`$A:$A`。
+pub(crate) fn abs_whole_col_label(c: u32) -> String {
+    let l = col_label(c);
+    format!("${l}:${l}")
+}
+
+/// 绝对整行引用：`$1:$1`。
+pub(crate) fn abs_whole_row_label(r: u32) -> String {
+    format!("${}:${}", r + 1, r + 1)
 }
 
 /// UI-11.5：两格之间的区域引用，锚点在前（从 B3 拖回 A1 显示 B3:A1，和 Excel 一致）。
@@ -723,6 +848,30 @@ pub(crate) fn ref_color(idx: usize) -> egui::Color32 {
     PALETTE[idx % PALETTE.len()]
 }
 
+/// 解析引用尾部（`A1`、`$A$1:$C$10`、`A:C`、`$2:$5`）为 `(r1, c1, r2, c2)`。
+fn parse_ref_tail(tail: &str) -> Option<(u32, u32, u32, u32)> {
+    if let Some((columns, a, b)) = axis_pair(tail) {
+        return Some(if columns {
+            (0, a.min(b), 1_048_575, a.max(b))
+        } else {
+            (a.min(b), 0, a.max(b), 16_383)
+        });
+    }
+    let parse_one = |part: &str| -> Option<(u32, u32)> {
+        let clean: String = part.bytes().filter(|&b| b != b'$').map(char::from).collect();
+        let (r, c) = parse_a1_ref(&clean)?;
+        (r < 1_048_576 && c < 16_384).then_some((r, c))
+    };
+    if let Some((a, b)) = tail.split_once(':') {
+        let (r1, c1) = parse_one(a)?;
+        let (r2, c2) = parse_one(b)?;
+        Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+    } else {
+        let (r, c) = parse_one(tail)?;
+        Some((r, c, r, c))
+    }
+}
+
 /// 解析本表引用 token（支持 `A1`、`$A$1:$C$10`、`Sheet1!B2:D4`、`'工作表 1'!A1`）为 `(r1, c1, r2, c2)`。
 pub(crate) fn parse_local_ref_token(tok: &str, cur_sheet_name: &str) -> Option<(u32, u32, u32, u32)> {
     let tail = if let Some(bang) = tok.rfind('!') {
@@ -739,22 +888,194 @@ pub(crate) fn parse_local_ref_token(tok: &str, cur_sheet_name: &str) -> Option<(
     } else {
         tok
     };
-    if let Some((columns,a,b))=axis_pair(tail) {
-        return Some(if columns {(0,a.min(b),1_048_575,a.max(b))} else {(a.min(b),0,a.max(b),16_383)});
+    parse_ref_tail(tail)
+}
+
+/// 从 `pos` 起解析引用尾部（`A1` / `A1:B2` / `$A:$C` / `2:5`），返回结束字节偏移。
+fn parse_ref_tail_end_bytes(buf: &str, pos: usize) -> Option<usize> {
+    let bytes = buf.as_bytes();
+    if let Some(mut end) = a1_end_bytes(bytes, pos) {
+        if end < bytes.len() && bytes[end] == b':' {
+            if let Some(e2) = a1_end_bytes(bytes, end + 1) {
+                end = e2;
+            }
+        }
+        return Some(end);
     }
-    let parse_one = |part: &str| -> Option<(u32, u32)> {
-        let clean: String = part.bytes().filter(|&b| b != b'$').map(char::from).collect();
-        let (r, c) = parse_a1_ref(&clean)?;
-        (r < 1_048_576 && c < 16_384).then_some((r, c))
-    };
-    if let Some((a, b)) = tail.split_once(':') {
-        let (r1, c1) = parse_one(a)?;
-        let (r2, c2) = parse_one(b)?;
-        Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
-    } else {
-        let (r, c) = parse_one(tail)?;
-        Some((r, c, r, c))
+    let mut end = pos;
+    while bytes
+        .get(end)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'$' | b':'))
+    {
+        end += 1;
     }
+    axis_pair(&buf[pos..end]).map(|_| end)
+}
+
+/// 扫描公式中指向当前所查看外部工作簿+工作表的引用（用于跨工作簿拾取时在目标工作簿上绘制彩色选框）。
+/// 返回 `((r1, c1, r2, c2), byte_start, byte_end, color_idx)`。
+pub(crate) fn foreign_ref_highlights(
+    buf: &str,
+    cur_sheet_name: &str,
+    mut book_matches: impl FnMut(&str) -> bool,
+) -> Vec<((u32, u32, u32, u32), usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let bytes = buf.as_bytes();
+    let mut i = 0usize;
+    let mut prev_ident = false;
+    while i < buf.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < buf.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < buf.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_ident = false;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let after = skip_single_quoted_bytes(bytes, i);
+            if !prev_ident
+                && after >= i + 2
+                && bytes[after - 1] == b'\''
+                && bytes.get(after) == Some(&b'!')
+            {
+                let inner = &buf[i + 1..after - 1];
+                let unquoted = if inner.contains("''") {
+                    std::borrow::Cow::Owned(inner.replace("''", "'"))
+                } else {
+                    std::borrow::Cow::Borrowed(inner)
+                };
+                if let Some(close) = unquoted.rfind(']')
+                    && let Some(open) = unquoted[..close].rfind('[')
+                {
+                    let book = &unquoted[open + 1..close];
+                    let sheet = &unquoted[close + 1..];
+                    if !book.is_empty()
+                        && let Some(end) = parse_ref_tail_end_bytes(buf, after + 1)
+                    {
+                        let right_ok = end == buf.len() || {
+                            let rc = buf[end..].chars().next().unwrap();
+                            !(rc.is_alphanumeric() || matches!(rc, '_' | '$' | '(' | '['))
+                        };
+                        if right_ok {
+                            if book_matches(book)
+                                && sheet.eq_ignore_ascii_case(cur_sheet_name)
+                                && let Some(rect) = parse_ref_tail(&buf[after + 1..end])
+                            {
+                                let slice = &buf[i..end];
+                                let next_idx = seen.len();
+                                let ci = *seen.entry(slice).or_insert(next_idx);
+                                out.push((rect, i, end, ci));
+                            }
+                            prev_ident = buf[..end]
+                                .chars()
+                                .next_back()
+                                .is_some_and(is_ref_ident_char);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i = after;
+            prev_ident = false;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            let mut close = i + 1;
+            let mut depth = 1usize;
+            while close < bytes.len() && depth > 0 {
+                match bytes[close] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                close += 1;
+            }
+            if !prev_ident && depth == 0 && close > i + 1 {
+                let book = &buf[i + 1..close];
+                let sh_start = close + 1;
+                let (sheet_cow, bang) = if bytes.get(sh_start) == Some(&b'\'') {
+                    let after_q = skip_single_quoted_bytes(bytes, sh_start);
+                    if after_q >= sh_start + 2
+                        && bytes[after_q - 1] == b'\''
+                        && bytes.get(after_q) == Some(&b'!')
+                    {
+                        let raw = &buf[sh_start + 1..after_q - 1];
+                        let s = if raw.contains("''") {
+                            std::borrow::Cow::Owned(raw.replace("''", "'"))
+                        } else {
+                            std::borrow::Cow::Borrowed(raw)
+                        };
+                        (Some(s), after_q)
+                    } else {
+                        (None, sh_start)
+                    }
+                } else {
+                    let mut k = sh_start;
+                    while k < buf.len() {
+                        let ch = buf[k..].chars().next().unwrap();
+                        if ch.is_alphanumeric() || matches!(ch, '_' | '.') {
+                            k += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if k > sh_start && bytes.get(k) == Some(&b'!') {
+                        (Some(std::borrow::Cow::Borrowed(&buf[sh_start..k])), k)
+                    } else {
+                        (None, k)
+                    }
+                };
+                if let Some(sheet) = sheet_cow
+                    && let Some(end) = parse_ref_tail_end_bytes(buf, bang + 1)
+                {
+                    let right_ok = end == buf.len() || {
+                        let rc = buf[end..].chars().next().unwrap();
+                        !(rc.is_alphanumeric() || matches!(rc, '_' | '$' | '(' | '['))
+                    };
+                    if right_ok {
+                        if book_matches(book)
+                            && sheet.eq_ignore_ascii_case(cur_sheet_name)
+                            && let Some(rect) = parse_ref_tail(&buf[bang + 1..end])
+                        {
+                            let slice = &buf[i..end];
+                            let next_idx = seen.len();
+                            let ci = *seen.entry(slice).or_insert(next_idx);
+                            out.push((rect, i, end, ci));
+                        }
+                        prev_ident = buf[..end]
+                            .chars()
+                            .next_back()
+                            .is_some_and(is_ref_ident_char);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            i = (close + 1).min(buf.len());
+            prev_ident = false;
+            continue;
+        }
+        let ch = buf[i..].chars().next().unwrap();
+        prev_ident = is_ref_ident_char(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// UI-11.3：编辑框的着色版排版 —— 公式里的引用按出现顺序上色，其余部分正常色（O(L) 字节切片零中间数组分配）。
@@ -1308,4 +1629,76 @@ fn formula_layout_job_with_caret_highlights_refs_matched_and_unmatched_parens() 
     let bad_open = bad_job.sections.iter().find(|s| s.byte_range == (4..5)).expect("unmatched open");
     assert_eq!(bad_open.format.color, pal.err_fg);
     assert_eq!(bad_open.format.background, pal.err_bg);
+}
+
+#[test]
+fn cross_workbook_ref_formatting_replacement_f4_and_highlights() {
+    assert_eq!(
+        external_sheet_ref_name("货柜跟踪表.xlsx", "Sheet1"),
+        "[货柜跟踪表.xlsx]Sheet1"
+    );
+    assert_eq!(
+        external_sheet_ref_name("货柜 跟踪表.xlsx", "Sheet1"),
+        "'[货柜 跟踪表.xlsx]Sheet1'"
+    );
+    assert_eq!(
+        external_sheet_ref_name("货柜跟踪表.xlsx", "2026明细"),
+        "'[货柜跟踪表.xlsx]2026明细'"
+    );
+    assert_eq!(
+        external_sheet_ref_name("货柜跟踪表.xlsx", "明细（1）"),
+        "'[货柜跟踪表.xlsx]明细（1）'"
+    );
+    assert_eq!(
+        external_sheet_ref_name("Tom's.xlsx", "Q'1"),
+        "'[Tom''s.xlsx]Q''1'"
+    );
+
+    assert_eq!(
+        pick_qualified_range_label(Some("[货柜跟踪表.xlsx]Sheet1"), true, (1, 0), (9, 3)),
+        "[货柜跟踪表.xlsx]Sheet1!$A$2:$D$10"
+    );
+    assert_eq!(
+        pick_qualified_header_label(Some("[货柜跟踪表.xlsx]Sheet1"), true, true, 0, 2),
+        "[货柜跟踪表.xlsx]Sheet1!$A:$C"
+    );
+
+    // 连续点选无引号与带单引号的跨工作簿引用都能整段替换
+    let u1 = "=XLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!$A:$A";
+    assert_eq!(
+        insert_reference(u1, u1.chars().count(), "[货柜跟踪表.xlsx]Sheet1!$C:$C"),
+        ("=XLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!$C:$C".into(), "=XLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!$C:$C".chars().count())
+    );
+    let q1 = "=XLOOKUP(F2,'[货柜 跟踪表.xlsx]Sheet 1'!$A$2:$A$50";
+    assert_eq!(
+        insert_reference(q1, q1.chars().count(), "'[货柜 跟踪表.xlsx]Sheet 1'!$C$2:$C$50"),
+        (
+            "=XLOOKUP(F2,'[货柜 跟踪表.xlsx]Sheet 1'!$C$2:$C$50".into(),
+            "=XLOOKUP(F2,'[货柜 跟踪表.xlsx]Sheet 1'!$C$2:$C$50".chars().count()
+        )
+    );
+
+    // F4 循环跨工作簿引用
+    let mut f4 = "=XLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!$A$2:$A$10".to_string();
+    let start = "=XLOOKUP(F2,".chars().count();
+    let end = f4.chars().count();
+    let span = cycle_formula_ref_span(&mut f4, (start, end)).unwrap();
+    assert_eq!(f4, "=XLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!A$2:A$10");
+    assert_eq!(span, (start, f4.chars().count()));
+
+    let mut f4_col = "=XLOOKUP(F2,'[货柜 跟踪表.xlsx]Sheet 1'!$A:$A".to_string();
+    let f4_col_len = f4_col.chars().count();
+    let caret = cycle_formula_ref_at(&mut f4_col, f4_col_len).unwrap();
+    assert_eq!(f4_col, "=XLOOKUP(F2,'[货柜 跟踪表.xlsx]Sheet 1'!A:A");
+    assert_eq!(caret, f4_col.chars().count());
+
+    // 跨工作簿高亮只命中目标工作簿与工作表，不误伤来源工作簿本地引用与字符串/结构化引用
+    let expr = r#"=XLOOKUP(F2,[货柜跟踪表.xlsx]Sheet1!$A:$A,'[货柜跟踪表.xlsx]Sheet1'!$C$2:$C$50,"[货柜跟踪表.xlsx]Sheet1!$D$1")+SUM(Table1[Col])"#;
+    let hi = foreign_ref_highlights(expr, "Sheet1", |b| b.eq_ignore_ascii_case("货柜跟踪表.xlsx"));
+    assert_eq!(hi.len(), 2);
+    assert_eq!(hi[0].0, (0, 0, 1_048_575, 0));
+    assert_eq!(&expr[hi[0].1..hi[0].2], "[货柜跟踪表.xlsx]Sheet1!$A:$A");
+    assert_eq!(hi[1].0, (1, 2, 49, 2));
+    assert_eq!(&expr[hi[1].1..hi[1].2], "'[货柜跟踪表.xlsx]Sheet1'!$C$2:$C$50");
+    assert!(foreign_ref_highlights(expr, "Sheet2", |b| b.eq_ignore_ascii_case("货柜跟踪表.xlsx")).is_empty());
 }

@@ -1447,7 +1447,9 @@ impl SheetApp {
                         d.get_temp::<DocTabAnimState>(doc_anim_id).unwrap_or_default()
                     });
                     anim.springs.retain(|uid, _| tab_metas.iter().any(|(u, ..)| u == uid));
-                    let can_drag = !vis_items.is_empty();
+                    let can_drag = !vis_items.is_empty()
+                        && !self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+                        && self.wiz_pick.is_none();
                     let (pointer_pos, press_origin, primary_down, esc_pressed) = ctx.input(|i| {
                         (
                             i.pointer.interact_pos(),
@@ -1978,7 +1980,7 @@ impl SheetApp {
         }
         if let Some(i) = do_switch {
             self.show_start = false;
-            self.switch_tab(i);
+            self.switch_tab_for_ref(i);
         }
         if new_tab {
             self.command_exec("NewTab", ctx);

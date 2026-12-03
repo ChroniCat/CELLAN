@@ -840,6 +840,36 @@ impl Calc<'_> {
         Some(out)
     }
 
+    fn ext_criteria_range_arg(
+        &self,
+        li: usize,
+        slot: usize,
+        r1: i64,
+        c1: i64,
+        r2: i64,
+        c2: i64,
+    ) -> Result<Arg, ErrKind> {
+        let rows = (r2 - r1 + 1) as usize;
+        let cols = (c2 - c1 + 1) as usize;
+        let len = checked_array_len(rows, cols, MAX_ARRAY_CELLS)?;
+        let mut vals = vec![FValue::Empty; len];
+        let link = &self.wb.links[li];
+        let (ur1, uc1, ur2, uc2) = (r1 as u32, c1 as u32, r2 as u32, c2 as u32);
+        for (&(_, r, c), v) in link.cache.range((slot, ur1, uc1)..=(slot, ur2, uc2)) {
+            if c >= uc1 && c <= uc2 {
+                let idx = (r - ur1) as usize * cols + (c - uc1) as usize;
+                if idx < vals.len() {
+                    vals[idx] = super::to_fvalue(v);
+                }
+            }
+        }
+        Ok(Arg::Range {
+            values: std::sync::Arc::new(vals),
+            rows,
+            cols,
+        })
+    }
+
     /// Computed arrays already know their dimensions. Compare them to declared
     /// reference rectangles before reading any potentially large reference.
     pub(super) fn mixed_ifs_args(
@@ -848,8 +878,20 @@ impl Calc<'_> {
         nodes: &[Node],
         si: usize,
     ) -> Result<Vec<Arg>, ErrKind> {
+        enum MixedIfsRef {
+            Local(RangeKey),
+            Ext {
+                li: usize,
+                slot: usize,
+                r1: i64,
+                c1: i64,
+                r2: i64,
+                c2: i64,
+            },
+        }
         let mut args = Vec::with_capacity(nodes.len());
-        let mut references = Vec::new();
+        let mut references: Vec<(usize, MixedIfsRef)> = Vec::new();
+        let mut range_arg_count = 0usize;
         let mut shape = None;
         let mut mismatch = false;
         for (i, node) in nodes.iter().enumerate() {
@@ -858,10 +900,32 @@ impl Calc<'_> {
             } else {
                 i == 0 || i % 2 == 1
             };
+            if is_range {
+                range_arg_count += 1;
+            }
             let dims = if is_range && let Some(key) = self.ifs_range_key(node, si) {
-                references.push((i, key));
+                references.push((i, MixedIfsRef::Local(key)));
                 args.push(Arg::Val(FValue::Empty));
                 ((key.3 - key.1 + 1) as usize, (key.4 - key.2 + 1) as usize)
+            } else if is_range
+                && let Some(rr) = self.resolve_range_node(node, si)
+                && rr.is_ext()
+                && !rr.is_3d()
+            {
+                let book = rr.book.as_deref().unwrap_or("");
+                let li = crate::xlinks::resolve_book(self.wb, book).ok_or(ErrKind::Ref)?;
+                if self.wb.links[li].cache.is_empty() && !self.wb.links[li].refreshed {
+                    return Err(ErrKind::Ref);
+                }
+                let slot = crate::xlinks::sheet_slot(&self.wb.links[li], rr.sheet.as_deref())
+                    .ok_or(ErrKind::Ref)?;
+                let (r1, c1, r2, c2) = (rr.r1(), rr.c1(), rr.r2(), rr.c2());
+                if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 || r2 > 1_048_575 || c2 > 16_383 {
+                    return Err(ErrKind::Ref);
+                }
+                references.push((i, MixedIfsRef::Ext { li, slot, r1, c1, r2, c2 }));
+                args.push(Arg::Val(FValue::Empty));
+                ((r2 - r1 + 1) as usize, (c2 - c1 + 1) as usize)
             } else {
                 let value = self.eval_node(node, si);
                 if is_range && let FValue::Error(error) = value {
@@ -885,8 +949,48 @@ impl Calc<'_> {
         if mismatch {
             return Err(ErrKind::Value);
         }
-        for (i, key) in references {
-            args[i] = self.criteria_range_arg(key)?;
+        // Align large / whole-column / whole-row local + external reference ranges to one
+        // shared used-bounds footprint so mixed whole-column IFS formulas never OOM or mismatch.
+        if !references.is_empty()
+            && references.len() == range_arg_count
+            && let Some((rows, cols)) = shape
+            && (rows as u64 * cols as u64 > 200_000 || cols == 16_384)
+        {
+            let (mut used_rows, mut used_cols) = (1i64, 1i64);
+            for (_, rref) in &references {
+                let (r1, c1, bottom, right) = match *rref {
+                    MixedIfsRef::Local((sheet, r1, c1, _, _)) => {
+                        let (b, r) = self.sheet_bounds(sheet);
+                        (r1, c1, b, r)
+                    }
+                    MixedIfsRef::Ext { li, slot, r1, c1, .. } => {
+                        let (b, r) = self.ext_sheet_bounds(li, slot);
+                        (r1, c1, b, r)
+                    }
+                };
+                used_rows = used_rows.max((i64::from(bottom) - r1 + 1).min(rows as i64));
+                used_cols = used_cols.max((i64::from(right) - c1 + 1).min(cols as i64));
+            }
+            for (_, rref) in &mut references {
+                match rref {
+                    MixedIfsRef::Local((_, r1, c1, r2, c2)) => {
+                        *r2 = *r1 + used_rows - 1;
+                        *c2 = *c1 + used_cols - 1;
+                    }
+                    MixedIfsRef::Ext { r1, c1, r2, c2, .. } => {
+                        *r2 = *r1 + used_rows - 1;
+                        *c2 = *c1 + used_cols - 1;
+                    }
+                }
+            }
+        }
+        for (i, rref) in references {
+            args[i] = match rref {
+                MixedIfsRef::Local(key) => self.criteria_range_arg(key)?,
+                MixedIfsRef::Ext { li, slot, r1, c1, r2, c2 } => {
+                    self.ext_criteria_range_arg(li, slot, r1, c1, r2, c2)?
+                }
+            };
         }
         Ok(args)
     }

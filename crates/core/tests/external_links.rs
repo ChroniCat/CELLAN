@@ -471,3 +471,124 @@ fn large_external_source_only_persists_referenced_cells_and_never_bloats_or_fals
     assert!(changed_again.is_empty(), "底表未变时打开文件不得误判外部链接已变化");
     assert!(!reopened.links[0].refreshed);
 }
+
+#[test]
+fn cross_workbook_lookup_matching_and_mixed_whole_col_criteria_work_end_to_end() {
+    let mut src = Workbook::new_blank();
+    src.sheets[0].name = "Sheet1".into();
+    src.sheets.push(sheetcore::model::Sheet::new("明细（1）"));
+
+    // Sheet1: A=单据参考, B=货柜号, C=运费, D=港口
+    let rows = [
+        ("H7546", "MSCU1001", 1200.0, "洛美"),
+        ("F7547", "TGBU2002", 850.0, "阿比让"),
+        ("BH749", "CMAU3003", 2300.0, "杜阿拉"),
+        ("H7546", "MSCU1009", 500.0, "洛美"),
+    ];
+    src.sheets[0].set(0, 0, cell(Value::Text("单据参考".into()), None));
+    src.sheets[0].set(0, 1, cell(Value::Text("货柜号".into()), None));
+    src.sheets[0].set(0, 2, cell(Value::Text("运费".into()), None));
+    src.sheets[0].set(0, 3, cell(Value::Text("港口".into()), None));
+    for (idx, (code, cntr, fee, port)) in rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        src.sheets[0].set(r, 0, cell(Value::Text((*code).into()), None));
+        src.sheets[0].set(r, 1, cell(Value::Text((*cntr).into()), None));
+        src.sheets[0].set(r, 2, cell(Value::Number(*fee), None));
+        src.sheets[0].set(r, 3, cell(Value::Text((*port).into()), None));
+    }
+    // Horizontal table on rows 10..=11 for HLOOKUP
+    src.sheets[0].set(10, 0, cell(Value::Text("洛美".into()), None));
+    src.sheets[0].set(10, 1, cell(Value::Text("阿比让".into()), None));
+    src.sheets[0].set(11, 0, cell(Value::Number(35.0), None));
+    src.sheets[0].set(11, 1, cell(Value::Number(42.0), None));
+
+    // Sheet 2 ("明细（1）"): CJK punctuation in sheet name
+    src.sheets[1].set(0, 0, cell(Value::Text("BH749".into()), None));
+    src.sheets[1].set(0, 1, cell(Value::Text("已到港".into()), None));
+
+    let mut dst = Workbook::new_blank();
+    dst.sheets[0].name = "预收".into();
+    dst.sheets[0].set(1, 5, cell(Value::Text("H7546".into()), None)); // F2
+    dst.sheets[0].set(2, 5, cell(Value::Text("BH749".into()), None)); // F3
+    dst.sheets[0].set(3, 5, cell(Value::Text("NO_SUCH".into()), None)); // F4
+    // Local column G..H for mixed local+external whole-column SUMIFS
+    dst.sheets[0].set(1, 6, cell(Value::Number(100.0), None)); // G2 (row 2 matches H7546 in src!A2)
+    dst.sheets[0].set(2, 6, cell(Value::Number(200.0), None)); // G3 (row 3 matches F7547)
+    dst.sheets[0].set(3, 6, cell(Value::Number(300.0), None)); // G4 (row 4 matches BH749)
+    dst.sheets[0].set(4, 6, cell(Value::Number(400.0), None)); // G5 (row 5 matches H7546 in src!A5)
+
+    dst.links.push(sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "货柜跟踪表.xlsx".into(),
+        sheets: vec!["Sheet1".into(), "明细（1）".into()],
+        ..Default::default()
+    });
+
+    // Empty open sheet before populating must mark refreshed = true (not #REF!)
+    let empty_src = Workbook::new_blank();
+    let mut empty_link = sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "空表.xlsx".into(),
+        sheets: vec!["Sheet1".into()],
+        ..Default::default()
+    };
+    let mut empty_probe = Workbook::new_blank();
+    empty_probe.links.push(empty_link.clone());
+    empty_probe.sheets[0].set(0, 0, cell(Value::Empty, Some("=XLOOKUP(\"X\",[1]Sheet1!$A:$A,[1]Sheet1!$B:$B)")));
+    let empty_filters = sheetcore::xlinks::build_book_filters(&empty_probe);
+    assert!(sheetcore::xlinks::sync_link_from_workbook_filtered(
+        &mut empty_link,
+        &empty_src,
+        Some(&empty_filters[0]),
+    ));
+    assert!(empty_link.refreshed);
+    empty_probe.links[0] = empty_link;
+    sheetcore::formula::recalc_all(&mut empty_probe);
+    assert_eq!(empty_probe.sheets[0].value(0, 0).display(), "#N/A");
+
+    // Set lookup & criteria formulas on dst
+    let formulas = [
+        (0, "=XLOOKUP(F2,[1]Sheet1!$A:$A,[1]Sheet1!$B:$B)"),
+        (1, "=XLOOKUP(F4,[1]Sheet1!$A:$A,[1]Sheet1!$B:$B,\"未匹配\")"),
+        (2, "=VLOOKUP(F3,[1]Sheet1!$A:$D,4,FALSE)"),
+        (3, "=HLOOKUP(\"阿比让\",[1]Sheet1!$A$11:$B$12,2,FALSE)"),
+        (4, "=INDEX([1]Sheet1!$C:$C,MATCH(F3,[1]Sheet1!$A:$A,0))"),
+        (5, "=XMATCH(F3,[1]Sheet1!$A$2:$A$5,0)"),
+        (6, "=SUMIF([1]Sheet1!$A:$A,F2,[1]Sheet1!$C:$C)"),
+        (7, "=COUNTIF([1]Sheet1!$D:$D,\"洛美\")"),
+        (8, "=SUMIFS([1]Sheet1!$C:$C,[1]Sheet1!$A:$A,F2,[1]Sheet1!$D:$D,\"洛美\")"),
+        // Mixed local whole-column sum_range + external whole-column criteria_range
+        (9, "=SUMIFS(G:G,[1]Sheet1!$A:$A,\"H7546\")"),
+        (10, "=XLOOKUP(F3,'[货柜跟踪表.xlsx]明细（1）'!$A:$A,'[货柜跟踪表.xlsx]明细（1）'!$B:$B)"),
+    ];
+    for (r, f) in formulas {
+        let raw = sheetcore::xlinks::raw_formula(&dst, f);
+        dst.sheets[0].set(r, 0, cell(Value::Empty, Some(&raw)));
+    }
+
+    let filters_before = sheetcore::xlinks::build_book_filters(&dst);
+    let fp_before = filters_before[0].fingerprint();
+    assert!(sheetcore::xlinks::sync_link_from_workbook_filtered(
+        &mut dst.links[0],
+        &src,
+        Some(&filters_before[0]),
+    ));
+    sheetcore::formula::recalc_all(&mut dst);
+
+    assert_eq!(value(&dst, 0), "MSCU1001");
+    assert_eq!(value(&dst, 1), "未匹配");
+    assert_eq!(value(&dst, 2), "杜阿拉");
+    assert_eq!(value(&dst, 3), "42");
+    assert_eq!(value(&dst, 4), "2300");
+    assert_eq!(value(&dst, 5), "3");
+    assert_eq!(value(&dst, 6), "1700");
+    assert_eq!(value(&dst, 7), "2");
+    assert_eq!(value(&dst, 8), "1700");
+    assert_eq!(value(&dst, 9), "500");
+    assert_eq!(value(&dst, 10), "已到港");
+
+    // Expanding referenced area changes BookFilter::fingerprint()
+    dst.sheets[0].set(11, 0, cell(Value::Empty, Some("=[1]Sheet1!$Z$99")));
+    let filters_after = sheetcore::xlinks::build_book_filters(&dst);
+    assert_ne!(fp_before, filters_after[0].fingerprint());
+}

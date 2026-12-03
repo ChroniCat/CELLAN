@@ -581,6 +581,33 @@ fn push_dedup_rect(list: &mut Vec<(u32, u32, u32, u32)>, rect: (u32, u32, u32, u
 }
 
 impl BookFilter {
+    /// Deterministic fingerprint of all referenced sheets, rectangles, 3D spans, and names.
+    /// Used by desktop open-tab / disk link watchers to re-sync whenever a workbook starts
+    /// referencing additional cells or sheets of an already-linked external workbook.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.any_ref.hash(&mut h);
+        self.fallback_all.hash(&mut h);
+        let mut sheets: Vec<(&str, &Vec<(u32, u32, u32, u32)>)> =
+            self.by_sheet.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        sheets.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sheets.len().hash(&mut h);
+        for (k, rects) in sheets {
+            k.hash(&mut h);
+            let mut sorted_rects = rects.clone();
+            sorted_rects.sort_unstable();
+            sorted_rects.hash(&mut h);
+        }
+        let mut three_d = self.three_d.clone();
+        three_d.sort_unstable();
+        three_d.hash(&mut h);
+        let mut names = self.names.clone();
+        names.sort_unstable();
+        names.hash(&mut h);
+        h.finish()
+    }
+
     fn add_sheet_rect(&mut self, sheet: Option<&str>, rect: (u32, u32, u32, u32)) {
         self.any_ref = true;
         let key = clean_sheet_key(sheet);
@@ -2080,6 +2107,10 @@ pub fn sync_link_from_workbook_filtered(
             None => link.cache.len(),
         };
         if all_match && non_empty == expected_existing {
+            if !link.refreshed {
+                link.refreshed = true;
+                return true;
+            }
             return false;
         }
     }
