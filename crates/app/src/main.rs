@@ -4170,7 +4170,7 @@ impl SheetApp {
         self.tasks.open_path = Some(path.clone());
         self.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         self.status = format!("正在打开 {}…", path.display());
-        std::thread::spawn(move || {
+        open_formulas::spawn_calculation(tx.clone(), move || {
             // 所有可预见的损坏文件 / IO / ZIP / XML 错误均通过 `load_diag` 的 `Result::Err`
             // 传播为 `OpenMsg::Failed`；在 `panic = "unwind"` 下额外用 `catch_unwind` 收敛非预期 panic。
             #[cfg(panic = "unwind")]
@@ -4316,7 +4316,7 @@ impl SheetApp {
         self.tasks.open_path = Some(path.clone());
         self.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         self.status = format!("正在解密 {}…", path.display());
-        std::thread::spawn(move || {
+        open_formulas::spawn_calculation(tx.clone(), move || {
             #[cfg(panic = "unwind")]
             let tx2 = tx.clone();
             let run_open = move || {
@@ -4410,7 +4410,7 @@ impl SheetApp {
         self.tasks.recalc_cancel = Some(cancel.clone());
         self.tasks.recalc_done = Some(done.clone());
         self.tasks.recalc_total = Some(total.clone());
-        std::thread::spawn(move || {
+        open_formulas::spawn_calculation(tx.clone(), move || {
             #[cfg(panic = "unwind")]
             let tx2 = tx.clone();
             let run_recalc = move || {
@@ -5524,13 +5524,17 @@ impl SheetApp {
                                     self.wb.dirty = true;
                                 }
                             }
-                            if let Some(f) = self.wb.sheet(self.sheet_idx).filter.clone() {
+                            if self.wb.sheet(self.sheet_idx).filter.is_some() {
                                 let sh = self.wb.sheet(self.sheet_idx);
                                 let anchor = std::env::var("SC_FILTER_AT").ok().and_then(|s| {
                                     let (x, y) = s.split_once(',')?;
                                     Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
                                 }).unwrap_or(egui::pos2(240.0, 236.0));
-                                self.filter_popup = FilterPopup::open(sh, self.doc_gen, col, anchor);
+                                // Match the header dropdown's cascading counts and formatted labels.
+                                self.filter_popup = FilterPopup::open_with_styles(
+                                    sh, &self.wb.styles, self.wb.date_system, self.doc_gen,
+                                    col, anchor, None,
+                                );
                                 if let Some(st) = self.filter_popup.as_mut() {
                                     st.search = std::env::var("SC_FILTER_Q").unwrap_or_default();
                                     st.ops_open = std::env::var("SC_FILTER_OPS").is_ok_and(|v| v == "1");

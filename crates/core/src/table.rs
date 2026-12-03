@@ -180,6 +180,10 @@ fn esc(s: &str) -> String {
 
 /// 从一段 tableDefinition XML 里抠出字段
 pub fn parse_table_xml(xml: &str) -> Option<Table> {
+    parse_table_with_filter(xml).map(|(table, _)| table)
+}
+
+fn parse_table_with_filter(xml: &str) -> Option<(Table, Option<&str>)> {
     let document = roxmltree::Document::parse(xml).ok()?;
     let root = document.root_element();
     if !root.has_tag_name("table") {
@@ -215,7 +219,9 @@ pub fn parse_table_xml(xml: &str) -> Option<Table> {
     if !table.totals_row && table.totals_fns.iter().all(|v| v == "none") {
         table.totals_fns.clear();
     }
-    Some(table)
+    let filter = root.children().find(|n| n.has_tag_name("autoFilter"))
+        .map(|node| &xml[node.range()]);
+    Some((table, filter))
 }
 
 /// 读整本文件：表名 → 该表上的表格对象
@@ -239,7 +245,15 @@ fn resolve_rel(base_dir: &str, target: &str) -> String {
 }
 
 pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
-    let mut out: HashMap<String, Vec<Table>> = HashMap::new();
+    load_with_filter_xml(path).into_iter().map(|(sheet, entries)| {
+        (sheet, entries.into_iter().map(|(table, _)| table).collect())
+    }).collect()
+}
+
+// The side scan runs before the workbook's DXFs are available. Keep only
+// the filter element so the main reader can resolve colors with its style table.
+pub(crate) fn load_with_filter_xml(path: &Path) -> HashMap<String, Vec<(Table, Option<String>)>> {
+    let mut out = HashMap::<String, Vec<(Table, Option<String>)>>::new();
     let Ok(targets) = crate::patch::sheet_targets(path) else {
         return out;
     };
@@ -270,8 +284,10 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
             let Some(target) = rel.attribute("Target") else { continue };
             let Ok(mut file) = zip.by_name(&resolve_rel(base_dir, target)) else { continue };
             let mut definition = String::new();
-            if file.read_to_string(&mut definition).is_ok() && let Some(table) = parse_table_xml(&definition) {
-                out.entry(sheet_name.clone()).or_default().push(table);
+            if file.read_to_string(&mut definition).is_ok()
+                && let Some((table, filter)) = parse_table_with_filter(&definition)
+            {
+                out.entry(sheet_name.clone()).or_default().push((table, filter.map(str::to_owned)));
             }
         }
     }

@@ -209,7 +209,7 @@ fn parse_layout(xml: &str) -> SheetLayout {
     parse_layout_with_dxfs(xml, &[])
 }
 
-fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
+pub(crate) fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
     #[inline]
     fn attr_cow<'a>(raw: &'a str) -> std::borrow::Cow<'a, str> {
         if raw.as_bytes().contains(&b'&') {
