@@ -180,6 +180,15 @@ fn tool_definitions() -> Vec<JsonValue> {
             }),
             vec!["ops"],
         ),
+        (
+            "run_python",
+            "在隔离 Python 沙箱中执行脚本（始终需用户确认后运行，工作簿写入支持一键撤销）。可用标准库：csv、decimal、re、json、datetime、pathlib、math、statistics、collections、itertools。仅可访问用户已授权的虚拟只读目录（/input、/input_2…）与可选新建输出目录（/output，严禁覆盖或删除已有文件）。可用宿主函数（行/列均从 1 开始；数值请传 int/float，如 Decimal 汇总后转 float(d)，字符串将按纯文本原样写入）：list_files(virtual_dir='/input', recursive=False, exts=None)、read_text(virtual_path, max_bytes=1048576)、read_table(virtual_path, sheet=None, max_rows=5000, max_cols=100)、image_info(virtual_path)、wb_sheets()、wb_read_range(sheet=None, range='A1:Z50')、wb_set_cell(row, col, value, sheet=None, formula=None, format=None, bold=None, fill_hex=None, font_hex=None)、wb_set_cells(edits, sheet=None)、wb_set_row_height(row, px, sheet=None)、wb_set_col_width(col, px, sheet=None)、wb_manage_sheet(op, name, new_name=None)、wb_insert_image(row, col, virtual_path, sheet=None, fit='cell', max_dim_px=1200)、export_new_xlsx(rel_path, sheets_data)、export_sheet_image(rel_path, index_or_cell, sheet=None)。",
+            json!({
+                "code": {"type": "string", "description": "要在隔离沙箱中执行的 Python 3 脚本源码"},
+                "summary": {"type": "string", "description": "简明中文说明脚本将读取什么、写入哪些工作表/输出文件，展示在执行前确认卡片中"}
+            }),
+            vec!["code", "summary"],
+        ),
     ];
     functions
         .into_iter()
@@ -1080,6 +1089,16 @@ mod tests {
                     .iter()
                     .any(|t| t["function"]["name"] == "inspect_workbook")
             );
+            let run_py = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["function"]["name"] == "run_python")
+                .expect("run_python tool must be registered");
+            let req = run_py["function"]["parameters"]["required"]
+                .as_array()
+                .unwrap();
+            assert!(req.iter().any(|v| v == "code") && req.iter().any(|v| v == "summary"));
         }
     }
 

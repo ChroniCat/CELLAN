@@ -188,6 +188,26 @@ impl SheetApp {
         &self,
         call: &mut ToolCallSpec,
     ) -> Result<Option<String>, String> {
+        if call.name == "run_python" {
+            let code = call
+                .arguments
+                .get("code")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "run_python 缺少非空 code 参数".to_string())?;
+            if code.len() > 256 * 1024 {
+                return Err("run_python 脚本超出 256 KiB 长度上限".into());
+            }
+            let summary = call
+                .arguments
+                .get("summary")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("执行 Python 沙箱脚本");
+            return Ok(Some(summary.to_owned()));
+        }
         if workbook_commands::TOOLS.contains(&call.name.as_str()) {
             return self
                 .stage_ai_workbook_command(call)

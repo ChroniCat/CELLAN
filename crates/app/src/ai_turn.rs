@@ -573,6 +573,25 @@ struct ReadObservation {
     cache: std::cell::RefCell<ReadCache>,
 }
 
+type SandboxWorkerOutcome = Result<
+    (
+        crate::ai_sandbox::SandboxResult,
+        crate::ai_sandbox::host_ops::StagedWorkbookPatch,
+    ),
+    crate::ai_sandbox::SandboxError,
+>;
+
+struct PendingSandboxJob {
+    rx: mpsc::Receiver<SandboxWorkerOutcome>,
+    cancel: crate::ai_sandbox::SandboxCancel,
+}
+
+impl Drop for PendingSandboxJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 enum PendingCalculation {
     PrepareObject { job: AiToolCalculation },
     Tool {
@@ -602,6 +621,12 @@ enum PendingCalculation {
         range_lbl: String,
         undo_checkpoint: u64,
         before_gen: u64,
+    },
+    PythonSandbox {
+        call: WireToolCall,
+        summary: String,
+        expected_revision: (u64, u64, u64),
+        job: PendingSandboxJob,
     },
 }
 
@@ -902,6 +927,7 @@ impl SheetApp {
             }
             return;
         }
+        self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         if self.ai.bound_doc_uid != Some(self.doc_uid) {
             self.ai.wire_history.clear();
         }
@@ -955,11 +981,12 @@ impl SheetApp {
     fn ai_prompt_messages(&self, prompt: &str) -> Vec<JsonValue> {
         let (r1, c1, r2, c2) = self.sel_rect();
         let system = format!(
-            "{}\n当前活动工作表序号 {}/{}，选区 {}。",
+            "{}\n当前活动工作表序号 {}/{}，选区 {}。\n{}",
             system_prompt(),
             self.sheet_idx + 1,
             self.wb.sheets.len(),
-            range_label((r1, c1), (r2, c2))
+            range_label((r1, c1), (r2, c2)),
+            self.ai.sandbox_context_prompt(),
         );
         let mut messages = vec![json!({"role":"system","content":system})];
         for (question, answer) in &self.ai.wire_history {
@@ -1143,6 +1170,14 @@ impl SheetApp {
             self.ai.status_hint = "已停止后续生成，正在核对已提交的行列变更".into();
             return;
         }
+        if let Some(PendingCalculation::PythonSandbox { job, .. }) = self
+            .ai
+            .active_round
+            .as_ref()
+            .and_then(|turn| turn.calculation.as_ref())
+        {
+            job.cancel.cancel();
+        }
         self.ai.preview_revision = None;
         self.ai.diff_job = None;
         self.ai.pending_command_revision = None;
@@ -1157,6 +1192,7 @@ impl SheetApp {
         self.ai.active_round = None;
         self.ai.calc_base = None;
         self.ai.confirmation_label = None;
+        self.ai.pending_python = None;
         self.ai.pending_preview = None;
         if let Some(last) = self.ai.messages.last_mut()
             && last.role == AiRole::Assistant
@@ -1169,6 +1205,14 @@ impl SheetApp {
     }
 
     fn fail_ai_round(&mut self, error: String, retry: bool) {
+        if let Some(PendingCalculation::PythonSandbox { job, .. }) = self
+            .ai
+            .active_round
+            .as_ref()
+            .and_then(|turn| turn.calculation.as_ref())
+        {
+            job.cancel.cancel();
+        }
         self.ai.preview_revision = None;
         self.ai.diff_job = None;
         self.ai.pending_command_revision = None;
@@ -1179,6 +1223,7 @@ impl SheetApp {
         self.ai.cancel = None;
         self.ai.busy = false;
         self.ai.confirmation_label = None;
+        self.ai.pending_python = None;
         self.ai.pending_preview = None;
         if !retry {
             self.ai.active_round = None;
@@ -1192,6 +1237,7 @@ impl SheetApp {
 
     pub(crate) fn poll_ai(&mut self, ctx: &egui::Context) {
         self.ai.ui_ctx = Some(ctx.clone());
+        self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         if !self.ai.busy {
             return;
         }
@@ -1386,6 +1432,74 @@ impl SheetApp {
                 self.continue_ai_tools(ctx, false);
                 return;
             }
+            if let PendingCalculation::PythonSandbox {
+                call,
+                summary,
+                expected_revision,
+                job,
+            } = calculation
+            {
+                if self.ai_calc_revision() != expected_revision {
+                    job.cancel.cancel();
+                    self.fail_ai_round(
+                        "Python 沙箱运行期间工作簿已变更，已取消提交以保护数据。".into(),
+                        false,
+                    );
+                    return;
+                }
+                match job.rx.try_recv() {
+                    Err(TryRecvError::Empty) => {
+                        self.ai.status_hint = "正在独立沙箱中运行 Python 脚本…".into();
+                        if let Some(turn) = self.ai.active_round.as_mut() {
+                            turn.calculation = Some(PendingCalculation::PythonSandbox {
+                                call,
+                                summary,
+                                expected_revision,
+                                job,
+                            });
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        let err = "Python 沙箱工作线程意外中断，当前工作簿未被修改。";
+                        self.record_ai_tool_result(
+                            &call,
+                            format!("Python 沙箱失败：{summary}"),
+                            json!({"ok": false, "summary": summary, "error": err}),
+                        );
+                        self.continue_ai_tools(ctx, false);
+                        return;
+                    }
+                    Ok(Err(crate::ai_sandbox::SandboxError::Cancelled)) => {
+                        self.stop_ai_generation();
+                        return;
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.user_message();
+                        let stdout = err.stdout().to_owned();
+                        self.record_ai_tool_result(
+                            &call,
+                            format!("Python 沙箱执行失败：{summary}"),
+                            json!({
+                                "ok": false,
+                                "summary": summary,
+                                "error": msg,
+                                "stdout": stdout,
+                            }),
+                        );
+                        self.continue_ai_tools(ctx, false);
+                        return;
+                    }
+                    Ok(Ok((sbx_res, patch))) => {
+                        let (label, result) =
+                            self.commit_ai_python_patch(&summary, sbx_res, patch, true);
+                        self.record_ai_tool_result(&call, label, result);
+                        self.continue_ai_tools(ctx, false);
+                        return;
+                    }
+                }
+            }
             let job = match &mut calculation {
                 PendingCalculation::Tool { call, sheet, job, .. } => {
                     if self.ai_read_sheet(&call.spec) != *sheet {
@@ -1402,7 +1516,9 @@ impl SheetApp {
                     job
                 }
                 PendingCalculation::Validate { job, .. } | PendingCalculation::PrepareObject { job } => job,
-                PendingCalculation::Reorder { .. } | PendingCalculation::Structure { .. } => unreachable!(),
+                PendingCalculation::Reorder { .. }
+                | PendingCalculation::Structure { .. }
+                | PendingCalculation::PythonSandbox { .. } => unreachable!(),
             };
             match self.poll_ai_calculation(job, ctx) {
                 CalcPoll::Pending(progress) => {
@@ -1446,7 +1562,9 @@ impl SheetApp {
                             self.continue_ai_tools(ctx, false);
                         }
                     }
-                    PendingCalculation::Reorder { .. } | PendingCalculation::Structure { .. } => unreachable!(),
+                    PendingCalculation::Reorder { .. }
+                    | PendingCalculation::Structure { .. }
+                    | PendingCalculation::PythonSandbox { .. } => unreachable!(),
                 },
             }
             return;
@@ -1610,6 +1728,7 @@ impl SheetApp {
             return;
         }
         self.ai.confirmation_label = None;
+        self.ai.pending_python = None;
         if !approved {
             self.fail_ai_round("已取消待确认的操作，本轮剩余工具未执行。".into(), false);
             return;
@@ -1695,6 +1814,30 @@ impl SheetApp {
                 })();
                 match staged {
                     Ok(Some(label)) => {
+                        if call.spec.name == "run_python" {
+                            let code = call
+                                .spec
+                                .arguments
+                                .get("code")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            self.refresh_ai_baseline();
+                            if let Some(turn) = self.ai.active_round.as_mut() {
+                                turn.pending_calls.push_front(call);
+                            }
+                            self.ai.pending_command_revision = Some(self.ai_calc_revision());
+                            self.ai.preview_revision = None;
+                            self.ai.pending_preview = None;
+                            self.ai.pending_python = Some(PendingPythonConfirm {
+                                summary: label.clone(),
+                                code,
+                                code_open: true,
+                            });
+                            self.ai.confirmation_label = Some(label);
+                            self.ai.status_hint = "正在等待你确认执行 Python 脚本".into();
+                            return;
+                        }
                         // Guard the cells shown on the card until the user answers.
                         let background = self.start_reorder_diff(&call.spec, &label, ctx);
                         let preview = if background.is_none() {
@@ -1766,6 +1909,10 @@ impl SheetApp {
                     self.record_ai_tool_result(&call,label,result);
                     continue;
                 }
+            }
+            if call.spec.name == "run_python" {
+                self.start_ai_python_sandbox(call, ctx);
+                return;
             }
             if matches!(call.spec.name.as_str(), "set_cells" | "fill_formula_range") {
                 let first_sheet = self.ai_read_sheet(&call.spec);
@@ -2738,6 +2885,187 @@ impl SheetApp {
         }
     }
 
+    fn start_ai_python_sandbox(&mut self, call: WireToolCall, ctx: &egui::Context) {
+        self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
+        let code = call
+            .spec
+            .arguments
+            .get("code")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let summary = call
+            .spec
+            .arguments
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("执行 Python 沙箱脚本")
+            .to_owned();
+        if code.trim().is_empty() {
+            self.record_ai_tool_result(
+                &call,
+                format!("Python 沙箱失败：{summary}"),
+                json!({"ok": false, "summary": summary, "error": "run_python 缺少非空 code 参数"}),
+            );
+            self.continue_ai_tools(ctx, false);
+            return;
+        }
+
+        let input_mounts = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
+        let output_dir = self
+            .ai
+            .sandbox_output_dir
+            .clone()
+            .map(crate::ai_sandbox::OutputDirSpec::new);
+        let wb_ref = self.ai_calculated_workbook().unwrap_or(&self.wb);
+        let bridge = match crate::ai_sandbox::host_ops::WorkbookBridge::from_workbook(
+            wb_ref,
+            self.sheet_idx,
+            &input_mounts,
+            output_dir.clone(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                self.record_ai_tool_result(
+                    &call,
+                    format!("Python 沙箱挂载初始化失败：{summary}"),
+                    json!({"ok": false, "summary": summary, "error": err.to_string()}),
+                );
+                self.continue_ai_tools(ctx, false);
+                return;
+            }
+        };
+
+        let mut config = crate::ai_sandbox::SandboxConfig::new(code);
+        config.input_mounts = input_mounts;
+        config.output_dir = output_dir;
+
+        let expected_revision = self.ai_calc_revision();
+        let cancel = crate::ai_sandbox::SandboxCancel::new();
+        let worker_cancel = cancel.clone();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+
+        if let Err(err) = std::thread::Builder::new()
+            .name("ai-python-sandbox".into())
+            .spawn(move || {
+                let mut bridge = bridge;
+                let outcome = crate::ai_sandbox::run_sandbox_subprocess(
+                    &config,
+                    &mut bridge,
+                    &worker_cancel,
+                )
+                .map(|res| (res, bridge.into_patch()));
+                let _ = tx.send(outcome);
+                wake.request_repaint();
+            })
+        {
+            self.record_ai_tool_result(
+                &call,
+                format!("Python 沙箱启动失败：{summary}"),
+                json!({"ok": false, "summary": summary, "error": format!("无法启动沙箱工作线程：{err}")}),
+            );
+            self.continue_ai_tools(ctx, false);
+            return;
+        }
+
+        if let Some(turn) = self.ai.active_round.as_mut() {
+            turn.calculation = Some(PendingCalculation::PythonSandbox {
+                call,
+                summary,
+                expected_revision,
+                job: PendingSandboxJob { rx, cancel },
+            });
+        }
+        self.ai.status_hint = "正在独立沙箱中运行 Python 脚本…".into();
+        ctx.request_repaint_after(std::time::Duration::from_millis(32));
+    }
+
+    pub(super) fn commit_ai_python_patch(
+        &mut self,
+        summary: &str,
+        sbx_res: crate::ai_sandbox::SandboxResult,
+        patch: crate::ai_sandbox::host_ops::StagedWorkbookPatch,
+        record_undo_ids: bool,
+    ) -> (String, JsonValue) {
+        let summary_lines = patch.summary_lines();
+        match patch.commit_to_app(self) {
+            Ok(receipt) => {
+                if record_undo_ids
+                    && !receipt.undo_ids.is_empty()
+                    && let Some(last) = self.ai.messages.last_mut()
+                {
+                    last.undo_ids.extend(receipt.undo_ids.iter().copied());
+                }
+                if receipt.mutated_workbook {
+                    self.ai.calc_base = None;
+                    let current_view = self.ai_view_now();
+                    if let Some(turn) = self.ai.active_round.as_mut() {
+                        turn.view = current_view;
+                        if !receipt.created_sheets.is_empty()
+                            || !receipt.renamed_sheets.is_empty()
+                            || (self.wb.calc_manual && self.wb.calc_pending)
+                        {
+                            turn.reads.clear();
+                            turn.footprint.clear();
+                        }
+                    }
+                }
+                let exported: Vec<JsonValue> = receipt
+                    .exported_files
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "virtual_path": f.virtual_path,
+                            "relative_path": f.relative_path,
+                            "bytes_written": f.bytes_written,
+                        })
+                    })
+                    .collect();
+                let detail = if summary_lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", summary_lines.join("，"))
+                };
+                let label = format!("Python 沙箱：{summary}{detail}");
+                let result = json!({
+                    "ok": true,
+                    "summary": summary,
+                    "value": sbx_res.value,
+                    "stdout": sbx_res.stdout,
+                    "elapsed_ms": sbx_res.stats.elapsed_ms,
+                    "mutated_workbook": receipt.mutated_workbook,
+                    "active_sheet": receipt.active_sheet,
+                    "created_sheets": receipt.created_sheets,
+                    "renamed_sheets": receipt.renamed_sheets,
+                    "exported_files": exported,
+                    "stats": {
+                        "cells_written": receipt.stats.cells_written,
+                        "images_inserted": receipt.stats.images_inserted,
+                        "row_heights_set": receipt.stats.row_heights_set,
+                        "col_widths_set": receipt.stats.col_widths_set,
+                        "sheets_created": receipt.stats.sheets_created,
+                        "sheets_renamed": receipt.stats.sheets_renamed,
+                        "files_exported": receipt.stats.files_exported,
+                        "host_calls": receipt.stats.host_calls,
+                    },
+                });
+                (label, result)
+            }
+            Err(err) => (
+                format!("Python 沙箱提交被拒绝：{summary}"),
+                json!({
+                    "ok": false,
+                    "summary": summary,
+                    "error": err,
+                    "stdout": sbx_res.stdout,
+                }),
+            ),
+        }
+    }
+
     fn next_ai_round(&mut self) {
         self.ai.round += 1;
         self.ai.status_hint = format!("第 {} 轮推理中…", self.ai.round);
@@ -3594,6 +3922,81 @@ mod tests {
         app2.answer_ai_confirmation(true, &ctx);
         assert!(app2.ai.messages.last().unwrap().error.is_some());
         assert_eq!(app2.wb.sheet(0).value(0, 0), Value::Number(55.0));
+    }
+
+    #[test]
+    fn ai_run_python_turn_confirmation_async_poll_cancel_and_undo() {
+        let _env = crate::test_env::TestEnv::new("ai_run_python_turn_async");
+        let ctx = egui::Context::default();
+        let mut app = pending_app(&ctx);
+
+        // 1) Calling run_python MUST pause at confirmation card even with confirm_blank_writes=false
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(
+                "py_1",
+                "run_python",
+                json!({
+                    "summary": "异步执行 Python 写入 A1:B1",
+                    "code": "wb_set_cell(1, 1, '编号')\nwb_set_cell(1, 2, 42)\n'ok_py'\n"
+                }),
+            )]),
+            &ctx,
+        );
+        assert_eq!(
+            app.ai.confirmation_label.as_deref(),
+            Some("异步执行 Python 写入 A1:B1")
+        );
+        assert!(app.ai.pending_python.is_some());
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+
+        // 2) Approving launches non-blocking PendingCalculation::PythonSandbox
+        app.answer_ai_confirmation(true, &ctx);
+        assert!(app.ai.pending_python.is_none());
+        assert!(matches!(
+            app.ai.active_round.as_ref().and_then(|t| t.calculation.as_ref()),
+            Some(PendingCalculation::PythonSandbox { .. })
+        ));
+
+        // 3) Poll until worker finishes and atomically commits to SheetApp
+        finish_calculations(&mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("编号".into()));
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(42.0));
+        assert!(!app.ai.messages.last().unwrap().undo_ids.is_empty());
+
+        // 4) Stop follow-up HTTP round and verify single-click AI undo reverts everything
+        app.stop_ai_generation();
+        app.undo_last_ai_change();
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+
+        // 5) Verify stop_ai_generation() cancels a running loop script immediately without touching workbook
+        let mut app2 = pending_app(&ctx);
+        app2.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(
+                "py_loop",
+                "run_python",
+                json!({
+                    "summary": "长时间循环测试取消",
+                    "code": "wb_set_cell(1, 1, 'should_not_commit')\nwhile True:\n    pass\n"
+                }),
+            )]),
+            &ctx,
+        );
+        assert!(app2.ai.pending_python.is_some());
+        app2.answer_ai_confirmation(true, &ctx);
+        assert!(matches!(
+            app2.ai.active_round.as_ref().and_then(|t| t.calculation.as_ref()),
+            Some(PendingCalculation::PythonSandbox { .. })
+        ));
+        let t0 = Instant::now();
+        app2.stop_ai_generation();
+        assert!(!app2.ai.busy);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(app2.wb.sheet(0).value(0, 0), Value::Empty);
     }
 }
 
