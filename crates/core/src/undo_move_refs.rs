@@ -127,6 +127,12 @@ impl MoveReferences {
     pub fn names_changed(&self) -> bool {
         !self.names.is_empty()
     }
+    pub fn name_edits(&self) -> &[(String, Option<usize>, String, String)] {
+        &self.names
+    }
+    pub fn chart_edits(&self) -> &[(u64, u64, ChartFormula, String, String)] {
+        &self.charts
+    }
     pub fn is_empty(&self) -> bool {
         self.table.is_none() && self.names.is_empty() && self.charts.is_empty() && self.pasted_cf.is_empty()
             && self.pasted_dv.is_empty() && self.cut_rich.is_empty()

@@ -1330,6 +1330,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
         width: 140.0,
         columns: 1,
         native_name: String::new(), cache_name: String::new(), timeline: false, display_sheet: None,
+        ..Default::default()
     });
     wb.pivots.push(piv);
 

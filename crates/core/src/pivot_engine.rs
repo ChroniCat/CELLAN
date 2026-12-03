@@ -21,6 +21,50 @@ pub fn next_pivot_id() -> u64 {
     NEXT_PIVOT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Ensure subsequent locally generated pivot IDs never collide with an ID
+/// received from another peer or loaded from an authoritative snapshot.
+pub fn bump_pivot_id_past(id: u64) {
+    NEXT_PIVOT_ID.fetch_max(id.saturating_add(1), Ordering::Relaxed);
+}
+
+mod sorted_u32_set_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashSet;
+
+    pub fn serialize<S: Serializer>(set: &HashSet<u32>, s: S) -> Result<S::Ok, S::Error> {
+        let mut items: Vec<u32> = set.iter().copied().collect();
+        items.sort_unstable();
+        items.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<HashSet<u32>, D::Error> {
+        let items = Vec::<u32>::deserialize(d)?;
+        Ok(items.into_iter().collect())
+    }
+}
+
+mod style_overrides_serde {
+    use super::PivotStyleKey;
+    use crate::style::CellStyle;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<PivotStyleKey, CellStyle>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let pairs: Vec<(&PivotStyleKey, &CellStyle)> = map.iter().collect();
+        pairs.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<PivotStyleKey, CellStyle>, D::Error> {
+        let pairs = Vec::<(PivotStyleKey, CellStyle)>::deserialize(d)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
 pub(crate) fn available_value_caption(base: &str, used: &HashSet<String>) -> String {
     let mut caption = base.to_owned();
     let mut suffix = 2;
@@ -32,7 +76,7 @@ pub(crate) fn available_value_caption(base: &str, used: &HashSet<String>) -> Str
 }
 
 /// 报表布局（对齐 Excel：压缩 / 大纲 / 表格）
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ReportLayout {
     /// 压缩形式：所有行字段共用首列并逐层缩进
     Compact,
@@ -54,7 +98,7 @@ impl ReportLayout {
 }
 
 /// 分类汇总位置
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SubtotalPos {
     #[default]
     Bottom,
@@ -73,7 +117,7 @@ impl SubtotalPos {
 }
 
 /// 内置透视表配色主题（导出时映射到最接近的 Excel PivotStyle）
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum PivotStyleTheme {
     #[default]
     Blue,
@@ -325,7 +369,7 @@ pub fn pivot_style_palette(style_name: Option<&str>, fallback: PivotStyleTheme) 
 }
 
 /// 轴字段分类汇总模式（自动 / 无 / 自定义多函数）
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SubtotalMode {
     #[default]
     Auto,
@@ -351,7 +395,7 @@ impl SubtotalMode {
 }
 
 /// 多值字段（Σ 值）虚拟字段所在轴
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ValuesAxis {
     #[default]
     Col,
@@ -359,7 +403,7 @@ pub enum ValuesAxis {
 }
 
 /// 透视表单元格语义样式锚点（供「更新时保留单元格格式」跨刷新跟随数据项）
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum PivotStyleKey {
     PageLabel(usize),
     PageValue(usize),
@@ -381,7 +425,7 @@ pub enum PivotStyleKey {
 }
 
 /// 字段排序方式
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FieldSortMode {
     #[default]
     PinyinAsc,
@@ -409,13 +453,13 @@ impl FieldSortMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TopNKind {
     Top,
     Bottom,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TopNMode {
     Items,
     Percent,
@@ -440,7 +484,7 @@ impl TopNMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TopNFilter {
     pub kind: TopNKind,
     pub mode: TopNMode,
@@ -488,7 +532,8 @@ impl TopNFilter {
 }
 
 /// 行/列轴字段扩展配置（独立于 AxisField，保证既有 137 处 struct 字面量零破坏）
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AxisFieldExt {
     pub hidden_items: Vec<String>,
     pub sort: FieldSortMode,
@@ -554,7 +599,8 @@ impl Default for AxisFieldExt {
 }
 
 /// 值字段扩展配置
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ValueFieldExt {
     /// 自定义数字格式（None 时按 ShowAs / Agg 自动推断）
     pub num_format: Option<String>,
@@ -564,7 +610,8 @@ pub struct ValueFieldExt {
 }
 
 /// 绑定到透视表的现代化切片器 / 日程表定义
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PivotSlicerSpec {
     pub id: u64,
     pub col: u32,
@@ -611,7 +658,8 @@ impl Default for PivotSlicerSpec {
 }
 
 /// 完整透视表选项集
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PivotTableOptions {
     pub report_layout: ReportLayout,
     pub data_caption: String,
@@ -665,6 +713,7 @@ pub struct PivotTableOptions {
     pub auto_refresh: bool,
     pub defer_layout_update: bool,
     /// Page fields with WPS “选择多项” enabled, including a single remaining checked item.
+    #[serde(default, with = "sorted_u32_set_serde")]
     pub page_multiple: HashSet<u32>,
     pub row_ext: Vec<AxisFieldExt>,
     pub col_ext: Vec<AxisFieldExt>,
@@ -678,6 +727,7 @@ pub struct PivotTableOptions {
     pub slicers: Vec<PivotSlicerSpec>,
     /// 非侵入式切片器/日程表筛选（按源列索引存储允许键；不强行插入可见页筛选行）
     pub slicer_filters: BTreeMap<u32, Vec<String>>,
+    #[serde(default, with = "style_overrides_serde")]
     pub cell_style_overrides: BTreeMap<PivotStyleKey, CellStyle>,
 }
 

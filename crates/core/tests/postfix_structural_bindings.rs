@@ -631,6 +631,7 @@ fn axis_move_undo_redo_restores_charts_case_insensitive_sparklines_and_pivots_wi
             width: 120.0,
             columns: 1,
             native_name: String::new(), cache_name: String::new(), timeline: false, display_sheet: None,
+            ..Default::default()
         });
         p
     };

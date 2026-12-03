@@ -1,0 +1,2473 @@
+//! Wire-portable pivot table models, digests, and atomic collaborative sync patches.
+//!
+//! Pivot tables work identically whether local/offline, solo auto-host, multi-user
+//! host, multi-user guest, or disconnected (`room_lost`). When multiple peers are
+//! connected, this module provides:
+//! - [`PortablePivotModel`]: deterministic, identity-free serialization of
+//!   [`PivotTableModel`] used in both full join/resync snapshots (`CellShiftOverlay`)
+//!   and incremental live broadcasts (`PivotSyncPatch`).
+//! - [`pivots_digest`]: deterministic SHA-256 over all workbook pivot state so
+//!   delegated-save and convergence checks include pivot changes.
+//! - [`PivotSyncPatch`]: self-contained, wire-validated patch covering pivot
+//!   create/edit/refresh/slicer/move/delete, new-sheet insertion/removal ("新工作表",
+//!   report filter pages, drill-down detail sheets), rendered cells/styles/widths,
+//!   linked PivotCharts, relocation references, and an automatic oversize fallback
+//!   (`recompute_targets`) for very large pivot outputs.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::cell_shift_patch::{
+    OverlayFilter, ShiftValue, StyleExtras, valid_link, valid_note, valid_point, valid_rect,
+    valid_thread,
+};
+use crate::charts::{ChartFormula, ChartKind, ErrorBar, LineDash, MarkerStyle, Series, Trendline};
+use crate::hyperlinks::Hyperlink;
+use crate::merges::MergeRect;
+use crate::model::{Cell, CellRef, Sheet, Workbook};
+use crate::notes::{Note, ThreadedComment};
+use crate::pivot::GroupBy;
+use crate::pivot_engine::{
+    AxisFieldExt, PivotGridMeta, PivotSlicerSpec, PivotTableModel, PivotTableOptions, TopNMode,
+    bump_pivot_id_past, compute_table_with_styles, write_table_styled,
+};
+use crate::pivot_multi::PivotSpec2;
+use crate::richtext::RichRun;
+use crate::style::CellStyle;
+use crate::sync::{
+    MAX_BATCH_ITEMS, MAX_COLS, MAX_ROWS, MAX_SHEET_INDEX, MAX_SHORT_TEXT,
+    MAX_THREAD_ENTRY_TEXT_BYTES, ValueWire,
+};
+use crate::undo::PivotUndoEdit;
+
+type Rect = (u32, u32, u32, u32);
+
+/// Conservative payload cap for a single serialized `PivotSyncPatch` (24 MiB,
+/// safely inside the 48 MiB wire frame limit).
+pub const MAX_PIVOT_SYNC_PAYLOAD_BYTES: usize = 24 * 1024 * 1024;
+/// Cell count threshold above which [`PivotSyncPatch::from_undo_edit`] switches
+/// pivot-backed outputs to [`PivotRecomputeTarget`] deterministic recomputation.
+pub const MAX_PIVOT_SYNC_CELLS: usize = 50_000;
+pub const MAX_PIVOT_MODELS_PER_BOOK: usize = 1_024;
+pub const MAX_PIVOT_FIELDS_PER_AXIS: usize = 256;
+pub const MAX_PIVOT_SLICERS_PER_PIVOT: usize = 256;
+pub const MAX_PIVOT_LABEL_MERGES: usize = 65_536;
+pub const MAX_PIVOT_NEW_SHEETS: usize = 256;
+const MAX_AXIS_SIZE: f32 = 100_000.0;
+
+fn default_true() -> bool {
+    true
+}
+
+fn valid_sheet_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 31
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "[]:*?/\\".contains(c))
+        && !name.starts_with('\'')
+        && !name.ends_with('\'')
+}
+
+fn shift_value_from_cell(cell: &Cell) -> ShiftValue {
+    let formula = cell.formula.as_deref().map(str::to_owned);
+    let value = if formula.is_some() {
+        ValueWire::Empty
+    } else {
+        ValueWire::from(&cell.value)
+    };
+    ShiftValue { value, formula }
+}
+
+fn valid_shift_value(v: &ShiftValue) -> bool {
+    let value_ok = match &v.value {
+        ValueWire::Number(n) => n.is_finite(),
+        ValueWire::Text(s) => s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES,
+        ValueWire::Empty | ValueWire::Bool(_) | ValueWire::Error(_) => true,
+    };
+    value_ok
+        && v.formula
+            .as_ref()
+            .is_none_or(|f| f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+}
+
+fn valid_group_by(g: &GroupBy) -> bool {
+    match g {
+        GroupBy::None
+        | GroupBy::Year
+        | GroupBy::Quarter
+        | GroupBy::Month
+        | GroupBy::Week
+        | GroupBy::Day
+        | GroupBy::Hours
+        | GroupBy::Minutes
+        | GroupBy::Seconds
+        | GroupBy::MonthOfYear
+        | GroupBy::QuarterOfYear => true,
+        GroupBy::DayInterval {
+            start,
+            end,
+            step_days,
+            ..
+        } => start.is_finite() && end.is_finite() && *step_days > 0,
+        GroupBy::Bucket(step) => step.is_finite() && *step > 0.0,
+        GroupBy::BoundedBucket {
+            start, end, step, ..
+        } => start.is_finite() && end.is_finite() && step.is_finite() && *step > 0.0,
+        GroupBy::Manual(map) => {
+            map.len() <= 10_000
+                && map
+                    .iter()
+                    .all(|(k, v)| k.len() <= MAX_SHORT_TEXT && v.len() <= MAX_SHORT_TEXT)
+        }
+    }
+}
+
+fn valid_axis_ext(ext: &AxisFieldExt) -> bool {
+    let pred_ok = |p: &crate::pivot_field_filter::PivotPredicate| {
+        p.rule.val.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && p.rule
+                .val2
+                .as_ref()
+                .is_none_or(|v| v.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+            && p.rule
+                .second
+                .as_ref()
+                .is_none_or(|(_, _, v)| v.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+    };
+    ext.hidden_items.len() <= 100_000
+        && ext
+            .hidden_items
+            .iter()
+            .all(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+        && ext.manual_order.len() <= 100_000
+        && ext
+            .manual_order
+            .iter()
+            .all(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+        && ext
+            .custom_caption
+            .as_ref()
+            .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
+        && ext.item_captions.len() <= 100_000
+        && ext
+            .item_captions
+            .iter()
+            .all(|(k, v)| k.len() <= MAX_SHORT_TEXT && v.len() <= MAX_SHORT_TEXT)
+        && ext.top_n.is_none_or(|t| {
+            t.threshold.is_finite()
+                && t.threshold >= 0.0
+                && (t.mode != TopNMode::Percent || t.threshold <= 100.0)
+        })
+        && ext.label_filter.as_ref().is_none_or(pred_ok)
+        && ext
+            .date_filter
+            .is_none_or(|d| d.first.is_none_or(f64::is_finite) && d.last.is_none_or(f64::is_finite))
+        && ext
+            .value_filter
+            .as_ref()
+            .is_none_or(|(_, p)| pred_ok(p))
+        && ext.collapsed_items.len() <= 100_000
+        && ext
+            .collapsed_items
+            .iter()
+            .all(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+}
+
+fn valid_slicer(s: &PivotSlicerSpec) -> bool {
+    s.col < MAX_COLS
+        && s.title.len() <= MAX_SHORT_TEXT
+        && s.pos[0].is_finite()
+        && s.pos[1].is_finite()
+        && s.width.is_finite()
+        && s.height.is_finite()
+        && s.width >= 0.0
+        && s.height >= 0.0
+        && s.native_name.len() <= MAX_SHORT_TEXT
+        && s.cache_name.len() <= MAX_SHORT_TEXT
+        && s.timeline_range
+            .as_ref()
+            .is_none_or(|(a, b)| a.len() <= MAX_SHORT_TEXT && b.len() <= MAX_SHORT_TEXT)
+}
+
+/// Wire-portable, process-identity-free representation of [`PivotTableModel`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortablePivotModel {
+    pub id: u64,
+    pub name: String,
+    pub source_sheet: String,
+    pub target_sheet: usize,
+    pub anchor: (u32, u32),
+    pub rect: Rect,
+    pub spec: PivotSpec2,
+    pub options: PivotTableOptions,
+    /// Sheet names for `options.slicers[i].display_sheet` (replaces process-local `Sheet.identity`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slicer_display_sheets: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_part: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    #[serde(default)]
+    pub modified: bool,
+    /// Relative label merges owned by the report (`last_meta.label_merges`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_merges: Vec<MergeRect>,
+    /// Rendered metadata footprint when distinct from `rect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_meta_rect: Option<Rect>,
+    /// Frozen relative-date reference day captured from `last_meta.date_reference_day`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_reference_day: Option<f64>,
+}
+
+impl PortablePivotModel {
+    pub fn from_model(model: &PivotTableModel, wb: &Workbook) -> Self {
+        let mut options = model.options.clone();
+        let mut slicer_display_sheets = Vec::with_capacity(options.slicers.len());
+        let mut any_display_sheet = false;
+        for slicer in &mut options.slicers {
+            let name = slicer.display_sheet.and_then(|sid| {
+                wb.sheets
+                    .iter()
+                    .find(|sh| sh.identity == sid)
+                    .map(|sh| sh.name.clone())
+            });
+            if name.is_some() {
+                any_display_sheet = true;
+            }
+            slicer_display_sheets.push(name);
+            // Strip process-local `Sheet.identity` so wire state & digests stay deterministic.
+            slicer.display_sheet = None;
+        }
+        if !any_display_sheet {
+            slicer_display_sheets.clear();
+        }
+        let last_meta_rect = (model.last_meta.rect != model.rect
+            && valid_rect(&model.last_meta.rect))
+        .then_some(model.last_meta.rect);
+        Self {
+            id: model.id,
+            name: model.name.clone(),
+            source_sheet: model.source_sheet.clone(),
+            target_sheet: model.target_sheet,
+            anchor: model.anchor,
+            rect: model.rect,
+            spec: model.spec.clone(),
+            options,
+            slicer_display_sheets,
+            imported_part: model.imported_part.clone(),
+            imported_cache: model.imported_cache.clone(),
+            source_name: model.source_name.clone(),
+            modified: model.modified,
+            label_merges: model.last_meta.label_merges.clone(),
+            last_meta_rect,
+            date_reference_day: model.last_meta.date_reference_day,
+        }
+    }
+
+    /// Reconstruct a live [`PivotTableModel`] on `wb`, bumping the process-local
+    /// pivot ID counter and rehydrating `last_meta` for interactive controls.
+    pub fn to_model(&self, wb: &Workbook) -> PivotTableModel {
+        bump_pivot_id_past(self.id);
+        let src_sheet = wb
+            .sheets
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&self.source_sheet));
+        let source_sheet_id = src_sheet.map(|s| s.identity);
+        let last_source_rev = src_sheet.map_or(0, Sheet::cell_revision);
+        let mut options = self.options.clone();
+        for (i, slicer) in options.slicers.iter_mut().enumerate() {
+            slicer.display_sheet = self
+                .slicer_display_sheets
+                .get(i)
+                .and_then(|opt| opt.as_deref())
+                .and_then(|name| {
+                    wb.sheets
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(name))
+                        .map(|s| s.identity)
+                });
+        }
+        let meta_rect = self.last_meta_rect.unwrap_or(self.rect);
+        let mut last_meta = PivotGridMeta::default();
+        last_meta.anchor = self.anchor;
+        last_meta.rect = meta_rect;
+        last_meta.label_merges = self.label_merges.clone();
+        last_meta.date_reference_day = self.date_reference_day;
+        let mut model = PivotTableModel {
+            id: self.id,
+            name: self.name.clone(),
+            source_sheet: self.source_sheet.clone(),
+            source_sheet_id,
+            target_sheet: self.target_sheet,
+            anchor: self.anchor,
+            rect: self.rect,
+            spec: self.spec.clone(),
+            options,
+            last_source_rev,
+            imported_part: self.imported_part.clone(),
+            imported_cache: self.imported_cache.clone(),
+            source_name: self.source_name.clone(),
+            modified: self.modified,
+            last_meta,
+        };
+        model.ensure_ext_synced();
+        self.rehydrate_meta(&mut model, wb);
+        model
+    }
+
+    /// Recompute interactive metadata (`filter_buttons`, `collapse_buttons`,
+    /// `row_kinds`, `drill_filter_at`, `written_style_ids`) against the current workbook.
+    pub fn rehydrate_meta(&self, model: &mut PivotTableModel, wb: &Workbook) {
+        let meta_rect = self.last_meta_rect.unwrap_or(self.rect);
+        let src_sheet = wb.sheets.iter().find(|s| {
+            model
+                .source_sheet_id
+                .is_some_and(|id| s.identity == id)
+                || s.name.eq_ignore_ascii_case(&model.source_sheet)
+        });
+        let has_spec = !model.spec.rows.is_empty()
+            || !model.spec.cols.is_empty()
+            || !model.spec.values.is_empty()
+            || !model.spec.filters.is_empty();
+        if let Some(src) = src_sheet {
+            model.source_sheet_id = Some(src.identity);
+            model.last_source_rev = src.cell_revision();
+            if has_spec {
+                let mut computed = compute_table_with_styles(src, &wb.styles, model);
+                // Always preserve the authoritative rendered footprint even when source data
+                // changed without an explicit pivot refresh (or on unmodified imported pivots).
+                computed.meta.anchor = model.anchor;
+                computed.meta.rect = meta_rect;
+                if self.date_reference_day.is_some() {
+                    computed.meta.date_reference_day = self.date_reference_day;
+                }
+                if !self.label_merges.is_empty() {
+                    computed.meta.label_merges = self.label_merges.clone();
+                }
+                model.last_meta = computed.meta;
+            } else {
+                model.last_meta.anchor = model.anchor;
+                model.last_meta.rect = meta_rect;
+                model.last_meta.label_merges = self.label_merges.clone();
+                model.last_meta.date_reference_day = self.date_reference_day;
+            }
+        } else {
+            model.last_meta.anchor = model.anchor;
+            model.last_meta.rect = meta_rect;
+            model.last_meta.label_merges = self.label_merges.clone();
+            model.last_meta.date_reference_day = self.date_reference_day;
+        }
+        if let Some(dst) = wb.sheets.get(model.target_sheet) {
+            model.last_meta.record_written_styles(dst);
+        }
+    }
+
+    pub fn item_count(&self) -> usize {
+        1usize
+            .saturating_add(self.spec.rows.len())
+            .saturating_add(self.spec.cols.len())
+            .saturating_add(self.spec.values.len())
+            .saturating_add(
+                self.spec
+                    .filters
+                    .iter()
+                    .map(|f| 1usize.saturating_add(f.keep.len()))
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(self.options.slicers.len())
+            .saturating_add(self.options.calc_fields.len())
+            .saturating_add(self.options.calc_items.len())
+            .saturating_add(self.options.collapsed_rows.len())
+            .saturating_add(self.options.collapsed_cols.len())
+            .saturating_add(
+                self.options
+                    .slicer_filters
+                    .values()
+                    .map(|v| 1usize.saturating_add(v.len()))
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(self.options.cell_style_overrides.len())
+            .saturating_add(self.label_merges.len())
+    }
+
+    pub fn valid(&self, sheet_count: usize) -> bool {
+        let max_sheet = sheet_count.min(MAX_SHEET_INDEX);
+        self.target_sheet < max_sheet
+            && self.name.len() <= MAX_SHORT_TEXT
+            && self.source_sheet.len() <= MAX_SHORT_TEXT
+            && valid_point(self.anchor.0, self.anchor.1)
+            && valid_rect(&self.rect)
+            && valid_rect(&self.spec.source)
+            && self
+                .imported_part
+                .as_ref()
+                .is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+            && self
+                .imported_cache
+                .as_ref()
+                .is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+            && self
+                .source_name
+                .as_ref()
+                .is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
+            && self.last_meta_rect.as_ref().is_none_or(valid_rect)
+            && self.date_reference_day.is_none_or(f64::is_finite)
+            && self.spec.rows.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.spec.cols.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.spec.values.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.spec.filters.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self
+                .spec
+                .rows
+                .iter()
+                .chain(&self.spec.cols)
+                .all(|f| f.col < MAX_COLS && valid_group_by(&f.group))
+            && self.spec.values.iter().all(|v| {
+                v.col < MAX_COLS
+                    && v.label.as_ref().is_none_or(|l| l.len() <= MAX_SHORT_TEXT)
+                    && v.base
+                        .as_ref()
+                        .is_none_or(|(c, item)| *c < MAX_COLS && item.len() <= MAX_SHORT_TEXT)
+            })
+            && self.spec.filters.iter().all(|f| {
+                f.col < MAX_COLS
+                    && f.keep.len() <= 100_000
+                    && f.keep
+                        .iter()
+                        .all(|item| item.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+            })
+            && self.options.data_caption.len() <= MAX_SHORT_TEXT
+            && self
+                .options
+                .grand_total_caption
+                .as_ref()
+                .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
+            && self.options.empty_cell_text.len() <= MAX_SHORT_TEXT
+            && self
+                .options
+                .error_cell_text
+                .as_ref()
+                .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
+            && self
+                .options
+                .style_name
+                .as_ref()
+                .is_none_or(|s| s.len() <= MAX_SHORT_TEXT)
+            && self.options.alt_title.len() <= MAX_SHORT_TEXT
+            && self.options.alt_desc.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.options.page_multiple.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.options.page_multiple.iter().all(|&c| c < MAX_COLS)
+            && self.options.row_ext.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.options.col_ext.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.options.val_ext.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.options.row_ext.iter().all(valid_axis_ext)
+            && self.options.col_ext.iter().all(valid_axis_ext)
+            && self.options.val_ext.iter().all(|v| {
+                v.num_format
+                    .as_ref()
+                    .is_none_or(|f| f.len() <= MAX_SHORT_TEXT)
+            })
+            && self.options.collapsed_rows.len() <= 100_000
+            && self.options.collapsed_cols.len() <= 100_000
+            && self
+                .options
+                .collapsed_rows
+                .iter()
+                .chain(&self.options.collapsed_cols)
+                .all(|path| {
+                    path.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+                        && path.iter().all(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+                })
+            && self.options.calc_fields.len() <= 1_024
+            && self
+                .options
+                .calc_fields
+                .iter()
+                .all(|(n, f)| n.len() <= MAX_SHORT_TEXT && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+            && self.options.calc_items.len() <= 1_024
+            && self
+                .options
+                .calc_items
+                .iter()
+                .all(|(n, f)| n.len() <= MAX_SHORT_TEXT && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+            && self.options.solve_order.len() <= 1_024
+            && self
+                .options
+                .solve_order
+                .iter()
+                .all(|(n, _)| n.len() <= MAX_SHORT_TEXT)
+            && self.options.slicers.len() <= MAX_PIVOT_SLICERS_PER_PIVOT
+            && self.options.slicers.iter().all(valid_slicer)
+            && self.slicer_display_sheets.len() <= self.options.slicers.len()
+            && self
+                .slicer_display_sheets
+                .iter()
+                .flatten()
+                .all(|n| n.len() <= MAX_SHORT_TEXT)
+            && self.options.slicer_filters.len() <= MAX_PIVOT_FIELDS_PER_AXIS
+            && self.options.slicer_filters.iter().all(|(&c, items)| {
+                c < MAX_COLS
+                    && items.len() <= 100_000
+                    && items
+                        .iter()
+                        .all(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+            })
+            && self.options.cell_style_overrides.len() <= 65_536
+            && self.label_merges.len() <= MAX_PIVOT_LABEL_MERGES
+            && self.label_merges.iter().all(|&(r1, c1, r2, c2)| {
+                r1 <= r2
+                    && c1 <= c2
+                    && self
+                        .anchor
+                        .0
+                        .checked_add(r2)
+                        .is_some_and(|r| r < MAX_ROWS)
+                    && self
+                        .anchor
+                        .1
+                        .checked_add(c2)
+                        .is_some_and(|c| c < MAX_COLS)
+            })
+    }
+}
+
+/// Deterministic SHA-256 over all workbook pivot state (`wb.pivots`,
+/// `wb.pivots_removed_parts`, `wb.pivot_calc_fields`, `wb.pivot_shifts`),
+/// excluding process-local `Sheet.identity`, `last_source_rev`, and local style IDs.
+pub fn pivots_digest(wb: &Workbook) -> [u8; 32] {
+    #[derive(Serialize)]
+    struct DigestPayload {
+        pivots: Vec<PortablePivotModel>,
+        removed_parts: Vec<String>,
+        calc_fields: Vec<(usize, String, String)>,
+        pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    }
+    let pivots: Vec<PortablePivotModel> = wb
+        .pivots
+        .iter()
+        .map(|p| PortablePivotModel::from_model(p, wb))
+        .collect();
+    let mut removed_parts = wb.pivots_removed_parts.clone();
+    removed_parts.sort();
+    removed_parts.dedup();
+    let mut calc_fields = wb.pivot_calc_fields.clone();
+    calc_fields.sort();
+    let payload = DigestPayload {
+        pivots,
+        removed_parts,
+        calc_fields,
+        pivot_shifts: wb.pivot_shifts.clone(),
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let hash = Sha256::digest(&bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hash);
+    out
+}
+
+/// JSON-safe mirror of [`Series`] (`NaN` slots represented as `None`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PortableChartSeries {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vals: Vec<Option<f64>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cat_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub val_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xv: Vec<Option<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ChartKind>,
+    #[serde(default)]
+    pub secondary: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size_ref: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<Option<f64>>,
+    #[serde(default)]
+    pub smooth: bool,
+    #[serde(default)]
+    pub stepped: bool,
+    #[serde(default)]
+    pub marker: MarkerStyle,
+    #[serde(default)]
+    pub line_width: f32,
+    #[serde(default)]
+    pub dash: LineDash,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trendlines: Vec<Trendline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_bars: Option<ErrorBar>,
+}
+
+impl PortableChartSeries {
+    pub fn from_series(s: &Series) -> Self {
+        let to_opt = |v: &[f64]| -> Vec<Option<f64>> {
+            v.iter().map(|&n| n.is_finite().then_some(n)).collect()
+        };
+        Self {
+            name: s.name.clone(),
+            cats: s.cats.clone(),
+            vals: to_opt(&s.vals),
+            name_ref: s.name_ref.clone(),
+            cat_ref: s.cat_ref.clone(),
+            val_ref: s.val_ref.clone(),
+            color: s.color,
+            xv: to_opt(&s.xv),
+            kind: s.kind,
+            secondary: s.secondary,
+            size_ref: s.size_ref.clone(),
+            sizes: to_opt(&s.sizes),
+            smooth: s.smooth,
+            stepped: s.stepped,
+            marker: s.marker,
+            line_width: if s.line_width.is_finite() {
+                s.line_width
+            } else {
+                0.0
+            },
+            dash: s.dash,
+            hidden: s.hidden,
+            trendlines: s.trendlines.clone(),
+            error_bars: s.error_bars.clone(),
+        }
+    }
+
+    pub fn to_series(&self) -> Series {
+        let from_opt = |v: &[Option<f64>]| -> Vec<f64> {
+            v.iter().map(|opt| opt.unwrap_or(f64::NAN)).collect()
+        };
+        Series {
+            name: self.name.clone(),
+            cats: self.cats.clone(),
+            vals: from_opt(&self.vals),
+            name_ref: self.name_ref.clone(),
+            cat_ref: self.cat_ref.clone(),
+            val_ref: self.val_ref.clone(),
+            color: self.color,
+            xv: from_opt(&self.xv),
+            kind: self.kind,
+            secondary: self.secondary,
+            size_ref: self.size_ref.clone(),
+            sizes: from_opt(&self.sizes),
+            smooth: self.smooth,
+            stepped: self.stepped,
+            marker: self.marker,
+            line_width: self.line_width,
+            dash: self.dash,
+            hidden: self.hidden,
+            trendlines: self.trendlines.clone(),
+            error_bars: self.error_bars.clone(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        let opt_ok = |v: &[Option<f64>]| {
+            v.len() <= 100_000 && v.iter().all(|o| o.is_none_or(f64::is_finite))
+        };
+        self.name.len() <= MAX_SHORT_TEXT
+            && self.name_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.cat_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.val_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.size_ref.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.cats.len() <= 100_000
+            && self
+                .cats
+                .iter()
+                .all(|c| c.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
+            && opt_ok(&self.vals)
+            && opt_ok(&self.xv)
+            && opt_ok(&self.sizes)
+            && self.line_width.is_finite()
+            && self.line_width >= 0.0
+            && self.trendlines.len() <= 32
+            && self.trendlines.iter().all(|t| {
+                t.name.len() <= MAX_SHORT_TEXT
+                    && t.forward.is_finite()
+                    && t.backward.is_finite()
+            })
+            && self.error_bars.as_ref().is_none_or(|eb| match eb.kind {
+                crate::charts::ErrorBarKind::Fixed(v)
+                | crate::charts::ErrorBarKind::Percent(v)
+                | crate::charts::ErrorBarKind::StdDev(v) => v.is_finite(),
+                crate::charts::ErrorBarKind::StdErr => true,
+            })
+    }
+}
+
+/// Wire-portable update for a PivotChart linked to a pivot table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortableChartLinkPatch {
+    pub sheet: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chart_part: String,
+    pub chart_index: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_range: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pivot_source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<PortableChartSeries>,
+}
+
+impl PortableChartLinkPatch {
+    pub fn valid(&self) -> bool {
+        self.sheet < MAX_SHEET_INDEX
+            && self.chart_part.len() <= MAX_SHORT_TEXT
+            && self.source_range.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.pivot_source.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.series.len() <= 256
+            && self.series.iter().all(PortableChartSeries::valid)
+    }
+}
+
+/// Wire-portable relocation side effects produced when moving a pivot table.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PortablePivotRelocation {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<(String, Option<usize>, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chart_formulas: Vec<(usize, String, usize, ChartFormula, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<(usize, u32, u32, Option<Note>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<(usize, u32, u32, Option<ThreadedComment>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<(usize, u32, u32, Option<Hyperlink>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rich: Vec<(usize, u32, u32, Option<Vec<RichRun>>)>,
+}
+
+impl PortablePivotRelocation {
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+            && self.chart_formulas.is_empty()
+            && self.notes.is_empty()
+            && self.threads.is_empty()
+            && self.links.is_empty()
+            && self.rich.is_empty()
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.names
+            .len()
+            .saturating_add(self.chart_formulas.len())
+            .saturating_add(self.notes.len())
+            .saturating_add(self.threads.len())
+            .saturating_add(self.links.len())
+            .saturating_add(self.rich.len())
+    }
+
+    pub fn valid(&self) -> bool {
+        self.names.iter().all(|(name, scope, formula)| {
+            !name.is_empty()
+                && name.len() <= MAX_SHORT_TEXT
+                && scope.is_none_or(|s| s < MAX_SHEET_INDEX)
+                && formula.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+        }) && self
+            .chart_formulas
+            .iter()
+            .all(|(si, part, _, _, formula)| {
+                *si < MAX_SHEET_INDEX
+                    && part.len() <= MAX_SHORT_TEXT
+                    && formula.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            })
+            && self.notes.iter().all(|(si, r, c, note)| {
+                *si < MAX_SHEET_INDEX
+                    && valid_point(*r, *c)
+                    && note.as_ref().is_none_or(|n| valid_note(*r, *c, n))
+            })
+            && self.threads.iter().all(|(si, r, c, tc)| {
+                *si < MAX_SHEET_INDEX
+                    && valid_point(*r, *c)
+                    && tc.as_ref().is_none_or(|t| valid_thread(*r, *c, t))
+            })
+            && self.links.iter().all(|(si, r, c, link)| {
+                *si < MAX_SHEET_INDEX
+                    && valid_point(*r, *c)
+                    && link.as_ref().is_none_or(|l| valid_link(*r, *c, l))
+            })
+            && self.rich.iter().all(|(si, r, c, runs)| {
+                *si < MAX_SHEET_INDEX
+                    && valid_point(*r, *c)
+                    && runs.as_ref().is_none_or(|rs| rs.len() <= 4_096)
+            })
+    }
+}
+
+/// A single cell inside a newly inserted worksheet (referencing `PivotSyncPatch::style_palette`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NewSheetCell {
+    pub row: u32,
+    pub col: u32,
+    pub value: ShiftValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_idx: Option<u16>,
+}
+
+/// Wire-portable newly inserted worksheet (for "新工作表" placement, report filter
+/// pages, and drill-down detail sheets).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortableNewSheet {
+    pub index: usize,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<NewSheetCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_spans: Vec<(u32, u32, f32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_spans: Vec<(u32, u32, f32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merges: Vec<MergeRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<OverlayFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<(u32, u32)>,
+    #[serde(default = "default_true")]
+    pub show_gridlines: bool,
+    #[serde(default = "default_true")]
+    pub show_headings: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+impl PortableNewSheet {
+    /// Capture a newly created sheet into a wire-portable payload using a shared palette interner.
+    pub fn capture(
+        index: usize,
+        sheet: &Sheet,
+        mut intern_style: impl FnMut(u16) -> u16,
+    ) -> Self {
+        let mut cell_map: BTreeMap<(u32, u32), (ShiftValue, Option<u16>)> = BTreeMap::new();
+        for (k, view) in sheet.iter_views() {
+            let cell = view.to_cell();
+            let style_idx = sheet
+                .explicit_style_of(k.row, k.col)
+                .filter(|&id| id != 0)
+                .map(&mut intern_style);
+            cell_map.insert((k.row, k.col), (shift_value_from_cell(&cell), style_idx));
+        }
+        for (k, &sid) in sheet.styles.iter() {
+            if sid == 0 {
+                continue;
+            }
+            cell_map
+                .entry((k.row, k.col))
+                .or_insert_with(|| {
+                    (
+                        ShiftValue {
+                            value: ValueWire::Empty,
+                            formula: None,
+                        },
+                        Some(intern_style(sid)),
+                    )
+                });
+        }
+        let cells: Vec<NewSheetCell> = cell_map
+            .into_iter()
+            .map(|((row, col), (value, style_idx))| NewSheetCell {
+                row,
+                col,
+                value,
+                style_idx,
+            })
+            .collect();
+
+        let col_spans: Vec<(u32, u32, f32)> = sheet
+            .cols
+            .spans()
+            .iter()
+            .filter(|sp| {
+                sp.start <= sp.end
+                    && sp.end < MAX_COLS
+                    && sp.size.is_finite()
+                    && (0.0..=MAX_AXIS_SIZE).contains(&sp.size)
+            })
+            .map(|sp| (sp.start, sp.end, sp.size))
+            .collect();
+
+        let row_spans: Vec<(u32, u32, f32)> = sheet
+            .rows
+            .spans()
+            .iter()
+            .filter(|sp| {
+                sp.start <= sp.end
+                    && sp.end < MAX_ROWS
+                    && sp.size.is_finite()
+                    && (0.0..=MAX_AXIS_SIZE).contains(&sp.size)
+            })
+            .map(|sp| (sp.start, sp.end, sp.size))
+            .collect();
+
+        let merges: Vec<MergeRect> = sheet
+            .merges
+            .to_vec()
+            .into_iter()
+            .filter(valid_rect)
+            .collect();
+        let filter = sheet
+            .filter
+            .as_ref()
+            .map(OverlayFilter::capture)
+            .filter(OverlayFilter::valid);
+
+        Self {
+            index,
+            name: sheet.name.clone(),
+            cells,
+            col_spans,
+            row_spans,
+            merges,
+            filter,
+            freeze: sheet.freeze.filter(|&(r, c)| valid_point(r, c)),
+            show_gridlines: sheet.show_gridlines,
+            show_headings: sheet.show_headings,
+            tab_color: sheet.tab_color,
+            hidden: sheet.hidden,
+        }
+    }
+
+    pub fn to_sheet(&self, palette_ids: &[u16]) -> Sheet {
+        let mut sh = Sheet::new(self.name.clone());
+        for c in &self.cells {
+            if c.value.formula.is_some() || !matches!(c.value.value, ValueWire::Empty) {
+                sh.set(c.row, c.col, c.value.to_cell());
+            }
+            if let Some(idx) = c.style_idx
+                && let Some(&sid) = palette_ids.get(idx as usize)
+                && sid != 0
+            {
+                sh.set_style(c.row, c.col, sid);
+            }
+        }
+        if !self.col_spans.is_empty() {
+            sh.cols = crate::layout::Axis::from_default_and_spans(
+                sh.cols.default_size(),
+                self.col_spans.clone(),
+            );
+            sh.layout_dirty = true;
+        }
+        if !self.row_spans.is_empty() {
+            sh.rows = crate::layout::Axis::from_default_and_spans(
+                sh.rows.default_size(),
+                self.row_spans.clone(),
+            );
+            sh.layout_dirty = true;
+        }
+        if !self.merges.is_empty() {
+            sh.merges = self.merges.clone().into();
+            sh.merges_dirty = true;
+        }
+        if let Some(ref flt) = self.filter {
+            sh.filter = Some(flt.to_filter());
+            sh.filter_dirty = true;
+        }
+        if self.freeze.is_some() {
+            sh.freeze = self.freeze;
+            sh.freeze_dirty = true;
+        }
+        if sh.show_gridlines != self.show_gridlines || sh.show_headings != self.show_headings {
+            sh.show_gridlines = self.show_gridlines;
+            sh.show_headings = self.show_headings;
+            sh.view_dirty = true;
+        }
+        if self.tab_color.is_some() {
+            sh.tab_color = self.tab_color;
+            sh.tab_color_dirty = true;
+        }
+        if self.hidden {
+            sh.hidden = true;
+            sh.hidden_dirty = true;
+        }
+        sh.edited = true;
+        sh.bump_display_style_revision();
+        sh
+    }
+
+    pub fn item_count(&self) -> usize {
+        1usize
+            .saturating_add(self.cells.len())
+            .saturating_add(self.col_spans.len())
+            .saturating_add(self.row_spans.len())
+            .saturating_add(self.merges.len())
+            .saturating_add(self.filter.as_ref().map_or(0, OverlayFilter::item_count))
+    }
+
+    pub fn valid(&self, palette_len: usize) -> bool {
+        let valid_spans = |spans: &[(u32, u32, f32)], limit: u32| {
+            let mut prev_hi: Option<u32> = None;
+            for &(lo, hi, sz) in spans {
+                if lo > hi
+                    || hi >= limit
+                    || !sz.is_finite()
+                    || !(0.0..=MAX_AXIS_SIZE).contains(&sz)
+                {
+                    return false;
+                }
+                if let Some(p) = prev_hi
+                    && lo <= p
+                {
+                    return false;
+                }
+                prev_hi = Some(hi);
+            }
+            true
+        };
+        self.index < MAX_SHEET_INDEX
+            && valid_sheet_label(&self.name)
+            && self.cells.iter().all(|c| {
+                valid_point(c.row, c.col)
+                    && valid_shift_value(&c.value)
+                    && c.style_idx.is_none_or(|i| (i as usize) < palette_len)
+            })
+            && valid_spans(&self.col_spans, MAX_COLS)
+            && valid_spans(&self.row_spans, MAX_ROWS)
+            && self.merges.len() <= MAX_PIVOT_LABEL_MERGES
+            && self.merges.iter().all(valid_rect)
+            && self.filter.as_ref().is_none_or(OverlayFilter::valid)
+            && self.freeze.is_none_or(|(r, c)| valid_point(r, c))
+    }
+}
+
+/// Target cell value + palette style update on an existing sheet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PivotCellPatch {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    pub value: ShiftValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_idx: Option<u16>,
+}
+
+/// Oversize fallback directive: clears `old_rect` on `old_sheet`, and when
+/// `pivot_id` is `Some(id)`, deterministically recomputes & writes that pivot
+/// directly from synced source cells on every peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivotRecomputeTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_id: Option<u64>,
+    pub old_sheet: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_rect: Option<Rect>,
+}
+
+/// Authoritative collaborative pivot operation patch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PivotSyncPatch {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Sheet indices removed by this operation (stored strictly ascending, applied descending).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_sheets: Vec<usize>,
+    /// Newly inserted sheets (stored strictly ascending by `index`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inserted_sheets: Vec<PortableNewSheet>,
+    /// Deduplicated style palette referenced by `cells` and `inserted_sheets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_palette: Vec<(CellStyle, StyleExtras)>,
+    /// Rendered cell updates on existing sheets (omitted when handled by `recompute_targets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<PivotCellPatch>,
+    /// Column width updates `(sheet, col, width_opt)` (`None` restores sheet default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_widths: Vec<(usize, u32, Option<f32>)>,
+    /// Linked PivotChart updates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_charts: Vec<PortableChartLinkPatch>,
+    /// Optional move-pivot relocation updates (defined names, chart formulas, annotations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relocation: Option<PortablePivotRelocation>,
+    /// Full authoritative post-action pivot model list (`wb.pivots`).
+    #[serde(default)]
+    pub pivots: Vec<PortablePivotModel>,
+    /// Full authoritative post-action `wb.pivots_removed_parts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pivots_removed_parts: Vec<String>,
+    /// Optional authoritative post-action `wb.pivot_calc_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_calc_fields: Option<Vec<(usize, String, String)>>,
+    /// Oversize fallback recomputation/clear targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recompute_targets: Vec<PivotRecomputeTarget>,
+}
+
+/// Summary returned by [`PivotSyncPatch::apply_to_workbook`] so callers (`net.rs` /
+/// `main.rs`) can keep `Peer`, `BaselineBook`, `LockTable`, and render caches in lockstep.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PivotSyncApplyResult {
+    /// All `(sheet, row, col)` coordinates written or cleared (including inserted sheets & recompute fallback).
+    pub touched_cells: Vec<(usize, u32, u32)>,
+    /// Sheet indices removed (in ascending order; apply to `Peer`/`LockTable` in descending order!).
+    pub removed_sheets: Vec<usize>,
+    /// Sheet indices inserted (in ascending order; apply to `Peer`/`LockTable` in ascending order!).
+    pub inserted_sheets: Vec<usize>,
+    /// Whether `wb.names` changed (requiring formula dependency invalidation & recalc).
+    pub names_changed: bool,
+    /// Whether sheet count/indices changed (bumping structural revision & coord epoch).
+    pub sheets_changed: bool,
+}
+
+struct PaletteBuilder<'a> {
+    wb: &'a Workbook,
+    palette: Vec<(CellStyle, StyleExtras)>,
+    map: HashMap<u16, u16>,
+}
+
+impl<'a> PaletteBuilder<'a> {
+    fn new(wb: &'a Workbook) -> Self {
+        Self {
+            wb,
+            palette: Vec::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, style_id: u16) -> u16 {
+        if let Some(&idx) = self.map.get(&style_id) {
+            return idx;
+        }
+        let idx = self.palette.len() as u16;
+        self.palette.push((
+            self.wb.styles.get(style_id).clone(),
+            StyleExtras::read(self.wb, style_id),
+        ));
+        self.map.insert(style_id, idx);
+        idx
+    }
+}
+
+impl PivotSyncPatch {
+    /// Number of cell payloads directly embedded in this patch (for `first_ts` range bounds).
+    pub fn cell_op_count(&self) -> usize {
+        self.cells.len().saturating_add(
+            self.inserted_sheets
+                .iter()
+                .map(|s| s.cells.len())
+                .fold(0usize, usize::saturating_add),
+        )
+    }
+
+    /// Whether this patch inserts or removes any worksheet.
+    pub fn changes_sheets(&self) -> bool {
+        !self.removed_sheets.is_empty() || !self.inserted_sheets.is_empty()
+    }
+
+    /// Build a [`PivotSyncPatch`] representing a newly inserted detail/drill-down sheet
+    /// (with no pivot model change, just preserving current `wb.pivots`).
+    pub fn for_inserted_sheet(label: impl Into<String>, index: usize, wb_after: &Workbook) -> Option<Self> {
+        let sheet = wb_after.sheets.get(index)?;
+        let mut pb = PaletteBuilder::new(wb_after);
+        let portable = PortableNewSheet::capture(index, sheet, |sid| pb.intern(sid));
+        let pivots = wb_after
+            .pivots
+            .iter()
+            .map(|p| PortablePivotModel::from_model(p, wb_after))
+            .collect();
+        Some(Self {
+            label: label.into(),
+            removed_sheets: Vec::new(),
+            inserted_sheets: vec![portable],
+            style_palette: pb.palette,
+            cells: Vec::new(),
+            col_widths: Vec::new(),
+            linked_charts: Vec::new(),
+            relocation: None,
+            pivots,
+            pivots_removed_parts: wb_after.pivots_removed_parts.clone(),
+            pivot_calc_fields: Some(wb_after.pivot_calc_fields.clone()),
+            recompute_targets: Vec::new(),
+        })
+    }
+
+    /// Build a [`PivotSyncPatch`] from a [`PivotUndoEdit`] and the post-action workbook
+    /// `wb_after` (`forward = true` for initial action / Redo; `forward = false` for Undo).
+    ///
+    /// Automatically switches pivot-backed outputs exceeding [`MAX_PIVOT_SYNC_CELLS`]
+    /// to [`PivotRecomputeTarget`] deterministic recomputation so arbitrarily large
+    /// pivot tables never exceed the wire frame limit.
+    pub fn from_undo_edit(
+        label: impl Into<String>,
+        edit: &PivotUndoEdit,
+        wb_after: &Workbook,
+        forward: bool,
+    ) -> Self {
+        let mut pb = PaletteBuilder::new(wb_after);
+        let mut removed_sheets = Vec::new();
+        let mut inserted_sheets = Vec::new();
+        if forward {
+            for (idx, fallback_sh) in &edit.inserted_sheets {
+                let sh = wb_after.sheets.get(*idx).unwrap_or(fallback_sh);
+                inserted_sheets.push(PortableNewSheet::capture(*idx, sh, |sid| pb.intern(sid)));
+            }
+            inserted_sheets.sort_by_key(|s| s.index);
+        } else {
+            for (idx, _) in &edit.inserted_sheets {
+                removed_sheets.push(*idx);
+            }
+            removed_sheets.sort_unstable();
+            removed_sheets.dedup();
+        }
+
+        // Deduplicate cell deltas in exact replay order (forward for redo, reverse for undo).
+        let mut dedup_cells: BTreeMap<(usize, u32, u32), (ShiftValue, Option<u16>)> =
+            BTreeMap::new();
+        let mut record_delta = |d: &crate::undo::CellDelta| {
+            let (cell, style_id) = if forward {
+                (&d.after, d.after_style)
+            } else {
+                (&d.before, d.before_style)
+            };
+            let style_idx = (style_id != 0).then(|| pb.intern(style_id));
+            dedup_cells.insert((d.sheet, d.row, d.col), (shift_value_from_cell(cell), style_idx));
+        };
+        if forward {
+            edit.deltas.iter().for_each(&mut record_delta);
+        } else {
+            edit.deltas.iter().rev().for_each(&mut record_delta);
+        }
+        let cells: Vec<PivotCellPatch> = dedup_cells
+            .into_iter()
+            .map(|((sheet, row, col), (value, style_idx))| PivotCellPatch {
+                sheet,
+                row,
+                col,
+                value,
+                style_idx,
+            })
+            .collect();
+
+        let col_widths = if edit.inserted_sheets.is_empty() {
+            edit.col_widths
+                .iter()
+                .map(|&(c, before, after)| (edit.target_sheet, c, if forward { after } else { before }))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut linked_charts = Vec::new();
+        for ch in &edit.linked_charts {
+            if let Some((si, sh)) = wb_after
+                .sheets
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.identity == ch.sheet_id)
+                && let Some((ci, chart)) = sh
+                    .charts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.uid.raw() == ch.chart_id)
+            {
+                let (range, series, link) = if forward { &ch.after } else { &ch.before };
+                linked_charts.push(PortableChartLinkPatch {
+                    sheet: si,
+                    chart_part: chart.part.clone(),
+                    chart_index: ci,
+                    source_range: range.clone(),
+                    pivot_source: link.clone(),
+                    series: series.iter().map(PortableChartSeries::from_series).collect(),
+                });
+            }
+        }
+
+        let relocation = edit.relocation.as_ref().and_then(|moved| {
+            let mut rel = PortablePivotRelocation::default();
+            for (name, scope, before, after) in moved.references.name_edits() {
+                let target = if forward { after } else { before };
+                rel.names.push((name.clone(), *scope, target.clone()));
+            }
+            for (sheet_id, chart_id, field, before, after) in moved.references.chart_edits() {
+                if let Some((si, sh)) = wb_after
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.identity == *sheet_id)
+                    && let Some((ci, chart)) = sh
+                        .charts
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.uid.raw() == *chart_id)
+                {
+                    let target = if forward { after } else { before };
+                    rel.chart_formulas
+                        .push((si, chart.part.clone(), ci, *field, target.clone()));
+                }
+            }
+            for &(si, (r, c), ref before, ref after) in &moved.annotations.notes {
+                rel.notes
+                    .push((si, r, c, if forward { after.clone() } else { before.clone() }));
+            }
+            for &(si, (r, c), ref before, ref after) in &moved.annotations.threads {
+                rel.threads
+                    .push((si, r, c, if forward { after.clone() } else { before.clone() }));
+            }
+            for &(si, (r, c), ref before, ref after) in &moved.annotations.links {
+                rel.links
+                    .push((si, r, c, if forward { after.clone() } else { before.clone() }));
+            }
+            for &(si, (r, c), ref before, ref after) in &moved.annotations.rich {
+                rel.rich
+                    .push((si, r, c, if forward { after.clone() } else { before.clone() }));
+            }
+            (!rel.is_empty()).then_some(rel)
+        });
+
+        let pivots: Vec<PortablePivotModel> = wb_after
+            .pivots
+            .iter()
+            .map(|p| PortablePivotModel::from_model(p, wb_after))
+            .collect();
+
+        let mut patch = Self {
+            label: label.into(),
+            removed_sheets,
+            inserted_sheets,
+            style_palette: pb.palette,
+            cells,
+            col_widths,
+            linked_charts,
+            relocation,
+            pivots,
+            pivots_removed_parts: wb_after.pivots_removed_parts.clone(),
+            pivot_calc_fields: Some(wb_after.pivot_calc_fields.clone()),
+            recompute_targets: Vec::new(),
+        };
+
+        // Oversize fallback: replace large pivot cell payloads with deterministic recompute targets.
+        let total_cells = patch.cell_op_count();
+        let too_large = total_cells > MAX_PIVOT_SYNC_CELLS
+            || (total_cells > 4_096
+                && serde_json::to_vec(&patch).is_ok_and(|b| b.len() > MAX_PIVOT_SYNC_PAYLOAD_BYTES));
+        if too_large {
+            let old_reports = if forward {
+                &edit.pivots_before
+            } else {
+                &edit.pivots_after
+            };
+            let new_reports = &wb_after.pivots;
+            let mut targets = Vec::new();
+            let mut covered_sheets: HashSet<usize> = HashSet::new();
+            // New or modified pivots -> clear old rect (if any) and recompute.
+            for np in new_reports {
+                let prev = old_reports.iter().find(|op| op.id == np.id);
+                let changed = prev.is_none_or(|op| {
+                    op.target_sheet != np.target_sheet
+                        || op.anchor != np.anchor
+                        || op.rect != np.rect
+                        || op.spec != np.spec
+                        || op.options != np.options
+                });
+                if changed || patch.cells.iter().any(|c| c.sheet == np.target_sheet) {
+                    covered_sheets.insert(np.target_sheet);
+                    if let Some(op) = prev {
+                        covered_sheets.insert(op.target_sheet);
+                    }
+                    targets.push(PivotRecomputeTarget {
+                        pivot_id: Some(np.id),
+                        old_sheet: prev.map_or(np.target_sheet, |op| op.target_sheet),
+                        old_rect: prev.map(|op| op.rect),
+                    });
+                }
+            }
+            // Deleted pivots -> clear old rect without recomputing.
+            for op in old_reports {
+                if !new_reports.iter().any(|np| np.id == op.id)
+                    && !patch.removed_sheets.contains(&op.target_sheet)
+                {
+                    covered_sheets.insert(op.target_sheet);
+                    targets.push(PivotRecomputeTarget {
+                        pivot_id: None,
+                        old_sheet: op.target_sheet,
+                        old_rect: Some(op.rect),
+                    });
+                }
+            }
+            if !targets.is_empty() {
+                patch.cells.clear();
+                for ins in &mut patch.inserted_sheets {
+                    if covered_sheets.contains(&ins.index) {
+                        ins.cells.clear();
+                    }
+                }
+                if patch.cells.is_empty()
+                    && patch.inserted_sheets.iter().all(|s| s.cells.is_empty())
+                {
+                    patch.style_palette.clear();
+                }
+                patch.recompute_targets = targets;
+            }
+        }
+        patch
+    }
+
+    pub fn wire_valid(&self) -> bool {
+        if self.label.len() > MAX_SHORT_TEXT
+            || self.removed_sheets.len() > MAX_PIVOT_NEW_SHEETS
+            || self.inserted_sheets.len() > MAX_PIVOT_NEW_SHEETS
+            || self.style_palette.len() > u16::MAX as usize
+            || self.pivots.len() > MAX_PIVOT_MODELS_PER_BOOK
+            || self.pivots_removed_parts.len() > MAX_PIVOT_MODELS_PER_BOOK
+            || self.recompute_targets.len() > MAX_PIVOT_MODELS_PER_BOOK
+            || self.linked_charts.len() > 256
+        {
+            return false;
+        }
+        // Removed sheet indices must be strictly ascending and in bounds.
+        if self.removed_sheets.iter().any(|&s| s >= MAX_SHEET_INDEX)
+            || self.removed_sheets.windows(2).any(|w| w[0] >= w[1])
+        {
+            return false;
+        }
+        // Inserted sheets must have strictly ascending indices and unique valid names.
+        if self
+            .inserted_sheets
+            .windows(2)
+            .any(|w| w[0].index >= w[1].index)
+        {
+            return false;
+        }
+        let mut ins_names = HashSet::with_capacity(self.inserted_sheets.len());
+        for ins in &self.inserted_sheets {
+            if !ins.valid(self.style_palette.len())
+                || !ins_names.insert(ins.name.to_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+        let mut total_items = self
+            .cells
+            .len()
+            .saturating_add(self.col_widths.len())
+            .saturating_add(self.linked_charts.len())
+            .saturating_add(self.recompute_targets.len())
+            .saturating_add(
+                self.relocation
+                    .as_ref()
+                    .map_or(0, PortablePivotRelocation::item_count),
+            );
+        for ins in &self.inserted_sheets {
+            total_items = total_items.saturating_add(ins.item_count());
+        }
+        for p in &self.pivots {
+            total_items = total_items.saturating_add(p.item_count());
+        }
+        if total_items > MAX_BATCH_ITEMS {
+            return false;
+        }
+        self.cells.iter().all(|c| {
+            c.sheet < MAX_SHEET_INDEX
+                && valid_point(c.row, c.col)
+                && valid_shift_value(&c.value)
+                && c.style_idx
+                    .is_none_or(|i| (i as usize) < self.style_palette.len())
+        }) && self.col_widths.iter().all(|&(s, c, w)| {
+            s < MAX_SHEET_INDEX
+                && c < MAX_COLS
+                && w.is_none_or(|v| v.is_finite() && (0.0..=MAX_AXIS_SIZE).contains(&v))
+        }) && self.linked_charts.iter().all(PortableChartLinkPatch::valid)
+            && self
+                .relocation
+                .as_ref()
+                .is_none_or(PortablePivotRelocation::valid)
+            && self.pivots.iter().all(|p| p.valid(MAX_SHEET_INDEX))
+            && self
+                .pivots_removed_parts
+                .iter()
+                .all(|p| p.len() <= MAX_SHORT_TEXT)
+            && self.pivot_calc_fields.as_ref().is_none_or(|cfs| {
+                cfs.len() <= 10_000
+                    && cfs.iter().all(|(si, n, f)| {
+                        *si < MAX_SHEET_INDEX
+                            && n.len() <= MAX_SHORT_TEXT
+                            && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+                    })
+            })
+            && self.recompute_targets.iter().all(|t| {
+                t.old_sheet < MAX_SHEET_INDEX && t.old_rect.as_ref().is_none_or(valid_rect)
+            })
+    }
+
+    /// Atomically validate sheet preconditions and apply this patch to `wb`.
+    ///
+    /// Returns `Err` without mutating `wb` if the patch is malformed or if its
+    /// sheet removals/insertions do not match the workbook's current sheet count/names.
+    pub fn apply_to_workbook(&self, wb: &mut Workbook) -> Result<PivotSyncApplyResult, &'static str> {
+        if !self.wire_valid() {
+            return Err("invalid pivot sync patch");
+        }
+        // 1. Validate all structural preconditions before mutating `wb`.
+        if self.removed_sheets.len() >= wb.sheets.len()
+            || self.removed_sheets.iter().any(|&idx| idx >= wb.sheets.len())
+        {
+            return Err("pivot sync sheet removal out of bounds");
+        }
+        let mut simulated_names: Vec<String> = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.removed_sheets.contains(i))
+            .map(|(_, s)| s.name.to_ascii_lowercase())
+            .collect();
+        for ins in &self.inserted_sheets {
+            if ins.index > simulated_names.len() {
+                return Err("pivot sync sheet insertion index out of bounds");
+            }
+            let lower = ins.name.to_ascii_lowercase();
+            if simulated_names.contains(&lower) {
+                return Err("pivot sync sheet insertion name collision");
+            }
+            simulated_names.insert(ins.index, lower);
+        }
+        let final_sheets = simulated_names.len();
+        if self.cells.iter().any(|c| c.sheet >= final_sheets)
+            || self.col_widths.iter().any(|&(s, _, _)| s >= final_sheets)
+            || self.linked_charts.iter().any(|c| c.sheet >= final_sheets)
+            || self.pivots.iter().any(|p| p.target_sheet >= final_sheets)
+            || self
+                .recompute_targets
+                .iter()
+                .any(|t| t.old_sheet >= final_sheets)
+        {
+            return Err("pivot sync sheet index out of bounds");
+        }
+
+        let mut result = PivotSyncApplyResult {
+            touched_cells: Vec::with_capacity(self.cell_op_count()),
+            removed_sheets: self.removed_sheets.clone(),
+            inserted_sheets: self.inserted_sheets.iter().map(|s| s.index).collect(),
+            names_changed: false,
+            sheets_changed: self.changes_sheets(),
+        };
+
+        // 2. Remove old label merges from pivots that are changing or being removed.
+        let old_pivots_snapshot: Vec<(u64, usize, (u32, u32), Vec<MergeRect>)> = wb
+            .pivots
+            .iter()
+            .map(|p| (p.id, p.target_sheet, p.anchor, p.last_meta.label_merges.clone()))
+            .collect();
+        for p in &wb.pivots {
+            if p.last_meta.label_merges.is_empty() {
+                continue;
+            }
+            let unchanged = self.pivots.iter().any(|q| {
+                q.id == p.id
+                    && q.target_sheet == p.target_sheet
+                    && q.anchor == p.anchor
+                    && q.label_merges == p.last_meta.label_merges
+            });
+            if !unchanged && let Some(sheet) = wb.sheets.get_mut(p.target_sheet) {
+                p.last_meta.remove_label_merges(sheet);
+            }
+        }
+
+        // 3. Remove sheets in descending order (mirrors `PivotUndoEdit::apply`).
+        for &idx in self.removed_sheets.iter().rev() {
+            wb.sheets.remove(idx);
+            for (_, local, _) in &mut wb.names {
+                if let Some(i) = local.as_mut() {
+                    if *i > idx {
+                        *i -= 1;
+                        wb.names_dirty = true;
+                        result.names_changed = true;
+                    }
+                }
+            }
+            for entry in &mut wb.pivot_calc_fields {
+                if entry.0 > idx {
+                    entry.0 -= 1;
+                }
+            }
+            // Shift pending-recalc sheet indices.
+            let old_pending = std::mem::take(&mut wb.calc_pending_sheets);
+            for s in old_pending {
+                if s < idx {
+                    wb.calc_pending_sheets.insert(s);
+                } else if s > idx {
+                    wb.calc_pending_sheets.insert(s - 1);
+                }
+            }
+            wb.bump_coord_epoch();
+        }
+
+        // 4. Intern shared style palette.
+        let palette_ids: Vec<u16> = self
+            .style_palette
+            .iter()
+            .map(|(style, extras)| {
+                wb.styles.intern_with_ext(
+                    style.clone(),
+                    extras.theme,
+                    extras.pattern.clone(),
+                    extras.quote,
+                )
+            })
+            .collect();
+
+        // 5. Insert new sheets in ascending index order.
+        for ins in &self.inserted_sheets {
+            let sh = ins.to_sheet(&palette_ids);
+            if !crate::sheet_ops::insert_sheet(wb, ins.index, sh) {
+                return Err("failed to insert pivot sheet");
+            }
+            for c in &ins.cells {
+                result.touched_cells.push((ins.index, c.row, c.col));
+            }
+        }
+
+        // 6. Apply cell & explicit style patches on existing sheets.
+        let mut styled_sheets: HashSet<usize> = HashSet::new();
+        for c in &self.cells {
+            if let Some(sh) = wb.sheets.get_mut(c.sheet) {
+                sh.set(c.row, c.col, c.value.to_cell());
+                let target_sid = c.style_idx.map(|idx| palette_ids[idx as usize]);
+                if sh.explicit_style_of(c.row, c.col) != target_sid {
+                    let key = CellRef::new(c.row, c.col);
+                    match target_sid {
+                        Some(sid) if sid != 0 => {
+                            sh.styles.insert(key, sid);
+                        }
+                        _ => {
+                            sh.styles.remove(&key);
+                        }
+                    }
+                    sh.style_edits.insert(key);
+                    sh.styles_dirty = true;
+                }
+                styled_sheets.insert(c.sheet);
+                result.touched_cells.push((c.sheet, c.row, c.col));
+            }
+        }
+        for si in styled_sheets {
+            if let Some(sh) = wb.sheets.get_mut(si) {
+                sh.bump_display_style_revision();
+            }
+        }
+
+        // 7. Apply column widths.
+        let mut width_sheets: HashSet<usize> = HashSet::new();
+        for &(si, col, width_opt) in &self.col_widths {
+            if let Some(sh) = wb.sheets.get_mut(si) {
+                let def = sh.cols.default_size();
+                sh.cols.set(col, width_opt.unwrap_or(def));
+                sh.layout_dirty = true;
+                width_sheets.insert(si);
+            }
+        }
+        for si in width_sheets {
+            if let Some(sh) = wb.sheets.get_mut(si) {
+                sh.bump_display_style_revision();
+            }
+        }
+
+        // 8. Apply linked PivotChart updates.
+        for patch in &self.linked_charts {
+            if let Some(sh) = wb.sheets.get_mut(patch.sheet) {
+                let target_idx = if !patch.chart_part.is_empty() {
+                    sh.charts
+                        .iter()
+                        .position(|c| c.part == patch.chart_part)
+                        .unwrap_or(patch.chart_index)
+                } else {
+                    patch.chart_index
+                };
+                if let Some(ch) = sh.charts.get_mut(target_idx) {
+                    ch.pivot_source.clone_from(&patch.pivot_source);
+                    ch.source_range.clone_from(&patch.source_range);
+                    ch.series = patch
+                        .series
+                        .iter()
+                        .map(PortableChartSeries::to_series)
+                        .collect();
+                    ch.content_dirty = true;
+                    sh.charts_dirty = true;
+                }
+            }
+        }
+
+        // 9. Apply relocation side effects (names, chart formulas, annotations).
+        if let Some(rel) = &self.relocation {
+            for (name, scope, formula) in &rel.names {
+                if let Some((_, _, text)) = wb
+                    .names
+                    .iter_mut()
+                    .find(|(n, s, _)| n == name && s == scope)
+                {
+                    if text != formula {
+                        text.clone_from(formula);
+                        wb.names_dirty = true;
+                        result.names_changed = true;
+                    }
+                }
+            }
+            for (si, part, ci, field, formula) in &rel.chart_formulas {
+                if let Some(sh) = wb.sheets.get_mut(*si) {
+                    let target_idx = if !part.is_empty() {
+                        sh.charts
+                            .iter()
+                            .position(|c| c.part == *part)
+                            .unwrap_or(*ci)
+                    } else {
+                        *ci
+                    };
+                    if let Some(ch) = sh.charts.get_mut(target_idx) {
+                        let _ = field.set(ch, formula);
+                        sh.charts_dirty = true;
+                    }
+                }
+            }
+            for (si, r, c, note) in &rel.notes {
+                if let Some(sh) = wb.sheets.get_mut(*si) {
+                    let k = CellRef::new(*r, *c);
+                    match note {
+                        Some(n) => {
+                            sh.notes.insert(k, n.clone());
+                        }
+                        None => {
+                            sh.notes.remove(&k);
+                        }
+                    }
+                    sh.notes_dirty = true;
+                    sh.bump_display_style_revision();
+                }
+            }
+            for (si, r, c, tc) in &rel.threads {
+                if let Some(sh) = wb.sheets.get_mut(*si) {
+                    let k = CellRef::new(*r, *c);
+                    match tc {
+                        Some(t) => {
+                            sh.threads.insert(k, t.clone());
+                        }
+                        None => {
+                            sh.threads.remove(&k);
+                        }
+                    }
+                    sh.threads_dirty = true;
+                    sh.bump_display_style_revision();
+                }
+            }
+            for (si, r, c, link) in &rel.links {
+                if let Some(sh) = wb.sheets.get_mut(*si) {
+                    match link {
+                        Some(l) => {
+                            sh.hyperlinks.insert((*r, *c), l.clone());
+                        }
+                        None => {
+                            sh.hyperlinks.remove(&(*r, *c));
+                        }
+                    }
+                    sh.hyperlinks_dirty = true;
+                    sh.bump_display_style_revision();
+                }
+            }
+            for (si, r, c, runs) in &rel.rich {
+                if let Some(sh) = wb.sheets.get_mut(*si) {
+                    match runs {
+                        Some(rs) if !rs.is_empty() => {
+                            sh.rich.insert((*r, *c), rs.clone());
+                        }
+                        _ => {
+                            sh.rich.remove(&(*r, *c));
+                        }
+                    }
+                    sh.rich_dirty = true;
+                    sh.bump_display_style_revision();
+                }
+            }
+        }
+
+        // 10. Install authoritative pivot models, removed parts, and calc fields.
+        wb.pivots = self.pivots.iter().map(|p| p.to_model(wb)).collect();
+        wb.pivots_removed_parts.clone_from(&self.pivots_removed_parts);
+        if let Some(calc_fields) = &self.pivot_calc_fields {
+            wb.pivot_calc_fields.clone_from(calc_fields);
+        }
+
+        // 11. Install new label merges for newly added/changed pivots.
+        for p in &wb.pivots {
+            if p.last_meta.label_merges.is_empty() {
+                continue;
+            }
+            let existed_unchanged = old_pivots_snapshot.iter().any(|(id, ts, anc, merges)| {
+                *id == p.id
+                    && *ts == p.target_sheet
+                    && *anc == p.anchor
+                    && *merges == p.last_meta.label_merges
+            });
+            if !existed_unchanged && let Some(sheet) = wb.sheets.get_mut(p.target_sheet) {
+                sheet.merge_ranges(p.last_meta.label_merge_ranges());
+            }
+        }
+
+        // 12. Oversize fallback: clear old rects and deterministically recompute & render.
+        for target in &self.recompute_targets {
+            if let Some((r1, c1, r2, c2)) = target.old_rect
+                && let Some(sh) = wb.sheets.get_mut(target.old_sheet)
+            {
+                let old_merges = sh.merges.len();
+                sh.merges
+                    .retain(|&(mr1, mc1, mr2, mc2)| !(mr1 >= r1 && mc1 >= c1 && mr2 <= r2 && mc2 <= c2));
+                if sh.merges.len() != old_merges {
+                    sh.merges_dirty = true;
+                }
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        sh.remove(r, c);
+                        let key = CellRef::new(r, c);
+                        if sh.styles.remove(&key).is_some() {
+                            sh.style_edits.insert(key);
+                            sh.styles_dirty = true;
+                        }
+                        result.touched_cells.push((target.old_sheet, r, c));
+                    }
+                }
+                sh.bump_display_style_revision();
+            }
+            if let Some(pid) = target.pivot_id
+                && let Some(pos) = wb.pivots.iter().position(|p| p.id == pid)
+            {
+                let src_idx = wb.sheets.iter().position(|s| {
+                    wb.pivots[pos]
+                        .source_sheet_id
+                        .is_some_and(|id| s.identity == id)
+                        || s.name.eq_ignore_ascii_case(&wb.pivots[pos].source_sheet)
+                });
+                let dst_idx = wb.pivots[pos].target_sheet;
+                if let Some(si) = src_idx
+                    && dst_idx < wb.sheets.len()
+                {
+                    let model_clone = wb.pivots[pos].clone();
+                    let computed =
+                        compute_table_with_styles(&wb.sheets[si], &wb.styles, &model_clone);
+                    let src_rev = wb.sheets[si].cell_revision();
+                    let new_rect = write_table_styled(
+                        &mut wb.sheets[dst_idx],
+                        &mut wb.styles,
+                        model_clone.anchor,
+                        &computed,
+                        &model_clone,
+                    );
+                    wb.pivots[pos].rect = new_rect;
+                    wb.pivots[pos].last_meta = computed.meta;
+                    wb.pivots[pos].last_meta.rect = new_rect;
+                    wb.pivots[pos]
+                        .last_meta
+                        .record_written_styles(&wb.sheets[dst_idx]);
+                    wb.pivots[pos].last_source_rev = src_rev;
+                    wb.sheets[dst_idx].styles_dirty = true;
+                    wb.sheets[dst_idx].bump_display_style_revision();
+                    for r in new_rect.0..=new_rect.2 {
+                        for c in new_rect.1..=new_rect.3 {
+                            result.touched_cells.push((dst_idx, r, c));
+                        }
+                    }
+                }
+            }
+        }
+
+        wb.dirty = true;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::charts::{Chart, ChartKind, ChartUid, ErrorBar, ErrorBarDir, ErrorBarKind, Trendline, TrendlineKind};
+    use crate::model::Value;
+    use crate::pivot::Agg;
+    use crate::pivot_engine::{
+        FieldSortMode, PivotStyleKey, PivotStyleTheme, ReportLayout, SubtotalMode,
+        SubtotalPos, TopNFilter, TopNKind, ValuesAxis, next_pivot_id,
+    };
+    use crate::pivot_field_filter::PivotPredicate;
+    use crate::pivot_field_filter::date::{DateFilter, DateFilterKind};
+    use crate::pivot_multi::{AxisField, FilterField, PivotLayout, ShowAs, ValueField};
+    use crate::sort_filter::{CmpOp, Filter};
+    use crate::undo::{CellDelta, MoveReferences, NoteUndoEdit, PivotChartData, PivotMoveEdit};
+    use std::sync::Arc;
+
+    fn sample_source_workbook() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Sales".into();
+        let rows: &[(&str, &str, f64)] = &[
+            ("华东", "手机", 100.0),
+            ("华东", "电脑", 250.0),
+            ("华北", "手机", 180.0),
+            ("华北", "电脑", 90.0),
+        ];
+        wb.sheets[0].set(0, 0, Cell { value: Value::text("区域"), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::text("品类"), formula: None });
+        wb.sheets[0].set(0, 2, Cell { value: Value::text("金额"), formula: None });
+        for (i, &(r, p, v)) in rows.iter().enumerate() {
+            let row = (i + 1) as u32;
+            wb.sheets[0].set(row, 0, Cell { value: Value::text(r), formula: None });
+            wb.sheets[0].set(row, 1, Cell { value: Value::text(p), formula: None });
+            wb.sheets[0].set(row, 2, Cell { value: Value::Number(v), formula: None });
+        }
+        wb
+    }
+
+    fn build_rendered_pivot(wb: &mut Workbook, target_sheet: usize, anchor: (u32, u32)) -> PivotTableModel {
+        let src_id = wb.sheets[0].identity;
+        let spec = PivotSpec2 {
+            source: (0, 0, 4, 2),
+            rows: vec![AxisField::plain(0)],
+            cols: vec![AxisField::plain(1)],
+            values: vec![ValueField {
+                col: 2,
+                agg: Agg::Sum,
+                label: Some("销售总额".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "PivotTable1".into(),
+            "Sales".into(),
+            Some(src_id),
+            target_sheet,
+            anchor,
+            spec,
+        );
+        let computed = compute_table_with_styles(&wb.sheets[0], &wb.styles, &model);
+        let src_rev = wb.sheets[0].cell_revision();
+        let rect = write_table_styled(
+            &mut wb.sheets[target_sheet],
+            &mut wb.styles,
+            anchor,
+            &computed,
+            &model,
+        );
+        model.rect = rect;
+        model.last_meta = computed.meta;
+        model.last_meta.rect = rect;
+        model.last_meta.record_written_styles(&wb.sheets[target_sheet]);
+        model.last_source_rev = src_rev;
+        model
+    }
+
+    #[test]
+    fn pivot_types_serde_roundtrip_all_variants() {
+        let mut wb = sample_source_workbook();
+        let mut model = build_rendered_pivot(&mut wb, 0, (0, 5));
+        let mut manual = BTreeMap::new();
+        manual.insert("华东".into(), "东部区".into());
+        model.spec.rows[0].group = GroupBy::Manual(Arc::new(manual));
+        model.spec.cols.push(AxisField {
+            col: 2,
+            group: GroupBy::BoundedBucket {
+                start: 0.0,
+                end: 1000.0,
+                step: 100.0,
+                auto_start: false,
+                auto_end: true,
+            },
+        });
+        model.spec.filters.push(FilterField {
+            col: 0,
+            keep: vec!["华东".into()],
+        });
+        model.ensure_ext_synced();
+        model.options.report_layout = ReportLayout::Outline;
+        model.options.subtotal_pos = SubtotalPos::Top;
+        model.options.style_theme = PivotStyleTheme::Green;
+        model.options.values_axis = ValuesAxis::Row;
+        model.options.page_multiple.insert(0);
+        model.options.row_ext[0].sort = FieldSortMode::ValueDesc(0);
+        model.options.row_ext[0].subtotal_mode = SubtotalMode::Custom(vec![Agg::Sum, Agg::Avg]);
+        model.options.row_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 5, 0));
+        model.options.row_ext[0].label_filter = Some(PivotPredicate::new(CmpOp::Begins, "华"));
+        model.options.row_ext[0].date_filter = Some(DateFilter {
+            kind: DateFilterKind::Between,
+            first: Some(45000.0),
+            last: Some(45365.0),
+        });
+        model.options.calc_fields.push(("毛利".into(), "=金额*0.2".into()));
+        model.options.calc_items.push(("合计项".into(), "=华东+华北".into()));
+        model.options.solve_order.push(("合计项".into(), 1));
+        model.options.slicer_filters.insert(1, vec!["手机".into()]);
+        model.options.cell_style_overrides.insert(
+            PivotStyleKey::DataCell {
+                row_path: vec!["华东".into()],
+                col_path: vec!["手机".into()],
+                row_kind: 3,
+                val_idx: Some(0),
+                is_grand_col: false,
+                is_sub_col: false,
+            },
+            CellStyle {
+                bold: true,
+                fill: Some([255, 240, 200]),
+                ..CellStyle::default()
+            },
+        );
+        model.options.slicers.push(PivotSlicerSpec {
+            id: 77,
+            col: 0,
+            title: "区域切片器".into(),
+            display_sheet: Some(wb.sheets[0].identity),
+            ..PivotSlicerSpec::default()
+        });
+
+        let portable = PortablePivotModel::from_model(&model, &wb);
+        assert!(portable.valid(wb.sheets.len()));
+        assert_eq!(portable.options.slicers[0].display_sheet, None);
+        assert_eq!(portable.slicer_display_sheets, vec![Some("Sales".into())]);
+
+        let json = serde_json::to_string(&portable).expect("serialize PortablePivotModel");
+        let decoded: PortablePivotModel =
+            serde_json::from_str(&json).expect("deserialize PortablePivotModel");
+        assert_eq!(decoded, portable);
+    }
+
+    #[test]
+    fn portable_pivot_model_resolves_identities_bumps_id_and_rehydrates_meta() {
+        let mut host_wb = sample_source_workbook();
+        let mut model = build_rendered_pivot(&mut host_wb, 0, (0, 5));
+        model.id = 900_000;
+        model.options.slicers.push(PivotSlicerSpec {
+            id: 12,
+            col: 1,
+            title: "品类".into(),
+            display_sheet: Some(host_wb.sheets[0].identity),
+            ..PivotSlicerSpec::default()
+        });
+        host_wb.pivots.push(model.clone());
+
+        let portable = PortablePivotModel::from_model(&model, &host_wb);
+        let bytes = serde_json::to_vec(&portable).unwrap();
+        let wire: PortablePivotModel = serde_json::from_slice(&bytes).unwrap();
+
+        // Guest workbook has a distinct runtime `Sheet.identity`.
+        let mut guest_wb = sample_source_workbook();
+        assert_ne!(guest_wb.sheets[0].identity, host_wb.sheets[0].identity);
+        // Copy rendered target cells & styles so `record_written_styles` observes them.
+        for r in model.rect.0..=model.rect.2 {
+            for c in model.rect.1..=model.rect.3 {
+                if let Some(cell) = host_wb.sheets[0].get(r, c) {
+                    guest_wb.sheets[0].set(r, c, cell.into_owned());
+                }
+                let sid = host_wb.sheets[0].style_of(r, c);
+                if sid != 0 {
+                    let gsid = guest_wb.styles.intern(host_wb.styles.get(sid).clone());
+                    guest_wb.sheets[0].set_style(r, c, gsid);
+                }
+            }
+        }
+
+        let restored = wire.to_model(&guest_wb);
+        assert_eq!(restored.source_sheet_id, Some(guest_wb.sheets[0].identity));
+        assert_eq!(
+            restored.options.slicers[0].display_sheet,
+            Some(guest_wb.sheets[0].identity)
+        );
+        assert!(next_pivot_id() > 900_000, "bump_pivot_id_past must prevent ID collisions");
+        assert!(!restored.last_meta.filter_buttons.is_empty());
+        assert!(!restored.last_meta.row_kinds.is_empty());
+        assert!(!restored.last_meta.written_style_ids.is_empty());
+    }
+
+    #[test]
+    fn pivots_digest_is_deterministic_across_identities_and_set_orders() {
+        let mut wb1 = sample_source_workbook();
+        let mut p1 = build_rendered_pivot(&mut wb1, 0, (0, 5));
+        p1.id = 42;
+        p1.options.page_multiple.insert(2);
+        p1.options.page_multiple.insert(0);
+        p1.options.slicers.push(PivotSlicerSpec {
+            id: 1,
+            col: 0,
+            title: "S".into(),
+            display_sheet: Some(wb1.sheets[0].identity),
+            ..Default::default()
+        });
+        wb1.pivots.push(p1);
+        wb1.pivots_removed_parts = vec!["xl/pivotTables/pivotTable2.xml".into(), "xl/pivotTables/pivotTable1.xml".into()];
+        wb1.pivot_calc_fields = vec![(0, "B".into(), "=2".into()), (0, "A".into(), "=1".into())];
+
+        let mut wb2 = sample_source_workbook();
+        assert_ne!(wb1.sheets[0].identity, wb2.sheets[0].identity);
+        let mut p2 = build_rendered_pivot(&mut wb2, 0, (0, 5));
+        p2.id = 42;
+        p2.options.page_multiple.insert(0);
+        p2.options.page_multiple.insert(2);
+        p2.options.slicers.push(PivotSlicerSpec {
+            id: 1,
+            col: 0,
+            title: "S".into(),
+            display_sheet: Some(wb2.sheets[0].identity),
+            ..Default::default()
+        });
+        wb2.pivots.push(p2);
+        wb2.pivots_removed_parts = vec!["xl/pivotTables/pivotTable1.xml".into(), "xl/pivotTables/pivotTable2.xml".into()];
+        wb2.pivot_calc_fields = vec![(0, "A".into(), "=1".into()), (0, "B".into(), "=2".into())];
+
+        let d1 = pivots_digest(&wb1);
+        let d2 = pivots_digest(&wb2);
+        assert_eq!(d1, d2);
+
+        wb2.pivots[0].options.banded_rows = !wb2.pivots[0].options.banded_rows;
+        assert_ne!(d1, pivots_digest(&wb2));
+    }
+
+    #[test]
+    fn pivot_sync_patch_existing_sheet_create_and_undo_converge() {
+        let mut host = sample_source_workbook();
+        let mut guest = sample_source_workbook();
+
+        let before_sh = host.sheets[0].clone();
+        let model = build_rendered_pivot(&mut host, 0, (0, 5));
+        let rect = model.rect;
+        host.pivots.push(model.clone());
+
+        let mut deltas = Vec::new();
+        for r in rect.0..=rect.2 {
+            for c in rect.1..=rect.3 {
+                let before = before_sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+                let after = host.sheets[0].get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+                let bs = before_sh.style_of(r, c);
+                let as_ = host.sheets[0].style_of(r, c);
+                if !before.same_input(&after) || bs != as_ {
+                    deltas.push(CellDelta {
+                        dynamic: None,
+                        sheet: 0,
+                        row: r,
+                        col: c,
+                        before,
+                        after,
+                        before_style: bs,
+                        after_style: as_,
+                    });
+                }
+            }
+        }
+        let undo_edit = PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: Vec::new(),
+            deltas,
+            col_widths: vec![(5, None, Some(128.0))],
+            linked_charts: Vec::new(),
+            pivots_before: Vec::new(),
+            pivots_after: host.pivots.clone(),
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        host.sheets[0].cols.set(5, 128.0);
+
+        let patch = PivotSyncPatch::from_undo_edit("插入透视表", &undo_edit, &host, true);
+        assert!(patch.wire_valid());
+        let wire: PivotSyncPatch =
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        let res = wire.apply_to_workbook(&mut guest).expect("apply create patch");
+        assert!(!res.touched_cells.is_empty());
+        assert!(!res.sheets_changed);
+        assert_eq!(guest.pivots.len(), 1);
+        assert_eq!(pivots_digest(&host), pivots_digest(&guest));
+        assert!((guest.sheets[0].cols.size(5) - 128.0).abs() < 0.05);
+        for r in rect.0..=rect.2 {
+            for c in rect.1..=rect.3 {
+                assert_eq!(guest.sheets[0].value(r, c), host.sheets[0].value(r, c));
+            }
+        }
+
+        // Now undo on host and sync undo patch (`forward = false`) to guest.
+        let mut undo_copy = undo_edit.clone();
+        let _ = undo_copy.apply(&mut host, "撤销透视表", (0, 0, 0), false);
+        let undo_patch = PivotSyncPatch::from_undo_edit("撤销透视表", &undo_edit, &host, false);
+        assert!(undo_patch.wire_valid());
+        let undo_wire: PivotSyncPatch =
+            serde_json::from_slice(&serde_json::to_vec(&undo_patch).unwrap()).unwrap();
+        undo_wire.apply_to_workbook(&mut guest).expect("apply undo patch");
+        assert!(guest.pivots.is_empty());
+        assert_eq!(pivots_digest(&host), pivots_digest(&guest));
+        for r in rect.0..=rect.2 {
+            for c in rect.1..=rect.3 {
+                assert_eq!(guest.sheets[0].value(r, c), Value::Empty);
+            }
+        }
+    }
+
+    #[test]
+    fn pivot_sync_patch_new_sheet_insert_chart_nan_relocation_and_undo_remove() {
+        let mut host = sample_source_workbook();
+        host.names.push(("LocalName".into(), Some(0), "=Sales!$A$1:$C$5".into()));
+        let chart_uid = ChartUid::next();
+        host.sheets[0].charts.push(Chart {
+            uid: chart_uid,
+            kind: ChartKind::Column,
+            part: "xl/charts/chart1.xml".into(),
+            source_range: "Sales!$A$1:$C$5".into(),
+            pivot_source: String::new(),
+            series: vec![Series {
+                name: "旧系列".into(),
+                cats: vec!["A".into(), "B".into()],
+                vals: vec![1.0, f64::NAN],
+                val_ref: "Sales!$C$2:$C$3".into(),
+                trendlines: vec![Trendline {
+                    kind: TrendlineKind::Linear,
+                    name: "趋势".into(),
+                    ..Trendline::default()
+                }],
+                error_bars: Some(ErrorBar {
+                    kind: ErrorBarKind::Fixed(1.5),
+                    dir: ErrorBarDir::Both,
+                    color: None,
+                }),
+                ..Series::default()
+            }],
+            ..Chart::default()
+        });
+        let mut guest = sample_source_workbook();
+        guest.names.push(("LocalName".into(), Some(0), "=Sales!$A$1:$C$5".into()));
+        guest.sheets[0].charts.push(Chart {
+            uid: ChartUid::next(),
+            kind: ChartKind::Column,
+            part: "xl/charts/chart1.xml".into(),
+            source_range: "Sales!$A$1:$C$5".into(),
+            ..Chart::default()
+        });
+
+        // Insert new sheet at index 0 (shifting "Sales" to index 1).
+        let mut new_sh = Sheet::new("透视表1");
+        new_sh.filter = Some(Filter::new(0, 0, 3, 2));
+        new_sh.cols.set(0, 140.0);
+        assert!(crate::sheet_ops::insert_sheet(&mut host, 0, new_sh));
+        let src_id = host.sheets[1].identity;
+        let spec = PivotSpec2 {
+            source: (0, 0, 4, 2),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 2,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new("P_New".into(), "Sales".into(), Some(src_id), 0, (0, 0), spec);
+        let computed = compute_table_with_styles(&host.sheets[1], &host.styles, &model);
+        let rect = write_table_styled(&mut host.sheets[0], &mut host.styles, (0, 0), &computed, &model);
+        model.rect = rect;
+        model.last_meta = computed.meta;
+        model.last_meta.rect = rect;
+        model.last_meta.record_written_styles(&host.sheets[0]);
+        host.pivots.push(model);
+
+        let updated_series = vec![Series {
+            name: "销售总额".into(),
+            cats: vec!["华北".into(), "华东".into()],
+            vals: vec![270.0, f64::NAN],
+            ..Series::default()
+        }];
+        let before_series = host.sheets[1].charts[0].series.clone();
+        host.sheets[1].charts[0].source_range = "'透视表1'!$A$1:$B$4".into();
+        host.sheets[1].charts[0].pivot_source = "[Book]透视表1!P_New".into();
+        host.sheets[1].charts[0].series = updated_series.clone();
+
+        let mut note_edit = NoteUndoEdit::default();
+        note_edit.notes.push((
+            1,
+            (0, 0),
+            None,
+            Some(Note { r: 0, c: 0, author: "Alice".into(), text: "moved".into() }),
+        ));
+        let mut refs = MoveReferences::plan(&host, |s, _| s.replace("$A$1:$C$5", "$A$1:$C$6"));
+        refs.replay(&mut host, true);
+
+        let edit = PivotUndoEdit {
+            relocation: Some(Box::new(PivotMoveEdit {
+                references: refs,
+                annotations: note_edit,
+            })),
+            target_sheet: 0,
+            inserted_sheets: vec![(0, host.sheets[0].clone())],
+            deltas: Vec::new(),
+            col_widths: Vec::new(),
+            linked_charts: vec![PivotChartData {
+                sheet_id: host.sheets[1].identity,
+                chart_id: chart_uid.raw(),
+                before: ("Sales!$A$1:$C$5".into(), before_series, String::new()),
+                after: ("'透视表1'!$A$1:$B$4".into(), updated_series, "[Book]透视表1!P_New".into()),
+            }],
+            pivots_before: Vec::new(),
+            pivots_after: host.pivots.clone(),
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+
+        let patch = PivotSyncPatch::from_undo_edit("新建透视工作表", &edit, &host, true);
+        assert!(patch.wire_valid());
+        let wire: PivotSyncPatch =
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        let res = wire.apply_to_workbook(&mut guest).expect("apply new-sheet patch");
+        assert!(res.sheets_changed);
+        assert_eq!(res.inserted_sheets, vec![0]);
+        assert!(res.names_changed);
+        assert_eq!(guest.sheets.len(), 2);
+        assert_eq!(guest.sheets[0].name, "透视表1");
+        assert_eq!(guest.sheets[1].name, "Sales");
+        assert_eq!(guest.names[0].1, Some(1));
+        assert_eq!(guest.names[0].2, "=Sales!$A$1:$C$6");
+        assert!(guest.sheets[0].filter.is_some());
+        assert!((guest.sheets[0].cols.size(0) - 140.0).abs() < 0.05);
+        assert_eq!(guest.sheets[1].charts[0].pivot_source, "[Book]透视表1!P_New");
+        assert!(guest.sheets[1].charts[0].series[0].vals[1].is_nan());
+        assert_eq!(
+            guest.sheets[1].notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
+            Some("moved")
+        );
+        assert_eq!(pivots_digest(&host), pivots_digest(&guest));
+
+        // Undo removing inserted sheet 0.
+        let mut edit_undo = edit.clone();
+        let _ = edit_undo.apply(&mut host, "撤销新建透视工作表", (0, 0, 0), false);
+        let undo_patch = PivotSyncPatch::from_undo_edit("撤销新建透视工作表", &edit, &host, false);
+        assert_eq!(undo_patch.removed_sheets, vec![0]);
+        let undo_res = undo_patch.apply_to_workbook(&mut guest).expect("apply sheet removal undo");
+        assert!(undo_res.sheets_changed);
+        assert_eq!(undo_res.removed_sheets, vec![0]);
+        assert_eq!(guest.sheets.len(), 1);
+        assert_eq!(guest.sheets[0].name, "Sales");
+        assert_eq!(guest.names[0].1, Some(0));
+        assert!(guest.pivots.is_empty());
+    }
+
+    #[test]
+    fn pivot_sync_patch_oversize_recompute_and_clear_targets() {
+        let mut host = sample_source_workbook();
+        let mut guest = sample_source_workbook();
+        // Put stale values at destination so we confirm `old_rect` clear works.
+        guest.sheets[0].set(0, 6, Cell { value: Value::text("STALE"), formula: None });
+
+        let model = build_rendered_pivot(&mut host, 0, (0, 5));
+        host.pivots.push(model.clone());
+
+        // Construct an oversize-fallback patch (empty cells, recompute_targets populated).
+        let patch = PivotSyncPatch {
+            label: "大透视表刷新".into(),
+            pivots: vec![PortablePivotModel::from_model(&model, &host)],
+            recompute_targets: vec![PivotRecomputeTarget {
+                pivot_id: Some(model.id),
+                old_sheet: 0,
+                old_rect: Some((0, 5, 1, 7)),
+            }],
+            ..PivotSyncPatch::default()
+        };
+        assert!(patch.wire_valid());
+        let res = patch.apply_to_workbook(&mut guest).expect("apply recompute patch");
+        assert!(!res.touched_cells.is_empty());
+        assert_eq!(guest.pivots.len(), 1);
+        assert_eq!(guest.sheets[0].value(0, 5), host.sheets[0].value(0, 5));
+        assert_eq!(guest.pivots[0].rect, model.rect);
+
+        // Now test clear-only fallback (`pivot_id: None`) when deleting an oversize pivot.
+        let del_patch = PivotSyncPatch {
+            label: "删除大透视表".into(),
+            pivots: Vec::new(),
+            recompute_targets: vec![PivotRecomputeTarget {
+                pivot_id: None,
+                old_sheet: 0,
+                old_rect: Some(model.rect),
+            }],
+            ..PivotSyncPatch::default()
+        };
+        assert!(del_patch.wire_valid());
+        del_patch.apply_to_workbook(&mut guest).expect("apply clear-only patch");
+        assert!(guest.pivots.is_empty());
+        for r in model.rect.0..=model.rect.2 {
+            for c in model.rect.1..=model.rect.3 {
+                assert_eq!(guest.sheets[0].value(r, c), Value::Empty);
+            }
+        }
+    }
+
+    #[test]
+    fn pivot_sync_patch_rejects_hostile_and_mismatched_payloads() {
+        let mut wb = sample_source_workbook();
+        let model = build_rendered_pivot(&mut wb, 0, (0, 5));
+        let valid_p = PortablePivotModel::from_model(&model, &wb);
+
+        // NaN bucket width rejected.
+        let mut bad_nan = valid_p.clone();
+        bad_nan.spec.rows[0].group = GroupBy::Bucket(f64::NAN);
+        assert!(!bad_nan.valid(1));
+
+        // Zero bucket width rejected.
+        let mut bad_zero = valid_p.clone();
+        bad_zero.spec.rows[0].group = GroupBy::Bucket(0.0);
+        assert!(!bad_zero.valid(1));
+
+        // Non-ascending removed_sheets rejected.
+        let bad_rem = PivotSyncPatch {
+            removed_sheets: vec![2, 1],
+            ..PivotSyncPatch::default()
+        };
+        assert!(!bad_rem.wire_valid());
+
+        // Invalid sheet name rejected.
+        let bad_sheet = PivotSyncPatch {
+            inserted_sheets: vec![PortableNewSheet {
+                index: 1,
+                name: "Bad:Sheet?".into(),
+                cells: Vec::new(),
+                col_spans: Vec::new(),
+                row_spans: Vec::new(),
+                merges: Vec::new(),
+                filter: None,
+                freeze: None,
+                show_gridlines: true,
+                show_headings: true,
+                tab_color: None,
+                hidden: false,
+            }],
+            ..PivotSyncPatch::default()
+        };
+        assert!(!bad_sheet.wire_valid());
+
+        // Out-of-range style palette index rejected.
+        let bad_style = PivotSyncPatch {
+            cells: vec![PivotCellPatch {
+                sheet: 0,
+                row: 0,
+                col: 0,
+                value: ShiftValue { value: ValueWire::Number(1.0), formula: None },
+                style_idx: Some(9),
+            }],
+            ..PivotSyncPatch::default()
+        };
+        assert!(!bad_style.wire_valid());
+
+        // Attempting to remove the last remaining sheet fails cleanly without mutating wb.
+        let remove_last = PivotSyncPatch {
+            removed_sheets: vec![0],
+            ..PivotSyncPatch::default()
+        };
+        assert!(remove_last.wire_valid());
+        assert!(remove_last.apply_to_workbook(&mut wb).is_err());
+        assert_eq!(wb.sheets.len(), 1);
+    }
+}

@@ -4771,6 +4771,23 @@ impl UndoStack {
         )
     }
 
+    pub fn next_is_pivot(&self, redo: bool) -> bool {
+        matches!(
+            if redo { self.undone.last() } else { self.done.last() },
+            Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Pivot(_), .. }))
+        )
+    }
+
+    pub fn peek_pivot_undo(&self, redo: bool) -> Option<(&str, &PivotUndoEdit)> {
+        let entry = if redo { self.undone.last() } else { self.done.last() };
+        match entry? {
+            Entry::Tx(_, TxAction { label, delta: crate::tx::TxDelta::Pivot(edit), .. }) => {
+                Some((label.as_str(), edit))
+            }
+            _ => None,
+        }
+    }
+
     /// Room history advances only after the host commits a replay of this exact transaction.
     pub fn push_room_cell_shift(&mut self, transaction: u64, patch: std::sync::Arc<crate::cell_shift_patch::CellShiftPatch>, wb: &Workbook) {
         let tx_patch = std::sync::Arc::new(crate::tx::TxPatch::from_cell_shift((*patch).clone()));

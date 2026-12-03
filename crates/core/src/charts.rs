@@ -13,7 +13,7 @@ use quick_xml::Reader;
 use std::collections::HashMap;
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ChartKind {
     #[default]
     Column,
@@ -303,7 +303,7 @@ impl ChartThemeId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MarkerStyle {
     #[default]
     Auto,
@@ -349,7 +349,7 @@ impl MarkerStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum LineDash {
     #[default]
     Solid,
@@ -421,7 +421,7 @@ impl BlankPolicy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TrendlineKind {
     Linear,
     Polynomial(u8),
@@ -450,7 +450,7 @@ impl TrendlineKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Trendline {
     pub kind: TrendlineKind,
     pub name: String,
@@ -477,7 +477,7 @@ impl Default for Trendline {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ErrorBarKind {
     Fixed(f64),
     Percent(f64),
@@ -491,7 +491,7 @@ impl Default for ErrorBarKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ErrorBarDir {
     #[default]
     Both,
@@ -499,7 +499,7 @@ pub enum ErrorBarDir {
     Minus,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ErrorBar {
     pub kind: ErrorBarKind,
     pub dir: ErrorBarDir,
@@ -714,7 +714,7 @@ pub struct LabelOpts {
 
 /// Formula-bearing chart fields addressed by a clipboard move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ChartFormula {
+pub enum ChartFormula {
     Source,
     Name(usize),
     Categories(usize),

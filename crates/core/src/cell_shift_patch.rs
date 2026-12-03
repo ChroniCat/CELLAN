@@ -4,7 +4,7 @@ pub use conditional_paste::ConditionalPastePatch;
 mod merge_history;
 mod overlay;
 use merge_history::MergeHistory;
-pub use overlay::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay};
+pub use overlay::{CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, OverlayFilter};
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
@@ -26,23 +26,23 @@ use crate::{
 type Rect = (u32, u32, u32, u32);
 const MAX_ENTRIES: usize = 200_000;
 
-fn valid_point(r: u32, c: u32) -> bool {
+pub(crate) fn valid_point(r: u32, c: u32) -> bool {
     r < crate::sync::MAX_ROWS && c < crate::sync::MAX_COLS
 }
-fn valid_rect(r: &Rect) -> bool {
+pub(crate) fn valid_rect(r: &Rect) -> bool {
     r.0 <= r.2 && r.1 <= r.3 && valid_point(r.2, r.3)
 }
-fn valid_note(r: u32, c: u32, n: &Note) -> bool {
+pub(crate) fn valid_note(r: u32, c: u32, n: &Note) -> bool {
     (n.r, n.c) == (r, c)
         && n.text.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
         && n.author.len() <= crate::sync::MAX_SHORT_TEXT
 }
-fn valid_thread(r: u32, c: u32, t: &ThreadedComment) -> bool {
+pub(crate) fn valid_thread(r: u32, c: u32, t: &ThreadedComment) -> bool {
     (t.r, t.c) == (r, c)
         && t.entries.len() <= crate::sync::MAX_THREAD_ENTRIES
         && t.entries.iter().all(crate::sync::thread_entry_valid)
 }
-fn valid_link(r: u32, c: u32, l: &Hyperlink) -> bool {
+pub(crate) fn valid_link(r: u32, c: u32, l: &Hyperlink) -> bool {
     l.span.0 < crate::sync::MAX_ROWS - r && l.span.1 < crate::sync::MAX_COLS - c
 }
 fn valid_sparkline(sp: &crate::sparkline::Sparkline) -> bool {
@@ -97,14 +97,14 @@ impl ShiftValue {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-struct StyleExtras {
-    theme: crate::style_theme::XfTheme,
-    pattern: Option<crate::style_ext::FillPattern>,
-    quote: bool,
+pub struct StyleExtras {
+    pub theme: crate::style_theme::XfTheme,
+    pub pattern: Option<crate::style_ext::FillPattern>,
+    pub quote: bool,
 }
 
 impl StyleExtras {
-    fn read(wb: &Workbook, id: u16) -> Self {
+    pub fn read(wb: &Workbook, id: u16) -> Self {
         Self {
             theme: wb.styles.theme_of(id),
             pattern: wb.styles.pattern_of(id).cloned(),

@@ -662,6 +662,39 @@ impl LockTable {
         }
     }
 
+    /// 工作表插入后同步平移租约表中的表索引
+    pub fn shift_sheets_insert(&mut self, at: usize, count: usize) {
+        if count == 0 || self.map.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.map);
+        for ((sh, r, c), h) in old {
+            if sh >= at {
+                if let Some(nsh) = sh.checked_add(count).filter(|&s| s < MAX_SHEET_INDEX) {
+                    self.map.insert((nsh, r, c), h);
+                }
+            } else {
+                self.map.insert((sh, r, c), h);
+            }
+        }
+    }
+
+    /// 工作表删除后同步平移租约表中的表索引；被删工作表上的租约一并移除
+    pub fn shift_sheets_delete(&mut self, at: usize, count: usize) {
+        if count == 0 || self.map.is_empty() {
+            return;
+        }
+        let end = at.saturating_add(count);
+        let old = std::mem::take(&mut self.map);
+        for ((sh, r, c), h) in old {
+            if sh < at {
+                self.map.insert((sh, r, c), h);
+            } else if sh >= end {
+                self.map.insert((sh - count, r, c), h);
+            }
+        }
+    }
+
     /// 检查整行/整列块移动是否会触及置换带 `[lo, hi)` 内其他站点持有的活跃编辑租约
     pub fn conflicts_axis_permute(
         &self,
@@ -903,6 +936,9 @@ pub enum Msg {
         /// 客户端是否支持 255 Unicode 字符表格/保护区名称的快照校验（1.90 旧客户端为 false）
         #[serde(default)]
         overlay_unicode_labels: bool,
+        /// 客户端是否支持完整透视表实时同步协议（`PivotSync*` 与 `CellShiftOverlay::pivot_models`）
+        #[serde(default)]
+        pivot_sync: bool,
     },
     /// 本机显示名变更（不改变 site；宿主转发给其他参与者）
     Rename { site: u32, name: String },
@@ -950,6 +986,8 @@ pub enum Msg {
         reorder_tx: bool,
         #[serde(default)]
         table_image_sync: bool,
+        #[serde(default)]
+        pivot_sync: bool,
     },
     Snapshot { ops: Vec<Op> },
     /// 大文件分片下发（last=1 表示这是最后一片）
@@ -1179,6 +1217,32 @@ pub enum Msg {
         first_ts: u64,
         seq: u64,
         patch: Arc<crate::tx::RoomTxPatch>,
+    },
+    /// Authoritative pivot table operation request (guest -> host).
+    PivotSyncRequest {
+        site: u32,
+        id: u64,
+        revision: usize,
+        patch: Arc<crate::pivot_sync::PivotSyncPatch>,
+    },
+    /// Host-committed pivot table sync broadcast (host -> peers).
+    PivotSyncCommitted {
+        site: u32,
+        id: u64,
+        first_ts: u64,
+        seq: u64,
+        patch: Arc<crate::pivot_sync::PivotSyncPatch>,
+    },
+    /// Host rejection of a pivot sync request (e.g. stale revision).
+    PivotSyncRejected {
+        #[serde(default)]
+        id: u64,
+        reason: String,
+    },
+    /// Peer acknowledgement of a committed pivot sync sequence number.
+    PivotSyncAck {
+        site: u32,
+        seq: u64,
     },
 }
 
@@ -1480,6 +1544,19 @@ impl Msg {
                 *id > 0 && ts_ok(*seq) && first_ts.checked_add(patch.cell_op_count() as u64).is_some_and(ts_ok)
                     && patch.wire_valid()
             }
+            Msg::PivotSyncRequest { id, revision, patch, .. } => {
+                *id > 0 && *revision <= MAX_LOGICAL_TS as usize && patch.wire_valid()
+            }
+            Msg::PivotSyncCommitted { id, first_ts, seq, patch, .. } => {
+                *id > 0
+                    && ts_ok(*seq)
+                    && first_ts
+                        .checked_add(patch.cell_op_count() as u64)
+                        .is_some_and(ts_ok)
+                    && patch.wire_valid()
+            }
+            Msg::PivotSyncRejected { reason, .. } => reason.len() <= MAX_SHORT_TEXT,
+            Msg::PivotSyncAck { seq, .. } => ts_ok(*seq),
             Msg::LockReq { sheet, row, col, name, .. } | Msg::LockOk { sheet, row, col, name, .. } => {
                 cell_in_bounds(*sheet, *row, *col) && name.len() <= MAX_SHORT_TEXT
             }
@@ -2589,6 +2666,22 @@ impl BaselineBook {
             tx.rewrite_sheet_cell_formulas(sh, &target_name);
         }
     }
+
+    pub fn insert_sheets(&mut self, at: usize, count: usize) {
+        if count == 0 || at > self.sheets.len() {
+            return;
+        }
+        self.sheets
+            .splice(at..at, (0..count).map(|_| Sheet::new(String::new())));
+    }
+
+    pub fn remove_sheets(&mut self, at: usize, count: usize) {
+        if count == 0 || at >= self.sheets.len() {
+            return;
+        }
+        let end = at.saturating_add(count).min(self.sheets.len());
+        self.sheets.drain(at..end);
+    }
 }
 
 /// 一个副本的状态机（与网络无关，便于单元测试）
@@ -2969,6 +3062,84 @@ impl CellOps {
             }
         }
     }
+
+    pub fn insert_sheets(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let moved_overlay: Vec<_> = self
+            .overlay
+            .extract_if((at, 0, 0).., |_, _| true)
+            .filter_map(|((s, r, c), mut op)| {
+                let ns = s.checked_add(count).filter(|&i| i < MAX_SHEET_INDEX)?;
+                Arc::make_mut(&mut op).sheet = ns;
+                Some(((ns, r, c), op))
+            })
+            .collect();
+        self.overlay.extend(moved_overlay);
+
+        let moved_formulas: Vec<_> = self
+            .formula_keys
+            .extract_if((at, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| {
+                let ns = s.checked_add(count).filter(|&i| i < MAX_SHEET_INDEX)?;
+                Some((ns, r, c))
+            })
+            .collect();
+        self.formula_keys.extend(moved_formulas);
+
+        let moved_removed: Vec<_> = self
+            .removed_baseline
+            .extract_if((at, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| {
+                let ns = s.checked_add(count).filter(|&i| i < MAX_SHEET_INDEX)?;
+                Some((ns, r, c))
+            })
+            .collect();
+        self.removed_baseline.extend(moved_removed);
+
+        if let Some(base) = &mut self.baseline {
+            base.insert_sheets(at, count);
+        }
+    }
+
+    pub fn remove_sheets(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let end = at.saturating_add(count);
+        let moved_overlay: Vec<_> = self
+            .overlay
+            .extract_if((at, 0, 0).., |_, _| true)
+            .filter_map(|((s, r, c), mut op)| {
+                if s < end {
+                    return None;
+                }
+                let ns = s - count;
+                Arc::make_mut(&mut op).sheet = ns;
+                Some(((ns, r, c), op))
+            })
+            .collect();
+        self.overlay.extend(moved_overlay);
+
+        let moved_formulas: Vec<_> = self
+            .formula_keys
+            .extract_if((at, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .collect();
+        self.formula_keys.extend(moved_formulas);
+
+        let moved_removed: Vec<_> = self
+            .removed_baseline
+            .extract_if((at, 0, 0).., |_| true)
+            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .collect();
+        self.removed_baseline.extend(moved_removed);
+
+        if let Some(base) = &mut self.baseline {
+            base.remove_sheets(at, count);
+        }
+    }
 }
 
 impl std::ops::Index<&(usize, u32, u32)> for CellOps {
@@ -3186,6 +3357,16 @@ impl Peer {
         permute_cell_ops(&mut self.cells, sheet, axis, from, n, at);
         self.cells
             .rewrite_formulas_axis_permute(names, sheet, axis, from, n, at);
+    }
+
+    /// 工作表插入后同步平移副本状态中的所有表索引
+    pub fn insert_sheets(&mut self, at: usize, count: usize) {
+        self.cells.insert_sheets(at, count);
+    }
+
+    /// 工作表删除后同步平移副本状态中的所有表索引，并丢弃被删工作表的格状态
+    pub fn remove_sheets(&mut self, at: usize, count: usize) {
+        self.cells.remove_sheets(at, count);
     }
 
     pub fn snapshot(&self) -> Vec<Op> {
@@ -3693,5 +3874,123 @@ mod tests {
         assert_eq!(wb.sheets[0].merge_at(4, 0), Some((4, 0, 5, 1)));
         assert_eq!(wb.sheets[0].merge_at(7, 0), None);
         assert_eq!(wb.sheets[0].merge_at(1, 0), Some((1, 0, 2, 1)));
+    }
+
+    #[test]
+    fn pivot_sync_msgs_compact_roundtrip_limits_and_legacy_hello_welcome_defaults() {
+        let legacy_hello: Msg =
+            serde_json::from_str(r#"{"t":"Hello","site":1,"name":"a","doc":"d","proof":"p"}"#)
+                .unwrap();
+        assert!(matches!(legacy_hello, Msg::Hello { pivot_sync: false, .. }));
+        let legacy_welcome: Msg =
+            serde_json::from_str(r#"{"t":"Welcome","site":2,"doc":"d","peers":[]}"#).unwrap();
+        assert!(matches!(legacy_welcome, Msg::Welcome { pivot_sync: false, .. }));
+
+        let patch = Arc::new(crate::pivot_sync::PivotSyncPatch {
+            label: "刷新透视表".into(),
+            ..Default::default()
+        });
+        let req = Msg::PivotSyncRequest {
+            site: 2,
+            id: 11,
+            revision: 3,
+            patch: patch.clone(),
+        };
+        assert!(req.is_within_limits());
+        assert!(matches!(
+            decode_msg_compact(&encode_msg_compact(&req)),
+            Some(Msg::PivotSyncRequest { site: 2, id: 11, revision: 3, .. })
+        ));
+
+        let committed = Msg::PivotSyncCommitted {
+            site: 2,
+            id: 11,
+            first_ts: 100,
+            seq: 5,
+            patch: patch.clone(),
+        };
+        assert!(committed.is_within_limits());
+        assert!(matches!(
+            decode_msg_compact(&encode_msg_compact(&committed)),
+            Some(Msg::PivotSyncCommitted { site: 2, id: 11, first_ts: 100, seq: 5, .. })
+        ));
+
+        let rejected = Msg::PivotSyncRejected {
+            id: 11,
+            reason: "版本已变化".into(),
+        };
+        assert!(rejected.is_within_limits());
+        assert!(matches!(
+            decode_msg_compact(&encode_msg_compact(&rejected)),
+            Some(Msg::PivotSyncRejected { id: 11, ref reason }) if reason == "版本已变化"
+        ));
+
+        let ack = Msg::PivotSyncAck { site: 2, seq: 5 };
+        assert!(ack.is_within_limits());
+        assert!(matches!(
+            decode_msg_compact(&encode_msg_compact(&ack)),
+            Some(Msg::PivotSyncAck { site: 2, seq: 5 })
+        ));
+
+        // Hostile bounds checks.
+        assert!(!Msg::PivotSyncRequest { site: 2, id: 0, revision: 0, patch: patch.clone() }.is_within_limits());
+        assert!(!Msg::PivotSyncCommitted { site: 2, id: 1, first_ts: MAX_LOGICAL_TS + 1, seq: 1, patch }.is_within_limits());
+        assert!(!Msg::PivotSyncAck { site: 2, seq: MAX_LOGICAL_TS + 1 }.is_within_limits());
+        assert!(!Msg::PivotSyncRejected { id: 1, reason: "x".repeat(MAX_SHORT_TEXT + 1) }.is_within_limits());
+    }
+
+    #[test]
+    fn peer_baseline_and_lock_table_remap_sheets_on_insert_and_remove() {
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, cell_num(10.0));
+        let mut sh1 = Sheet::new("Sheet2");
+        sh1.set(1, 1, cell_num(20.0));
+        sh1.set(2, 2, cell_num(30.0));
+        wb.sheets.push(sh1);
+
+        let mut peer = Peer::new(1);
+        peer.seed_workbook(&wb);
+        // Live formula overlay on sheet 1 + remove a baseline cell on sheet 1.
+        let fcell = Cell { value: Value::Number(50.0), formula: Some("=B2+10".into()) };
+        peer.local_set(1, 3, 3, &fcell);
+        peer.cells.remove(&(1, 2, 2));
+
+        let mut locks = LockTable::default();
+        assert_eq!(locks.request(0, 0, 0, 1, "A", 100), LockOutcome::Granted);
+        assert_eq!(locks.request(1, 1, 1, 2, "B", 100), LockOutcome::Granted);
+
+        // Insert 2 sheets at index 1 -> old sheet 1 shifts to sheet 3.
+        peer.insert_sheets(1, 2);
+        locks.shift_sheets_insert(1, 2);
+
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(10.0));
+        assert!(peer.cells.get(&(1, 1, 1)).is_none());
+        assert!(peer.cells.get(&(2, 1, 1)).is_none());
+        assert_eq!(peer.cells.get(&(3, 1, 1)).unwrap().value, ValueWire::Number(20.0));
+        assert!(peer.cells.get(&(3, 2, 2)).is_none(), "removed_baseline must shift with sheet");
+        let moved_formula = peer.cells.get(&(3, 3, 3)).expect("overlay op must shift");
+        assert_eq!(moved_formula.sheet, 3, "op.sheet inside Arc<Op> must be updated");
+        assert_eq!(moved_formula.formula.as_deref(), Some("=B2+10"));
+        assert_eq!(locks.holder(0, 0, 0).map(|h| h.site), Some(1));
+        assert!(locks.holder(1, 1, 1).is_none());
+        assert_eq!(locks.holder(3, 1, 1).map(|h| h.site), Some(2));
+
+        // Add live cell and lock on inserted sheet 1, then remove sheets 1..3.
+        peer.local_set(1, 0, 0, &cell_num(99.0));
+        assert_eq!(locks.request(1, 0, 0, 3, "C", 100), LockOutcome::Granted);
+        peer.remove_sheets(1, 2);
+        locks.shift_sheets_delete(1, 2);
+
+        assert_eq!(peer.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(10.0));
+        assert!(peer.cells.get(&(1, 0, 0)).is_none(), "removed sheet ops must be dropped");
+        assert_eq!(peer.cells.get(&(1, 1, 1)).unwrap().value, ValueWire::Number(20.0));
+        assert!(peer.cells.get(&(1, 2, 2)).is_none());
+        let restored_formula = peer.cells.get(&(1, 3, 3)).expect("shifted back overlay op");
+        assert_eq!(restored_formula.sheet, 1);
+        assert!(peer.cells.get(&(3, 3, 3)).is_none());
+        assert_eq!(locks.holder(0, 0, 0).map(|h| h.site), Some(1));
+        assert!(locks.holder(1, 0, 0).is_none(), "removed sheet lock must be dropped");
+        assert_eq!(locks.holder(1, 1, 1).map(|h| h.site), Some(2));
+        assert!(locks.holder(3, 1, 1).is_none());
     }
 }
