@@ -47,6 +47,7 @@
 ### 性能验证
 
 - 优化公式、存储或文件读写时，用 `scripts/benchmark.ps1 -Mode Quick` 或对应的 `-Mode Standard -Filter <场景名>` 复测。涉及界面、协作与 AI 工具执行时，可用 `-Mode Standard -Filter app_` 验证应用层探针。
+- 验证真实窗口启动、编辑或滚动延迟时使用 `scripts/benchmark.ps1 -Mode Desktop`。该模式启动独立的 Glow 窗口，使用合成工作簿，记录框架输入至交换缓冲区后的下一帧入口。不要把该指标等同于物理屏幕呈现延迟。
 - 性能结论附上同机、同场景、同采样配置的前后数据及正确性检查结果。当前性能报告仅供复核，发版脚本沿用现有流程。不要用日常结果自动覆盖基线，也不要提交生成的工作簿、日志或整套运行历史。
 - 场景清单、测量边界与基线更新步骤见 [Benchmark 使用说明](benchmarks/README.md)。
 

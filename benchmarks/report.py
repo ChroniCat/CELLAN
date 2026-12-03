@@ -71,13 +71,18 @@ def _desktop_traces(result):
                         f'<svg viewBox="0 0 720 64" role="img" aria-label="120 次滚轮事件延迟">{"".join(bars)}</svg>'
                         f'<span>P95 <b>{r["wheel_p95_ms"]:.2f} ms</b><br>最大 {max(samples):.2f} ms</span></div>')
         stalls = [sum(r[f"wheel_over_{n}ms_count"] for r in runs) for n in (50, 100, 500)]
-        sections.append(f'<section><h3>{runs[0]["rows"] * 20 // 10000} 万格 · 连续滚动</h3>'
+        first_text = " / ".join(f'{r["text_samples_ms"][0]:.2f}' for r in runs)
+        max_text = max(max(r["text_samples_ms"]) for r in runs)
+        max_commit = max(max(r["commit_samples_ms"]) for r in runs)
+        sections.append(f'<section><h3>{runs[0]["rows"] * 20 // 10000} 万格 · 输入与滚动</h3>'
+                        f'<p>各轮首次输入 <b>{first_text} ms</b>。全部交互中，文字输入最长 '
+                        f'<b>{max_text:.2f} ms</b>，回车提交最长 <b>{max_commit:.2f} ms</b>。</p>'
                         f'<p>{120 * len(runs)} 次滚动中，超过 50 / 100 / 500 ms 的分别有 '
                         f'{stalls[0]} / {stalls[1]} / {stalls[2]} 次。纵轴上限 {limit:.1f} ms。</p>'
                         f'{"".join(rows)}</section>')
-    return """<aside><h2>真实窗口的滚动延迟</h2>
-<p>从框架接收滚轮事件计至交换缓冲区后的下一帧入口，包含调度等待，不测物理屏幕呈现。
-每根柱代表一次事件，红色表示超过 50 ms。悬停可查看单次读数。</p>""" + "".join(sections) + "</aside>"
+    return """<aside><h2>真实窗口的输入与滚动延迟</h2>
+<p>从框架接收输入计至交换缓冲区后的下一帧入口，包含调度等待，不测物理屏幕呈现。
+每根柱代表一次滚轮事件，红色表示超过 50 ms。悬停可查看单次读数。</p>""" + "".join(sections) + "</aside>"
 
 
 def render(result: dict) -> str:

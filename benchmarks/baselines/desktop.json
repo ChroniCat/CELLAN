@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "version": "1.98.0",
+  "commit": "bf73793e85d744f6e912c4079e09130efacef3a6",
+  "dirty": false,
+  "started": "2026-12-03T07:48:57+00:00",
+  "mode": "Desktop",
+  "environment": {
+    "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+    "logical_cpus": 24,
+    "os": "Windows-11-10.0.26200-SP0",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "profile": "bench",
+    "backend": "Glow · Windows",
+    "overrides": "4f53cda18c2baa0c",
+    "display": {
+      "adapter": "Microsoft Remote Display Adapter",
+      "width_px": 2560,
+      "height_px": 1440,
+      "refresh_hz": 32,
+      "dpi": 96
+    },
+    "window": {
+      "width_points": 1200.0,
+      "height_points": 760.0,
+      "pixels_per_point": 1.0,
+      "wheel_lines": 3,
+      "smooth_scroll": true
+    }
+  },
+  "warmups": 1,
+  "repeats": 3,
+  "values": {
+    "desktop_100k.first_swap_ms": 230.95170000000002,
+    "desktop_100k.grid_ready_ms": 392.14680000000004,
+    "desktop_100k.editable_ms": 433.3144,
+    "desktop_100k.text_p50_ms": 16.6145,
+    "desktop_100k.text_p95_ms": 16.9132,
+    "desktop_100k.text_p99_ms": 17.2798,
+    "desktop_100k.text_max_ms": 17.2798,
+    "desktop_100k.commit_p50_ms": 16.68,
+    "desktop_100k.commit_p95_ms": 17.075300000000002,
+    "desktop_100k.commit_p99_ms": 17.2655,
+    "desktop_100k.commit_max_ms": 17.2655,
+    "desktop_100k.wheel_p50_ms": 16.647599999999997,
+    "desktop_100k.wheel_p95_ms": 17.1779,
+    "desktop_100k.wheel_p99_ms": 22.7395,
+    "desktop_100k.wheel_max_ms": 29.2697,
+    "desktop_1m.first_swap_ms": 241.47179999999997,
+    "desktop_1m.grid_ready_ms": 488.3483,
+    "desktop_1m.editable_ms": 504.72189999999995,
+    "desktop_1m.text_p50_ms": 16.6157,
+    "desktop_1m.text_p95_ms": 16.9597,
+    "desktop_1m.text_p99_ms": 17.163,
+    "desktop_1m.text_max_ms": 17.163,
+    "desktop_1m.commit_p50_ms": 16.6522,
+    "desktop_1m.commit_p95_ms": 16.9491,
+    "desktop_1m.commit_p99_ms": 17.0848,
+    "desktop_1m.commit_max_ms": 17.0848,
+    "desktop_1m.wheel_p50_ms": 16.6423,
+    "desktop_1m.wheel_p95_ms": 17.0068,
+    "desktop_1m.wheel_p99_ms": 29.706599999999998,
+    "desktop_1m.wheel_max_ms": 29.8461
+  },
+  "noisy": [
+    "desktop_100k.first_swap_ms",
+    "desktop_100k.grid_ready_ms",
+    "desktop_100k.text_p99_ms",
+    "desktop_100k.text_max_ms",
+    "desktop_100k.wheel_p99_ms"
+  ]
+}

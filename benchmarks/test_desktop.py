@@ -134,3 +134,56 @@ class DesktopMeasurementTests(unittest.TestCase):
             records = measure(job, "mock.exe", Path(parent))
             self.assertEqual(records["desktop_100k"]["text_p95_ms"], 10)
             self.assertFalse(list(Path(parent).iterdir()))
+
+    def test_desktop_report_and_environment_comparison(self):
+        from compare import compact, summarize
+        from desktop import statistics_for_window
+        from report import render
+        from scenarios import jobs
+        from test_benchmark import fixture
+        job, = jobs("Desktop", "desktop_100k")
+        key, = job.cases
+        data = statistics_for_window(reading(), 5000)
+        result = {**fixture(), "mode": "Desktop", "cases": [key], "rounds": [{key: data}] * 3}
+        result["environment"].update(
+            display=dict(adapter="GPU <script>bad()", width_px=1920, height_px=1080, refresh_hz=60, dpi=96),
+            window=dict(width_points=1200, height_points=760, pixels_per_point=1., wheel_lines=3))
+        summarize(result, [job], None)
+        html = render(result)
+        self.assertEqual(html.count("<rect "), 360)
+        self.assertIn("10.00 / 10.00 / 10.00 ms", html)
+        self.assertIn("回车提交最长 <b>24.00 ms", html)
+        self.assertIn("第 120 次 · 120.00 ms", html)
+        self.assertIn("210 / 60 / 0", html)
+        self.assertNotIn("GPU <script>", html)
+        ref = compact(result)
+        current = {**result, "environment": {**result["environment"], "backend": "other"}, "metrics": []}
+        summarize(current, [job], ref)
+        self.assertEqual(len(current["metrics"]), 15)
+        self.assertEqual({m["status"] for m in current["metrics"]}, {"incomparable"})
+
+    def test_explicit_desktop_baseline_checked_before_window_opens(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        from run import run
+        with (tempfile.TemporaryDirectory() as tmp, patch("run.execute", return_value="a" * 40),
+              patch("run.environment", return_value={}), patch("desktop.display_environment", return_value={}),
+              patch("run.build") as build):
+            args = Namespace(mode="Desktop", compare=str(Path(tmp) / "absent.json"),
+                             filter="", repeats=3, warmups=1, list=False)
+            with self.assertRaises(FileNotFoundError):
+                run(args)
+            build.assert_not_called()
+
+    def test_desktop_baseline_uses_only_native_metrics(self):
+        from compare import baseline
+        from scenarios import jobs
+        reference = baseline("Reference", None, {"mode": "Desktop"})
+        self.assertEqual(reference["mode"], "Desktop")
+        self.assertFalse(reference["dirty"])
+        self.assertGreaterEqual(reference["repeats"], 3)
+        fields = {f"{key}.{field}" for job in jobs("Desktop")
+                  for key, (_, names) in job.cases.items() for field in names.split()}
+        self.assertEqual(reference["values"].keys(), fields)
+        self.assertIn("display", reference["environment"])
+        self.assertIn("window", reference["environment"])
