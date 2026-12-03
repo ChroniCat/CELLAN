@@ -339,6 +339,13 @@ impl Ribbon {
                 }
             }
         }
+        for c in &self.context {
+            for g in &c.tab.groups {
+                if let Some(v) = walk(&g.children, id) {
+                    return Some(v);
+                }
+            }
+        }
         None
     }
 }

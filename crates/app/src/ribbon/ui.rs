@@ -94,11 +94,12 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let app = &mut *guard.app;
     let mut tabs: Vec<_> = ribbon.tabs.iter().enumerate().skip(1).collect();
     let pivot = app.active_pivot().is_some();
+    let ext_pivot = !pivot && app.external_pivot_at(app.sel).is_some();
     for (id, index, present) in [
         ("TabSetTableTools", 100, app.table_at_sel().is_some()),
         ("TabSetChartTools", 101, app.chart_at_sel().is_some()),
         ("TabSetSparklineTools", 102, app.spark_at_sel().is_some()),
-        ("TabSetPivotAnalyze", 103, pivot),
+        ("TabSetPivotAnalyze", 103, pivot || ext_pivot),
         ("TabSetPivotDesign", 104, pivot),
     ] {
         if present {
@@ -126,7 +127,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         if !active {
             remaining -= width;
         }
-        let resp = ui.push_id(i, |ui| ui_kit::tab_ex(ui, layout, active, false)).inner;
+        let resp = ui.push_id(i, |ui| ui_kit::tab_ex(ui, layout, active, !active && i >= 100)).inner;
         ui_kit::a11y_role(&resp, &tab.label, egui::accesskit::Role::Tab, Some(active));
         ui_kit::tab_focus_ring(ui, &resp, resp.rect.shrink2(Vec2::new(2.0, 3.0)), 5.0, active);
         if app.keytips && app.keytip_tab.is_none() {
@@ -242,7 +243,9 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         if app.ribbon_tab == 102 && app.spark_at_sel().is_none() {
             app.ribbon_tab = 1;
         }
-        if (app.ribbon_tab == 103 || app.ribbon_tab == 104) && app.active_pivot().is_none() {
+        if (app.ribbon_tab == 103 && app.active_pivot().is_none() && app.external_pivot_at(app.sel).is_none())
+            || (app.ribbon_tab == 104 && app.active_pivot().is_none())
+        {
             app.ribbon_tab = 1;
         }
     }

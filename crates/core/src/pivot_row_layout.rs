@@ -139,27 +139,29 @@ pub(super) fn label_merges(
     meta: &crate::pivot_engine::PivotGridMeta,
     layout: ReportLayout,
 ) -> Vec<(u32, u32, u32, u32)> {
-    if layout != ReportLayout::Tabular {
+    if layout == ReportLayout::Compact {
         return Vec::new();
     }
     let mut merges = Vec::new();
     let labels = meta.row_label_cols;
-    for depth in 0..labels.saturating_sub(1) as usize {
-        let mut start = 0;
-        let mut active: Option<&[String]> = None;
-        for r in 0..=meta.row_kinds.len() {
-            let prefix = meta
-                .row_paths_by_grid_row
-                .get(r)
-                .and_then(Option::as_deref)
-                .filter(|p| p.len() > depth + 1 && meta.row_kinds[r] != PivotRowKind::Blank)
-                .map(|p| &p[..=depth]);
-            if prefix != active {
-                if active.is_some() && r > start + 1 {
-                    merges.push((start as u32, depth as u32, r as u32 - 1, depth as u32));
+    if layout == ReportLayout::Tabular {
+        for depth in 0..labels.saturating_sub(1) as usize {
+            let mut start = 0;
+            let mut active: Option<&[String]> = None;
+            for r in 0..=meta.row_kinds.len() {
+                let prefix = meta
+                    .row_paths_by_grid_row
+                    .get(r)
+                    .and_then(Option::as_deref)
+                    .filter(|p| p.len() > depth + 1 && meta.row_kinds[r] != PivotRowKind::Blank)
+                    .map(|p| &p[..=depth]);
+                if prefix != active {
+                    if active.is_some() && r > start + 1 {
+                        merges.push((start as u32, depth as u32, r as u32 - 1, depth as u32));
+                    }
+                    start = r;
+                    active = prefix;
                 }
-                start = r;
-                active = prefix;
             }
         }
     }

@@ -417,10 +417,12 @@ impl SheetApp {
             "SparkAxis" => st.checked = self.spark_at_sel().map(|s| s.axis).unwrap_or(false),
             // 没有选中文本框时，编辑/删除不可用（和 Excel 一样）
             "EditTextBox" | "DeleteTextBox" => st.enabled = self.tb_sel.is_some(),
-            "InsertSlicer" => st.enabled = self.active_pivot().is_some(),
+            "InsertSlicer" => st.enabled = self.active_pivot().is_some() || self.external_pivot_at(self.sel).is_some(),
             "PivotName" => {
                 if let Some(p) = self.active_pivot() {
                     st.text = Some(format!("名称：{}", p.name));
+                } else if let Some(ep) = self.external_pivot_at(self.sel) {
+                    st.text = Some(format!("名称：{}（外部）", ep.name));
                 } else {
                     st.visible = false;
                 }
@@ -433,11 +435,30 @@ impl SheetApp {
                         cell_name(p.spec.source.0, p.spec.source.1),
                         cell_name(p.spec.source.2, p.spec.source.3)
                     ));
+                } else if let Some(ep) = self.external_pivot_at(self.sel) {
+                    let src = if ep.cache.connection_name.is_empty() {
+                        "工作簿数据模型 / 外部数据源"
+                    } else {
+                        ep.cache.connection_name.as_str()
+                    };
+                    st.text = Some(format!("源 {src}"));
                 } else {
                     st.visible = false;
                 }
             }
-            "PivotFieldList" => st.checked = self.pivot_ui.sidebar_open,
+            "PivotFieldList" => {
+                st.checked = if self.active_pivot().is_some() {
+                    self.pivot_ui.sidebar_open
+                } else {
+                    self.pivot_ui.desktop_sidebar_open()
+                };
+            }
+            "PivotShowRowHeaders" => {
+                st.checked = self.active_pivot().is_some_and(|p| p.options.show_row_headers);
+            }
+            "PivotShowColHeaders" => {
+                st.checked = self.active_pivot().is_some_and(|p| p.options.show_col_headers);
+            }
             "PivotToggleAutoRefresh" => {
                 st.checked = self.active_pivot().is_some_and(|p| p.options.auto_refresh);
             }
@@ -1642,9 +1663,9 @@ impl SheetApp {
                 }
             }
             // ---------------------------------------------------- 数据透视表分析 & 设计
-            "PivotShowFilterPages" | "PivotMove" | "PivotClearFields" | "PivotClearFilters" | "PivotSelectReport" | "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotInsertSlicer" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
+            "PivotShowFilterPages" | "PivotMove" | "PivotClearFields" | "PivotClearFilters" | "PivotSelectReport" | "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotInsertSlicer" | "PivotTimeline" | "PivotChart" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
             "PivotLayoutCompact" | "PivotLayoutOutline" | "PivotLayoutTabular" | "PivotSubtotalsBottom" | "PivotSubtotalsTop" | "PivotSubtotalsOff" | "PivotGrandBoth" | "PivotGrandRow" | "PivotGrandCol" | "PivotGrandOff" | "PivotRepeatLabels" | "PivotBlankLines" => { self.run_pivot_command(action); }
-            "PivotBandedRows" | "PivotBandedCols" | "PivotToggleDataBars" | "PivotToggleOutliers" | "PivotStyleBlue" | "PivotStyleGreen" | "PivotStyleSlate" | "PivotStyleAmber" | "PivotStyleDark" | "PivotStyleMinimal" => { self.run_pivot_command(action); }
+            "PivotShowRowHeaders" | "PivotShowColHeaders" | "PivotBandedRows" | "PivotBandedCols" | "PivotToggleDataBars" | "PivotToggleOutliers" | "PivotStyleBlue" | "PivotStyleGreen" | "PivotStyleSlate" | "PivotStyleAmber" | "PivotStyleDark" | "PivotStyleMinimal" => { self.run_pivot_command(action); }
             "TableSelect" => {
                 if let Some(t) = self.table_at_sel() {
                     self.sel = (t.range.0, t.range.1);

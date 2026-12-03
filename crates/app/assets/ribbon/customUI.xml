@@ -1171,9 +1171,13 @@
           <group id="GroupPivotFilter" label="筛选与下钻">
             <button id="PivotInsertSlicer" label="插入切片器" size="large" imageMso="Filter" screentip="插入可视化卡片按钮切片器，即点即刷" onAction="PivotInsertSlicer"/>
             <box boxStyle="vertical">
+              <button id="PivotTimeline" label="插入日程表" imageMso="Filter" screentip="按日期区间交互筛选透视表" onAction="PivotTimeline" sizeString="96"/>
               <button id="PivotDrillDown" label="查看明细" imageMso="Find" screentip="下钻当前汇总单元格对应的原始明细行到新工作表（也可直接双击）" onAction="PivotDrillDown" sizeString="96"/>
               <button id="PivotExpandAll" label="展开全部" imageMso="ShowDetail" screentip="展开多级透视表的所有分组" onAction="PivotExpandAll" sizeString="96"/>
+            </box>
+            <box boxStyle="vertical">
               <button id="PivotCollapseAll" label="折叠全部" imageMso="HideDetail" screentip="折叠多级透视表的外层分组" onAction="PivotCollapseAll" sizeString="96"/>
+              <button id="PivotChart" label="数据透视图" imageMso="Chart" screentip="基于当前透视表生成联动数据透视图" onAction="PivotChart" sizeString="96"/>
             </box>
           </group>
           <group id="GroupPivotActions" label="操作">
@@ -1223,10 +1227,14 @@
               <toggleButton id="PivotRepeatLabels" label="重复标签" imageMso="MergeSame" screentip="表格/大纲形式下每行重复填充外层项目标签" onAction="PivotRepeatLabels" sizeString="94"/>
             </box>
           </group>
-          <group id="GroupPivotStyleOpts" label="视觉增强">
+          <group id="GroupPivotStyleOpts" label="透视表样式选项">
             <box boxStyle="vertical">
-              <toggleButton id="PivotBandedRows" label="镶边行" imageMso="Grid" screentip="交替行微底纹便于横向扫读" onAction="PivotBandedRows" sizeString="96"/>
-              <toggleButton id="PivotBandedCols" label="镶边列" imageMso="SplitColumns" screentip="交替列微底纹便于纵向对照" onAction="PivotBandedCols" sizeString="96"/>
+              <toggleButton id="PivotShowRowHeaders" label="行标题" imageMso="ShowHeadings" screentip="对透视表行标题应用强调样式" onAction="PivotShowRowHeaders" sizeString="86"/>
+              <toggleButton id="PivotShowColHeaders" label="列标题" imageMso="ShowHeadings" screentip="对透视表列标题应用强调样式" onAction="PivotShowColHeaders" sizeString="86"/>
+            </box>
+            <box boxStyle="vertical">
+              <toggleButton id="PivotBandedRows" label="镶边行" imageMso="Grid" screentip="交替行微底纹便于横向扫读" onAction="PivotBandedRows" sizeString="86"/>
+              <toggleButton id="PivotBandedCols" label="镶边列" imageMso="SplitColumns" screentip="交替列微底纹便于纵向对照" onAction="PivotBandedCols" sizeString="86"/>
             </box>
             <box boxStyle="vertical">
               <toggleButton id="PivotToggleDataBars" label="内置数据条" imageMso="Cf" screentip="在数值单元格内直接绘制轻量占比数据条" onAction="PivotToggleDataBars" sizeString="102"/>

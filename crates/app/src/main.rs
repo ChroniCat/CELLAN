@@ -9606,6 +9606,10 @@ impl SheetApp {
                     return;
                 };
                 let gate = sheetcore::undo::rect_keys(r1, c1, r1, c2);
+                if self.rect_overlaps_any_pivot(si, (r1, c1, r1, c2)) {
+                    self.status = "不能在数据透视表区域内填充".into();
+                    return;
+                }
                 if !self.write_preflight(&gate, label) {
                     return;
                 }
@@ -9659,7 +9663,14 @@ impl SheetApp {
                         gate.retain(|&(r, _)| !sh.hidden_rows.contains(&r));
                     }
                 }
-                if gate.is_empty() || !self.write_preflight(&gate, label) {
+                if gate.is_empty() {
+                    return;
+                }
+                if self.rect_overlaps_any_pivot(si, (r1, c1, r2, c1)) {
+                    self.status = "不能在数据透视表区域内填充".into();
+                    return;
+                }
+                if !self.write_preflight(&gate, label) {
                     return;
                 }
                 let mut formulas = sheetcore::refs::FillFormulas::default();
@@ -9722,6 +9733,15 @@ impl SheetApp {
         } else {
             r1
         };
+        let fill_rect_check = if down {
+            (src_row + 1, c1, r2, c2)
+        } else {
+            (r1, c1 + 1, r2, c2)
+        };
+        if self.rect_overlaps_any_pivot(si, fill_rect_check) {
+            self.status = "不能在数据透视表区域内填充".into();
+            return;
+        }
         if self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
             let fill_rect = if down {
                 (src_row + 1, c1, r2, c2)
@@ -10877,6 +10897,10 @@ impl SheetApp {
         .min(16_383);
         if (dst_r2 - dst_r1 + 1) as u64 * (dst_c2 - dst_c1 + 1) as u64 > 200_000 {
             self.status = "分列展开后超过 20 万格，请分批处理".into();
+            return;
+        }
+        if self.rect_overlaps_any_pivot(self.sheet_idx, (dst_r1, dst_c1, dst_r2, dst_c2)) {
+            self.status = "分列目标区域包含数据透视表，无法执行".into();
             return;
         }
         let keys = sheetcore::undo::rect_keys(dst_r1, dst_c1, dst_r2, dst_c2);
@@ -13295,6 +13319,10 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.find_next(false);
             return;
         };
+        if self.cell_in_any_pivot(si, r, c) {
+            self.status = "不能替换数据透视表中的单元格".into();
+            return;
+        }
         if !self.write_preflight(&[(r, c)], "替换") {
             return;
         }
@@ -16888,9 +16916,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             } else if let Some(i) = self.pic_sel {
                 self.pic_delete(i);
             } else {
+                let had_pivot = self.cell_in_any_pivot(self.sheet_idx, self.sel.0, self.sel.1);
                 self.clear_values();
                 if bksp_edit {
-                    self.begin_edit(Some(String::new()));
+                    if !had_pivot {
+                        self.begin_edit(Some(String::new()));
+                    }
                     return;
                 }
             }
@@ -17703,7 +17734,14 @@ fn clear_values(&mut self) {
             self.status = "填充范围过大（超过 20 万格），请缩小选区".into();
             return;
         }
+        if self.rect_overlaps_any_pivot(self.sheet_idx, (r1 + 1, c1, r2, c2)) {
+            self.status = "不能在数据透视表区域内填充".into();
+            return;
+        }
         let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
+        if !self.write_preflight(&keys, "向下填充") {
+            return;
+        }
         let txn = self.txn_begin(&keys);
         let mut formulas = sheetcore::refs::FillFormulas::default();
         for cc in c1..=c2 {
@@ -17981,6 +18019,12 @@ fn clear_values(&mut self) {
         let nr2 = nr1 + (r2 - r1);
         let nc2 = nc1 + (c2 - c1);
         if (nr1, nc1) == (r1, c1) {
+            return false;
+        }
+        if self.rect_overlaps_any_pivot(self.sheet_idx, (r1, c1, r2, c2))
+            || self.rect_overlaps_any_pivot(self.sheet_idx, (nr1, nc1, nr2, nc2))
+        {
+            self.status = "不能拖拽移动数据透视表的局部区域（请使用「透视表分析 → 移动透视表」）".into();
             return false;
         }
         if !self.thread_rects_allowed(self.sheet_idx, &[(r1, c1, r2, c2), (nr1, nc1, nr2, nc2)]) { return false; }
@@ -18332,6 +18376,12 @@ fn clear_values(&mut self) {
                 n: width,
             }
         };
+        if self.rect_overlaps_any_pivot(idx, (r1, c1, r2, c2))
+            || self.structural_partially_slices_pivot(idx, &op)
+        {
+            self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+            return;
+        }
         if let Err(err) = sheetcore::tx::WorkbookTx::preflight(
             &self.wb,
             &sheetcore::tx::TxIntent::from_structural(idx, &op),
@@ -18413,6 +18463,10 @@ fn clear_values(&mut self) {
         let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
         if area > 200_000 {
             self.status = "复制范围过大（单次最多支持 20 万个单元格）".into();
+            return;
+        }
+        if self.rect_overlaps_any_pivot(self.sheet_idx, (nr1, nc1, nr2, nc2)) {
+            self.status = "不能复制到数据透视表区域内".into();
             return;
         }
         if !self.thread_rects_allowed(self.sheet_idx, &[(r1, c1, r2, c2), (nr1, nc1, nr2, nc2)]) { return; }
@@ -18882,6 +18936,10 @@ fn clear_values(&mut self) {
         if self.edit_blocked() || cells.is_empty() {
             return;
         }
+        if self.keys_overlap_any_pivot(self.sheet_idx, &cells) {
+            self.status = "不能直接修改数据透视表中的单元格".into();
+            return;
+        }
         let txn = self.txn_begin(&cells);
         let mut n = 0usize;
         for (r, c) in &cells {
@@ -18924,6 +18982,13 @@ fn clear_values(&mut self) {
         };
         targets.sort();
         targets.dedup();
+        if only_sel && self.keys_overlap_any_pivot(self.sheet_idx, &targets) {
+            self.status = "不能直接修改数据透视表中的单元格".into();
+            return;
+        }
+        if !only_sel {
+            targets.retain(|&(r, c)| !self.cell_in_any_pivot(self.sheet_idx, r, c));
+        }
         if targets.is_empty() {
             self.status = "没有可修正的单元格".into();
             return;
@@ -19332,6 +19397,10 @@ fn clear_values(&mut self) {
         }
         if work.is_empty() {
             self.status = "选区里没有需要转换的文本".into();
+            return;
+        }
+        if self.keys_overlap_any_pivot(self.sheet_idx, &keys) {
+            self.status = "不能对数据透视表区域执行简繁转换".into();
             return;
         }
         let txn = self.txn_begin(&keys);
@@ -19910,6 +19979,11 @@ fn clear_selection(&mut self) {
                 self.status = "所选区域没有合并单元格".into();
                 return;
             }
+            if rects.iter().any(|&r| self.rect_overlaps_pivot_merges(self.sheet_idx, r)) {
+                self.merge_pending = None;
+                self.status = "不能取消数据透视表内置的合并单元格".into();
+                return;
+            }
             let total_merge_cells: u64 = matching_merges
                 .iter()
                 .map(|&(mr1, mc1, mr2, mc2)| (mr2 - mr1 + 1) as u64 * (mc2 - mc1 + 1) as u64)
@@ -20459,6 +20533,10 @@ fn clear_selection(&mut self) {
             self.status = "所选区域没有合并单元格".into();
             return;
         }
+        if rects.iter().any(|&r| self.rect_overlaps_pivot_merges(self.sheet_idx, r)) {
+            self.status = "不能拆分数据透视表内置的合并单元格".into();
+            return;
+        }
         let total_cells: u64 = matching_merges
             .iter()
             .map(|&(mr1, mc1, mr2, mc2)| (mr2 - mr1 + 1) as u64 * (mc2 - mc1 + 1) as u64)
@@ -20801,6 +20879,14 @@ fn clear_selection(&mut self) {
             return;
         }
         let si = self.sheet_idx;
+        let allow_painter_merges = !self.rect_overlaps_any_pivot(si, (tr1, tc1, tr2, tc2));
+        let p_eff = if allow_painter_merges || p.merges.is_empty() {
+            p.clone()
+        } else {
+            let mut stripped = p.clone();
+            stripped.merges.clear();
+            stripped
+        };
         if self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
             if !self.check_sparse_rect_preflight(si, (tr1, tc1, tr2, tc2), &[], "格式刷") {
                 return;
@@ -20821,7 +20907,7 @@ fn clear_selection(&mut self) {
                         }
                     }
                 }
-                Self::apply_painter_merges_and_cf(sheet, &p, (tr1, tc1, tr2, tc2), sh, sw);
+                Self::apply_painter_merges_and_cf(sheet, &p_eff, (tr1, tc1, tr2, tc2), sh, sw);
             }
             self.commit_cow_batch_tx(
                 "格式刷",
@@ -20872,7 +20958,7 @@ fn clear_selection(&mut self) {
                     wire.push((row, col, self.wb.styles.get(sid).clone()));
                 }
             }
-            Self::apply_painter_merges_and_cf(sheet, &p, (tr1, tc1, tr2, tc2), sh, sw);
+            Self::apply_painter_merges_and_cf(sheet, &p_eff, (tr1, tc1, tr2, tc2), sh, sw);
         }
         let after_merges = self.wb.sheet(si).merges.to_vec();
         let merge_edit = sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges);
@@ -21456,6 +21542,9 @@ fn clear_selection(&mut self) {
     /// 试算阶段使用隔离克隆的 `Deps::fork_isolated()`，绝不污染正式计算图的 `INDIRECT`/`OFFSET` 动态追踪表；
     /// 求解成功后再用正式依赖图写回最终结果，失败则完整还原且不影响正式追踪表。
     fn goal_seek_run(&mut self, tr: u32, tc: u32, goal: f64, vr: u32, vc: u32) -> Result<f64, String> {
+        if self.cell_in_any_pivot(self.sheet_idx, vr, vc) {
+            return Err("可变单元格位于数据透视表内，不能修改".into());
+        }
         let Some(orig) = self.cell_num(vr, vc) else {
             return Err("可变单元格里必须是一个数字".into());
         };
@@ -25864,6 +25953,9 @@ fn clear_selection(&mut self) {
         if self.net.is_some() {
             return Err("分类汇总会插入多行并更新全簿引用。请先断开协作再执行。".into());
         }
+        if self.rect_overlaps_any_pivot(self.sheet_idx, rect) {
+            return Err("不能在数据透视表区域内执行分类汇总".into());
+        }
         if !self.write_preflight_op(&[], "分类汇总", sheetcore::protection::ProtOp::InsertRows) {
             return Err(self.status.clone());
         }
@@ -25918,6 +26010,9 @@ fn clear_selection(&mut self) {
         let coords: Vec<(u32, u32)> = plan.writes.iter().map(|w| (w.row, w.col)).collect();
         if coords.is_empty() {
             return Ok(0);
+        }
+        if self.keys_overlap_any_pivot(si, &coords) {
+            return Err("快速填充目标包含数据透视表单元格，操作已取消".into());
         }
         if !self.write_preflight(&coords, label) {
             return Err(self.status.clone());
@@ -29581,6 +29676,10 @@ impl SheetApp {
             return;
         }
         let idx = self.sheet_idx;
+        if self.structural_partially_slices_pivot(idx, &op) {
+            self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+            return;
+        }
         if let Err(err) = sheetcore::tx::WorkbookTx::preflight(
             &self.wb,
             &sheetcore::tx::TxIntent::from_structural(idx, &op),
@@ -29693,6 +29792,10 @@ impl SheetApp {
                 at: lo,
                 n: hi - lo + 1,
             };
+            if self.structural_partially_slices_pivot(idx, &op) {
+                self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+                return;
+            }
             if let Some((holder, r, c)) = self.structural_lease_conflict(idx, &op) {
                 self.status = format!(
                     "{holder} 正在编辑受影响区域的 {}，请待其完成后再删除行",
@@ -31182,6 +31285,11 @@ impl SheetApp {
                         | CtxAct::PasteSpecial
                         | CtxAct::DeleteShiftLeft
                         | CtxAct::DeleteShiftUp
+                        | CtxAct::DeleteRows
+                        | CtxAct::DeleteCols
+                        | CtxAct::InsertCells
+                        | CtxAct::InsertRows
+                        | CtxAct::InsertCols
                         | CtxAct::DeleteEmptyRows
                         | CtxAct::ClearContents
                         | CtxAct::ClearAll
@@ -31257,6 +31365,8 @@ impl SheetApp {
                         CtxRow::item("行汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfRow)),
                         CtxRow::item("列汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfColumn)),
                         CtxRow::item("父行汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfParentRow)),
+                        CtxRow::item("父列汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfParentCol)),
+                        CtxRow::item("父级汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfParent)),
                         CtxRow::item("按行累计汇总", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::RunningTotal)),
                         CtxRow::item("降序排名（大→小）", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::RankDesc)),
                         CtxRow::item("升序排名（小→大）", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::RankAsc)),
@@ -31290,7 +31400,7 @@ impl SheetApp {
                 CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
                 CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
                 CtxRow::item(
-                    if self.pivot_ui.sidebar_open { "隐藏字段列表" } else { "显示字段列表" },
+                    if self.pivot_ui.desktop_sidebar_open() { "隐藏字段列表" } else { "显示字段列表" },
                     Some(Icon::ViewPane),
                     "",
                     CtxAct::PivotToggleFieldList,

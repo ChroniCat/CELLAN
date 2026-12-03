@@ -134,6 +134,20 @@ pub enum GroupBy {
     Week,
     /// 日期按日（yyyy-mm-dd）
     Day,
+    /// 时间按小时（00..23时）
+    Hours,
+    /// 时间按分钟（00..59分）
+    Minutes,
+    /// 时间按秒（00..59秒）
+    Seconds,
+    /// 日期按指定天数间隔分档（如每 7 天一档，支持自定义起止日期）
+    DayInterval {
+        start: f64,
+        end: f64,
+        step_days: u32,
+        auto_start: bool,
+        auto_end: bool,
+    },
     /// 数值按区间（桶宽）
     Bucket(f64),
     /// 原生月份和季度组合可跨年合并同一月份或季度。
@@ -159,6 +173,10 @@ impl GroupBy {
             GroupBy::Month => "按月".into(),
             GroupBy::Week => "按周".into(),
             GroupBy::Day => "按日".into(),
+            GroupBy::Hours => "按小时".into(),
+            GroupBy::Minutes => "按分".into(),
+            GroupBy::Seconds => "按秒".into(),
+            GroupBy::DayInterval { step_days, .. } => format!("每 {step_days} 天"),
             GroupBy::Bucket(n) => format!("每 {n} 一档"),
             GroupBy::MonthOfYear => "按月份".into(),
             GroupBy::QuarterOfYear => "按季度".into(),
@@ -233,10 +251,137 @@ fn iso_week(y: i32, m: u32, d: u32) -> (i32, u32) {
     (iso_y, w)
 }
 
+/// 尝试从单元格值解析 `(时, 分, 秒)`（兼容 Excel 日期时间小数部分与 `HH:MM[:SS]` 文本）。
+pub fn parse_datetime_hms(v: &Value) -> Option<(u32, u32, u32)> {
+    match v {
+        Value::Number(serial) if serial.is_finite() && *serial >= 0.0 => {
+            let frac = serial.fract().abs();
+            let total_secs = (frac * 86_400.0).round() as u32 % 86_400;
+            Some((total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60))
+        }
+        Value::Text(t) => {
+            let t = t.trim();
+            let time_part = t
+                .split([' ', 'T'])
+                .find(|seg| seg.contains(':'))
+                .unwrap_or(t);
+            let mut it = time_part.split(':');
+            let h = it.next()?.trim().parse::<u32>().ok()?;
+            let m = it.next()?.trim().parse::<u32>().ok()?;
+            let s = it
+                .next()
+                .and_then(|s| s.split('.').next())
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            if h < 24 && m < 60 && s < 60 {
+                Some((h, m, s))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 为数值区间 / 天数区间分组标签提取精确数值排序键：
+/// `<start` -> `(0, start)`，`a~b` -> `(1, a)`，`>end` -> `(2, end)`。
+pub fn bucket_sort_key(raw: &str) -> Option<(u8, f64)> {
+    let s = member_caption(raw);
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('<') {
+        if let Ok(n) = rest.trim().parse::<f64>()
+            && n.is_finite()
+        {
+            return Some((0, n));
+        }
+        if let Some((y, m, d)) = parse_date_ymd(&Value::text(rest.trim())) {
+            return Some((0, days_from_civil(y, m, d) as f64));
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('>') {
+        if let Ok(n) = rest.trim().parse::<f64>()
+            && n.is_finite()
+        {
+            return Some((2, n));
+        }
+        if let Some((y, m, d)) = parse_date_ymd(&Value::text(rest.trim())) {
+            return Some((2, days_from_civil(y, m, d) as f64));
+        }
+        return None;
+    }
+    let (lhs, rhs) = s.split_once('~')?;
+    if let (Ok(a), Ok(b)) = (lhs.trim().parse::<f64>(), rhs.trim().parse::<f64>())
+        && a.is_finite()
+        && b.is_finite()
+    {
+        return Some((1, a));
+    }
+    if let (Some((y1, m1, d1)), Some((y2, m2, d2))) = (
+        parse_date_ymd(&Value::text(lhs.trim())),
+        parse_date_ymd(&Value::text(rhs.trim())),
+    ) {
+        let _ = (y2, m2, d2);
+        return Some((1, days_from_civil(y1, m1, d1) as f64));
+    }
+    None
+}
+
 /// 把行/列字段的原始值按分组方式变成标签
 pub fn group_key(v: &Value, g: &GroupBy) -> String {
     match g {
         GroupBy::None => v.display(),
+        GroupBy::Hours | GroupBy::Minutes | GroupBy::Seconds => {
+            let Some((h, m, s)) = parse_datetime_hms(v) else {
+                return v.display();
+            };
+            match g {
+                GroupBy::Hours => format!("{h:02}时"),
+                GroupBy::Minutes => format!("{m:02}分"),
+                GroupBy::Seconds => format!("{s:02}秒"),
+                _ => unreachable!(),
+            }
+        }
+        GroupBy::DayInterval {
+            start,
+            end,
+            step_days,
+            auto_start,
+            auto_end,
+        } => {
+            let step = (*step_days).max(1) as f64;
+            let serial = match v {
+                Value::Number(n) if n.is_finite() => n.floor(),
+                _ => match parse_date_ymd(v) {
+                    Some((y, m, d)) => match crate::formula::date_to_serial_in(
+                        crate::formula::current_date_system(),
+                        y,
+                        m,
+                        d,
+                    ) {
+                        Some(s) => s,
+                        None => return v.display(),
+                    },
+                    None => return v.display(),
+                },
+            };
+            let fmt_day = |s: f64| -> String {
+                crate::formula::serial_to_date_pub(s)
+                    .map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}"))
+                    .unwrap_or_else(|| format!("{s}"))
+            };
+            let s0 = start.floor();
+            let s1 = end.floor();
+            if !auto_start && serial < s0 {
+                return format!("<{}", fmt_day(s0));
+            }
+            if !auto_end && serial > s1 {
+                return format!(">{}", fmt_day(s1));
+            }
+            let b = s0 + ((serial - s0) / step).floor() * step;
+            let b_end = b + step - 1.0;
+            format!("{}~{}", fmt_day(b), fmt_day(b_end))
+        }
         GroupBy::Year | GroupBy::Quarter | GroupBy::Month | GroupBy::Week | GroupBy::Day
         | GroupBy::MonthOfYear | GroupBy::QuarterOfYear => {
             let Some((y, m, d)) = parse_date_ymd(v) else {

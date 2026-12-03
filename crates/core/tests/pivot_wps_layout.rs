@@ -3,7 +3,8 @@ use sheetcore::{
     pivot::Agg,
     pivot_engine::{
         FieldSortMode, PivotRowKind, PivotTableModel, ReportLayout, TopNFilter, TopNKind,
-        compute_table, default_value_aggregation, drill_down_row_indices, write_table_styled,
+        compute_table, compute_table_with_styles, default_value_aggregation,
+        drill_down_row_indices, write_table_styled,
     },
     pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField},
     xlsx,
@@ -726,4 +727,259 @@ fn ranking_places_empty_measures_after_negative_numbers_and_honors_ties() {
         assert_eq!(res.meta.matched_row_count, count);
         assert_eq!(res.grid.rows.last().unwrap()[1], Value::Number(total));
     }
+}
+
+#[test]
+fn show_as_percent_of_parent_and_collapsed_parent_row_roundtrip() {
+    let (mut wb, mut p) = sales();
+    // Add a 3rd hierarchy level (City) so we can distinguish baseField=Region vs baseField=City!
+    let src = &mut wb.sheets[0];
+    put(src, 0, 3, Value::text("City"));
+    put(src, 1, 3, Value::text("C1")); // North, A, 10
+    put(src, 2, 3, Value::text("C2")); // North, B, 3
+    put(src, 3, 3, Value::text("C3")); // South, A, 1
+    put(src, 4, 3, Value::text("C3")); // South, B, 6
+    p.spec.source = (0, 0, 4, 3);
+    p.spec.rows = vec![AxisField::plain(0), AxisField::plain(3), AxisField::plain(1)];
+    p.spec.values = vec![ValueField {
+        col: 2,
+        agg: Agg::Sum,
+        label: Some("父级占比".into()),
+        show_as: ShowAs::PercentOfParent,
+        base: Some((0, String::new())),
+    }];
+    p.options.report_layout = ReportLayout::Tabular;
+    p.ensure_ext_synced();
+    let res = compute_table(wb.sheet(0), &p);
+    // North total = 13 (C1/A=10, C2/B=3); South total = 7 (C3/A=1, C3/B=6); Grand = 20.
+    // With baseField = Region (col 0): leaf (North, C1, A) divides by Region North (13) -> 10/13!
+    // And Region subtotal (North) divides by Grand Total (20) -> 13/20!
+    let north_c1_a = res.grid.rows.iter().find(|r| r[2] == Value::text("A") && r[1] == Value::text("C1")).unwrap()[3].clone();
+    assert!((match north_c1_a { Value::Number(n) => n, _ => 0.0 } - 10.0 / 13.0).abs() < 1e-9);
+    let north_sub = res.grid.rows.iter().find(|r| r[0] == Value::text("North 汇总")).unwrap()[3].clone();
+    assert!((match north_sub { Value::Number(n) => n, _ => 0.0 } - 13.0 / 20.0).abs() < 1e-9);
+    // With baseField = City (col 3): leaf (North, C1, A) divides by City C1 (10) -> 10/10 = 1.0!
+    p.spec.values[0].base = Some((3, String::new()));
+    let res2 = compute_table(wb.sheet(0), &p);
+    let north_c1_a2 = res2.grid.rows.iter().find(|r| r[2] == Value::text("A") && r[1] == Value::text("C1")).unwrap()[3].clone();
+    assert!((match north_c1_a2 { Value::Number(n) => n, _ => 0.0 } - 1.0).abs() < 1e-9);
+    // Collapsed intermediate row with PercentOfParentRow must divide by Grand Total (13/20 = 0.65), not 1.0!
+    let mut p_col = p.clone();
+    p_col.spec.rows = vec![AxisField::plain(0), AxisField::plain(1)];
+    p_col.spec.values[0].show_as = ShowAs::PercentOfParentRow;
+    p_col.spec.values[0].base = None;
+    p_col.options.collapsed_rows = vec![vec!["North".into()]];
+    p_col.ensure_ext_synced();
+    let res3 = compute_table(wb.sheet(0), &p_col);
+    let north_collapsed = res3.grid.rows.iter().find(|r| r[0] == Value::text("North")).unwrap()[2].clone();
+    assert!((match north_collapsed { Value::Number(n) => n, _ => 0.0 } - 13.0 / 20.0).abs() < 1e-9);
+    // Roundtrip PercentOfParent through XLSX
+    let back = roundtrip(wb, p);
+    assert_eq!(back.pivots[0].spec.values[0].show_as, ShowAs::PercentOfParent);
+}
+
+#[test]
+fn numeric_bucket_sort_and_time_day_interval_grouping_roundtrip() {
+    use sheetcore::pivot::GroupBy;
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Data".into();
+    wb.sheets.push(Sheet::new("Report"));
+    let src = &mut wb.sheets[0];
+    put(src, 0, 0, Value::text("Score"));
+    put(src, 0, 1, Value::text("Timestamp"));
+    put(src, 0, 2, Value::text("Val"));
+    let date_sid = wb.styles.intern(sheetcore::style::CellStyle {
+        format: "yyyy-mm-dd hh:mm:ss".into(),
+        ..Default::default()
+    });
+    // 45292.0 = 2024-01-01 00:00:00
+    for (i, (score, ts, val)) in [
+        (105.0, 45292.0 + 9.0 / 24.0 + 15.0 / 1440.0, 10.0),
+        (25.0, 45292.0 + 14.0 / 24.0 + 30.0 / 1440.0, 20.0),
+        (5.0, 45300.0 + 9.0 / 24.0 + 45.0 / 1440.0, 30.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = i as u32 + 1;
+        put(src, r, 0, Value::Number(score));
+        put(src, r, 1, Value::Number(ts));
+        src.set_style(r, 1, date_sid);
+        put(src, r, 2, Value::Number(val));
+    }
+    let mut p = PivotTableModel::new(
+        "Buckets".into(),
+        "Data".into(),
+        Some(wb.sheets[0].identity),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 3, 2),
+            rows: vec![AxisField { col: 0, group: GroupBy::Bucket(10.0) }],
+            cols: vec![],
+            values: vec![measure(Agg::Sum)],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        },
+    );
+    let res = compute_table_with_styles(wb.sheet(0), &wb.styles, &p);
+    let labels: Vec<String> = res.grid.rows.iter().take(3).map(|r| r[0].display()).collect();
+    assert_eq!(labels, vec!["0~10", "20~30", "100~110"]);
+
+    // Hours grouping roundtrip
+    p.spec.rows = vec![AxisField { col: 1, group: GroupBy::Hours }];
+    let back_hr = roundtrip(wb.clone(), p.clone());
+    assert_eq!(back_hr.pivots[0].spec.rows[0].group, GroupBy::Hours);
+
+    // DayInterval (7 days) grouping roundtrip
+    p.spec.rows = vec![AxisField {
+        col: 1,
+        group: GroupBy::DayInterval {
+            start: 45292.0,
+            end: 45310.0,
+            step_days: 7,
+            auto_start: true,
+            auto_end: true,
+        },
+    }];
+    let back_di = roundtrip(wb.clone(), p.clone());
+    assert!(matches!(
+        back_di.pivots[0].spec.rows[0].group,
+        GroupBy::DayInterval { step_days: 7, .. }
+    ));
+
+    // Manual grouping on date column roundtrip
+    let k1 = sheetcore::pivot::typed_member_key(&Value::Number(45292.0 + 9.0 / 24.0 + 15.0 / 1440.0), &GroupBy::None, true);
+    let mut manual_map = std::collections::BTreeMap::new();
+    manual_map.insert(k1, "早期".into());
+    p.spec.rows = vec![AxisField {
+        col: 1,
+        group: GroupBy::Manual(std::sync::Arc::new(manual_map)),
+    }];
+    let back_man = roundtrip(wb, p);
+    assert!(matches!(back_man.pivots[0].spec.rows[0].group, GroupBy::Manual(_)));
+    let res_man = compute_table_with_styles(back_man.sheet(0), &back_man.styles, &back_man.pivots[0]);
+    assert!(res_man.grid.rows.iter().any(|r| r[0] == Value::text("早期") && r[1] == Value::Number(10.0)));
+}
+
+#[test]
+fn calc_items_parentheses_constants_div0_and_xlsx_roundtrip() {
+    let (wb, mut p) = sales();
+    p.spec.rows = vec![AxisField::plain(0)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.options.calc_items = vec![
+        ("加权差".into(), "(North - South) * 2 + 5".into()),
+        ("除零项".into(), "North / 0".into()),
+    ];
+    p.options.calc_fields = vec![("坏公式".into(), "NonExistent + 1".into())];
+    p.ensure_ext_synced();
+    let res = compute_table(wb.sheet(0), &p);
+    let weighted = res.grid.rows.iter().find(|r| r[0] == Value::text("加权差")).unwrap();
+    assert_eq!(weighted[1], Value::Number((13.0 - 7.0) * 2.0 + 5.0));
+    let div0 = res.grid.rows.iter().find(|r| r[0] == Value::text("除零项")).unwrap();
+    assert_eq!(div0[1], Value::Error(sheetcore::formula::ErrKind::Div0));
+
+    let back = roundtrip(wb, p);
+    assert_eq!(back.pivots[0].options.calc_items.len(), 2);
+    assert_eq!(back.pivots[0].options.calc_items[0].0, "加权差");
+    let res_after = compute_table(back.sheet(0), &back.pivots[0]);
+    let weighted2 = res_after.grid.rows.iter().find(|r| r[0] == Value::text("加权差")).unwrap();
+    assert_eq!(weighted2[1], Value::Number(17.0));
+}
+
+#[test]
+fn getpivotdata_default_caption_grouped_fields_and_blank_items() {
+    use sheetcore::pivot::GroupBy;
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Data".into();
+    wb.sheets.push(Sheet::new("Report"));
+    let date_sid = wb.styles.intern(sheetcore::style::CellStyle {
+        format: "yyyy-mm-dd".into(),
+        ..Default::default()
+    });
+    {
+        let src = &mut wb.sheets[0];
+        put(src, 0, 0, Value::text("Date"));
+        put(src, 0, 1, Value::text("Region"));
+        put(src, 0, 2, Value::text("Sale"));
+        // 45658 = 2025-01-01, 45717 = 2025-03-01
+        put(src, 1, 0, Value::Number(45658.0));
+        src.set_style(1, 0, date_sid);
+        put(src, 1, 1, Value::text("North"));
+        put(src, 1, 2, Value::Number(42.0));
+        put(src, 2, 0, Value::Number(45717.0));
+        src.set_style(2, 0, date_sid);
+        put(src, 2, 1, Value::Empty);
+        put(src, 2, 2, Value::Number(18.0));
+    }
+    let mut p = PivotTableModel::new(
+        "Sales".into(),
+        "Data".into(),
+        Some(wb.sheets[0].identity),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 2, 2),
+            rows: vec![
+                AxisField { col: 0, group: GroupBy::Year },
+                AxisField { col: 0, group: GroupBy::Month },
+                AxisField::plain(1),
+            ],
+            cols: vec![],
+            values: vec![measure(Agg::Sum)],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        },
+    );
+    p.options.report_layout = ReportLayout::Tabular;
+    p.ensure_ext_synced();
+    let res = compute_table_with_styles(wb.sheet(0), &wb.styles, &p);
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta;
+    wb.pivots.push(p);
+    wb.sheets[1].set(0, 6, Cell { value: Value::Empty, formula: Some(r#"=GETPIVOTDATA("求和项:Sale",$A$1)"#.into()) });
+    wb.sheets[1].set(1, 6, Cell { value: Value::Empty, formula: Some(r#"=GETPIVOTDATA("Sale",$A$1,"年","2025","月份","2025-01","Region","North")"#.into()) });
+    wb.sheets[1].set(2, 6, Cell { value: Value::Empty, formula: Some(r#"=GETPIVOTDATA("Sale",$A$1,"年","2025","月份","2025-03","Region","")"#.into()) });
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheet(1).value(0, 6), Value::Number(60.0));
+    assert_eq!(wb.sheet(1).value(1, 6), Value::Number(42.0));
+    assert_eq!(wb.sheet(1).value(2, 6), Value::Number(18.0));
+}
+
+#[test]
+fn sheet_rename_and_undo_rewrites_pivot_chart_source() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Report".into();
+    let mut ch = sheetcore::charts::Chart::default();
+    ch.pivot_source = "[]Report!Sales".into();
+    wb.sheets[0].charts.push(ch);
+    let mut history = sheetcore::undo::UndoStack::new();
+    assert!(history.rename_sheet(&mut wb, 0, "Q1 Report", (0, 0, 0)));
+    assert_eq!(wb.sheets[0].charts[0].pivot_source, "'[]Q1 Report'!Sales");
+    history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(wb.sheets[0].charts[0].pivot_source, "[]Report!Sales");
+    history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(wb.sheets[0].charts[0].pivot_source, "'[]Q1 Report'!Sales");
+}
+
+#[test]
+fn outline_layout_merges_subtotal_and_header_toggles_apply() {
+    let (mut wb, mut p) = sales();
+    p.spec.rows = vec![AxisField::plain(0), AxisField::plain(1)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.options.report_layout = ReportLayout::Outline;
+    p.options.merge_labels = true;
+    p.options.show_col_headers = false;
+    p.options.show_row_headers = false;
+    p.ensure_ext_synced();
+    let res = compute_table(wb.sheet(0), &p);
+    // Outline layout with merge_labels=true should merge subtotal/grand total horizontally across label cols
+    assert!(
+        res.meta.label_merges.iter().any(|&(r1, c1, r2, c2)| r1 == r2 && c1 == 0 && c2 == 1),
+        "expected horizontal subtotal/grand-total merge in Outline layout: {:?}",
+        res.meta.label_merges
+    );
+    write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    let hdr_sid = wb.sheets[1].style_of(p.anchor.0, p.anchor.1);
+    assert!(wb.styles.get(hdr_sid).fill.is_none(), "show_col_headers=false should omit header fill");
 }

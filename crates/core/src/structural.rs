@@ -3518,6 +3518,16 @@ pub fn delete_row_intervals_wb(
         }
         true
     });
+    wb.external_pivots.retain_mut(|p| {
+        if p.sheet_id != target_sid {
+            return true;
+        }
+        let Some(new_rect) = map_rect(p.rect) else {
+            return false;
+        };
+        p.rect = new_rect;
+        true
+    });
     wb.bump_coord_epoch();
 }
 

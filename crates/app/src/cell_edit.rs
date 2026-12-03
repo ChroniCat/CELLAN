@@ -451,6 +451,11 @@ impl SheetApp {
             };
             // 成组多表写入与 CSE 数组写入都必须在修改前通过保护与协作锁门禁
             if is_cse {
+                if self.rect_overlaps_any_pivot(self.sheet_idx, (cse_r1, cse_c1, cse_r2, cse_c2)) {
+                    self.status = "不能在数据透视表区域内写入数组公式".into();
+                    self.editing = Some(ed);
+                    return false;
+                }
                 let cse_keys = sheetcore::undo::rect_keys(cse_r1, cse_c1, cse_r2, cse_c2);
                 if !self.write_preflight(&cse_keys, "写入数组公式") {
                     self.editing = Some(ed);
@@ -458,6 +463,11 @@ impl SheetApp {
                 }
             } else {
                 for &si in &extra_sheets {
+                    if self.cell_in_any_pivot(si, r, c) {
+                        self.status = "成组工作表的目标单元格位于数据透视表内，不能修改".into();
+                        self.editing = Some(ed);
+                        return false;
+                    }
                     if !self.write_preflight_on(si, &[(r, c)], "多表成组编辑") {
                         self.editing = Some(ed);
                         return false;
@@ -889,6 +899,11 @@ impl SheetApp {
         }
         if keys.is_empty() {
             self.release_lock();
+            return false;
+        }
+        if self.keys_overlap_any_pivot(self.sheet_idx, &keys) {
+            self.status = "不能通过批量填充修改数据透视表区域".into();
+            self.editing = Some(ed);
             return false;
         }
         if !self.write_preflight(&keys, "批量填充选区") {

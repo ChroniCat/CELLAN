@@ -53,7 +53,23 @@ impl Calc<'_> {
                 return FValue::Error(ErrKind::Ref);
             };
             watch_rect(sheet, pivot.rect);
-            let Some((row, col, heading)) = pivot.cached_data_cell(&name, &fields) else {
+            let cell_pos = pivot.cached_data_cell(&name, &fields).or_else(|| {
+                let mut iso_fields = fields.clone();
+                let mut changed = false;
+                for (pair, item) in iso_fields.iter_mut().zip(&typed_items) {
+                    if let crate::Value::Number(serial) = item
+                        && let Some(iso) =
+                            crate::clipboard_xmlss::serial_to_iso(self.wb.date_system, *serial)
+                    {
+                        pair.1 = iso;
+                        changed = true;
+                    }
+                }
+                changed
+                    .then(|| pivot.cached_data_cell(&name, &iso_fields))
+                    .flatten()
+            });
+            let Some((row, col, heading)) = cell_pos else {
                 return FValue::Error(ErrKind::Ref);
             };
             let value = host.value(row,col);
@@ -73,16 +89,24 @@ impl Calc<'_> {
         };
         let (r1, c1, _, c2) = p.spec.source;
         watch_rect(src_idx, (r1, c1, r1, c2));
-        let header = |col| src.value(p.spec.source.0, col).display();
-        let value = p
-            .spec
-            .values
+        let src_names = crate::pivot_engine::source_field_names(src, p.spec.source);
+        let header = |col: u32| {
+            col.checked_sub(c1)
+                .and_then(|i| src_names.get(i as usize))
+                .cloned()
+                .unwrap_or_else(|| src.value(p.spec.source.0, col).display())
+        };
+        let value_captions = p.value_captions(src);
+        let value = value_captions
             .iter()
-            .position(|v| {
-                v.label
-                    .as_deref()
-                    .is_some_and(|x| x.eq_ignore_ascii_case(&name))
-                    || header(v.col).eq_ignore_ascii_case(&name)
+            .position(|cap| cap.eq_ignore_ascii_case(&name))
+            .or_else(|| {
+                p.spec.values.iter().position(|v| {
+                    v.label
+                        .as_deref()
+                        .is_some_and(|x| x.eq_ignore_ascii_case(&name))
+                        || header(v.col).eq_ignore_ascii_case(&name)
+                })
             })
             .or_else(|| {
                 p.options
@@ -96,10 +120,41 @@ impl Calc<'_> {
         };
         let mut row_keys = vec![None; p.spec.rows.len()];
         let mut col_keys = vec![None; p.spec.cols.len()];
+        let axis_matches_name = |field: &crate::pivot_multi::AxisField, query: &str| -> bool {
+            let base = header(field.col);
+            if base.eq_ignore_ascii_case(query) {
+                return true;
+            }
+            if field.group == crate::pivot::GroupBy::None {
+                return false;
+            }
+            let group_label = field.group.label();
+            let composed = format!("{base}（{group_label}）");
+            if composed.eq_ignore_ascii_case(query) || group_label.eq_ignore_ascii_case(query) {
+                return true;
+            }
+            match field.group {
+                crate::pivot::GroupBy::Year => matches!(query, "年" | "Years") || query.eq_ignore_ascii_case("years"),
+                crate::pivot::GroupBy::Quarter | crate::pivot::GroupBy::QuarterOfYear => {
+                    matches!(query, "季度" | "季" | "Quarters") || query.eq_ignore_ascii_case("quarters")
+                }
+                crate::pivot::GroupBy::Month | crate::pivot::GroupBy::MonthOfYear => {
+                    matches!(query, "月" | "月份" | "Months") || query.eq_ignore_ascii_case("months")
+                }
+                crate::pivot::GroupBy::Day => matches!(query, "日" | "天" | "Days") || query.eq_ignore_ascii_case("days"),
+                crate::pivot::GroupBy::Hours => matches!(query, "小时" | "时" | "Hours") || query.eq_ignore_ascii_case("hours"),
+                crate::pivot::GroupBy::Minutes => matches!(query, "分" | "分钟" | "Minutes") || query.eq_ignore_ascii_case("minutes"),
+                crate::pivot::GroupBy::Seconds => matches!(query, "秒" | "Seconds") || query.eq_ignore_ascii_case("seconds"),
+                _ => false,
+            }
+        };
         for ((name, caption), item) in fields.iter().zip(&typed_items) {
             let key = |group: &crate::pivot::GroupBy, col: u32| {
                 if *group != crate::pivot::GroupBy::None {
                     return caption.clone();
+                }
+                if caption.is_empty() || caption == "(空白)" {
+                    return crate::pivot::member_key(&crate::Value::Empty, group);
                 }
                 let original = crate::pivot::member_key(item, group);
                 let serial = match item {
@@ -140,24 +195,16 @@ impl Calc<'_> {
                 else if has_date && !serial_text { date }
                 else { original }
             };
-            if let Some(i) = p
-                .spec
-                .rows
-                .iter()
-                .position(|f| header(f.col).eq_ignore_ascii_case(name))
-            {
-                if row_keys[i].replace(key(&p.spec.rows[i].group, p.spec.rows[i].col)).is_some() {
-                    return FValue::Error(ErrKind::Ref);
-                }
-            } else if let Some(i) = p
-                .spec
-                .cols
-                .iter()
-                .position(|f| header(f.col).eq_ignore_ascii_case(name))
-            {
-                if col_keys[i].replace(key(&p.spec.cols[i].group, p.spec.cols[i].col)).is_some() {
-                    return FValue::Error(ErrKind::Ref);
-                }
+            let pick_axis = |axes: &[crate::pivot_multi::AxisField], slots: &[Option<String>]| -> Option<usize> {
+                axes.iter()
+                    .enumerate()
+                    .find(|(i, f)| slots[*i].is_none() && axis_matches_name(f, name))
+                    .map(|(i, _)| i)
+            };
+            if let Some(i) = pick_axis(&p.spec.rows, &row_keys) {
+                row_keys[i] = Some(key(&p.spec.rows[i].group, p.spec.rows[i].col));
+            } else if let Some(i) = pick_axis(&p.spec.cols, &col_keys) {
+                col_keys[i] = Some(key(&p.spec.cols[i].group, p.spec.cols[i].col));
             } else if !p.spec.filters.iter().any(|f| {
                 header(f.col).eq_ignore_ascii_case(name)
                     && f.keep.len() == 1
@@ -172,10 +219,11 @@ impl Calc<'_> {
         let matches = |keys: &[Option<String>], path: Option<&Vec<String>>| {
             let path = path.map_or(&[][..], |p| p.as_slice());
             keys.iter().filter(|k| k.is_some()).count() == path.len()
-                && path
-                    .iter()
-                    .zip(keys)
-                    .all(|(x, y)| y.as_ref().is_some_and(|y| x.eq_ignore_ascii_case(y)))
+                && path.iter().zip(keys).all(|(x, y)| {
+                    y.as_ref().is_some_and(|y| {
+                        crate::pivot::member_matches(x, y) || x.eq_ignore_ascii_case(y)
+                    })
+                })
         };
         let m = &p.last_meta;
         let row = m.row_kinds.iter().enumerate().find_map(|(i, k)| {

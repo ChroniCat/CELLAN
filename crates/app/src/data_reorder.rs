@@ -1120,7 +1120,7 @@ impl SheetApp {
     }
 
     fn preflight_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation) -> bool {
-        if !matches!(operation, Operation::Dedup { .. }) && !self.check_sort_outside_pivots(sheet, rect) {
+        if !self.check_sort_outside_pivots(sheet, rect) {
             return false;
         }
         let (r1, c1, r2, c2) = rect;

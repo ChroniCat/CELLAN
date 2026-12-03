@@ -1428,6 +1428,10 @@ enum CalcExpr {
     Bin(char, Box<CalcExpr>, Box<CalcExpr>),
 }
 
+pub fn is_valid_calc_formula(expr: &str, col_names: &[String]) -> bool {
+    parse_calc_formula(expr, col_names).is_some()
+}
+
 fn parse_calc_formula(expr: &str, col_names: &[String]) -> Option<CalcExpr> {
     let s = expr.trim().trim_start_matches('=');
     let mut p = CalcParser {
@@ -2347,7 +2351,13 @@ fn compare_members(a: &str, b: &str, sort_a: &[u8], sort_b: &[u8]) -> std::cmp::
     member_class(a).cmp(&member_class(b)).then_with(|| {
         match (member_number(a), member_number(b)) {
             (Some(x), Some(y)) => x.total_cmp(&y),
-            _ => sort_a.cmp(sort_b).then_with(|| a.cmp(b)),
+            _ => match (crate::pivot::bucket_sort_key(a), crate::pivot::bucket_sort_key(b)) {
+                (Some((ga, xa)), Some((gb, xb))) => ga
+                    .cmp(&gb)
+                    .then_with(|| xa.total_cmp(&xb))
+                    .then_with(|| a.cmp(b)),
+                _ => sort_a.cmp(sort_b).then_with(|| a.cmp(b)),
+            },
         }
     })
 }
@@ -3238,10 +3248,12 @@ pub(crate) fn compute_table_inner(
     let mut true_parent_col_totals: Vec<HashMap<(Vec<String>, usize), f64>> = Vec::new();
     let mut grand_total_row: Option<usize> = None;
 
-    let need_parent_col = spec
-        .values
-        .iter()
-        .any(|v| v.show_as == ShowAs::PercentOfParentCol);
+    let need_parent_col = spec.values.iter().any(|v| {
+        matches!(
+            v.show_as,
+            ShowAs::PercentOfParentCol | ShowAs::PercentOfParent
+        )
+    });
     // 收集所有列路径的非空真前缀（用于任意深度的「占父列汇总%」）
     let col_parent_prefixes: Vec<Vec<String>> = if need_parent_col && spec.cols.len() >= 2 {
         let mut seen: HashSet<Vec<String>> = HashSet::new();
@@ -3406,8 +3418,13 @@ pub(crate) fn compute_table_inner(
             true_parent_col_totals.push(eval_parent_col_totals_for_cm(&data[rp]));
         }
     } else {
-        // 预计算多级行路径所有非空真前缀（1..rp.len()）的真实聚合分母，供任意层级「占父行汇总%」使用
-        if spec.values.iter().any(|v| v.show_as == ShowAs::PercentOfParentRow) {
+        // 预计算多级行路径所有非空真前缀（1..rp.len()）的真实聚合分母，供任意层级「占父行汇总% / 占父级汇总%」使用
+        if spec.values.iter().any(|v| {
+            matches!(
+                v.show_as,
+                ShowAs::PercentOfParentRow | ShowAs::PercentOfParent | ShowAs::PercentRunningTotal
+            )
+        }) {
             let mut prefix_cms: HashMap<Vec<String>, BTreeMap<Vec<String>, CellBucket>> =
                 HashMap::new();
             for rp in &row_paths {
@@ -3551,12 +3568,16 @@ pub(crate) fn compute_table_inner(
         &true_parent_col_totals,
     );
 
-    // 10. 多个计算项
+    // 10. 多个计算项（支持括号、负号、数字常量与带单引号项名，兼容旧语法）
     for (cname, cexpr) in &opts.calc_items {
-        let full = format!("{cname}={cexpr}");
-        if let Some((name, terms)) = parse_calc_item_text(&full)
-            && let Some(at) = append_calc_item_expr(&mut grid, &name, &terms)
-        {
+        let added = crate::pivot_multi::append_calc_item_formula(&mut grid, cname, cexpr).or_else(
+            || {
+                let full = format!("{cname}={cexpr}");
+                let (name, terms) = parse_calc_item_text(&full)?;
+                append_calc_item_expr(&mut grid, &name, &terms)
+            },
+        );
+        if let Some(at) = added {
             row_kinds_data.insert(at, PivotRowKind::CalcItem);
             row_indents_data.insert(at, 0);
             row_paths_data.insert(at, None);
@@ -3739,9 +3760,28 @@ pub(crate) fn apply_base_field(
         .base
         .as_ref()
         .map_or(PREVIOUS_ITEM, |x| x.1.as_str());
-    let (across, axis, paths) = if let Some(n) = spec.cols.iter().position(|f| f.col == base) {
+    let find_axis = |axis_fields: &[AxisField], axis_paths: &[Option<Vec<String>>]| -> Option<usize> {
+        let matches: Vec<usize> = axis_fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| (f.col == base).then_some(i))
+            .collect();
+        if matches.len() > 1 && target != PREVIOUS_ITEM && target != NEXT_ITEM && !target.is_empty() {
+            if let Some(&idx) = matches.iter().find(|&&i| {
+                axis_paths.iter().flatten().any(|p| {
+                    p.get(i).is_some_and(|v| {
+                        member_matches(v, target) || v.eq_ignore_ascii_case(target)
+                    })
+                })
+            }) {
+                return Some(idx);
+            }
+        }
+        matches.first().copied()
+    };
+    let (across, axis, paths) = if let Some(n) = find_axis(&spec.cols, cols) {
         (true, n, cols)
-    } else if let Some(n) = spec.rows.iter().position(|f| f.col == base) {
+    } else if let Some(n) = find_axis(&spec.rows, rows) {
         (false, n, rows)
     } else {
         return false;
@@ -4029,7 +4069,12 @@ fn apply_rich_show_as(
                     ShowAs::PercentOfParentRow => {
                         let p = parent_row_key
                             .as_ref()
-                            .and_then(|pk| parent_row_tot.get(&(pk.clone(), c)).copied())
+                            .and_then(|pk| {
+                                true_parent_row_totals
+                                    .get(&(pk.clone(), c))
+                                    .or_else(|| parent_row_tot.get(&(pk.clone(), c)))
+                                    .copied()
+                            })
                             .unwrap_or(ctot);
                         ratio(v, p)
                     }
@@ -4046,6 +4091,64 @@ fn apply_rich_show_as(
                             })
                             .unwrap_or(row_sum);
                         ratio(v, p)
+                    }
+                    ShowAs::PercentOfParent => {
+                        let base_col = spec.values[vi]
+                            .base
+                            .as_ref()
+                            .map(|(col, _)| *col)
+                            .or_else(|| spec.rows.first().or_else(|| spec.cols.first()).map(|f| f.col));
+                        if let Some(bc) = base_col
+                            && let Some(axis) = spec.rows.iter().position(|f| f.col == bc)
+                        {
+                            let p = row_paths
+                                .get(r)
+                                .and_then(|o| o.as_ref())
+                                .and_then(|rp| {
+                                    let prefix_len = if rp.len() > axis + 1 {
+                                        axis + 1
+                                    } else if rp.len() == axis + 1 && axis > 0 {
+                                        axis
+                                    } else {
+                                        0
+                                    };
+                                    (prefix_len > 0).then(|| rp[..prefix_len].to_vec())
+                                })
+                                .and_then(|pk| {
+                                    true_parent_row_totals
+                                        .get(&(pk.clone(), c))
+                                        .or_else(|| parent_row_tot.get(&(pk, c)))
+                                        .copied()
+                                })
+                                .unwrap_or(ctot);
+                            ratio(v, p)
+                        } else if let Some(bc) = base_col
+                            && let Some(axis) = spec.cols.iter().position(|f| f.col == bc)
+                        {
+                            let p = col_paths_by_grid_col
+                                .get(c)
+                                .and_then(|o| o.as_ref())
+                                .filter(|_| !col_is_grand[c])
+                                .and_then(|cp| {
+                                    let prefix_len = if cp.len() > axis + 1 {
+                                        axis + 1
+                                    } else if cp.len() == axis + 1 && axis > 0 {
+                                        axis
+                                    } else {
+                                        0
+                                    };
+                                    (prefix_len > 0).then(|| cp[..prefix_len].to_vec())
+                                })
+                                .and_then(|pk| {
+                                    true_parent_col_totals
+                                        .get(r)
+                                        .and_then(|m| m.get(&(pk, vi)).copied())
+                                })
+                                .unwrap_or(row_sum);
+                            ratio(v, p)
+                        } else {
+                            ratio(v, grand_total)
+                        }
                     }
                     ShowAs::RunningTotal => {
                         if rk == PivotRowKind::Detail {
@@ -4174,18 +4277,28 @@ pub fn write_table_styled(
         ..CellStyle::default_dark()
     });
     let header_left_st = styles.intern(CellStyle {
-        bold: true,
-        color: pal.header_fg,
-        fill: Some(pal.header_bg),
+        bold: opts.show_col_headers,
+        color: if opts.show_col_headers { pal.header_fg } else { CellStyle::default_dark().color },
+        fill: opts.show_col_headers.then_some(pal.header_bg),
         halign: 1,
         valign: 2,
         border: [Border::default(), Border::default(), thin_b, med_b],
         ..CellStyle::default_dark()
     });
+    let header_left_collapse_st = styles.intern(CellStyle {
+        bold: opts.show_col_headers,
+        color: if opts.show_col_headers { pal.header_fg } else { CellStyle::default_dark().color },
+        fill: opts.show_col_headers.then_some(pal.header_bg),
+        halign: 1,
+        valign: 2,
+        indent: 2,
+        border: [Border::default(), Border::default(), thin_b, med_b],
+        ..CellStyle::default_dark()
+    });
     let header_right_st = styles.intern(CellStyle {
-        bold: true,
-        color: pal.header_fg,
-        fill: Some(pal.header_bg),
+        bold: opts.show_col_headers,
+        color: if opts.show_col_headers { pal.header_fg } else { CellStyle::default_dark().color },
+        fill: opts.show_col_headers.then_some(pal.header_bg),
         halign: 3,
         valign: 2,
         border: [Border::default(), Border::default(), thin_b, med_b],
@@ -4253,6 +4366,7 @@ pub fn write_table_styled(
         for ci in 0..total_cols {
             let text = h.get(ci).map(String::as_str).unwrap_or("");
             let has_flt = filter_cells.contains(&(r, c0 + ci as u32));
+            let has_col_collapse = collapse_cells.contains(&(r, c0 + ci as u32));
             if !text.is_empty() {
                 sheet.set(
                     r,
@@ -4264,6 +4378,8 @@ pub fn write_table_styled(
                 );
                 let extra = if has_flt {
                     28.0
+                } else if has_col_collapse {
+                    32.0
                 } else if ci < label_cols {
                     22.0
                 } else {
@@ -4273,7 +4389,9 @@ pub fn write_table_styled(
             } else {
                 sheet.remove(r, c0 + ci as u32);
             }
-            let st = if ci < label_cols || has_flt {
+            let st = if has_col_collapse {
+                header_left_collapse_st
+            } else if ci < label_cols || has_flt {
                 header_left_st
             } else {
                 header_right_st
@@ -4324,9 +4442,9 @@ pub fn write_table_styled(
                 cs.border[BorderSide::Top.idx()] = thin_b;
                 cs.border[BorderSide::Bottom.idx()] = dbl_b;
             }
-            // 4 = GroupHeader（压缩/大纲父级分组标题行，仅加粗标签不铺底色）
+            // 4 = GroupHeader（压缩/大纲父级分组标题行，行标题开关控制加粗）
             4 => {
-                if !is_num_col {
+                if !is_num_col && opts.show_row_headers {
                     cs.bold = true;
                 }
             }
@@ -4387,13 +4505,21 @@ pub fn write_table_styled(
                 PivotRowKind::GrandTotal => 2,
                 PivotRowKind::Subtotal(_) | PivotRowKind::CalcItem => 1,
                 PivotRowKind::GroupHeader(_) => 4,
+                PivotRowKind::Blank => 0,
                 _ if is_grand_col || is_sub_col => 3,
                 _ => 0,
             };
-            let col_band = opts.banded_cols && is_num_col && ((ci - label_cols) % 2 == 1);
+            let col_band = opts.banded_cols
+                && rk != PivotRowKind::Blank
+                && is_num_col
+                && ((ci - label_cols) % 2 == 1);
             let has_collapse = collapse_cells.contains(&(r, c0 + ci as u32));
             let cell_indent = if ci == 0 {
-                if has_collapse { indent.max(2) } else { indent }
+                if has_collapse {
+                    indent.saturating_add(2)
+                } else {
+                    indent
+                }
             } else if has_collapse {
                 2
             } else {
@@ -4407,7 +4533,7 @@ pub fn write_table_styled(
                     Value::Number(_) if !fmt.is_empty() => crate::style::format_value(&v, fmt),
                     other => other.display(),
                 };
-                let extra = if ci == 0 {
+                let extra = if ci == 0 || has_collapse {
                     18.0 + cell_indent as f32 * 8.0
                 } else {
                     12.0

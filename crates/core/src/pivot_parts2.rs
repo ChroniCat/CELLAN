@@ -181,15 +181,21 @@ pub(crate) fn build_model_with_formats(
     }
     groups.write_fields(&mut caches);
     let calc_field_base_idx = n_fields + groups.levels.len();
-    for (cname, cformula) in &opts.calc_fields {
+    let valid_calc_fields: Vec<&(String, String)> = opts
+        .calc_fields
+        .iter()
+        .filter(|(_, f)| crate::pivot_engine::is_valid_calc_formula(f, &names))
+        .collect();
+    for (cname, cformula) in &valid_calc_fields {
+        let expr = cformula.trim().trim_start_matches('=').trim();
         let _ = write!(
             caches,
             "<cacheField name=\"{}\" numFmtId=\"0\" databaseField=\"0\" formula=\"{}\"/>",
             esc(cname),
-            esc(cformula)
+            esc(expr)
         );
     }
-    let total_cache_fields = calc_field_base_idx + opts.calc_fields.len();
+    let total_cache_fields = calc_field_base_idx + valid_calc_fields.len();
 
     let n_records = r2.saturating_sub(r1) as usize;
     let mut recs = String::with_capacity(n_records.saturating_mul(n_fields * 12 + 8));
@@ -381,9 +387,12 @@ pub(crate) fn build_model_with_formats(
     }
 
     // rowFields / colFields / pageFields / dataFields
-    let k = spec.values.len() + opts.calc_fields.len();
+    let k = spec.values.len() + valid_calc_fields.len();
     let axis_items =
         |fields: &[usize], path: Option<&Vec<String>>, kind: &str, value: Option<usize>| {
+            if kind == "blank" {
+                return "<i t=\"blank\"/>".to_owned();
+            }
             let mut item = "<i".to_owned();
             if !kind.is_empty() {
                 let _ = write!(item, r#" t="{kind}""#);
@@ -573,6 +582,7 @@ pub(crate) fn build_model_with_formats(
                 v.show_as,
                 ShowAs::RunningTotal
                     | ShowAs::PercentRunningTotal
+                    | ShowAs::PercentOfParent
                     | ShowAs::RankAsc
                     | ShowAs::RankDesc
             ) =>
@@ -592,7 +602,7 @@ pub(crate) fn build_model_with_formats(
             esc(&caption)
         );
     }
-    for (ci, (cname, _)) in opts.calc_fields.iter().enumerate() {
+    for (ci, (cname, _)) in valid_calc_fields.iter().enumerate() {
         let fi = calc_field_base_idx + ci;
         let _ = write!(
             data_fields_xml,
@@ -673,6 +683,21 @@ pub(crate) fn build_model_with_formats(
         let _ = write!(extensions, r#"<ext uri="{{40919084-33EC-4671-9FCB-57B6FF79922B}}"><cellan:refreshPolicy xmlns:cellan="{REFRESH_POLICY_NS}" onSourceEdit="{}" expandRange="{}"/></ext>"#,
             u8::from(opts.auto_refresh), u8::from(opts.auto_expand_source));
     }
+    if !opts.calc_items.is_empty() {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{7B64C5A2-82A1-4E53-93B9-9A41D352C8E1}}"><cellan:calcItems xmlns:cellan="{REFRESH_POLICY_NS}">"#
+        );
+        for (cname, cexpr) in &opts.calc_items {
+            let _ = write!(
+                extensions,
+                r#"<cellan:calcItem name="{}" expr="{}"/>"#,
+                esc(cname),
+                esc(cexpr)
+            );
+        }
+        extensions.push_str("</cellan:calcItems></ext>");
+    }
     if !extensions.is_empty() {
         extensions = format!("<extLst>{extensions}</extLst>");
     }
@@ -694,6 +719,7 @@ fn show_as_xml(mode: ShowAs) -> (String, String) {
             mode,
             ShowAs::PercentOfParentRow
                 | ShowAs::PercentOfParentCol
+                | ShowAs::PercentOfParent
                 | ShowAs::PercentRunningTotal
                 | ShowAs::RankAsc
                 | ShowAs::RankDesc

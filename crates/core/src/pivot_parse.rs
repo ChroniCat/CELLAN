@@ -781,6 +781,15 @@ fn parse_pivot_table_xml(
         n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotTableDefinition"))
             && matches!(n.attribute("hideValuesRow"), Some("1" | "true"))
     });
+    let calc_items: Vec<(String, String)> = document
+        .descendants()
+        .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "calcItem")))
+        .filter_map(|n| {
+            let name = n.attribute("name")?.trim();
+            let expr = n.attribute("expr")?.trim();
+            (!name.is_empty() && !expr.is_empty()).then(|| (name.to_owned(), expr.to_owned()))
+        })
+        .collect();
     let refresh_policy = document.descendants().find(|n| {
         n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "refreshPolicy"))
     });
@@ -805,6 +814,7 @@ fn parse_pivot_table_xml(
                 ShowAs::DifferencePrev
                     | ShowAs::PercentDifferencePrev
                     | ShowAs::PercentOfItem
+                    | ShowAs::PercentOfParent
                     | ShowAs::RunningTotal
                     | ShowAs::PercentRunningTotal
                     | ShowAs::RankAsc
@@ -1166,7 +1176,7 @@ fn parse_pivot_table_xml(
         empty_cell_text: if matches!(document.root_element().attribute("showMissing"), Some("0" | "false")) { String::new() } else { empty_caption },
         error_cell_text: matches!(document.root_element().attribute("showError"), Some("1" | "true"))
             .then(|| document.root_element().attribute("errorCaption").unwrap_or("").to_owned()),
-        autofit_cols: matches!(document.root_element().attribute("useAutoFormatting"), Some("1" | "true")),
+        autofit_cols: !matches!(document.root_element().attribute("useAutoFormatting"), Some("0" | "false")),
         style_theme,
         style_name,
         show_row_headers,
@@ -1178,6 +1188,7 @@ fn parse_pivot_table_xml(
         col_ext,
         val_ext,
         calc_fields,
+        calc_items,
         refresh_on_load: cache.refresh_on_load,
         auto_refresh: refresh_policy.is_some_and(|n| n.attribute("onSourceEdit") == Some("1")),
         auto_expand_source: refresh_policy.is_some_and(|n| n.attribute("expandRange") == Some("1")),

@@ -195,6 +195,15 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         }
     }
     wb.pivots = kept_pivots;
+    let removed_sid = removed_sheet.identity;
+    for p in &mut wb.pivots {
+        for s in &mut p.options.slicers {
+            if s.display_sheet == Some(removed_sid) {
+                s.display_sheet = None;
+            }
+        }
+    }
+    wb.external_pivots.retain(|p| p.sheet_id != removed_sid);
     wb.pivots_removed_parts.extend(removed_parts.iter().cloned());
 
     wb.bump_coord_epoch();
@@ -333,6 +342,7 @@ pub fn move_sheet(wb: &mut Workbook, from: usize, to: usize) -> bool {
         }
     }
     for p in &mut wb.pivots { p.target_sheet = remap(p.target_sheet); }
+    for (si, ..) in &mut wb.pivot_calc_fields { *si = remap(*si); }
     wb.bump_coord_epoch();
     wb.dirty = true;
     true
@@ -444,6 +454,9 @@ fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<
             if series_idx == usize::MAX && fi == 0 {
                 return (!chart.source_range.is_empty()).then_some(chart.source_range.as_str());
             }
+            if series_idx == usize::MAX && fi == 1 {
+                return (!chart.pivot_source.is_empty()).then_some(chart.pivot_source.as_str());
+            }
             let series = chart.series.get(series_idx)?;
             match fi {
                 0 => Some(series.name_ref.as_str()),
@@ -540,6 +553,9 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
                 if series_idx == usize::MAX && fi == 0 {
                     chart.source_range = next.to_owned();
                     sheet.charts_dirty = true;
+                } else if series_idx == usize::MAX && fi == 1 {
+                    chart.pivot_source = next.to_owned();
+                    sheet.charts_dirty = true;
                 } else if let Some(series) = chart.series.get_mut(series_idx) {
                     let slot = match fi {
                         0 => Some(&mut series.name_ref),
@@ -598,6 +614,36 @@ fn rewrite_qualifiers(
             ReferenceField::SourceInput(_) | ReferenceField::SourceTarget(_) | ReferenceField::Pivot(_) if text.eq_ignore_ascii_case(old) =>
                 new.unwrap_or("#REF!").to_owned(),
             ReferenceField::SourceInput(_) | ReferenceField::SourceTarget(_) | ReferenceField::SparkSource(..) | ReferenceField::Pivot(_) => return None,
+            ReferenceField::Chart(_, _, usize::MAX, 1) => {
+                let (prefix, pivot_name) = text.rsplit_once('!')?;
+                let (book, raw_sheet, quoted) = if let Some(inner) =
+                    prefix.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                {
+                    let unesc = inner.replace("''", "'");
+                    match unesc.strip_prefix('[').and_then(|s| s.split_once(']')) {
+                        Some((b, sh)) => (format!("[{b}]"), sh.to_owned(), true),
+                        None => (String::new(), unesc, true),
+                    }
+                } else {
+                    match prefix.strip_prefix('[').and_then(|s| s.split_once(']')) {
+                        Some((b, sh)) => (format!("[{b}]"), sh.to_owned(), false),
+                        None => (String::new(), prefix.to_owned(), false),
+                    }
+                };
+                if !raw_sheet.eq_ignore_ascii_case(old) {
+                    return None;
+                }
+                let new_name = new?;
+                let needs_quote = quoted
+                    || new_name.contains([' ', '\'', '!', '[', ']'])
+                    || book.contains([' ', '\'']);
+                if needs_quote {
+                    let body = format!("{book}{new_name}").replace('\'', "''");
+                    format!("'{body}'!{pivot_name}")
+                } else {
+                    format!("{book}{new_name}!{pivot_name}")
+                }
+            }
             _ => {
                 if !text.contains('!') {
                     return None;
@@ -706,6 +752,13 @@ fn visit_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &s
                     update(ReferenceField::Chart(si, ci, usize::MAX, 0), &chart.source_range)
             {
                 chart.source_range = new;
+                sheet.charts_dirty = true;
+            }
+            if !chart.pivot_source.is_empty()
+                && let Some(new) =
+                    update(ReferenceField::Chart(si, ci, usize::MAX, 1), &chart.pivot_source)
+            {
+                chart.pivot_source = new;
                 sheet.charts_dirty = true;
             }
         }

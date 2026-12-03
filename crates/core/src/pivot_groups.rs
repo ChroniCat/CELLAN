@@ -31,6 +31,10 @@ fn mode_name(mode: &GroupBy) -> &'static str {
         GroupBy::Month => "months",
         GroupBy::Week => "weeks",
         GroupBy::Day => "days",
+        GroupBy::Hours => "hours",
+        GroupBy::Minutes => "minutes",
+        GroupBy::Seconds => "seconds",
+        GroupBy::DayInterval { .. } => "dayInterval",
         GroupBy::Bucket(_) => "range",
         GroupBy::None => "",
         GroupBy::QuarterOfYear => "quarterOfYear",
@@ -48,9 +52,10 @@ fn esc(s: &str) -> String {
 }
 
 impl Level {
-    fn cache_field(&self) -> String {
+    fn cache_field(&self, par: Option<usize>) -> String {
+        let par_attr = par.map(|p| format!(r#" par="{p}""#)).unwrap_or_default();
         let mut out = format!(
-            r#"<cacheField name="{}" databaseField="0" numFmtId="0"><fieldGroup base="{}">{}<groupItems count="{}">"#,
+            r#"<cacheField name="{}" databaseField="0" numFmtId="0"><fieldGroup{par_attr} base="{}">{}<groupItems count="{}">"#,
             esc(&self.name),
             self.base,
             self.definition,
@@ -70,6 +75,19 @@ impl Level {
             } => {
                 format!(
                     r#" start="{start}" end="{end}" step="{step}" autoStart="{}" autoEnd="{}""#,
+                    u8::from(auto_start),
+                    u8::from(auto_end)
+                )
+            }
+            GroupBy::DayInterval {
+                start,
+                end,
+                step_days,
+                auto_start,
+                auto_end,
+            } => {
+                format!(
+                    r#" start="{start}" end="{end}" step="{step_days}" autoStart="{}" autoEnd="{}""#,
                     u8::from(auto_start),
                     u8::from(auto_end)
                 )
@@ -277,15 +295,19 @@ impl Groups {
     pub fn base_group(&self, base: usize) -> Option<usize> {
         self.levels
             .iter()
-            .rposition(|g| g.base == base)
+            .position(|g| g.base == base)
             .map(|i| self.source_count + i)
     }
     pub fn date_items(&self, base: usize) -> bool {
         self.levels.iter().any(|g| g.base == base && g.dates)
     }
     pub fn write_fields(&self, out: &mut String) {
-        for level in &self.levels {
-            out.push_str(&level.cache_field());
+        for (i, level) in self.levels.iter().enumerate() {
+            let par = self.levels[(i + 1)..]
+                .iter()
+                .position(|next| next.base == level.base)
+                .map(|rel| self.source_count + i + 1 + rel);
+            out.push_str(&level.cache_field(par));
         }
     }
 }
@@ -560,13 +582,15 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
         let Some(shared) = child(fields[base], "sharedItems") else {
             continue;
         };
-        let raw: Vec<_> = shared
+        let raw: Vec<(Value, bool)> = shared
             .children()
             .filter(roxmltree::Node::is_element)
             .map(|n| {
+                let tag = n.tag_name().name();
                 let val = n.attribute("v").unwrap_or("");
-                crate::pivot_parts2::cache_items::parse_cache_value(n.tag_name().name(), val, sys)
-                    .unwrap_or_else(|| Value::text(val))
+                let parsed = crate::pivot_parts2::cache_items::parse_cache_value(tag, val, sys)
+                    .unwrap_or_else(|| Value::text(val));
+                (parsed, tag == "d")
             })
             .collect();
         let discrete: Option<Vec<usize>> = child(group, "discretePr").map(|d| {
@@ -591,6 +615,16 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
                 "months" => Some(GroupBy::Month),
                 "weeks" => Some(GroupBy::Week),
                 "days" => Some(GroupBy::Day),
+                "hours" => Some(GroupBy::Hours),
+                "minutes" => Some(GroupBy::Minutes),
+                "seconds" => Some(GroupBy::Seconds),
+                "dayInterval" => Some(GroupBy::DayInterval {
+                    start: number(e, "start")?,
+                    end: number(e, "end")?,
+                    step_days: (number(e, "step")?.round().max(1.0)) as u32,
+                    auto_start: matches!(e.attribute("autoStart"), Some("1" | "true")),
+                    auto_end: matches!(e.attribute("autoEnd"), Some("1" | "true")),
+                }),
                 "range" => Some(GroupBy::Bucket(number(e, "step")?)),
                 "monthOfYear" => Some(GroupBy::MonthOfYear),
                 "quarterOfYear" => Some(GroupBy::QuarterOfYear),
@@ -608,8 +642,32 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
                     "years" => Some(GroupBy::Year),
                     "months" => Some(GroupBy::MonthOfYear),
                     "quarters" => Some(GroupBy::QuarterOfYear),
-                    "days" if number(r, "groupInterval").unwrap_or(1.0) == 1.0 => {
-                        Some(GroupBy::Day)
+                    "hours" => Some(GroupBy::Hours),
+                    "minutes" => Some(GroupBy::Minutes),
+                    "seconds" => Some(GroupBy::Seconds),
+                    "days" => {
+                        let interval = number(r, "groupInterval").unwrap_or(1.0);
+                        if (interval - 1.0).abs() < 1e-9 {
+                            Some(GroupBy::Day)
+                        } else if interval > 1.0 {
+                            let start = r
+                                .attribute("startDate")
+                                .and_then(|s| crate::clipboard_xmlss::iso_to_serial(sys, s))
+                                .map(|(s, _)| s)?;
+                            let end = r
+                                .attribute("endDate")
+                                .and_then(|s| crate::clipboard_xmlss::iso_to_serial(sys, s))
+                                .map(|(s, _)| s)?;
+                            Some(GroupBy::DayInterval {
+                                start,
+                                end,
+                                step_days: interval.round().max(1.0) as u32,
+                                auto_start: !matches!(r.attribute("autoStart"), Some("0" | "false")),
+                                auto_end: !matches!(r.attribute("autoEnd"), Some("0" | "false")),
+                            })
+                        } else {
+                            None
+                        }
                     }
                     "range" => Some(GroupBy::BoundedBucket {
                         start: number(r, "startNum")?,
@@ -626,15 +684,18 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
                 let pairs = raw
                     .iter()
                     .zip(map)
-                    .filter_map(|(v, &idx)| {
-                        Some((key(v, &GroupBy::None), labels.get(idx)?.clone()))
+                    .filter_map(|((v, is_date), &idx)| {
+                        Some((
+                            crate::pivot::typed_member_key(v, &GroupBy::None, *is_date),
+                            labels.get(idx)?.clone(),
+                        ))
                     })
                     .collect();
                 Some(GroupBy::Manual(std::sync::Arc::new(pairs)))
             });
         let Some(mode) = mode else { continue };
         let mut keys = vec![Vec::new(); labels.len()];
-        for (k, v) in raw.iter().enumerate() {
+        for (k, (v, is_date)) in raw.iter().enumerate() {
             let idx = discrete
                 .as_ref()
                 .and_then(|m| m.get(k).copied())
@@ -668,14 +729,24 @@ pub(crate) fn parse_levels(xml: &[u8], sys: DateSystem) -> HashMap<usize, Parsed
                                 "months" => month as usize,
                                 "quarters" => month.div_ceil(3) as usize,
                                 "years" => (year - first_year + 1).max(0) as usize,
-                                "days" => ((*value - start).floor() as usize).saturating_add(1),
+                                "days" => {
+                                    let interval = number(range, "groupInterval").unwrap_or(1.0).max(1.0);
+                                    if *value < start {
+                                        0
+                                    } else {
+                                        (((*value - start) / interval).floor() as usize).saturating_add(1)
+                                    }
+                                }
+                                "hours" => crate::pivot::parse_datetime_hms(v).map(|(h, _, _)| h as usize + 1)?,
+                                "minutes" => crate::pivot::parse_datetime_hms(v).map(|(_, m, _)| m as usize + 1)?,
+                                "seconds" => crate::pivot::parse_datetime_hms(v).map(|(_, _, s)| s as usize + 1)?,
                                 _ => return None,
                             })
                         }
                     }
                 });
             if let Some(bucket) = idx.and_then(|idx| keys.get_mut(idx)) {
-                let member = key(v, &mode);
+                let member = crate::pivot::typed_member_key(v, &mode, *is_date);
                 if !bucket.contains(&member) {
                     bucket.push(member);
                 }

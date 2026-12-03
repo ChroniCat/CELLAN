@@ -84,6 +84,50 @@ pub(super) fn field_placement_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_zone_chip_menu(
+    ui: &mut egui::Ui,
+    action: &mut ChipAct,
+    placement: &mut Option<Placement>,
+    payload: impl Fn() -> PivotDragPayload,
+    (zone, index, count): (PivotZone, usize, usize),
+) {
+    if ui
+        .button(if zone == PivotZone::Value {
+            "值字段设置…"
+        } else {
+            "字段设置…"
+        })
+        .clicked()
+    {
+        *action = ChipAct::Click;
+        ui.close_menu();
+    }
+    ui.separator();
+    if let Some(target) = field_placement_menu(ui, Some(zone)) {
+        *placement = Some((payload(), target, None));
+    }
+    if count > 1 {
+        ui.separator();
+        for (title, at, enabled) in [
+            ("上移", index.saturating_sub(1), index > 0),
+            ("下移", index + 2, index + 1 < count),
+            ("移至开头", 0, index > 0),
+            ("移至末尾", count, index + 1 < count),
+        ] {
+            if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+                *placement = Some((payload(), zone, Some(at)));
+                ui.close_menu();
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("移除字段").clicked() {
+        *action = ChipAct::Remove;
+        ui.close_menu();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_zone_chip(
     ui: &mut egui::Ui,
     text: &str,
@@ -131,6 +175,30 @@ pub(super) fn draw_zone_chip(
                 {
                     action = ChipAct::Remove;
                 }
+                let menu_id = ui.make_persistent_id(("pivot_chip_menu", zone as u8, index, col));
+                let drop_btn = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("▾").size(10.5).color(pal.text_weak))
+                            .frame(false),
+                    )
+                    .on_hover_text(if zone == PivotZone::Value {
+                        "值字段菜单（设置 / 移动 / 移除）"
+                    } else {
+                        "字段菜单（设置 / 移动 / 移除）"
+                    });
+                if drop_btn.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(menu_id));
+                }
+                egui::popup_below_widget(
+                    ui,
+                    menu_id,
+                    &drop_btn,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        ui.set_min_width(136.0);
+                        draw_zone_chip_menu(ui, &mut action, placement, payload, (zone, index, count));
+                    },
+                );
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let label = ui.add_sized(
                         [ui.available_width(), ui.spacing().interact_size.y],
@@ -154,40 +222,7 @@ pub(super) fn draw_zone_chip(
                         action = ChipAct::Click;
                     }
                     label.context_menu(|ui| {
-                        if ui
-                            .button(if zone == PivotZone::Value {
-                                "值字段设置…"
-                            } else {
-                                "字段设置…"
-                            })
-                            .clicked()
-                        {
-                            action = ChipAct::Click;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if let Some(target) = field_placement_menu(ui, Some(zone)) {
-                            *placement = Some((payload(), target, None));
-                        }
-                        if count > 1 {
-                            ui.separator();
-                            for (title, at, enabled) in [
-                                ("上移", index.saturating_sub(1), index > 0),
-                                ("下移", index + 2, index + 1 < count),
-                                ("移至开头", 0, index > 0),
-                                ("移至末尾", count, index + 1 < count),
-                            ] {
-                                if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
-                                    *placement = Some((payload(), zone, Some(at)));
-                                    ui.close_menu();
-                                }
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("移除字段").clicked() {
-                            action = ChipAct::Remove;
-                            ui.close_menu();
-                        }
+                        draw_zone_chip_menu(ui, &mut action, placement, payload, (zone, index, count));
                     });
                 });
             });

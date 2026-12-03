@@ -676,3 +676,156 @@ fn pivot_custom_sort_preserves_report_amounts_and_drilldown_when_selection_overl
         assert_eq!(details.value(2, 0), Value::Empty);
     }
 }
+
+#[test]
+fn pivot_protection_blocks_mutation_paths_and_partial_structural_slices() {
+    let _env = TestEnv::new("pivot-batch1-protection-guards");
+    let mut app = report_app(false);
+    // Move pivot down to row 2 so we can test inserting a row above (allowed) vs slicing middle (blocked).
+    let pid = app.wb.pivots[0].id;
+    app.wb.pivots[0].anchor = (2, 0);
+    app.wb.pivots[0].spec.rows.push(AxisField::plain(0));
+    app.wb.pivots[0].spec.rows.truncate(1);
+    app.recompute_pivot_by_id(pid, "reanchor", false);
+    assert_eq!(app.wb.pivots[0].rect, (2, 0, 4, 1));
+    let orig_val = app.wb.sheet(1).value(3, 1);
+    assert_eq!(orig_val, Value::Number(100.0));
+
+    // 1. Drag move overlapping pivot is refused
+    app.sheet_idx = 1;
+    app.sel = (3, 1);
+    app.sel_end = (3, 1);
+    assert!(!app.move_selection_with_history(0, 3, true));
+    assert_eq!(app.wb.sheet(1).value(3, 1), Value::Number(100.0));
+
+    // 2. Drag copy INTO pivot is refused
+    app.wb.sheet_mut(1).set(3, 4, number(999.0));
+    app.sel = (3, 4);
+    app.sel_end = (3, 4);
+    app.copy_selection_by(0, -3);
+    assert_eq!(app.wb.sheet(1).value(3, 1), Value::Number(100.0));
+
+    // 3. Smart fill / fill_cmd / fill_down overlapping pivot are refused
+    app.wb.sheet_mut(1).set(1, 1, number(777.0));
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    app.smart_fill_to_mode(3, true, crate::fill_seq::FillMode::CopyCells, false);
+    assert_eq!(app.wb.sheet(1).value(3, 1), Value::Number(100.0));
+
+    app.sel = (1, 1);
+    app.sel_end = (3, 1);
+    app.fill_down();
+    assert_eq!(app.wb.sheet(1).value(3, 1), Value::Number(100.0));
+
+    app.fill_cmd(true);
+    assert_eq!(app.wb.sheet(1).value(3, 1), Value::Number(100.0));
+
+    // 4. Ctrl+Enter bulk fill overlapping pivot is refused
+    app.sel = (1, 1);
+    app.sel_end = (3, 1);
+    app.editing = Some(crate::EditState::new("888".into()));
+    assert!(!app.commit_edit_fill_selection());
+    app.editing = None;
+    assert_eq!(app.wb.sheet(1).value(3, 1), Value::Number(100.0));
+
+    // 5. Partial row/col delete or insert slicing the pivot is refused, while inserting above shifts it cleanly
+    app.structural(sheetcore::structural::Structural::DeleteRows { at: 3, n: 1 });
+    assert_eq!(app.wb.pivots[0].rect, (2, 0, 4, 1));
+    assert!(app.status.contains("透视表"), "{}", app.status);
+
+    app.structural(sheetcore::structural::Structural::InsertRows { at: 3, n: 1 });
+    assert_eq!(app.wb.pivots[0].rect, (2, 0, 4, 1));
+
+    app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    assert_eq!(app.wb.pivots[0].rect, (3, 0, 5, 1));
+
+    // 6. Format Painter copies style onto pivot WITHOUT injecting merges
+    app.wb.sheet_mut(1).merge_range(10, 0, 10, 1);
+    let yellow = app.wb.styles.intern(sheetcore::style::CellStyle {
+        fill: Some([255, 255, 0]),
+        ..Default::default()
+    });
+    app.wb.sheet_mut(1).set_style(10, 0, yellow);
+    app.sel = (10, 0);
+    app.sel_end = (10, 1);
+    app.ribbon_action("FormatPainter", &egui::Context::default());
+    app.sel = (4, 0);
+    app.sel_end = (4, 1);
+    app.apply_format_painter();
+    assert!(!app.wb.sheet(1).merges.contains(&(4, 0, 4, 1)));
+    assert_eq!(app.wb.styles.get(app.wb.sheet(1).style_of(4, 0)).fill, Some([255, 255, 0]));
+}
+
+#[test]
+fn pivot_chart_compact_layout_unlink_on_delete_cross_sheet_auto_refresh_and_ext_delete() {
+    let _env = TestEnv::new("pivot-batch1-chart-autorefresh-ext");
+    let mut app = report_app(true);
+    // Rename report sheet to contain a space to verify pivot_source quoting
+    app.wb.sheets[1].name = "Q1 Report".into();
+    // Add a second row field in Compact layout so GroupHeader rows exist
+    let src = &mut app.wb.sheets[0];
+    src.set(0, 2, text("City"));
+    src.set(1, 2, text("Beijing"));
+    src.set(2, 0, text("South"));
+    src.set(2, 1, number(250.0));
+    src.set(2, 2, text("Shanghai"));
+    let pid = app.wb.pivots[0].id;
+    app.wb.pivots[0].spec.source = (0, 0, 2, 2);
+    app.wb.pivots[0].spec.rows = vec![AxisField::plain(0), AxisField::plain(2)];
+    app.wb.pivots[0].options.report_layout = ReportLayout::Compact;
+    app.wb.pivots[0].ensure_ext_synced();
+    app.recompute_pivot_by_id(pid, "compact", false);
+
+    // Create PivotChart from Compact layout
+    app.sheet_idx = 1;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    assert!(app.run_pivot_command("PivotChart"));
+    assert_eq!(app.wb.sheet(1).charts.len(), 1);
+    assert_eq!(app.wb.sheet(1).charts[0].pivot_source, "'[]Q1 Report'!Sales");
+
+    // Delete pivot unlinks chart.pivot_source; Undo restores it
+    app.delete_pivot_by_id(pid);
+    assert!(app.wb.pivots.is_empty());
+    assert!(app.wb.sheet(1).charts[0].pivot_source.is_empty());
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.pivots.len(), 1);
+    assert_eq!(app.wb.sheet(1).charts[0].pivot_source, "'[]Q1 Report'!Sales");
+
+    // Cross-sheet auto_refresh: edit Data sheet while sheet_idx == 0 (NOT viewing Report sheet!)
+    app.sheet_idx = 0;
+    app.wb.sheet_mut(0).set(1, 1, number(500.0));
+    app.tick_pivot_auto_refresh();
+    let p_rect = app.wb.pivots[0].rect;
+    assert_eq!(app.wb.sheet(1).value(p_rect.2, p_rect.3), Value::Number(750.0));
+
+    // Toggle row/col headers via ribbon command
+    app.sheet_idx = 1;
+    app.sel = (0, 0);
+    assert!(app.wb.pivots[0].options.show_col_headers);
+    assert!(app.run_pivot_command("PivotShowColHeaders"));
+    assert!(!app.wb.pivots[0].options.show_col_headers);
+    assert!(app.run_pivot_command("PivotShowRowHeaders"));
+    assert!(!app.wb.pivots[0].options.show_row_headers);
+
+    // External pivot FieldList toggle & PivotDelete
+    let report_id = app.wb.sheet(1).identity;
+    app.wb.sheet_mut(1).set(20, 0, text("ExtPivotHeader"));
+    app.wb.external_pivots.push(
+        sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+            report_id,
+            "ExtSales".into(),
+            "xl/pivotTables/pivotTable9.xml".into(),
+            (20, 0, 22, 2),
+        ),
+    );
+    app.sel = (20, 0);
+    app.sel_end = (20, 0);
+    assert!(app.pivot_ui.desktop_sidebar_open());
+    assert!(app.run_pivot_command("PivotFieldList"));
+    assert!(!app.pivot_ui.desktop_sidebar_open());
+    assert!(app.run_pivot_command("PivotDelete"));
+    assert!(app.wb.external_pivots.is_empty());
+    assert_eq!(app.wb.sheet(1).value(20, 0), Value::Empty);
+    assert!(app.wb.pivots_removed_parts.iter().any(|p| p == "xl/pivotTables/pivotTable9.xml"));
+}
