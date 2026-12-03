@@ -120,7 +120,12 @@ fn visit_stats_values(
             .as_ref()
             .is_some_and(|f| !f.allows.is_empty() || !f.criteria.is_empty());
     let compiled_filter = filter_check_needed
-        .then(|| sheet.filter.as_ref().map(filter_choices::CompiledFilter::new))
+        .then(|| {
+            sheet
+                .filter
+                .as_ref()
+                .map(|f| filter_choices::CompiledFilter::new(sheet, f))
+        })
         .flatten();
     let has_any_hidden = sheet_has_zero_height_rows(sheet)
         || !sheet.hidden_rows.is_empty()
