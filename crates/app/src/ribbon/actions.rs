@@ -471,6 +471,9 @@ impl SheetApp {
             "PivotToggleAutoRefresh" => {
                 st.checked = self.active_pivot().is_some_and(|p| p.options.auto_refresh);
             }
+            "PivotToggleChartFieldButtons" => {
+                st.checked = !self.pivot_ui.hide_chart_field_buttons;
+            }
             "PivotToggleDataBars" => {
                 st.checked = self.active_pivot().is_some_and(|p| p.options.show_data_bars);
             }
@@ -1672,9 +1675,10 @@ impl SheetApp {
                 }
             }
             // ---------------------------------------------------- 数据透视表分析 & 设计
-            "PivotShowFilterPages" | "PivotMove" | "PivotClearFields" | "PivotClearFilters" | "PivotSelectReport" | "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotToggleGenerateGetPivotData" | "PivotToggleDrillButtons" | "PivotToggleFieldHeaders" | "PivotGroupSelection" | "PivotGroupField" | "PivotUngroup" | "PivotInsertSlicer" | "PivotTimeline" | "PivotChart" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
+            "PivotShowFilterPages" | "PivotMove" | "PivotClearFields" | "PivotClearFilters" | "PivotSelectReport" | "PivotSelectLabelsAndData" | "PivotSelectLabels" | "PivotSelectValues" | "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotToggleGenerateGetPivotData" | "PivotToggleDrillButtons" | "PivotToggleFieldHeaders" | "PivotToggleChartFieldButtons" | "PivotActiveFieldSettings" | "PivotReportConnections" | "PivotGroupSelection" | "PivotGroupField" | "PivotUngroup" | "PivotInsertSlicer" | "PivotTimeline" | "PivotChart" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotCalcItem" | "PivotSolveOrder" | "PivotListFormulas" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
             "PivotLayoutCompact" | "PivotLayoutOutline" | "PivotLayoutTabular" | "PivotSubtotalsBottom" | "PivotSubtotalsTop" | "PivotSubtotalsOff" | "PivotGrandBoth" | "PivotGrandRow" | "PivotGrandCol" | "PivotGrandOff" | "PivotRepeatLabels" | "PivotBlankLines" => { self.run_pivot_command(action); }
-            "PivotShowRowHeaders" | "PivotShowColHeaders" | "PivotBandedRows" | "PivotBandedCols" | "PivotToggleDataBars" | "PivotToggleOutliers" | "PivotStyleBlue" | "PivotStyleGreen" | "PivotStyleSlate" | "PivotStyleAmber" | "PivotStyleDark" | "PivotStyleMinimal" => { self.run_pivot_command(action); }
+            "PivotShowRowHeaders" | "PivotShowColHeaders" | "PivotBandedRows" | "PivotBandedCols" | "PivotToggleDataBars" | "PivotToggleOutliers" | "PivotStyleBlue" | "PivotStyleGreen" | "PivotStyleSlate" | "PivotStyleAmber" | "PivotStyleDark" | "PivotStyleMinimal" | "PivotClearStyle" => { self.run_pivot_command(action); }
+            a if a.starts_with("PivotApplyStyle:") => { self.run_pivot_command(a); }
             "TableSelect" => {
                 if let Some(t) = self.table_at_sel() {
                     self.sel = (t.range.0, t.range.1);

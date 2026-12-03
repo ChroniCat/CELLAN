@@ -62,14 +62,14 @@ pub(super) fn slicer_click_selection(
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct FieldFilterSettings {
+pub(super) struct FieldFilterSettings {
     col: u32,
     group: GroupBy,
     // A page field stores included keys, an axis field stores hidden keys.
     items: Vec<String>,
     page_multiple: bool,
-    sort: FieldSortMode,
-    top_n: Option<TopNFilter>,
+    pub(super) sort: FieldSortMode,
+    pub(super) top_n: Option<TopNFilter>,
     label_filter: Option<PivotPredicate>,
     date_filter: Option<DateFilter>,
     value_filter: Option<(usize, PivotPredicate)>,
@@ -140,25 +140,33 @@ impl FieldFilterSettings {
 #[derive(Clone, Debug)]
 pub(super) struct GridFilterField {
     target: PivotFilterTarget,
+    pub(super) field_name: String,
     original: FieldFilterSettings,
     pub(super) items: Vec<DistinctFieldItem>,
-    selected: HashSet<String>,
-    selection_changed: bool,
+    pub(super) selected: HashSet<String>,
+    pub(super) selection_changed: bool,
     page_multiple: bool,
-    search: String,
-    sort: FieldSortMode,
-    top_n: Option<TopNFilter>,
+    pub(super) search: String,
+    pre_search_selected: Option<HashSet<String>>,
+    pub(super) append_search: bool,
+    pub(super) sort: FieldSortMode,
+    pub(super) top_n: Option<TopNFilter>,
     top_n_input: String,
-    label_filter: Option<PivotPredicate>,
+    pub(super) label_filter: Option<PivotPredicate>,
     date: Option<DateDraft>,
-    value_filter: Option<(usize, PivotPredicate)>,
-    value_idx: usize,
+    date_system: Option<sheetcore::model::DateSystem>,
+    expanded_years: HashSet<i32>,
+    expanded_months: HashSet<(i32, u32)>,
+    pub(super) value_filter: Option<(usize, PivotPredicate)>,
+    pub(super) sort_value_idx: usize,
+    pub(super) filter_value_idx: usize,
     pub(super) last_scroll_y: f32,
 }
 
 impl GridFilterField {
     fn new(
         target: PivotFilterTarget,
+        field_name: String,
         original: FieldFilterSettings,
         items: Vec<DistinctFieldItem>,
         dates: Option<sheetcore::model::DateSystem>,
@@ -167,18 +175,23 @@ impl GridFilterField {
         let selected = selected_member_keys(&items, &original.items, is_page);
         let sort = original.sort;
         let top_n = original.top_n;
-        let value_idx = original
+        let sort_value_idx = match sort {
+            FieldSortMode::ValueAsc(i) | FieldSortMode::ValueDesc(i) => i,
+            _ => 0,
+        };
+        let filter_value_idx = original
             .value_filter
             .as_ref()
             .map(|(i, _)| *i)
-            .unwrap_or_else(|| match sort {
-                FieldSortMode::ValueAsc(i) | FieldSortMode::ValueDesc(i) => i,
-                _ => top_n.map_or(0, |tn| tn.value_idx),
-            });
+            .unwrap_or_else(|| top_n.map_or(0, |tn| tn.value_idx));
         Self {
             target,
+            field_name,
             label_filter: original.label_filter.clone(),
             date: dates.map(|sys| DateDraft::new(sys, original.date_filter)),
+            date_system: dates,
+            expanded_years: HashSet::new(),
+            expanded_months: HashSet::new(),
             value_filter: original.value_filter.clone(),
             page_multiple: original.page_multiple
                 || (!original.items.is_empty() && is_page && selected.len() > 1),
@@ -187,16 +200,64 @@ impl GridFilterField {
             selected,
             selection_changed: false,
             search: String::new(),
+            pre_search_selected: None,
+            append_search: false,
             sort,
             top_n,
             top_n_input: top_n.map_or(10.0, |tn| tn.threshold).to_string(),
-            value_idx,
+            sort_value_idx,
+            filter_value_idx,
             last_scroll_y: 0.0,
         }
     }
 
+    pub(super) fn has_active_filter(&self) -> bool {
+        self.selected.len() < self.items.len()
+            || self.top_n.is_some()
+            || self.label_filter.is_some()
+            || self.date.as_ref().and_then(DateDraft::value).is_some()
+            || self.value_filter.is_some()
+    }
+
+    pub(super) fn clear_field_filter(&mut self) {
+        self.selected = self.items.iter().map(|it| it.key.clone()).collect();
+        self.selection_changed = true;
+        self.search.clear();
+        self.pre_search_selected = None;
+        self.append_search = false;
+        self.top_n = None;
+        self.label_filter = None;
+        self.value_filter = None;
+        if let Some(sys) = self.date_system {
+            self.date = Some(DateDraft::new(sys, None));
+        }
+    }
+
+    fn effective_selected(&self) -> HashSet<String> {
+        if self.search.trim().is_empty() {
+            return self.selected.clone();
+        }
+        let matched_checked: HashSet<String> = self
+            .items
+            .iter()
+            .filter(|it| pivot_item_matches_query(it, &self.search) && self.selected.contains(&it.key))
+            .map(|it| it.key.clone())
+            .collect();
+        if self.append_search {
+            let mut merged = self
+                .pre_search_selected
+                .clone()
+                .unwrap_or_else(|| self.selected.clone());
+            merged.extend(matched_checked);
+            merged
+        } else {
+            matched_checked
+        }
+    }
+
     fn valid(&self) -> bool {
-        !self.selected.is_empty()
+        let eff = self.effective_selected();
+        (!eff.is_empty() || self.items.is_empty())
             && self.date.as_ref().is_none_or(DateDraft::valid)
             && self
                 .label_filter
@@ -211,17 +272,18 @@ impl GridFilterField {
                 .is_none_or(|t| t.mode.parse_threshold(&self.top_n_input).is_some())
     }
 
-    fn settings(&self) -> FieldFilterSettings {
+    pub(super) fn settings(&self) -> FieldFilterSettings {
         let mut result = self.original.clone();
         result.page_multiple = self.page_multiple;
-        if self.selection_changed {
+        if self.selection_changed || !self.search.trim().is_empty() {
             let is_page = matches!(self.target, PivotFilterTarget::PageFilter(_));
-            result.items = if is_page && self.selected.len() == self.items.len() {
+            let eff = self.effective_selected();
+            result.items = if is_page && eff.len() == self.items.len() {
                 Vec::new()
             } else {
                 self.items
                     .iter()
-                    .filter(|it| self.selected.contains(&it.key) == is_page)
+                    .filter(|it| eff.contains(&it.key) == is_page)
                     .map(|it| it.key.clone())
                     .collect()
             };
@@ -237,6 +299,206 @@ impl GridFilterField {
             tn.threshold = threshold;
         }
         result
+    }
+
+    /// WPS 日期层次勾选树（年 → 月 → 日，空搜索且为日期字段时启用）
+    fn draw_date_tree_items(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        height: f32,
+        salt: impl std::hash::Hash,
+        date_system: sheetcore::model::DateSystem,
+    ) -> bool {
+        let mut tree: std::collections::BTreeMap<
+            i32,
+            std::collections::BTreeMap<u32, Vec<(u32, usize)>>,
+        > = std::collections::BTreeMap::new();
+        let mut non_dates: Vec<usize> = Vec::new();
+        sheetcore::formula::with_date_system(date_system, || {
+            for (idx, it) in self.items.iter().enumerate() {
+                let val = sheetcore::pivot::member_number(&it.key)
+                    .map(Value::Number)
+                    .unwrap_or_else(|| Value::Text(member_caption(&it.key).as_ref().into()));
+                if let Some((y, m, d)) = sheetcore::pivot::parse_date_ymd(&val) {
+                    tree.entry(y).or_default().entry(m).or_default().push((d, idx));
+                } else {
+                    non_dates.push(idx);
+                }
+            }
+        });
+        if tree.is_empty() {
+            return false;
+        }
+        for months in tree.values_mut() {
+            for days in months.values_mut() {
+                days.sort_by_key(|&(d, idx)| (d, idx));
+            }
+        }
+        let pal = theme::palette();
+        // 顶部搜索框（输入字符后自动切回扁平搜索列表）
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.add_sized(
+                [width, 24.0],
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(width)
+                    .hint_text("搜索日期或筛选值…"),
+            );
+        });
+        ui.add_space(4.0);
+
+        let sel_count = self.items.iter().filter(|it| self.selected.contains(&it.key)).count();
+        let all_on = !self.items.is_empty() && sel_count == self.items.len();
+        let mixed_all = sel_count > 0 && sel_count < self.items.len();
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(4, 0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_width((width - 8.0).max(120.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}/{}", sel_count, self.items.len()))
+                                .size(11.0)
+                                .color(pal.text_weak),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if ui_kit::checklist_row(ui, "(全选)", all_on, mixed_all, 22.0) {
+                                self.selection_changed = true;
+                                if all_on {
+                                    self.selected.clear();
+                                } else {
+                                    self.selected = self.items.iter().map(|it| it.key.clone()).collect();
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        ui.add_space(3.0);
+
+        egui::Frame::NONE
+            .fill(pal.page_bg)
+            .stroke(Stroke::new(1.0, pal.card_border))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                let sc = egui::ScrollArea::vertical()
+                    .id_salt((salt, "date_tree"))
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .min_scrolled_height(height.min(120.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width((width - 14.0).max(100.0));
+                        for (&y, months) in &tree {
+                            let y_keys: Vec<usize> = months
+                                .values()
+                                .flat_map(|v| v.iter().map(|&(_, i)| i))
+                                .collect();
+                            let y_sel = y_keys
+                                .iter()
+                                .filter(|&&i| self.selected.contains(&self.items[i].key))
+                                .count();
+                            let y_all = !y_keys.is_empty() && y_sel == y_keys.len();
+                            let y_mix = y_sel > 0 && y_sel < y_keys.len();
+                            let y_exp = self.expanded_years.contains(&y);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if ui.small_button(if y_exp { "▾" } else { "▸" }).clicked() {
+                                    if y_exp {
+                                        self.expanded_years.remove(&y);
+                                    } else {
+                                        self.expanded_years.insert(y);
+                                    }
+                                }
+                                if ui_kit::checklist_row(ui, &format!("{y}年"), y_all, y_mix, 20.0) {
+                                    self.selection_changed = true;
+                                    for i in &y_keys {
+                                        if y_all {
+                                            self.selected.remove(&self.items[*i].key);
+                                        } else {
+                                            self.selected.insert(self.items[*i].key.clone());
+                                        }
+                                    }
+                                }
+                            });
+                            if y_exp {
+                                for (&m, days) in months {
+                                    let m_sel = days
+                                        .iter()
+                                        .filter(|&&(_, i)| self.selected.contains(&self.items[i].key))
+                                        .count();
+                                    let m_all = !days.is_empty() && m_sel == days.len();
+                                    let m_mix = m_sel > 0 && m_sel < days.len();
+                                    let m_exp = self.expanded_months.contains(&(y, m));
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(16.0);
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if ui.small_button(if m_exp { "▾" } else { "▸" }).clicked() {
+                                            if m_exp {
+                                                self.expanded_months.remove(&(y, m));
+                                            } else {
+                                                self.expanded_months.insert((y, m));
+                                            }
+                                        }
+                                        if ui_kit::checklist_row(
+                                            ui,
+                                            &format!("{m}月"),
+                                            m_all,
+                                            m_mix,
+                                            20.0,
+                                        ) {
+                                            self.selection_changed = true;
+                                            for &(_, i) in days {
+                                                if m_all {
+                                                    self.selected.remove(&self.items[i].key);
+                                                } else {
+                                                    self.selected.insert(self.items[i].key.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if m_exp {
+                                        for &(d, idx) in days {
+                                            let it = &self.items[idx];
+                                            let on = self.selected.contains(&it.key);
+                                            let day_lbl = if days.iter().filter(|&&(dd, _)| dd == d).count() > 1 {
+                                                it.label.clone()
+                                            } else {
+                                                format!("{d}日")
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(36.0);
+                                                if ui_kit::checklist_row(ui, &day_lbl, on, false, 20.0) {
+                                                    self.selection_changed = true;
+                                                    if on {
+                                                        self.selected.remove(&it.key);
+                                                    } else {
+                                                        self.selected.insert(it.key.clone());
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for idx in non_dates {
+                            let it = &self.items[idx];
+                            let on = self.selected.contains(&it.key);
+                            if ui_kit::checklist_row(ui, &it.label, on, false, 20.0) {
+                                self.selection_changed = true;
+                                if on {
+                                    self.selected.remove(&it.key);
+                                } else {
+                                    self.selected.insert(it.key.clone());
+                                }
+                            }
+                        }
+                    });
+                self.last_scroll_y = sc.state.offset.y;
+            });
+        true
     }
 
     fn draw_single_page_items(&mut self, ui: &mut egui::Ui, width: f32, height: f32, salt: impl std::hash::Hash) {
@@ -271,18 +533,47 @@ impl GridFilterField {
             ui.selectable_value(&mut self.sort, FieldSortMode::PinyinAsc, "A→Z");
             ui.selectable_value(&mut self.sort, FieldSortMode::PinyinDesc, "Z→A");
             if !value_names.is_empty() {
+                self.sort_value_idx = self.sort_value_idx.min(value_names.len() - 1);
                 ui.selectable_value(
                     &mut self.sort,
-                    FieldSortMode::ValueDesc(self.value_idx),
+                    FieldSortMode::ValueDesc(self.sort_value_idx),
                     "按值↓",
                 );
                 ui.selectable_value(
                     &mut self.sort,
-                    FieldSortMode::ValueAsc(self.value_idx),
+                    FieldSortMode::ValueAsc(self.sort_value_idx),
                     "按值↑",
                 );
             }
         });
+        if value_names.len() > 1
+            && matches!(
+                self.sort,
+                FieldSortMode::ValueAsc(_) | FieldSortMode::ValueDesc(_)
+            )
+        {
+            ui.horizontal(|ui| {
+                ui.label("排序依据");
+                let prev = self.sort_value_idx;
+                self.sort_value_idx = self.sort_value_idx.min(value_names.len() - 1);
+                egui::ComboBox::from_id_salt("pivot_sort_value")
+                    .selected_text(&value_names[self.sort_value_idx])
+                    .show_ui(ui, |ui| {
+                        for (i, name) in value_names.iter().enumerate() {
+                            ui.selectable_value(&mut self.sort_value_idx, i, name);
+                        }
+                    });
+                if self.sort_value_idx != prev {
+                    self.sort = match self.sort {
+                        FieldSortMode::ValueAsc(_) => FieldSortMode::ValueAsc(self.sort_value_idx),
+                        FieldSortMode::ValueDesc(_) => {
+                            FieldSortMode::ValueDesc(self.sort_value_idx)
+                        }
+                        other => other,
+                    };
+                }
+            });
+        }
         if let Some(dates) = &mut self.date {
             dates.draw(ui);
         }
@@ -294,27 +585,22 @@ impl GridFilterField {
         }
         if value_names.len() > 1 {
             ui.horizontal(|ui| {
-                ui.label("依据");
-                let previous = self.value_idx;
-                self.value_idx = self.value_idx.min(value_names.len() - 1);
+                ui.label("筛选依据");
+                let previous = self.filter_value_idx;
+                self.filter_value_idx = self.filter_value_idx.min(value_names.len() - 1);
                 egui::ComboBox::from_id_salt("pivot_filter_value")
-                    .selected_text(&value_names[self.value_idx])
+                    .selected_text(&value_names[self.filter_value_idx])
                     .show_ui(ui, |ui| {
                         for (i, name) in value_names.iter().enumerate() {
-                            ui.selectable_value(&mut self.value_idx, i, name);
+                            ui.selectable_value(&mut self.filter_value_idx, i, name);
                         }
                     });
-                if self.value_idx != previous {
-                    self.sort = match self.sort {
-                        FieldSortMode::ValueAsc(_) => FieldSortMode::ValueAsc(self.value_idx),
-                        FieldSortMode::ValueDesc(_) => FieldSortMode::ValueDesc(self.value_idx),
-                        other => other,
-                    };
+                if self.filter_value_idx != previous {
                     if let Some(top) = &mut self.top_n {
-                        top.value_idx = self.value_idx;
+                        top.value_idx = self.filter_value_idx;
                     }
                     if let Some((idx, _)) = &mut self.value_filter {
-                        *idx = self.value_idx;
+                        *idx = self.filter_value_idx;
                     }
                 }
             });
@@ -398,13 +684,13 @@ impl GridFilterField {
                 condition = None;
             }
             if by_value {
-                self.value_filter = condition.map(|c| (self.value_idx, c));
+                self.value_filter = condition.map(|c| (self.filter_value_idx, c));
                 self.top_n = if let Choice::Rank(kind) = chosen {
                     Some(TopNFilter {
                         kind,
                         ..self
                             .top_n
-                            .unwrap_or(TopNFilter::items(kind, 10, self.value_idx))
+                            .unwrap_or(TopNFilter::items(kind, 10, self.filter_value_idx))
                     })
                 } else {
                     None
@@ -446,7 +732,7 @@ impl GridFilterField {
 pub(crate) struct PivotFilterPopupState {
     pivot_id: u64,
     anchor_pos: Pos2,
-    fields: Vec<GridFilterField>,
+    pub(super) fields: Vec<GridFilterField>,
     active: usize,
     choices: Vec<(PivotFilterTarget, String)>,
     value_names: Vec<String>,
@@ -479,8 +765,10 @@ impl SheetApp {
                         settings.col,
                     )
                 });
+        let field_name = self.field_header_name(&model, settings.col);
         Some(GridFilterField::new(
             target,
+            field_name,
             settings,
             items,
             has_dates.then_some(self.wb.date_system),
@@ -649,6 +937,17 @@ impl SheetApp {
                             });
                         }
                         let field = &mut st.fields[st.active];
+                        let has_flt = field.has_active_filter();
+                        let clear_lbl = format!("从「{}」中清除筛选", field.field_name);
+                        if ui
+                            .add_enabled(
+                                has_flt,
+                                egui::Button::new(egui::RichText::new(clear_lbl).size(11.5)),
+                            )
+                            .clicked()
+                        {
+                            field.clear_field_filter();
+                        }
                         if !is_page {
                             field.draw_sort_filter(ui, &st.value_names);
                             ui.separator();
@@ -659,8 +958,15 @@ impl SheetApp {
                                 field.selection_changed = true;
                             }
                         }
+                        let was_searching = !field.search.trim().is_empty();
                         if is_page && !field.page_multiple {
                             field.draw_single_page_items(ui, width, list_h, scroll_salt);
+                        } else if !is_page
+                            && field.search.trim().is_empty()
+                            && let Some(ds) = field.date_system
+                            && field.draw_date_tree_items(ui, width, list_h, scroll_salt, ds)
+                        {
+                            // 日期层次勾选树（年→月→日）已渲染
                         } else {
                             let list = ui_kit::filter_list_box(
                                 ui,
@@ -681,6 +987,17 @@ impl SheetApp {
                             );
                             field.last_scroll_y = list.scroll_y;
                             field.selection_changed |= list.changed;
+                        }
+                        let is_searching = !field.search.trim().is_empty();
+                        if !was_searching && is_searching {
+                            field.pre_search_selected = Some(field.selected.clone());
+                        } else if was_searching && !is_searching {
+                            field.pre_search_selected = None;
+                            field.append_search = false;
+                        }
+                        if is_searching && (!is_page || field.page_multiple) {
+                            ui.checkbox(&mut field.append_search, "将当前所选内容添加到筛选器")
+                                .on_hover_text("勾选后保留已选项目并将当前搜索匹配项合并到筛选结果");
                         }
 
                         ui.add_space(6.0);
@@ -748,6 +1065,7 @@ mod tests {
     fn rank_units_validate_input_and_restore_the_measure_and_threshold() {
         let mut field = GridFilterField::new(
             PivotFilterTarget::RowField(0),
+            "地区".into(),
             FieldFilterSettings {
                 page_multiple: false,
                 col: 0,

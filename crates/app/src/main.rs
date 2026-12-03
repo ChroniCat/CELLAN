@@ -35602,6 +35602,11 @@ impl eframe::App for SheetApp {
             || self.pivot_ui.options_pivot_id.is_some()
             || self.pivot_ui.group_dialog.is_some()
             || self.pivot_ui.more_sort.is_some()
+            || self.pivot_ui.calc_field_dialog.is_some()
+            || self.pivot_ui.calc_item_dialog.is_some()
+            || self.pivot_ui.solve_order_dialog.is_some()
+            || self.pivot_ui.slicer_settings_dialog.is_some()
+            || self.pivot_ui.report_connections_dialog.is_some()
             || self.pivot_ui.slicer_picker_pivot_id.is_some()
             || self.pivot_ui.create_wizard.as_ref().is_some_and(|w| w.pick_target.is_none())
             || self.pivot_ui.change_source.as_ref().is_some_and(|d| !d.picking);
@@ -36160,6 +36165,11 @@ impl eframe::App for SheetApp {
         self.draw_pivot_filter_pages(ctx);
         self.draw_pivot_change_source_dialog(ctx);
         self.draw_pivot_options_dialog(ctx);
+        self.draw_pivot_calc_field_dialog(ctx);
+        self.draw_pivot_calc_item_dialog(ctx);
+        self.draw_pivot_solve_order_dialog(ctx);
+        self.draw_pivot_slicer_settings_dialog(ctx);
+        self.draw_pivot_report_connections_dialog(ctx);
         self.draw_pivot_group_dialog(ctx);
         self.draw_pivot_more_sort_dialog(ctx);
         self.draw_pivot_grid_filter_popup(ctx);

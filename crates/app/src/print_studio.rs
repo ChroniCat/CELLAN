@@ -646,7 +646,8 @@ impl SheetApp {
 
             for idx in sheet_indices {
                 let sh = &wb_snap.sheets[idx];
-                let setup = effective_setup_for_scope(sh, &sh.page, scope, sel_rect);
+                let eff_base = sheetcore::print::effective_page_setup(&wb_snap, idx);
+                let setup = effective_setup_for_scope(sh, &eff_base, scope, sel_rect);
                 let layout = paginate(sh, &setup);
                 let (pw, ph) = layout.page_size;
                 let page_list = if scope == 1 {
@@ -791,7 +792,8 @@ impl SheetApp {
         if self.print_studio.scope == 2 {
             wb_snap.sheets[si].page.print_area = Some(self.sel_rect());
         }
-        let total = paginate(&wb_snap.sheets[si], &wb_snap.sheets[si].page)
+        let eff_pdf_page = sheetcore::print::effective_page_setup(&wb_snap, si);
+        let total = paginate(&wb_snap.sheets[si], &eff_pdf_page)
             .pages
             .len()
             .max(1);
@@ -853,8 +855,9 @@ impl SheetApp {
         };
         let Some(target) = self.selected_export_target(&path) else { return };
         let dpi = self.print_studio.png_dpi;
+        let eff_base = sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx);
         let sheet = self.wb.sheet(self.sheet_idx);
-        let setup = effective_setup_for_scope(sheet, &sheet.page, self.print_studio.scope, self.sel_rect());
+        let setup = effective_setup_for_scope(sheet, &eff_base, self.print_studio.scope, self.sel_rect());
         let layout = paginate(sheet, &setup);
         let pi = self.preview_page.min(layout.pages.len().saturating_sub(1));
         let out = page_ops_with(&self.wb, self.sheet_idx, &layout, pi, self.wb.path.as_deref());
@@ -898,12 +901,16 @@ impl SheetApp {
                 sheet.page.clone()
             }
         };
-        let eff_setup = effective_setup_for_scope(
+        let mut eff_setup = effective_setup_for_scope(
             self.wb.sheet(self.sheet_idx),
             &base_setup,
             self.print_studio.scope,
             self.sel_rect(),
         );
+        if eff_setup.title_rows.is_none() {
+            eff_setup.title_rows =
+                sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx).title_rows;
+        }
         let (layout, ops_cur, total) =
             self.cached_preview_layout_and_ops(&eff_setup, self.preview_page);
         let page_no = self.preview_page.min(total - 1);

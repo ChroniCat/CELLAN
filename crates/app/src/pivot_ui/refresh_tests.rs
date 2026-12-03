@@ -1059,3 +1059,231 @@ fn pivot_direct_grid_double_click_collapse_getpivotdata_inline_rename_and_preser
         .expect("HZ row present");
     assert_eq!(app.wb.styles.get(app.wb.sheet(1).style_of(hz_row, 2)).fill, Some([255, 220, 180]));
 }
+
+#[test]
+fn pivot_batch3_calc_suite_list_formulas_multi_subtotals_drill_guard_and_styles() {
+    let _env = TestEnv::new("pivot-batch3-calc-subtotals-styles");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let src = app.wb.sheet_mut(0);
+    src.name = "Sales".into();
+    for (r, row) in [
+        [Value::text("Region"), Value::text("City"), Value::text("Rev"), Value::text("Cost")],
+        [Value::text("East"), Value::text("SH"), Value::Number(100.0), Value::Number(60.0)],
+        [Value::text("East"), Value::text("HZ"), Value::Number(200.0), Value::Number(140.0)],
+        [Value::text("West"), Value::text("CD"), Value::Number(50.0), Value::Number(30.0)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (c, v) in row.into_iter().enumerate() {
+            src.set(r as u32, c as u32, Cell { value: v, formula: None });
+        }
+    }
+    app.wb.sheets.push(Sheet::new("Report"));
+    let mut model = PivotTableModel::new(
+        "P1".into(),
+        "Sales".into(),
+        Some(app.wb.sheet(0).identity),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 3, 3),
+            rows: vec![AxisField::plain(0), AxisField::plain(1)],
+            cols: vec![],
+            values: vec![ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        },
+    );
+    model.options.report_layout = ReportLayout::Tabular;
+    model.options.calc_fields = vec![("Tier".into(), "=IF(Rev>150, 2, 1)".into())];
+    model.options.calc_items = vec![("AllRegions".into(), "East + West".into())];
+    model.options.solve_order = vec![("AllRegions".into(), 1)];
+    model.ensure_ext_synced();
+    model.options.row_ext[0].set_subtotal_mode(SubtotalMode::Custom(vec![Agg::Sum, Agg::Avg]));
+    let pid = model.id;
+    app.wb.pivots.push(model);
+    app.sheet_idx = 1;
+    assert!(app.recompute_pivot_by_id_checked(pid, "init", false));
+
+    // 1) Multi-function subtotals (Sum + Average) emitted for East
+    let sub_labels: Vec<String> = (0..=app.wb.pivots[0].rect.2)
+        .filter_map(|r| match app.wb.sheet(1).value(r, 0) {
+            Value::Text(s) if s.contains("East") => Some(s.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(sub_labels.iter().any(|s| s.contains("求和")), "expected Sum subtotal in {sub_labels:?}");
+    assert!(sub_labels.iter().any(|s| s.contains("平均值")), "expected Average subtotal in {sub_labels:?}");
+
+    // 2) Command wiring: PivotCalcField / PivotCalcItem / PivotSolveOrder / PivotListFormulas
+    app.sel = (1, 2);
+    app.sel_end = (1, 2);
+    assert!(app.run_pivot_command("PivotCalcField"));
+    assert!(app.pivot_ui.calc_field_dialog.is_some());
+    app.pivot_ui.calc_field_dialog = None;
+
+    assert!(app.run_pivot_command("PivotCalcItem"));
+    assert!(app.pivot_ui.calc_item_dialog.is_some());
+    app.pivot_ui.calc_item_dialog = None;
+
+    assert!(app.run_pivot_command("PivotSolveOrder"));
+    assert!(app.pivot_ui.solve_order_dialog.is_some());
+    app.pivot_ui.solve_order_dialog = None;
+
+    let sheets_before = app.wb.sheets.len();
+    assert!(app.run_pivot_command("PivotListFormulas"));
+    assert_eq!(app.wb.sheets.len(), sheets_before + 1);
+    let formula_sh = app.wb.sheet(app.sheet_idx);
+    assert!(formula_sh.name.starts_with("透视公式"));
+    let mut found_cf = false;
+    let mut found_ci = false;
+    for r in 0..20 {
+        for c in 0..4 {
+            if let Value::Text(t) = formula_sh.value(r, c) {
+                if t.as_ref() == "Tier" { found_cf = true; }
+                if t.as_ref() == "AllRegions" { found_ci = true; }
+            }
+        }
+    }
+    assert!(found_cf && found_ci, "List Formulas sheet must list both calc field & calc item");
+    // Undo cleanly removes the inserted 透视公式 sheet
+    app.do_undo(false);
+    assert_eq!(app.wb.sheets.len(), sheets_before);
+
+    // 3) enable_drill = false blocks double-click drill-down
+    app.sheet_idx = 1;
+    app.wb.pivots[0].options.enable_drill = false;
+    let sheets_before_drill = app.wb.sheets.len();
+    assert!(app.try_drill_down_pivot_at(1, 2));
+    assert_eq!(app.wb.sheets.len(), sheets_before_drill, "drill-down must be blocked when enable_drill=false");
+
+    // 4) 21-preset OOXML PivotStyle Gallery command + ClearStyle
+    app.sel = (1, 2);
+    app.sel_end = (1, 2);
+    assert!(app.run_pivot_command("PivotApplyStyle:PivotStyleDark2"));
+    assert_eq!(app.wb.pivots[0].options.style_name.as_deref(), Some("PivotStyleDark2"));
+    assert!(app.run_pivot_command("PivotClearStyle"));
+    assert_eq!(app.wb.pivots[0].options.style_name.as_deref(), Some(""));
+    assert_eq!(app.wb.pivots[0].options.style_theme, PivotStyleTheme::Minimal);
+
+    // 5) Standard Insert Chart wizard auto-binds PivotChart when cursor is inside a PivotTable
+    app.open_chart_create_wizard(None);
+    let wiz = app.chart_studio.wizard.take().expect("chart wizard should open inside pivot");
+    assert!(wiz.pivot_source.ends_with("!P1"), "expected linked pivot_source, got {:?}", wiz.pivot_source);
+    assert_eq!(wiz.preview_chart.pivot_source, wiz.pivot_source);
+}
+
+#[test]
+fn pivot_batch3_non_intrusive_slicer_report_connections_select_regions_and_grid_filter() {
+    let _env = TestEnv::new("pivot-batch3-slicer-connections-select");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let src = app.wb.sheet_mut(0);
+    src.name = "Data".into();
+    for (r, row) in [
+        [Value::text("Region"), Value::text("Item"), Value::text("Sales"), Value::text("Qty")],
+        [Value::text("East"), Value::text("Pen"), Value::Number(100.0), Value::Number(10.0)],
+        [Value::text("West"), Value::text("Book"), Value::Number(200.0), Value::Number(2.0)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (c, v) in row.into_iter().enumerate() {
+            src.set(r as u32, c as u32, Cell { value: v, formula: None });
+        }
+    }
+    app.wb.sheets.push(Sheet::new("Dash"));
+    let src_id = app.wb.sheet(0).identity;
+    let make_pivot = |name: &str, anchor: (u32, u32)| -> PivotTableModel {
+        let mut m = PivotTableModel::new(
+            name.into(),
+            "Data".into(),
+            Some(src_id),
+            1,
+            anchor,
+            PivotSpec2 {
+                source: (0, 0, 2, 3),
+                rows: vec![AxisField::plain(0)],
+                cols: vec![],
+                values: vec![
+                    ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None },
+                    ValueField { col: 3, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None },
+                ],
+                filters: vec![],
+                layout: PivotLayout::default(),
+            },
+        );
+        m.options.report_layout = ReportLayout::Tabular;
+        m.ensure_ext_synced();
+        m
+    };
+    let mut p1 = make_pivot("P1", (0, 0));
+    let sid = next_pivot_id();
+    p1.options.slicers.push(PivotSlicerSpec {
+        id: sid,
+        col: 0,
+        title: "Region".into(),
+        ..Default::default()
+    });
+    let p2 = make_pivot("P2", (0, 5));
+    let (pid1, pid2) = (p1.id, p2.id);
+    app.wb.pivots.push(p1);
+    app.wb.pivots.push(p2);
+    app.sheet_idx = 1;
+    assert!(app.recompute_pivot_by_id_checked(pid1, "init1", false));
+    assert!(app.recompute_pivot_by_id_checked(pid2, "init2", false));
+
+    // 1) Report Connections links slicer from P1 to P2 and shares cache_name + imported_cache
+    app.apply_pivot_report_connections(pid1, sid, &[pid1, pid2]);
+    assert_eq!(app.wb.pivots[1].options.slicers.len(), 1);
+    assert!(!app.wb.pivots[0].options.slicers[0].cache_name.is_empty());
+    assert_eq!(
+        app.wb.pivots[0].options.slicers[0].cache_name,
+        app.wb.pivots[1].options.slicers[0].cache_name
+    );
+    assert_eq!(app.wb.pivots[0].imported_cache, app.wb.pivots[1].imported_cache);
+
+    // 2) Non-intrusive slicer filter filters BOTH pivots without injecting Page Filter rows!
+    for idx in 0..2 {
+        slicer_ui::set_slicer_keep_non_intrusive(&mut app.wb.pivots[idx], 0, vec!["East".into()]);
+    }
+    assert!(app.recompute_pivot_by_id_checked(pid1, "slice1", false));
+    assert!(app.recompute_pivot_by_id_checked(pid2, "slice2", false));
+    for idx in 0..2 {
+        assert!(app.wb.pivots[idx].spec.filters.is_empty(), "slicer must NOT inject Page Filter field");
+        assert_eq!(app.wb.pivots[idx].last_meta.page_filter_rows, 0);
+        assert_eq!(app.wb.pivots[idx].last_meta.matched_row_count, 1);
+    }
+
+    // 3) PivotClearFilters clears non-intrusive slicer_filters too
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    assert!(app.run_pivot_command("PivotClearFilters"));
+    assert!(app.wb.pivots[0].options.slicer_filters.is_empty());
+    assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 2);
+
+    // 4) Select Labels / Select Values / Select Labels & Data
+    assert!(app.run_pivot_command("PivotSelectLabels"));
+    assert_eq!(app.sel.1, 0);
+    assert_eq!(app.sel_end.1, 0);
+    assert!(app.run_pivot_command("PivotSelectValues"));
+    assert_eq!(app.sel.1, 1);
+    assert_eq!(app.sel_end.1, app.wb.pivots[0].rect.3);
+
+    // 5) Grid filter decoupled sort_value_idx vs filter_value_idx & clear_field_filter
+    app.open_pivot_grid_filter(pid1, PivotFilterTarget::RowField(0), Pos2::ZERO);
+    let mut gf = app.pivot_ui.grid_filter.take().unwrap();
+    let f = &mut gf.fields[0];
+    f.sort_value_idx = 0;
+    f.filter_value_idx = 1;
+    f.sort = FieldSortMode::ValueDesc(f.sort_value_idx);
+    f.top_n = Some(TopNFilter::items(TopNKind::Top, 1, f.filter_value_idx));
+    assert!(f.has_active_filter());
+    let s = f.settings();
+    assert_eq!(s.sort, FieldSortMode::ValueDesc(0));
+    assert_eq!(s.top_n.unwrap().value_idx, 1);
+    f.clear_field_filter();
+    assert!(!f.has_active_filter());
+}

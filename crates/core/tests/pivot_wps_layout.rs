@@ -605,10 +605,7 @@ fn legacy_page_filter_keeps_both_types_and_a_slicer_can_select_the_numeric_membe
         pos: [30., 40.],
         width: 160.,
         columns: 1,
-        native_name: "".into(),
-        cache_name: "".into(),
-        timeline: false,
-        display_sheet: None,
+        ..Default::default()
     });
     let back = roundtrip(wb, p);
     let p = &back.pivots[0];
@@ -1137,4 +1134,284 @@ fn show_drill_and_show_headers_toggles_roundtrip() {
     let back = roundtrip(wb, p);
     assert!(!back.pivots[0].options.show_drill);
     assert!(!back.pivots[0].options.show_headers);
+}
+
+#[test]
+fn custom_multi_function_subtotals_rows_cols_and_xlsx_roundtrip() {
+    use sheetcore::pivot_engine::SubtotalMode;
+    let (mut wb, mut p) = sales();
+    p.options.report_layout = ReportLayout::Tabular;
+    p.spec.rows = vec![AxisField::plain(0), AxisField::plain(1)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.ensure_ext_synced();
+    p.options.row_ext[0].set_subtotal_mode(SubtotalMode::Custom(vec![
+        Agg::Sum,
+        Agg::Avg,
+        Agg::Max,
+    ]));
+
+    let res = compute_table(wb.sheet(0), &p);
+    // North has A=10, B=3 -> Sum=13, Avg=6.5, Max=10
+    let find_sub = |lbl: &str| {
+        res.grid
+            .rows
+            .iter()
+            .find(|r| r[0] == Value::text(lbl))
+            .unwrap_or_else(|| panic!("missing subtotal row {lbl}: {:?}", res.grid.rows))
+            [2]
+            .clone()
+    };
+    assert_eq!(find_sub("North 求和"), Value::Number(13.0));
+    assert_eq!(find_sub("North 平均值"), Value::Number(6.5));
+    assert_eq!(find_sub("North 最大值"), Value::Number(10.0));
+    assert_eq!(find_sub("South 求和"), Value::Number(7.0));
+    assert_eq!(find_sub("South 平均值"), Value::Number(3.5));
+    assert_eq!(find_sub("South 最大值"), Value::Number(6.0));
+
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta;
+    let back = roundtrip(wb, p);
+    assert_eq!(
+        back.pivots[0].options.row_ext[0].effective_subtotal_mode(),
+        SubtotalMode::Custom(vec![Agg::Sum, Agg::Avg, Agg::Max])
+    );
+}
+
+#[test]
+fn six_tab_options_page_wrap_custom_list_sort_subtotal_hidden_print_titles_and_roundtrip() {
+    // 1) Custom list sort (Chinese months)
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Data".into();
+    wb.sheets.push(Sheet::new("Report"));
+    put(&mut wb.sheets[0], 0, 0, Value::text("Month"));
+    put(&mut wb.sheets[0], 0, 1, Value::text("Item"));
+    put(&mut wb.sheets[0], 0, 2, Value::text("Sale"));
+    for (i, (m, it, v)) in [
+        ("三月", "A", 30.0),
+        ("一月", "A", 10.0),
+        ("一月", "B", 5.0),
+        ("十二月", "A", 120.0),
+        ("二月", "A", 20.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = i as u32 + 1;
+        put(&mut wb.sheets[0], r, 0, Value::text(m));
+        put(&mut wb.sheets[0], r, 1, Value::text(it));
+        put(&mut wb.sheets[0], r, 2, Value::Number(v));
+    }
+    let mut p = PivotTableModel::new(
+        "Months".into(),
+        "Data".into(),
+        Some(wb.sheets[0].identity),
+        1,
+        (2, 1),
+        PivotSpec2 {
+            source: (0, 0, 5, 2),
+            rows: vec![AxisField::plain(0), AxisField::plain(1)],
+            cols: vec![],
+            values: vec![measure(Agg::Sum)],
+            filters: vec![
+                FilterField { col: 0, keep: vec![] },
+                FilterField { col: 1, keep: vec![] },
+                FilterField { col: 2, keep: vec![] },
+            ],
+            layout: PivotLayout::default(),
+        },
+    );
+    p.options.report_layout = ReportLayout::Tabular;
+    p.options.page_over_then_down = true;
+    p.options.page_wrap = 2;
+    p.options.use_custom_lists = true;
+    p.options.subtotal_hidden_items = true;
+    p.options.compact_indent = 3;
+    p.options.multiple_field_filters = false;
+    p.options.classic_layout = true;
+    p.options.show_empty_rows = true;
+    p.options.show_empty_cols = true;
+    p.options.field_list_sort_az = true;
+    p.options.print_drill = true;
+    p.options.item_print_titles = false;
+    p.options.field_print_titles = true;
+    p.options.save_data = false;
+    p.options.enable_drill = false;
+    p.options.missing_items_limit = Some(0);
+    p.options.alt_title = "月度汇总".into();
+    p.options.alt_desc = "按自然月排列的销售数据".into();
+    p.ensure_ext_synced();
+    // Hide item "B" (一月/B = 5) while subtotal_hidden_items = true
+    p.options.row_ext[1].hidden_items = vec!["B".into()];
+
+    let res = compute_table(wb.sheet(0), &p);
+    // Page filters with over_then_down=true, page_wrap=2 -> (0,0,1), (0,3,4), (1,0,1)
+    assert_eq!(res.meta.page_filter_offsets, vec![(0, 0, 1), (0, 3, 4), (1, 0, 1)]);
+    assert_eq!(res.meta.page_filter_rows, 3); // 2 page rows + 1 blank
+    // Natural month order: 一月 -> 二月 -> 三月 -> 十二月
+    let months_order: Vec<String> = res
+        .grid
+        .rows
+        .iter()
+        .filter_map(|r| {
+            let s = r[0].display();
+            (!s.is_empty() && !s.contains("汇总") && s != "总计").then_some(s)
+        })
+        .collect();
+    assert_eq!(months_order, vec!["一月", "二月", "三月", "十二月"]);
+    // Subtotal for 一月 must include hidden item B (10 + 5 = 15), Grand Total = 185!
+    let jan_sub = res
+        .grid
+        .rows
+        .iter()
+        .find(|r| r[0] == Value::text("一月 汇总"))
+        .unwrap()[2]
+        .clone();
+    assert_eq!(jan_sub, Value::Number(15.0));
+    let gt = res
+        .grid
+        .rows
+        .iter()
+        .find(|r| r[0] == Value::text("总计"))
+        .unwrap()[2]
+        .clone();
+    assert_eq!(gt, Value::Number(185.0));
+
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta;
+    // Verify multi-column page filter wrote 2nd page filter at col anchor.1 + 3
+    assert_eq!(wb.sheets[1].value(p.anchor.0, p.anchor.1 + 3), Value::text("Item"));
+    // Verify print::effective_page_setup automatically sets title_rows from field_print_titles
+    wb.pivots.push(p.clone());
+    let eff_print = sheetcore::print::effective_page_setup(&wb, 1);
+    assert_eq!(
+        eff_print.title_rows,
+        Some((p.anchor.0 + p.last_meta.page_filter_rows, p.anchor.0 + p.last_meta.page_filter_rows))
+    );
+    wb.pivots.clear();
+
+    let back = roundtrip(wb, p);
+    let o = &back.pivots[0].options;
+    assert_eq!(o.compact_indent, 3);
+    assert!(o.page_over_then_down);
+    assert_eq!(o.page_wrap, 2);
+    assert!(!o.multiple_field_filters);
+    assert!(o.subtotal_hidden_items);
+    assert!(o.use_custom_lists);
+    assert!(o.classic_layout);
+    assert!(o.show_empty_rows);
+    assert!(o.show_empty_cols);
+    assert!(o.field_list_sort_az);
+    assert!(o.print_drill);
+    assert!(!o.item_print_titles);
+    assert!(o.field_print_titles);
+    assert!(!o.save_data);
+    assert!(!o.enable_drill);
+    assert_eq!(o.missing_items_limit, Some(0));
+    assert_eq!(o.alt_title, "月度汇总");
+    assert_eq!(o.alt_desc, "按自然月排列的销售数据");
+}
+
+#[test]
+fn formula_calculated_fields_nested_calc_and_solve_order_roundtrip() {
+    let (mut wb, mut p) = sales();
+    p.options.report_layout = ReportLayout::Tabular;
+    p.spec.rows = vec![AxisField::plain(0)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.options.calc_fields = vec![
+        ("Bonus".into(), "=IF(Sale>10, Sale*0.2, Sale*0.1)".into()),
+        ("NetBonus".into(), "=ROUND(Bonus*0.9, 2)".into()),
+    ];
+    // Calc items referencing each other; solve_order ensures Mix runs before DoubleMix even though declared second
+    p.options.calc_items = vec![
+        ("DoubleMix".into(), "Mix*2".into()),
+        ("Mix".into(), "North+South".into()),
+    ];
+    p.options.solve_order = vec![("Mix".into(), 1), ("DoubleMix".into(), 2)];
+    p.ensure_ext_synced();
+
+    let res = compute_table(wb.sheet(0), &p);
+    // North: Sale=13 (>10) -> Bonus=2.6, NetBonus=2.34
+    // South: Sale=7 (<=10) -> Bonus=0.7, NetBonus=0.63
+    let row_of = |name: &str| {
+        res.grid
+            .rows
+            .iter()
+            .find(|r| r[0] == Value::text(name))
+            .unwrap_or_else(|| panic!("missing row {name}: {:?}", res.grid.rows))
+    };
+    let north = row_of("North");
+    assert_eq!(north[1], Value::Number(13.0));
+    if let Value::Number(b) = north[2] {
+        assert!((b - 2.6).abs() < 1e-9, "got {b}");
+    } else {
+        panic!("expected numeric Bonus: {:?}", north[2]);
+    }
+    if let Value::Number(nb) = north[3] {
+        assert!((nb - 2.34).abs() < 1e-9, "got {nb}");
+    } else {
+        panic!("expected numeric NetBonus: {:?}", north[3]);
+    }
+    let south = row_of("South");
+    if let Value::Number(b) = south[2] {
+        assert!((b - 0.7).abs() < 1e-9, "got {b}");
+    } else {
+        panic!("expected numeric South Bonus: {:?}", south[2]);
+    }
+    assert_eq!(row_of("Mix")[1], Value::Number(20.0));
+    assert_eq!(row_of("DoubleMix")[1], Value::Number(40.0));
+
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta;
+    let back = roundtrip(wb, p);
+    assert_eq!(back.pivots[0].options.calc_fields.len(), 2);
+    assert_eq!(back.pivots[0].options.solve_order, vec![("Mix".into(), 1), ("DoubleMix".into(), 2)]);
+}
+
+#[test]
+fn non_intrusive_slicer_filters_and_timeline_level_roundtrip() {
+    use sheetcore::pivot_engine::{PivotSlicerSpec, drill_down_row_indices};
+    let (mut wb, mut p) = sales();
+    p.options.report_layout = ReportLayout::Tabular;
+    p.spec.rows = vec![AxisField::plain(1)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.options.slicer_filters.insert(0, vec!["North".into()]);
+    p.options.slicers.push(PivotSlicerSpec {
+        id: 77,
+        col: 0,
+        title: "Region Slicer".into(),
+        pos: [320.0, 100.0],
+        width: 210.0,
+        height: 180.0,
+        columns: 2,
+        style_preset: 1,
+        ..Default::default()
+    });
+    p.ensure_ext_synced();
+
+    let res = compute_table(wb.sheet(0), &p);
+    assert_eq!(res.meta.page_filter_rows, 0, "slicer_filters must NOT inject page filter rows");
+    assert!(p.spec.filters.is_empty());
+    let gt = res
+        .grid
+        .rows
+        .iter()
+        .find(|r| r[0] == Value::text("总计"))
+        .unwrap()[1]
+        .clone();
+    assert_eq!(gt, Value::Number(13.0));
+
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta;
+    let drill = p.last_meta.drill_filter_at(p.rect.2, p.rect.3).unwrap();
+    let rows = drill_down_row_indices(wb.sheet(0), &p, &drill);
+    assert_eq!(rows, vec![1, 2], "drilldown must respect non-intrusive slicer_filters");
+
+    let back = roundtrip(wb, p);
+    assert!(back.pivots[0].spec.filters.is_empty(), "roundtrip must not turn slicer into page filter");
+    assert_eq!(
+        back.pivots[0].options.slicer_filters.get(&0).map(Vec::as_slice),
+        Some(&["North".to_string()][..])
+    );
+    assert_eq!(back.pivots[0].options.slicers[0].style_preset, 1);
+    assert!((back.pivots[0].options.slicers[0].height - 180.0).abs() < 2.0);
 }

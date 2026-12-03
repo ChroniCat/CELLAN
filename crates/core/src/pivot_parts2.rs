@@ -181,11 +181,14 @@ pub(crate) fn build_model_with_formats(
     }
     groups.write_fields(&mut caches);
     let calc_field_base_idx = n_fields + groups.levels.len();
-    let valid_calc_fields: Vec<&(String, String)> = opts
-        .calc_fields
-        .iter()
-        .filter(|(_, f)| crate::pivot_engine::is_valid_calc_formula(f, &names))
-        .collect();
+    let mut valid_calc_fields: Vec<&(String, String)> = Vec::new();
+    let mut prev_calc_names: Vec<String> = Vec::new();
+    for cf in &opts.calc_fields {
+        if crate::pivot_engine::is_valid_calc_formula_with_calcs(&cf.1, &names, &prev_calc_names) {
+            valid_calc_fields.push(cf);
+            prev_calc_names.push(cf.0.clone());
+        }
+    }
     for (cname, cformula) in &valid_calc_fields {
         let expr = cformula.trim().trim_start_matches('=').trim();
         let _ = write!(
@@ -231,8 +234,13 @@ pub(crate) fn build_model_with_formats(
 
     let src = format!("{}{}:{}{}", col_name(c1), r1 + 1, col_name(c2), r2 + 1);
     let refresh_on_load = u8::from(opts.refresh_on_load);
+    let save_data_attr = if opts.save_data { "" } else { " saveData=\"0\"" };
+    let missing_limit_attr = opts
+        .missing_items_limit
+        .map(|lim| format!(" missingItemsLimit=\"{lim}\""))
+        .unwrap_or_default();
     let cache = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId1\" refreshedBy=\"{}\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" refreshOnLoad=\"{refresh_on_load}\" recordCount=\"{n_records}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{src}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{total_cache_fields}\">{caches}</cacheFields></pivotCacheDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId1\" refreshedBy=\"{}\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" refreshOnLoad=\"{refresh_on_load}\"{save_data_attr}{missing_limit_attr} recordCount=\"{n_records}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{src}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{total_cache_fields}\">{caches}</cacheFields></pivotCacheDefinition>",
         esc(refreshed_by),
         esc(&source_sheet.name)
     );
@@ -268,8 +276,16 @@ pub(crate) fn build_model_with_formats(
                 for h in &ext.hidden_items {
                     hidden_set.insert(h.as_str());
                 }
-                if !ext.show_subtotal || opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Off {
+                let sub_mode = ext.effective_subtotal_mode();
+                if opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Off || !sub_mode.is_enabled() {
                     attrs.push_str(" defaultSubtotal=\"0\"");
+                } else if let Some(aggs) = sub_mode.custom_aggs() {
+                    attrs.push_str(" defaultSubtotal=\"0\"");
+                    for &agg in aggs {
+                        if let Some((attr_name, _)) = ooxml_field_subtotal_attr(agg) {
+                            let _ = write!(attrs, " {attr_name}=\"1\"");
+                        }
+                    }
                 }
             }
         } else if let Some(cp) = col_pos {
@@ -281,8 +297,16 @@ pub(crate) fn build_model_with_formats(
                 for h in &ext.hidden_items {
                     hidden_set.insert(h.as_str());
                 }
-                if !ext.show_subtotal || opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Off {
+                let sub_mode = ext.effective_subtotal_mode();
+                if opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Off || !sub_mode.is_enabled() {
                     attrs.push_str(" defaultSubtotal=\"0\"");
+                } else if let Some(aggs) = sub_mode.custom_aggs() {
+                    attrs.push_str(" defaultSubtotal=\"0\"");
+                    for &agg in aggs {
+                        if let Some((attr_name, _)) = ooxml_field_subtotal_attr(agg) {
+                            let _ = write!(attrs, " {attr_name}=\"1\"");
+                        }
+                    }
                 }
             }
         } else if let Some(pp) = page_pos {
@@ -420,7 +444,20 @@ pub(crate) fn build_model_with_formats(
                     let _ = write!(items_xml, "<item{caption}{folded} x=\"{k_idx}\"/>");
                 }
             }
-            items_xml.push_str("<item t=\"default\"/>");
+            let mut extra_sub_items = 0usize;
+            if let Some(ext) = ext
+                && let Some(aggs) = ext.effective_subtotal_mode().custom_aggs()
+            {
+                for &agg in aggs {
+                    if let Some((_, item_t)) = ooxml_field_subtotal_attr(agg) {
+                        let _ = write!(items_xml, "<item t=\"{item_t}\"/>");
+                        extra_sub_items += 1;
+                    }
+                }
+            } else {
+                items_xml.push_str("<item t=\"default\"/>");
+                extra_sub_items = 1;
+            }
             let pf_compact = u8::from(
                 row_pos.is_some()
                     && opts.report_layout == crate::pivot_engine::ReportLayout::Compact,
@@ -429,6 +466,7 @@ pub(crate) fn build_model_with_formats(
                 row_pos.is_some()
                     && opts.report_layout != crate::pivot_engine::ReportLayout::Tabular,
             );
+            let pf_show_all = u8::from(ext.is_some_and(|e| e.show_all_items));
             let repeat = row_pos.and_then(|p| opts.row_ext.get(p))
                 .or_else(|| col_pos.and_then(|p| opts.col_ext.get(p))).is_some_and(|f| f.repeat_labels)
                 || opts.repeat_labels && (row_pos.is_some() || col_pos.is_some());
@@ -437,8 +475,8 @@ pub(crate) fn build_model_with_formats(
             } else { "" };
             let _ = write!(
                 pfields,
-                "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"0\"><items count=\"{}\">{items_xml}</items>{sort_scope}{layout_ext}</pivotField>",
-                items.len() + 1
+                "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"{pf_show_all}\"><items count=\"{}\">{items_xml}</items>{sort_scope}{layout_ext}</pivotField>",
+                items.len() + extra_sub_items
             );
         } else {
             let _ = write!(pfields, "<pivotField{attrs} compact=\"0\" outline=\"0\" showAll=\"0\"/>");
@@ -537,7 +575,14 @@ pub(crate) fn build_model_with_formats(
             .filter_map(|(i, kind)| {
                 let kind = match kind {
                     Detail | CalcItem | GroupHeader(_) => "",
-                    Subtotal(_) => "default",
+                    Subtotal(_) => meta
+                        .row_subtotal_agg
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .and_then(ooxml_field_subtotal_attr)
+                        .map(|(_, t)| t)
+                        .unwrap_or("default"),
                     GrandTotal => "grand",
                     Blank if i >= (meta.page_filter_rows + meta.header_rows) as usize => "blank",
                     _ => return None,
@@ -590,7 +635,13 @@ pub(crate) fn build_model_with_formats(
                 let kind = if meta.col_is_grand_total.get(i).copied().unwrap_or(false) {
                     "grand"
                 } else if meta.col_is_subtotal.get(i).copied().unwrap_or(false) {
-                    "default"
+                    meta.col_subtotal_agg
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .and_then(ooxml_field_subtotal_attr)
+                        .map(|(_, t)| t)
+                        .unwrap_or("default")
                 } else {
                     ""
                 };
@@ -734,7 +785,19 @@ pub(crate) fn build_model_with_formats(
     let page_count_attrs = if page_fields.is_empty() {
         String::new()
     } else {
-        format!(" rowPageCount=\"{}\" colPageCount=\"1\"", page_fields.len())
+        let rpc = meta
+            .page_filter_offsets
+            .iter()
+            .map(|&(r, _, _)| r + 1)
+            .max()
+            .unwrap_or(page_fields.len() as u32);
+        let cpc = meta
+            .page_filter_offsets
+            .iter()
+            .map(|&(_, c1, _)| c1 / 3 + 1)
+            .max()
+            .unwrap_or(1);
+        format!(" rowPageCount=\"{rpc}\" colPageCount=\"{cpc}\"")
     };
     let fit = u8::from(opts.autofit_cols);
     let error_attr = opts.error_cell_text.as_ref().map(|s| format!(r#" showError="1" errorCaption="{}""#, esc(s))).unwrap_or_default();
@@ -804,6 +867,46 @@ pub(crate) fn build_model_with_formats(
             r#"<ext uri="{{62A8D5E1-9C47-4B83-85F6-1E9D2A4C7B12}}"><cellan:itemCaptions xmlns:cellan="{REFRESH_POLICY_NS}">{item_captions_xml}</cellan:itemCaptions></ext>"#
         );
     }
+    if !opts.alt_title.is_empty() || !opts.alt_desc.is_empty() {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{31E5A9B2-7D04-4F6E-9B18-5C4A2D8E6F01}}"><cellan:altText xmlns:cellan="{REFRESH_POLICY_NS}" title="{}" desc="{}"/></ext>"#,
+            esc(&opts.alt_title),
+            esc(&opts.alt_desc)
+        );
+    }
+    if !opts.solve_order.is_empty() {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{8D34B7C9-2E61-4A12-B5F0-7A9C3E1D4B22}}"><cellan:solveOrder xmlns:cellan="{REFRESH_POLICY_NS}">"#
+        );
+        for (cname, order) in &opts.solve_order {
+            let _ = write!(
+                extensions,
+                r#"<cellan:entry name="{}" order="{order}"/>"#,
+                esc(cname)
+            );
+        }
+        extensions.push_str("</cellan:solveOrder></ext>");
+    }
+    if !opts.slicer_filters.is_empty() {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{54C9E1A7-8F20-4D31-A6B2-9E0F1C3D8A44}}"><cellan:slicerFilters xmlns:cellan="{REFRESH_POLICY_NS}">"#
+        );
+        for (&col, keep) in &opts.slicer_filters {
+            if let Some(fld) = col.checked_sub(c1)
+                && !keep.is_empty()
+            {
+                let _ = write!(extensions, r#"<cellan:sf fld="{fld}">"#);
+                for k in keep {
+                    let _ = write!(extensions, r#"<cellan:k v="{}"/>"#, esc(k));
+                }
+                extensions.push_str("</cellan:sf>");
+            }
+        }
+        extensions.push_str("</cellan:slicerFilters></ext>");
+    }
     if !extensions.is_empty() {
         extensions = format!("<extLst>{extensions}</extLst>");
     }
@@ -819,12 +922,48 @@ pub(crate) fn build_model_with_formats(
     let preserve_fmt_attr = if opts.preserve_formatting { "" } else { r#" preserveFormatting="0""# };
     let show_drill_attr = if opts.show_drill { "" } else { r#" showDrill="0""# };
     let show_headers_attr = if opts.show_headers { "" } else { r#" showHeaders="0""# };
+    let indent_val = opts.compact_indent.min(127);
+    let page_over_attr = if opts.page_over_then_down { r#" pageOverThenDown="1""# } else { "" };
+    let page_wrap_attr = if opts.page_wrap > 0 {
+        format!(r#" pageWrap="{}""#, opts.page_wrap)
+    } else {
+        String::new()
+    };
+    let mult_flt = u8::from(opts.multiple_field_filters);
+    let sub_hidden_attr = if opts.subtotal_hidden_items { r#" subtotalHiddenItems="1""# } else { "" };
+    let custom_list_attr = if opts.use_custom_lists { "" } else { r#" customListSort="0""# };
+    let grid_drop_attr = if opts.classic_layout { r#" gridDropZones="1""# } else { "" };
+    let empty_row_attr = if opts.show_empty_rows { r#" showEmptyRow="1""# } else { "" };
+    let empty_col_attr = if opts.show_empty_cols { r#" showEmptyCol="1""# } else { "" };
+    let fl_sort_attr = if opts.field_list_sort_az { r#" fieldListSortAscending="1""# } else { "" };
+    let print_drill_attr = if opts.print_drill { r#" printDrill="1""# } else { "" };
+    let item_print_titles = u8::from(opts.item_print_titles);
+    let field_print_titles_attr = if opts.field_print_titles { r#" fieldPrintTitles="1""# } else { "" };
+    let enable_drill_attr = if opts.enable_drill { "" } else { r#" enableDrill="0""# };
     let table = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{data_caption}\"{data_on_rows_attr}{grand_caption_attr}{preserve_fmt_attr}{show_drill_attr}{show_headers_attr} updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"{fit}\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}{merge_attr}{error_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/>{filters}{extensions}</pivotTableDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{data_caption}\"{data_on_rows_attr}{grand_caption_attr}{preserve_fmt_attr}{show_drill_attr}{show_headers_attr}{page_over_attr}{page_wrap_attr}{sub_hidden_attr}{custom_list_attr}{grid_drop_attr}{empty_row_attr}{empty_col_attr}{fl_sort_attr}{print_drill_attr}{field_print_titles_attr}{enable_drill_attr} updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"{fit}\" itemPrintTitles=\"{item_print_titles}\" indent=\"{indent_val}\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"{mult_flt}\"{rgrand_attr}{cgrand_attr}{missing_attr}{merge_attr}{error_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/>{filters}{extensions}</pivotTableDefinition>",
         esc(table_name)
     );
 
     Ok((cache, records, table))
+}
+
+fn ooxml_field_subtotal_attr(agg: crate::pivot::Agg) -> Option<(&'static str, &'static str)> {
+    use crate::pivot::Agg::*;
+    match agg {
+        Sum => Some(("sumSubtotal", "sum")),
+        Count => Some(("countASubtotal", "countA")),
+        Avg => Some(("avgSubtotal", "avg")),
+        Max => Some(("maxSubtotal", "max")),
+        Min => Some(("minSubtotal", "min")),
+        Product => Some(("productSubtotal", "product")),
+        CountNums => Some(("countSubtotal", "count")),
+        StdDev => Some(("stdDevSubtotal", "stdDev")),
+        StdDevP => Some(("stdDevPSubtotal", "stdDevP")),
+        Var => Some(("varSubtotal", "var")),
+        VarP => Some(("varPSubtotal", "varP")),
+        _ => None,
+    }
 }
 
 fn show_as_xml(mode: ShowAs) -> (String, String) {

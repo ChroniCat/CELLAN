@@ -412,6 +412,7 @@ impl SheetApp {
         let mut painted_pictures=0;
         let mut chart_ui_consumed = false;
         let mut pending_chart_interaction: Option<(usize, chart_view::ChartInteractionOut)> = None;
+        let mut pending_pivot_chart_filter: Option<(u64, sheetcore::pivot_engine::PivotFilterTarget, egui::Pos2)> = None;
         if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
             let clip = egui::Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
@@ -504,6 +505,114 @@ impl SheetApp {
                             );
                         }
                     }
+                    // WPS 数据透视图交互式字段筛选按钮（左上页筛选 / 左下行字段 / 右下列字段）
+                    if !dumping
+                        && self.chart_drag.is_none()
+                        && !self.pivot_ui.hide_chart_field_buttons
+                        && rect.width() >= 140.0
+                        && rect.height() >= 90.0
+                    {
+                        let psrc = self.wb.sheets[self.sheet_idx].charts[ci].pivot_source.clone();
+                        if !psrc.is_empty()
+                            && let Some(pidx) = self.find_pivot_for_chart_source(&psrc)
+                        {
+                            let model = &self.wb.pivots[pidx];
+                            let pid = model.id;
+                            let pal = theme::palette();
+                            let src_names = self
+                                .wb
+                                .sheets
+                                .iter()
+                                .find(|s| {
+                                    model.source_sheet_id.is_some_and(|id| id == s.identity)
+                                        || s.name.eq_ignore_ascii_case(&model.source_sheet)
+                                })
+                                .map(|s| {
+                                    sheetcore::pivot_engine::source_field_names(s, model.spec.source)
+                                })
+                                .unwrap_or_default();
+                            let fname_of = |col: u32| -> String {
+                                col.checked_sub(model.spec.source.1)
+                                    .and_then(|k| src_names.get(k as usize))
+                                    .cloned()
+                                    .unwrap_or_else(|| sheetcore::model::col_label(col))
+                            };
+                            let mut pills: Vec<(Rect, String, bool, sheetcore::pivot_engine::PivotFilterTarget)> = Vec::new();
+                            // 左上角：页筛选字段
+                            let mut px = rect.left() + 8.0;
+                            let py = rect.top() + 6.0;
+                            for (fi, ff) in model.spec.filters.iter().enumerate().take(3) {
+                                let txt = format!("{} ▾", fname_of(ff.col));
+                                let w = (txt.chars().count() as f32 * 9.5 + 14.0).clamp(46.0, 112.0);
+                                if px + w > rect.right() - 8.0 { break; }
+                                pills.push((
+                                    Rect::from_min_size(egui::pos2(px, py), Vec2::new(w, 18.0)),
+                                    txt,
+                                    !ff.keep.is_empty(),
+                                    sheetcore::pivot_engine::PivotFilterTarget::PageFilter(fi),
+                                ));
+                                px += w + 4.0;
+                            }
+                            // 左下角：行字段
+                            let mut rx = rect.left() + 8.0;
+                            let by = rect.bottom() - 24.0;
+                            for (ri, rf) in model.spec.rows.iter().enumerate().take(3) {
+                                let txt = format!("{} ▾", fname_of(rf.col));
+                                let w = (txt.chars().count() as f32 * 9.5 + 14.0).clamp(46.0, 112.0);
+                                if rx + w > rect.center().x + 20.0 { break; }
+                                let active = model.options.row_ext.get(ri).is_some_and(|e| e.is_filtered());
+                                pills.push((
+                                    Rect::from_min_size(egui::pos2(rx, by), Vec2::new(w, 18.0)),
+                                    txt,
+                                    active,
+                                    sheetcore::pivot_engine::PivotFilterTarget::RowField(ri),
+                                ));
+                                rx += w + 4.0;
+                            }
+                            // 右下角：列字段
+                            let mut cx = rect.right() - 8.0;
+                            for (ci_f, cf) in model.spec.cols.iter().enumerate().take(2) {
+                                let txt = format!("{} ▾", fname_of(cf.col));
+                                let w = (txt.chars().count() as f32 * 9.5 + 14.0).clamp(46.0, 112.0);
+                                if cx - w < rx + 6.0 { break; }
+                                let active = model.options.col_ext.get(ci_f).is_some_and(|e| e.is_filtered());
+                                pills.push((
+                                    Rect::from_min_size(egui::pos2(cx - w, by), Vec2::new(w, 18.0)),
+                                    txt,
+                                    active,
+                                    sheetcore::pivot_engine::PivotFilterTarget::ColField(ci_f),
+                                ));
+                                cx -= w + 4.0;
+                            }
+                            for (pr, txt, active, target) in pills {
+                                let hovered = ptr_pos.is_some_and(|p| pr.contains(p));
+                                let bg = if active {
+                                    pal.accent_tint
+                                } else if hovered {
+                                    pal.ribbon_bg
+                                } else {
+                                    Color32::from_rgba_unmultiplied(pal.card_bg.r(), pal.card_bg.g(), pal.card_bg.b(), 230)
+                                };
+                                let border = if active || hovered { pal.accent } else { pal.card_border };
+                                let fg = if active { pal.accent } else { pal.text };
+                                p2.rect(pr, 3.0, bg, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                                p2.text(
+                                    pr.center(),
+                                    Align2::CENTER_CENTER,
+                                    &txt,
+                                    FontId::proportional(10.5),
+                                    fg,
+                                );
+                                if hovered {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if !readonly && click_pos.is_some_and(|p| pr.contains(p)) {
+                                    chart_ui_consumed = true;
+                                    pending_pivot_chart_filter = Some((pid, target, egui::pos2(pr.left(), pr.bottom() + 2.0)));
+                                }
+                            }
+                        }
+                    }
                     if !dumping && self.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.chart_sel == Some(ci)) {
                         let ch = &self.wb.sheets[self.sheet_idx].charts[ci];
                         let out = chart_view::paint_chart_interactive_overlay(
@@ -592,7 +701,9 @@ impl SheetApp {
             }
         }
 
-        if let Some((ci, out)) = pending_chart_interaction {
+        if let Some((pid, target, pos)) = pending_pivot_chart_filter {
+            self.open_pivot_grid_filter(pid, target, pos);
+        } else if let Some((ci, out)) = pending_chart_interaction {
             self.apply_chart_interaction(ci, out);
         }
 

@@ -22,9 +22,10 @@ impl SheetApp {
             self.refresh_printers();
         }
         if self.print_range == 2 {
+            let eff_page = sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx);
             let total = sheetcore::print::paginate(
                 self.wb.sheet(self.sheet_idx),
-                &self.wb.sheet(self.sheet_idx).page,
+                &eff_page,
             )
             .pages
             .len()
