@@ -1,13 +1,65 @@
 use super::*;
 use sheetcore::{
     model::Sheet,
-    sort_filter::{CmpOp, Criterion, Filter, FilterColumn},
+    sort_filter::{CmpOp, ColMergeIndex, Criterion, Filter, FilterColumn},
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+
+#[inline]
+fn is_invisible_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{200B}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{2060}'
+                | '\u{FEFF}'
+                | '\u{00AD}'
+        )
+}
+
+#[inline]
+fn is_invisible_only(s: &str) -> bool {
+    s.chars().all(is_invisible_char)
+}
+
+/// 为空白或纯空白字符（如 `" "`、`"  "`、`"\u{3000}"`、`"\u{00A0}"`）生成清晰可见的展示标签，
+/// 避免筛选项出现“复选框后什么都不显示”的问题；若格式化文本本身为空白但原始值非空则回退原始值。
+fn choice_display_label<'a>(raw: &'a str, formatted: Option<&'a str>) -> Cow<'a, str> {
+    let disp = formatted
+        .filter(|s| !is_invisible_only(s))
+        .unwrap_or(raw);
+    if disp.is_empty() {
+        return Cow::Borrowed("（空白）");
+    }
+    if !is_invisible_only(disp) {
+        return Cow::Borrowed(disp);
+    }
+    let count = disp.chars().count();
+    if disp.chars().all(|c| c == ' ') {
+        if count == 1 {
+            Cow::Borrowed("（空格）")
+        } else {
+            Cow::Owned(format!("（{count}个空格）"))
+        }
+    } else if disp.chars().all(|c| c == '\u{3000}') {
+        if count == 1 {
+            Cow::Borrowed("（全角空格）")
+        } else {
+            Cow::Owned(format!("（{count}个全角空格）"))
+        }
+    } else if count == 1 {
+        Cow::Borrowed("（空白字符）")
+    } else {
+        Cow::Owned(format!("（空白字符×{count}）"))
+    }
+}
 
 #[inline]
 fn ascii_contains_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -120,20 +172,35 @@ impl Choices {
         if let Some(&(loff, llen)) = self.label_folded_spans.get(idx) {
             if loff == u32::MAX - 1 {
                 if q_ascii && let Some(lbl) = self.labels.get(idx) {
-                    return ascii_contains_ci(lbl.as_bytes(), q_lower.as_bytes());
+                    if ascii_contains_ci(lbl.as_bytes(), q_lower.as_bytes()) {
+                        return true;
+                    }
                 }
             } else if loff != u32::MAX {
                 let s = &self.folded_arena[loff as usize..(loff + llen) as usize];
-                return s.contains(q_lower);
+                if s.contains(q_lower) {
+                    return true;
+                }
             }
-            return false;
-        }
-        if let Some(lbl) = self.labels.get(idx) {
+        } else if let Some(lbl) = self.labels.get(idx) {
             if !lbl.is_empty() && lbl != &self.items[idx].0 {
                 if q_ascii && lbl.is_ascii() {
-                    return ascii_contains_ci(lbl.as_bytes(), q_lower.as_bytes());
+                    if ascii_contains_ci(lbl.as_bytes(), q_lower.as_bytes()) {
+                        return true;
+                    }
+                } else if lbl.to_lowercase().contains(q_lower) {
+                    return true;
                 }
-                return lbl.to_lowercase().contains(q_lower);
+            }
+        }
+        let raw = &self.items[idx].0;
+        if raw.is_empty()
+            || (raw.as_bytes().first().is_some_and(|&b| b <= b' ' || b >= 0x80)
+                && is_invisible_only(raw))
+        {
+            let placeholder = choice_display_label(raw, self.labels.get(idx).map(String::as_str));
+            if placeholder.contains(q_lower) {
+                return true;
             }
         }
         false
@@ -323,20 +390,11 @@ impl Choices {
                         let i = self.shown_index(row - 1);
                         let on = self.item_checked(i);
                         let value = &self.items[i].0;
-                        let disp = self
-                            .labels
-                            .get(i)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.as_str())
-                            .unwrap_or(value.as_str());
-                        let label = if disp.is_empty() {
-                            "（空白）"
-                        } else {
-                            disp
-                        };
+                        let label =
+                            choice_display_label(value.as_str(), self.labels.get(i).map(String::as_str));
                         let cnt = self.item_count(i);
                         let cnt_text = (cnt > 0).then(|| ui_kit::format_count(u64::from(cnt)));
-                        if checkbox_with_count(ui, label, cnt_text.as_deref(), on, false) {
+                        if checkbox_with_count(ui, label.as_ref(), cnt_text.as_deref(), on, false) {
                             let next = !on;
                             if !self.toggled.insert(i) {
                                 self.toggled.remove(&i);
@@ -501,11 +559,14 @@ impl FilterPopup {
             };
 
             if range.2.saturating_sub(range.0) > 2048 && wake.is_some() {
-                // Lightweight snapshot: only cells, styles, and hidden-row intervals needed by
-                // `cascading_column_choices` + `collect_column_dates_and_colors` (no charts/pics/cf/dv/merges).
+                // Lightweight snapshot: cells, styles, merges, and hidden-row intervals needed by
+                // `cascading_column_choices` + `collect_column_dates_and_colors` (no charts/pics/cf/dv).
                 let mut snap_sheet = sheet.search_snapshot();
                 snap_sheet.hidden_rows = sheet.hidden_rows.clone();
                 snap_sheet.hidden_rows_user = sheet.hidden_rows_user.clone();
+                if !sheet.merges.is_empty() {
+                    snap_sheet.merges = sheet.merges.clone();
+                }
                 let snap_filter = filter.clone();
                 let snap_styles = styles.clone();
                 let allows_bg = allows.clone();
@@ -733,10 +794,11 @@ pub(crate) struct CompiledAllows<'a> {
     allows_true: bool,
     allows_false: bool,
     num_bits: Option<HashSet<u64>>,
+    merges: ColMergeIndex,
 }
 
 impl<'a> CompiledAllows<'a> {
-    pub(crate) fn new(col: u32, set: &'a HashSet<String>) -> Self {
+    pub(crate) fn new(col: u32, set: &'a HashSet<String>, merges: ColMergeIndex) -> Self {
         let allows_empty = set.contains("");
         let allows_true = set.contains("TRUE");
         let allows_false = set.contains("FALSE");
@@ -758,6 +820,7 @@ impl<'a> CompiledAllows<'a> {
             allows_true,
             allows_false,
             num_bits,
+            merges,
         }
     }
 
@@ -805,10 +868,11 @@ pub(crate) struct CompiledCriterion<'a> {
     v1_lower: String,
     v2_lower: String,
     empty_passes: bool,
+    merges: ColMergeIndex,
 }
 
 impl<'a> CompiledCriterion<'a> {
-    pub(crate) fn new(col: u32, raw: &'a Criterion) -> Self {
+    pub(crate) fn new(col: u32, raw: &'a Criterion, merges: ColMergeIndex) -> Self {
         let v1_num = raw.val.trim().parse::<f64>().ok();
         let v2_num = raw
             .val2
@@ -825,6 +889,7 @@ impl<'a> CompiledCriterion<'a> {
             v1_lower,
             v2_lower,
             empty_passes,
+            merges,
         }
     }
 
@@ -970,30 +1035,38 @@ pub(crate) struct CompiledFilter<'a> {
     allows: Vec<CompiledAllows<'a>>,
     criteria: Vec<CompiledCriterion<'a>>,
     blank_row_hidden: bool,
+    merge_max_row: u32,
 }
 
 impl<'a> CompiledFilter<'a> {
-    pub(crate) fn new(f: &'a Filter) -> Self {
-        let (_, fc1, _, fc2) = f.range;
+    pub(crate) fn new(sheet: &Sheet, f: &'a Filter) -> Self {
+        let (fr1, fc1, fr2, fc2) = f.range;
         let allows: Vec<_> = f
             .allows
             .iter()
             .filter(|&(&c, _)| c >= fc1 && c <= fc2)
-            .map(|(&c, s)| CompiledAllows::new(c, s))
+            .map(|(&c, s)| CompiledAllows::new(c, s, ColMergeIndex::for_col(sheet, fr1, fr2, c)))
             .collect();
         let criteria: Vec<_> = f
             .criteria
             .iter()
             .filter(|&(&c, _)| c >= fc1 && c <= fc2)
-            .map(|(&c, cr)| CompiledCriterion::new(c, cr))
+            .map(|(&c, cr)| CompiledCriterion::new(c, cr, ColMergeIndex::for_col(sheet, fr1, fr2, c)))
             .collect();
         let blank_row_hidden = allows.iter().any(|a| !a.allows_empty)
             || criteria.iter().any(|c| !c.empty_passes);
+        let merge_max_row = allows
+            .iter()
+            .map(|a| a.merges.max_row())
+            .chain(criteria.iter().map(|c| c.merges.max_row()))
+            .max()
+            .unwrap_or(0);
         Self {
             range: f.range,
             allows,
             criteria,
             blank_row_hidden,
+            merge_max_row,
         }
     }
 
@@ -1008,13 +1081,15 @@ impl<'a> CompiledFilter<'a> {
             return false;
         }
         for a in &self.allows {
-            let val = sheet.get_view(r, a.col).map(|v| v.value());
+            let (er, ec) = a.merges.resolve(r, a.col);
+            let val = sheet.get_view(er, ec).map(|v| v.value());
             if !a.matches_value(val.as_deref()) {
                 return true;
             }
         }
         for c in &self.criteria {
-            let val = sheet.get_view(r, c.col).map(|v| v.value());
+            let (er, ec) = c.merges.resolve(r, c.col);
+            let val = sheet.get_view(er, ec).map(|v| v.value());
             if !c.matches_value(val.as_deref()) {
                 return true;
             }
@@ -1028,20 +1103,27 @@ pub(crate) fn compute_filter_hidden_fast(
     sheet: &Sheet,
     f: &Filter,
 ) -> sheetcore::layout::HiddenIndices {
-    let compiled = CompiledFilter::new(f);
+    let compiled = CompiledFilter::new(sheet, f);
     if !compiled.is_active() || f.range.2 <= f.range.0 {
         return sheetcore::layout::HiddenIndices::default();
     }
     let start_r = f.range.0 + 1;
     let mut end_r = f.range.2;
-    let used_max_r = sheet.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(f.range.0);
+    let mut used_max_r = sheet.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(f.range.0);
+    if !sheet.merges.is_empty() && end_r > used_max_r.saturating_add(64) {
+        for &(mr1, _, mr2, _) in &sheet.merges {
+            if mr1 > f.range.0 && mr1 <= end_r {
+                used_max_r = used_max_r.max(mr2.min(end_r));
+            }
+        }
+    }
     if end_r > used_max_r.saturating_add(64) {
         end_r = used_max_r.saturating_add(1).min(end_r);
     }
     if start_r > end_r {
         return sheetcore::layout::HiddenIndices::default();
     }
-    let scan_end = end_r.min(used_max_r);
+    let scan_end = end_r.min(used_max_r.max(compiled.merge_max_row));
 
     #[inline]
     fn push_run(runs: &mut Vec<(u32, u32)>, r: u32) {
@@ -1438,5 +1520,114 @@ mod tests {
         assert!(date_names.iter().any(|s| s == "1日 (2)"), "{date_names:?}");
         assert!(date_names.iter().any(|s| s == "2日 (1)"), "{date_names:?}");
         assert!(date_names.iter().any(|s| s == "2月 (1)"), "{date_names:?}");
+    }
+
+    #[test]
+    fn merged_cells_and_whitespace_choices_show_clear_labels_and_match_fast_filter() {
+        let _env = crate::test_env::TestEnv::new("filter-merge-whitespace-ui");
+        assert_eq!(choice_display_label("", Some("")), "（空白）");
+        assert_eq!(choice_display_label(" ", Some(" ")), "（空格）");
+        assert_eq!(choice_display_label("  ", Some("  ")), "（2个空格）");
+        assert_eq!(choice_display_label("\u{3000}", Some("\u{3000}")), "（全角空格）");
+        assert_eq!(choice_display_label("\u{00A0}", Some("\u{00A0}")), "（空白字符）");
+        assert_eq!(choice_display_label("0", Some("   ")), "0");
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("客户".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("单号".into()), formula: None });
+            // A2:A4 纵向合并 "Mohammed-冈比亚"
+            sh.set(1, 0, Cell { value: Value::Text("Mohammed-冈比亚".into()), formula: None });
+            sh.merge_range(1, 0, 3, 0);
+            // A5 真正空白
+            sh.set(4, 1, Cell { value: Value::Text("ORD-BLANK".into()), formula: None });
+            // A6 单空格、A7 双空格
+            sh.set(5, 0, Cell { value: Value::Text(" ".into()), formula: None });
+            sh.set(6, 0, Cell { value: Value::Text("  ".into()), formula: None });
+            for r in 1..=6u32 {
+                if sh.value(r, 1).is_empty() {
+                    sh.set(r, 1, Cell { value: Value::Text(format!("ORD-{r}").into()), formula: None });
+                }
+            }
+            sh.filter = Some(Filter::new(0, 0, 6, 1));
+        }
+
+        // 1. 校验快速筛选求值器 compute_filter_hidden_fast 与核心 hidden_rows 在合并单元格上完全一致
+        {
+            let sh = app.wb.sheet(0);
+            let mut f = sh.filter.clone().unwrap();
+            f.allows.insert(0, ["".to_string()].into_iter().collect());
+            let fast = compute_filter_hidden_fast(sh, &f);
+            assert_eq!(fast, f.hidden_row_intervals(sh));
+            assert!(!fast.contains(&4));
+            assert!(fast.contains(&1) && fast.contains(&2) && fast.contains(&3));
+            assert!(fast.contains(&5) && fast.contains(&6));
+
+            f.allows.insert(0, ["Mohammed-冈比亚".to_string()].into_iter().collect());
+            let fast_m = compute_filter_hidden_fast(sh, &f);
+            assert_eq!(fast_m, f.hidden_row_intervals(sh));
+            assert!(!fast_m.contains(&1) && !fast_m.contains(&2) && !fast_m.contains(&3));
+            assert!(fast_m.contains(&4) && fast_m.contains(&5) && fast_m.contains(&6));
+        }
+
+        // 2. 校验下拉面板展示：无不可见空行，合并从格不计入空白，支持按「空格」「空白」搜索
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0),
+            &app.wb.styles,
+            app.wb.date_system,
+            app.doc_gen,
+            0,
+            egui::pos2(100.0, 80.0),
+            Some(ctx.clone()),
+        );
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            );
+            if let Some(upd) = out.platform_output.accesskit_update {
+                names = upd
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().map(str::to_string))
+                    .collect();
+            }
+        }
+        assert!(names.iter().any(|s| s == "(全选) (6)"), "{names:?}");
+        assert!(names.iter().any(|s| s == "（空白） (1)"), "仅 A5 为真正空白: {names:?}");
+        assert!(names.iter().any(|s| s == "（空格） (1)"), "单空格必须可见标注: {names:?}");
+        assert!(names.iter().any(|s| s == "（2个空格） (1)"), "多空格必须可见标注: {names:?}");
+        assert!(
+            names.iter().any(|s| s == "Mohammed-冈比亚 (3)"),
+            "纵向合并 3 行应计为 3: {names:?}"
+        );
+
+        app.filter_popup.as_mut().unwrap().search = "空格".into();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| app.filter_dialog(ctx),
+        );
+        assert_eq!(app.filter_popup.as_ref().unwrap().list.shown_rows, 2);
+
+        app.filter_popup.as_mut().unwrap().search = "空白".into();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| app.filter_dialog(ctx),
+        );
+        assert_eq!(app.filter_popup.as_ref().unwrap().list.shown_rows, 1);
     }
 }
