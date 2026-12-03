@@ -282,12 +282,15 @@ impl SheetApp {
             return Ok(());
         };
         let existing_fmt = &wb.styles.get(sheet.style_of(r, c)).format;
+        let has_precomputed_probe = precomputed_probe.is_some();
+        let mut candidate_formula: Option<&str> = None;
         let probe = if let Some(val) = precomputed_probe {
             val
         } else if buf.starts_with('=') && existing_fmt.trim() != "@" {
             let expr = buf.trim_start_matches('=');
             match sheetcore::formula::parse(expr) {
                 Ok(node) => {
+                    candidate_formula = Some(buf);
                     let mut calc = sheetcore::formula::Calc::new(wb);
                     match calc.eval_node_at(&node, sheet_idx, (r, c)) {
                         sheetcore::formula::FValue::Empty => Value::Empty,
@@ -319,8 +322,29 @@ impl SheetApp {
             }
             sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |_,_,_| unreachable!("list validation"))
         } else {
-            let mut calc = sheetcore::formula::Calc::new(wb);
-            sheetcore::dv::validate_wb(wb, sheet_idx, dv, &probe, r, c, |f, rr, cc| {
+            // 自定义公式（如「拒绝录入重复项」的 =COUNTIF($I:$I,I1)<=1）和公式阈值
+            // 必须按 Excel 语义在「目标单元格已写入本次候选值」后的预览工作簿上求值；
+            // 仅在单格预检（wb 尚未写入候选值）且规则确实需要公式求值时按需做 CoW 克隆。
+            let mut preview_wb = if !has_precomputed_probe
+                && !matches!(probe, Value::Empty)
+                && dv.needs_formula_eval(wb.date_system)
+            {
+                let mut cloned = wb.clone();
+                cloned.sheet_mut(sheet_idx).set(
+                    r,
+                    c,
+                    Cell {
+                        value: probe.clone(),
+                        formula: candidate_formula.map(Into::into),
+                    },
+                );
+                Some(cloned)
+            } else {
+                None
+            };
+            let eval_wb = preview_wb.as_ref().unwrap_or(wb);
+            let mut calc = sheetcore::formula::Calc::new(eval_wb);
+            let valid = sheetcore::dv::validate_wb(eval_wb, sheet_idx, dv, &probe, r, c, |f, rr, cc| {
                 let (ar, ac) = sheetcore::dv::range_anchor(dv, rr, cc);
                 let shifted = sheetcore::cf::shift_formula(
                     f.trim_start_matches('='),
@@ -334,7 +358,12 @@ impl SheetApp {
                         sheetcore::formula::FValue::Error(sheetcore::formula::ErrKind::Value)
                     }
                 }
-            })
+            });
+            drop(calc);
+            if let Some(cloned) = preview_wb.take() {
+                crate::drop_large_workbook_and_collect(cloned);
+            }
+            valid
         };
         if !ok {
             let msg = match &config_err {
@@ -437,9 +466,11 @@ impl SheetApp {
                         return false;
                     }
                     if let Some(msg) = rejected {
-                        self.status = msg;
+                        self.status = msg.clone();
                         let mut again = ed.clone();
                         again.buf = ed.buf.clone();
+                        again.dv_error = Some(msg);
+                        again.focus_requested = true;
                         self.editing = Some(again);
                         return false;
                     }
@@ -1059,8 +1090,11 @@ impl SheetApp {
             }
             crate::drop_large_workbook_and_collect(preview_wb);
             if let Some(msg) = rejected_msg {
-                self.status = msg;
-                self.editing = Some(ed);
+                self.status = msg.clone();
+                let mut again = ed;
+                again.dv_error = Some(msg);
+                again.focus_requested = true;
+                self.editing = Some(again);
                 return false;
             }
             if let Some(note) = status_note {

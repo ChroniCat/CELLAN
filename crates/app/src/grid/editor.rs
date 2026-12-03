@@ -205,10 +205,15 @@ impl SheetApp {
                 };
                 ui.painter().add(shadow.as_shape(rect, egui::CornerRadius::ZERO));
                 ui.painter().rect_filled(rect, 0.0, pal.grid_bg);
+                let border_color = if ed.dv_error.is_some() {
+                    Color32::from_rgb(209, 52, 56)
+                } else {
+                    pal.accent
+                };
                 ui.painter().rect_stroke(
                     rect,
                     0.0,
-                    Stroke::new(2.0, pal.accent),
+                    Stroke::new(2.0, border_color),
                     egui::StrokeKind::Inside,
                 );
                 let text_rect = Rect::from_min_max(
@@ -325,6 +330,7 @@ impl SheetApp {
                 if out.response.changed() {
                     clear_pick = true;
                     ed.help_dismissed_at = None;
+                    ed.dv_error = None;
                     if ed.mode == EditMode::Point {
                         ed.mode = EditMode::Enter;
                     }

@@ -255,34 +255,53 @@ impl SheetApp {
         }
     }
 
-    /// WPS：拒绝录入重复项（=COUNTIF($A$1:$A$100,A1)<=1 数据验证）
+    /// WPS：拒绝录入重复项（=COUNTIF($A$1:$A$100,A1)<=1 或整列 =COUNTIF($A:$A,A1)<=1 数据验证）
     pub(crate) fn reject_duplicates(&mut self) {
         if self.edit_blocked() {
             return;
         }
-        let (r1, c1, mut r2, mut c2) = self.sel_rect();
-        if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-            if let Some((_, _, ur2, uc2)) = self.wb.sheet(self.sheet_idx).used_bounds() {
-                r2 = r2.min(ur2.saturating_add(1_000).min(1_048_575).max(r1));
-                c2 = c2.min(uc2.max(c1));
-            } else {
-                r2 = r2.min(r1 + 9_999);
-                c2 = c2.min(c1 + 19);
-            }
+        if !self.finish_pending_edit() {
+            return;
         }
-        let abs_range = format!(
-            "{}${}:{}${}",
-            col_name_abs(c1),
-            r1 + 1,
-            col_name_abs(c2),
-            r2 + 1
-        );
+        let (r1, c1, r2, c2) = self.sel_rect();
+        if r1 == r2 && c1 == c2 {
+            self.status = "请先选中包含多个单元格的区域或整列，再设置拒绝录入重复项".into();
+            return;
+        }
+        const MAX_ROW: u32 = sheetcore::sync::MAX_ROWS - 1;
+        const MAX_COL: u32 = sheetcore::sync::MAX_COLS - 1;
+        let full_cols = r1 == 0 && r2 == MAX_ROW;
+        let full_rows = c1 == 0 && c2 == MAX_COL;
+        let (abs_range, range_label) = if full_cols && !full_rows {
+            (
+                format!("{}:{}", col_name_abs(c1), col_name_abs(c2)),
+                format!("{}:{}", sheetcore::col_label(c1), sheetcore::col_label(c2)),
+            )
+        } else if full_rows && !full_cols {
+            (
+                format!("${}:${}", r1 + 1, r2 + 1),
+                format!("{}:{}", r1 + 1, r2 + 1),
+            )
+        } else if full_cols && full_rows {
+            (
+                format!("{}:{}", col_name_abs(c1), col_name_abs(c2)),
+                "整张工作表".to_string(),
+            )
+        } else {
+            (
+                format!(
+                    "{}${}:{}${}",
+                    col_name_abs(c1),
+                    r1 + 1,
+                    col_name_abs(c2),
+                    r2 + 1
+                ),
+                format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2)),
+            )
+        };
         let top_left = cell_name(r1, c1);
         let formula = format!("=COUNTIF({abs_range},{top_left})<=1");
-        let si = self.sheet_idx;
-        let before_dv = self.wb.sheet(si).dv.clone();
-        let sh = self.wb.sheet_mut(si);
-        sh.dv.push(sheetcore::dv::DataValidation {
+        let rule = sheetcore::dv::DataValidation {
             ranges: vec![(r1, c1, r2, c2)],
             kind: sheetcore::dv::DvKind::Custom,
             op: sheetcore::dv::DvOp::Equal,
@@ -298,22 +317,10 @@ impl SheetApp {
             error_msg: "当前区域已启用「拒绝录入重复项」，该值已存在。".into(),
             prompt_title: String::new(),
             prompt_msg: String::new(),
-        });
-        sh.dv_dirty = true;
-        let after_dv = sh.dv.clone();
-        self.commit_meta_tx(
-            "拒绝录入重复项",
-            (si, r1, c1),
-            sheetcore::undo::MetaEdit {
-                sheet: si,
-                dv: Some((before_dv, after_dv)),
-                ..Default::default()
-            },
-            sheetcore::tx::RecalcScope::None,
-            true,
-            Vec::new(),
-        );
-        self.status = format!("已设置 {}:{} 拒绝录入重复值", cell_name(r1, c1), cell_name(r2, c2));
+        };
+        if self.replace_validation_rule_labeled((r1, c1, r2, c2), Some(rule), "拒绝录入重复项") {
+            self.status = format!("已设置 {range_label} 拒绝录入重复值");
+        }
     }
 
     /// WPS：合并相同单元格（按列纵向下扫连续相同非空值并合并）

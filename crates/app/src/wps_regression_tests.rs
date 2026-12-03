@@ -3973,3 +3973,229 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     assert_eq!(app.wb.sheet(0).value(31, 0), Value::Text("R2C0".into()));
     assert_eq!(app.wb.sheet(0).value(31, 1), Value::Text("R2C2".into()));
 }
+
+#[test]
+fn reject_duplicates_blocks_duplicate_entries_on_column_and_range() {
+    let _env = crate::test_env::TestEnv::new("reject-duplicates-column");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 复现真实场景：F/G 列已有数据，空列 I 整列开启「拒绝录入重复项」
+    for r in 0..25 {
+        app.wb.sheet_mut(0).set(
+            r,
+            5,
+            Cell {
+                value: Value::Text(if r == 0 { "业务助理" } else { "小慧" }.into()),
+                formula: None,
+            },
+        );
+    }
+    app.wb.sheet_mut(0).set(
+        22,
+        6,
+        Cell {
+            value: Value::Text("原来的Sow-马里".into()),
+            formula: None,
+        },
+    );
+
+    // 选中整列 I（第 8 列）
+    app.sel = (0, 8);
+    app.sel_end = (1_048_575, 8);
+    app.reject_duplicates();
+
+    let rule = sheetcore::dv::find(&app.wb.sheet(0).dv, 3, 8)
+        .expect("整列 I 应写入拒绝录入重复项规则")
+        .clone();
+    assert_eq!(rule.ranges, vec![(0, 8, 1_048_575, 8)]);
+    assert_eq!(rule.f1, "=COUNTIF($I:$I,I1)<=1");
+    assert_eq!(rule.error_style, sheetcore::dv::DvStyle::Stop);
+
+    let mut try_enter = |app: &mut SheetApp, r: u32, c: u32, text: &str| -> bool {
+        app.sel = (r, c);
+        app.sel_end = (r, c);
+        app.begin_edit(Some(text.to_string()));
+        app.commit_edit(Some((1, 0)))
+    };
+
+    // 首次录入 1、3、4 应放行，重复录入 1、3 必须拦截
+    assert!(try_enter(&mut app, 1, 8, "1"), "I2 首次录入 1 应成功: {}", app.status);
+    assert_eq!(app.wb.sheet(0).value(1, 8), Value::Number(1.0));
+
+    assert!(!try_enter(&mut app, 3, 8, "1"), "I4 重复录入 1 必须拦截");
+    assert_eq!(app.wb.sheet(0).value(3, 8), Value::Empty, "被拦截后 I4 不得写入重复值");
+    assert!(app.dv_alert.is_none(), "停止样式不弹可强制放行的警告框");
+    assert!(app.status.contains("拒绝录入重复项"), "状态栏应提示拒绝原因: {}", app.status);
+    let ed = app.editing.as_ref().expect("停止拦截后应停留在编辑框供修改");
+    assert!(ed.dv_error.as_deref().is_some_and(|m| m.contains("拒绝录入重复项")));
+    assert!(ed.focus_requested, "拦截后应保持/夺回编辑框焦点");
+    app.cancel_edit();
+
+    assert!(try_enter(&mut app, 5, 8, "3"), "I6 首次录入 3 应成功");
+    assert!(!try_enter(&mut app, 7, 8, "3"), "I8 重复录入 3 必须拦截");
+    assert_eq!(app.wb.sheet(0).value(7, 8), Value::Empty);
+    app.cancel_edit();
+
+    assert!(try_enter(&mut app, 8, 8, "4"), "I9 录入唯一值 4 应成功");
+
+    // 公式结果重复也必须拦截，公式结果唯一则放行
+    assert!(!try_enter(&mut app, 9, 8, "=I2"), "I10 录入结果重复的公式 =I2 必须拦截");
+    assert_eq!(app.wb.sheet(0).value(9, 8), Value::Empty);
+    app.cancel_edit();
+    assert!(try_enter(&mut app, 9, 8, "=I9+1"), "I10 录入唯一结果公式 =I9+1 应成功");
+    assert_eq!(app.wb.sheet(0).value(9, 8), Value::Number(5.0));
+
+    // 文本重复同样拦截
+    assert!(try_enter(&mut app, 10, 8, "小慧"), "I11 首次录入文本应成功");
+    assert!(!try_enter(&mut app, 11, 8, "小慧"), "I12 重复录入文本必须拦截");
+    app.cancel_edit();
+
+    // 重新确认已有唯一格自身的值必须放行；改为列内其他已存在值则拦截
+    assert!(try_enter(&mut app, 1, 8, "1"), "重新确认 I2 自身唯一值 1 应放行");
+    assert!(!try_enter(&mut app, 1, 8, "3"), "把 I2 改为已存在的 3 必须拦截");
+    assert_eq!(app.wb.sheet(0).value(1, 8), Value::Number(1.0));
+    app.cancel_edit();
+
+    // 开启规则前若已存在历史重复值，把它改成唯一值必须放行（不能被旧格值反向拦截）
+    app.wb.sheet_mut(0).set(14, 8, Cell { value: Value::Number(1.0), formula: None });
+    assert!(try_enter(&mut app, 14, 8, "99"), "把历史重复格 I15 修正为唯一值 99 必须放行");
+    assert_eq!(app.wb.sheet(0).value(14, 8), Value::Number(99.0));
+
+    // 允许清空（allow_blank = true），清空后原本的值可再次录入
+    assert!(try_enter(&mut app, 1, 8, ""), "清空 I2 应允许");
+    assert_eq!(app.wb.sheet(0).value(1, 8), Value::Empty);
+    assert!(try_enter(&mut app, 3, 8, "1"), "I2 清空后 I4 录入 1 应成功");
+
+    // 整列规则不受 used_bounds + 1000 截断：第 5000 行同样拦截重复
+    assert!(!try_enter(&mut app, 4_999, 8, "4"), "整列规则在第 5000 行也必须拦截重复值 4");
+    app.cancel_edit();
+}
+
+#[test]
+fn reject_duplicates_multi_col_replace_single_cell_custom_dv_and_xlsx_roundtrip() {
+    let env = crate::test_env::TestEnv::new("reject-duplicates-advanced");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1) 单格选区不得静默生成永远放行的 1×1 规则
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.reject_duplicates();
+    assert!(app.wb.sheet(0).dv.is_empty(), "单格选区不应写入无效的 1×1 重复校验规则");
+    assert!(app.status.contains("多个单元格"), "{}", app.status);
+
+    // 2) 多列整列选择 H:J，即使数据只在 A:F，也不得截断丢失 I/J 列
+    app.wb.sheet_mut(0).set(0, 5, Cell { value: Value::Text("F1".into()), formula: None });
+    app.sel = (0, 7);
+    app.sel_end = (1_048_575, 9);
+    app.reject_duplicates();
+    let multi = sheetcore::dv::find(&app.wb.sheet(0).dv, 10, 9)
+        .expect("多列整列选择 H:J 不得丢失 J 列")
+        .clone();
+    assert_eq!(multi.ranges, vec![(0, 7, 1_048_575, 9)]);
+    assert_eq!(multi.f1, "=COUNTIF($H:$J,H1)<=1");
+
+    app.sel = (1, 7);
+    app.sel_end = (1, 7);
+    app.begin_edit(Some("10".into()));
+    assert!(app.commit_edit(None));
+    app.sel = (1, 9);
+    app.sel_end = (1, 9);
+    app.begin_edit(Some("10".into()));
+    assert!(!app.commit_edit(None), "H:J 区域内跨列重复录入 10 必须被拦截");
+    app.cancel_edit();
+
+    // 3) 覆盖旧数据验证规则：不能被旧规则遮蔽
+    app.sel = (0, 3);
+    app.sel_end = (4, 3);
+    app.replace_validation_rule(
+        (0, 3, 4, 3),
+        Some(sheetcore::dv::DataValidation {
+            kind: sheetcore::dv::DvKind::Whole,
+            op: sheetcore::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            ..Default::default()
+        }),
+    );
+    app.sel = (0, 3);
+    app.sel_end = (19, 3);
+    app.reject_duplicates();
+    let d_rule = sheetcore::dv::find(&app.wb.sheet(0).dv, 1, 3).unwrap();
+    assert_eq!(d_rule.kind, sheetcore::dv::DvKind::Custom, "新设置的拒绝重复规则不得被旧规则遮蔽");
+    assert_eq!(d_rule.f1, "=COUNTIF($D$1:$D$20,D1)<=1");
+
+    // 4) Ctrl+Enter 批量填充同一值到开启拒绝重复的区域必须拦截
+    app.sel = (1, 3);
+    app.sel_end = (3, 3);
+    app.begin_edit(Some("88".into()));
+    assert!(!app.commit_edit_fill_selection(), "Ctrl+Enter 批量填入重复值 88 必须拦截");
+    assert!(app.editing.as_ref().and_then(|e| e.dv_error.as_deref()).is_some());
+    app.cancel_edit();
+
+    // 5) 通用自定义数据验证公式（含本格引用、求和上限与非零数值真值）在单格提交时生效
+    app.replace_validation_rule(
+        (0, 0, 5, 0),
+        Some(sheetcore::dv::DataValidation {
+            kind: sheetcore::dv::DvKind::Custom,
+            f1: "=A1>10".into(),
+            ..Default::default()
+        }),
+    );
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.begin_edit(Some("5".into()));
+    assert!(!app.commit_edit(None), "=A1>10 必须拦截 5");
+    app.cancel_edit();
+    app.begin_edit(Some("15".into()));
+    assert!(app.commit_edit(None), "=A1>10 应放行 15");
+
+    app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(60.0), formula: None });
+    app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(30.0), formula: None });
+    app.replace_validation_rule(
+        (0, 1, 2, 1),
+        Some(sheetcore::dv::DataValidation {
+            kind: sheetcore::dv::DvKind::Custom,
+            f1: "=SUM($B$1:$B$3)<=100".into(),
+            ..Default::default()
+        }),
+    );
+    app.sel = (2, 1);
+    app.sel_end = (2, 1);
+    app.begin_edit(Some("20".into()));
+    assert!(!app.commit_edit(None), "=SUM($B$1:$B$3)<=100 必须拦截令总和=110 的 20");
+    app.cancel_edit();
+    app.begin_edit(Some("10".into()));
+    assert!(app.commit_edit(None), "=SUM($B$1:$B$3)<=100 应放行令总和=100 的 10");
+
+    app.replace_validation_rule(
+        (0, 2, 2, 2),
+        Some(sheetcore::dv::DataValidation {
+            kind: sheetcore::dv::DvKind::Custom,
+            f1: r#"=FIND("@",C1)"#.into(),
+            ..Default::default()
+        }),
+    );
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    app.begin_edit(Some("invalid".into()));
+    assert!(!app.commit_edit(None), "FIND 返回 #VALUE! 必须拦截");
+    app.cancel_edit();
+    app.begin_edit(Some("user@example.com".into()));
+    assert!(app.commit_edit(None), "FIND 返回正数（Excel 非零真值）应放行");
+
+    // 6) XLSX 保存并重新加载后，整列拒绝重复规则依然完整生效
+    let path = env.path("reject_dup_roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).expect("保存带整列拒绝重复规则的工作簿");
+    let loaded = sheetcore::xlsx::load(&path).expect("重新加载工作簿");
+    let mut app2 = SheetApp::new_with_context(&ctx, None);
+    app2.wb = loaded;
+    let reloaded = sheetcore::dv::find(&app2.wb.sheet(0).dv, 5, 7)
+        .expect("重载后 H:J 拒绝重复规则不得丢失");
+    assert_eq!(reloaded.f1, "COUNTIF($H:$J,H1)<=1");
+    app2.sel = (2, 8);
+    app2.sel_end = (2, 8);
+    app2.begin_edit(Some("10".into()));
+    assert!(!app2.commit_edit(None), "重载后 H:J 仍必须拦截与 H2 重复的 10");
+}

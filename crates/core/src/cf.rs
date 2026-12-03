@@ -3035,19 +3035,49 @@ mod tests {
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-/// 把 "A1:B5 C3:D4" 这样的 sqref 拆成矩形列表
+/// 把 "A1:B5 C3:D4 I:I 2:5" 这样的 sqref 拆成矩形列表
 pub fn parse_sqref(s: &str) -> Vec<(u32, u32, u32, u32)> {
+    const MAX_ROW: u32 = 1_048_575;
+    const MAX_COL: u32 = 16_383;
     let mut out = Vec::new();
     for part in s.split_whitespace() {
-        let (a, b) = match part.split_once(':') {
-            Some((x, y)) => (x, y),
-            None => (part, part),
-        };
-        if let (Some((r1, c1)), Some((r2, c2))) = (parse_a1(a), parse_a1(b)) {
-            out.push((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)));
+        if let Some((a, b)) = part.split_once(':') {
+            if let (Some((r1, c1)), Some((r2, c2))) = (parse_a1(a), parse_a1(b)) {
+                out.push((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)));
+            } else if let (Some(c1), Some(c2)) = (parse_col_only(a), parse_col_only(b)) {
+                out.push((0, c1.min(c2), MAX_ROW, c1.max(c2)));
+            } else if let (Some(r1), Some(r2)) = (parse_row_only(a), parse_row_only(b)) {
+                out.push((r1.min(r2), 0, r1.max(r2), MAX_COL));
+            }
+        } else if let Some((r, c)) = parse_a1(part) {
+            out.push((r, c, r, c));
         }
     }
     out
+}
+
+fn parse_col_only(s: &str) -> Option<u32> {
+    let clean: String = s.trim().chars().filter(|c| *c != '$').collect();
+    if clean.is_empty() || clean.len() > 3 {
+        return None;
+    }
+    let mut col = 0u32;
+    for ch in clean.chars() {
+        if !ch.is_ascii_alphabetic() {
+            return None;
+        }
+        col = col.checked_mul(26)?.checked_add(ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
+    }
+    (col >= 1 && col <= 16_384).then(|| col - 1)
+}
+
+fn parse_row_only(s: &str) -> Option<u32> {
+    let clean: String = s.trim().chars().filter(|c| *c != '$').collect();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let row = clean.parse::<u32>().ok()?;
+    (row >= 1 && row <= 1_048_576).then(|| row - 1)
 }
 
 fn parse_a1(s: &str) -> Option<(u32, u32)> {
@@ -3704,6 +3734,14 @@ mod parse_tests {
         assert_eq!(parse_sqref("A1:B2"), vec![(0, 0, 1, 1)]);
         assert_eq!(parse_sqref("A2:A10 C2:C10"), vec![(1, 0, 9, 0), (1, 2, 9, 2)]);
         assert_eq!(parse_sqref("B5"), vec![(4, 1, 4, 1)]);
+        assert_eq!(parse_sqref("I:I"), vec![(0, 8, 1_048_575, 8)]);
+        assert_eq!(parse_sqref("$H:$J"), vec![(0, 7, 1_048_575, 9)]);
+        assert_eq!(parse_sqref("2:5"), vec![(1, 0, 4, 16_383)]);
+        assert_eq!(
+            parse_sqref("I:I A1:B2 $1:$1"),
+            vec![(0, 8, 1_048_575, 8), (0, 0, 1, 1), (0, 0, 0, 16_383)]
+        );
+        assert!(parse_sqref("A:5 I 2 XFE:XFE 0:1").is_empty());
     }
 
     #[test]
