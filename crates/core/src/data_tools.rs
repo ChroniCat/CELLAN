@@ -4,12 +4,13 @@
 //! 分列把一格按分隔符拆到右边相邻的列，右边的原有内容会被推开。
 
 use crate::model::{Cell, Sheet, Value};
-use crate::sort_filter::{FxHashMap, parallel_stable_sort};
+use crate::sort_filter::{FxHashMap, data_pool, parallel_stable_sort, prefix_u64};
 use crate::store::{ColSlab, GatheredColumn, GatheredSlab, NumberSlab, PAGE_ROWS, StyleColumn};
 use crate::undo::CellDelta;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 /// 文本排序方式（Excel 的“排序依据”）
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -93,26 +94,12 @@ impl CompactKey {
     }
 }
 
-struct UniqueTextEntry {
-    text: Box<[u8]>,
-    strokes: Box<[Option<u16>]>,
-    custom: u32,
-}
-
-impl UniqueTextEntry {
-    fn cmp_text(&self, other: &Self) -> Ordering {
-        for (a, b) in self.strokes.iter().zip(other.strokes.iter()) {
-            match (a, b) {
-                (Some(x), Some(y)) if x != y => return x.cmp(y),
-                (Some(_), Some(_)) => {}
-                _ => return self.text.cmp(&other.text),
-            }
-        }
-        self.strokes
-            .len()
-            .cmp(&other.strokes.len())
-            .then_with(|| self.text.cmp(&other.text))
-    }
+#[inline]
+fn hash_bytes_fx(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = crate::sort_filter::FxHasher::default();
+    h.write(bytes);
+    h.finish()
 }
 
 fn build_compact_keys_for_rows(
@@ -120,22 +107,25 @@ fn build_compact_keys_for_rows(
     rows: &[u32],
     spec: &SortKey,
     custom_ranks: &HashMap<String, usize>,
-    key_cache: &mut crate::collate::SortKeyCache,
+    _key_cache: &mut crate::collate::SortKeyCache,
 ) -> Vec<CompactKey> {
     let mut keys = Vec::with_capacity(rows.len());
-    let mut ptr_cache: FxHashMap<usize, u32> = FxHashMap::default();
-    let mut str_dedup: FxHashMap<String, u32> = FxHashMap::default();
-    let mut uniques: Vec<UniqueTextEntry> = Vec::new();
+    let mut ptr_cache: FxHashMap<usize, (u32, u32)> = FxHashMap::default();
+    // Flat arena for normalized strings (zero per-unique `String` heap allocation) +
+    // hash-to-uid index with rare overflow list for 64-bit hash collisions.
+    let mut norm_arena: Vec<u8> = Vec::new();
+    let mut norm_spans: Vec<(u32, u32)> = Vec::new();
+    let mut custom_per_uid: Vec<u32> = Vec::new();
+    let mut hash_dedup: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut hash_overflow: Vec<(u64, u32)> = Vec::new();
     let mut scratch = String::new();
+    let is_custom = matches!(spec.mode, SortMode::Custom(_));
 
-    let mut intern_text = |raw: &str,
-                           shared_ptr: Option<usize>,
-                           key_cache: &mut crate::collate::SortKeyCache|
-     -> (u32, u32) {
+    let mut intern_text = |raw: &str, shared_ptr: Option<usize>| -> (u32, u32) {
         if let Some(ptr) = shared_ptr
-            && let Some(&uid) = ptr_cache.get(&ptr)
+            && let Some(&cached) = ptr_cache.get(&ptr)
         {
-            return (uid, uniques[uid as usize].custom);
+            return cached;
         }
         let norm: &str = if !spec.ignore_case
             || (raw.is_ascii() && !raw.bytes().any(|b| b.is_ascii_uppercase()))
@@ -150,45 +140,70 @@ fn build_compact_keys_for_rows(
             }
             &scratch
         };
-        if let Some(&uid) = str_dedup.get(norm) {
-            if let Some(ptr) = shared_ptr {
-                ptr_cache.insert(ptr, uid);
+        let nb = norm.as_bytes();
+        let h = hash_bytes_fx(nb);
+        if let Some(&uid) = hash_dedup.get(&h) {
+            let (off, blen) = norm_spans[uid as usize];
+            if &norm_arena[off as usize..(off + blen) as usize] == nb {
+                let custom = if is_custom { custom_per_uid[uid as usize] } else { u32::MAX };
+                if let Some(ptr) = shared_ptr {
+                    ptr_cache.insert(ptr, (uid, custom));
+                }
+                return (uid, custom);
             }
-            return (uid, uniques[uid as usize].custom);
+            for &(oh, ouid) in &hash_overflow {
+                if oh == h {
+                    let (ooff, olen) = norm_spans[ouid as usize];
+                    if &norm_arena[ooff as usize..(ooff + olen) as usize] == nb {
+                        let custom = if is_custom { custom_per_uid[ouid as usize] } else { u32::MAX };
+                        if let Some(ptr) = shared_ptr {
+                            ptr_cache.insert(ptr, (ouid, custom));
+                        }
+                        return (ouid, custom);
+                    }
+                }
+            }
+            let off = norm_arena.len() as u32;
+            norm_arena.extend_from_slice(nb);
+            let uid = norm_spans.len() as u32;
+            norm_spans.push((off, nb.len() as u32));
+            let custom = if is_custom {
+                let c = custom_ranks
+                    .get(&norm.trim().to_ascii_lowercase())
+                    .map_or(u32::MAX, |&r| r as u32);
+                custom_per_uid.push(c);
+                c
+            } else {
+                u32::MAX
+            };
+            hash_overflow.push((h, uid));
+            if let Some(ptr) = shared_ptr {
+                ptr_cache.insert(ptr, (uid, custom));
+            }
+            return (uid, custom);
         }
-        let strokes: Box<[Option<u16>]> = if matches!(spec.mode, SortMode::Stroke) {
-            norm.chars().map(crate::collate::stroke_rank).collect()
-        } else {
-            Box::default()
-        };
-        let custom = if matches!(spec.mode, SortMode::Custom(_)) {
-            custom_ranks
+        let off = norm_arena.len() as u32;
+        norm_arena.extend_from_slice(nb);
+        let uid = norm_spans.len() as u32;
+        norm_spans.push((off, nb.len() as u32));
+        let custom = if is_custom {
+            let c = custom_ranks
                 .get(&norm.trim().to_ascii_lowercase())
-                .map_or(u32::MAX, |&r| r as u32)
+                .map_or(u32::MAX, |&r| r as u32);
+            custom_per_uid.push(c);
+            c
         } else {
             u32::MAX
         };
-        let text: Box<[u8]> = if matches!(spec.mode, SortMode::Default) {
-            norm.as_bytes().into()
-        } else {
-            key_cache.get_or_compute(norm).into()
-        };
-        let uid = uniques.len() as u32;
-        uniques.push(UniqueTextEntry {
-            text,
-            strokes,
-            custom,
-        });
-        str_dedup.insert(norm.to_owned(), uid);
+        hash_dedup.insert(h, uid);
         if let Some(ptr) = shared_ptr {
-            ptr_cache.insert(ptr, uid);
+            ptr_cache.insert(ptr, (uid, custom));
         }
         (uid, custom)
     };
 
-    for &r in rows {
-        let v_cow = sheet.value_ref(r, spec.col);
-        match v_cow.as_ref() {
+    let mut push_val = |v: &Value, keys: &mut Vec<CompactKey>| {
+        match v {
             Value::Number(n) => keys.push(CompactKey {
                 kind: CompactKey::KIND_NUM,
                 custom: u32::MAX,
@@ -202,7 +217,7 @@ fn build_compact_keys_for_rows(
             Value::Text(t) => {
                 let shared = (Arc::strong_count(t) > 1)
                     .then(|| Arc::as_ptr(t) as *const () as usize);
-                let (uid, custom) = intern_text(t.as_ref(), shared, key_cache);
+                let (uid, custom) = intern_text(t.as_ref(), shared);
                 keys.push(CompactKey {
                     kind: CompactKey::KIND_TEXT,
                     custom,
@@ -211,7 +226,7 @@ fn build_compact_keys_for_rows(
             }
             Value::Bool(b) => {
                 let disp = if *b { "TRUE" } else { "FALSE" };
-                let (uid, custom) = intern_text(disp, None, key_cache);
+                let (uid, custom) = intern_text(disp, None);
                 keys.push(CompactKey {
                     kind: CompactKey::KIND_BOOL,
                     custom,
@@ -219,7 +234,7 @@ fn build_compact_keys_for_rows(
                 });
             }
             Value::Error(e) => {
-                let (uid, custom) = intern_text(e.text(), None, key_cache);
+                let (uid, custom) = intern_text(e.text(), None);
                 keys.push(CompactKey {
                     kind: CompactKey::KIND_TEXT,
                     custom,
@@ -227,21 +242,229 @@ fn build_compact_keys_for_rows(
                 });
             }
         }
+    };
+
+    // Detect contiguous ascending `rows = first..=last` (always true for primary sort key!)
+    // so we can read straight from `ColSlab` pages without 65k `sheet.value_ref` lookups.
+    let contiguous = !rows.is_empty()
+        && rows.last().unwrap().checked_sub(rows[0]).map_or(false, |d| d as usize + 1 == rows.len())
+        && (rows.len() <= 2 || rows.windows(2).all(|w| w[1] == w[0] + 1));
+
+    if contiguous {
+        let first = rows[0];
+        let last = *rows.last().unwrap();
+        let p_lo = first / PAGE_ROWS;
+        let p_hi = last / PAGE_ROWS;
+        let slabs = sheet.cells().col_page_slices(spec.col, p_lo, p_hi);
+        let empty_key = CompactKey {
+            kind: CompactKey::KIND_EMPTY,
+            custom: u32::MAX,
+            payload: 0,
+        };
+        for (page_idx, slab_opt) in slabs.into_iter().enumerate() {
+            let base = (p_lo + page_idx as u32) * PAGE_ROWS;
+            let lo = first.saturating_sub(base) as usize;
+            let hi = (last - base).min(PAGE_ROWS - 1) as usize;
+            let count = hi - lo + 1;
+            let Some(slab) = slab_opt else {
+                keys.resize(keys.len() + count, empty_key);
+                continue;
+            };
+            let slab_len = slab.len();
+            let valid_end = (hi + 1).min(slab_len);
+            if lo < valid_end {
+                match slab {
+                    ColSlab::Numbers(ns) => {
+                        if NumberSlab::all_present_in(&ns.present, lo, valid_end - lo) {
+                            for &n in &ns.values[lo..valid_end] {
+                                keys.push(CompactKey {
+                                    kind: CompactKey::KIND_NUM,
+                                    custom: u32::MAX,
+                                    payload: n.to_bits(),
+                                });
+                            }
+                        } else {
+                            for r_off in lo..valid_end {
+                                if (ns.present[r_off / 64] & (1u64 << (r_off % 64))) != 0 {
+                                    keys.push(CompactKey {
+                                        kind: CompactKey::KIND_NUM,
+                                        custom: u32::MAX,
+                                        payload: ns.values[r_off].to_bits(),
+                                    });
+                                } else {
+                                    keys.push(empty_key);
+                                }
+                            }
+                        }
+                    }
+                    ColSlab::Values(vs) => {
+                        if let Some((codes, dict)) = vs.dict_text() {
+                            let mut dict_keys: [Option<CompactKey>; 129] = [None; 129];
+                            for &code in &codes[lo..valid_end] {
+                                let ci = code as usize;
+                                if ci == 0 {
+                                    keys.push(empty_key);
+                                } else if let Some(ck) = dict_keys[ci] {
+                                    keys.push(ck);
+                                } else {
+                                    let before_len = keys.len();
+                                    push_val(&dict[ci], &mut keys);
+                                    dict_keys[ci] = Some(keys[before_len]);
+                                }
+                            }
+                        } else {
+                            for r_off in lo..valid_end {
+                                if let Some(v) = vs.get_val(r_off) {
+                                    push_val(v, &mut keys);
+                                } else {
+                                    keys.push(empty_key);
+                                }
+                            }
+                        }
+                    }
+                    ColSlab::Mixed(cs) => {
+                        for r_off in lo..valid_end {
+                            if let Some(cell) = cs.get_cell(r_off) {
+                                push_val(&cell.value, &mut keys);
+                            } else {
+                                keys.push(empty_key);
+                            }
+                        }
+                    }
+                }
+            }
+            if valid_end <= hi {
+                keys.resize(keys.len() + (hi + 1 - valid_end.max(lo)), empty_key);
+            }
+        }
+    } else {
+        for &r in rows {
+            let v_cow = sheet.value_ref(r, spec.col);
+            push_val(v_cow.as_ref(), &mut keys);
+        }
     }
 
-    if uniques.len() > 1 {
-        let mut uids: Vec<u32> = (0..uniques.len() as u32).collect();
-        let uref = uniques.as_slice();
-        parallel_stable_sort(&mut uids, &|&a, &b| uref[a as usize].cmp_text(&uref[b as usize]));
-        let mut dense_rank = vec![0u32; uniques.len()];
-        let mut rank = 0u32;
-        for i in 0..uids.len() {
-            if i > 0
-                && uref[uids[i - 1] as usize].cmp_text(&uref[uids[i] as usize]) != Ordering::Equal
-            {
-                rank += 1;
+    let n_uniques = norm_spans.len();
+    if n_uniques > 1 {
+        let mut dense_rank = vec![0u32; n_uniques];
+        match spec.mode {
+            SortMode::Default => {
+                let mut uids: Vec<(u64, u32)> = norm_spans
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &(off, blen))| {
+                        (prefix_u64(&norm_arena[off as usize..(off + blen) as usize]), id as u32)
+                    })
+                    .collect();
+                let na = norm_arena.as_slice();
+                let ns = norm_spans.as_slice();
+                parallel_stable_sort(&mut uids, &|a, b| {
+                    a.0.cmp(&b.0).then_with(|| {
+                        let (oa, la) = ns[a.1 as usize];
+                        let (ob, lb) = ns[b.1 as usize];
+                        na[oa as usize..(oa + la) as usize]
+                            .cmp(&na[ob as usize..(ob + lb) as usize])
+                    })
+                });
+                let mut rank = 0u32;
+                for i in 0..uids.len() {
+                    if i > 0 {
+                        let (op, lp) = ns[uids[i - 1].1 as usize];
+                        let (oc, lc) = ns[uids[i].1 as usize];
+                        if na[op as usize..(op + lp) as usize]
+                            != na[oc as usize..(oc + lc) as usize]
+                        {
+                            rank += 1;
+                        }
+                    }
+                    dense_rank[uids[i].1 as usize] = rank;
+                }
             }
-            dense_rank[uids[i] as usize] = rank;
+            SortMode::Stroke => {
+                let (key_arena, key_spans) =
+                    crate::collate::build_sort_key_arena_from_spans(&norm_arena, &norm_spans);
+                let strokes: Vec<Box<[Option<u16>]>> = norm_spans
+                    .iter()
+                    .map(|&(off, blen)| {
+                        let s = std::str::from_utf8(
+                            &norm_arena[off as usize..(off + blen) as usize],
+                        )
+                        .unwrap_or("");
+                        s.chars().map(crate::collate::stroke_rank).collect()
+                    })
+                    .collect();
+                let ka = key_arena.as_slice();
+                let ks = key_spans.as_slice();
+                let sref = strokes.as_slice();
+                let cmp_stroke_uid = |a: usize, b: usize| -> Ordering {
+                    for (x, y) in sref[a].iter().zip(sref[b].iter()) {
+                        match (x, y) {
+                            (Some(rx), Some(ry)) if rx != ry => return rx.cmp(ry),
+                            (Some(_), Some(_)) => {}
+                            _ => {
+                                let (oa, la) = ks[a];
+                                let (ob, lb) = ks[b];
+                                return ka[oa as usize..(oa + la) as usize]
+                                    .cmp(&ka[ob as usize..(ob + lb) as usize]);
+                            }
+                        }
+                    }
+                    sref[a].len().cmp(&sref[b].len()).then_with(|| {
+                        let (oa, la) = ks[a];
+                        let (ob, lb) = ks[b];
+                        ka[oa as usize..(oa + la) as usize]
+                            .cmp(&ka[ob as usize..(ob + lb) as usize])
+                    })
+                };
+                let mut uids: Vec<u32> = (0..n_uniques as u32).collect();
+                parallel_stable_sort(&mut uids, &|&a, &b| cmp_stroke_uid(a as usize, b as usize));
+                let mut rank = 0u32;
+                for i in 0..uids.len() {
+                    if i > 0
+                        && cmp_stroke_uid(uids[i - 1] as usize, uids[i] as usize)
+                            != Ordering::Equal
+                    {
+                        rank += 1;
+                    }
+                    dense_rank[uids[i] as usize] = rank;
+                }
+            }
+            _ => {
+                // Pinyin / Custom: batch-compute exact zh-CN sort keys into one flat arena
+                // (ASCII fast path + parallel workers on large sets), then sort by (prefix_u64, uid).
+                let (key_arena, key_spans) =
+                    crate::collate::build_sort_key_arena_from_spans(&norm_arena, &norm_spans);
+                let mut uids: Vec<(u64, u32)> = key_spans
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &(off, blen))| {
+                        (prefix_u64(&key_arena[off as usize..(off + blen) as usize]), id as u32)
+                    })
+                    .collect();
+                let ka = key_arena.as_slice();
+                let ks = key_spans.as_slice();
+                parallel_stable_sort(&mut uids, &|a, b| {
+                    a.0.cmp(&b.0).then_with(|| {
+                        let (oa, la) = ks[a.1 as usize];
+                        let (ob, lb) = ks[b.1 as usize];
+                        ka[oa as usize..(oa + la) as usize]
+                            .cmp(&ka[ob as usize..(ob + lb) as usize])
+                    })
+                });
+                let mut rank = 0u32;
+                for i in 0..uids.len() {
+                    if i > 0 {
+                        let (op, lp) = ks[uids[i - 1].1 as usize];
+                        let (oc, lc) = ks[uids[i].1 as usize];
+                        if ka[op as usize..(op + lp) as usize]
+                            != ka[oc as usize..(oc + lc) as usize]
+                        {
+                            rank += 1;
+                        }
+                    }
+                    dense_rank[uids[i].1 as usize] = rank;
+                }
+            }
         }
         for k in &mut keys {
             match k.kind {
@@ -398,12 +621,18 @@ impl NumericSort {
     pub fn plan(
         sheet: &Sheet, index: usize, region: (u32, u32, u32, u32), key: u32, asc: bool,
     ) -> Result<Option<Self>, String> {
+        Self::plan_with_min_area(sheet, index, region, key, asc, 100_000)
+    }
+
+    pub(crate) fn plan_with_min_area(
+        sheet: &Sheet, index: usize, region: (u32, u32, u32, u32), key: u32, asc: bool, min_area: u64,
+    ) -> Result<Option<Self>, String> {
         let (r1, c1, r2, c2) = region;
         if r1 >= r2 || c1 > c2 || !(c1..=c2).contains(&key) { return Ok(None); }
         let rows = (r2 - r1 + 1) as usize;
         let width = (c2 - c1 + 1) as usize;
         let area = width as u64 * rows as u64;
-        if area <= 100_000 || area > sheet.len() as u64 { return Ok(None); }
+        if area <= min_area || area > sheet.len() as u64 { return Ok(None); }
         crate::sort_filter::validate_sort_region(sheet, region)?;
 
         // Fast O(pages * cols) bitmap & slab-kind pre-check: reject trailing blanks, DictText,
@@ -489,10 +718,42 @@ impl NumericSort {
         let mut styles = Vec::new();
         if has_styles {
             styles.resize(total, 0u16);
-            for r in r1..=r2 {
-                let row_off = (r - r1) as usize * width;
-                for c in c1..=c2 {
-                    styles[row_off + (c - c1) as usize] = sheet.style_of(r, c);
+            let has_row_styles = !sheet.row_styles.is_empty();
+            for c in c1..=c2 {
+                let col_off = (c - c1) as usize;
+                let col_fb = sheet.col_styles.get(&c).copied().unwrap_or(0);
+                for pi in p_lo..=p_hi {
+                    let base = pi * PAGE_ROWS;
+                    let lo = r1.saturating_sub(base) as usize;
+                    let hi = (r2 - base).min(PAGE_ROWS - 1) as usize;
+                    let sc = sheet.styles.page_col(pi, c);
+                    match sc.map(Arc::as_ref) {
+                        Some(StyleColumn::Uniform(sid)) => {
+                            for r_off in lo..=hi {
+                                let dst_row = (base as usize + r_off) - r1 as usize;
+                                styles[dst_row * width + col_off] = *sid;
+                            }
+                        }
+                        None if !has_row_styles => {
+                            if col_fb != 0 {
+                                for r_off in lo..=hi {
+                                    let dst_row = (base as usize + r_off) - r1 as usize;
+                                    styles[dst_row * width + col_off] = col_fb;
+                                }
+                            }
+                        }
+                        _ => {
+                            for r_off in lo..=hi {
+                                let r = base + r_off as u32;
+                                let sid = sc
+                                    .and_then(|s| s.get(r_off as u32).copied())
+                                    .or_else(|| has_row_styles.then(|| sheet.row_styles.get(&r).copied()).flatten())
+                                    .unwrap_or(col_fb);
+                                let dst_row = (base as usize + r_off) - r1 as usize;
+                                styles[dst_row * width + col_off] = sid;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -526,7 +787,7 @@ impl NumericSort {
     /// Returns exact count of changed cells (matching `self.deltas().count()`).
     pub fn apply_to_sheet(&self, sheet: &mut Sheet) -> usize {
         let rows = self.order.len();
-        if rows == 0 || self.width == 0 {
+        if rows == 0 || self.width == 0 || self.moved_rows() == 0 {
             return 0;
         }
         let r1 = self.first_row;
@@ -787,29 +1048,24 @@ impl NumericSort {
 
         let area = rows as u64 * width as u64;
         let results: Vec<NumericColResult> = if area >= 16_384 && width >= 2 {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(width);
-            let col_indices: Vec<usize> = (0..width).collect();
-            let chunk_size = width.div_ceil(n_threads);
-            let mut all = Vec::with_capacity(width);
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for chunk in col_indices.chunks(chunk_size) {
-                    let f = &build_col;
-                    handles.push(s.spawn(move || {
-                        chunk.iter().map(|&c| f(c)).collect::<Vec<_>>()
-                    }));
-                }
-                for h in handles {
-                    if let Ok(local) = h.join() {
-                        all.extend(local);
+            let n_threads = data_pool::max_workers().min(width);
+            let mut slots: Vec<Option<NumericColResult>> = (0..width).map(|_| None).collect();
+            let slots_ptr = slots.as_mut_ptr() as usize;
+            let next_c = AtomicUsize::new(0);
+            data_pool::run_parallel(n_threads, |_| {
+                loop {
+                    let c = next_c.fetch_add(1, AtomicOrdering::Relaxed);
+                    if c >= width {
+                        break;
+                    }
+                    let res = build_col(c);
+                    // Safety: each column index `c` is claimed at most once.
+                    unsafe {
+                        *(slots_ptr as *mut Option<NumericColResult>).add(c) = Some(res);
                     }
                 }
             });
-            all
+            slots.into_iter().map(Option::unwrap).collect()
         } else {
             (0..width).map(build_col).collect()
         };
@@ -997,16 +1253,37 @@ fn apply_mixed_gather(
     horizontal: bool,
     sheet: &mut Sheet,
 ) -> usize {
+    apply_mixed_gather_inner(source, sheet_idx, region, order, horizontal, sheet, true)
+}
+
+fn apply_mixed_gather_inner(
+    source: &Sheet,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    order: &[u32],
+    horizontal: bool,
+    sheet: &mut Sheet,
+    apply_notes: bool,
+) -> usize {
     let (r1, c1, r2, c2) = region;
     if r1 > r2 || c1 > c2 || order.is_empty() {
         return 0;
     }
+    let first = if horizontal { c1 } else { r1 };
+    if order
+        .iter()
+        .enumerate()
+        .all(|(i, &src)| src == first + i as u32)
+    {
+        return 0;
+    }
     if horizontal {
         let changed = apply_horizontal_gather(source, sheet, region, order);
-        if !sheet.notes.is_empty()
-            || !sheet.threads.is_empty()
-            || !sheet.hyperlinks.is_empty()
-            || !sheet.rich.is_empty()
+        if apply_notes
+            && (!sheet.notes.is_empty()
+                || !sheet.threads.is_empty()
+                || !sheet.hyperlinks.is_empty()
+                || !sheet.rich.is_empty())
         {
             let note_edit = plan_reorder_notes(sheet, sheet_idx, region, order, true);
             if !note_edit.is_empty() {
@@ -1105,28 +1382,32 @@ fn apply_mixed_gather(
 
         let area = u64::from(r2 - r1 + 1) * cols.len() as u64;
         let results: Vec<_> = if area >= 16_384 && cols.len() >= 2 {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(cols.len());
-            let chunk_size = cols.len().div_ceil(n_threads);
-            let mut all = Vec::with_capacity(cols.len());
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for chunk in cols.chunks(chunk_size) {
-                    let f = &build_style_col;
-                    handles.push(s.spawn(move || {
-                        chunk.iter().map(|&c| f(c)).collect::<Vec<_>>()
-                    }));
-                }
-                for h in handles {
-                    if let Ok(local) = h.join() {
-                        all.extend(local);
+            let n_threads = data_pool::max_workers().min(cols.len());
+            let mut slots: Vec<Option<_>> = (0..cols.len()).map(|_| None).collect();
+            let slots_ptr = slots.as_mut_ptr() as usize;
+            let next_i = AtomicUsize::new(0);
+            data_pool::run_parallel(n_threads, |_| {
+                loop {
+                    let i = next_i.fetch_add(1, AtomicOrdering::Relaxed);
+                    if i >= cols.len() {
+                        break;
+                    }
+                    let res = build_style_col(cols[i]);
+                    // Safety: each index `i` is claimed at most once.
+                    unsafe {
+                        *(slots_ptr
+                            as *mut Option<(
+                                u32,
+                                Vec<Option<Arc<StyleColumn>>>,
+                                Vec<(u32, [u64; 4])>,
+                                usize,
+                                bool,
+                            )>)
+                            .add(i) = Some(res);
                     }
                 }
             });
-            all
+            slots.into_iter().map(Option::unwrap).collect()
         } else {
             cols.iter().map(|&c| build_style_col(c)).collect()
         };
@@ -1149,10 +1430,11 @@ fn apply_mixed_gather(
             }
         }
     }
-    if !sheet.notes.is_empty()
-        || !sheet.threads.is_empty()
-        || !sheet.hyperlinks.is_empty()
-        || !sheet.rich.is_empty()
+    if apply_notes
+        && (!sheet.notes.is_empty()
+            || !sheet.threads.is_empty()
+            || !sheet.hyperlinks.is_empty()
+            || !sheet.rich.is_empty())
     {
         let note_edit = plan_reorder_notes(sheet, sheet_idx, region, order, false);
         if !note_edit.is_empty() {
@@ -1169,23 +1451,34 @@ fn apply_mixed_gather(
 impl CompactSort {
     pub fn plan(source: &Sheet, index: usize, region: (u32,u32,u32,u32), key: u32, asc: bool,
                 horizontal: bool) -> Result<Option<Self>, String> {
+        Self::plan_with_min_area(source, index, region, key, asc, horizontal, 100_000)
+    }
+
+    pub(crate) fn plan_with_min_area(
+        source: &Sheet, index: usize, region: (u32,u32,u32,u32), key: u32, asc: bool,
+        horizontal: bool, min_area: u64,
+    ) -> Result<Option<Self>, String> {
         let (r1,c1,r2,c2) = region;
         if r1 > r2 || c1 > c2 { return Ok(None); }
         let area = u64::from(r2-r1+1) * u64::from(c2-c1+1);
-        if area <= 100_000 { return Ok(None); }
-        if !horizontal && let Some(n) = NumericSort::plan(source,index,region,key,asc)? {
+        if area <= min_area { return Ok(None); }
+        if !horizontal && let Some(n) = NumericSort::plan_with_min_area(source,index,region,key,asc,min_area)? {
             return Ok(Some(Self::Numeric(n)));
         }
-        if !Self::retain_mixed_sheet(source,region) { return Ok(None); }
+        if !Self::retain_mixed_sheet_min_area(source,region,min_area) { return Ok(None); }
         let order = crate::sort_filter::sort_order(source,region,key,asc,horizontal)?;
         if order.is_empty() { return Ok(None); }
         Ok(Some(Self::mixed(source,index,(region,horizontal,order))))
     }
 
-    fn retain_mixed_sheet(source: &Sheet, (r1,c1,r2,c2): (u32,u32,u32,u32)) -> bool {
+    fn retain_mixed_sheet(source: &Sheet, rect: (u32,u32,u32,u32)) -> bool {
+        Self::retain_mixed_sheet_min_area(source, rect, 100_000)
+    }
+
+    fn retain_mixed_sheet_min_area(source: &Sheet, (r1,c1,r2,c2): (u32,u32,u32,u32), min_area: u64) -> bool {
         let area = u64::from(r2-r1+1) * u64::from(c2-c1+1);
         let stored = (source.len() + source.styles.len()) as u64;
-        area > 100_000 && area <= stored.saturating_mul(4) && stored <= area.saturating_mul(4)
+        area > min_area && area <= stored.saturating_mul(4) && stored <= area.saturating_mul(4)
     }
 
     fn mixed(source: &Sheet, index: usize, (region,horizontal,order): LinePermutation) -> Self {
@@ -1537,26 +1830,32 @@ fn apply_horizontal_gather(
 
     let area = u64::from(r2 - r1 + 1) * cols.len() as u64;
     let results: Vec<_> = if area >= 16_384 && cols.len() >= 2 {
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-            .min(cols.len());
-        let chunk_size = cols.len().div_ceil(n_threads);
-        let mut all = Vec::with_capacity(cols.len());
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for chunk in cols.chunks(chunk_size) {
-                let f = &build_col;
-                handles.push(s.spawn(move || chunk.iter().map(|&c| f(c)).collect::<Vec<_>>()));
-            }
-            for h in handles {
-                if let Ok(local) = h.join() {
-                    all.extend(local);
+        let n_threads = data_pool::max_workers().min(cols.len());
+        let mut slots: Vec<Option<_>> = (0..cols.len()).map(|_| None).collect();
+        let slots_ptr = slots.as_mut_ptr() as usize;
+        let next_i = AtomicUsize::new(0);
+        data_pool::run_parallel(n_threads, |_| {
+            loop {
+                let i = next_i.fetch_add(1, AtomicOrdering::Relaxed);
+                if i >= cols.len() {
+                    break;
+                }
+                let res = build_col(cols[i]);
+                // Safety: each index `i` is claimed at most once.
+                unsafe {
+                    *(slots_ptr
+                        as *mut Option<(
+                            GatheredColumn,
+                            Option<Vec<Option<Arc<StyleColumn>>>>,
+                            Vec<(u32, [u64; 4])>,
+                            usize,
+                            bool,
+                        )>)
+                        .add(i) = Some(res);
                 }
             }
         });
-        all
+        slots.into_iter().map(Option::unwrap).collect()
     } else {
         cols.iter().map(|&c| build_col(c)).collect()
     };
@@ -1652,6 +1951,30 @@ fn reorder_delta_cached(
 
 impl RowChanges {
     pub fn apply(&self, sheet: &mut Sheet) {
+        // Fast parallel columnar gather path for large sort permutations instead of
+        // calling `sheet.set` / `sheet.set_style` cell-by-cell up to 1.57M times.
+        if self.deltas.len() >= 1_024
+            && let Some((rect, horizontal, ref order)) = self.permutation
+        {
+            let (r1, c1, r2, c2) = rect;
+            let area = u64::from(r2.saturating_sub(r1) + 1) * u64::from(c2.saturating_sub(c1) + 1);
+            let stored = (sheet.len() + sheet.styles.len()) as u64;
+            let first_ok = self.deltas.first().is_some_and(|d| {
+                sheet.style_of(d.row, d.col) == d.before_style
+                    && match sheet.get_view(d.row, d.col) {
+                        Some(v) => v.eq_cell(&d.before),
+                        None => d.before.is_blank(),
+                    }
+            });
+            if first_ok && (area <= 4_096 || area <= stored.saturating_mul(4)) {
+                let source = sheet.search_snapshot();
+                apply_mixed_gather_inner(&source, 0, rect, order, horizontal, sheet, false);
+                if !self.notes.is_empty() {
+                    self.notes.apply_on_sheet(sheet, true);
+                }
+                return;
+            }
+        }
         for d in &self.deltas {
             if d.before != d.after {
                 sheet.set(d.row, d.col, d.after.clone());
@@ -1710,7 +2033,8 @@ pub(crate) fn reorder_lines(
                 .collect();
             let has_formulas = sheet.cells().has_formulas();
             let build_row_range = |dst_start: u32, dst_end: u32| -> Vec<CellDelta> {
-                let mut out = Vec::new();
+                let est_rows = (dst_end - dst_start + 1) as usize;
+                let mut out = Vec::with_capacity(est_rows.saturating_mul(width).min(262_144));
                 let mut fill_cache = crate::refs::FillFormulas::default();
                 for dst in dst_start..=dst_end {
                     let src = order.get((dst - r1) as usize).copied();
@@ -1723,6 +2047,37 @@ pub(crate) fn reorder_lines(
                     for col_off in 0..width {
                         let col = c1 + col_off as u32;
                         let slabs = &col_slabs[col_off];
+                        // Fast path for uniform-style pure-Numbers slabs (zero CellView/Cow dispatch)
+                        if let Some(sid) = col_uniform_style[col_off]
+                            && let Some(ColSlab::Numbers(dns)) = slabs[dp]
+                            && let Some((_, sp, sro)) = src_pos
+                            && let Some(ColSlab::Numbers(sns)) = slabs[sp]
+                        {
+                            let b_has = (dro as usize) < dns.values.len()
+                                && (dns.present[dro as usize / 64] & (1u64 << (dro % 64))) != 0;
+                            let s_has = (sro as usize) < sns.values.len()
+                                && (sns.present[sro as usize / 64] & (1u64 << (sro % 64))) != 0;
+                            if b_has && s_has {
+                                let bv = dns.values[dro as usize];
+                                let sv = sns.values[sro as usize];
+                                if bv == sv {
+                                    continue;
+                                }
+                                out.push(CellDelta {
+                                    dynamic: None,
+                                    sheet: sheet_idx,
+                                    row: dst,
+                                    col,
+                                    before: Cell { value: Value::Number(bv), formula: None },
+                                    after: Cell { value: Value::Number(sv), formula: None },
+                                    before_style: sid,
+                                    after_style: sid,
+                                });
+                                continue;
+                            } else if !b_has && !s_has {
+                                continue;
+                            }
+                        }
                         let before = slabs[dp].and_then(|s| s.get_view(dro));
                         let source = src_pos.and_then(|(_, sp, sro)| {
                             slabs[sp].and_then(|s| s.get_view(sro))
@@ -1779,29 +2134,28 @@ pub(crate) fn reorder_lines(
             };
 
             if area >= 32_768 && lines >= 512 {
-                let n_threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(8)
-                    .min(lines / 256);
+                let n_threads = data_pool::max_workers().min(lines / 256);
                 if n_threads >= 2 {
-                    let chunk_rows = (lines.div_ceil(n_threads)) as u32;
-                    let mut parts: Vec<Vec<CellDelta>> = Vec::with_capacity(n_threads);
-                    std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(n_threads);
-                        let mut cur = r1;
-                        while cur <= r2 {
-                            let hi = cur.saturating_add(chunk_rows - 1).min(r2);
-                            let f = &build_row_range;
-                            handles.push(s.spawn(move || f(cur, hi)));
-                            if hi == r2 {
+                    let n_chunks = (n_threads * 2).min(lines.div_ceil(256));
+                    let chunk_rows = (lines.div_ceil(n_chunks)) as u32;
+                    let mut parts: Vec<Vec<CellDelta>> = vec![Vec::new(); n_chunks];
+                    let parts_ptr = parts.as_mut_ptr() as usize;
+                    let next_ci = AtomicUsize::new(0);
+                    data_pool::run_parallel(n_threads, |_| {
+                        loop {
+                            let ci = next_ci.fetch_add(1, AtomicOrdering::Relaxed);
+                            if ci >= n_chunks {
                                 break;
                             }
-                            cur = hi + 1;
-                        }
-                        for h in handles {
-                            if let Ok(local) = h.join() {
-                                parts.push(local);
+                            let cur = r1.saturating_add((ci as u32).saturating_mul(chunk_rows));
+                            if cur > r2 {
+                                continue;
+                            }
+                            let hi = cur.saturating_add(chunk_rows - 1).min(r2);
+                            let local = build_row_range(cur, hi);
+                            // Safety: each chunk index `ci` is claimed at most once.
+                            unsafe {
+                                *(parts_ptr as *mut Vec<CellDelta>).add(ci) = local;
                             }
                         }
                     });
@@ -1937,6 +2291,14 @@ pub fn plan_large_sort_multi_with_context(
     else {
         return Ok(MultiSortPlan::Cells(RowChanges::default()));
     };
+    let first = if horiz { rect.1 } else { rect.0 };
+    if order
+        .iter()
+        .enumerate()
+        .all(|(i, &src)| src == first + i as u32)
+    {
+        return Ok(MultiSortPlan::Cells(RowChanges::default()));
+    }
     if CompactSort::retain_mixed_sheet(sheet, rect) {
         Ok(MultiSortPlan::Compact(CompactSort::mixed(
             sheet,

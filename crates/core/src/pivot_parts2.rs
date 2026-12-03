@@ -5,13 +5,17 @@
 //! 2. 共享项按源值类型去重，保留数字、同名文本、错误值与空白；
 //! 3. 直接使用 `sheet.value_ref` 与单缓冲流式拼接，消除百万次 `Value::clone` 与 `O(N * U)` 线性扫描。
 
-use crate::model::{Value, Workbook};
+use crate::model::{DateSystem, Sheet, Value, Workbook};
 use crate::pivot::{member_caption, member_is_selected};
 use crate::pivot_engine::{FieldSortMode, TopNKind, TopNMode};
 use crate::pivot_multi::ShowAs;
+use crate::sort_filter::{FxHashMap, FxHashSet, data_pool};
+use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn col_name(mut c: u32) -> String {
     let mut s = String::new();
@@ -93,47 +97,95 @@ pub(crate) fn build_model_with_formats(
                 model.name, value.label.as_deref().unwrap_or(&field), value.agg.label());
         }
     }
-    let computed = crate::formula::with_date_system(wb.date_system, || {
-        crate::pivot_engine::compute_table_inner(source_sheet, Some(&wb.styles), model, model.last_meta.date_reference_day)
+    let computed_owned = model.last_meta.row_kinds.is_empty().then(|| {
+        crate::formula::with_date_system(wb.date_system, || {
+            crate::pivot_engine::compute_table_inner(
+                source_sheet,
+                Some(&wb.styles),
+                model,
+                model.last_meta.date_reference_day,
+            )
+        })
     });
-    let meta=if model.last_meta.row_kinds.is_empty(){&computed.meta}else{&model.last_meta};
+    let meta = computed_owned
+        .as_ref()
+        .map_or(&model.last_meta, |c| &c.meta);
 
     let (r1, c1, r2, c2) = spec.source;
     let n_fields = (c2.saturating_sub(c1) + 1) as usize;
     let value_cols: Vec<u32> = spec.values.iter().map(|v| v.col).collect();
     let names = crate::pivot_engine::source_field_names(source_sheet, spec.source);
 
-    let mut shared: Vec<CacheItems> = (0..n_fields).map(|_| CacheItems::default()).collect();
+    // Trim trailing completely-empty rows beyond the populated extent in `c1..=c2` while
+    // preserving `<worksheetSource ref="..."/>` and blank records within the populated extent.
+    let first_rec_row = r1.saturating_add(1);
+    let rec_r2 = trim_trailing_empty_rows(source_sheet, r1, c1, r2, c2);
+    let n_records = if rec_r2 >= first_rec_row {
+        (rec_r2 - first_rec_row + 1) as usize
+    } else {
+        0
+    };
+
+    let date_styles = crate::pivot_field_filter::date::DateStyles::new(&wb.styles);
+    let any_date_style = date_styles.has_dates();
+    let any_row_date = any_date_style
+        && source_sheet
+            .row_styles
+            .values()
+            .any(|&sid| date_styles.contains(sid));
+
+    let mut non_value_only_cols: FxHashSet<u32> = FxHashSet::default();
+    for p in wb.pivots.iter().filter(|p| model.shares_cache(p)) {
+        for f in p.spec.rows.iter().chain(&p.spec.cols) {
+            non_value_only_cols.insert(f.col);
+        }
+        for f in &p.spec.filters {
+            non_value_only_cols.insert(f.col);
+        }
+        for s in &p.options.slicers {
+            non_value_only_cols.insert(s.col);
+        }
+    }
+    for f in spec.rows.iter().chain(&spec.cols) {
+        non_value_only_cols.insert(f.col);
+    }
+    for f in &spec.filters {
+        non_value_only_cols.insert(f.col);
+    }
+    for s in &opts.slicers {
+        non_value_only_cols.insert(s.col);
+    }
+    let value_col_set: FxHashSet<u32> = value_cols.iter().copied().collect();
+
+    let col_data = build_column_records(
+        source_sheet,
+        wb.date_system,
+        &date_styles,
+        any_date_style,
+        any_row_date,
+        first_rec_row,
+        rec_r2,
+        c1,
+        n_fields,
+        &value_col_set,
+        &non_value_only_cols,
+    );
+
+    let mut shared: Vec<CacheItems> = Vec::with_capacity(n_fields);
     let mut numeric = vec![false; n_fields];
     let mut bounds = vec![None::<(f64, f64)>; n_fields];
-    let date_styles = crate::pivot_field_filter::date::DateStyles::new(&wb.styles);
-    let is_date = |r: u32, c: u32, v: &Value| {
-        matches!(v, Value::Number(n) if date_styles.contains(source_sheet.style_of(r, c))
-            && crate::formula::serial_to_date_in(wb.date_system, *n).is_some())
-    };
-    for i in 0..n_fields {
-        let col = c1 + i as u32;
-        let value_only = value_cols.contains(&col)
-            && !wb.pivots.iter().filter(|p| model.shares_cache(p)).any(|p| {
-                p.spec.rows.iter().chain(&p.spec.cols).any(|f| f.col == col)
-                    || p.spec.filters.iter().any(|f| f.col == col)
-                    || p.options.slicers.iter().any(|f| f.col == col)
-            })
-            && !spec.rows.iter().chain(&spec.cols).any(|f| f.col == col)
-            && !spec.filters.iter().any(|f| f.col == col)
-            && !opts.slicers.iter().any(|s| s.col == col);
-        // Keep pure measures as inline numbers. WPS indexes every original type of a mixed column.
-        numeric[i] = value_only && source_sheet.iter_rect_views((r1 + 1, col, r2, col))
-            .all(|(_, cell)| matches!(cell.value().as_ref(), Value::Empty | Value::Number(_)));
-        for r in (r1 + 1)..=r2 {
-            let value = source_sheet.value_ref(r, col);
-            if numeric[i] {
-                if let Value::Number(n) = value.as_ref() {
-                    let (lo, hi) = bounds[i].unwrap_or((*n, *n));
-                    bounds[i] = Some((lo.min(*n), hi.max(*n)));
-                }
-            } else {
-                shared[i].insert(value.as_ref(), is_date(r, col, value.as_ref()));
+    let mut rec_cols: Vec<RecCol> = Vec::with_capacity(n_fields);
+    for (i, cd) in col_data.into_iter().enumerate() {
+        match cd {
+            ColBuildOut::Numeric { vals, present, bounds: b } => {
+                numeric[i] = true;
+                bounds[i] = b;
+                shared.push(CacheItems::default());
+                rec_cols.push(RecCol::Numeric { vals, present });
+            }
+            ColBuildOut::Shared { items, ids, blank_id } => {
+                shared.push(items);
+                rec_cols.push(RecCol::Shared { ids, blank_id });
             }
         }
     }
@@ -163,22 +215,57 @@ pub(crate) fn build_model_with_formats(
     }).collect();
 
     // 缓存字段 XML（含计算字段）
-    let mut caches = String::new();
-    for i in 0..n_fields {
-        let as_dates = groups.date_items(i) || shared[i].uses_date_format();
-        write!(caches, r#"<cacheField name="{}" numFmtId="{}">"#, esc(&names[i]), if as_dates { 14 } else { 0 })?;
-        if numeric[i] {
-            caches.push_str(r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1""#);
-            if let Some((lo, hi)) = bounds[i] {
-                write!(caches, r#" minValue="{lo}" maxValue="{hi}""#)?;
+    let total_shared_items: usize = shared.iter().map(|s| s.values.len()).sum();
+    let mut caches = if n_fields >= 2 && total_shared_items >= 4_096 {
+        let mut per_field: Vec<String> = vec![String::new(); n_fields];
+        let per_ptr = per_field.as_mut_ptr() as usize;
+        let next_f = AtomicUsize::new(0);
+        let workers = data_pool::max_workers().min(n_fields);
+        data_pool::run_parallel(workers, |_| {
+            loop {
+                let i = next_f.fetch_add(1, Ordering::Relaxed);
+                if i >= n_fields {
+                    break;
+                }
+                let mut buf = String::with_capacity(shared[i].values.len().saturating_mul(24) + 128);
+                write_cache_field_xml(
+                    &mut buf,
+                    &names[i],
+                    numeric[i],
+                    bounds[i],
+                    &shared[i],
+                    wb.date_system,
+                    groups.date_items(i),
+                    groups.base_group(i),
+                );
+                // Safety: each index `i` is claimed at most once by a single worker.
+                unsafe {
+                    *(per_ptr as *mut String).add(i) = buf;
+                }
             }
-            caches.push_str("/>");
-        } else {
-            shared[i].append_xml(&mut caches, wb.date_system, groups.date_items(i));
+        });
+        let total_len: usize = per_field.iter().map(String::len).sum();
+        let mut out = String::with_capacity(total_len + 256);
+        for s in per_field {
+            out.push_str(&s);
         }
-        if let Some(parent) = groups.base_group(i) { write!(caches, r#"<fieldGroup par="{parent}"/>"#)?; }
-        caches.push_str("</cacheField>");
-    }
+        out
+    } else {
+        let mut out = String::with_capacity(total_shared_items.saturating_mul(24) + n_fields * 128);
+        for i in 0..n_fields {
+            write_cache_field_xml(
+                &mut out,
+                &names[i],
+                numeric[i],
+                bounds[i],
+                &shared[i],
+                wb.date_system,
+                groups.date_items(i),
+                groups.base_group(i),
+            );
+        }
+        out
+    };
     groups.write_fields(&mut caches);
     let calc_field_base_idx = n_fields + groups.levels.len();
     for (cname, cformula) in &opts.calc_fields {
@@ -191,38 +278,6 @@ pub(crate) fn build_model_with_formats(
     }
     let total_cache_fields = calc_field_base_idx + opts.calc_fields.len();
 
-    let n_records = r2.saturating_sub(r1) as usize;
-    let mut recs = String::with_capacity(n_records.saturating_mul(n_fields * 12 + 8));
-    for r in (r1 + 1)..=r2 {
-        recs.push_str("<r>");
-        for i in 0..n_fields {
-            let col = c1 + i as u32;
-            let v = source_sheet.value_ref(r, col);
-            if numeric[i] {
-                match v.as_ref() {
-                    Value::Number(n) => {
-                        let _ = write!(recs, "<n v=\"{n}\"/>");
-                    }
-                    Value::Empty => recs.push_str("<m/>"),
-                    other => {
-                        recs.push_str("<s v=\"");
-                        push_esc(&mut recs, &other.display());
-                        recs.push_str("\"/>");
-                    }
-                }
-            } else {
-                let idx_opt = shared[i].index(v.as_ref(), is_date(r, col, v.as_ref()));
-                match idx_opt {
-                    Some(idx) => {
-                        let _ = write!(recs, "<x v=\"{idx}\"/>");
-                    }
-                    None => recs.push_str("<m/>"),
-                }
-            }
-        }
-        recs.push_str("</r>");
-    }
-
     let src = format!("{}{}:{}{}", col_name(c1), r1 + 1, col_name(c2), r2 + 1);
     let refresh_on_load = u8::from(opts.refresh_on_load);
     let cache = format!(
@@ -230,9 +285,7 @@ pub(crate) fn build_model_with_formats(
         esc(refreshed_by),
         esc(&source_sheet.name)
     );
-    let records = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"{n_records}\">{recs}</pivotCacheRecords>"
-    );
+    let records = build_records_xml(n_records, &rec_cols);
 
     // pivotFields：写出 axis / hidden items / sortType / defaultSubtotal
     let mut pfields = String::new();
@@ -309,7 +362,7 @@ pub(crate) fn build_model_with_formats(
             if let Some(date) = ext.date_filter
                 && let Some(xml) = crate::pivot_field_filter::date::write_filter(
                     i, filters.len() + 1, date, wb.date_system,
-                    computed.meta.date_reference_day.unwrap_or_else(|| crate::pivot_field_filter::date::today(wb.date_system)),
+                    meta.date_reference_day.unwrap_or_else(|| crate::pivot_field_filter::date::today(wb.date_system)),
                 )
             {
                 filters.push(xml);
@@ -706,4 +759,856 @@ fn show_as_xml(mode: ShowAs) -> (String, String) {
         }
     }
     (attributes, end)
+}
+
+enum ColBuildOut {
+    Numeric {
+        vals: Vec<f64>,
+        present: Vec<u64>,
+        bounds: Option<(f64, f64)>,
+    },
+    Shared {
+        items: CacheItems,
+        ids: Vec<u32>,
+        blank_id: Option<u32>,
+    },
+}
+
+enum RecCol {
+    Numeric { vals: Vec<f64>, present: Vec<u64> },
+    Shared { ids: Vec<u32>, blank_id: Option<u32> },
+}
+
+fn trim_trailing_empty_rows(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> u32 {
+    let first_rec = r1.saturating_add(1);
+    if first_rec > r2 {
+        return r1;
+    }
+    let Some((_, _, ur2, _)) = sheet.used_bounds() else {
+        return r1;
+    };
+    let scan_hi = r2.min(ur2);
+    if scan_hi < first_rec {
+        return r1;
+    }
+    let p_lo = first_rec / PAGE_ROWS;
+    let p_hi = scan_hi / PAGE_ROWS;
+    let mut max_pop: Option<u32> = None;
+    for (pi, page) in sheet.cells().iter_pages_in(p_lo, p_hi) {
+        let base = pi * PAGE_ROWS;
+        let lo = first_rec.saturating_sub(base) as usize;
+        let hi_excl = ((scan_hi - base) as usize + 1).min(PAGE_ROWS as usize);
+        if lo >= hi_excl {
+            continue;
+        }
+        for (_, slab) in page.cols.iter_entries_in(c1, c2) {
+            match slab.as_ref() {
+                ColSlab::Numbers(ns) => {
+                    if let Some(off) = ns.prev_occupied_before(hi_excl)
+                        && (off as usize) >= lo
+                    {
+                        let r = base + off;
+                        max_pop = Some(max_pop.map_or(r, |m| m.max(r)));
+                    }
+                }
+                ColSlab::Values(vs) => {
+                    if let Some(off) = vs.prev_occupied_before(hi_excl)
+                        && (off as usize) >= lo
+                    {
+                        let r = base + off;
+                        max_pop = Some(max_pop.map_or(r, |m| m.max(r)));
+                    }
+                }
+                ColSlab::Mixed(cs) => {
+                    let mut cur_hi = hi_excl;
+                    while let Some(off) = cs.prev_occupied_before(cur_hi) {
+                        if (off as usize) < lo {
+                            break;
+                        }
+                        if cs
+                            .get_cell(off as usize)
+                            .is_some_and(|c| !matches!(c.value, Value::Empty))
+                        {
+                            let r = base + off;
+                            max_pop = Some(max_pop.map_or(r, |m| m.max(r)));
+                            break;
+                        }
+                        cur_hi = off as usize;
+                    }
+                }
+            }
+        }
+    }
+    max_pop.unwrap_or(r1)
+}
+
+fn col_slabs_pure_numeric(
+    col_slabs: &[Option<&ColSlab>],
+    p_lo: u32,
+    first_rec_row: u32,
+    rec_r2: u32,
+) -> bool {
+    for (idx, slab_opt) in col_slabs.iter().enumerate() {
+        let Some(slab) = *slab_opt else {
+            continue;
+        };
+        let base = (p_lo + idx as u32) * PAGE_ROWS;
+        let lo = first_rec_row.saturating_sub(base) as usize;
+        let hi = (rec_r2 - base).min(PAGE_ROWS - 1) as usize;
+        match slab {
+            ColSlab::Numbers(_) => {}
+            ColSlab::Values(vs) => {
+                if vs.is_dict_text() {
+                    if vs.has_any_in(lo, (hi + 1).min(vs.len())) {
+                        return false;
+                    }
+                    continue;
+                }
+                let end = (hi + 1).min(vs.len());
+                if lo >= end {
+                    continue;
+                }
+                let hi_idx = end - 1;
+                for w in (lo / 64)..=(hi_idx / 64) {
+                    let mut bits = vs.present[w];
+                    if w == lo / 64 {
+                        bits &= !0u64 << (lo % 64);
+                    }
+                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                    }
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if let Some(v) = vs.get_val(w * 64 + tz)
+                            && !matches!(v, Value::Empty | Value::Number(_))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            ColSlab::Mixed(cs) => {
+                let end = (hi + 1).min(cs.len());
+                if lo >= end {
+                    continue;
+                }
+                let hi_idx = end - 1;
+                let pm = cs.row_mask();
+                for w in (lo / 64)..=(hi_idx / 64) {
+                    let mut bits = pm[w];
+                    if w == lo / 64 {
+                        bits &= !0u64 << (lo % 64);
+                    }
+                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                    }
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if let Some(cell) = cs.get_cell(w * 64 + tz)
+                            && !matches!(cell.value, Value::Empty | Value::Number(_))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_one_column(
+    sheet: &Sheet,
+    date_system: DateSystem,
+    date_styles: &crate::pivot_field_filter::date::DateStyles,
+    any_date_style: bool,
+    any_row_date: bool,
+    first_rec_row: u32,
+    rec_r2: u32,
+    col: u32,
+    value_only: bool,
+) -> ColBuildOut {
+    let n_records = if rec_r2 >= first_rec_row {
+        (rec_r2 - first_rec_row + 1) as usize
+    } else {
+        0
+    };
+    if n_records == 0 {
+        return if value_only {
+            ColBuildOut::Numeric {
+                vals: Vec::new(),
+                present: Vec::new(),
+                bounds: None,
+            }
+        } else {
+            ColBuildOut::Shared {
+                items: CacheItems::default(),
+                ids: Vec::new(),
+                blank_id: None,
+            }
+        };
+    }
+
+    let p_lo = first_rec_row / PAGE_ROWS;
+    let p_hi = rec_r2 / PAGE_ROWS;
+    let col_slabs = sheet.cells().col_page_slices(col, p_lo, p_hi);
+    let is_numeric = value_only && col_slabs_pure_numeric(&col_slabs, p_lo, first_rec_row, rec_r2);
+
+    if is_numeric {
+        let mut vals = vec![0.0f64; n_records];
+        let mut present = vec![0u64; n_records.div_ceil(64)];
+        let mut bounds: Option<(f64, f64)> = None;
+        for (page_idx, slab_opt) in col_slabs.iter().enumerate() {
+            let Some(slab) = *slab_opt else {
+                continue;
+            };
+            let pi = p_lo + page_idx as u32;
+            let base = pi * PAGE_ROWS;
+            let lo = first_rec_row.saturating_sub(base) as usize;
+            let hi = (rec_r2 - base).min(PAGE_ROWS - 1) as usize;
+            let end = (hi + 1).min(slab.len());
+            if lo >= end {
+                continue;
+            }
+            let hi_idx = end - 1;
+            match slab {
+                ColSlab::Numbers(ns) => {
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = ns.present[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r_off = w * 64 + tz;
+                            let n = ns.values[r_off];
+                            let row_idx = (base + r_off as u32 - first_rec_row) as usize;
+                            vals[row_idx] = n;
+                            present[row_idx / 64] |= 1u64 << (row_idx % 64);
+                            bounds = Some(match bounds {
+                                Some((mn, mx)) => (mn.min(n), mx.max(n)),
+                                None => (n, n),
+                            });
+                        }
+                    }
+                }
+                ColSlab::Values(vs) => {
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = vs.present[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r_off = w * 64 + tz;
+                            if let Some(Value::Number(n)) = vs.get_val(r_off) {
+                                let row_idx = (base + r_off as u32 - first_rec_row) as usize;
+                                vals[row_idx] = *n;
+                                present[row_idx / 64] |= 1u64 << (row_idx % 64);
+                                bounds = Some(match bounds {
+                                    Some((mn, mx)) => (mn.min(*n), mx.max(*n)),
+                                    None => (*n, *n),
+                                });
+                            }
+                        }
+                    }
+                }
+                ColSlab::Mixed(cs) => {
+                    let pm = cs.row_mask();
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = pm[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r_off = w * 64 + tz;
+                            if let Some(cell) = cs.get_cell(r_off)
+                                && let Value::Number(n) = cell.value
+                            {
+                                let row_idx = (base + r_off as u32 - first_rec_row) as usize;
+                                vals[row_idx] = n;
+                                present[row_idx / 64] |= 1u64 << (row_idx % 64);
+                                bounds = Some(match bounds {
+                                    Some((mn, mx)) => (mn.min(n), mx.max(n)),
+                                    None => (n, n),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return ColBuildOut::Numeric { vals, present, bounds };
+    }
+
+    // Shared dictionary column: single columnar pass with fast FxHash dedup + cached date styles.
+    let mut items = CacheItems::default();
+    let mut ids = vec![u32::MAX; n_records];
+    let mut blank_id: Option<u32> = None;
+    let mut ptr_cache: FxHashMap<usize, u32> = FxHashMap::default();
+    let mut str_cache: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut num_cache: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut date_cache: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut bool_ids: [Option<u32>; 2] = [None, None];
+    let mut err_ids: Vec<(crate::formula::ErrKind, u32)> = Vec::new();
+
+    #[inline]
+    fn ensure_blank(items: &mut CacheItems, blank_id: &mut Option<u32>) {
+        if blank_id.is_none() {
+            let id = items.values.len() as u32;
+            items.insert(&Value::Empty, false);
+            *blank_id = Some(id);
+        }
+    }
+
+    let mut intern_num = |n: f64, is_date_style: bool, items: &mut CacheItems| -> u32 {
+        let bits = if n == 0.0 { 0u64 } else { n.to_bits() };
+        if is_date_style {
+            if let Some(&id) = date_cache.get(&bits) {
+                return id;
+            }
+            if crate::formula::serial_to_date_in(date_system, n).is_some() {
+                let id = items.values.len() as u32;
+                items.insert(&Value::Number(n), true);
+                date_cache.insert(bits, id);
+                return id;
+            }
+        }
+        if let Some(&id) = num_cache.get(&bits) {
+            return id;
+        }
+        let id = items.values.len() as u32;
+        items.insert(&Value::Number(n), false);
+        num_cache.insert(bits, id);
+        id
+    };
+
+    #[derive(Clone, Copy)]
+    enum PageDateMode {
+        AllFalse,
+        AllTrue,
+        PerRow,
+    }
+
+    let col_fb_date = any_date_style
+        && date_styles.contains(sheet.col_styles.get(&col).copied().unwrap_or(0));
+
+    for (page_idx, slab_opt) in col_slabs.iter().enumerate() {
+        let pi = p_lo + page_idx as u32;
+        let base = pi * PAGE_ROWS;
+        let lo = first_rec_row.saturating_sub(base) as usize;
+        let hi = (rec_r2 - base).min(PAGE_ROWS - 1) as usize;
+        let Some(slab) = *slab_opt else {
+            ensure_blank(&mut items, &mut blank_id);
+            continue;
+        };
+
+        let page_date = if !any_date_style {
+            PageDateMode::AllFalse
+        } else {
+            match sheet.styles.page_col(pi, col).map(Arc::as_ref) {
+                Some(StyleColumn::Uniform(sid)) => {
+                    if date_styles.contains(*sid) {
+                        PageDateMode::AllTrue
+                    } else {
+                        PageDateMode::AllFalse
+                    }
+                }
+                None if !any_row_date => {
+                    if col_fb_date {
+                        PageDateMode::AllTrue
+                    } else {
+                        PageDateMode::AllFalse
+                    }
+                }
+                _ => PageDateMode::PerRow,
+            }
+        };
+
+        match slab {
+            ColSlab::Values(vs) if vs.is_dict_text() => {
+                let (codes, dict) = vs.dict_text().unwrap();
+                let mut dict_to_id = [u32::MAX; 129];
+                let code_len = codes.len();
+                for r_off in lo..=hi {
+                    let row_idx = (base + r_off as u32 - first_rec_row) as usize;
+                    if r_off >= code_len {
+                        ensure_blank(&mut items, &mut blank_id);
+                        continue;
+                    }
+                    let code = codes[r_off] as usize;
+                    if code == 0 {
+                        ensure_blank(&mut items, &mut blank_id);
+                        continue;
+                    }
+                    let mut cid = dict_to_id[code];
+                    if cid == u32::MAX {
+                        cid = match &dict[code] {
+                            Value::Text(s) => {
+                                let shared = Arc::strong_count(s) > 1;
+                                let ptr = Arc::as_ptr(s) as *const () as usize;
+                                if shared
+                                    && let Some(&existing) = ptr_cache.get(&ptr)
+                                {
+                                    existing
+                                } else if let Some(&existing) = str_cache.get(s.as_ref()) {
+                                    if shared {
+                                        ptr_cache.insert(ptr, existing);
+                                    }
+                                    existing
+                                } else {
+                                    let id = items.values.len() as u32;
+                                    items.insert(&dict[code], false);
+                                    str_cache.insert(s.as_ref(), id);
+                                    if shared {
+                                        ptr_cache.insert(ptr, id);
+                                    }
+                                    id
+                                }
+                            }
+                            other => {
+                                let id = items.values.len() as u32;
+                                items.insert(other, false);
+                                id
+                            }
+                        };
+                        dict_to_id[code] = cid;
+                    }
+                    ids[row_idx] = cid;
+                }
+            }
+            ColSlab::Numbers(ns) => {
+                let nlen = ns.values.len();
+                for r_off in lo..=hi {
+                    let row_idx = (base + r_off as u32 - first_rec_row) as usize;
+                    if r_off >= nlen || (ns.present[r_off / 64] & (1u64 << (r_off % 64))) == 0 {
+                        ensure_blank(&mut items, &mut blank_id);
+                        continue;
+                    }
+                    let is_d = match page_date {
+                        PageDateMode::AllFalse => false,
+                        PageDateMode::AllTrue => true,
+                        PageDateMode::PerRow => {
+                            date_styles.contains(sheet.style_of(base + r_off as u32, col))
+                        }
+                    };
+                    ids[row_idx] = intern_num(ns.values[r_off], is_d, &mut items);
+                }
+            }
+            ColSlab::Values(vs) => {
+                let vlen = vs.len();
+                for r_off in lo..=hi {
+                    let row_idx = (base + r_off as u32 - first_rec_row) as usize;
+                    let Some(v) = (r_off < vlen).then(|| vs.get_val(r_off)).flatten() else {
+                        ensure_blank(&mut items, &mut blank_id);
+                        continue;
+                    };
+                    match v {
+                        Value::Empty => ensure_blank(&mut items, &mut blank_id),
+                        Value::Number(n) => {
+                            let is_d = match page_date {
+                                PageDateMode::AllFalse => false,
+                                PageDateMode::AllTrue => true,
+                                PageDateMode::PerRow => {
+                                    date_styles.contains(sheet.style_of(base + r_off as u32, col))
+                                }
+                            };
+                            ids[row_idx] = intern_num(*n, is_d, &mut items);
+                        }
+                        Value::Text(s) => {
+                            let shared = Arc::strong_count(s) > 1;
+                            let ptr = Arc::as_ptr(s) as *const () as usize;
+                            let id = if shared
+                                && let Some(&existing) = ptr_cache.get(&ptr)
+                            {
+                                existing
+                            } else if let Some(&existing) = str_cache.get(s.as_ref()) {
+                                if shared {
+                                    ptr_cache.insert(ptr, existing);
+                                }
+                                existing
+                            } else {
+                                let id = items.values.len() as u32;
+                                items.insert(v, false);
+                                str_cache.insert(s.as_ref(), id);
+                                if shared {
+                                    ptr_cache.insert(ptr, id);
+                                }
+                                id
+                            };
+                            ids[row_idx] = id;
+                        }
+                        Value::Bool(b) => {
+                            let slot = &mut bool_ids[usize::from(*b)];
+                            let id = *slot.get_or_insert_with(|| {
+                                let id = items.values.len() as u32;
+                                items.insert(v, false);
+                                id
+                            });
+                            ids[row_idx] = id;
+                        }
+                        Value::Error(e) => {
+                            let id = if let Some(&(_, id)) = err_ids.iter().find(|&&(ek, _)| ek == *e)
+                            {
+                                id
+                            } else {
+                                let id = items.values.len() as u32;
+                                items.insert(v, false);
+                                err_ids.push((*e, id));
+                                id
+                            };
+                            ids[row_idx] = id;
+                        }
+                    }
+                }
+            }
+            ColSlab::Mixed(cs) => {
+                let clen = cs.len();
+                for r_off in lo..=hi {
+                    let row_idx = (base + r_off as u32 - first_rec_row) as usize;
+                    let Some(cell) = (r_off < clen).then(|| cs.get_cell(r_off)).flatten() else {
+                        ensure_blank(&mut items, &mut blank_id);
+                        continue;
+                    };
+                    match &cell.value {
+                        Value::Empty => ensure_blank(&mut items, &mut blank_id),
+                        Value::Number(n) => {
+                            let is_d = match page_date {
+                                PageDateMode::AllFalse => false,
+                                PageDateMode::AllTrue => true,
+                                PageDateMode::PerRow => {
+                                    date_styles.contains(sheet.style_of(base + r_off as u32, col))
+                                }
+                            };
+                            ids[row_idx] = intern_num(*n, is_d, &mut items);
+                        }
+                        Value::Text(s) => {
+                            let shared = Arc::strong_count(s) > 1;
+                            let ptr = Arc::as_ptr(s) as *const () as usize;
+                            let id = if shared
+                                && let Some(&existing) = ptr_cache.get(&ptr)
+                            {
+                                existing
+                            } else if let Some(&existing) = str_cache.get(s.as_ref()) {
+                                if shared {
+                                    ptr_cache.insert(ptr, existing);
+                                }
+                                existing
+                            } else {
+                                let id = items.values.len() as u32;
+                                items.insert(&cell.value, false);
+                                str_cache.insert(s.as_ref(), id);
+                                if shared {
+                                    ptr_cache.insert(ptr, id);
+                                }
+                                id
+                            };
+                            ids[row_idx] = id;
+                        }
+                        Value::Bool(b) => {
+                            let slot = &mut bool_ids[usize::from(*b)];
+                            let id = *slot.get_or_insert_with(|| {
+                                let id = items.values.len() as u32;
+                                items.insert(&cell.value, false);
+                                id
+                            });
+                            ids[row_idx] = id;
+                        }
+                        Value::Error(e) => {
+                            let id = if let Some(&(_, id)) = err_ids.iter().find(|&&(ek, _)| ek == *e)
+                            {
+                                id
+                            } else {
+                                let id = items.values.len() as u32;
+                                items.insert(&cell.value, false);
+                                err_ids.push((*e, id));
+                                id
+                            };
+                            ids[row_idx] = id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ColBuildOut::Shared { items, ids, blank_id }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_column_records(
+    sheet: &Sheet,
+    date_system: DateSystem,
+    date_styles: &crate::pivot_field_filter::date::DateStyles,
+    any_date_style: bool,
+    any_row_date: bool,
+    first_rec_row: u32,
+    rec_r2: u32,
+    c1: u32,
+    n_fields: usize,
+    value_col_set: &FxHashSet<u32>,
+    non_value_only_cols: &FxHashSet<u32>,
+) -> Vec<ColBuildOut> {
+    let n_records = if rec_r2 >= first_rec_row {
+        (rec_r2 - first_rec_row + 1) as usize
+    } else {
+        0
+    };
+    let workers = data_pool::max_workers().min(n_fields);
+    if workers >= 2 && n_records >= 2_048 {
+        let mut slots: Vec<Option<ColBuildOut>> = (0..n_fields).map(|_| None).collect();
+        let slots_ptr = slots.as_mut_ptr() as usize;
+        let next_col = AtomicUsize::new(0);
+        data_pool::run_parallel(workers, |_| {
+            loop {
+                let i = next_col.fetch_add(1, Ordering::Relaxed);
+                if i >= n_fields {
+                    break;
+                }
+                let col = c1 + i as u32;
+                let value_only =
+                    value_col_set.contains(&col) && !non_value_only_cols.contains(&col);
+                let out = build_one_column(
+                    sheet,
+                    date_system,
+                    date_styles,
+                    any_date_style,
+                    any_row_date,
+                    first_rec_row,
+                    rec_r2,
+                    col,
+                    value_only,
+                );
+                // Safety: each index `i` is claimed at most once across all workers.
+                unsafe {
+                    *(slots_ptr as *mut Option<ColBuildOut>).add(i) = Some(out);
+                }
+            }
+        });
+        slots.into_iter().map(Option::unwrap).collect()
+    } else {
+        (0..n_fields)
+            .map(|i| {
+                let col = c1 + i as u32;
+                let value_only =
+                    value_col_set.contains(&col) && !non_value_only_cols.contains(&col);
+                build_one_column(
+                    sheet,
+                    date_system,
+                    date_styles,
+                    any_date_style,
+                    any_row_date,
+                    first_rec_row,
+                    rec_r2,
+                    col,
+                    value_only,
+                )
+            })
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_cache_field_xml(
+    out: &mut String,
+    name: &str,
+    is_numeric: bool,
+    bounds: Option<(f64, f64)>,
+    shared: &CacheItems,
+    date_system: DateSystem,
+    grouped_dates: bool,
+    base_group: Option<usize>,
+) {
+    let as_dates = grouped_dates || shared.uses_date_format();
+    let _ = write!(
+        out,
+        r#"<cacheField name="{}" numFmtId="{}">"#,
+        esc(name),
+        if as_dates { 14 } else { 0 }
+    );
+    if is_numeric {
+        out.push_str(
+            r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1""#,
+        );
+        if let Some((lo, hi)) = bounds {
+            let _ = write!(out, r#" minValue="{lo}" maxValue="{hi}""#);
+        }
+        out.push_str("/>");
+    } else {
+        shared.append_xml(out, date_system, grouped_dates);
+    }
+    if let Some(parent) = base_group {
+        let _ = write!(out, r#"<fieldGroup par="{parent}"/>"#);
+    }
+    out.push_str("</cacheField>");
+}
+
+#[inline]
+fn push_u32_bytes(out: &mut Vec<u8>, mut v: u32) {
+    if v < 10 {
+        out.push(b'0' + v as u8);
+        return;
+    }
+    let mut tmp = [0u8; 10];
+    let mut len = 0usize;
+    while v > 0 {
+        tmp[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+    }
+    for i in (0..len).rev() {
+        out.push(tmp[i]);
+    }
+}
+
+#[inline]
+fn push_i64_bytes(out: &mut Vec<u8>, v: i64) {
+    let mut mag = if v < 0 {
+        out.push(b'-');
+        v.unsigned_abs()
+    } else {
+        v as u64
+    };
+    if mag < 10 {
+        out.push(b'0' + mag as u8);
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut len = 0usize;
+    while mag > 0 {
+        tmp[len] = b'0' + (mag % 10) as u8;
+        len += 1;
+        mag /= 10;
+    }
+    for i in (0..len).rev() {
+        out.push(tmp[i]);
+    }
+}
+
+#[inline]
+fn push_f64_bytes(out: &mut Vec<u8>, n: f64) {
+    if n == 0.0 {
+        if n.is_sign_negative() {
+            out.extend_from_slice(b"-0");
+        } else {
+            out.push(b'0');
+        }
+        return;
+    }
+    let iv = n as i64;
+    if (iv as f64) == n && iv.unsigned_abs() < 10_000_000_000_000_000 {
+        push_i64_bytes(out, iv);
+    } else if n.is_finite() {
+        let _ = serde_json::to_writer(&mut *out, &n);
+    } else {
+        use std::io::Write as _;
+        let _ = write!(out, "{n}");
+    }
+}
+
+fn write_record_rows_chunk(out: &mut Vec<u8>, cols: &[RecCol], r_start: usize, r_end: usize) {
+    for r in r_start..r_end {
+        out.extend_from_slice(b"<r>");
+        for col in cols {
+            match col {
+                RecCol::Numeric { vals, present } => {
+                    if (present[r / 64] & (1u64 << (r % 64))) != 0 {
+                        out.extend_from_slice(b"<n v=\"");
+                        push_f64_bytes(out, vals[r]);
+                        out.extend_from_slice(b"\"/>");
+                    } else {
+                        out.extend_from_slice(b"<m/>");
+                    }
+                }
+                RecCol::Shared { ids, blank_id } => {
+                    let raw = ids[r];
+                    let idx_opt = if raw == u32::MAX { *blank_id } else { Some(raw) };
+                    match idx_opt {
+                        Some(idx) => {
+                            out.extend_from_slice(b"<x v=\"");
+                            push_u32_bytes(out, idx);
+                            out.extend_from_slice(b"\"/>");
+                        }
+                        None => out.extend_from_slice(b"<m/>"),
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(b"</r>");
+    }
+}
+
+fn build_records_xml(n_records: usize, cols: &[RecCol]) -> String {
+    let prefix = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"{n_records}\">"
+    );
+    const SUFFIX: &[u8] = b"</pivotCacheRecords>";
+    let n_fields = cols.len();
+    if n_records == 0 {
+        let mut s = String::with_capacity(prefix.len() + SUFFIX.len());
+        s.push_str(&prefix);
+        s.push_str("</pivotCacheRecords>");
+        return s;
+    }
+
+    let workers = data_pool::max_workers().min(n_records / 2_048);
+    if workers >= 2 {
+        let n_chunks = (workers * 2).min(n_records.div_ceil(2_048));
+        let chunk_rows = n_records.div_ceil(n_chunks);
+        let mut chunks: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
+        let chunks_ptr = chunks.as_mut_ptr() as usize;
+        let next_chunk = AtomicUsize::new(0);
+        data_pool::run_parallel(workers, |_| {
+            loop {
+                let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if ci >= n_chunks {
+                    break;
+                }
+                let r_start = ci * chunk_rows;
+                if r_start >= n_records {
+                    continue;
+                }
+                let r_end = (r_start + chunk_rows).min(n_records);
+                let mut local =
+                    Vec::with_capacity((r_end - r_start).saturating_mul(n_fields * 11 + 7));
+                write_record_rows_chunk(&mut local, cols, r_start, r_end);
+                // Safety: each chunk index `ci` is claimed at most once.
+                unsafe {
+                    *(chunks_ptr as *mut Vec<u8>).add(ci) = local;
+                }
+            }
+        });
+        let total_bytes =
+            prefix.len() + chunks.iter().map(Vec::len).sum::<usize>() + SUFFIX.len();
+        let mut final_buf = Vec::with_capacity(total_bytes);
+        final_buf.extend_from_slice(prefix.as_bytes());
+        for c in chunks {
+            final_buf.extend_from_slice(&c);
+        }
+        final_buf.extend_from_slice(SUFFIX);
+        String::from_utf8(final_buf).expect("pivotCacheRecords XML is pure ASCII/UTF-8")
+    } else {
+        let mut out =
+            Vec::with_capacity(prefix.len() + n_records.saturating_mul(n_fields * 11 + 7) + SUFFIX.len());
+        out.extend_from_slice(prefix.as_bytes());
+        write_record_rows_chunk(&mut out, cols, 0, n_records);
+        out.extend_from_slice(SUFFIX);
+        String::from_utf8(out).expect("pivotCacheRecords XML is pure ASCII/UTF-8")
+    }
 }
