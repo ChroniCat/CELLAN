@@ -1,6 +1,14 @@
 use crate::SheetApp;
 use sheetcore::{Cell, Sheet, Value, table::Table};
 
+struct TableDvGrowth {
+    row: u32,
+    col: u32,
+    width: u32,
+    copied: crate::clipboard::CopiedValidations,
+    before_dv: Vec<sheetcore::dv::DataValidation>,
+}
+
 pub(super) struct TableGrowth {
     index: usize,
     before: Table,
@@ -8,6 +16,7 @@ pub(super) struct TableGrowth {
     filter: bool,
     header_fill: Option<(u32, u32, String)>,
     fills: Vec<(u32, u32, String, Option<u16>)>,
+    dv: Option<TableDvGrowth>,
 }
 
 impl TableGrowth {
@@ -22,6 +31,16 @@ impl TableGrowth {
     }
 
     pub fn plan(sheet: &Sheet, row: u32, col: u32, entered: &Cell) -> Option<Self> {
+        Self::plan_with_dv(sheet, row, col, entered, true)
+    }
+
+    pub fn plan_with_dv(
+        sheet: &Sheet,
+        row: u32,
+        col: u32,
+        entered: &Cell,
+        extend_dv: bool,
+    ) -> Option<Self> {
         let Some((index, table)) = Self::adjacent_table(sheet, row, col) else {
             return Self::calculated_column(sheet, row, col, entered);
         };
@@ -29,6 +48,7 @@ impl TableGrowth {
         let (r1, c1, r2, c2) = table.range;
         let mut fills = Vec::new();
         let mut header_fill = None;
+        let mut dv = None;
         if row == r2 + 1 {
             after.range.2 = row;
             for (i, name) in table.columns.iter().enumerate() {
@@ -75,6 +95,24 @@ impl TableGrowth {
                     ),
                     template_style,
                 ));
+            }
+            if extend_dv && r2 > r1 && sheet.protection.is_none() {
+                let width = c2 - c1 + 1;
+                let copied = crate::clipboard::CopiedValidations::capture(
+                    sheet,
+                    (r2, c1, r2, c2),
+                    None,
+                    None,
+                );
+                if !copied.is_empty() {
+                    dv = Some(TableDvGrowth {
+                        row,
+                        col: c1,
+                        width,
+                        copied,
+                        before_dv: sheet.dv.clone(),
+                    });
+                }
             }
         } else {
             after.range.3 = col;
@@ -129,6 +167,7 @@ impl TableGrowth {
             filter,
             header_fill,
             fills,
+            dv,
         })
     }
 
@@ -178,6 +217,7 @@ impl TableGrowth {
             filter: false,
             header_fill: None,
             fills,
+            dv: None,
         })
     }
 
@@ -219,6 +259,19 @@ impl TableGrowth {
                 sh.set_style(*row, *col, *style);
             }
         }
+        if let Some(dv) = &self.dv
+            && sh.protection.is_none()
+        {
+            dv.copied.paste(
+                sh,
+                dv.col,
+                (1, dv.width),
+                (1, dv.width),
+                |_| dv.row,
+                false,
+                None,
+            );
+        }
     }
 }
 
@@ -232,9 +285,27 @@ impl SheetApp {
         after: Table,
         filter: bool,
     ) {
+        self.record_table_edit_with_dv(label, deltas, rich, before, after, filter, None);
+    }
+
+    fn record_table_edit_with_dv(
+        &mut self,
+        label: &str,
+        deltas: Vec<sheetcore::undo::CellDelta>,
+        rich: Vec<sheetcore::tx::CellRichDelta>,
+        before: Table,
+        after: Table,
+        filter: bool,
+        before_dv: Option<Vec<sheetcore::dv::DataValidation>>,
+    ) {
         let si = self.sheet_idx;
         let mut refs = sheetcore::undo::MoveReferences::default();
         refs.record_table(self.wb.sheet(si).identity, before, after, filter);
+        if let Some(old_dv) = before_dv {
+            refs.record_pasted_dv(self.wb.sheet(si), old_dv);
+            self.invalid_gen = u64::MAX;
+            self.last_fill = None;
+        }
         refs.install_cut_rich(&mut self.wb, rich);
         self.record_revision(label, &deltas);
         self.undo.push_with_move_references(
@@ -263,7 +334,7 @@ impl SheetApp {
         deltas: Vec<sheetcore::undo::CellDelta>,
         rich: Vec<sheetcore::tx::CellRichDelta>,
     ) {
-        self.record_table_edit(
+        self.record_table_edit_with_dv(
             if growth.before.range == growth.after.range {
                 "设置表格计算列"
             } else {
@@ -274,6 +345,7 @@ impl SheetApp {
             growth.before,
             growth.after,
             growth.filter,
+            growth.dv.map(|dv| dv.before_dv),
         );
     }
 }

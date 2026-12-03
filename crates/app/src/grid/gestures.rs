@@ -1209,6 +1209,11 @@ impl SheetApp {
                                 }
                             })
                         });
+                    let prev_sel = self.sel;
+                    let painter_was_active = self.format_painter.is_some();
+                    let hit_dv_arrow = !painter_was_active
+                        && hit == prev_sel
+                        && self.dv_arrow_rect(active).is_some_and(|btn| btn.contains(pos));
                     let shift = ui.input(|i| i.modifiers.shift);
                     if ctrl_click {
                         if self.sel_blocked_at(hit.0, hit.1) {
@@ -1250,6 +1255,7 @@ impl SheetApp {
                     }
                     // 双击单元格：透视表可折叠行/列标签先切换展开/折叠，数据格下钻明细，其余可重命名标题进入原地编辑
                     let body_double = resp.double_clicked()
+                        && !hit_dv_arrow
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh;
                     if body_double {

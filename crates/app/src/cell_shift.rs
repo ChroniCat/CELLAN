@@ -1756,6 +1756,10 @@ impl SheetApp {
                             let sh = self.wb.sheet(s.sheet);
                             self.synced_tables.insert((self.doc_uid, sh.identity), (sh.tables.clone(), sh.filter.clone()));
                         }
+                        if s.validations.is_some() {
+                            let sh = self.wb.sheet(s.sheet);
+                            self.synced_validations.insert((self.doc_uid, sh.identity), sh.dv.clone());
+                        }
                     }
                     self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }

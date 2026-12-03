@@ -283,6 +283,7 @@ impl SheetApp {
         let si = self.sheet_idx;
         let before_dv = self.wb.sheet(si).dv.clone();
         let sh = self.wb.sheet_mut(si);
+        crate::clipboard::CopiedValidations::remove_from_source(sh, (r1, c1, r2, c2), None, None);
         sh.dv.push(sheetcore::dv::DataValidation {
             ranges: vec![(r1, c1, r2, c2)],
             kind: sheetcore::dv::DvKind::Custom,
@@ -302,10 +303,13 @@ impl SheetApp {
         });
         sh.dv_dirty = true;
         if let Some(original) = room_original {
-            self.submit_room_paste(original, false, false);
+            if self.submit_room_paste(original, false, false) {
+                self.last_fill = None;
+            }
             return;
         }
         let after_dv = sh.dv.clone();
+        self.last_fill = None;
         self.commit_meta_tx(
             "拒绝录入重复项",
             (si, r1, c1),
@@ -603,6 +607,16 @@ impl SheetApp {
         self.smart_fill_to_mode_impl(target, vertical, mode, record_last, None);
     }
 
+    pub(crate) fn smart_fill_to_mode_checked(
+        &mut self,
+        target: u32,
+        vertical: bool,
+        mode: FillMode,
+        record_last: bool,
+    ) -> bool {
+        self.smart_fill_to_mode_impl(target, vertical, mode, record_last, None)
+    }
+
     fn smart_fill_to_mode_impl(
         &mut self,
         target: u32,
@@ -757,8 +771,10 @@ impl SheetApp {
             }
             if let Some(orig_dv) = before_dv {
                 let sh = self.wb.sheet_mut(si);
-                sh.dv = orig_dv.to_vec();
-                sh.dv_dirty = true;
+                if sh.dv.as_slice() != orig_dv {
+                    sh.dv = orig_dv.to_vec();
+                    sh.dv_dirty = true;
+                }
             }
         }
         let mut touched_cells = Vec::with_capacity(keys.len());
@@ -1022,8 +1038,6 @@ impl SheetApp {
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste(original, false, false);
             if submitted {
-                self.sel = (r1.min(fr1), c1.min(fc1));
-                self.sel_end = (r2.max(fr2), c2.max(fc2));
                 self.last_fill = None;
             }
             return submitted;
@@ -1067,8 +1081,7 @@ impl SheetApp {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         if record_last {
-            let after_dv = self.wb.sheet(si).dv.clone();
-            let track_dv = before_dv_snap.as_ref().is_some_and(|b| !b.is_empty()) || !after_dv.is_empty();
+            let after_dv = std::sync::Arc::new(self.wb.sheet(si).dv.clone());
             self.last_fill = Some(LastFillState {
                 src_rect: (r1, c1, r2, c2),
                 fill_rect,
@@ -1077,8 +1090,8 @@ impl SheetApp {
                 mode,
                 sheet_idx: si,
                 before: before_snap,
-                before_dv: track_dv.then(|| before_dv_snap.unwrap()),
-                expected_dv: track_dv.then(|| std::sync::Arc::new(after_dv)),
+                before_dv: before_dv_snap,
+                expected_dv: Some(after_dv),
                 popup_open: false,
             });
         }
@@ -1121,8 +1134,10 @@ impl SheetApp {
             self.last_fill = Some(lf);
             return;
         }
-        if self.net.is_none() {
-            let track_dv = lf.before_dv.is_some() || !self.wb.sheet(si).dv.is_empty();
+        if self.net.is_some() || self.room_lost {
+            self.sel = prev_sel.0;
+            self.sel_end = prev_sel.1;
+        } else {
             self.last_fill = Some(LastFillState {
                 src_rect: lf.src_rect,
                 fill_rect: lf.fill_rect,
@@ -1132,13 +1147,13 @@ impl SheetApp {
                 sheet_idx: lf.sheet_idx,
                 before: lf.before,
                 before_dv: lf.before_dv,
-                expected_dv: track_dv.then(|| std::sync::Arc::new(self.wb.sheet(si).dv.clone())),
+                expected_dv: Some(std::sync::Arc::new(self.wb.sheet(si).dv.clone())),
                 popup_open: false,
             });
         }
     }
 
-    /// 切换浮动「粘贴选项」：0=保留源格式 1=仅值 2=仅公式 3=仅格式 4=转置 5=值和数字格式 6=值和源格式 7=无边框粘贴
+    /// 切换浮动「粘贴选项」：0=保留源格式 1=仅值 2=仅公式 3=仅格式 4=转置 5=值和数字格式 6=值和源格式 7=无边框粘贴 8=保留源列宽 9=仅数据验证
     pub(crate) fn reapply_last_paste(&mut self, mode: u8) {
         let Some(mut lp) = self.last_paste.take() else {
             return;
@@ -1147,6 +1162,11 @@ impl SheetApp {
             return;
         }
         let si = lp.target.sheet;
+        if mode == 9 && !lp.can_paste_validation_only(self.wb.sheet(si)) {
+            self.status = "所选来源和目标均不包含数据验证".into();
+            self.last_paste = Some(lp);
+            return;
+        }
         let (r0, c0, _, _) = lp.rect;
         let orig_h = lp.cells.len();
         let orig_w = lp.cells.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -1193,11 +1213,11 @@ impl SheetApp {
         });
         let size = (h as u32, w as u32);
         let transpose = mode == 4;
-        let wants_dv = matches!(mode, 0 | 4 | 7 | 8);
+        let wants_dv = matches!(mode, 0 | 4 | 7 | 8 | 9);
         let change_dv = lp.dv.as_ref().is_some_and(|dv| {
             dv.changes(self.wb.sheet(si), c0, size, dst_rows, transpose, wants_dv)
         });
-        if !self.can_paste_rules(change_cf) || !self.can_paste_validations(change_dv) {
+        if !self.can_paste_rules(change_cf) || !self.can_paste_validations_for_paste(change_dv || mode == 9) {
             self.last_paste = Some(lp);
             return;
         }
@@ -1292,6 +1312,7 @@ impl SheetApp {
                         let nsid = self.wb.styles.intern(st) as u16;
                         self.wb.sheet_mut(si).set_style(rr, cc, nsid);
                     }
+                    9 => {}
                     _ => {
                         self.wb.sheet_mut(si).set(rr, cc, cell.clone());
                         self.wb.sheet_mut(si).set_style(rr, cc, sid);
@@ -1346,13 +1367,18 @@ impl SheetApp {
         self.recalc_and_broadcast(&touched);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
+        let new_rect = (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1);
+        if mode == 4 || lp.mode == 4 {
+            self.sel = (r0, c0);
+            self.sel_end = (new_rect.2, new_rect.3);
+        }
         self.last_paste = Some(LastPasteState {
             before_runs, declarations: lp.declarations,
             before_declarations,
             cf: lp.cf,
             dv: lp.dv,
             target: lp.target,
-            rect: (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1),
+            rect: new_rect,
             original_rows: lp.original_rows,
             cells: lp.cells,
             mode,

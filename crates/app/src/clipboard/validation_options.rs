@@ -48,8 +48,10 @@ impl LastPasteValidations {
         transpose: bool,
         paste: bool,
     ) {
-        sh.dv.clone_from(&self.original);
-        sh.dv_dirty = true;
+        if sh.dv.as_slice() != self.original.as_slice() {
+            sh.dv.clone_from(&self.original);
+            sh.dv_dirty = true;
+        }
         if paste {
             self.source.paste(sh, col, self.tile(transpose), size, |i| rows.at(i), transpose, None);
             self.record_applied(sh);

@@ -28,6 +28,12 @@ const OPS: [DvOp; 8] = [
 ];
 const STYLES: [DvStyle; 3] = [DvStyle::Stop, DvStyle::Warning, DvStyle::Information];
 const MAX_RECORD: usize = 8224;
+const XLSX_MAX_ROW: u32 = 1_048_575;
+const XLSX_MAX_COL: u32 = 16_383;
+const BIFF8_MAX_ROW: u32 = 65535;
+const BIFF8_MAX_COL: u32 = 255;
+const MAX_RANGES_PER_RECORD: usize = 432;
+const MAX_DV_RECORDS: usize = 65534;
 /// MS-XLS §2.4.95 DVal `fWNSCached` / `fCached` flag: transient cache state
 /// emitted by Excel/WPS with no sheet-wide prompt UI state or pinned position.
 const DVAL_FLAG_CACHED: u16 = 0x0004;
@@ -435,11 +441,39 @@ fn compile(
     Ok(tokens)
 }
 
-fn encode(rule: &DataValidation, compiler: &mut Compiler<'_>) -> Result<Vec<u8>> {
+fn biff8_range((r1, c1, r2, c2): (u32, u32, u32, u32)) -> Result<(u32, u32, u32, u32)> {
+    ensure!(r1 <= r2 && c1 <= c2, "数据验证区域坐标无效");
+    let c2 = if c1 <= BIFF8_MAX_COL && c2 == XLSX_MAX_COL {
+        BIFF8_MAX_COL
+    } else {
+        c2
+    };
+    let r2 = if r1 <= BIFF8_MAX_ROW && r2 == XLSX_MAX_ROW {
+        BIFF8_MAX_ROW
+    } else {
+        r2
+    };
     ensure!(
-        !rule.multi_select && (1..=432).contains(&rule.ranges.len()),
-        "数据验证多选或区域数量无法写入 XLS"
+        r1 <= BIFF8_MAX_ROW && r2 <= BIFF8_MAX_ROW && c1 <= BIFF8_MAX_COL && c2 <= BIFF8_MAX_COL,
+        "数据验证区域超出 .xls 范围（上限 65536 行 × 256 列）"
     );
+    Ok((r1, c1, r2, c2))
+}
+
+fn encode_rule(
+    rule: &DataValidation,
+    compiler: &mut Compiler<'_>,
+    out: &mut Vec<Vec<u8>>,
+    remaining_budget: usize,
+) -> Result<()> {
+    ensure!(!rule.multi_select, "数据验证多选模式无法写入 .xls");
+    ensure!(!rule.ranges.is_empty(), "数据验证区域为空，无法写入 .xls");
+    let norm_ranges: Vec<(u32, u32, u32, u32)> = rule
+        .ranges
+        .iter()
+        .copied()
+        .map(biff8_range)
+        .collect::<Result<_>>()?;
     let mut flags = KINDS.iter().position(|k| *k == rule.kind).unwrap() as u32
         | (OPS.iter().position(|op| *op == rule.op).unwrap() as u32) << 20
         | (STYLES.iter().position(|s| *s == rule.error_style).unwrap() as u32) << 4
@@ -448,32 +482,23 @@ fn encode(rule: &DataValidation, compiler: &mut Compiler<'_>) -> Result<Vec<u8>>
         | u32::from(rule.show_prompt) << 18
         | u32::from(rule.show_error) << 19;
     let list = rule.kind == DvKind::List;
-    let (r, c, _, _) = rule.ranges[0];
+    let (r, c, _, _) = norm_ranges[0];
     ensure!(
         (rule.kind == DvKind::Any) == rule.f1.is_empty()
             && needs_two(rule.kind, rule.op) != rule.f2.is_empty(),
         "数据验证公式数量有误"
     );
-    let list_text = rule.f1.trim();
-    let choices = if !list {
-        None
-    } else if !list_text.starts_with(['=', '"'])
-        && list_text.contains([',', '，'])
-        && !list_text.contains(['(', '!', ':'])
-    {
-        Some(list_text)
-    } else {
-        list_text
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-    };
+    let choices = list
+        .then(|| crate::dv::inline_list_literal(&rule.f1))
+        .flatten();
     let first = if let Some(items) = choices {
         ensure!(
             !items.contains(['\0', '"']),
             "数据验证字面量列表含不可重建的字符"
         );
         let text = items.replace([',', '，'], "\0");
-        let len = u8::try_from(text.encode_utf16().count())?;
+        let len = u8::try_from(text.encode_utf16().count())
+            .map_err(|_| anyhow!("数据验证内联序列超过 .xls 255 字符上限"))?;
         let mut token = vec![0x17, len];
         put_chars(&mut token, &text);
         flags |= 0x80;
@@ -482,32 +507,42 @@ fn encode(rule: &DataValidation, compiler: &mut Compiler<'_>) -> Result<Vec<u8>>
         compile(&rule.f1, list, (r, c), compiler)?
     };
     let second = compile(&rule.f2, false, (r, c), compiler)?;
-    let mut body = flags.to_le_bytes().to_vec();
+    let mut prefix = flags.to_le_bytes().to_vec();
     for (text, limit) in [
         (&rule.prompt_title, 32),
         (&rule.error_title, 32),
         (&rule.prompt_msg, 255),
         (&rule.error_msg, 225),
     ] {
-        put_field(&mut body, text, limit)?;
+        put_field(&mut prefix, text, limit)?;
     }
     for tokens in [first, second] {
-        body.extend_from_slice(&u16::try_from(tokens.len())?.to_le_bytes());
-        body.extend_from_slice(&[0; 2]);
-        body.extend_from_slice(&tokens);
+        let len = u16::try_from(tokens.len())
+            .map_err(|_| anyhow!("数据验证公式超过 .xls 长度上限"))?;
+        prefix.extend_from_slice(&len.to_le_bytes());
+        prefix.extend_from_slice(&[0; 2]);
+        prefix.extend_from_slice(&tokens);
     }
-    body.extend_from_slice(&(rule.ranges.len() as u16).to_le_bytes());
-    for &(r1, c1, r2, c2) in &rule.ranges {
-        ensure!(
-            r1 <= r2 && r2 <= 65535 && c1 <= c2 && c2 <= 255,
-            "数据验证区域超出 .xls 范围"
-        );
-        for n in [r1, r2, c1, c2] {
-            body.extend_from_slice(&(n as u16).to_le_bytes());
+    let avail = MAX_RECORD
+        .checked_sub(prefix.len() + 2)
+        .ok_or_else(|| anyhow!("数据验证记录超过 .xls 长度上限"))?;
+    let max_ranges = (avail / 8).min(MAX_RANGES_PER_RECORD);
+    ensure!(max_ranges >= 1, "数据验证记录超过 .xls 长度上限");
+    let needed = norm_ranges.len().div_ceil(max_ranges);
+    ensure!(needed <= remaining_budget, "数据验证规则数量超出 .xls 上限");
+    for chunk in norm_ranges.chunks(max_ranges) {
+        let mut body = Vec::with_capacity(prefix.len() + 2 + chunk.len() * 8);
+        body.extend_from_slice(&prefix);
+        body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        for &(r1, c1, r2, c2) in chunk {
+            for n in [r1, r2, c1, c2] {
+                body.extend_from_slice(&(n as u16).to_le_bytes());
+            }
         }
+        ensure!(body.len() <= MAX_RECORD, "数据验证记录超过 .xls 长度上限");
+        out.push(body);
     }
-    ensure!(body.len() <= MAX_RECORD, "数据验证记录超过 .xls 长度上限");
-    Ok(body)
+    Ok(())
 }
 
 pub(crate) fn write(
@@ -518,13 +553,18 @@ pub(crate) fn write(
     if rules.is_empty() {
         return Ok(());
     }
-    ensure!(rules.len() <= 65534, "数据验证规则数量超出 .xls 上限");
+    let mut encoded = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let remaining = MAX_DV_RECORDS.saturating_sub(encoded.len());
+        encode_rule(rule, compiler, &mut encoded, remaining)?;
+    }
+    ensure!(encoded.len() <= MAX_DV_RECORDS, "数据验证规则数量超出 .xls 上限");
     let mut header = [0; 18];
     header[10..14].fill(255);
-    header[14..].copy_from_slice(&(rules.len() as u32).to_le_bytes());
+    header[14..].copy_from_slice(&(encoded.len() as u32).to_le_bytes());
     record(DVAL, &header);
-    for rule in rules {
-        record(DV, &encode(rule, compiler)?);
+    for body in &encoded {
+        record(DV, body);
     }
     Ok(())
 }
@@ -636,5 +676,114 @@ mod tests {
         // A second DVAL or stray DV in the same worksheet is rejected.
         assert!(!col.observe(DVAL, &header));
         assert!(!col.observe(DV, &[]));
+    }
+
+    fn test_write(rules: &[DataValidation]) -> Result<Vec<(u16, Vec<u8>)>> {
+        let sheets = vec!["Sheet1".to_string()];
+        let mut names = NameSpace::default();
+        let mut externs = Externs::default();
+        let mut compiler = Compiler {
+            sheets: &sheets,
+            cur_sheet: 0,
+            names: &mut names,
+            externs: &mut externs,
+            books: &[],
+            extra: Vec::new(),
+        };
+        let mut out = Vec::new();
+        write(rules, &mut compiler, |id, body| out.push((id, body.to_vec())))?;
+        Ok(out)
+    }
+
+    #[test]
+    fn biff8_clamps_whole_column_and_tail_ranges_and_rejects_true_overflows() {
+        let ok = DataValidation {
+            ranges: vec![
+                (0, 14, 1_048_575, 14),
+                (12, 14, 1_048_575, 14),
+                (11, 0, 11, 16_383),
+                (11, 14, 11, 16_383),
+                (0, 0, 1_048_575, 16_383),
+            ],
+            kind: DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        };
+        let recs = test_write(&[ok]).expect("whole-col/row/sheet and tail ranges should clamp cleanly");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].0, DVAL);
+        assert_eq!(count(&recs[0].1), Some(1));
+        assert_eq!(recs[1].0, DV);
+        let parsed = parts(&recs[1].1).unwrap();
+        assert_eq!(
+            ranges(parsed.ranges).unwrap(),
+            vec![
+                (0, 14, 65535, 14),
+                (12, 14, 65535, 14),
+                (11, 0, 11, 255),
+                (11, 14, 11, 255),
+                (0, 0, 65535, 255),
+            ]
+        );
+
+        for bad_range in [
+            (65536, 0, 1_048_575, 0),
+            (0, 0, 70_000, 0),
+            (0, 0, 1_048_575, 256),
+            (0, 256, 10, 256),
+            (0, 0, 10, 300),
+            (65536, 0, 65536, 16_383),
+            (0, 0, 70_000, 16_383),
+            (0, 256, 1_048_575, 16_383),
+        ] {
+            let bad = DataValidation {
+                ranges: vec![bad_range],
+                kind: DvKind::List,
+                f1: r#""A,B""#.into(),
+                ..Default::default()
+            };
+            let err = test_write(&[bad]).unwrap_err().to_string();
+            assert!(
+                err.contains("超出 .xls 范围"),
+                "expected Chinese range error for {bad_range:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn biff8_splits_over_432_ranges_and_reports_chinese_errors_on_255_char_limit() {
+        let many_ranges: Vec<(u32, u32, u32, u32)> = (0..900u32).map(|i| (i * 2, 14, i * 2, 14)).collect();
+        let rule = DataValidation {
+            ranges: many_ranges.clone(),
+            kind: DvKind::List,
+            f1: r#""普通常规""#.into(),
+            ..Default::default()
+        };
+        let recs = test_write(&[rule]).expect("900 ranges should split across 3 DV records");
+        assert_eq!(recs[0].0, DVAL);
+        assert_eq!(count(&recs[0].1), Some(3));
+        assert_eq!(recs.len(), 4);
+        let mut decoded_ranges = Vec::new();
+        for (tag, body) in &recs[1..] {
+            assert_eq!(*tag, DV);
+            let p = parts(body).unwrap();
+            let rs = ranges(p.ranges).unwrap();
+            assert!(rs.len() <= 432);
+            decoded_ranges.extend(rs);
+        }
+        assert_eq!(decoded_ranges, many_ranges);
+
+        let too_long = format!("\"{}\"", "甲".repeat(256));
+        let over_list = DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: DvKind::List,
+            f1: too_long,
+            ..Default::default()
+        };
+        let err = test_write(&[over_list]).unwrap_err().to_string();
+        assert!(
+            err.contains("超过 .xls 255 字符上限"),
+            "expected Chinese 255-char error, got: {err}"
+        );
     }
 }

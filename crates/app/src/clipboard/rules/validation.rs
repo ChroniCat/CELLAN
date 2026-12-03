@@ -152,7 +152,7 @@ impl CopiedValidations {
                 }
             }
             sh.dv_dirty |= !incoming.is_empty();
-            sh.dv.extend(incoming);
+            append_coalesced(&mut sh.dv, incoming, &sh.name);
         }
     }
 
@@ -266,7 +266,7 @@ impl CopiedValidations {
                 }
             }
             sh.dv_dirty |= !incoming.is_empty();
-            sh.dv.extend(incoming);
+            append_coalesced(&mut sh.dv, incoming, &sh.name);
         }
     }
 
@@ -335,7 +335,7 @@ impl CopiedValidations {
                 }
             }
             sh.dv_dirty |= !incoming.is_empty();
-            sh.dv.extend(incoming);
+            append_coalesced(&mut sh.dv, incoming, &sh.name);
         }
     }
 
@@ -374,12 +374,7 @@ fn rotate_interval(lo: u32, hi: u32, tile: u32, offset: u32) -> Vec<(u32, u32)> 
 }
 
 fn literal_list(kind: DvKind, formula: &str) -> bool {
-    let text = formula.trim();
-    kind == DvKind::List
-        && ((text.starts_with('"') && text.ends_with('"'))
-            || (text.contains([',', '，'])
-                && !text.starts_with('=')
-                && !text.contains(['(', '!', ':'])))
+    kind == DvKind::List && sheetcore::dv::inline_list_literal(formula).is_some()
 }
 
 /// Coalesce translated cut formulas only when the earlier rectangle reproduces
@@ -471,6 +466,106 @@ fn bounds_at(
         }
     };
     (shift(&rule.f1), shift(&rule.f2))
+}
+
+const MAX_COALESCED_RANGES: usize = 432;
+
+fn is_fixed_rule(rule: &DataValidation, sheet: &str) -> bool {
+    [&rule.f1, &rule.f2]
+        .into_iter()
+        .all(|f| translated(f, rule.kind, 1, 1, sheet) == f.as_str())
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1
+}
+
+fn rule_overlaps_any(rule: &DataValidation, rects: &[Rect]) -> bool {
+    rule.ranges
+        .iter()
+        .any(|&a| rects.iter().any(|&b| rects_overlap(a, b)))
+}
+
+fn push_merged_rect(ranges: &mut Vec<Rect>, mut rect: Rect) {
+    loop {
+        let mut merged = false;
+        for i in 0..ranges.len() {
+            let r = ranges[i];
+            if r.0 <= rect.0 && r.2 >= rect.2 && r.1 <= rect.1 && r.3 >= rect.3 {
+                return;
+            }
+            if rect.0 <= r.0 && rect.2 >= r.2 && rect.1 <= r.1 && rect.3 >= r.3 {
+                ranges.remove(i);
+                merged = true;
+                break;
+            }
+            if r.1 == rect.1
+                && r.3 == rect.3
+                && (r.2.saturating_add(1) == rect.0 || rect.2.saturating_add(1) == r.0)
+            {
+                rect = (r.0.min(rect.0), r.1, r.2.max(rect.2), r.3);
+                ranges.remove(i);
+                merged = true;
+                break;
+            }
+            if r.0 == rect.0
+                && r.2 == rect.2
+                && (r.3.saturating_add(1) == rect.1 || rect.3.saturating_add(1) == r.1)
+            {
+                rect = (r.0, r.1.min(rect.1), r.2, r.3.max(rect.3));
+                ranges.remove(i);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+    ranges.push(rect);
+}
+
+/// Coalesce newly pasted fixed-formula rules into an existing matching rule in
+/// `dv` while respecting BIFF8's 432-range cap and preserving first-match
+/// precedence whenever overlapping rules exist.
+fn append_coalesced(dv: &mut Vec<DataValidation>, incoming: Vec<DataValidation>, sheet: &str) {
+    for mut rule in incoming {
+        if rule.ranges.is_empty() {
+            continue;
+        }
+        if !is_fixed_rule(&rule, sheet) {
+            dv.push(rule);
+            continue;
+        }
+        let mut target_idx = None;
+        for idx in (0..dv.len()).rev() {
+            if dv[idx].same_rule(&rule) && dv[idx].ranges.len() < MAX_COALESCED_RANGES {
+                target_idx = Some(idx);
+                break;
+            }
+            if rule_overlaps_any(&dv[idx], &rule.ranges) {
+                break;
+            }
+        }
+        if let Some(idx) = target_idx {
+            let mut overflow = Vec::new();
+            for rect in rule.ranges {
+                let existing = &mut dv[idx].ranges;
+                push_merged_rect(existing, rect);
+                if existing.len() > MAX_COALESCED_RANGES {
+                    if let Some(popped) = existing.pop() {
+                        overflow.push(popped);
+                    }
+                }
+            }
+            if !overflow.is_empty() {
+                rule.ranges = overflow;
+                dv.push(rule);
+            }
+        } else {
+            dv.push(rule);
+        }
+    }
 }
 
 /// Keep the order of imported overlapping rules (the first match wins).

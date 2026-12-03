@@ -9,7 +9,7 @@ pub use portable::excel_multiselect_copy;
 
 use crate::model::{Sheet, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DvKind {
     Any,
     Whole,
@@ -60,7 +60,7 @@ impl DvKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DvOp {
     Between,
     NotBetween,
@@ -114,7 +114,7 @@ impl DvOp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DvStyle {
     Stop,
     Warning,
@@ -156,7 +156,7 @@ pub enum DvVerdict {
     InformThenAccept,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DataValidation {
     pub ranges: Vec<(u32, u32, u32, u32)>,
     pub kind: DvKind,
@@ -383,7 +383,7 @@ pub fn list_items(dv: &DataValidation, sheet: &Sheet) -> Vec<String> {
     if src.is_empty() {
         return Vec::new();
     }
-    if let Some(items) = inline_items(src) {
+    if let Some(items) = inline_list_items(src) {
         return items;
     }
     // 区域引用（用稀疏 `iter_rect_views` 避免整列 104 万行空扫）
@@ -394,42 +394,91 @@ pub fn list_items(dv: &DataValidation, sheet: &Sheet) -> Vec<String> {
             return collect_rect(sheet, rect);
         }
     }
-    if let Some(items) = inline_items_unquoted(src) {
-        return items;
-    }
     Vec::new()
 }
 
 /// 内联序列 `"甲,乙"`（Excel 英文双引号格式）。
 fn inline_items(src: &str) -> Option<Vec<String>> {
     let rest = src.trim().strip_prefix('"')?.strip_suffix('"')?;
-    Some(
-        rest.split(|c| c == ',' || c == '，')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    )
+    Some(split_inline_items(rest))
 }
 
-/// 兼容未加双引号的逗号分隔字面量序列（如 UI 提示中的 `甲,乙,丙`），
-/// 仅在不含公式前缀 `=`、括号 `(` 与工作表引用 `!`/`:` 时生效，避免误拦截公式或命名区域。
-fn inline_items_unquoted(src: &str) -> Option<Vec<String>> {
-    let t = src.trim();
-    if t.is_empty()
-        || t.starts_with('=')
-        || t.starts_with('"')
-        || t.contains('(')
-        || t.contains('!')
-        || t.contains(':')
-        || (!t.contains(',') && !t.contains('，'))
-    {
-        return None;
-    }
-    let items: Vec<String> = t
-        .split(|c| c == ',' || c == '，')
+fn split_inline_items(text: &str) -> Vec<String> {
+    text.split(|c| c == ',' || c == '，')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect();
+        .collect()
+}
+
+/// 判断未加双引号的文本是否包含位于括号/引号之外的顶层逗号，用于区分字面量列表
+/// （如 `普通常规(A),普通常规(B)`、`08:30,14:00`、`注意!,普通`）与公式/带逗号工作表引用
+/// （如 `SUMPRODUCT(1,2)`、`'A,B'!$A$1:$A$3`）。
+fn has_top_level_list_comma(t: &str) -> bool {
+    let mut depth = 0u32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut saw_comma = false;
+    let mut chars = t.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => {
+                if in_single && chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '(' | '[' | '{' if !in_single && !in_double => depth += 1,
+            ')' | ']' | '}' if !in_single && !in_double => depth = depth.saturating_sub(1),
+            ',' | '，' if !in_single && !in_double && depth == 0 => saw_comma = true,
+            _ => {}
+        }
+    }
+    saw_comma && depth == 0 && !in_single && !in_double
+}
+
+/// 识别原始 `dv.f1` 中的字面量内联列表（返回去掉外层双引号后的原始内容）：
+/// - 带双引号：`"甲,乙"`、`"普通常规"`、`"普通常规(A),普通常规(B)"`（以及 `="甲,乙"`）；
+/// - 未加双引号且无前导 `=`：含顶层逗号且至少有一项非空文本（如 `普通常规(A),普通常规(B)`、`08:30,14:00`、`注意!,普通`）。
+pub fn inline_list_literal(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner);
+    }
+    if let Some(after_eq) = t.strip_prefix('=') {
+        let after_eq = after_eq.trim();
+        if let Some(inner) = after_eq.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            && !inner.contains('"')
+        {
+            return Some(inner);
+        }
+        return None;
+    }
+    if has_top_level_list_comma(t)
+        && t.split(|c| c == ',' || c == '，')
+            .any(|s| !s.trim().is_empty())
+    {
+        return Some(t);
+    }
+    None
+}
+
+fn inline_list_items(raw: &str) -> Option<Vec<String>> {
+    inline_list_literal(raw).map(split_inline_items)
+}
+
+/// 兼容未加双引号的逗号分隔字面量序列（如 UI 提示中的 `甲,乙,丙`、`普通常规(A),普通常规(B)`），
+/// 仅在不含公式前缀 `=` 且存在顶层逗号时生效，避免误拦截公式（如 `SUMPRODUCT(1,2)`）或命名区域。
+fn inline_items_unquoted(src: &str) -> Option<Vec<String>> {
+    let t = src.trim();
+    if t.is_empty() || t.starts_with('=') || t.starts_with('"') || !has_top_level_list_comma(t) {
+        return None;
+    }
+    let items = split_inline_items(t);
     (!items.is_empty()).then_some(items)
 }
 
@@ -1026,10 +1075,14 @@ pub fn list_items_wb(
     if let Some(original) = portable::original(wb, si, dv) {
         return portable::next_choices(wb, si, original, r, c);
     }
+    if let Some(items) = inline_list_items(&dv.f1) {
+        return Some(items);
+    }
+    let allow_unquoted = !dv.f1.trim().starts_with('=');
     let expr = list_expression(wb, si, dv);
     let (ar, ac) = range_anchor(dv, r, c);
     let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);
-    resolve_list(wb, si, &shifted, (r, c))
+    resolve_list_inner(wb, si, &shifted, (r, c), allow_unquoted)
 }
 
 fn list_expression<'a>(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidation) -> &'a str {
@@ -1047,13 +1100,44 @@ fn list_expression<'a>(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidatio
     expr
 }
 
-fn resolve_list(wb: &crate::Workbook, si: usize, expr: &str, at: (u32, u32)) -> Option<Vec<String>> {
+fn resolve_list(
+    wb: &crate::Workbook,
+    si: usize,
+    expr: &str,
+    at: (u32, u32),
+) -> Option<Vec<String>> {
+    if let Some(items) = inline_list_items(expr) {
+        return Some(items);
+    }
+    let allow_unquoted = !expr.trim().starts_with('=');
+    resolve_list_inner(
+        wb,
+        si,
+        expr.trim().trim_start_matches('=').trim(),
+        at,
+        allow_unquoted,
+    )
+}
+
+fn resolve_list_inner(
+    wb: &crate::Workbook,
+    si: usize,
+    expr: &str,
+    at: (u32, u32),
+    allow_unquoted: bool,
+) -> Option<Vec<String>> {
     if expr.is_empty() {
         return Some(Vec::new());
     }
-    inline_items(expr)
-        .or_else(|| resolve_any(wb, si, expr, at))
-        .or_else(|| inline_items_unquoted(expr))
+    if let Some(items) = inline_items(expr) {
+        return Some(items);
+    }
+    match list_reference(wb, si, expr, at) {
+        ListSrc::Reference(sheet, rect) => Some(collect_rect(sheet, rect)),
+        ListSrc::Invalid => None,
+        ListSrc::NotRef => dynamic_source(wb, si, expr, at)
+            .or_else(|| allow_unquoted.then(|| inline_items_unquoted(expr)).flatten()),
+    }
 }
 
 /// Resolve `OFFSET(...)` or unwrapped `UNIQUE`/`SORT`/`FILTER(x, x<>"")` directly to `(Sheet, rect)`
@@ -1163,6 +1247,8 @@ pub struct ListMembership<'a> {
     sheet: usize,
     rule: &'a DataValidation,
     expr: &'a str,
+    inline_literal: Option<&'a str>,
+    allow_unquoted: bool,
     portable_original: Option<&'a str>,
     shift_invariant: bool,
     last_expression: Option<String>,
@@ -1173,16 +1259,21 @@ pub struct ListMembership<'a> {
 impl<'a> ListMembership<'a> {
     pub fn new(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidation) -> Self {
         let portable_original = portable::original(wb, si, dv);
+        let inline_literal = inline_list_literal(&dv.f1);
+        let allow_unquoted = !dv.f1.trim().starts_with('=');
         let expr = list_expression(wb, si, dv);
-        let uses_indirect = expr.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"INDIRECT"));
+        let uses_indirect = inline_literal.is_none()
+            && expr.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"INDIRECT"));
         let shift_invariant = portable_original.is_none()
-            && !uses_indirect
-            && crate::cf::shift_formula(expr, 1, 1) == expr;
+            && (inline_literal.is_some()
+                || (!uses_indirect && crate::cf::shift_formula(expr, 1, 1) == expr));
         Self {
             wb,
             sheet: si,
             rule: dv,
             expr,
+            inline_literal,
+            allow_unquoted,
             portable_original,
             shift_invariant,
             uses_indirect,
@@ -1202,9 +1293,20 @@ impl<'a> ListMembership<'a> {
                     _ => choices.contains(&value.display()),
                 });
         }
-        if self.shift_invariant {
+        if let Some(literal) = self.inline_literal {
             if self.last_expression.is_none() {
-                self.items = cached_list_set_for_shifted(self.wb, self.sheet, self.expr, (r, c));
+                self.items = Some(cached_inline_list_set(literal));
+                self.last_expression = Some(String::new());
+            }
+        } else if self.shift_invariant {
+            if self.last_expression.is_none() {
+                self.items = cached_list_set_for_shifted(
+                    self.wb,
+                    self.sheet,
+                    self.expr,
+                    (r, c),
+                    self.allow_unquoted,
+                );
                 self.last_expression = Some(String::new());
             }
         } else {
@@ -1212,7 +1314,13 @@ impl<'a> ListMembership<'a> {
             let expr = crate::cf::shift_formula(self.expr, r - ar, c - ac);
             // INDIRECT may depend on the evaluation cell even when its text is unchanged (ROW or R1C1).
             if self.uses_indirect || self.last_expression.as_ref() != Some(&expr) {
-                self.items = cached_list_set_for_shifted(self.wb, self.sheet, &expr, (r, c));
+                self.items = cached_list_set_for_shifted(
+                    self.wb,
+                    self.sheet,
+                    &expr,
+                    (r, c),
+                    self.allow_unquoted,
+                );
                 self.last_expression = Some(expr);
             }
         }
@@ -1467,37 +1575,42 @@ fn slabs_match_rect(
     idx == cached.len()
 }
 
+fn cached_inline_list_set(literal: &str) -> std::sync::Arc<std::collections::HashSet<String>> {
+    thread_local! {
+        static INLINE_CACHE: std::cell::RefCell<Vec<(String, std::sync::Arc<std::collections::HashSet<String>>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    INLINE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| k == literal) {
+            let arc = cache[pos].1.clone();
+            if pos != 0 {
+                cache.swap(0, pos);
+            }
+            return arc;
+        }
+        let set: std::sync::Arc<std::collections::HashSet<String>> =
+            std::sync::Arc::new(split_inline_items(literal).into_iter().collect());
+        if cache.len() >= 64 {
+            cache.pop();
+        }
+        cache.insert(0, (literal.to_string(), set.clone()));
+        set
+    })
+}
+
 fn cached_list_set_for_shifted(
     wb: &crate::model::Workbook,
     si: usize,
     shifted: &str,
     at: (u32, u32),
+    allow_unquoted: bool,
 ) -> Option<std::sync::Arc<std::collections::HashSet<String>>> {
     if shifted.is_empty() {
         return Some(Default::default());
     }
-    if let Some(items) = inline_items(shifted) {
-        thread_local! {
-            static INLINE_CACHE: std::cell::RefCell<Vec<(String, std::sync::Arc<std::collections::HashSet<String>>)>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        return INLINE_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if let Some(pos) = cache.iter().position(|(k, _)| k == shifted) {
-                let arc = cache[pos].1.clone();
-                if pos != 0 {
-                    cache.swap(0, pos);
-                }
-                return Some(arc);
-            }
-            let set: std::sync::Arc<std::collections::HashSet<String>> =
-                std::sync::Arc::new(items.into_iter().collect());
-            if cache.len() >= 64 {
-                cache.pop();
-            }
-            cache.insert(0, (shifted.to_string(), set.clone()));
-            Some(set)
-        });
+    if let Some(inner) = shifted.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(cached_inline_list_set(inner));
     }
     let reference = list_reference(wb, si, shifted, at);
     if matches!(reference, ListSrc::Invalid) {
@@ -1547,7 +1660,7 @@ fn cached_list_set_for_shifted(
         });
     }
     dynamic_source(wb, si, shifted, at)
-        .or_else(|| inline_items_unquoted(shifted))
+        .or_else(|| allow_unquoted.then(|| inline_items_unquoted(shifted)).flatten())
         .map(|v| std::sync::Arc::new(v.into_iter().collect()))
 }
 
@@ -1562,10 +1675,14 @@ pub fn cached_list_set_wb(
         return portable::next_choices(wb, si, original, r, c)
             .map(|choices| std::sync::Arc::new(choices.into_iter().collect()));
     }
+    if let Some(literal) = inline_list_literal(&dv.f1) {
+        return Some(cached_inline_list_set(literal));
+    }
+    let allow_unquoted = !dv.f1.trim().starts_with('=');
     let expr = list_expression(wb, si, dv);
     let (ar, ac) = range_anchor(dv, r, c);
     let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);
-    cached_list_set_for_shifted(wb, si, &shifted, (r, c))
+    cached_list_set_for_shifted(wb, si, &shifted, (r, c), allow_unquoted)
 }
 
 /// 带工作簿上下文的校验入口：列表来源可解析为命名区域或跨表区域，并复用版本安全的候选集合缓存。
@@ -2273,5 +2390,93 @@ mod wave5_dv_cache_tests {
         // Edit A4 inside source range -> cache must invalidate and accept new item
         wb.sheets[0].set(3, 0, Cell { value: Value::Text("返修".into()), formula: None });
         assert!(validate_wb(&wb, 0, &dv, &Value::Text("返修".into()), 50, 1, |_, _, _| crate::formula::FValue::Bool(true)));
+    }
+
+    #[test]
+    fn literal_lists_with_punctuation_parse_without_breaking_formulas_or_sheet_refs() {
+        let mut wb = Workbook::new_blank();
+        let mut comma_sheet = Sheet::new("A,B");
+        comma_sheet.set(0, 0, Cell { value: Value::Text("表项1".into()), formula: None });
+        comma_sheet.set(1, 0, Cell { value: Value::Text("表项2".into()), formula: None });
+        wb.sheets.push(comma_sheet);
+
+        let cases = [
+            (r#""普通常规(A),普通常规(B)""#, vec!["普通常规(A)", "普通常规(B)"]),
+            ("普通常规(A),普通常规(B)", vec!["普通常规(A)", "普通常规(B)"]),
+            ("普通常规(A)，普通常规(B)", vec!["普通常规(A)", "普通常规(B)"]),
+            ("08:30,14:00", vec!["08:30", "14:00"]),
+            ("注意!,普通", vec!["注意!", "普通"]),
+            (r#""普通常规""#, vec!["普通常规"]),
+            (r#"="普通常规""#, vec!["普通常规"]),
+            ("普通常规(A1),普通常规(B1)", vec!["普通常规(A1)", "普通常规(B1)"]),
+        ];
+        for (f1, expected) in cases {
+            let dv = DataValidation {
+                ranges: vec![(0, 0, 10, 0)],
+                kind: DvKind::List,
+                f1: f1.into(),
+                ..Default::default()
+            };
+            assert_eq!(list_items(&dv, &wb.sheets[0]), expected, "list_items failed for {f1}");
+            // Verify non-anchor row (5, 0) does NOT shift cell-like text inside literal lists!
+            assert_eq!(
+                list_items_wb(&wb, 0, &dv, 5, 0).as_deref(),
+                Some(expected.iter().map(|s| s.to_string()).collect::<Vec<_>>().as_slice()),
+                "list_items_wb failed for {f1}"
+            );
+            assert!(
+                validate_wb(&wb, 0, &dv, &Value::Text(expected[0].into()), 5, 0, |_, _, _| {
+                    crate::formula::FValue::Bool(true)
+                }),
+                "validate_wb should accept {} for {f1}",
+                expected[0]
+            );
+            assert!(!validate_wb(
+                &wb,
+                0,
+                &dv,
+                &Value::Text("无关值".into()),
+                5,
+                0,
+                |_, _, _| crate::formula::FValue::Bool(true)
+            ));
+            let mut membership = ListMembership::new(&wb, 0, &dv);
+            assert_eq!(membership.contains(&Value::Text(expected[0].into()), 5, 0), Some(true));
+            assert_eq!(membership.contains(&Value::Text("无关值".into()), 5, 0), Some(false));
+        }
+
+        // Cross-sheet reference with comma in single-quoted sheet name must still resolve as a sheet ref.
+        let sheet_ref = DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: DvKind::List,
+            f1: "'A,B'!$A$1:$A$2".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            list_items_wb(&wb, 0, &sheet_ref, 0, 0).as_deref(),
+            Some(&["表项1".to_string(), "表项2".to_string()][..])
+        );
+
+        // Explicit formulas and bare function calls must NOT be misparsed as literal lists.
+        for bad in [
+            "=SUMPRODUCT(1,2)",
+            "SUMPRODUCT(1,2)",
+            "=普通常规(A),普通常规(B)",
+            "=不存在",
+            "不存在",
+        ] {
+            let dv = DataValidation {
+                ranges: vec![(0, 0, 0, 0)],
+                kind: DvKind::List,
+                f1: bad.into(),
+                ..Default::default()
+            };
+            assert!(
+                list_items_wb(&wb, 0, &dv, 0, 0).is_none(),
+                "{bad} must not be treated as a literal list"
+            );
+            let mut membership = ListMembership::new(&wb, 0, &dv);
+            assert_eq!(membership.contains(&Value::Text("1".into()), 0, 0), None);
+        }
     }
 }

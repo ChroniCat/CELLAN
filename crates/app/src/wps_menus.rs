@@ -928,6 +928,7 @@ impl SheetApp {
         self.clip_stamp = Some(tsv);
         self.clip_seq = crate::current_os_clipboard_seq();
         self.clip_seq_pending_sync = true;
+        self.clip_outline.set_source(self.doc_uid, self.wb.sheet(self.sheet_idx).identity);
         self.clip_copied_at = Some(std::time::Instant::now());
         self.clip = Some(Clip { deferred: None,
             source_rows: None,
@@ -1068,6 +1069,11 @@ impl SheetApp {
         let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
         let internal = self.clip.as_ref().filter(|_| use_internal).cloned();
+        let deferred_remap = if self.is_cross_doc_clip() {
+            internal.as_ref().and_then(|clip| clip.deferred.clone())
+        } else {
+            None
+        };
         let values_only_rich = matches!(
             mode,
             PasteMode::Values | PasteMode::ValuesNumFmt | PasteMode::ValuesSourceFmt
@@ -1121,12 +1127,51 @@ impl SheetApp {
             self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
             return;
         }
+        if let Some(range) = deferred_remap {
+            self.remap_deferred_matrix_styles(&mut matrix, &range);
+        }
         let si = self.sheet_idx;
         let (r0, c0) = self.sel;
         let (sel_r1, sel_c1, sel_r2, sel_c2) = self.sel_rect();
         let sel_h = sel_r2 - sel_r1 + 1;
         let sel_w = sel_c2 - sel_c1 + 1;
         let sh_ref = self.wb.sheet(si);
+        if u64::from(sel_h) * u64::from(sel_w) > 200_000 && sel_w % base_cols == 0 {
+            let vis_intervals = if !sh_ref.hidden_rows.intersects_range(sel_r1, sel_r2) {
+                vec![(sel_r1, sel_r2)]
+            } else {
+                let filter_vis =
+                    crate::visible_row_intervals_in_range(&sh_ref.hidden_rows, sel_r1, sel_r2);
+                if sh_ref.hidden_rows_user.is_empty() {
+                    filter_vis
+                } else {
+                    let mut out = Vec::with_capacity(filter_vis.len());
+                    for (a, b) in filter_vis {
+                        out.extend(crate::visible_row_intervals_in_range(
+                            &sh_ref.hidden_rows_user,
+                            a,
+                            b,
+                        ));
+                    }
+                    out
+                }
+            };
+            let total_vis_rows: u64 = vis_intervals
+                .iter()
+                .map(|&(a, b)| u64::from(b - a + 1))
+                .sum();
+            if total_vis_rows == 0 {
+                self.status = "所选区域内没有可粘贴的可见单元格".into();
+                return;
+            }
+            if (total_vis_rows > u64::from(base_rows) || sel_w > base_cols)
+                && total_vis_rows % u64::from(base_rows) == 0
+                && total_vis_rows * u64::from(sel_w) > 200_000
+            {
+                self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
+                return;
+            }
+        }
         let sel_has_filter_hidden = !sh_ref.hidden_rows.is_empty()
             && sel_h <= 200_000
             && (sel_r1..=sel_r2).any(|rr| sh_ref.hidden_rows.contains(&rr));
@@ -1141,7 +1186,20 @@ impl SheetApp {
         } else {
             None
         };
+        if vis_sel_rows.as_ref().is_some_and(|v| v.is_empty()) {
+            self.status = "所选区域内没有可粘贴的可见单元格".into();
+            return;
+        }
         let eff_h = vis_sel_rows.as_ref().map_or(sel_h, |v| v.len() as u32);
+        if eff_h > 0
+            && (eff_h > base_rows || sel_w > base_cols)
+            && eff_h % base_rows == 0
+            && sel_w % base_cols == 0
+            && u64::from(eff_h) * u64::from(sel_w) > 200_000
+        {
+            self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
+            return;
+        }
         let (r0, c0, tile_r, tile_c, pre_dst_rows) = if eff_h > 0
             && (eff_h > base_rows || sel_w > base_cols)
             && eff_h % base_rows == 0
@@ -1223,7 +1281,7 @@ impl SheetApp {
             && self.clip_cf.touches(&self.wb.sheet(si).cf,c0,tile,size,|i|dst_rows.at(i),false,None);
         let carry_dv = use_internal && self.clip_metadata_captured && matches!(mode, PasteMode::NoBorders | PasteMode::ColWidths)
             && self.clip_dv.touches(self.wb.sheet(si), c0, tile, size, |i| dst_rows.at(i), false, None);
-        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations(carry_dv) { return; }
+        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations_for_paste(carry_dv) { return; }
         let mut last_rules = self.last_paste_rules(coords.is_some(),tile);
         let mut last_dv = self.last_paste_validations(use_internal, tile);
         let declarations = crate::clipboard::PasteDeclarations::new(self, coords.is_some(), tile);
@@ -1638,6 +1696,7 @@ impl SheetApp {
             let before_sheet = self.wb.sheet(si).clone();
             let mut formulas = sheetcore::refs::FillFormulas::default();
             let mut changed = 0usize;
+            let mut style_changed = false;
             let mut sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
             let mut has_formula = false;
             {
@@ -1695,6 +1754,9 @@ impl SheetApp {
                                     sh.remove(r, c);
                                     changed += 1;
                                 }
+                                if !style_changed && sh.style_of(r, c) != sid {
+                                    style_changed = true;
+                                }
                             }
                             sh.set_style_rect(vr1, c, vr2, c, sid);
                         }
@@ -1705,23 +1767,25 @@ impl SheetApp {
                 }
             }
             let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
-            if !sample.is_empty() {
-                self.record_revision_sample("向上填充", &sample, changed.max(1));
+            if changed > 0 || style_changed || dv_changed {
+                if !sample.is_empty() {
+                    self.record_revision_sample("向上填充", &sample, changed.max(1));
+                }
+                self.wb.calc_manual |= self.manual_calc;
+                let recalc = if has_formula || !self.deps.is_empty() {
+                    sheetcore::tx::RecalcScope::Full
+                } else {
+                    sheetcore::tx::RecalcScope::None
+                };
+                self.commit_cow_batch_tx(
+                    "向上填充",
+                    si,
+                    &before_sheet,
+                    (si, self.sel.0, self.sel.1),
+                    recalc,
+                    dv_changed || style_changed,
+                );
             }
-            self.wb.calc_manual |= self.manual_calc;
-            let recalc = if has_formula || !self.deps.is_empty() {
-                sheetcore::tx::RecalcScope::Full
-            } else {
-                sheetcore::tx::RecalcScope::None
-            };
-            self.commit_cow_batch_tx(
-                "向上填充",
-                si,
-                &before_sheet,
-                (si, self.sel.0, self.sel.1),
-                recalc,
-                dv_changed,
-            );
             self.set_repeat_action(crate::RepeatAction::FillUp);
             std::thread::spawn(move || drop(before_sheet));
             self.status = format!("已用底行向上填充 {}-{} 行", r1 + 1, r2 + 1);
@@ -1874,6 +1938,7 @@ impl SheetApp {
             let before_sheet = self.wb.sheet(si).clone();
             let mut formulas = sheetcore::refs::FillFormulas::default();
             let mut changed = 0usize;
+            let mut style_changed = false;
             let mut sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
             let mut has_formula = false;
             {
@@ -1928,6 +1993,9 @@ impl SheetApp {
                                     sh.remove(r, c);
                                     changed += 1;
                                 }
+                                if !style_changed && sh.style_of(r, c) != sid {
+                                    style_changed = true;
+                                }
                             }
                         }
                         sh.set_style_rect(r, c1, r, c2 - 1, sid);
@@ -1938,23 +2006,25 @@ impl SheetApp {
                 }
             }
             let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
-            if !sample.is_empty() {
-                self.record_revision_sample("向左填充", &sample, changed.max(1));
+            if changed > 0 || style_changed || dv_changed {
+                if !sample.is_empty() {
+                    self.record_revision_sample("向左填充", &sample, changed.max(1));
+                }
+                self.wb.calc_manual |= self.manual_calc;
+                let recalc = if has_formula || !self.deps.is_empty() {
+                    sheetcore::tx::RecalcScope::Full
+                } else {
+                    sheetcore::tx::RecalcScope::None
+                };
+                self.commit_cow_batch_tx(
+                    "向左填充",
+                    si,
+                    &before_sheet,
+                    (si, self.sel.0, self.sel.1),
+                    recalc,
+                    dv_changed || style_changed,
+                );
             }
-            self.wb.calc_manual |= self.manual_calc;
-            let recalc = if has_formula || !self.deps.is_empty() {
-                sheetcore::tx::RecalcScope::Full
-            } else {
-                sheetcore::tx::RecalcScope::None
-            };
-            self.commit_cow_batch_tx(
-                "向左填充",
-                si,
-                &before_sheet,
-                (si, self.sel.0, self.sel.1),
-                recalc,
-                dv_changed,
-            );
             self.set_repeat_action(crate::RepeatAction::FillLeft);
             std::thread::spawn(move || drop(before_sheet));
             self.status = format!("已用最右列向左填充至 {} 列", col_label(c1));
@@ -4830,9 +4900,15 @@ impl SheetApp {
 
     pub(crate) fn clear_dv_in_sel(&mut self) {
         let rects = self.sel_rects();
+        if !self.can_paste_validations(true) {
+            return;
+        }
+        let _prev_status = std::mem::take(&mut self.status);
         if self.clear_validation_rects(&rects) {
-            self.status = "已清除所选范围的数据验证".into();
-        } else {
+            if self.status.is_empty() {
+                self.status = "已清除所选范围的数据验证".into();
+            }
+        } else if self.status.is_empty() {
             self.status = "所选范围没有数据验证".into();
         }
     }

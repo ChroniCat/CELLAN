@@ -281,23 +281,72 @@ impl PasteSheet {
     pub fn changed_validation_ranges(&self) -> Vec<Rect> {
         let mut ranges = Vec::new();
         if let Some((before, after)) = &self.validations {
-            if before.len() + after.len() <= 256 {
-                for rule in before.iter().filter(|r| !after.contains(r)) {
-                    ranges.extend(rule.ranges.iter().copied());
-                }
-                for rule in after.iter().filter(|r| !before.contains(r)) {
+            let pre = before
+                .iter()
+                .zip(after)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let b_rem = &before[pre..];
+            let a_rem = &after[pre..];
+            let suf = b_rem
+                .iter()
+                .rev()
+                .zip(a_rem.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let b_mid = &b_rem[..b_rem.len() - suf];
+            let a_mid = &a_rem[..a_rem.len() - suf];
+            if b_mid.is_empty() || a_mid.is_empty() {
+                for rule in b_mid.iter().chain(a_mid) {
                     ranges.extend(rule.ranges.iter().copied());
                 }
             } else {
-                for i in 0..before.len().max(after.len()) {
-                    let a = before.get(i);
-                    let b = after.get(i);
-                    if a != b {
-                        ranges.extend(
-                            a.into_iter()
-                                .chain(b)
-                                .flat_map(|v| v.ranges.iter().copied()),
-                        );
+                // Multiset-match identical rules across the middle slices in O(N) while
+                // flagging any matched pairs whose relative order inverted (e.g. [R1, R2] -> [R2, R1]).
+                // This avoids false lock conflicts on simultaneous head-delete + tail-append
+                // while still catching duplicates, removals, additions, edits, and order swaps.
+                let mut after_positions: std::collections::HashMap<
+                    &crate::dv::DataValidation,
+                    std::collections::VecDeque<usize>,
+                > = std::collections::HashMap::with_capacity(a_mid.len());
+                for (j, rule) in a_mid.iter().enumerate() {
+                    after_positions.entry(rule).or_default().push_back(j);
+                }
+                let mut matched_after = vec![false; a_mid.len()];
+                let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(b_mid.len().min(a_mid.len()));
+                for (i, rule) in b_mid.iter().enumerate() {
+                    if let Some(j) = after_positions.get_mut(rule).and_then(|q| q.pop_front()) {
+                        matched_after[j] = true;
+                        pairs.push((i, j));
+                    } else {
+                        ranges.extend(rule.ranges.iter().copied());
+                    }
+                }
+                for (j, rule) in a_mid.iter().enumerate() {
+                    if !matched_after[j] {
+                        ranges.extend(rule.ranges.iter().copied());
+                    }
+                }
+                // Any paired rule with a larger matched `j` before it or a smaller matched `j`
+                // after it participated in a relative order inversion and must be reported.
+                let mut inverted = vec![false; pairs.len()];
+                let mut max_j: Option<usize> = None;
+                for (k, &(_, j)) in pairs.iter().enumerate() {
+                    if max_j.is_some_and(|m| j < m) {
+                        inverted[k] = true;
+                    }
+                    max_j = Some(max_j.map_or(j, |m| m.max(j)));
+                }
+                let mut min_j: Option<usize> = None;
+                for (k, &(_, j)) in pairs.iter().enumerate().rev() {
+                    if min_j.is_some_and(|m| j > m) {
+                        inverted[k] = true;
+                    }
+                    min_j = Some(min_j.map_or(j, |m| m.min(j)));
+                }
+                for (k, &(i, _)) in pairs.iter().enumerate() {
+                    if inverted[k] {
+                        ranges.extend(b_mid[i].ranges.iter().copied());
                     }
                 }
             }
@@ -1188,4 +1237,86 @@ fn validations_patch_round_trips_validates_and_reverts() {
     assert_eq!(replica.sheet(0).dv, [base_rule.clone()]);
     assert!(patch.apply(&mut replica, true));
     assert_eq!(replica.sheet(0).dv, [base_rule, pasted_rule]);
+}
+
+#[test]
+fn changed_validation_ranges_handles_duplicates_swaps_and_large_rule_lists() {
+    use crate::dv::{DataValidation, DvKind};
+    let rule = |r: u32, f1: &str| DataValidation {
+        ranges: vec![(r, 0, r, 0)],
+        kind: DvKind::List,
+        f1: f1.into(),
+        ..Default::default()
+    };
+    let make_sheet = |before: Vec<DataValidation>, after: Vec<DataValidation>| PasteSheet {
+        sheet: 0,
+        name: "Sheet1".into(),
+        table_edit: None,
+        rules: None,
+        validations: Some((before, after)),
+        merges: None,
+        notes: Vec::new(),
+        threads: Vec::new(),
+        rich: Vec::new(),
+        hyperlinks: Vec::new(),
+        widths: Vec::new(),
+    };
+
+    // Duplicates: [R, R] -> [R] must report R's range instead of empty.
+    let dup = rule(5, r#""甲,乙""#);
+    assert_eq!(
+        make_sheet(vec![dup.clone(), dup.clone()], vec![dup.clone()]).changed_validation_ranges(),
+        vec![(5, 0, 5, 0)]
+    );
+
+    // Order swap: [R1, R2] -> [R2, R1] must report both ranges.
+    let r1 = rule(1, r#""甲""#);
+    let r2 = rule(2, r#""乙""#);
+    assert_eq!(
+        make_sheet(vec![r1.clone(), r2.clone()], vec![r2, r1]).changed_validation_ranges(),
+        vec![(1, 0, 1, 0), (2, 0, 2, 0)]
+    );
+
+    // >256 rules: deleting rule 0 shifts all remaining indices; suffix trim must report ONLY rule 0.
+    let base: Vec<DataValidation> = (0..300u32).map(|i| rule(i, r#""A,B""#)).collect();
+    let deleted_first = base[1..].to_vec();
+    assert_eq!(
+        make_sheet(base.clone(), deleted_first).changed_validation_ranges(),
+        vec![(0, 0, 0, 0)]
+    );
+
+    // >256 rules: appending rule 300 reports ONLY rule 300.
+    let mut appended = base.clone();
+    appended.push(rule(300, r#""C,D""#));
+    assert_eq!(
+        make_sheet(base.clone(), appended).changed_validation_ranges(),
+        vec![(300, 0, 300, 0)]
+    );
+
+    // >256 rules: carving rule 0 in-place AND appending rule 300 reports ONLY rule 0 + rule 300.
+    let mut carved_and_appended = base.clone();
+    carved_and_appended[0].ranges = vec![(0, 1, 0, 1)];
+    carved_and_appended.push(rule(300, r#""C,D""#));
+    assert_eq!(
+        make_sheet(base.clone(), carved_and_appended).changed_validation_ranges(),
+        vec![(0, 0, 0, 0), (0, 1, 0, 1), (300, 0, 300, 0)]
+    );
+
+    // >256 rules: simultaneous head-delete (rule 0 removed) + tail-append (rule 300 added)
+    // shifts all 299 untouched middle rules; multiset-matching must report ONLY rule 0 + rule 300.
+    let mut head_del_tail_add = base[1..].to_vec();
+    head_del_tail_add.push(rule(300, r#""C,D""#));
+    assert_eq!(
+        make_sheet(base.clone(), head_del_tail_add).changed_validation_ranges(),
+        vec![(0, 0, 0, 0), (300, 0, 300, 0)]
+    );
+
+    // Simultaneous head-delete + interior swap + tail-append reports head, swapped pair, and tail only.
+    let mut head_del_swap_tail_add = base[1..].to_vec();
+    head_del_swap_tail_add.swap(50, 51); // rules originally at rows 51 and 52
+    head_del_swap_tail_add.push(rule(300, r#""C,D""#));
+    assert_eq!(
+        make_sheet(base, head_del_swap_tail_add).changed_validation_ranges(),
+        vec![(0, 0, 0, 0), (51, 0, 51, 0), (52, 0, 52, 0), (300, 0, 300, 0)]
+    );
 }

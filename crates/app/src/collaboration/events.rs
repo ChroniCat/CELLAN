@@ -491,7 +491,19 @@ impl SheetApp {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
-                            self.wb.sheet_mut(sheet).set_row_style(r, id);
+                            let unchanged_snapshot = snapshot
+                                && ((old_row_sid == 0 && id == 0)
+                                    || (old_row_sid != 0
+                                        && id != 0
+                                        && self.wb.styles.get(old_row_sid)
+                                            == self.wb.styles.get(id)));
+                            if unchanged_snapshot {
+                                if old_row_sid != id {
+                                    self.wb.sheet_mut(sheet).set_row_style_loaded(r, id);
+                                }
+                            } else {
+                                self.wb.sheet_mut(sheet).set_row_style(r, id);
+                            }
                             if prot.is_some() {
                                 intersections.preserve(&mut self.wb, sheet, r, old_row_sid, id);
                             }
@@ -504,9 +516,10 @@ impl SheetApp {
                                 revert_patch.cols.push((c, auth));
                                 continue;
                             }
+                            let old_col_sid =
+                                self.wb.sheets[sheet].col_styles.get(&c).copied().unwrap_or(0);
                             let sanitized_opt = if prot.is_some() {
-                                let cur = self.wb.sheets[sheet].col_styles.get(&c).copied().unwrap_or(0);
-                                let cur_st = self.wb.styles.get(cur).clone();
+                                let cur_st = self.wb.styles.get(old_col_sid).clone();
                                 match st_opt {
                                     Some(mut st) => {
                                         if st.locked != cur_st.locked || st.hidden != cur_st.hidden {
@@ -538,7 +551,19 @@ impl SheetApp {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
-                            self.wb.sheet_mut(sheet).set_col_style(c, id);
+                            let unchanged_snapshot = snapshot
+                                && ((old_col_sid == 0 && id == 0)
+                                    || (old_col_sid != 0
+                                        && id != 0
+                                        && self.wb.styles.get(old_col_sid)
+                                            == self.wb.styles.get(id)));
+                            if unchanged_snapshot {
+                                if old_col_sid != id {
+                                    self.wb.sheet_mut(sheet).set_col_style_loaded(c, id);
+                                }
+                            } else {
+                                self.wb.sheet_mut(sheet).set_col_style(c, id);
+                            }
                             applied += 1;
                         }
                         if let Some(net) = self.net.as_ref().filter(|_| prot.is_some()) {
@@ -875,6 +900,42 @@ impl SheetApp {
                             self.sheet_idx = self.wb.sheets.len() - 1;
                         }
                     }
+                    fn resolve_axis_styles<'a>(
+                        styles: &sheetcore::style::StyleTable,
+                        iter: impl IntoIterator<Item = (&'a u32, &'a u16)>,
+                    ) -> std::collections::BTreeMap<u32, sheetcore::style::CellStyle> {
+                        iter.into_iter()
+                            .filter_map(|(&idx, &sid)| (sid != 0).then(|| (idx, styles.get(sid).clone())))
+                            .collect()
+                    }
+                    let pre_snap_axis_styles: std::collections::HashMap<
+                        String,
+                        (
+                            bool,
+                            bool,
+                            std::collections::BTreeMap<u32, sheetcore::style::CellStyle>,
+                            std::collections::BTreeMap<u32, sheetcore::style::CellStyle>,
+                        ),
+                    > = if !self.snapshot_is_delta && pending_overlay.is_some() {
+                        let styles = &self.wb.styles;
+                        self.wb
+                            .sheets
+                            .iter()
+                            .map(|s| {
+                                (
+                                    s.name.clone(),
+                                    (
+                                        s.col_styles_dirty,
+                                        s.row_styles_dirty,
+                                        resolve_axis_styles(styles, &s.col_styles),
+                                        resolve_axis_styles(styles, &s.row_styles),
+                                    ),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        std::collections::HashMap::new()
+                    };
                     if !self.snapshot_is_delta {
                         if let Some(snap) = self.net.as_ref().and_then(|n| n.take_prepared_snapshot()) {
                             snap.install(&mut self.wb, self.peer.as_mut());
@@ -899,6 +960,27 @@ impl SheetApp {
                         };
                         if applied {
                             overlay_applied = true;
+                            if !pre_snap_axis_styles.is_empty() {
+                                let styles = &self.wb.styles;
+                                for sh in &mut self.wb.sheets {
+                                    if let Some((was_col_dirty, was_row_dirty, old_cols, old_rows)) =
+                                        pre_snap_axis_styles.get(&sh.name)
+                                    {
+                                        if !*was_col_dirty
+                                            && sh.col_styles_dirty
+                                            && resolve_axis_styles(styles, &sh.col_styles) == *old_cols
+                                        {
+                                            sh.col_styles_dirty = false;
+                                        }
+                                        if !*was_row_dirty
+                                            && sh.row_styles_dirty
+                                            && resolve_axis_styles(styles, &sh.row_styles) == *old_rows
+                                        {
+                                            sh.row_styles_dirty = false;
+                                        }
+                                    }
+                                }
+                            }
                             self.manual_calc = self.wb.calc_manual;
                             if overlay.has_pivot_models() {
                                 let d = sheetcore::pivot_sync::pivots_digest(&self.wb);
@@ -915,6 +997,13 @@ impl SheetApp {
                                     self.synced_tables.insert(
                                         (self.doc_uid, sh.identity),
                                         (sh.tables.clone(), sh.filter.clone()),
+                                    );
+                                }
+                                if self.wb.sheets[si].dv_dirty {
+                                    let sh = &self.wb.sheets[si];
+                                    self.synced_validations.insert(
+                                        (self.doc_uid, sh.identity),
+                                        sh.dv.clone(),
                                     );
                                 }
                             }

@@ -456,11 +456,12 @@ impl SheetApp {
 
     /// 浮动「粘贴选项 ▾」即时切换器
     pub(crate) fn draw_paste_options_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
-        let Some((cur_mode, is_open)) = self
+        let sh = self.wb.sheet(self.sheet_idx);
+        let Some((cur_mode, is_open, has_dv)) = self
             .last_paste
             .as_ref()
             .filter(|lp| lp.is_current(self))
-            .map(|lp| (lp.mode, lp.popup_open))
+            .map(|lp| (lp.mode, lp.popup_open, lp.can_paste_validation_only(sh)))
         else {
             return;
         };
@@ -494,7 +495,7 @@ impl SheetApp {
                     pal.text,
                 );
                 ui_kit::caret(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.text_weak);
-                if resp.on_hover_text("切换粘贴方式（保留格式 / 值 / 数字格式 / 公式 / 格式 / 无边框 / 转置）").clicked() {
+                if resp.on_hover_text("切换粘贴方式（保留格式 / 值 / 数字格式 / 公式 / 格式 / 无边框 / 转置 / 仅数据验证）").clicked() {
                     toggle_pop = true;
                 }
             });
@@ -502,7 +503,7 @@ impl SheetApp {
         if is_open {
             let pop_pos = egui::pos2(
                 btn_pos.x.min((screen.right() - 170.0).max(6.0)),
-                (btn_pos.y + 24.0).min((screen.bottom() - 250.0).max(40.0)),
+                (btn_pos.y + 24.0).min((screen.bottom() - 290.0).max(40.0)),
             );
             let ppop_id = egui::Id::new("wps_paste_badge_pop");
             let ppop_enter = ui_kit::anim_enter(ctx, ppop_id);
@@ -523,7 +524,7 @@ impl SheetApp {
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
                             ui.set_width(152.0);
-                            for (lbl, mode) in [
+                            let mut items: Vec<(&str, u8)> = vec![
                                 ("保留源格式", 0u8),
                                 ("仅粘贴数值 (123)", 1),
                                 ("值和数字格式", 5),
@@ -532,7 +533,14 @@ impl SheetApp {
                                 ("仅粘贴格式", 3),
                                 ("无边框粘贴", 7),
                                 ("转置 (行列互换)", 4),
-                            ] {
+                            ];
+                            if cur_mode == 8 {
+                                items.push(("保留源列宽", 8));
+                            }
+                            if has_dv {
+                                items.push(("仅数据验证", 9));
+                            }
+                            for (lbl, mode) in items {
                                 let mark = if cur_mode == mode { format!("√ {lbl}") } else { format!("   {lbl}") };
                                 if ui_kit::popup_item(ui, &mark, true, 148.0).clicked() {
                                     pick_mode = Some(mode);

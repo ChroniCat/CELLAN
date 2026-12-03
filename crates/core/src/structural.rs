@@ -248,6 +248,7 @@ impl Sheet {
                 }
                 self.layout_dirty |= self.rows.shift_axis_bounded(*at, *n, false, crate::sync::MAX_ROWS);
                 self.shift_filter(&shift);
+                self.extend_table_dv_for_row_insert(*at, *n);
                 self.adjust_tables_for_row_insert(*at, *n);
                 self.shift_objects_and_page(&shift);
                 self.shift_axis_metadata(&shift);
@@ -1462,6 +1463,98 @@ impl Sheet {
         self.tables_dirty = true;
     }
 
+    /// When inserting rows immediately at a table's bottom (`r2 + 1`, or `r2` right
+    /// above a totals row), extend any DV rule covering the last data row `(data_end, col)`
+    /// onto the newly inserted table rows `(at..=at + n - 1, col)`.
+    ///
+    /// Runs after `shift_dv` and before `adjust_tables_for_row_insert` so table bounds
+    /// still reflect the pre-insert `data_end` while existing DV rules at `>= at` have
+    /// already shifted below the inserted rows.
+    fn extend_table_dv_for_row_insert(&mut self, at: u32, n: u32) {
+        if n == 0 || self.dv.is_empty() || self.tables.is_empty() {
+            return;
+        }
+        let max_row = crate::sync::MAX_ROWS - 1;
+        let table_spans: Vec<(u32, u32, u32, u32)> = self
+            .tables
+            .iter()
+            .filter_map(|t| {
+                let (r1, c1, r2, c2) = t.range;
+                let data_start = if t.header_row { r1 + 1 } else { r1 };
+                let data_end = if t.totals_row { r2.saturating_sub(1) } else { r2 };
+                let bottom_insert = data_end.checked_add(1)?;
+                if at <= r1 || at != bottom_insert || data_start > data_end {
+                    return None;
+                }
+                let _ = r2.checked_add(n).filter(|&v| v <= max_row)?;
+                Some((data_end, c1, c2, at + n - 1))
+            })
+            .collect();
+        if table_spans.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (source_row, c1, c2, new_r2) in table_spans {
+            let mut col = c1;
+            while col <= c2 {
+                let Some(idx) = self
+                    .dv
+                    .iter()
+                    .position(|d| crate::dv::in_ranges(&d.ranges, source_row, col))
+                else {
+                    col += 1;
+                    continue;
+                };
+                if covers_row_span(&self.dv[idx].ranges, at, new_r2, col) {
+                    col += 1;
+                    continue;
+                }
+                let run_start = col;
+                col += 1;
+                while col <= c2 {
+                    let next_idx = self
+                        .dv
+                        .iter()
+                        .position(|d| crate::dv::in_ranges(&d.ranges, source_row, col));
+                    if next_idx == Some(idx)
+                        && !covers_row_span(&self.dv[idx].ranges, at, new_r2, col)
+                    {
+                        col += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let run_end = col - 1;
+                let rule = &mut self.dv[idx];
+                // Extend in-place any existing rect ending at `source_row` whose columns
+                // stay strictly inside `[run_start, run_end]` so ranges stay compact.
+                for rect in &mut rule.ranges {
+                    if rect.2 == source_row && rect.1 >= run_start && rect.3 <= run_end {
+                        rect.2 = new_r2;
+                        changed = true;
+                    }
+                }
+                // Cover any columns in `run_start..=run_end` still uncovered (e.g. a rule
+                // whose rect extends beyond the table's column range `[c1, c2]`).
+                let mut sub = run_start;
+                while sub <= run_end {
+                    if covers_row_span(&rule.ranges, at, new_r2, sub) {
+                        sub += 1;
+                        continue;
+                    }
+                    let sub_start = sub;
+                    sub += 1;
+                    while sub <= run_end && !covers_row_span(&rule.ranges, at, new_r2, sub) {
+                        sub += 1;
+                    }
+                    rule.ranges.push((at, sub_start, new_r2, sub - 1));
+                    changed = true;
+                }
+            }
+        }
+        self.dv_dirty |= changed;
+    }
+
     fn adjust_tables_for_row_insert(&mut self, at: u32, n: u32) {
         let mut changed = false;
         let max_row = crate::sync::MAX_ROWS - 1;
@@ -1499,6 +1592,7 @@ impl Sheet {
         let fills = self.capture_table_row_fills(at, n, &[]);
         let shift = (Structural::InsertRows { at, n }).reference_shift();
         self.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, move_cells);
+        self.extend_table_dv_for_row_insert(at, n);
         self.adjust_tables_for_row_insert(at, n);
         if move_cells {
             self.apply_table_row_fills(fills);
@@ -2231,6 +2325,30 @@ impl Sheet {
         self.dv_dirty |= !self.dv.is_empty();
         for rule in &mut self.dv { shift_rule_ranges(&mut rule.ranges, shift); }
         self.dv.retain(|rule| !rule.ranges.is_empty());
+    }
+}
+
+fn covers_row_span(ranges: &[(u32, u32, u32, u32)], r1: u32, r2: u32, col: u32) -> bool {
+    if ranges
+        .iter()
+        .any(|&(a, c1, b, c2)| col >= c1 && col <= c2 && a <= r1 && b >= r2)
+    {
+        return true;
+    }
+    let mut cur = r1;
+    loop {
+        let Some(next_end) = ranges
+            .iter()
+            .filter(|&&(a, c1, b, c2)| col >= c1 && col <= c2 && a <= cur && b >= cur)
+            .map(|&(_, _, b, _)| b)
+            .max()
+        else {
+            return false;
+        };
+        if next_end >= r2 {
+            return true;
+        }
+        cur = next_end + 1;
     }
 }
 
@@ -3685,5 +3803,83 @@ mod wave5_structural_tests {
         assert_eq!(s_batch.hidden_rows_user.intervals(), s_seq.hidden_rows_user.intervals());
         assert_eq!(s_batch.notes, s_seq.notes);
         assert_eq!(via_batch.sheets[1].get(0, 0), via_seq.sheets[1].get(0, 0));
+    }
+
+    #[test]
+    fn table_bottom_row_insert_extends_validation_rules_and_marks_dirty() {
+        use crate::dv::{DataValidation, DvKind};
+        use crate::table::Table;
+
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.tables.push(Table {
+            name: "Orders".into(),
+            display: "Orders".into(),
+            range: (1, 1, 4, 3), // B2:D5 (header row 1, data rows 2..=4)
+            header_row: true,
+            totals_row: false,
+            columns: vec!["品名".into(), "类别".into(), "数量".into()],
+            ..Default::default()
+        });
+        // Col C (2): exact table data range (2,2,4,2) -> should extend in-place to (2,2,5,2).
+        // Col D (3) + Col E (4): wider range (2,3,4,4) -> must extend ONLY table col D (5,3,5,3), not col E!
+        sh.dv = vec![
+            DataValidation {
+                ranges: vec![(2, 2, 4, 2)],
+                kind: DvKind::List,
+                f1: r#""普通常规,普通常规1""#.into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(2, 3, 4, 4)],
+                kind: DvKind::Whole,
+                f1: "1".into(),
+                f2: "99".into(),
+                ..Default::default()
+            },
+        ];
+        sh.dv_dirty = false;
+
+        let mut replica = sh.clone();
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 5, n: 1 });
+        replica.apply_structural_structure_only(&Structural::InsertRows { at: 5, n: 1 });
+
+        for s in [wb.sheet(0), &replica] {
+            assert_eq!(s.tables[0].range, (1, 1, 5, 3));
+            assert!(s.dv_dirty);
+            assert_eq!(s.dv[0].ranges, vec![(2, 2, 5, 2)]);
+            assert!(crate::dv::find(&s.dv, 5, 2).is_some(), "C6 should inherit list DV");
+            assert!(crate::dv::find(&s.dv, 5, 3).is_some(), "D6 should inherit whole DV");
+            assert!(crate::dv::find(&s.dv, 5, 4).is_none(), "E6 outside table must NOT get DV");
+            assert!(crate::dv::find(&s.dv, 5, 1).is_none(), "B6 had no DV on B5");
+        }
+
+        // Totals-row table: inserting at `r2` (above totals row) extends DV; inserting at `r2 + 1` (below totals) does not.
+        let mut wb2 = Workbook::new_blank();
+        let sh2 = wb2.sheet_mut(0);
+        sh2.tables.push(Table {
+            name: "WithTotals".into(),
+            display: "WithTotals".into(),
+            range: (0, 0, 4, 1), // header 0, data 1..=3, totals 4
+            header_row: true,
+            totals_row: true,
+            columns: vec!["A".into(), "B".into()],
+            ..Default::default()
+        });
+        sh2.dv.push(DataValidation {
+            ranges: vec![(1, 1, 3, 1)],
+            kind: DvKind::List,
+            f1: r#""是,否""#.into(),
+            ..Default::default()
+        });
+        sh2.dv_dirty = false;
+        apply_structural_wb(&mut wb2, 0, &Structural::InsertRows { at: 4, n: 2 });
+        assert_eq!(wb2.sheet(0).tables[0].range, (0, 0, 6, 1));
+        assert!(wb2.sheet(0).dv_dirty);
+        assert_eq!(wb2.sheet(0).dv[0].ranges, vec![(1, 1, 5, 1)]);
+        // Inserting below totals row (at row 7) must NOT extend table or DV.
+        apply_structural_wb(&mut wb2, 0, &Structural::InsertRows { at: 7, n: 1 });
+        assert_eq!(wb2.sheet(0).tables[0].range, (0, 0, 6, 1));
+        assert_eq!(wb2.sheet(0).dv[0].ranges, vec![(1, 1, 5, 1)]);
     }
 }

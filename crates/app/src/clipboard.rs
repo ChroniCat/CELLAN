@@ -69,6 +69,10 @@ impl CopyOutline {
         outline
     }
 
+    pub(crate) fn set_source(&mut self, doc: u64, sheet: u64) {
+        self.source = Some((doc, sheet));
+    }
+
     pub(crate) fn on_sheet(&self, doc: u64, sheet: u64, legacy_index_matches: bool) -> bool {
         self.source
             .map_or(legacy_index_matches, |source| source == (doc, sheet))
@@ -174,6 +178,15 @@ pub(crate) struct LastPasteState {
 impl LastPasteState {
     pub(crate) fn is_current(&self, app: &SheetApp) -> bool {
         self.target.sheet == app.sheet_idx && self.target.valid(app)
+    }
+
+    pub(crate) fn can_paste_validation_only(&self, sh: &sheetcore::Sheet) -> bool {
+        let Some(dv) = &self.dv else {
+            return false;
+        };
+        let h = self.cells.len() as u32;
+        let w = self.cells.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
+        h > 0 && w > 0 && dv.changes(sh, self.rect.1, (h, w), &self.original_rows, false, true)
     }
 }
 
@@ -314,10 +327,58 @@ impl SheetApp {
         self.clipboard_owner.as_ref().map(|owner| owner.is_current())
     }
 
+    pub(crate) fn is_cross_doc_clip(&self) -> bool {
+        self.clip_outline
+            .source
+            .is_some_and(|(doc, _)| doc != self.doc_uid)
+    }
+
+    pub(super) fn is_cross_doc_eager_clip(&self) -> bool {
+        self.clip.as_ref().is_some_and(|c| c.deferred.is_none()) && self.is_cross_doc_clip()
+    }
+
+    /// Remap a deferred snapshot's raw `u16` style IDs into the active workbook's
+    /// style table when pasting across workbook tabs.
+    pub(crate) fn remap_deferred_matrix_styles(
+        &mut self,
+        matrix: &mut [Vec<(Cell, u16)>],
+        range: &office_clipboard::delayed::Range,
+    ) {
+        let src_styles = &range.book().styles;
+        let mut style_map = vec![u16::MAX; src_styles.len()];
+        for row in matrix.iter_mut() {
+            for (_, sid) in row.iter_mut() {
+                if *sid == 0 {
+                    continue;
+                }
+                let idx = *sid as usize;
+                let mapped = if idx < style_map.len() {
+                    let cached = style_map[idx];
+                    if cached != u16::MAX {
+                        cached
+                    } else {
+                        let id = self
+                            .wb
+                            .styles
+                            .intern_with_quote(src_styles.get(*sid).clone(), src_styles.quote_of(*sid));
+                        style_map[idx] = id;
+                        id
+                    }
+                } else {
+                    self.wb
+                        .styles
+                        .intern_with_quote(src_styles.get(*sid).clone(), src_styles.quote_of(*sid))
+                };
+                *sid = mapped;
+            }
+        }
+    }
+
     pub(super) fn system_paste_text(&self) -> Option<String> {
         let seq_now = current_os_clipboard_seq();
         let unchanged = self.deferred_clip_current() == Some(true)
-            || (self.clip.is_some()
+            || (!self.is_cross_doc_eager_clip()
+                && self.clip.is_some()
                 && self.clip_stamp.is_some()
                 && self.clip_seq.is_some_and(|saved| seq_now == Some(saved)));
         (!unchanged).then(Self::read_clipboard_text).flatten()
@@ -325,6 +386,14 @@ impl SheetApp {
 
     pub(super) fn internal_clip_for(&self, text: Option<&str>, trust_unstamped: bool) -> Option<&Clip> {
         let clip = self.clip.as_ref()?;
+        if clip.deferred.is_none()
+            && self
+                .clip_outline
+                .source
+                .is_some_and(|(doc, _)| doc != self.doc_uid)
+        {
+            return None;
+        }
         if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
             return None;
         }

@@ -536,7 +536,28 @@ impl SheetApp {
         false
     }
 
-    pub(super) fn draw_validation_list(&mut self, ctx: &egui::Context, surface: &GridSurface, active: (f32, f32, f32, f32), dumping: bool, dump: &mut Vec<String>) {
+    pub(super) fn dv_arrow_rect(&self, active: (f32, f32, f32, f32)) -> Option<Rect> {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let dv = sheetcore::dv::find(&sheet.dv, self.sel.0, self.sel.1)?;
+        if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown {
+            let (sx, sy, sw, sh) = active;
+            let bx = sx + sw - 16.0;
+            let by = sy + sh / 2.0;
+            Some(Rect::from_center_size(egui::pos2(bx, by), Vec2::new(14.0, 16.0)))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn draw_validation_list(
+        &mut self,
+        ctx: &egui::Context,
+        surface: &GridSurface,
+        active: (f32, f32, f32, f32),
+        painter_was_active: bool,
+        dumping: bool,
+        dump: &mut Vec<String>,
+    ) {
         let view = surface.view;
         let rows = surface.view.y.axis;
         let resp = surface.response;
@@ -548,7 +569,13 @@ impl SheetApp {
             let sheet = self.wb.sheet(self.sheet_idx);
             sheetcore::dv::find(&sheet.dv, self.sel.0, self.sel.1).cloned()
         };
-        let mut open_list = false;
+        let mut toggle_list = false;
+        let arrow_allowed = !readonly
+            && !self.dialog_modal
+            && !self.palette_open
+            && !self.file_menu_open
+            && !painter_was_active
+            && self.format_painter.is_none();
         if let Some(dv) = &sel_dv {
             if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown {
                 let bx = sx + sw - 16.0;
@@ -565,104 +592,115 @@ impl SheetApp {
                 if dumping {
                     dump.push(format!("dv-arrow ({},{}) at=({:.0},{:.0}) 选项数={}", self.sel.0, self.sel.1, btn.center().x, btn.center().y, sheetcore::dv::list_items_wb(&self.wb, self.sheet_idx, dv, self.sel.0, self.sel.1).map(|v| v.len()).unwrap_or(0)));
                 }
-                if !readonly && !self.dialog_modal && resp.hover_pos().is_some_and(|p| btn.contains(p)) {
+                if arrow_allowed && resp.hover_pos().is_some_and(|p| btn.contains(p)) {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if !readonly && resp.clicked() {
+                if arrow_allowed && (resp.clicked() || resp.double_clicked()) {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         if btn.contains(pos) {
-                            open_list = true;
+                            toggle_list = true;
                         }
                     }
                 }
             }
         }
-        if open_list {
-            self.dv_open_for_selection();
+        let mut open_list = false;
+        if toggle_list {
+            if self.dv_open == Some(self.sel) {
+                self.dv_open = None;
+            } else {
+                self.dv_open_for_selection();
+                open_list = self.dv_open.is_some();
+            }
         }
 
-        // 序列下拉列表
+        // 序列下拉列表（同时支持序列验证和 Alt+↓ 同列快捷下拉）
         if let Some((dr, dc)) = self.dv_open {
-            if let Some(dv) = {
+            let active_dv = {
                 let sheet = self.wb.sheet(self.sheet_idx);
                 sheetcore::dv::find(&sheet.dv, dr, dc).cloned()
-            } {
-                self.refresh_dv_source(dr, dc);
-                let all_count = self.dv_cache.len();
-                if !self.dv_cache.is_empty() {
-                    let pos = egui::pos2(view.x.position(dc), view.y.end_position(dr));
-                    let mut picked: Option<(usize, String)> = None;
-                    let mut close = false;
-                    let selection = if dv.multi_select {
-                        self.wb.sheet(self.sheet_idx).get(dr, dc).map(|c| sheetcore::dv::selected_items(&c.value.display())).unwrap_or_default()
-                    } else { Vec::new() };
-                    let stale = !selection.is_empty() && sheetcore::dv::cached_list_set_wb(&self.wb,self.sheet_idx,&dv,dr,dc)
-                        .is_some_and(|source| !sheetcore::dv::valid_selected_items(&selection,|s|source.contains(s)));
-                    let mut replace_stale = false;
-                    let popup = egui::Area::new(egui::Id::new("dv_list"))
-                        .fixed_pos(pos)
-                        .order(egui::Order::Foreground)
-                        .show(ctx, |ui| {
-                            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(180.0);
-                                let te = ui.add(
-                                    egui::TextEdit::singleline(&mut self.dv_query)
-                                        .hint_text("搜索序列项")
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if te.changed() {
-                                    self.dv_hilite = 0;
-                                }
-                                self.refresh_dv_filter();
-                                let count = self.dv_item_count();
-                                ui.label(format!("{count}/{all_count} 项"));
-                                if stale && count > 0 {
-                                    let index=self.dv_hilite.min(count-1);
-                                    let choice=self.dv_item_at(index).clone();
-                                    if ui.button(format!("用「{choice}」替换失效项")).clicked() {
-                                        picked=Some((index,choice)); replace_stale=true;
-                                    }
-                                }
-                                if count == 0 {
-                                    ui.weak("无匹配项（退格清除搜索）");
-                                    return;
-                                }
-                                // 长序列只画可视行，10 万项也不会卡住。
-                                let row_h = ui.text_style_height(&egui::TextStyle::Body);
-                                ui_kit::style_list_scrollbar(ui);
-                                egui::ScrollArea::vertical()
-                                    .max_height(260.0)
-                                    .auto_shrink([false, true])
-                                    .show_rows(ui, row_h, count, |ui, range| {
-                                        for i in range {
-                                            let it = self.dv_item_at(i);
-                                            let resp = ui.selectable_label(
-                                                i == self.dv_hilite,
-                                                if dv.multi_select { format!("{} {it}", if selection.contains(it) { "☑" } else { "☐" }) } else { it.to_string() },
-                                            );
-                                            if i == self.dv_hilite {
-                                                resp.scroll_to_me(Some(egui::Align::Center));
-                                            }
-                                            if resp.clicked() {
-                                                picked = Some((i, it.clone()));
-                                            }
-                                        }
-                                    });
-                            });
-                        });
-                    if let Some((i, v)) = picked {
-                        self.dv_hilite = i;
-                        if self.dv_apply_choice(dr, dc, &v, replace_stale) {
-                            close = !dv.multi_select;
-                        }
-                    }
-                    if !open_list && popup.response.clicked_elsewhere() {
-                        close = true;
-                    }
-                    if close {
-                        self.dv_open = None;
-                    }
+            };
+            let multi_select = active_dv
+                .as_ref()
+                .is_some_and(|d| d.kind == sheetcore::dv::DvKind::List && d.multi_select);
+            self.refresh_dv_source(dr, dc);
+            let all_count = self.dv_cache.len();
+            if !self.dv_cache.is_empty() {
+                let pos = egui::pos2(view.x.position(dc), view.y.end_position(dr));
+                let mut picked: Option<(usize, String)> = None;
+                let mut close = false;
+                let selection = if multi_select {
+                    self.wb.sheet(self.sheet_idx).get(dr, dc).map(|c| sheetcore::dv::selected_items(&c.value.display())).unwrap_or_default()
+                } else { Vec::new() };
+                let stale = if let Some(dv) = active_dv.as_ref().filter(|_| multi_select) {
+                    !selection.is_empty()
+                        && sheetcore::dv::cached_list_set_wb(&self.wb, self.sheet_idx, dv, dr, dc)
+                            .is_some_and(|source| !sheetcore::dv::valid_selected_items(&selection, |s| source.contains(s)))
                 } else {
+                    false
+                };
+                let mut replace_stale = false;
+                let popup = egui::Area::new(egui::Id::new("dv_list"))
+                    .fixed_pos(pos)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(180.0);
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.dv_query)
+                                    .hint_text("搜索序列项")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if te.changed() {
+                                self.dv_hilite = 0;
+                            }
+                            self.refresh_dv_filter();
+                            let count = self.dv_item_count();
+                            ui.label(format!("{count}/{all_count} 项"));
+                            if stale && count > 0 {
+                                let index=self.dv_hilite.min(count-1);
+                                let choice=self.dv_item_at(index).clone();
+                                if ui.button(format!("用「{choice}」替换失效项")).clicked() {
+                                    picked=Some((index,choice)); replace_stale=true;
+                                }
+                            }
+                            if count == 0 {
+                                ui.weak("无匹配项（退格清除搜索）");
+                                return;
+                            }
+                            // 长序列只画可视行，10 万项也不会卡住。
+                            let row_h = ui.text_style_height(&egui::TextStyle::Body);
+                            ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .auto_shrink([false, true])
+                                .show_rows(ui, row_h, count, |ui, range| {
+                                    for i in range {
+                                        let it = self.dv_item_at(i);
+                                        let resp = ui.selectable_label(
+                                            i == self.dv_hilite,
+                                            if multi_select { format!("{} {it}", if selection.contains(it) { "☑" } else { "☐" }) } else { it.to_string() },
+                                        );
+                                        if i == self.dv_hilite {
+                                            resp.scroll_to_me(Some(egui::Align::Center));
+                                        }
+                                        if resp.clicked() {
+                                            picked = Some((i, it.clone()));
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                if let Some((i, v)) = picked {
+                    self.dv_hilite = i;
+                    if self.dv_apply_choice(dr, dc, &v, replace_stale) {
+                        close = !multi_select;
+                    }
+                }
+                if !open_list && popup.response.clicked_elsewhere() {
+                    close = true;
+                }
+                if close {
                     self.dv_open = None;
                 }
             } else {

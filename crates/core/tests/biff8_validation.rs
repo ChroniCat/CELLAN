@@ -600,3 +600,61 @@ fn excel_structural_save_of_validation_workbook_preserves_real_ole_properties() 
     assert_eq!(reopened.sheets[0].cf.blocks[0].ranges, [(3, 3, 3, 3)]);
     assert_eq!(reopened.sheets[0].dv[0].ranges, [(1, 1, 1, 1)]);
 }
+
+#[test]
+fn whole_column_tail_many_bands_and_single_quoted_list_roundtrip_in_biff8_xls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("extended-dv.xls");
+    let mut book = Workbook::new_blank();
+    let many_bands: Vec<(u32, u32, u32, u32)> = (0..500u32).map(|i| (i * 2, 2, i * 2, 2)).collect();
+    book.sheets[0].dv = vec![
+        DataValidation {
+            ranges: vec![(0, 14, 1_048_575, 14), (11, 0, 11, 16_383)],
+            kind: DvKind::List,
+            f1: r#""普通常规,普通常规1""#.into(),
+            ..Default::default()
+        },
+        DataValidation {
+            ranges: vec![(12, 15, 1_048_575, 15), (0, 0, 1_048_575, 16_383)],
+            kind: DvKind::List,
+            f1: r#""普通常规""#.into(),
+            ..Default::default()
+        },
+        DataValidation {
+            ranges: vec![(1, 1, 5, 1)],
+            kind: DvKind::List,
+            f1: "普通常规(A),普通常规(B)".into(),
+            ..Default::default()
+        },
+        DataValidation {
+            ranges: many_bands.clone(),
+            kind: DvKind::Custom,
+            f1: "MOD(B1,2)=0".into(),
+            ..Default::default()
+        },
+    ];
+
+    xlsx::save_atomic(&path, &book).unwrap();
+    let bytes = stream(&path);
+    let dval = records(&bytes).find(|r| r.0 == 0x1b2).unwrap().1;
+    let cdv = u32::from_le_bytes(dval[14..18].try_into().unwrap());
+    // 1 + 1 + 1 + 2 (500 ranges split into 432 + 68) = 5 DV records.
+    assert_eq!(cdv, 5);
+    assert_eq!(records(&bytes).filter(|r| r.0 == 0x1be).count(), 5);
+
+    let (reopened, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(!diag.has_fatal(), "{}", diag.summary());
+    let rules = &reopened.sheets[0].dv;
+    assert_eq!(rules.len(), 5);
+    assert_eq!(rules[0].ranges, [(0, 14, 65535, 14), (11, 0, 11, 255)]);
+    assert_eq!(rules[0].f1, r#""普通常规,普通常规1""#);
+    assert_eq!(rules[1].ranges, [(12, 15, 65535, 15), (0, 0, 65535, 255)]);
+    assert_eq!(rules[1].f1, r#""普通常规""#);
+    assert_eq!(rules[2].ranges, [(1, 1, 5, 1)]);
+    assert_eq!(rules[2].f1, r#""普通常规(A),普通常规(B)""#);
+    let mut combined_bands = rules[3].ranges.clone();
+    combined_bands.extend_from_slice(&rules[4].ranges);
+    assert_eq!(combined_bands, many_bands);
+    assert_eq!(rules[3].f1, "MOD(B1,2)=0");
+    assert_eq!(rules[4].f1, "MOD(B865,2)=0");
+}
