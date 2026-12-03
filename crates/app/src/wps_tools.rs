@@ -195,13 +195,7 @@ impl SheetApp {
         let mut applied = false;
         if let Some(f) = sh.filter.as_mut() {
             if c >= f.range.1 && c <= f.range.3 {
-                // TODO(core-merge): switch to `f.clear_col_all(c)` once `codex/swarm-core` merges.
-                f.allows.remove(&c);
-                f.criteria.remove(&c);
-                f.date_groups.remove(&c);
-                f.color_filters.remove(&c);
-                f.top_filters.remove(&c);
-                f.dynamic_filters.remove(&c);
+                f.clear_col_all(c);
                 let mut set = std::collections::HashSet::new();
                 set.insert(val_text.clone());
                 f.allows.insert(c, set);
@@ -294,14 +288,8 @@ impl SheetApp {
         let mut applied = false;
         if let Some(f) = sh.filter.as_mut() {
             if c >= f.range.1 && c <= f.range.3 {
-                // TODO(core-merge): switch to `f.clear_col_all(c); f.set_col_colors(c, vec![cf]);` once `codex/swarm-core` merges.
-                f.allows.remove(&c);
-                f.criteria.remove(&c);
-                f.date_groups.remove(&c);
-                f.color_filters.remove(&c);
-                f.top_filters.remove(&c);
-                f.dynamic_filters.remove(&c);
-                f.color_filters.insert(c, cf);
+                f.clear_col_all(c);
+                f.set_col_colors(c, vec![cf]);
                 sh.filter_dirty = true;
                 applied = true;
             }

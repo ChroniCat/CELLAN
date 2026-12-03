@@ -693,9 +693,8 @@ impl SheetApp {
             .sheet(self.sheet_idx)
             .filter
             .as_ref()
-            .and_then(|f| f.color_filters.get(&col).copied())
-            .into_iter()
-            .collect();
+            .map(|f| f.col_colors(col))
+            .unwrap_or_default();
         let has_color_flt = !cur_colors.is_empty();
         let has_top_flt = self
             .wb
@@ -819,8 +818,7 @@ impl SheetApp {
         let mut open_crit: Option<sheetcore::sort_filter::CmpOp> = None;
         let mut open_top = false;
         let has_dates = st.meta.as_ref().is_some_and(|m| !m.dates.is_empty());
-        // TODO(core-merge): switch to `st.meta.as_ref().is_some_and(|m| m.has_blanks)` once `codex/swarm-core` merges.
-        let date_has_blanks = st.list.items.iter().any(|(v, _)| v.is_empty());
+        let date_has_blanks = st.meta.as_ref().is_some_and(|m| m.has_blanks);
         let has_colors = st.meta.as_ref().is_some_and(|m| {
             m.fill_colors.len() > 1
                 || m.font_colors.len() > 1
@@ -989,6 +987,7 @@ impl SheetApp {
                                             (None, true) => "取消无填充筛选（支持多选）".into(),
                                             (None, false) => "按无填充筛选（可叠加多选）".into(),
                                         };
+                                        ui_kit::a11y_name(&sw_resp, &tip, true, Some(active));
                                         if sw_resp.on_hover_text(tip).clicked() {
                                             color_req = Some(toggle_color(cf));
                                         }
@@ -1047,6 +1046,7 @@ impl SheetApp {
                                             } else {
                                                 format!("按字体色 #{:02X}{:02X}{:02X} 筛选（可叠加多选）", fc[0], fc[1], fc[2])
                                             };
+                                            ui_kit::a11y_name(&sw_resp, &tip, true, Some(active));
                                             if sw_resp.on_hover_text(tip).clicked() {
                                                 color_req = Some(toggle_color(cf));
                                             }
@@ -1861,13 +1861,7 @@ impl SheetApp {
             {
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 if let Some(f) = sh.filter.as_mut() {
-                    // TODO(core-merge): switch to `f.clear_col_all(col)` once `codex/swarm-core` merges.
-                    f.allows.remove(&col);
-                    f.criteria.remove(&col);
-                    f.date_groups.remove(&col);
-                    f.color_filters.remove(&col);
-                    f.top_filters.remove(&col);
-                    f.dynamic_filters.remove(&col);
+                    f.clear_col_all(col);
                 }
             }
             self.recalc_filter_hidden();
@@ -1924,12 +1918,7 @@ impl SheetApp {
             {
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 if let Some(f) = sh.filter.as_mut() {
-                    // TODO(core-merge): switch to `f.set_col_colors(col, next_colors)` once `codex/swarm-core` merges.
-                    if let Some(&first) = next_colors.first() {
-                        f.color_filters.insert(col, first);
-                    } else {
-                        f.color_filters.remove(&col);
-                    }
+                    f.set_col_colors(col, next_colors);
                 }
             }
             self.recalc_filter_hidden();

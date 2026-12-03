@@ -1856,7 +1856,13 @@ mod tests {
             f.top_filters.insert(0, sheetcore::sort_filter::TopFilter { top: true, percent: false, count: 1 });
             f.dynamic_filters.insert(0, sheetcore::sort_filter::DynamicFilter::AboveAverage);
             f.date_groups.insert(0, vec![sheetcore::sort_filter::DateGroupItem { year: 2026, month: None, day: None }]);
-            f.color_filters.insert(0, sheetcore::sort_filter::ColorFilter::Fill(Some([255, 242, 204])));
+            f.set_col_colors(
+                0,
+                vec![
+                    sheetcore::sort_filter::ColorFilter::Fill(Some([255, 242, 204])),
+                    sheetcore::sort_filter::ColorFilter::Fill(Some([217, 225, 242])),
+                ],
+            );
             sh.filter = Some(f);
         }
         app.recalc_filter_hidden();
@@ -1871,6 +1877,7 @@ mod tests {
             assert!(f.dynamic_filters.is_empty());
             assert!(f.date_groups.is_empty());
             assert!(f.color_filters.is_empty());
+            assert!(f.multi_color_filters.is_empty());
             assert!(!sh.hidden_rows.contains(&1));
             assert!(sh.hidden_rows.contains(&2));
             assert!(!sh.hidden_rows.contains(&3));
@@ -2001,6 +2008,210 @@ mod tests {
             assert!(app.wb.sheet(0).hidden_rows.contains(&1));
             assert!(!app.wb.sheet(0).hidden_rows.contains(&2));
             assert!(!app.wb.sheet(0).hidden_rows.contains(&3));
+        }
+    }
+
+    #[test]
+    fn filter_multi_color_popup_toggle_or_semantics_and_clear() {
+        let _env = crate::test_env::TestEnv::new("filter_multi_color_popup");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let y_rgb = [255, 242, 204];
+        let b_rgb = [217, 225, 242];
+        let g_rgb = [226, 239, 218];
+        let r_font = [192, 0, 0];
+        let y_sid = app.wb.styles.intern(sheetcore::style::CellStyle { fill: Some(y_rgb), ..Default::default() });
+        let b_sid = app.wb.styles.intern(sheetcore::style::CellStyle { fill: Some(b_rgb), ..Default::default() });
+        let g_sid = app.wb.styles.intern(sheetcore::style::CellStyle { fill: Some(g_rgb), ..Default::default() });
+        let r_sid = app.wb.styles.intern(sheetcore::style::CellStyle { color: r_font, ..Default::default() });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("结转".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("7月".into()), formula: None });
+            sh.set_style(1, 0, y_sid);
+            sh.set(2, 0, Cell { value: Value::Text("8月".into()), formula: None });
+            sh.set_style(2, 0, b_sid);
+            sh.set(3, 0, Cell { value: Value::Text("9月".into()), formula: None });
+            sh.set_style(3, 0, g_sid);
+            sh.set(4, 0, Cell { value: Value::Text("预警".into()), formula: None });
+            sh.set_style(4, 0, r_sid);
+            sh.filter = Some(Filter::new(0, 0, 4, 0));
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            )
+        };
+        let a11y_contains = |out: &egui::FullOutput, needle: &str| -> Option<egui::Pos2> {
+            let upd = out.platform_output.accesskit_update.as_ref()?;
+            upd.nodes
+                .iter()
+                .filter(|(_, n)| n.label().is_some_and(|l| l.contains(needle)))
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                .next()
+        };
+        let click = |app: &mut SheetApp, pos: egui::Pos2| {
+            let _ = run(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            let _ = run(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        };
+
+        let mut pop = FilterPopup::open_with_styles(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
+        ).unwrap();
+        pop.color_open = true;
+        app.filter_popup = Some(pop);
+
+        // 1. Single-click yellow swatch applies immediately AND keeps popup open
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let y_pos = a11y_contains(&out, "#FFF2CC").expect("yellow swatch should exist");
+        click(&mut app, y_pos);
+        assert!(app.filter_popup.is_some(), "popup stays open for multi-color selection");
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&3));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&4));
+
+        // 2. Click blue swatch -> OR filter (yellow + blue both visible!)
+        let out = run(&mut app, vec![]);
+        let b_pos = a11y_contains(&out, "#D9E1F2").expect("blue swatch should exist");
+        click(&mut app, b_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter.as_ref().unwrap().col_colors(0).len(), 2);
+            assert!(!sh.hidden_rows.contains(&1), "yellow row must stay visible");
+            assert!(!sh.hidden_rows.contains(&2), "blue row must stay visible");
+            assert!(sh.hidden_rows.contains(&3), "green row must be hidden");
+            assert!(sh.hidden_rows.contains(&4), "red-font row must be hidden");
+        }
+
+        // 3. Click red font swatch -> OR filter across fill + font colors!
+        let out = run(&mut app, vec![]);
+        let r_pos = a11y_contains(&out, "#C00000").expect("red font swatch should exist");
+        click(&mut app, r_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter.as_ref().unwrap().col_colors(0).len(), 3);
+            assert!(!sh.hidden_rows.contains(&1));
+            assert!(!sh.hidden_rows.contains(&2));
+            assert!(sh.hidden_rows.contains(&3));
+            assert!(!sh.hidden_rows.contains(&4), "red-font row must now be visible");
+        }
+
+        // 4. Clicking yellow swatch again toggles it OFF
+        let out = run(&mut app, vec![]);
+        let y_pos = a11y_contains(&out, "#FFF2CC").expect("yellow swatch should still exist");
+        click(&mut app, y_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter.as_ref().unwrap().col_colors(0).len(), 2);
+            assert!(sh.hidden_rows.contains(&1), "yellow row should be hidden after toggling off");
+            assert!(!sh.hidden_rows.contains(&2));
+            assert!(!sh.hidden_rows.contains(&4));
+        }
+
+        // 5. Clicking "清除" clears all color filters
+        let out = run(&mut app, vec![]);
+        let clr_pos = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|upd| {
+                upd.nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("清除"))
+                    .and_then(|(_, n)| n.bounds())
+                    .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+            })
+            .expect("清除 button should exist");
+        click(&mut app, clr_pos);
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.filter.as_ref().unwrap().col_colors(0).is_empty());
+            assert!(sh.hidden_rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn filter_vertical_data_merge_popup_choices_and_filter_apply() {
+        let _env = crate::test_env::TestEnv::new("filter_vertical_merge_app");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("客户".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            // Customer A merged vertically across rows 1..=3
+            sh.set(1, 0, Cell { value: Value::Text("客户甲".into()), formula: None });
+            sh.merge_range(1, 0, 3, 0);
+            sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(3, 1, Cell { value: Value::Number(30.0), formula: None });
+            // Customer B merged vertically across rows 4..=5
+            sh.set(4, 0, Cell { value: Value::Text("客户乙".into()), formula: None });
+            sh.merge_range(4, 0, 5, 0);
+            sh.set(4, 1, Cell { value: Value::Number(40.0), formula: None });
+            sh.set(5, 1, Cell { value: Value::Number(50.0), formula: None });
+            sh.filter = Some(Filter::new(0, 0, 5, 1));
+        }
+
+        // 1. Popup cascading choices resolve vertical merges without bogus blanks
+        let pop = FilterPopup::open_with_styles(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
+        ).unwrap();
+        let keys: HashSet<&str> = pop.list.items.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(keys, HashSet::from(["客户甲", "客户乙"]));
+
+        // 2. Filtering to "客户甲" via search + Enter keeps ALL 3 merged detail rows (1, 2, 3)!
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| app.filter_dialog(ctx),
+            );
+        };
+        app.filter_popup = Some(pop);
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![egui::Event::Text("客户甲".into())]);
+        run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        {
+            let sh = app.wb.sheet(0);
+            assert!(!sh.hidden_rows.contains(&1));
+            assert!(!sh.hidden_rows.contains(&2), "merged slave row 2 must stay visible");
+            assert!(!sh.hidden_rows.contains(&3), "merged slave row 3 must stay visible");
+            assert!(sh.hidden_rows.contains(&4));
+            assert!(sh.hidden_rows.contains(&5));
+        }
+
+        // 3. Right-click filter_by_cell_value on a merged slave cell (row 5, col 0 -> anchor "客户乙")
+        app.sel = (5, 0);
+        app.sel_end = (5, 0);
+        app.filter_by_cell_value();
+        {
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1));
+            assert!(sh.hidden_rows.contains(&2));
+            assert!(sh.hidden_rows.contains(&3));
+            assert!(!sh.hidden_rows.contains(&4));
+            assert!(!sh.hidden_rows.contains(&5));
         }
     }
 }
