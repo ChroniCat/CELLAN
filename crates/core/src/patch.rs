@@ -1006,11 +1006,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
         let f1 = match d.kind {
             DvKind::List => {
                 let t = d.f1.trim();
-                let is_formula_or_ref = t.starts_with('"')
-                    || t.starts_with('=')
-                    || t.contains('!')
-                    || t.contains(':');
-                if !is_formula_or_ref && (t.contains(',') || t.contains('，')) {
+                if !t.starts_with(['"', '=']) && crate::dv::inline_list_literal(t).is_some() {
                     format!("\"{}\"", t.replace('，', ","))
                 } else {
                     d.f1.clone()

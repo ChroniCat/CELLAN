@@ -762,6 +762,14 @@ pub struct PortableChartLinkPatch {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chart_part: String,
     pub chart_index: usize,
+    /// Before a chart has a package part, the previous link survives reordering
+    /// and identifies the report even when a move or rename changes its link.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub previous_pivot_source: String,
+    /// A digest also distinguishes an explicitly empty pre-delete link from a
+    /// legacy update that carries no previous state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_chart_digest: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_range: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -771,9 +779,52 @@ pub struct PortableChartLinkPatch {
 }
 
 impl PortableChartLinkPatch {
+    fn chart_digest(kind: ChartKind, anchor: Rect, range: &str, series: &[Series]) -> Option<[u8; 32]> {
+        let series: Vec<_> = series.iter().map(PortableChartSeries::from_series).collect();
+        let bytes = serde_json::to_vec(&(kind, anchor, range, series)).ok()?;
+        Some(Sha256::digest(bytes).into())
+    }
+
+    fn target_index(&self, sh: &Sheet, links: &[Self]) -> Option<usize> {
+        if !self.chart_part.is_empty() {
+            return sh.charts.iter().position(|c| c.part == self.chart_part);
+        }
+        // Indices are local to the sending peer: deletion can put an unrelated
+        // chart in the same slot. Older patches carry only the new pivot link.
+        let link = if self.previous_pivot_source.is_empty() && self.previous_chart_digest.is_none() {
+            &self.pivot_source
+        } else {
+            &self.previous_pivot_source
+        };
+        let mut candidates = sh.charts.iter().enumerate()
+            .filter(|(_, c)| c.pivot_source.eq_ignore_ascii_case(link));
+        let (first, _) = candidates.next()?;
+        if !link.is_empty() && candidates.next().is_none()
+            && !links.iter().any(|other| {
+                !std::ptr::eq(self, other) && other.sheet == self.sheet
+                    && other.previous_pivot_source.eq_ignore_ascii_case(link)
+            })
+        {
+            // A local drag can change the anchor of an otherwise unique linked chart.
+            return Some(first);
+        }
+
+        // Deleting a pivot clears the link but leaves the chart in place. Undo can
+        // restore it only when exactly one chart matches the unlinked preimage.
+        // The same check distinguishes multiple unsaved charts of one report.
+        let expected = self.previous_chart_digest?;
+        let mut matches = sh.charts.iter().enumerate().filter(|(_, c)| {
+            c.pivot_source.eq_ignore_ascii_case(link)
+                && Self::chart_digest(c.kind, c.anchor, &c.source_range, &c.series) == Some(expected)
+        });
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+
     pub fn valid(&self) -> bool {
         self.sheet < MAX_SHEET_INDEX
             && self.chart_part.len() <= MAX_SHORT_TEXT
+            && self.previous_pivot_source.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.source_range.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.pivot_source.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.series.len() <= 256
@@ -788,6 +839,9 @@ pub struct PortablePivotRelocation {
     pub names: Vec<(String, Option<usize>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chart_formulas: Vec<(usize, String, usize, ChartFormula, String)>,
+    /// Expected values for part-less charts, aligned with chart_formulas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_chart_formulas: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<(usize, u32, u32, Option<Note>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -832,6 +886,9 @@ impl PortablePivotRelocation {
                     && part.len() <= MAX_SHORT_TEXT
                     && formula.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             })
+            && (self.previous_chart_formulas.is_empty()
+                || self.previous_chart_formulas.len() == self.chart_formulas.len())
+            && self.previous_chart_formulas.iter().all(|s| s.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
             && self.notes.iter().all(|(si, r, c, note)| {
                 *si < MAX_SHEET_INDEX
                     && valid_point(*r, *c)
@@ -1398,10 +1455,18 @@ impl PivotSyncPatch {
                     .find(|(_, c)| c.uid.raw() == ch.chart_id)
             {
                 let (range, series, link) = if forward { &ch.after } else { &ch.before };
+                let previous = if forward { &ch.before } else { &ch.after };
+                let previous_chart_digest = if chart.part.is_empty() {
+                    PortableChartLinkPatch::chart_digest(chart.kind, chart.anchor, &previous.0, &previous.1)
+                } else {
+                    None
+                };
                 linked_charts.push(PortableChartLinkPatch {
                     sheet: si,
                     chart_part: chart.part.clone(),
                     chart_index: ci,
+                    previous_pivot_source: previous.2.clone(),
+                    previous_chart_digest,
                     source_range: range.clone(),
                     pivot_source: link.clone(),
                     series: series.iter().map(PortableChartSeries::from_series).collect(),
@@ -1430,6 +1495,12 @@ impl PivotSyncPatch {
                     let target = if forward { after } else { before };
                     rel.chart_formulas
                         .push((si, chart.part.clone(), ci, *field, target.clone()));
+                    let previous = if forward { before } else { after };
+                    rel.previous_chart_formulas.push(if chart.part.is_empty() {
+                        previous.clone()
+                    } else {
+                        String::new()
+                    });
                 }
             }
             for &(si, (r, c), ref before, ref after) in &moved.annotations.notes {
@@ -1852,15 +1923,9 @@ impl PivotSyncPatch {
         // 8. Apply linked PivotChart updates.
         for patch in &self.linked_charts {
             if let Some(sh) = wb.sheets.get_mut(patch.sheet) {
-                let target_idx = if !patch.chart_part.is_empty() {
-                    sh.charts
-                        .iter()
-                        .position(|c| c.part == patch.chart_part)
-                        .unwrap_or(patch.chart_index)
-                } else {
-                    patch.chart_index
-                };
-                if let Some(ch) = sh.charts.get_mut(target_idx) {
+                if let Some(target_idx) = patch.target_index(sh, &self.linked_charts)
+                    && let Some(ch) = sh.charts.get_mut(target_idx)
+                {
                     ch.pivot_source.clone_from(&patch.pivot_source);
                     ch.source_range.clone_from(&patch.source_range);
                     ch.series = patch
@@ -1889,17 +1954,17 @@ impl PivotSyncPatch {
                     }
                 }
             }
-            for (si, part, ci, field, formula) in &rel.chart_formulas {
+            for (i, (si, part, ci, field, formula)) in rel.chart_formulas.iter().enumerate() {
                 if let Some(sh) = wb.sheets.get_mut(*si) {
                     let target_idx = if !part.is_empty() {
-                        sh.charts
-                            .iter()
-                            .position(|c| c.part == *part)
-                            .unwrap_or(*ci)
+                        sh.charts.iter().position(|c| c.part == *part)
                     } else {
-                        *ci
+                        rel.previous_chart_formulas.get(i).and_then(|previous| {
+                            let ch = sh.charts.get(*ci)?;
+                            (field.get(ch)? == previous).then_some(*ci)
+                        })
                     };
-                    if let Some(ch) = sh.charts.get_mut(target_idx) {
+                    if let Some(ch) = target_idx.and_then(|idx| sh.charts.get_mut(idx)) {
                         let _ = field.set(ch, formula);
                         sh.charts_dirty = true;
                     }
@@ -2527,6 +2592,110 @@ mod tests {
         assert_eq!(guest.sheets[0].name, "Sales");
         assert_eq!(guest.names[0].1, Some(0));
         assert!(guest.pivots.is_empty());
+    }
+
+    #[test]
+    fn pivot_sync_chart_patches_follow_links_and_never_overwrite_a_replacement_chart() {
+        let mut wb = sample_source_workbook();
+        let plain = Chart {
+            title: "Ordinary".into(),
+            part: "xl/charts/chart2.xml".into(),
+            source_range: "Sales!$C$1:$C$4".into(),
+            ..Chart::default()
+        };
+        let old_link = "[Book]Sales!OldReport";
+        let new_link = "[Book]Sales!NewReport";
+        let mut patch = PivotSyncPatch {
+            linked_charts: vec![PortableChartLinkPatch {
+                sheet: 0,
+                chart_part: "xl/charts/chart1.xml".into(),
+                chart_index: 0,
+                previous_pivot_source: old_link.into(),
+                previous_chart_digest: None,
+                pivot_source: new_link.into(),
+                source_range: "Sales!$H$1:$I$4".into(),
+                series: Vec::new(),
+            }],
+            relocation: Some(PortablePivotRelocation {
+                chart_formulas: vec![
+                    (0, "xl/charts/chart1.xml".into(), 0, ChartFormula::Source, "Sales!$E$1:$E$4".into()),
+                    (0, String::new(), 0, ChartFormula::Source, "Sales!$F$1:$F$4".into()),
+                ],
+                previous_chart_formulas: vec![String::new(), "Sales!$A$1:$A$4".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        wb.sheets[0].charts.push(plain.clone());
+        patch.apply_to_workbook(&mut wb).unwrap();
+        assert_eq!(wb.sheets[0].charts[0], plain, "deleted part must not fall back to its old index");
+
+        patch.linked_charts[0].chart_part.clear();
+        patch.apply_to_workbook(&mut wb).unwrap();
+        assert_eq!(wb.sheets[0].charts[0], plain, "unlinked chart occupies the old slot");
+        wb.sheets[0].charts.push(Chart {
+            pivot_source: old_link.into(),
+            ..Chart::default()
+        });
+        patch.apply_to_workbook(&mut wb).unwrap();
+        assert_eq!(wb.sheets[0].charts[0], plain);
+        assert_eq!(wb.sheets[0].charts[1].pivot_source, new_link);
+        assert_eq!(wb.sheets[0].charts[1].source_range, "Sales!$H$1:$I$4");
+    }
+
+    #[test]
+    fn pivot_sync_unsaved_twin_charts_relink_on_undo_without_touching_plain_chart() {
+        let mut host = sample_source_workbook();
+        let mut guest = sample_source_workbook();
+        let link = "[Book]Sales!Report";
+        let mut changes = Vec::new();
+        for row in [1, 20] {
+            let chart = Chart {
+                anchor: (row, 5, row + 10, 12),
+                pivot_source: link.into(),
+                source_range: "Sales!$E$1:$F$4".into(),
+                series: vec![Series { vals: vec![1.0, 2.0], ..Default::default() }],
+                ..Chart::default()
+            };
+            changes.push(PivotChartData {
+                sheet_id: host.sheets[0].identity,
+                chart_id: chart.uid.raw(),
+                before: (chart.source_range.clone(), chart.series.clone(), link.into()),
+                after: (chart.source_range.clone(), chart.series.clone(), String::new()),
+            });
+            host.sheets[0].charts.push(chart.clone());
+            guest.sheets[0].charts.insert(0, chart);
+        }
+        let ordinary = Chart {
+            anchor: host.sheets[0].charts[0].anchor,
+            source_range: "Sales!$A$1:$A$4".into(),
+            ..Chart::default()
+        };
+        guest.sheets[0].charts.insert(0, ordinary.clone());
+        let mut edit = PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: vec![],
+            deltas: vec![],
+            col_widths: vec![],
+            linked_charts: changes,
+            pivots_before: vec![],
+            pivots_after: vec![],
+            removed_before: vec![],
+            removed_after: vec![],
+        };
+        for forward in [true, false, true] {
+            edit.apply(&mut host, "删除透视表", (0, 0, 0), forward);
+            let patch = PivotSyncPatch::from_undo_edit("删除透视表", &edit, &host, forward);
+            let wire: PivotSyncPatch = serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+            wire.apply_to_workbook(&mut guest).unwrap();
+            assert_eq!(guest.sheets[0].charts[0], ordinary);
+            for i in [1, 2] {
+                let chart = &guest.sheets[0].charts[i];
+                assert_eq!(chart.pivot_source, if forward { "" } else { link });
+                assert_eq!(chart.anchor, host.sheets[0].charts[2 - i].anchor);
+            }
+        }
     }
 
     #[test]

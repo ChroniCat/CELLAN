@@ -262,6 +262,27 @@ impl TableGrowth {
         if let Some(dv) = &self.dv
             && sh.protection.is_none()
         {
+            // Automatic growth only supplies missing rules. An ordinary paste would
+            // erase independently validated cells across the entire new row.
+            let right = dv.col + dv.width - 1;
+            let mut covered: Vec<_> = sh.dv.iter().flat_map(|rule| &rule.ranges)
+                .filter(|&&(r1, c1, r2, c2)| {
+                    r1 <= dv.row && dv.row <= r2 && c1 <= right && c2 >= dv.col
+                })
+                .map(|&(_, c1, _, c2)| (c1, c2.min(right)))
+                .collect();
+            covered.sort_unstable();
+            let mut mask = Vec::new();
+            let mut left = dv.col;
+            for (start, end) in covered {
+                if left < start {
+                    mask.push((dv.row, left, dv.row, start - 1));
+                }
+                left = left.max(end + 1);
+            }
+            if left <= right {
+                mask.push((dv.row, left, dv.row, right));
+            }
             dv.copied.paste(
                 sh,
                 dv.col,
@@ -269,7 +290,7 @@ impl TableGrowth {
                 (1, dv.width),
                 |_| dv.row,
                 false,
-                None,
+                Some(&mask),
             );
         }
     }

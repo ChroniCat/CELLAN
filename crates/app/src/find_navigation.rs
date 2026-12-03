@@ -1803,6 +1803,76 @@ mod tests {
     }
 
     #[test]
+    fn replace_comment_does_not_change_authors_in_generated_summaries() {
+        use sheetcore::{model::CellRef, notes::{ThreadEntry, ThreadedComment}};
+        let _env = crate::test_env::TestEnv::new("find-comment-author");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let key = CellRef::new(0, 0);
+        let thread = ThreadedComment {
+            r: 0, c: 0, resolved: false,
+            entries: [("甲", "请核对"), ("张三", "收到")].into_iter()
+                .map(|(author, text)| ThreadEntry {
+                    id: sheetcore::notes::new_ooxml_guid(), author: author.into(),
+                    text: text.into(), timestamp: String::new(),
+                })
+                .collect(),
+        };
+        app.wb.sheet_mut(0).notes.insert(key, thread.summary_note());
+        app.wb.sheet_mut(0).threads.insert(key, thread.clone());
+        let opts = app.search_opts();
+        assert!(!app.replace_comment_text_at_opts(0, 0, 0, "张三", "李四", &opts).unwrap());
+        assert!(!app.replace_comment_text_at(0, 0, 0, "张三", "李四", false, false).unwrap());
+        assert_eq!(app.wb.sheet(0).notes[&key], thread.summary_note());
+        assert_eq!(app.wb.sheet(0).threads[&key], thread);
+    }
+
+    #[test]
+    fn replace_all_comments_preflights_the_entire_batch_for_plain_and_wildcard_queries() {
+        use sheetcore::{model::CellRef, notes::Note};
+        let _env = crate::test_env::TestEnv::new("find-replace-comment-limit");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for (r, count) in [(0, 1), (1, 8_000)] {
+            app.wb.sheet_mut(0).notes.insert(
+                CellRef::new(r, 0),
+                Note { r, c: 0, text: "A".repeat(count), author: "张".into() },
+            );
+        }
+        app.find.in_comments = true;
+        app.find.replace = "已完成".into();
+        for (wildcards, needle) in [(false, "A"), (true, "?")] {
+            app.find.use_wildcards = wildcards;
+            app.find.find = needle.into();
+            app.replace_all();
+            assert!(app.status.contains("64 KB"), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).notes[&CellRef::new(0, 0)].text, "A");
+            assert_eq!(app.wb.sheet(0).notes[&CellRef::new(1, 0)].text, "A".repeat(8_000));
+            assert_eq!(app.undo.depth(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn replace_all_comments_keeps_the_original_when_the_broadcast_fails() {
+        use sheetcore::{model::CellRef, notes::Note};
+        let env = crate::test_env::TestEnv::new("find-replace-comment-disconnected");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let key = CellRef::new(0, 0);
+        app.wb.sheet_mut(0).notes.insert(
+            key, Note { r: 0, c: 0, text: "原文".into(), author: "张".into() },
+        );
+        let net = crate::net::host(1, "甲".into(), "批注".into(), 0, "t".into()).unwrap();
+        net.shutdown();
+        app.net = Some(net);
+        app.find.in_comments = true;
+        app.find.find = "原文".into();
+        app.find.replace = "新文".into();
+        assert_eq!(app.replace_all_comments_with_opts(), 0);
+        assert!(app.status.contains("未能同步"), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).notes[&key].text, "原文");
+        assert_eq!(app.undo.depth(), (0, 0));
+    }
+
+    #[test]
     fn replace_wildcards_and_comment_replace_all_support_undo_and_skip_hidden() {
         use sheetcore::model::CellRef;
         use sheetcore::notes::{Note, ThreadEntry, ThreadedComment};

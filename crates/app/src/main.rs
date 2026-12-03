@@ -14413,11 +14413,7 @@ impl SheetApp {
         }
         self.find.record_history();
         if self.find.in_comments {
-            if self.find.use_wildcards {
-                self.replace_all_comments_with_opts();
-            } else {
-                self.replace_all_comments();
-            }
+            self.replace_all_comments_with_opts();
             return;
         }
         // 后台查找完成后在当前文档一次提交，生成单个撤销步骤。
@@ -14470,7 +14466,7 @@ impl SheetApp {
                     note_changed = true;
                 }
             }
-        } else if let Some(ref mut n) = new_note {
+        } else if old_thread.is_none() && let Some(ref mut n) = new_note {
             let next = replace_one(&n.text);
             if next != n.text {
                 n.text = next;
@@ -14586,133 +14582,6 @@ impl SheetApp {
             Vec::new(),
         );
         Ok(true)
-    }
-
-    /// 支持通配符（`SearchOpts`）的批量批注/线程「全部替换」（单步撤销 + 写前检查 + 协作广播）。
-    fn replace_all_comments_with_opts(&mut self) -> usize {
-        let needle = self.find.find.clone();
-        if needle.is_empty() {
-            return 0;
-        }
-        let replace = self.find.replace.clone();
-        let opts = self.search_opts();
-        let hits = self.find_hits();
-        if hits.is_empty() {
-            self.status = format!("未找到包含「{needle}」的批注");
-            return 0;
-        }
-        let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
-            std::collections::BTreeMap::new();
-        for h in hits {
-            by_sheet.entry(h.sheet).or_default().push((h.row, h.col));
-        }
-        let replace_one = |src: &str| sheetcore::search::replace_with_opts(src, &needle, &replace, &opts);
-        let changes_thread = by_sheet.iter().any(|(&si, coords)| {
-            coords.iter().any(|&(r, c)| {
-                self.wb
-                    .sheet(si)
-                    .threads
-                    .get(&sheetcore::model::CellRef::new(r, c))
-                    .is_some_and(|tc| tc.entries.iter().any(|entry| replace_one(&entry.text) != entry.text))
-            })
-        });
-        if !self.thread_change_allowed(changes_thread) {
-            return 0;
-        }
-        let mut total = 0usize;
-        for (si, mut coords) in by_sheet {
-            coords.sort_unstable();
-            coords.dedup();
-            if !self.write_preflight_on(si, &coords, "全部替换批注") {
-                continue;
-            }
-            let mut note_diffs = Vec::new();
-            let mut thread_diffs = Vec::new();
-            {
-                let sh = self.wb.sheet_mut(si);
-                for &(r, c) in &coords {
-                    let key = sheetcore::model::CellRef::new(r, c);
-                    let old_note = sh.notes.get(&key).cloned();
-                    let old_thread = sh.threads.get(&key).cloned();
-                    let mut new_thread = old_thread.clone();
-                    let mut tc_changed = false;
-                    if let Some(ref mut tc) = new_thread {
-                        for e in &mut tc.entries {
-                            let next = replace_one(&e.text);
-                            if next != e.text {
-                                e.text = next;
-                                tc_changed = true;
-                            }
-                        }
-                    }
-                    let mut new_note = old_note.clone();
-                    let mut n_changed = false;
-                    if tc_changed {
-                        if let Some(ref tc) = new_thread {
-                            let updated = sheetcore::notes::Note {
-                                r,
-                                c,
-                                text: tc.summary_text(),
-                                author: tc.root_author().to_string(),
-                            };
-                            if new_note.as_ref() != Some(&updated) {
-                                new_note = Some(updated);
-                                n_changed = true;
-                            }
-                        }
-                    } else if let Some(ref mut n) = new_note {
-                        let next = replace_one(&n.text);
-                        if next != n.text {
-                            n.text = next;
-                            n_changed = true;
-                        }
-                    }
-                    if n_changed || tc_changed {
-                        total += 1;
-                        if n_changed && let Some(ref n) = new_note {
-                            sh.notes.insert(key, n.clone());
-                            note_diffs.push(((r, c), old_note, Some(n.clone())));
-                        }
-                        if tc_changed && let Some(ref tc) = new_thread {
-                            sh.threads.insert(key, tc.clone());
-                            thread_diffs.push(((r, c), old_thread, Some(tc.clone())));
-                        }
-                    }
-                }
-                if !note_diffs.is_empty() {
-                    sh.notes_dirty = true;
-                }
-                if !thread_diffs.is_empty() {
-                    sh.threads_dirty = true;
-                }
-                if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                    sh.bump_display_style_revision();
-                }
-            }
-            if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
-                let focus = (si, coords[0].0, coords[0].1);
-                self.commit_meta_tx(
-                    "全部替换批注",
-                    focus,
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        notes: note_diffs,
-                        threads: thread_diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            }
-        }
-        if total > 0 {
-            self.status = format!("已在 {total} 条批注中完成替换");
-        } else {
-            self.status = format!("未在批注中找到可替换的「{needle}」");
-        }
-        total
     }
 
     // ===== 工作表 =====
@@ -30040,7 +29909,15 @@ fn clear_selection(&mut self) {
             .names
             .iter()
             .any(|(n, _, _)| n.eq_ignore_ascii_case(t));
-        if is_defined_name || self.is_dv_list_ref(t) {
+        // OOXML stores formulas without the editor's leading '='. Commas inside
+        // a function call are arguments, while top-level commas delimit choices.
+        let is_dynamic = t.contains('(')
+            && sheetcore::dv::inline_list_literal(t).is_none()
+            && matches!(
+                sheetcore::formula::parse(t),
+                Ok(sheetcore::formula::Node::Func(..) | sheetcore::formula::Node::DynRange(..))
+            );
+        if is_defined_name || self.is_dv_list_ref(t) || is_dynamic {
             return t.to_string();
         }
         format!("\"{}\"", t.replace('，', ","))
