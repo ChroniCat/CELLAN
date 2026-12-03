@@ -132,6 +132,11 @@ impl SheetApp {
     /// 若当前编辑缓冲或活动单元格已包含公式（如 `=VLOOKUP(A1,B1:D10,2,FALSE)`），自动回填函数名与参数列表，
     /// 并记录被编辑的函数调用字符区间，以便确定后原地替换而不重复拼接。
     pub(crate) fn open_fn_wizard(&mut self) {
+        let orig_doc_uid = if self.editing.is_some() {
+            self.edit_doc_uid.unwrap_or(self.doc_uid)
+        } else {
+            self.doc_uid
+        };
         let orig_sheet = if self.editing.is_some() {
             self.edit_sheet.unwrap_or(self.sheet_idx)
         } else {
@@ -154,7 +159,8 @@ impl SheetApp {
                 None
             } else {
                 sh.formula_of(r, c)
-                    .and_then(parse_outer_formula_call)
+                    .map(|f| sheetcore::xlinks::display_formula(&self.wb, f))
+                    .and_then(|disp| parse_outer_formula_call(&disp))
                     .map(|(n, a)| (None, n, a))
             }
         };
@@ -182,17 +188,24 @@ impl SheetApp {
             scrolled: false,
             editing: self.editing.is_some(),
             cat: String::new(),
+            orig_doc_uid,
             orig_sheet,
             orig_sel,
+            picked_books: self.edit_picked_books.clone(),
             replace_span,
         });
     }
 
     /// 应用函数向导确认结果：编辑已有公式且存在 `replace_span` 时原地替换调用区间（绝不重复拼接），
-    /// 否则在当前光标处插入；跨表拾取中断时自动恢复原始工作表与目标格。
+    /// 否则在当前光标处插入；跨工作簿/跨表拾取中断时自动恢复原始文档、工作表与目标格。
     pub(crate) fn apply_fn_wizard(&mut self, w: &FnWizard) {
         self.wiz_pick = None;
         self.wiz_pick_armed = false;
+        if self.doc_uid != w.orig_doc_uid
+            && let Some(ti) = self.find_tab_by_uid(w.orig_doc_uid)
+        {
+            let _ = self.swap_active_tab_preserving_edit(ti);
+        }
         if self.sheet_idx != w.orig_sheet && w.orig_sheet < self.wb.sheets.len() {
             self.remember_sheet_view();
             self.load_sheet_view(w.orig_sheet);
@@ -211,31 +224,52 @@ impl SheetApp {
         } else {
             self.insert_formula_at_caret(&formula);
         }
+        self.edit_picked_books.extend(w.picked_books.clone());
         if !cfg!(test) || debug_flags::fnrecent_record() {
             crate::fnrecent::record(&w.name);
         }
         self.status = format!("已插入函数 {}", w.name);
     }
 
-    /// 完成函数向导区域拾取：跨表拾取时自动补上工作表名前缀（`Sheet2!A1:B3` / `'Q1'!A1:B3`），
-    /// 写入目标参数槽并按需扩展可变长槽位，然后切回打开向导时的原始工作表与目标格。
+    /// 完成函数向导区域拾取：跨工作簿/跨表拾取时自动补上限定前缀，
+    /// 写入目标参数槽并按需扩展可变长槽位，然后切回打开向导时的原始工作簿、工作表与目标格。
     pub(crate) fn apply_wiz_pick_selection(&mut self) -> Option<String> {
         let i = self.wiz_pick.take()?;
         self.wiz_pick_armed = false;
         let picked_sheet = self.sheet_idx;
-        let core = wiz_range_label(self.sel, self.sel_end);
+        let orig_doc_uid = self.fn_wizard.as_ref().map(|w| w.orig_doc_uid);
         let orig_sheet = self.fn_wizard.as_ref().map(|w| w.orig_sheet);
-        let label = if let Some(os) = orig_sheet
-            && os != picked_sheet
-            && let Some(sh) = self.wb.sheets.get(picked_sheet)
-        {
-            format!("{}!{core}", sheet_ref_name(&sh.name))
+        let cross_doc = orig_doc_uid.is_some_and(|u| u != self.doc_uid);
+        let mut picked_book_entry: Option<(String, u64)> = None;
+        let label = if cross_doc {
+            let book = self.current_doc_book_name();
+            picked_book_entry = Some((book.to_lowercase(), self.doc_uid));
+            let core = wiz_range_label_with_abs(self.sel, self.sel_end, true);
+            let sh_name = self
+                .wb
+                .sheets
+                .get(picked_sheet)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Sheet1");
+            format!("{}!{core}", external_sheet_ref_name(&book, sh_name))
         } else {
-            core
+            let core = wiz_range_label(self.sel, self.sel_end);
+            if let Some(os) = orig_sheet
+                && os != picked_sheet
+                && let Some(sh) = self.wb.sheets.get(picked_sheet)
+            {
+                format!("{}!{core}", sheet_ref_name(&sh.name))
+            } else {
+                core
+            }
         };
+        let mut restore_doc_uid = None;
         let mut restore_sheet = None;
         let mut restore_sel = None;
         if let Some(w) = self.fn_wizard.as_mut() {
+            if let Some((ref bk, suid)) = picked_book_entry {
+                w.picked_books.insert(bk.clone(), suid);
+            }
             if i >= w.args.len() {
                 w.args.resize(i + 1, String::new());
             }
@@ -248,8 +282,18 @@ impl SheetApp {
                 let target = (w.args.len() + step).min(255);
                 w.args.resize(target, String::new());
             }
+            restore_doc_uid = Some(w.orig_doc_uid);
             restore_sheet = Some(w.orig_sheet);
             restore_sel = Some(w.orig_sel);
+        }
+        if let Some((bk, suid)) = picked_book_entry {
+            self.edit_picked_books.insert(bk, suid);
+        }
+        if let Some(ouid) = restore_doc_uid
+            && self.doc_uid != ouid
+            && let Some(ti) = self.find_tab_by_uid(ouid)
+        {
+            let _ = self.swap_active_tab_preserving_edit(ti);
         }
         if let Some(os) = restore_sheet
             && self.sheet_idx != os
@@ -489,6 +533,11 @@ impl SheetApp {
         } else {
             self.wiz_pick = None;
             self.wiz_pick_armed = false;
+            if self.doc_uid != w.orig_doc_uid
+                && let Some(ti) = self.find_tab_by_uid(w.orig_doc_uid)
+            {
+                let _ = self.swap_active_tab_preserving_edit(ti);
+            }
             if self.sheet_idx != w.orig_sheet && w.orig_sheet < self.wb.sheets.len() {
                 self.remember_sheet_view();
                 self.load_sheet_view(w.orig_sheet);
@@ -498,7 +547,7 @@ impl SheetApp {
             self.wiz_pick = Some(i);
             self.wiz_pick_armed = false;
             self.wiz_pick_time = ctx.input(|i| i.time);
-            self.status = "在表格里拖选区域（可切工作表），松手后填进参数".into();
+            self.status = "在表格里拖选区域（可切工作表或工作簿标签），松手后填进参数".into();
         }
         // 拾取：在表格内按下拖选并松手那一帧，把选区（含跨表前缀）写入目标参数槽并还原原表与目标格
         if self.wiz_pick.is_some()
@@ -671,6 +720,8 @@ impl SheetApp {
                     }
                     self.xlinks_trusted_docs.insert(uid);
                     self.xlink_stamps.remove(&(uid, link_idx));
+                    self.xlink_tab_gens.remove(&(uid, link_idx));
+                    self.xlink_tab_uids.remove(&(uid, link_idx));
                     self.xlink_resolved.insert((uid, link_idx), Some(p));
                     let new_hints = self.xlink_hint_paths();
                     let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &new_hints);
@@ -755,8 +806,25 @@ impl SheetApp {
                 if !broadcast_keys.is_empty() && (self.net.is_some() || self.room_lost) {
                     self.broadcast_cells(&broadcast_keys);
                 }
+                let old_max = self.wb.links.len() + 1;
                 self.xlink_stamps.remove(&(uid, link_idx));
                 self.xlink_resolved.remove(&(uid, link_idx));
+                self.xlink_tab_gens.remove(&(uid, link_idx));
+                self.xlink_tab_uids.remove(&(uid, link_idx));
+                for k in (link_idx + 1)..=old_max {
+                    if let Some(v) = self.xlink_stamps.remove(&(uid, k)) {
+                        self.xlink_stamps.insert((uid, k - 1), v);
+                    }
+                    if let Some(v) = self.xlink_resolved.remove(&(uid, k)) {
+                        self.xlink_resolved.insert((uid, k - 1), v);
+                    }
+                    if let Some(v) = self.xlink_tab_gens.remove(&(uid, k)) {
+                        self.xlink_tab_gens.insert((uid, k - 1), v);
+                    }
+                    if let Some(v) = self.xlink_tab_uids.remove(&(uid, k)) {
+                        self.xlink_tab_uids.insert((uid, k - 1), v);
+                    }
+                }
                 self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
                 self.deps_built = true;
                 self.wb.dirty = true;

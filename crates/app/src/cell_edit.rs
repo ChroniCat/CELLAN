@@ -73,9 +73,7 @@ impl SheetApp {
                 return;
             }
         }
-        // UI-11.6：编辑会话记住所属表与目标格，跨表取引用后仍写回原格
-        self.edit_sheet = Some(self.sheet_idx);
-        self.edit_sel = Some((r, c));
+        // UI-11.6：编辑会话记住所属文档、工作表与目标格，跨工作簿/跨表取引用后仍写回原格
         if let Some(net) = self.net.as_ref() {
             if let Some((_, holder, _, _)) = net.host_lock_conflict_cells(self.sheet_idx, &[(r, c)]) {
                 self.status = format!("{} 正在编辑 {}，请稍后", holder, cell_name(r, c));
@@ -86,6 +84,11 @@ impl SheetApp {
             self.status = format!("{} 正在编辑 {}，请稍后", holder, cell_name(r, c));
             return;
         }
+        self.edit_doc_uid = Some(self.doc_uid);
+        self.edit_sheet = Some(self.sheet_idx);
+        self.edit_sel = Some((r, c));
+        self.edit_origin_locks = None;
+        self.edit_picked_books.clear();
         let target_lock = (self.sheet_idx, r, c);
         if self.my_lock.is_some_and(|prev| prev != target_lock)
             || self.requested_lock.is_some_and(|prev| prev != target_lock)
@@ -413,13 +416,20 @@ impl SheetApp {
         Ok(())
     }
 
+    fn restore_edit_origin_markers(&mut self) {
+        self.edit_doc_uid = Some(self.doc_uid);
+        self.edit_sheet = Some(self.sheet_idx);
+        self.edit_sel = Some(self.sel);
+    }
+
     pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
         let mut wrote = false;
+        // UI-11.6：跨工作簿/跨表取引用时视图停在别的标签页或工作表上，提交前必须先回到编辑所属文档、表与原格，
+        // 再读取所属文档的协作模式、网络句柄与外部链接计数。
+        self.return_to_edit_origin();
         let shared_cells_only = self.only_shared_cell_edits() && self.net.as_ref().is_some_and(|n| !n.hosting)
             && !self.cse_pending;
         let link_count = self.wb.links.len();
-        // UI-11.6：跨表取引用时视图停在别的表上，提交前先回到编辑所属表与原格
-        self.return_to_edit_origin();
         // 编辑结束（或退回重试）都清掉点选引用的细框
         self.pick_rect = None;
         self.pick_anchor = None;
@@ -433,6 +443,7 @@ impl SheetApp {
             if let Some(target) = self.pivot_inline_rename_target(self.sheet_idx, r, c) {
                 if !self.commit_pivot_inline_rename(target, &ed.buf) {
                     self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
                     return false;
                 }
                 self.release_lock();
@@ -472,6 +483,7 @@ impl SheetApp {
                         again.dv_error = Some(msg);
                         again.focus_requested = true;
                         self.editing = Some(again);
+                        self.restore_edit_origin_markers();
                         return false;
                     }
                 }
@@ -495,11 +507,13 @@ impl SheetApp {
                 if self.rect_overlaps_any_pivot(self.sheet_idx, (cse_r1, cse_c1, cse_r2, cse_c2)) {
                     self.status = "不能在数据透视表区域内写入数组公式".into();
                     self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
                     return false;
                 }
                 let cse_keys = sheetcore::undo::rect_keys(cse_r1, cse_c1, cse_r2, cse_c2);
                 if !self.write_preflight(&cse_keys, "写入数组公式") {
                     self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
                     return false;
                 }
             } else {
@@ -507,10 +521,12 @@ impl SheetApp {
                     if self.cell_in_any_pivot(si, r, c) {
                         self.status = "成组工作表的目标单元格位于数据透视表内，不能修改".into();
                         self.editing = Some(ed);
+                        self.restore_edit_origin_markers();
                         return false;
                     }
                     if !self.write_preflight_on(si, &[(r, c)], "多表成组编辑") {
                         self.editing = Some(ed);
+                        self.restore_edit_origin_markers();
                         return false;
                     }
                 }
@@ -520,16 +536,19 @@ impl SheetApp {
                 .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))) {
                 self.status = "工作表受保护，不能更改文字格式".into();
                 self.editing = Some(ed);
+                self.restore_edit_origin_markers();
                 return false;
             }
             let rich_edit = !is_cse && (ed.rich.borrow().is_some() ||
                 target_sheets.clone().any(|si| self.wb.sheet(si).rich.contains_key(&(r, c))));
             let mut style_update: Option<(u16, sheetcore::style::CellStyle)> = None;
+            let mut has_ext_formula = false;
             let cell = if let Some(mut text) = normalized_formula {
-                // 手输的 [预算.xlsx]Sheet!A1：先把工作簿登记成链接（能读到就带缓存），
-                // 再折回 Excel 认的 [N] 形式
+                // 跨工作簿引用（点选或手输 `[货柜跟踪表.xlsx]Sheet1!$A:$A`）：
+                // 优先绑定已打开标签页并登记外部链接，再折回 Excel 标准的 `[N]` 形式
                 if sheetcore::xlinks::is_external_formula(&text) {
-                    let added = sheetcore::xlinks::absorb_formula(&mut self.wb, &text);
+                    has_ext_formula = true;
+                    let added = self.register_external_books_for_formula(&text);
                     if added > 0 {
                         self.status = format!("已登记 {added} 个外部工作簿");
                     }
@@ -591,6 +610,7 @@ impl SheetApp {
             let fill_keys: Vec<_> = growth.iter().flat_map(|g| g.additional_cells()).collect();
             if !fill_keys.is_empty() && !self.write_preflight(&fill_keys, "延续表格计算列") {
                 self.editing = Some(ed);
+                self.restore_edit_origin_markers();
                 return false;
             }
             let mut main_keys: Vec<(u32, u32)> = if is_cse {
@@ -671,6 +691,7 @@ impl SheetApp {
             if let Some(original) = room_original && (table_grew || !rich_changes.is_empty()) {
                 if !self.submit_room_paste(original, false, !rich_changes.is_empty()) {
                     self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
                     return false;
                 }
                 self.release_lock();
@@ -825,6 +846,10 @@ impl SheetApp {
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
             self.tasks.last_edit = Some(std::time::Instant::now());
+            if has_ext_formula {
+                self.sync_external_links_after_formula_write();
+            }
+            self.edit_picked_books.clear();
             // 先 8ms 帧预算内即时求得当前编辑格与成组表自身值并立刻经 TCP 发出广播与释放租约，
             // 使对端机器在帧内收到更新，且超长区间公式绝不阻塞本机 UI 帧！
             let seed_ok = if !self.manual_calc {
@@ -930,6 +955,7 @@ impl SheetApp {
             if keys.len() as u64 + area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
                 self.status = "Ctrl+Enter 选区过大（超过 50 万格）".into();
                 self.editing = Some(ed);
+                self.restore_edit_origin_markers();
                 return false;
             }
             keys.extend(sheetcore::undo::rect_keys(r1, c1, r2, c2));
@@ -953,10 +979,12 @@ impl SheetApp {
         if self.keys_overlap_any_pivot(self.sheet_idx, &keys) {
             self.status = "不能通过批量填充修改数据透视表区域".into();
             self.editing = Some(ed);
+            self.restore_edit_origin_markers();
             return false;
         }
         if !self.write_preflight(&keys, "批量填充选区") {
             self.editing = Some(ed);
+            self.restore_edit_origin_markers();
             return false;
         }
         let (ar, ac) = self.sel;
@@ -982,6 +1010,7 @@ impl SheetApp {
         };
         if ed.rich_format_changed && self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式") {
             self.editing = Some(ed);
+            self.restore_edit_origin_markers();
             return false;
         }
         let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf)).flatten();
@@ -1103,6 +1132,7 @@ impl SheetApp {
                 again.dv_error = Some(msg);
                 again.focus_requested = true;
                 self.editing = Some(again);
+                self.restore_edit_origin_markers();
                 return false;
             }
             if let Some(note) = status_note {
@@ -1121,9 +1151,11 @@ impl SheetApp {
         let room_original = self.room_paste_original(possible_rich);
         let mut rich_changes = Vec::new();
         let is_formula = normalized_formula.is_some();
+        let mut has_ext_formula = false;
         let mut base_formula = if let Some(mut text) = normalized_formula {
             if sheetcore::xlinks::is_external_formula(&text) {
-                let _ = sheetcore::xlinks::absorb_formula(&mut self.wb, &text);
+                has_ext_formula = true;
+                let _ = self.register_external_books_for_formula(&text);
                 text = sheetcore::xlinks::raw_formula(&self.wb, &text);
             }
             self.note_committed_formula_fns(&text);
@@ -1207,7 +1239,11 @@ impl SheetApp {
             touched.push((si, r, c));
         }
         if let Some(original) = room_original && !rich_changes.is_empty() {
-            if !self.submit_room_paste(original, false, true) { self.editing = Some(ed); return false; }
+            if !self.submit_room_paste(original, false, true) {
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
             self.release_lock();
             return true;
         }
@@ -1232,6 +1268,10 @@ impl SheetApp {
                 net.broadcast_style(si, style_wire);
             }
         }
+        if has_ext_formula {
+            self.sync_external_links_after_formula_write();
+        }
+        self.edit_picked_books.clear();
         self.release_lock();
         self.recalc_and_broadcast(&touched);
         self.status = format!("已按 Ctrl+Enter 填满 {} 个单元格", keys.len());
@@ -1242,6 +1282,7 @@ impl SheetApp {
         self.return_to_edit_origin();
         self.editing = None;
         self.cse_pending = false;
+        self.edit_picked_books.clear();
         self.pick_rect = None;
         self.pick_anchor = None;
         self.pick_header_axis = None;
@@ -1249,20 +1290,27 @@ impl SheetApp {
         self.release_lock();
     }
 
-    /// UI-11.6：把视图切回编辑会话所属的工作表与原格（跨表取引用后提交/取消时用）。
+    /// UI-11.6：把视图切回编辑会话所属的工作簿、工作表与原格（跨工作簿/跨表取引用后提交/取消时用）。
     pub(crate) fn return_to_edit_origin(&mut self) {
-        let Some(es) = self.edit_sheet else {
-            return;
-        };
-        if es != self.sheet_idx && es < self.wb.sheets.len() {
-            self.remember_sheet_view();
-            self.load_sheet_view(es);
+        if let Some(origin_uid) = self.edit_doc_uid
+            && origin_uid != self.doc_uid
+            && let Some(ti) = self.find_tab_by_uid(origin_uid)
+        {
+            let _ = self.swap_active_tab_preserving_edit(ti);
+        }
+        if let Some(es) = self.edit_sheet {
+            if es != self.sheet_idx && es < self.wb.sheets.len() {
+                self.remember_sheet_view();
+                self.load_sheet_view(es);
+            }
         }
         if let Some(sel) = self.edit_sel {
             self.sel = sel;
         }
+        self.edit_doc_uid = None;
         self.edit_sheet = None;
         self.edit_sel = None;
+        self.edit_origin_locks = None;
     }
 
     /// 打开一个新文档时把编辑态清干净
@@ -1300,6 +1348,11 @@ impl SheetApp {
         self.nav_rect = None;
         self.sheet_idx = 0;
         self.scroll = Vec2::ZERO;
+        self.edit_doc_uid = None;
+        self.edit_sheet = None;
+        self.edit_sel = None;
+        self.edit_origin_locks = None;
+        self.edit_picked_books.clear();
         self.cancel_edit();
         self.confirm_close_target = None;
         self.doc_gen = 0;

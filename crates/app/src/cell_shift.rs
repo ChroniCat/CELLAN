@@ -850,13 +850,15 @@ impl SheetApp {
                 if let Some(net) = self.net.as_ref() {
                     net.release_lock(ls, lr, lc);
                 }
-                if self.edit_sheet.unwrap_or(self.sheet_idx) == ls
+                if self.is_on_edit_origin_doc()
+                    && self.edit_sheet.unwrap_or(self.sheet_idx) == ls
                     && self.edit_sel == Some((lr, lc))
                 {
                     if self.editing.take().is_some() {
                         cancelled_edit = true;
                     }
                     self.pending_edit = None;
+                    self.edit_doc_uid = None;
                     self.edit_sel = None;
                     self.edit_sheet = None;
                 }
@@ -869,29 +871,34 @@ impl SheetApp {
                 if let Some(net) = self.net.as_ref() {
                     net.release_lock(ls, lr, lc);
                 }
-                if self.edit_sheet.unwrap_or(self.sheet_idx) == ls
+                if self.is_on_edit_origin_doc()
+                    && self.edit_sheet.unwrap_or(self.sheet_idx) == ls
                     && self.edit_sel == Some((lr, lc))
                 {
                     if self.editing.take().is_some() {
                         cancelled_edit = true;
                     }
+                    self.edit_doc_uid = None;
                     self.edit_sel = None;
                     self.edit_sheet = None;
                 }
             }
         }
-        let edit_sheet = self.edit_sheet.unwrap_or(self.sheet_idx);
-        let active_edit_cell = self
-            .edit_sel
-            .or_else(|| self.editing.is_some().then_some(self.sel));
-        if let Some((er, ec)) = active_edit_cell {
-            if touched_by_patch(edit_sheet, er, ec) {
-                if self.editing.take().is_some() {
-                    cancelled_edit = true;
+        if self.is_on_edit_origin_doc() {
+            let edit_sheet = self.edit_sheet.unwrap_or(self.sheet_idx);
+            let active_edit_cell = self
+                .edit_sel
+                .or_else(|| self.editing.is_some().then_some(self.sel));
+            if let Some((er, ec)) = active_edit_cell {
+                if touched_by_patch(edit_sheet, er, ec) {
+                    if self.editing.take().is_some() {
+                        cancelled_edit = true;
+                    }
+                    self.pending_edit = None;
+                    self.edit_doc_uid = None;
+                    self.edit_sel = None;
+                    self.edit_sheet = None;
                 }
-                self.pending_edit = None;
-                self.edit_sel = None;
-                self.edit_sheet = None;
             }
         }
 
@@ -1885,7 +1892,7 @@ impl SheetApp {
                 self.requested_lock = map(lr, lc).map(|(nr, nc)| (ls, nr, nc));
             }
         }
-        if self.edit_sheet == Some(sheet) {
+        if self.is_on_edit_origin_doc() && self.edit_sheet == Some(sheet) {
             if let Some((er, ec)) = self.edit_sel {
                 self.edit_sel = map(er, ec);
             }

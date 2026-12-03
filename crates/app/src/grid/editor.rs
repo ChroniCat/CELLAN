@@ -10,7 +10,7 @@ impl SheetApp {
         // TextEdit，不再 take 出去；提交/取消统一走 commit_edit / cancel_edit。
         // 在编辑栏里编辑时不画格内编辑框（Excel 同款，也避免两个 TextEdit 抢焦点）。
         if !readonly
-            && (self.edit_sheet.is_none_or(|es| es == self.sheet_idx) || !self.show_formula_bar)
+            && (self.is_on_edit_origin() || !self.show_formula_bar)
             && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid)
         {
             self.ensure_recent_fns();
@@ -390,7 +390,7 @@ impl SheetApp {
                     }
                 } else if !ime_active && !help_dismissed_now && ctx.input(|i| i.key_pressed(Key::Escape)) {
                     act = EditAct::Cancel;
-                } else if !ime_active && !picked && ctx.input(|i| i.key_pressed(Key::Tab)) {
+                } else if !ime_active && !picked && !ctrl && ctx.input(|i| i.key_pressed(Key::Tab)) {
                     if let Some(full) = ed.autocomplete_full.take() {
                         ed.buf = full;
                         ed.autocomplete_suffix = None;

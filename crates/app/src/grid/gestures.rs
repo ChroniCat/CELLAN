@@ -57,15 +57,7 @@ impl SheetApp {
                     {
                         let (_, anchor) = self.pick_header_axis.unwrap();
                         let span = self.pick_span.unwrap();
-                        let sheet_name = match self.edit_sheet {
-                            Some(es) if es != self.sheet_idx => self
-                                .wb
-                                .sheets
-                                .get(self.sheet_idx)
-                                .map(|s| s.name.clone()),
-                            _ => None,
-                        };
-                        let label = pick_header_label(sheet_name.as_deref(), is_col, anchor, idx);
+                        let label = self.qualify_pick_header(is_col, anchor, idx);
                         if let Some(ed) = self.editing.as_mut() {
                             let (buf, caret) = replace_char_span(&ed.buf, span, &label);
                             ed.buf = buf;
@@ -83,12 +75,12 @@ impl SheetApp {
                         });
                         self.status = format!("已插入引用 {label}");
                     } else {
-                        let (core, rect) = if is_col {
-                            (whole_col_label(idx), (0u32, idx, 1_048_575u32, idx))
+                        let rect = if is_col {
+                            (0u32, idx, 1_048_575u32, idx)
                         } else {
-                            (whole_row_label(idx), (idx, 0u32, idx, 16_383u32))
+                            (idx, 0u32, idx, 16_383u32)
                         };
-                        let label = self.qualify_ref(&core);
+                        let label = self.qualify_pick_header(is_col, idx, idx);
                         let mut span = None;
                         if let Some(ed) = self.editing.as_mut() {
                             let (buf, caret) = if ctrl {
@@ -163,15 +155,7 @@ impl SheetApp {
                         };
                         if self.pick_rect != Some(new_rect) {
                             let span = self.pick_span.unwrap();
-                            let sheet_name = match self.edit_sheet {
-                                Some(es) if es != self.sheet_idx => self
-                                    .wb
-                                    .sheets
-                                    .get(self.sheet_idx)
-                                    .map(|s| s.name.clone()),
-                                _ => None,
-                            };
-                            let label = pick_header_label(sheet_name.as_deref(), is_col, anchor, cur);
+                            let label = self.qualify_pick_header(is_col, anchor, cur);
                             if let Some(ed) = self.editing.as_mut() {
                                 let (buf, caret) = replace_char_span(&ed.buf, span, &label);
                                 ed.buf = buf;
@@ -216,16 +200,8 @@ impl SheetApp {
                         let r = view.y.index_at(p.y);
                         let new_rect = (a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c));
                         if self.pick_rect != Some(new_rect) {
-                            // 跨表拖动时引用要带表名（Sheet2!B2:C3），同表则只写 A1 风格
-                            let name = match self.edit_sheet {
-                                Some(es) if es != self.sheet_idx => self
-                                    .wb
-                                    .sheets
-                                    .get(self.sheet_idx)
-                                    .map(|s| s.name.clone()),
-                                _ => None,
-                            };
-                            let label = pick_range_label(name.as_deref(), a, (r, c));
+                            // 跨工作簿/跨表拖动时自动补限定符，同表则只写 A1 风格
+                            let label = self.qualify_pick_range(a, (r, c));
                             if let Some(ed) = self.editing.as_mut() {
                                 let (buf, caret) = replace_char_span(&ed.buf, span, &label);
                                 ed.buf = buf;
@@ -1102,7 +1078,7 @@ impl SheetApp {
                         && resp.rect.contains(p);
                     // 选区边框（移动单元格）、填充柄、文本框、图表、图片：都不抢按下事件
                     let cur_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
-                    let same_edit_sheet = self.edit_sheet.is_none_or(|es| es == self.sheet_idx);
+                    let same_edit_sheet = self.is_on_edit_origin();
                     let on_border = self.editing.is_none() && hit_zones.hit_selection_border(p);
                     let on_handle = self.editing.is_none() && hit_zones.hit_fill_handle(p);
                     let on_canvas_object = self.pointer_over_canvas_object(view, tb_rects, p);
@@ -1170,18 +1146,10 @@ impl SheetApp {
                             (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383)
                         });
                         if shift && !pick_is_whole_axis && self.pick_anchor.is_some() && self.pick_span.is_some() {
-                            // Shift+点：把上一次插入的单格引用扩成区域（锚点仍在第一次点的格，跨表保留表名）
+                            // Shift+点：把上一次插入的单格引用扩成区域（锚点仍在第一次点的格，跨工作簿/跨表保留限定符）
                             let a = self.pick_anchor.unwrap();
                             let span = self.pick_span.unwrap();
-                            let name = match self.edit_sheet {
-                                Some(es) if es != self.sheet_idx => self
-                                    .wb
-                                    .sheets
-                                    .get(self.sheet_idx)
-                                    .map(|s| s.name.clone()),
-                                _ => None,
-                            };
-                            let label = pick_range_label(name.as_deref(), a, (r, c));
+                            let label = self.qualify_pick_range(a, (r, c));
                             if let Some(ed) = self.editing.as_mut() {
                                 let (buf, caret) = replace_char_span(&ed.buf, span, &label);
                                 ed.buf = buf;

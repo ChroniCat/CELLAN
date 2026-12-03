@@ -2030,28 +2030,72 @@ impl SheetApp {
 
         // 公式编辑态（格内浮层或顶部编辑栏）本表多引用彩色高亮框（对齐 Excel 多色选区框）
         let mut resizing_reference = false;
-        if !readonly {
+        if !readonly && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')) {
+            let si = self.sheet_idx;
+            let cur_uid = self.doc_uid;
+            let on_origin_doc = self.is_on_edit_origin_doc();
+            let local_sheet = on_origin_doc && self.edit_sheet.is_none_or(|origin| origin == si);
+            let cur_book_name = (!on_origin_doc).then(|| self.current_doc_book_name());
+            let origin_links_for_match: Vec<(usize, String)> = if !on_origin_doc {
+                self.edit_doc_uid
+                    .and_then(|ouid| {
+                        self.tabs.iter().find_map(|tab| match tab {
+                            TabSlot::Parked(doc) if doc.doc_uid == ouid => Some(
+                                doc.wb
+                                    .links
+                                    .iter()
+                                    .map(|l| (l.index, l.file_name()))
+                                    .collect(),
+                            ),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let sh_name = self.wb.sheet(si).name.clone();
             if let Some(ed) = self.editing.as_mut().filter(|ed| ed.buf.starts_with('=')) {
-                let si = self.sheet_idx;
                 let local_refs = {
                     let hit = ed
                         .cached_local_refs
                         .borrow()
                         .as_ref()
-                        .filter(|(b, s, _)| *s == si && b == &ed.buf)
-                        .map(|(_, _, r)| r.clone());
+                        .filter(|(b, u, s, _)| *u == cur_uid && *s == si && b == &ed.buf)
+                        .map(|(_, _, _, r)| r.clone());
                     hit.unwrap_or_else(|| {
-                        let sh_name = &self.wb.sheet(si).name;
                         let mut parsed = Vec::new();
-                        let local_sheet = self.edit_sheet.is_none_or(|origin| origin == si);
-                        for (bs, be, ci) in ref_byte_spans(&ed.buf) {
-                            let token = &ed.buf[bs..be];
-                            if (local_sheet || token.contains('!')) && let Some(rc) = parse_local_ref_token(token, sh_name) {
-                                parsed.push((rc,ci,bs,be));
+                        if on_origin_doc {
+                            for (bs, be, ci) in ref_byte_spans(&ed.buf) {
+                                let token = &ed.buf[bs..be];
+                                if (local_sheet || token.contains('!'))
+                                    && let Some(rc) = parse_local_ref_token(token, &sh_name)
+                                {
+                                    parsed.push((rc, ci, bs, be));
+                                }
+                            }
+                        } else if let Some(ref cur_book) = cur_book_name {
+                            for (rc, bs, be, ci) in
+                                foreign_ref_highlights(&ed.buf, &sh_name, |book| {
+                                    if book.eq_ignore_ascii_case(cur_book)
+                                        || format!("{cur_book}.xlsx").eq_ignore_ascii_case(book)
+                                    {
+                                        return true;
+                                    }
+                                    if let Ok(idx) = book.trim().parse::<usize>() {
+                                        return origin_links_for_match.iter().any(|(li, fnm)| {
+                                            *li == idx && fnm.eq_ignore_ascii_case(cur_book)
+                                        });
+                                    }
+                                    false
+                                })
+                            {
+                                parsed.push((rc, ci, bs, be));
                             }
                         }
                         let arc = std::sync::Arc::new(parsed);
-                        *ed.cached_local_refs.borrow_mut() = Some((ed.buf.clone(), si, arc.clone()));
+                        *ed.cached_local_refs.borrow_mut() =
+                            Some((ed.buf.clone(), cur_uid, si, arc.clone()));
                         arc
                     })
                 };
@@ -2423,7 +2467,7 @@ impl SheetApp {
         if over_overlay || self.pointer_over_canvas_object(surface.view, tb_rects, p) {
             return;
         }
-        let same_edit_sheet = self.edit_sheet.is_none_or(|es| es == self.sheet_idx);
+        let same_edit_sheet = self.is_on_edit_origin();
         let on_editor = same_edit_sheet
             && self
                 .editing
