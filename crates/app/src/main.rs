@@ -804,75 +804,6 @@ fn edge_autoscroll(pos: egui::Pos2, content: Rect, dt: f32) -> Vec2 {
 }
 
 /// 去掉页眉页脚里的 OOXML 控制码（&L/&C/&R/&B 等），只留文字
-/// 列头上的分级 +/- 按钮：在本组最后一列的列头底部画一个 9px 小方块，
-/// 点一下收起/展开这一组列（明细列进 hidden_cols）。
-#[allow(clippy::too_many_arguments)]
-fn col_outline_button(
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    outline: &OutlineGroups,
-    c: u32,
-    x: f32,
-    w: f32,
-    origin_y: f32,
-    hh: f32,
-    depth: f32,
-    wb: &sheetcore::model::Workbook,
-    si: usize,
-    pending: &mut Vec<(u32, u32)>,
-) {
-    if outline.cols.is_empty() {
-        return;
-    }
-    let sheet = wb.sheet(si);
-    if !sheet.outline_symbols {
-        return;
-    }
-    let Some(groups) = outline.col_buttons_for(c, sheet.outline_summary_right) else {
-        return;
-    };
-    for &(gs, ge, glv) in groups {
-        let hidden = (gs..=ge).all(|x| sheet.hidden_cols.contains(&x));
-        let bw = 9.0;
-        let bx = x + w / 2.0 - bw / 2.0;
-        let by = origin_y + hh - 10.0 - (glv as f32 - 1.0) * 11.0;
-        let _ = depth;
-        let brect =
-            egui::Rect::from_min_size(egui::pos2(bx, by), Vec2::new(bw, bw));
-        let br = ui.interact(
-            brect,
-            egui::Id::new(("col_outline_btn", gs, ge)),
-            egui::Sense::click(),
-        );
-        painter.rect_filled(brect, 1.0, Color32::WHITE);
-        painter.rect_stroke(
-            brect,
-            1.0,
-            Stroke::new(1.0, Color32::from_rgb(120, 120, 120)),
-            egui::StrokeKind::Inside,
-        );
-        let ctr = brect.center();
-        painter.line_segment(
-            [
-                egui::pos2(ctr.x - 2.5, ctr.y),
-                egui::pos2(ctr.x + 2.5, ctr.y),
-            ],
-            Stroke::new(1.2, Color32::from_rgb(60, 60, 60)),
-        );
-        if hidden {
-            painter.line_segment(
-                [
-                    egui::pos2(ctr.x, ctr.y - 2.5),
-                    egui::pos2(ctr.x, ctr.y + 2.5),
-                ],
-                Stroke::new(1.2, Color32::from_rgb(60, 60, 60)),
-            );
-        }
-        if br.clicked() {
-            pending.push((gs, ge));
-        }
-    }
-}
 
 /// 矩形中心到目标点的连线与矩形的交点（公式审核箭头用）
 fn edge_point(x0: f32, y0: f32, x1: f32, y1: f32, tx: f32, ty: f32) -> (f32, f32) {
@@ -1123,7 +1054,10 @@ impl OutlineGroups {
         let mut row_buttons_above: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
             std::collections::HashMap::new();
         for &(gs, ge, glv) in &rows {
-            row_buttons_below.entry(ge.saturating_add(1)).or_default().push((gs, ge, glv));
+            row_buttons_below
+                .entry(ge.saturating_add(1).min(sheetcore::sync::MAX_ROWS - 1))
+                .or_default()
+                .push((gs, ge, glv));
             row_buttons_above.entry(gs.saturating_sub(1)).or_default().push((gs, ge, glv));
         }
         let mut col_buttons_right: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
@@ -1131,7 +1065,10 @@ impl OutlineGroups {
         let mut col_buttons_left: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
             std::collections::HashMap::new();
         for &(gs, ge, glv) in &cols {
-            col_buttons_right.entry(ge.saturating_add(1)).or_default().push((gs, ge, glv));
+            col_buttons_right
+                .entry(ge.saturating_add(1).min(sheetcore::sync::MAX_COLS - 1))
+                .or_default()
+                .push((gs, ge, glv));
             col_buttons_left.entry(gs.saturating_sub(1)).or_default().push((gs, ge, glv));
         }
         Self {
@@ -1145,6 +1082,16 @@ impl OutlineGroups {
     }
 
     #[inline]
+    fn max_row_level(&self) -> u8 {
+        self.rows.last().map_or(0, |g| g.2)
+    }
+
+    #[inline]
+    fn max_col_level(&self) -> u8 {
+        self.cols.last().map_or(0, |g| g.2)
+    }
+
+    #[inline]
     fn row_buttons_for(&self, r: u32, summary_below: bool) -> Option<&[(u32, u32, u8)]> {
         let map = if summary_below { &self.row_buttons_below } else { &self.row_buttons_above };
         map.get(&r).map(Vec::as_slice)
@@ -1154,6 +1101,18 @@ impl OutlineGroups {
     fn col_buttons_for(&self, c: u32, summary_right: bool) -> Option<&[(u32, u32, u8)]> {
         let map = if summary_right { &self.col_buttons_right } else { &self.col_buttons_left };
         map.get(&c).map(Vec::as_slice)
+    }
+
+    #[inline]
+    fn has_row_button_at(&self, r: u32, level: u8, summary_below: bool) -> bool {
+        self.row_buttons_for(r, summary_below)
+            .is_some_and(|btns| btns.iter().any(|&(_, _, lv)| lv == level))
+    }
+
+    #[inline]
+    fn has_col_button_at(&self, c: u32, level: u8, summary_right: bool) -> bool {
+        self.col_buttons_for(c, summary_right)
+            .is_some_and(|btns| btns.iter().any(|&(_, _, lv)| lv == level))
     }
 
     fn axis(levels: &std::collections::HashMap<u32, u8>) -> Vec<(u32, u32, u8)> {
@@ -31578,15 +31537,9 @@ impl SheetApp {
         let before_cols = self.wb.sheet(si).col_levels.clone();
         {
             let sh = self.wb.sheet_mut(si);
-            let mut base = 0u8;
-            for probe in [c1.saturating_sub(1), c2 + 1, c1, c2] {
-                if let Some(l) = sh.col_levels.get(&probe) {
-                    base = base.max(*l);
-                }
-            }
-            let lv = (base + 1).min(7);
             for c in c1..=c2 {
-                sh.col_levels.insert(c, lv);
+                let next = sh.col_levels.get(&c).copied().unwrap_or(0).saturating_add(1).min(7);
+                sh.col_levels.insert(c, next);
             }
             sh.layout_dirty = true;
         }
@@ -31638,16 +31591,9 @@ impl SheetApp {
         let before_cols = self.wb.sheet(si).col_levels.clone();
         {
             let sh = self.wb.sheet_mut(si);
-            // 选区边界已有的级别决定新级别
-            let mut base = 0u8;
-            for probe in [r1.saturating_sub(1), r2 + 1, r1, r2] {
-                if let Some(l) = sh.row_levels.get(&probe) {
-                    base = base.max(*l);
-                }
-            }
-            let lv = (base + 1).min(7);
             for r in r1..=r2 {
-                sh.row_levels.insert(r, lv);
+                let next = sh.row_levels.get(&r).copied().unwrap_or(0).saturating_add(1).min(7);
+                sh.row_levels.insert(r, next);
             }
             sh.layout_dirty = true;
         }

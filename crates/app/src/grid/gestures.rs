@@ -41,10 +41,8 @@ impl SheetApp {
                         .ctx()
                         .layer_id_at(p)
                         .is_some_and(|lid| lid.order > ui.layer_id().order);
-                let in_col_head =
-                    !over_overlay && resp.rect.contains(p) && p.y < origin.y + hh && p.x >= origin.x + head_w;
-                let in_row_head =
-                    !over_overlay && resp.rect.contains(p) && p.x < origin.x + head_w && p.y >= origin.y + hh;
+                let in_col_head = !over_overlay && resp.rect.contains(p) && view.in_col_header(p);
+                let in_row_head = !over_overlay && resp.rect.contains(p) && view.in_row_header(p);
                 if in_col_head || in_row_head {
                     let is_col = in_col_head;
                     let idx = if is_col {
@@ -138,9 +136,9 @@ impl SheetApp {
                 !pointer_over_formula_help(ctx, op)
                     && resp.rect.contains(op)
                     && if is_col {
-                        op.y < origin.y + hh && op.x >= origin.x + head_w
+                        view.in_col_header(op)
                     } else {
-                        op.x < origin.x + head_w && op.y >= origin.y + hh
+                        view.in_row_header(op)
                     }
             });
             if pressed_in_hdr {
@@ -526,8 +524,8 @@ impl SheetApp {
             let whole_rows_sel = cur_sc1 == 0 && cur_sc2 == sheetcore::sync::MAX_COLS - 1;
             if resp.hovered() {
                 if let Some(p) = ui.ctx().pointer_interact_pos() {
-                    let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
-                    let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
+                    let in_col_head = view.in_col_header(p);
+                    let in_row_head = view.in_row_header(p);
                     let shift_held = ui.ctx().input(|i| i.modifiers.shift);
                     if in_col_head {
                         if editing_formula {
@@ -598,8 +596,8 @@ impl SheetApp {
                 let (shift_held, ctrl_held) =
                     ui.ctx().input(|i| (i.modifiers.shift, i.modifiers.command));
                 if let Some(p) = press {
-                    let in_col_head = p.y < origin.y + hh && p.x >= origin.x + head_w;
-                    let in_row_head = p.x < origin.x + head_w && p.y >= origin.y + hh;
+                    let in_col_head = view.in_col_header(p);
+                    let in_row_head = view.in_row_header(p);
                     if in_col_head {
                         let gaps = hidden_gaps.col_gaps_at(view, p.x);
                         match headers::hit_header_divider(p.x, gaps, &view.x, origin.x + head_w, edge_zone + 2.0) {
@@ -815,10 +813,8 @@ impl SheetApp {
         // 点表头：整列 / 整行 / 全选（支持 Shift 连续多选、Ctrl 追加多选、Ctrl+Shift 组合；编辑公式时点表头用于插入引用，绝不篡改 self.sel）
         if grid_input_enabled && (resp.clicked() || resp.double_clicked()) && !header_ref_done && !editing_formula {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let in_head_x = pos.x < origin.x + head_w;
-                let in_head_y = pos.y < origin.y + hh;
                 let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
-                if in_head_x && in_head_y {
+                if view.in_select_all_corner(pos) {
                     if self.rect_sel_blocked((0, 0), (1_048_575, 16_383)) {
                         self.block_selection();
                     } else {
@@ -828,7 +824,7 @@ impl SheetApp {
                         self.sel_end = (1_048_575, 16_383);
                         self.status = "已选中全表".into();
                     }
-                } else if in_head_y {
+                } else if view.in_col_header(pos) {
                     let gaps = hidden_gaps.col_gaps_at(view, pos.x);
                     match headers::hit_header_divider(pos.x, gaps, &view.x, origin.x + head_w, 5.0) {
                         Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
@@ -864,7 +860,7 @@ impl SheetApp {
                             self.select_axis_header(c, true, ctrl, shift);
                         }
                     }
-                } else if in_head_x {
+                } else if view.in_row_header(pos) {
                     let gaps = hidden_gaps.row_gaps_at(view, pos.y);
                     match headers::hit_header_divider(pos.y, gaps, &view.y, origin.y + hh, 5.0) {
                         Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
