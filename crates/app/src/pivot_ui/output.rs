@@ -58,10 +58,6 @@ pub(crate) fn validate_output(
         .iter_rect_views(dest)
         .any(|(pos, _)| is_new(pos.row, pos.col))
         || sh
-            .styles
-            .iter_rect(dest)
-            .any(|(pos, _)| is_new(pos.row, pos.col))
-        || sh
             .notes
             .keys()
             .chain(sh.threads.keys())
@@ -73,7 +69,7 @@ pub(crate) fn validate_output(
         })
     {
         return Err(format!(
-            "输出 {} 将覆盖已有单元格或样式",
+            "输出 {} 将覆盖已有单元格内容",
             crate::range_label((dest.0, dest.1), (dest.2, dest.3))
         ));
     }

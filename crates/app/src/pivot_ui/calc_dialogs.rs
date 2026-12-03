@@ -102,7 +102,7 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
-        if let Some(reason) = self.sheet_structure_unavailable_reason() {
+        if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
             self.status = reason.into();
             return;
         }

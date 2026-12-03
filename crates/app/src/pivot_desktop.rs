@@ -83,7 +83,7 @@ impl SheetApp {
             .find(|p| p.contains(id, cell))
     }
 
-    pub(super) fn external_pivot_command(&mut self, action: &str) -> bool {
+    pub(crate) fn external_pivot_command(&mut self, action: &str) -> bool {
         let Some(ext) = self.external_pivot_at(self.sel).cloned() else {
             return false;
         };
@@ -105,10 +105,27 @@ impl SheetApp {
             }
             let (r1, c1, r2, c2) = ext.rect;
             let si = self.sheet_idx;
+            let was_shared_only = self.only_shared_or_pending_pivot_edits();
+            let base_sheets: Vec<String> =
+                self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let removed_before = self.wb.pivots_removed_parts.clone();
+            let pivots_before = self.wb.pivots.clone();
+            let mut before_cells = Vec::new();
+            let mut unmerged_rects = Vec::new();
             {
                 let sh = self.wb.sheet_mut(si);
+                for m in sh.merges.iter() {
+                    if m.0 <= r2 && m.2 >= r1 && m.1 <= c2 && m.3 >= c1 {
+                        unmerged_rects.push(*m);
+                    }
+                }
                 for r in r1..=r2 {
                     for c in c1..=c2 {
+                        let cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
+                        let style = sh.style_of(r, c);
+                        if !cell.is_blank() || style != 0 {
+                            before_cells.push((r, c, cell, style));
+                        }
                         sh.remove(r, c);
                         sh.set_style(r, c, 0);
                     }
@@ -125,6 +142,43 @@ impl SheetApp {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.recalc_all_and_deps_adaptive();
+            if self.net.is_some() || self.room_lost {
+                let deltas: Vec<sheetcore::undo::CellDelta> = before_cells
+                    .into_iter()
+                    .map(|(row, col, before, before_style)| sheetcore::undo::CellDelta {
+                        sheet: si,
+                        row,
+                        col,
+                        before,
+                        after: sheetcore::model::Cell::default(),
+                        before_style,
+                        after_style: 0,
+                        dynamic: None,
+                    })
+                    .collect();
+                let temp_edit = sheetcore::undo::PivotUndoEdit {
+                    relocation: None,
+                    target_sheet: si,
+                    inserted_sheets: Vec::new(),
+                    linked_charts: Vec::new(),
+                    deltas,
+                    col_widths: Vec::new(),
+                    pivots_before,
+                    pivots_after: self.wb.pivots.clone(),
+                    removed_before,
+                    removed_after: self.wb.pivots_removed_parts.clone(),
+                };
+                let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+                    "删除外部数据透视表",
+                    &temp_edit,
+                    &self.wb,
+                    true,
+                );
+                self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+                for rect in unmerged_rects {
+                    self.queue_or_broadcast_merge(si, rect, false);
+                }
+            }
             self.status = format!("已删除外部数据透视表「{}」", ext.name);
             return true;
         }

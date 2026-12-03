@@ -49,10 +49,6 @@ impl SheetApp {
         }
     }
     pub(super) fn clear_pivot_items(&mut self, index: usize, fields: bool) {
-        if self.net.is_some() {
-            self.status = "协作期间无法同步清除透视表字段或筛选，请在本地工作簿中操作".into();
-            return;
-        }
         let model = &self.wb.pivots[index];
         if let Err(reason) = self.check_pivot_write(model.target_sheet, model.rect) {
             self.status = reason;
@@ -111,9 +107,6 @@ impl SheetApp {
         id: u64,
         wizard: &PivotCreateWizard,
     ) -> Result<(), String> {
-        if self.net.is_some() || self.room_lost {
-            return Err("协作期间无法同步移动透视表，请在本地工作簿中移动".into());
-        }
         let index = self
             .wb
             .pivots
@@ -128,7 +121,7 @@ impl SheetApp {
             return Err("透视表正在刷新，请在刷新完成后移动".into());
         }
         let (dst, anchor, new_sheet) = if wizard.dest_new_sheet {
-            if let Some(reason) = self.sheet_structure_unavailable_reason() {
+            if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
                 return Err(reason.into());
             }
             (

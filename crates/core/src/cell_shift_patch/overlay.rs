@@ -521,7 +521,7 @@ impl OverlayLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct OverlayFilter {
+pub struct OverlayFilter {
     range: Rect,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     allows: Vec<(u32, Vec<String>)>,
@@ -538,7 +538,7 @@ struct OverlayFilter {
 }
 
 impl OverlayFilter {
-    fn capture(f: &Filter) -> Self {
+    pub fn capture(f: &Filter) -> Self {
         let mut allows: Vec<(u32, Vec<String>)> = f
             .allows
             .iter()
@@ -582,7 +582,7 @@ impl OverlayFilter {
         }
     }
 
-    fn item_count(&self) -> usize {
+    pub fn item_count(&self) -> usize {
         1usize
             .saturating_add(self.allows.iter().map(|(_, v)| 1 + v.len()).sum())
             .saturating_add(self.criteria.len())
@@ -592,7 +592,7 @@ impl OverlayFilter {
             .saturating_add(self.dynamic_filters.len())
     }
 
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         let max_text = crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES;
         valid_rect(&self.range)
             && self.allows.iter().all(|(c, vals)| {
@@ -625,7 +625,7 @@ impl OverlayFilter {
                 .all(|(c, _)| *c < crate::sync::MAX_COLS)
     }
 
-    fn to_filter(&self) -> Filter {
+    pub fn to_filter(&self) -> Filter {
         Filter {
             range: self.range,
             allows: self
@@ -986,6 +986,8 @@ impl OverlayPictureAsset {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SheetOverlay {
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_part: Option<String>,
     styles: OverlayStyles,
     notes: Vec<((u32, u32), Note)>,
     threads: Vec<((u32, u32), ThreadedComment)>,
@@ -1053,6 +1055,15 @@ pub struct CellShiftOverlay {
     names: Vec<(String, Option<usize>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pivots: Vec<PivotGeometry>,
+    /// Authoritative full pivot table models (absent from legacy overlays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pivot_models: Option<Vec<crate::pivot_sync::PortablePivotModel>>,
+    /// Removed imported pivot table XML parts so delegated/host saves strip deleted pivots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pivots_removed_parts: Vec<String>,
+    /// Workbook-level pivot calculated fields `(sheet_idx, name, formula)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pivot_calc_fields: Vec<(usize, String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1211,6 +1222,14 @@ impl CellShiftOverlay {
         self.skipped_pictures
     }
 
+    pub fn sheet_count(&self) -> usize {
+        self.sheets.len()
+    }
+
+    pub fn sheet_names(&self) -> Vec<&str> {
+        self.sheets.iter().map(|s| s.name.as_str()).collect()
+    }
+
     /// Legacy peers advertise neither their label limits nor support for importing picture assets.
     /// Only admit them when the complete authoritative overlay can be sent without dropping data.
     pub fn check_legacy_v190_compatibility(&self) -> Result<(), &'static str> {
@@ -1303,6 +1322,14 @@ impl CellShiftOverlay {
                     .map(PivotGeometry::item_count)
                     .fold(0usize, usize::saturating_add),
             )
+            .saturating_add(self.pivot_models.as_ref().map_or(0, |models| {
+                models
+                    .iter()
+                    .map(crate::pivot_sync::PortablePivotModel::item_count)
+                    .fold(0usize, usize::saturating_add)
+            }))
+            .saturating_add(self.pivots_removed_parts.len())
+            .saturating_add(self.pivot_calc_fields.len())
             .saturating_add(self.pivot_shifts.len());
 
         let sheet_count = self.sheets.len();
@@ -1329,6 +1356,9 @@ impl CellShiftOverlay {
             })
             && self.sheets.iter().all(|s| {
                 s.name.len() <= crate::sync::MAX_SHORT_TEXT
+                    && s.source_part
+                        .as_ref()
+                        .is_none_or(|p| p.len() <= crate::sync::MAX_SHORT_TEXT)
                     && s.styles.valid(self.palette.len())
                     && s.merges.iter().all(valid_rect)
                     && s.notes
@@ -1382,6 +1412,21 @@ impl CellShiftOverlay {
                 .iter()
                 .all(|(n, g)| n.len() <= crate::sync::MAX_SHORT_TEXT && g.valid())
             && self.pivots.iter().all(|p| p.valid(sheet_count))
+            && self.pivot_models.as_ref().is_none_or(|models| {
+                models.len() <= crate::pivot_sync::MAX_PIVOT_MODELS_PER_BOOK
+                    && models.iter().all(|m| m.valid(sheet_count))
+            })
+            && self.pivots_removed_parts.len() <= crate::pivot_sync::MAX_PIVOT_MODELS_PER_BOOK
+            && self
+                .pivots_removed_parts
+                .iter()
+                .all(|p| p.len() <= crate::sync::MAX_SHORT_TEXT)
+            && self.pivot_calc_fields.len() <= 10_000
+            && self.pivot_calc_fields.iter().all(|(si, n, f)| {
+                *si < sheet_count
+                    && n.len() <= crate::sync::MAX_SHORT_TEXT
+                    && f.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
+            })
             && self.pivot_shifts.iter().all(|(name, axis, at, n, _)| {
                 name.len() <= crate::sync::MAX_SHORT_TEXT
                     && *axis <= 1
@@ -1514,6 +1559,11 @@ impl CellShiftOverlay {
                     }
                     SheetOverlay {
                         name,
+                        source_part: s
+                            .source_part
+                            .as_ref()
+                            .filter(|p| p.len() <= crate::sync::MAX_SHORT_TEXT)
+                            .cloned(),
                         styles: OverlayStyles::default(),
                         notes: Vec::new(),
                         threads: Vec::new(),
@@ -1555,6 +1605,9 @@ impl CellShiftOverlay {
             sources: Vec::new(),
             names: Vec::new(),
             pivots: Vec::new(),
+            pivot_models: None,
+            pivots_removed_parts: Vec::new(),
+            pivot_calc_fields: Vec::new(),
             pivot_shifts: Vec::new(),
             date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
             compatibility_version: Some(wb.compatibility_version),
@@ -1803,6 +1856,29 @@ impl CellShiftOverlay {
                     .map(PivotGeometry::read)
                     .filter(|p| p.valid(sheet_count))
                     .collect();
+                self.pivot_models = Some(
+                    wb.pivots
+                        .iter()
+                        .map(|p| crate::pivot_sync::PortablePivotModel::from_model(p, wb))
+                        .filter(|p| p.valid(sheet_count))
+                        .collect(),
+                );
+                self.pivots_removed_parts = wb
+                    .pivots_removed_parts
+                    .iter()
+                    .filter(|p| p.len() <= crate::sync::MAX_SHORT_TEXT)
+                    .cloned()
+                    .collect();
+                self.pivot_calc_fields = wb
+                    .pivot_calc_fields
+                    .iter()
+                    .filter(|(si, n, f)| {
+                        *si < sheet_count
+                            && n.len() <= crate::sync::MAX_SHORT_TEXT
+                            && f.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
+                    })
+                    .cloned()
+                    .collect();
                 self.pivot_shifts = wb
                     .pivot_shifts
                     .iter()
@@ -1822,6 +1898,102 @@ impl CellShiftOverlay {
                     .collect();
             }
         }
+    }
+
+    /// Whether this overlay carries an authoritative `pivot_models` list (true for
+    /// current producers; false for legacy overlays that omitted `pivot_models`).
+    pub fn has_pivot_models(&self) -> bool {
+        self.pivot_models.is_some()
+    }
+
+    /// Reconcile `wb.sheets` to match this authoritative overlay's sheet list
+    /// BEFORE applying cell snapshots and calling [`Self::apply_to`] /
+    /// [`Self::apply_to_adopting_sheets`].
+    ///
+    /// - Matches existing sheets first by OOXML `source_part` (surviving renames
+    ///   and reorders on disk-backed `.xlsx` files), then by case-insensitive name.
+    /// - When `preserve_local_extras` is `true` (disk-backed join/resync), matched
+    ///   worksheets retain their unmodeled local extras (`charts`, `pictures`,
+    ///   `textboxes`, `source_part`, `identity`, `saved_cells`, `source_cells`),
+    ///   host-added sheets become fresh [`Sheet::new`] instances, and host-deleted
+    ///   sheets are dropped.
+    /// - When `preserve_local_extras` is `false` (blank/single-file join), every
+    ///   sheet is cleanly aligned to the overlay (preserving matched `identity`
+    ///   when names match, without retaining stale local cells or drawings).
+    pub fn reconcile_sheets(&self, wb: &mut Workbook, preserve_local_extras: bool) -> bool {
+        if !self.wire_valid() || self.sheets.is_empty() {
+            return false;
+        }
+        let unchanged = wb.sheets.len() == self.sheets.len()
+            && wb.sheets.iter().zip(&self.sheets).all(|(local, ov)| {
+                local.name == ov.name
+                    && (!preserve_local_extras
+                        || ov.source_part.is_none()
+                        || local.source_part == ov.source_part)
+            });
+        if unchanged && preserve_local_extras {
+            return true;
+        }
+
+        let mut old_sheets: Vec<Option<Sheet>> = wb.sheets.drain(..).map(Some).collect();
+        let mut reconciled: Vec<Option<Sheet>> = vec![None; self.sheets.len()];
+
+        // Pass 1: exact OOXML `source_part` match (handles renames + reorders).
+        for (dst_idx, ov) in self.sheets.iter().enumerate() {
+            let Some(part) = ov.source_part.as_deref().filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            if let Some(slot) = old_sheets
+                .iter_mut()
+                .find(|s| s.as_ref().is_some_and(|sh| sh.source_part.as_deref() == Some(part)))
+            {
+                let mut matched = slot.take().unwrap();
+                if preserve_local_extras {
+                    if matched.name != ov.name {
+                        matched.name.clone_from(&ov.name);
+                    }
+                    reconciled[dst_idx] = Some(matched);
+                } else {
+                    let mut fresh = Sheet::new(ov.name.clone());
+                    fresh.identity = matched.identity;
+                    reconciled[dst_idx] = Some(fresh);
+                }
+            }
+        }
+
+        // Pass 2: case-insensitive name match for remaining slots.
+        for (dst_idx, ov) in self.sheets.iter().enumerate() {
+            if reconciled[dst_idx].is_some() {
+                continue;
+            }
+            if let Some(slot) = old_sheets
+                .iter_mut()
+                .find(|s| s.as_ref().is_some_and(|sh| sh.name.eq_ignore_ascii_case(&ov.name)))
+            {
+                let mut matched = slot.take().unwrap();
+                if preserve_local_extras {
+                    if matched.name != ov.name {
+                        matched.name.clone_from(&ov.name);
+                    }
+                    reconciled[dst_idx] = Some(matched);
+                } else {
+                    let mut fresh = Sheet::new(ov.name.clone());
+                    fresh.identity = matched.identity;
+                    reconciled[dst_idx] = Some(fresh);
+                }
+            }
+        }
+
+        // Pass 3: create fresh sheets for any host-added worksheets.
+        wb.sheets = reconciled
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| opt.unwrap_or_else(|| Sheet::new(self.sheets[i].name.clone())))
+            .collect();
+        wb.calc_pending_sheets.retain(|&si| si < wb.sheets.len());
+        wb.bump_coord_epoch();
+        wb.dirty = true;
+        true
     }
 
     pub fn apply_to(&self, wb: &mut Workbook) -> bool {
@@ -1864,6 +2036,15 @@ impl CellShiftOverlay {
         if let Some(assets) = &self.cell_images {
             wb.cell_image_catalog = assets.keys().cloned().collect();
             wb.cell_images.clone_from(assets);
+        }
+        if let Some(d1904) = self.date_system_1904 {
+            wb.date_system = if d1904 {
+                crate::model::DateSystem::D1904
+            } else {
+                crate::model::DateSystem::D1900
+            };
+        } else if adopt_sheets {
+            wb.date_system = crate::model::DateSystem::D1900;
         }
         let palette: Vec<_> = self
             .palette
@@ -1937,15 +2118,6 @@ impl CellShiftOverlay {
                 dst.pictures_dirty = true;
             }
             dst.coordinates_shifted();
-        }
-        if let Some(d1904) = self.date_system_1904 {
-            wb.date_system = if d1904 {
-                crate::model::DateSystem::D1904
-            } else {
-                crate::model::DateSystem::D1900
-            };
-        } else if adopt_sheets {
-            wb.date_system = crate::model::DateSystem::D1900;
         }
         // 仅当新版宿主显式携带计算模式字段（Some）时才覆盖；旧版 1.90 宿主省略字段（None）时，
         // 已有本地文件的访客必须保留其本地计算设置，仅空白单文件访客按默认初始化。
@@ -2196,7 +2368,16 @@ impl CellShiftOverlay {
                 }
             }
             P::Pivots => {
-                if full || !self.pivots.is_empty() {
+                if let Some(models) = &self.pivot_models {
+                    wb.pivots = models.iter().map(|m| m.to_model(wb)).collect();
+                    if wb.pivots_removed_parts != self.pivots_removed_parts {
+                        wb.pivots_removed_parts
+                            .clone_from(&self.pivots_removed_parts);
+                    }
+                    if wb.pivot_calc_fields != self.pivot_calc_fields {
+                        wb.pivot_calc_fields.clone_from(&self.pivot_calc_fields);
+                    }
+                } else if full || !self.pivots.is_empty() {
                     let mut used = vec![false; self.pivots.len()];
                     let sheets_ref = &wb.sheets;
                     let removed_parts = &mut wb.pivots_removed_parts;
@@ -2227,5 +2408,172 @@ impl CellShiftOverlay {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pivot_overlay_tests {
+    use super::*;
+    use crate::charts::{Chart, ChartKind};
+    use crate::model::{Cell, Value};
+    use crate::pic::Picture;
+    use crate::pivot::Agg;
+    use crate::pivot_engine::{
+        PivotStyleTheme, PivotTableModel, compute_table_with_styles, write_table_styled,
+    };
+    use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+    use crate::textbox::TextBox;
+
+    fn make_sales_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Sales".into();
+        wb.sheets[0].source_part = Some("xl/worksheets/sheet1.xml".into());
+        wb.sheets[0].set(0, 0, Cell { value: Value::text("区域"), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::text("金额"), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::text("华东"), formula: None });
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(120.0), formula: None });
+        wb.sheets[0].set(2, 0, Cell { value: Value::text("华北"), formula: None });
+        wb.sheets[0].set(2, 1, Cell { value: Value::Number(80.0), formula: None });
+        wb
+    }
+
+    #[test]
+    fn overlay_captures_and_restores_full_pivot_models_and_legacy_fallback() {
+        let mut host = make_sales_wb();
+        let spec = PivotSpec2 {
+            source: (0, 0, 2, 1),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: Some("合计".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "PivotOverlay1".into(),
+            "Sales".into(),
+            Some(host.sheets[0].identity),
+            0,
+            (0, 4),
+            spec,
+        );
+        model.options.style_theme = PivotStyleTheme::Amber;
+        let computed = compute_table_with_styles(&host.sheets[0], &host.styles, &model);
+        let rect = write_table_styled(&mut host.sheets[0], &mut host.styles, (0, 4), &computed, &model);
+        model.rect = rect;
+        model.last_meta = computed.meta;
+        model.last_meta.rect = rect;
+        host.pivots.push(model.clone());
+        host.pivots_removed_parts.push("xl/pivotTables/pivotTable9.xml".into());
+        host.pivot_calc_fields.push((0, "税额".into(), "=金额*0.13".into()));
+
+        let overlay = CellShiftOverlay::capture(&host);
+        assert_eq!(overlay.format_version(), CURRENT_OVERLAY_FORMAT_VERSION);
+        assert_eq!(CURRENT_OVERLAY_FORMAT_VERSION, 1);
+        assert!(overlay.wire_valid());
+        assert!(overlay.pivot_models.is_some());
+        assert_eq!(overlay.pivots.len(), 1, "legacy PivotGeometry must still be emitted");
+
+        let json = serde_json::to_string(&overlay).unwrap();
+        let decoded: CellShiftOverlay = serde_json::from_str(&json).unwrap();
+        assert!(decoded.wire_valid());
+
+        // Blank guest joins with cells copied + overlay applied.
+        let mut guest = Workbook::new_blank();
+        assert!(decoded.reconcile_sheets(&mut guest, false));
+        for (k, view) in host.sheets[0].iter_views() {
+            guest.sheets[0].set(k.row, k.col, view.to_cell());
+        }
+        assert!(decoded.apply_to_adopting_sheets(&mut guest));
+        assert_eq!(guest.pivots.len(), 1);
+        assert_eq!(guest.pivots[0].name, "PivotOverlay1");
+        assert_eq!(guest.pivots[0].options.style_theme, PivotStyleTheme::Amber);
+        assert_eq!(guest.pivots[0].source_sheet_id, Some(guest.sheets[0].identity));
+        assert!(!guest.pivots[0].last_meta.filter_buttons.is_empty());
+        assert_eq!(guest.pivots_removed_parts, vec!["xl/pivotTables/pivotTable9.xml"]);
+        assert_eq!(guest.pivot_calc_fields, vec![(0, "税额".into(), "=金额*0.13".into())]);
+
+        // Legacy overlay JSON omitting `pivot_models` falls back to `PivotGeometry`.
+        let mut legacy = decoded.clone();
+        legacy.pivot_models = None;
+        legacy.pivots_removed_parts.clear();
+        legacy.pivot_calc_fields.clear();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("pivot_models"));
+        let legacy_decoded: CellShiftOverlay = serde_json::from_str(&legacy_json).unwrap();
+        assert!(legacy_decoded.wire_valid());
+        let mut legacy_guest = make_sales_wb();
+        legacy_guest.pivots.push(model.clone());
+        legacy_guest.pivots[0].anchor = (9, 9);
+        assert!(legacy_decoded.apply_to(&mut legacy_guest));
+        assert_eq!(legacy_guest.pivots.len(), 1);
+        assert_eq!(legacy_guest.pivots[0].anchor, (0, 4));
+    }
+
+    #[test]
+    fn overlay_reconcile_sheets_preserves_disk_backed_extras_across_insert_rename_and_delete() {
+        // Host started from sheet1.xml ("Sales"), renamed it to "销售明细", and inserted a new pivot sheet at index 0.
+        let mut host = make_sales_wb();
+        host.sheets[0].name = "销售明细".into();
+        let new_pivot_sheet = Sheet::new("透视汇总");
+        assert!(crate::sheet_ops::insert_sheet(&mut host, 0, new_pivot_sheet));
+        let overlay = CellShiftOverlay::capture(&host);
+        assert_eq!(overlay.sheet_names(), vec!["透视汇总", "销售明细"]);
+
+        // Disk-backed guest opened the original file before host's edits: [Sales (sheet1.xml, chart, pic, textbox), ExtraOld].
+        let mut guest = make_sales_wb();
+        let orig_identity = guest.sheets[0].identity;
+        guest.sheets[0].charts.push(Chart {
+            kind: ChartKind::Column,
+            title: "KeepMe".into(),
+            part: "xl/charts/chart1.xml".into(),
+            ..Chart::default()
+        });
+        guest.sheets[0].pictures.push(Picture {
+            rect: (1, 1, 5, 5),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: None,
+            ext: "png".into(),
+            name: "Pic1".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        guest.sheets[0].textboxes.push(TextBox {
+            id: 7,
+            from: (0, 0, 0, 0),
+            to: (2, 0, 2, 0),
+            text: "KeepTextBox".into(),
+            ..TextBox::default()
+        });
+        guest.sheets.push(Sheet::new("ExtraOld"));
+
+        assert!(overlay.reconcile_sheets(&mut guest, true));
+        assert_eq!(guest.sheets.len(), 2);
+        assert_eq!(guest.sheets[0].name, "透视汇总");
+        assert!(guest.sheets[0].source_part.is_none());
+        assert!(guest.sheets[0].charts.is_empty());
+        assert_eq!(guest.sheets[1].name, "销售明细");
+        assert_eq!(guest.sheets[1].identity, orig_identity);
+        assert_eq!(guest.sheets[1].source_part.as_deref(), Some("xl/worksheets/sheet1.xml"));
+        assert_eq!(guest.sheets[1].charts.len(), 1);
+        assert_eq!(guest.sheets[1].pictures.len(), 1);
+        assert_eq!(guest.sheets[1].textboxes.len(), 1);
+        assert!(overlay.apply_to(&mut guest));
+
+        // Blank reconciliation (`preserve_local_extras = false`) drops stale local extras cleanly.
+        let mut blank_guest = make_sales_wb();
+        blank_guest.sheets[0].charts.push(Chart::default());
+        assert!(overlay.reconcile_sheets(&mut blank_guest, false));
+        assert_eq!(blank_guest.sheets.len(), 2);
+        assert_eq!(blank_guest.sheets[0].name, "透视汇总");
+        assert_eq!(blank_guest.sheets[1].name, "销售明细");
+        assert!(blank_guest.sheets[1].charts.is_empty());
+        assert!(blank_guest.sheets[1].source_part.is_none());
     }
 }

@@ -4,7 +4,7 @@ use crate::{
     model::{DateSystem, Value},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DateUnit {
     Day,
     Week,
@@ -12,7 +12,7 @@ pub enum DateUnit {
     Quarter,
     Year,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DateFilterKind {
     Equal,
     NotEqual,
@@ -83,7 +83,7 @@ impl DateFilterKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DateFilter {
     pub kind: DateFilterKind,
     pub first: Option<f64>,

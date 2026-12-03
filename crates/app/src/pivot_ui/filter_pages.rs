@@ -48,10 +48,10 @@ fn page_sheet_name(caption: &str, used: &mut HashSet<String>, next_sheet: &mut u
 
 impl SheetApp {
     fn filter_pages_guard(&self, id: u64) -> Result<&PivotTableModel, String> {
-        if let Some(reason) = self.sheet_structure_unavailable_reason() {
+        if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
             return Err(reason.to_owned());
         }
-        if self.is_edit_blocked() || self.room_lost {
+        if self.is_edit_blocked() {
             return Err("当前工作簿不可编辑，无法生成报表筛选页".into());
         }
         if self.pivot_ui.bg_rx.is_some() {
@@ -138,7 +138,7 @@ impl SheetApp {
         }
     }
 
-    pub(super) fn show_pivot_filter_pages(&mut self, id: u64, col: u32) -> Result<usize, String> {
+    pub(crate) fn show_pivot_filter_pages(&mut self, id: u64, col: u32) -> Result<usize, String> {
         self.filter_pages_guard(id)?;
         if !self.finish_pending_edit() {
             return Err("请先完成当前单元格编辑".into());
@@ -591,7 +591,10 @@ mod tests {
         assert_eq!(app.wb.sheets.len(), 2);
         app.wb.protection = None;
         app.room_lost = true;
-        assert!(app.show_pivot_filter_pages(id, 0).is_err());
+        assert!(app.can_show_pivot_filter_pages());
+        assert_eq!(app.show_pivot_filter_pages(id, 0).unwrap(), 8);
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheets.len(), 2);
         app.room_lost = false;
         app.wb.pivots[0].spec.filters[0].keep = vec!["West".into()];
         assert_eq!(app.show_pivot_filter_pages(id, 0).unwrap(), 7);

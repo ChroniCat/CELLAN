@@ -459,9 +459,30 @@ impl SheetApp {
             && !self.block_unsynced_guest_edit(action)
     }
 
+    pub(super) fn chart_edit_allowed(&mut self, idx: usize, action: &str) -> bool {
+        let is_pivot_chart = self
+            .wb
+            .sheets
+            .get(self.sheet_idx)
+            .and_then(|sh| sh.charts.get(idx))
+            .is_some_and(|ch| !ch.pivot_source.is_empty());
+        if is_pivot_chart {
+            !self.waiting_for_shared_snapshot()
+                && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, action)
+        } else {
+            self.object_edit_allowed(action)
+        }
+    }
+
     /// 立即向当前表插入一张纯内存图表（支持未保存工作簿，进入撤销栈，自动选中并打开设计器）。
     pub(crate) fn insert_chart_in_memory(&mut self, mut ch: Chart) -> Option<usize> {
-        if !self.object_edit_allowed("插入图表") { return None; }
+        let allowed = if ch.pivot_source.is_empty() {
+            self.object_edit_allowed("插入图表")
+        } else {
+            !self.waiting_for_shared_snapshot()
+                && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入图表")
+        };
+        if !allowed { return None; }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         let existing_count = self.wb.sheets[sh_idx].charts.len() as u32;
@@ -527,7 +548,7 @@ impl SheetApp {
         label: &str,
         f: impl FnOnce(&mut Chart) -> bool,
     ) -> bool {
-        if !self.object_edit_allowed(label) { return false; }
+        if !self.chart_edit_allowed(idx, label) { return false; }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         if idx >= self.wb.sheets[sh_idx].charts.len() {
@@ -625,7 +646,7 @@ impl SheetApp {
     }
 
     pub(crate) fn reorder_chart(&mut self, idx: usize, front: bool) {
-        if !self.object_edit_allowed("调整图表层级") { return; }
+        if !self.chart_edit_allowed(idx, "调整图表层级") { return; }
         self.flush_chart_pending_undo();
         let si = self.sheet_idx;
         let sh = self.wb.sheet_mut(si);
@@ -648,7 +669,7 @@ impl SheetApp {
 
     /// 删除指定下标的图表（纯内存 + 登记 `deleted_charts` 以便保存时清理 zip 部件 + 完整可撤销）。
     pub(crate) fn delete_chart_at(&mut self, idx: usize) {
-        if !self.object_edit_allowed("删除图表") { return; }
+        if !self.chart_edit_allowed(idx, "删除图表") { return; }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         if idx >= self.wb.sheets[sh_idx].charts.len() {
@@ -1554,7 +1575,7 @@ impl SheetApp {
     }
 
     fn live_edit_chart(&mut self, ci: usize, label: &str, f: impl FnOnce(&mut Chart)) {
-        if !self.object_edit_allowed(label) { return; }
+        if !self.chart_edit_allowed(ci, label) { return; }
         self.capture_chart_pending_undo(label);
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if let Some(ch) = sh.charts.get_mut(ci) {

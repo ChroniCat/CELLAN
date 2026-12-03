@@ -822,7 +822,7 @@ impl SheetApp {
                             started = Some(drag);
                         }
                     }
-                    self.chart_drag = started.filter(|_| self.object_edit_allowed("调整图表"));
+                    self.chart_drag = started.filter(|d| self.chart_edit_allowed(d.idx, "调整图表"));
                     if self.chart_drag.is_some() { self.bind_layout_drag(); }
                 }
             }

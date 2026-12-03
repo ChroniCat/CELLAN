@@ -765,7 +765,9 @@ impl SheetApp {
         }
         let (src_idx, src_rect) =
             parse_pivot_source_text(&self.wb, wiz.source_sheet_idx, &wiz.source_text)?;
-        validate_pivot_headers(self.wb.sheet(src_idx), src_rect)?;
+        if computed.is_none() {
+            validate_pivot_headers(self.wb.sheet(src_idx), src_rect)?;
+        }
         let src_sheet_name = self.wb.sheets[src_idx].name.clone();
         let src_sheet_id = self.wb.sheets[src_idx].identity;
         let src_rev = self.wb.sheets[src_idx].cell_revision();
@@ -813,7 +815,7 @@ impl SheetApp {
 
         let dest_base_idx = wiz.dest_sheet_idx.min(self.wb.sheets.len().saturating_sub(1));
         let (target_sheet_idx, anchor) = if wiz.dest_new_sheet {
-            if let Some(reason) = self.sheet_structure_unavailable_reason() {
+            if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
                 return Err(reason.into());
             }
             (dest_base_idx + 1, (2, 0))
@@ -930,9 +932,6 @@ impl SheetApp {
     }
 
     fn check_pivot_write(&self, sheet_idx: usize, rect: Region) -> Result<(), String> {
-        if self.net.is_some() || self.room_lost {
-            return Err("协作期间无法同步透视表结构修改，请在本地工作簿或退出协作后操作".into());
-        }
         let sheet = &self.wb.sheets[sheet_idx];
         if let Some(protection) = &sheet.protection
             && (!protection.can(sheetcore::protection::ProtOp::PivotTables)
@@ -1438,7 +1437,12 @@ impl SheetApp {
         );
         let previous = pivots_before.iter().find(|p| p.id == pivot_id);
         let old_name = previous.map_or(name.as_str(), |p| p.name.as_str());
-        let linked_charts = self.update_pivot_charts(pidx, old_name, target_sheet, record_undo);
+        let linked_charts = self.update_pivot_charts(
+            pidx,
+            old_name,
+            target_sheet,
+            record_undo || self.net.is_some() || self.room_lost,
+        );
 
         let deltas = build_rect_deltas(
             target_sheet,
@@ -1472,8 +1476,34 @@ impl SheetApp {
                 },
             );
         } else {
+            let col_widths = build_col_width_deltas(
+                &before_widths,
+                &self.wb.sheets[target_sheet],
+                full_r.1,
+                full_r.3,
+            );
             let mut changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
             changed.push((target_sheet, anchor.0, anchor.1));
+            let was_shared_only = self.only_shared_or_pending_pivot_edits();
+            let sync_payload = (self.net.is_some() || self.room_lost).then(|| {
+                let temp_edit = PivotUndoEdit {
+                    relocation: None,
+                    target_sheet,
+                    inserted_sheets: Vec::new(),
+                    linked_charts,
+                    deltas,
+                    col_widths,
+                    pivots_before,
+                    pivots_after: self.wb.pivots.clone(),
+                    removed_before,
+                    removed_after: self.wb.pivots_removed_parts.clone(),
+                };
+                let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+                    label, &temp_edit, &self.wb, true,
+                );
+                let base_sheets = Self::pre_pivot_sheet_names(&self.wb, &patch, &[]);
+                (patch, base_sheets)
+            });
             let effects = sheetcore::tx::TxEffects {
                 recalc: sheetcore::tx::RecalcScope::Cells(changed),
                 invalidate_render_caches: true,
@@ -1481,6 +1511,9 @@ impl SheetApp {
                 ..Default::default()
             };
             self.apply_tx_effects(label, &effects);
+            if let Some((patch, base_sheets)) = sync_payload {
+                self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+            }
         }
         self.sync_same_sheet_pivot_revs_after_recalc(
             target_sheet,
@@ -1511,7 +1544,7 @@ impl SheetApp {
         true
     }
 
-    fn update_pivot_charts(&mut self, pidx: usize, old_name: &str, old_sheet: usize, record_undo: bool) -> Vec<sheetcore::undo::PivotChartData> {
+    fn update_pivot_charts(&mut self, pidx: usize, old_name: &str, old_sheet: usize, collect_links: bool) -> Vec<sheetcore::undo::PivotChartData> {
         let target_sheet = self.wb.pivots[pidx].target_sheet;
         let report_sheet = self.wb.sheets[target_sheet].name.clone();
         let name = self.wb.pivots[pidx].name.clone();
@@ -1569,7 +1602,7 @@ impl SheetApp {
                 std::mem::replace(&mut ch.series, series),
                 std::mem::replace(&mut ch.pivot_source, new_link),
             );
-            if record_undo {
+            if collect_links {
                 linked_charts.push(sheetcore::undo::PivotChartData {
                     sheet_id: target.identity,
                     chart_id: ch.uid.raw(),
@@ -1940,6 +1973,18 @@ impl SheetApp {
             }
             return;
         }
+        // Connected `pivot_sync` guests defer automatic background refresh to the host
+        // so host broadcasts a single authoritative `PivotSyncCommitted` (zero ping-pong).
+        // Local, solo host, multi-user host, offline `room_lost` guests, and legacy `!pivot_sync`
+        // guests run auto-refresh locally without restriction.
+        if !self.room_lost
+            && self
+                .net
+                .as_ref()
+                .is_some_and(|n| !n.hosting && n.is_live() && n.supports_pivot_sync())
+        {
+            return;
+        }
         let mut to_refresh = Vec::new();
         for p in &self.wb.pivots {
             if !p.options.auto_refresh {
@@ -1985,7 +2030,7 @@ impl SheetApp {
         if self.edit_blocked() {
             return true;
         }
-        if let Some(reason) = self.sheet_structure_unavailable_reason() {
+        if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
             self.status = reason.into();
             return true;
         }
@@ -2136,19 +2181,37 @@ impl SheetApp {
         detail_sh.styles_dirty = true;
 
         let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Insert {
-                index: ins_idx,
-                sheet: detail_sh,
-            },
-        );
-        if self
-            .execute_local_tx(intent, Some(format!("下钻明细「{sh_name}」")), prev_focus)
-            .is_err()
-        {
+        let pivots_before = self.wb.pivots.clone();
+        let removed_before = self.wb.pivots_removed_parts.clone();
+        let sheet_undo = detail_sh.clone();
+        self.remember_sheet_view();
+        if !sheetcore::sheet_ops::insert_sheet(&mut self.wb, ins_idx, detail_sh) {
             self.status = format!("下钻明细失败：无法创建工作表「{sh_name}」");
             return true;
         }
+        self.selected_sheets.clear();
+        self.clear_internal_clip();
+        self.commit_pivot_tx(
+            format!("下钻明细「{sh_name}」"),
+            prev_focus,
+            PivotUndoEdit {
+                relocation: None,
+                target_sheet: ins_idx,
+                inserted_sheets: vec![(ins_idx, sheet_undo)],
+                linked_charts: Vec::new(),
+                deltas: Vec::new(),
+                col_widths: Vec::new(),
+                pivots_before,
+                pivots_after: self.wb.pivots.clone(),
+                removed_before,
+                removed_after: self.wb.pivots_removed_parts.clone(),
+            },
+        );
+        self.load_sheet_view(ins_idx);
+        self.sel = (0, 0);
+        self.sel_end = (0, 0);
+        self.extra_sel.clear();
+        self.ensure_visible();
         self.status = format!("已下钻明细「{sh_name}」：共 {data_rows} 条源记录（可 Ctrl+Z 撤销）");
         true
     }
@@ -3131,7 +3194,7 @@ impl SheetApp {
                         ui.label("放置位置");
                         ui.horizontal(|ui| {
                             let prev_new = wiz.dest_new_sheet;
-                            ui.add_enabled_ui(self.sheet_structure_unavailable_reason().is_none(), |ui| {
+                            ui.add_enabled_ui(self.pivot_new_sheet_unavailable_reason().is_none(), |ui| {
                                 ui.radio_value(&mut wiz.dest_new_sheet, true, "新工作表");
                             });
                             ui.radio_value(&mut wiz.dest_new_sheet, false, "现有工作表");
@@ -7231,16 +7294,6 @@ fn pick_default_pivot_destination(
         max_col = if has_any { max_col.max(uc2) } else { uc2 };
         has_any = true;
     }
-    if let Some((sr, sc)) = sh.styles.max_coords() {
-        if sc.saturating_add(est_w).saturating_add(2) < sheetcore::sync::MAX_COLS {
-            max_col = if has_any { max_col.max(sc) } else { sc };
-            has_any = true;
-        }
-        if sr.saturating_add(est_h).saturating_add(2) < sheetcore::sync::MAX_ROWS {
-            max_row = if has_any { max_row.max(sr) } else { sr };
-            has_any = true;
-        }
-    }
     for pr in existing_pivot_rects(wb, dest_si) {
         max_row = if has_any { max_row.max(pr.2) } else { pr.2 };
         max_col = if has_any { max_col.max(pr.3) } else { pr.3 };
@@ -7257,15 +7310,11 @@ fn pick_default_pivot_destination(
         has_any = true;
     }
 
-    // 2. 源表同页时，优先放到源表右侧空一列的位置，并避开既有内容/透视表/样式
+    // 2. 源表同页时，优先放到源表右侧空一列的位置，并优先就近向右探测空闲位，避免受远端单格/样式干扰跳到极端列
     if let Some(src) = same_sheet_source {
         let start_col = src.3.saturating_add(2);
         if fits(src.0, start_col) {
             return (src.0, start_col);
-        }
-        let right_of_all = max_col.saturating_add(2);
-        if right_of_all != start_col && fits(src.0, right_of_all) {
-            return (src.0, right_of_all);
         }
         let step = est_w.max(3).saturating_add(1);
         let mut c = start_col;
@@ -7277,6 +7326,10 @@ fn pick_default_pivot_destination(
             if fits(src.0, c) {
                 return (src.0, c);
             }
+        }
+        let right_of_all = max_col.saturating_add(2);
+        if right_of_all != start_col && fits(src.0, right_of_all) {
+            return (src.0, right_of_all);
         }
     } else if has_any {
         let right_of_all = max_col.saturating_add(2);

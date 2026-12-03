@@ -315,12 +315,13 @@ fn pivot_move_and_clear_keep_the_report_intact_when_an_edit_cannot_be_applied() 
     app.joined_doc = true;
     wiz.dest_new_sheet = false;
     wiz.dest_cell_text = "Report!F1".into();
-    assert!(app.try_create_pivot_from_plan(&wiz, None).unwrap_err().contains("协作"));
+    assert!(app.try_create_pivot_from_plan(&wiz, None).is_ok());
+    assert_eq!(app.wb.pivots[0].anchor, (0, 5));
+    app.sel = (0, 5);
+    app.sel_end = app.sel;
     app.run_pivot_command("PivotClearFields");
-    assert!(app.status.contains("协作"));
-    assert_eq!(app.wb.pivots[0].spec.values.len(), 1);
-    assert_eq!(app.wb.pivots[0].anchor, (0, 0));
-    assert_eq!(app.undo.depth(), depth);
+    assert!(app.wb.pivots[0].spec.values.is_empty());
+    assert_eq!(app.undo.depth().0, depth.0 + 2);
 }
 
 #[test]
@@ -1286,4 +1287,375 @@ fn pivot_batch3_non_intrusive_slicer_report_connections_select_regions_and_grid_
     assert_eq!(s.top_n.unwrap().value_idx, 1);
     f.clear_field_filter();
     assert!(!f.has_active_filter());
+}
+
+#[test]
+fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
+    let _env = TestEnv::new("pivot-zero-collab-restrictions");
+
+    enum Mode {
+        SoloHost,
+        MultiHost,
+        CollabGuest,
+        OfflineRoomLost,
+        OfflineRoomLostNoNet,
+    }
+
+    for mode in [
+        Mode::SoloHost,
+        Mode::MultiHost,
+        Mode::CollabGuest,
+        Mode::OfflineRoomLost,
+        Mode::OfflineRoomLostNoNet,
+    ] {
+        let mut app = report_app(false);
+        // Add a second row so drill-down, filter pages, calc fields, and slicers have rich data.
+        let src = app.wb.sheet_mut(0);
+        src.set(2, 0, text("South"));
+        src.set(2, 1, number(250.0));
+        app.wb.pivots[0].spec.source = (0, 0, 2, 1);
+        app.wb.pivots[0].spec.filters = vec![FilterField { col: 0, keep: Vec::new() }];
+        app.wb.pivots[0].options.calc_fields = vec![("Double".into(), "Amount * 2".into())];
+        let pid0 = app.wb.pivots[0].id;
+        assert!(app.recompute_pivot_by_id_checked(pid0, "seed", false));
+
+        let mut _keep_alive_peer: Option<crate::net::Net> = None;
+        match mode {
+            Mode::SoloHost => {
+                let (host_net, _port) = crate::net::host_for_test(1, "SoloHost", "pivot.xlsx", "pw");
+                app.net = Some(host_net);
+            }
+            Mode::MultiHost => {
+                let (host_net, port) = crate::net::host_for_test(1, "MultiHost", "pivot.xlsx", "pw");
+                let addr = format!("127.0.0.1:{port}");
+                _keep_alive_peer = Some(
+                    crate::net::join(2, "GuestPeer".into(), "pivot.xlsx".into(), &addr, "pw".into())
+                        .unwrap(),
+                );
+                app.net = Some(host_net);
+            }
+            Mode::CollabGuest => {
+                let (host_net, port) = crate::net::host_for_test(1, "HostPeer", "pivot.xlsx", "pw");
+                let addr = format!("127.0.0.1:{port}");
+                _keep_alive_peer = Some(host_net);
+                app.net = Some(
+                    crate::net::join(2, "CollabGuest".into(), "pivot.xlsx".into(), &addr, "pw".into())
+                        .unwrap(),
+                );
+                app.joined_doc = true;
+            }
+            Mode::OfflineRoomLost => {
+                let (host_net, port) = crate::net::host_for_test(1, "HostPeer", "pivot.xlsx", "pw");
+                let addr = format!("127.0.0.1:{port}");
+                _keep_alive_peer = Some(host_net);
+                app.net = Some(
+                    crate::net::join(2, "LostGuest".into(), "pivot.xlsx".into(), &addr, "pw".into())
+                        .unwrap(),
+                );
+                app.joined_doc = true;
+                app.room_lost = true;
+            }
+            Mode::OfflineRoomLostNoNet => {
+                app.room_lost = true;
+            }
+        }
+
+        // 0) New-sheet helper has zero collab restriction (only lock_structure / open_rx).
+        assert!(app.pivot_new_sheet_unavailable_reason().is_none());
+
+        // 1) Create pivot on existing sheet
+        app.sheet_idx = 0;
+        app.sel = (1, 0);
+        app.sel_end = app.sel;
+        app.open_pivot_create_wizard(Some((0, 0, 2, 1)));
+        let mut wiz_same = app.pivot_ui.create_wizard.take().unwrap();
+        wiz_same.dest_new_sheet = false;
+        wiz_same.dest_cell_text = "E1".into();
+        app.try_create_pivot_from_plan(&wiz_same, None).unwrap();
+        let pid_same = app.wb.pivots.last().unwrap().id;
+        assert_eq!(app.wb.pivots.last().unwrap().anchor, (0, 4));
+
+        // 2) Create pivot on NEW sheet
+        app.sheet_idx = 0;
+        app.open_pivot_create_wizard(Some((0, 0, 2, 1)));
+        let mut wiz_new = app.pivot_ui.create_wizard.take().unwrap();
+        wiz_new.dest_new_sheet = true;
+        let sheets_before_new = app.wb.sheets.len();
+        app.try_create_pivot_from_plan(&wiz_new, None).unwrap();
+        assert_eq!(app.wb.sheets.len(), sheets_before_new + 1);
+        let pid_new = app.wb.pivots.last().unwrap().id;
+
+        // 3) Edit fields & refresh
+        let idx_same = app.wb.pivots.iter().position(|p| p.id == pid_same).unwrap();
+        let mut edited = app.wb.pivots[idx_same].clone();
+        edited.spec.rows = vec![AxisField::plain(0)];
+        edited.spec.values = vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }];
+        app.apply_pivot_field_layout(idx_same, edited, "添加字段", true);
+        assert_eq!(app.wb.pivots[idx_same].spec.values.len(), 1);
+        app.wb.sheet_mut(0).set(2, 1, number(300.0));
+        assert!(app.recompute_pivot_by_id_checked(pid_same, "手动刷新", true));
+
+        // 4) Move pivot (existing sheet AND new sheet)
+        let target_si = app.wb.pivots[idx_same].target_sheet;
+        app.sheet_idx = target_si;
+        app.sel = app.wb.pivots[idx_same].anchor;
+        app.sel_end = app.sel;
+        app.run_pivot_command("PivotMove");
+        let mut move_wiz = app.pivot_ui.create_wizard.take().unwrap();
+        move_wiz.dest_new_sheet = false;
+        move_wiz.dest_cell_text = "K1".into();
+        app.try_create_pivot_from_plan(&move_wiz, None).unwrap();
+        let idx_same = app.wb.pivots.iter().position(|p| p.id == pid_same).unwrap();
+        assert_eq!(app.wb.pivots[idx_same].anchor, (0, 10));
+
+        app.sel = (0, 10);
+        app.sel_end = app.sel;
+        app.run_pivot_command("PivotMove");
+        let mut move_new_wiz = app.pivot_ui.create_wizard.take().unwrap();
+        move_new_wiz.dest_new_sheet = true;
+        let sheets_before_move_new = app.wb.sheets.len();
+        app.try_create_pivot_from_plan(&move_new_wiz, None).unwrap();
+        assert_eq!(app.wb.sheets.len(), sheets_before_move_new + 1);
+
+        // 5) Insert slicer + click-filter + draw_modern_pivot_slicers not blocked
+        let idx_p0 = app.wb.pivots.iter().position(|p| p.id == pid0).unwrap();
+        let p0_sheet = app.wb.pivots[idx_p0].target_sheet;
+        app.sheet_idx = p0_sheet;
+        app.sel = app.wb.pivots[idx_p0].anchor;
+        app.sel_end = app.sel;
+        app.pivot_ui.active_pivot_id = Some(pid0);
+        let sid = next_pivot_id();
+        app.wb.pivots[idx_p0].options.slicers.push(PivotSlicerSpec {
+            id: sid,
+            col: 0,
+            title: "Region".into(),
+            ..Default::default()
+        });
+        assert!(!app.is_edit_blocked());
+        app.apply_pivot_report_connections(pid0, sid, &[pid0, pid_same]);
+        let idx_same = app.wb.pivots.iter().position(|p| p.id == pid_same).unwrap();
+        assert_eq!(app.wb.pivots[idx_same].options.slicers.len(), 1);
+
+        // 6) PivotChart creation must succeed with zero collab blocking
+        let charts_before = app.wb.sheet(p0_sheet).charts.len();
+        assert!(app.run_pivot_command("PivotChart"));
+        assert_eq!(app.wb.sheet(p0_sheet).charts.len(), charts_before + 1);
+
+        // 7) Filter pages & can_show_pivot_filter_pages
+        app.sheet_idx = p0_sheet;
+        app.sel = app.wb.pivots[idx_p0].anchor;
+        app.sel_end = app.sel;
+        app.pivot_ui.active_pivot_id = Some(pid0);
+        assert!(app.can_show_pivot_filter_pages());
+        let sheets_before_fp = app.wb.sheets.len();
+        let created_pages = app.show_pivot_filter_pages(pid0, 0).unwrap();
+        assert!(created_pages >= 2);
+        assert_eq!(app.wb.sheets.len(), sheets_before_fp + created_pages);
+
+        // 8) List formulas (creates new sheet)
+        let idx_p0 = app.wb.pivots.iter().position(|p| p.id == pid0).unwrap();
+        let p0_sheet = app.wb.pivots[idx_p0].target_sheet;
+        app.sheet_idx = p0_sheet;
+        app.sel = app.wb.pivots[idx_p0].anchor;
+        app.sel_end = app.sel;
+        app.pivot_ui.active_pivot_id = Some(pid0);
+        let sheets_before_lf = app.wb.sheets.len();
+        app.pivot_list_formulas();
+        assert_eq!(app.wb.sheets.len(), sheets_before_lf + 1);
+
+        // 9) Drill-down (creates new sheet via commit_pivot_tx)
+        let idx_p0 = app.wb.pivots.iter().position(|p| p.id == pid0).unwrap();
+        let p0_sheet = app.wb.pivots[idx_p0].target_sheet;
+        let (drill_r, drill_c) = {
+            let p = &app.wb.pivots[idx_p0];
+            let rel_r = p
+                .last_meta
+                .row_kinds
+                .iter()
+                .position(|k| *k == PivotRowKind::Detail)
+                .unwrap();
+            (p.anchor.0 + rel_r as u32, p.anchor.1 + p.last_meta.row_label_cols)
+        };
+        app.sheet_idx = p0_sheet;
+        app.sel = (drill_r, drill_c);
+        app.sel_end = app.sel;
+        let sheets_before_dd = app.wb.sheets.len();
+        assert!(app.try_drill_down_pivot_at(drill_r, drill_c));
+        assert_eq!(app.wb.sheets.len(), sheets_before_dd + 1);
+
+        // 10) Clear filters, clear fields, and delete pivot
+        let idx_p0 = app.wb.pivots.iter().position(|p| p.id == pid0).unwrap();
+        app.sheet_idx = app.wb.pivots[idx_p0].target_sheet;
+        app.sel = app.wb.pivots[idx_p0].anchor;
+        app.sel_end = app.sel;
+        app.pivot_ui.active_pivot_id = Some(pid0);
+        assert!(app.run_pivot_command("PivotClearFilters"));
+        assert!(app.run_pivot_command("PivotClearFields"));
+        let pivots_before_del = app.wb.pivots.len();
+        app.delete_pivot_by_id(pid_new);
+        assert_eq!(app.wb.pivots.len(), pivots_before_del - 1);
+
+        // 11) Workbook structure protection still gates new-sheet creation!
+        app.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        assert!(app.pivot_new_sheet_unavailable_reason().is_some());
+    }
+}
+
+#[test]
+fn pivot_drill_down_uses_pivot_tx_and_roundtrips_undo_redo_preserving_other_pivots() {
+    let _env = TestEnv::new("pivot-drill-down-tx");
+    let mut app = report_app(false);
+    // Add a 3rd sheet with a second pivot so inserting a drill-down sheet after Sheet[1] shifts it.
+    app.wb.sheets.push(Sheet::new("Later"));
+    let mut p2 = PivotTableModel::new(
+        "LaterPivot".into(),
+        "Data".into(),
+        Some(app.wb.sheets[0].identity),
+        2,
+        (0, 0),
+        app.wb.pivots[0].spec.clone(),
+    );
+    p2.ensure_ext_synced();
+    let pid2 = p2.id;
+    app.wb.pivots.push(p2);
+    assert!(app.recompute_pivot_by_id_checked(pid2, "init2", false));
+
+    app.sheet_idx = 1;
+    let (drill_r, drill_c) = {
+        let p = &app.wb.pivots[0];
+        let rel_r = p
+            .last_meta
+            .row_kinds
+            .iter()
+            .position(|k| *k == PivotRowKind::Detail)
+            .unwrap();
+        (p.anchor.0 + rel_r as u32, p.anchor.1 + p.last_meta.row_label_cols)
+    };
+    app.sel = (drill_r, drill_c);
+    app.sel_end = app.sel;
+    let ep0 = app.wb.coord_epoch();
+    assert!(app.try_drill_down_pivot_at(drill_r, drill_c));
+    assert_eq!(app.wb.sheets.len(), 4);
+    assert_eq!(app.sheet_idx, 2);
+    assert!(app.wb.coord_epoch() > ep0);
+    assert_eq!(app.wb.pivots[1].target_sheet, 3, "later pivot target_sheet must shift on drill-down insert");
+
+    // Undo restores sheet count, focus, and later pivot target_sheet
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheets.len(), 3);
+    assert_eq!(app.sheet_idx, 1);
+    assert_eq!(app.sel, (drill_r, drill_c));
+    assert_eq!(app.wb.pivots[1].target_sheet, 2);
+
+    // Redo re-inserts detail sheet and shifts later pivot again
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.sheets.len(), 4);
+    assert_eq!(app.sheet_idx, 2);
+    assert_eq!(app.wb.pivots[1].target_sheet, 3);
+}
+
+#[test]
+fn pivot_default_destination_ignores_full_row_iv_styles_and_still_rejects_real_content() {
+    let _env = TestEnv::new("pivot-ix1-iv-styles");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.show_start = false;
+    app.has_open_workbook = true;
+
+    let style_id = app.wb.styles.intern(sheetcore::style::CellStyle {
+        fill: Some([245, 247, 250]),
+        ..sheetcore::style::CellStyle::default_dark()
+    });
+
+    // 1) A1:F20 data + full-row explicit styling across A1:IV20 (cols 0..=255) -> must pick H1 (not IX1!)
+    {
+        let sh = app.wb.sheet_mut(0);
+        for c in 0..=5u32 {
+            sh.set(0, c, text(&format!("Col{c}")));
+        }
+        for r in 1..=19u32 {
+            sh.set(r, 0, text(if r % 2 == 0 { "East" } else { "West" }));
+            for c in 1..=5u32 {
+                sh.set(r, c, number((r * 10 + c) as f64));
+            }
+        }
+        for r in 0..=19u32 {
+            for c in 0..=255u32 {
+                sh.set_style(r, c, style_id);
+            }
+        }
+    }
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.open_pivot_create_wizard(None);
+    let wiz = app.pivot_ui.create_wizard.take().unwrap();
+    assert_eq!(wiz.dest_cell_text, "H1", "full-row IV styling must NOT push default dest to IX1");
+    app.try_create_pivot_from_plan(&wiz, None).unwrap();
+    assert_eq!(app.wb.pivots[0].anchor, (0, 7));
+    // Refresh & Undo must succeed and restore original styled blank cells
+    assert!(app.apply_undo(false));
+    assert!(app.wb.pivots.is_empty());
+    assert_eq!(app.wb.sheet(0).style_of(0, 7), style_id);
+
+    // 2) Real cell content at H1 is still avoided AND manually targeting H1 is rejected
+    app.wb.sheet_mut(0).set(0, 7, text("ExistingHeader"));
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.open_pivot_create_wizard(None);
+    let mut wiz2 = app.pivot_ui.create_wizard.take().unwrap();
+    assert_ne!(wiz2.dest_cell_text, "H1");
+    assert_ne!(wiz2.dest_cell_text, "IX1");
+    assert_eq!(wiz2.dest_cell_text, "L1", "should scan nearby rightward slot instead of jumping past IV");
+    wiz2.dest_cell_text = "H1".into();
+    let err = app.try_create_pivot_from_plan(&wiz2, None).unwrap_err();
+    assert!(err.contains("覆盖"), "expected collision error for real cell at H1, got: {err}");
+
+    // 3) Even with a real stray cell at IV1 + blocker at H1, nearby rightward scan picks L1 (not IX1!)
+    app.wb.sheet_mut(0).set(0, 255, text("FarNote"));
+    app.open_pivot_create_wizard(None);
+    let wiz3 = app.pivot_ui.create_wizard.take().unwrap();
+    assert_eq!(wiz3.dest_cell_text, "L1");
+
+    // 4) D3:I10 data + full-row explicit styling across A1:IV20 -> must pick K3 (not IX3!)
+    let mut app2 = SheetApp::new_with_context(&ctx, None);
+    app2.show_start = false;
+    app2.has_open_workbook = true;
+    let st2 = app2.wb.styles.intern(sheetcore::style::CellStyle {
+        fill: Some([240, 248, 255]),
+        ..sheetcore::style::CellStyle::default_dark()
+    });
+    {
+        let sh = app2.wb.sheet_mut(0);
+        for c in 3..=8u32 {
+            sh.set(2, c, text(&format!("H{c}")));
+        }
+        for r in 3..=9u32 {
+            sh.set(r, 3, text("North"));
+            for c in 4..=8u32 {
+                sh.set(r, c, number((r + c) as f64));
+            }
+        }
+        for r in 0..=19u32 {
+            for c in 0..=255u32 {
+                sh.set_style(r, c, st2);
+            }
+        }
+    }
+    app2.sel = (4, 4); // E5 inside D3:I10
+    app2.sel_end = app2.sel;
+    app2.open_pivot_create_wizard(None);
+    let wiz4 = app2.pivot_ui.create_wizard.take().unwrap();
+    assert_eq!(wiz4.source_rect, (2, 3, 9, 8));
+    assert_eq!(wiz4.dest_cell_text, "K3", "D3:I10 with full-row IV styling must pick K3");
+    app2.try_create_pivot_from_plan(&wiz4, None).unwrap();
+    assert_eq!(app2.wb.pivots[0].anchor, (2, 10));
 }

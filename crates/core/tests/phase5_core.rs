@@ -854,6 +854,7 @@ fn sync_room_tx_messages_peer_axis_permute_and_lock_table() {
             reorder_tx: true,
             table_image_sync: true,
             overlay_unicode_labels: true,
+            pivot_sync: true,
         },
         Msg::Welcome {
             site: 1,
@@ -878,6 +879,7 @@ fn sync_room_tx_messages_peer_axis_permute_and_lock_table() {
             conditional_paste: true,
             reorder_tx: true,
             table_image_sync: true,
+            pivot_sync: true,
         },
         Msg::RoomTxRequest {
             site: 2,
@@ -1456,6 +1458,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             reorder_tx: false,
             table_image_sync: false,
             overlay_unicode_labels: false,
+            pivot_sync: false,
             ..
         }
     ));
@@ -1474,6 +1477,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             conditional_paste: false,
             reorder_tx: false,
             table_image_sync: false,
+            pivot_sync: false,
             ..
         }
     ));
@@ -1501,6 +1505,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
         reorder_tx: true,
         table_image_sync: true,
         overlay_unicode_labels: true,
+        pivot_sync: true,
     };
     let hello_json = serde_json::to_string(&new_hello).unwrap();
     let decoded_hello: Msg = serde_json::from_str(&hello_json).unwrap();
@@ -1514,6 +1519,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             reorder_tx: true,
             table_image_sync: true,
             overlay_unicode_labels: true,
+            pivot_sync: true,
             ..
         }
     ));
@@ -1542,6 +1548,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
         conditional_paste: true,
         reorder_tx: true,
         table_image_sync: true,
+        pivot_sync: true,
     };
     let welcome_json = serde_json::to_string(&new_welcome).unwrap();
     let decoded_welcome: Msg = serde_json::from_str(&welcome_json).unwrap();
@@ -1554,6 +1561,7 @@ fn sync_full_tx_overlay_negotiation_wire_compat_and_future_overlay_version_rejec
             conditional_paste: true,
             reorder_tx: true,
             table_image_sync: true,
+            pivot_sync: true,
             ..
         }
     ));

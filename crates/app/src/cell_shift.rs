@@ -55,6 +55,25 @@ pub(super) struct RejoinMergeEntry {
     pub(super) on: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingPivotSync {
+    pub(super) id: u64,
+    pub(super) already_local: bool,
+    pub(super) local_doc_gen: Option<u64>,
+    pub(super) base_sheet_names: Vec<String>,
+    pub(super) after_sheet_names: Vec<String>,
+    pub(super) patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RejoinPivotEntry {
+    pub(super) doc_uid: u64,
+    pub(super) coord: OutboxCoord,
+    pub(super) base_sheet_names: Vec<String>,
+    pub(super) after_sheet_names: Vec<String>,
+    pub(super) patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+}
+
 pub(crate) const MAX_CANCELLED_OFFLINE_DRAFTS: usize = 10_000;
 
 /// Value-level intent recorded in a cancelled offline edit draft.
@@ -135,9 +154,24 @@ pub(super) struct ShiftIntro {
     pub(super) needs_delta_resync_for_stale: bool,
     deferred_pastes: Vec<DeferredPasteWrites>,
     pub(super) conditional_queue: std::collections::VecDeque<crate::clipboard::QueuedPaste>,
+    /// Deterministic `pivots_digest(&self.wb)` last confirmed in sync with host.
+    pub(super) synced_pivots_digest: Option<[u8; 32]>,
+    /// Causal chain head of `pivots_digest(&self.wb)` across confirmed & in-flight pivot ops.
+    pub(super) last_known_pivots_digest: Option<[u8; 32]>,
+    /// In-flight guest `PivotSyncRequest`s awaiting `PivotSyncCommitted` / `PivotSyncRejected`.
+    pub(super) pending_pivot_sync: std::collections::VecDeque<PendingPivotSync>,
+    /// Monotonic client-local ID generator for `PivotSyncRequest` messages.
+    pub(super) next_pivot_sync_id: u64,
+    /// Sequential replay queue populated from `rejoin_pivot_outbox` after `SnapshotDone`.
+    pub(super) replay_pivot_queue: std::collections::VecDeque<RejoinPivotEntry>,
 }
 
 impl ShiftIntro {
+    pub(super) fn alloc_pivot_sync_id(&mut self) -> u64 {
+        self.next_pivot_sync_id = self.next_pivot_sync_id.wrapping_add(1).max(1);
+        self.next_pivot_sync_id
+    }
+
     pub(super) fn begin_welcome(&mut self, room_id: String) {
         self.overlay = None;
         self.receipt = None;
@@ -146,6 +180,10 @@ impl ShiftIntro {
         self.last_struct_rev = 0;
         self.baseline_struct_rev = 0;
         self.room_id = room_id;
+        self.synced_pivots_digest = None;
+        self.last_known_pivots_digest = None;
+        self.pending_pivot_sync.clear();
+        self.replay_pivot_queue.clear();
         self.clear_peer_shift_tracking();
     }
 
@@ -719,6 +757,31 @@ impl SheetApp {
                     reason,
                 });
             }
+        }
+
+        // 5. Check offline pivot outbox chain against room, CoordEpoch, and host sheet names.
+        if !self.rejoin_pivot_outbox.is_empty() {
+            let mut keep = Vec::with_capacity(self.rejoin_pivot_outbox.len());
+            let mut expected_sheets: Vec<String> =
+                self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let mut chain_broken = false;
+            for entry in std::mem::take(&mut self.rejoin_pivot_outbox) {
+                if entry.doc_uid != uid {
+                    keep.push(entry);
+                    continue;
+                }
+                if chain_broken
+                    || entry.coord.is_stale(&cur_room, cur_epoch)
+                    || entry.base_sheet_names != expected_sheets
+                {
+                    chain_broken = true;
+                    discarded += 1;
+                } else {
+                    expected_sheets = entry.after_sheet_names.clone();
+                    keep.push(entry);
+                }
+            }
+            self.rejoin_pivot_outbox = keep;
         }
 
         discarded

@@ -5,7 +5,7 @@ use crate::sort_filter::{CmpOp, Criterion, wildcard_match_ci};
 #[path = "pivot_date_filter.rs"]
 pub mod date;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PivotPredicate {
     pub rule: Criterion,
     /// OOXML also has negative forms of Between, BeginsWith and EndsWith.

@@ -82,7 +82,8 @@ pub(in crate::ai_agent) fn prepare_ai_object(
 
 impl PreparedObject {
     fn validate(&self, app: &SheetApp) -> Result<(), String> {
-        if app.ai_calc_revision() != self.revision || room(app) != self.session || app.room_lost {
+        let room_blocked = self.name != "manage_pivot" && app.room_lost;
+        if app.ai_calc_revision() != self.revision || room(app) != self.session || room_blocked {
             return Err("文档或协作会话已变化，请重新预览".into());
         }
         let (sheet, range) = command_target(app, &self.name, &self.args)?;

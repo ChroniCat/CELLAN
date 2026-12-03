@@ -4,7 +4,7 @@ use crate::model::Value;
 use crate::pivot::{Agg, GroupBy};
 
 /// 行/列字段：列号 + 分组方式
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AxisField {
     pub col: u32,
     pub group: GroupBy,
@@ -20,7 +20,7 @@ pub const PREVIOUS_ITEM: &str = "\0previous";
 pub const NEXT_ITEM: &str = "\0next";
 
 /// 显示值方式（Excel: showDataAs 属性）
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ShowAs {
     #[default]
     Normal,
@@ -149,7 +149,7 @@ impl ShowAs {
 }
 
 /// 值字段：列号 + 汇总方式 + 可选显示名 + 显示值方式
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ValueField {
     pub col: u32,
     pub agg: Agg,
@@ -160,14 +160,14 @@ pub struct ValueField {
 }
 
 /// 筛选字段：keep 为空表示全部
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FilterField {
     pub col: u32,
     pub keep: Vec<String>,
 }
 
 /// 行/列标签的排序口径
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AxisSort {
     /// 拼音序（Excel 新建数据透视表的默认行为）
     Pinyin,
@@ -182,7 +182,7 @@ impl Default for AxisSort {
 }
 
 /// 布局
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PivotLayout {
     /// true = 表格形式（每层行标签都重复），false = 压缩形式（只在组首显示）
     pub tabular: bool,
@@ -205,7 +205,7 @@ impl Default for PivotLayout {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PivotSpec2 {
     pub source: (u32, u32, u32, u32),
     pub rows: Vec<AxisField>,

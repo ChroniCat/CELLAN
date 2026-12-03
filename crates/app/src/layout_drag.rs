@@ -39,7 +39,7 @@ impl SheetApp {
         } else {
             "调整图表大小"
         };
-        if !self.object_edit_allowed(label) || anchor == d.anchor {
+        if !self.chart_edit_allowed(d.idx, label) || anchor == d.anchor {
             return;
         }
         self.flush_chart_pending_undo();

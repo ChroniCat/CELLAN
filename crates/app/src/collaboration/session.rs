@@ -616,6 +616,9 @@ impl SheetApp {
                 self.fw_blocked_peer = None;
                 self.collab_ui_cache = None;
                 self.peer = Some(peer);
+                let host_pivots_digest = sheetcore::pivot_sync::pivots_digest(&self.wb);
+                self.shift_intro.synced_pivots_digest = Some(host_pivots_digest);
+                self.shift_intro.last_known_pivots_digest = Some(host_pivots_digest);
                 if let Ok(kp) = self.ensure_audit_keypair() {
                     n.announce_audit_identity(&self.my_name, &kp);
                     self.audit_state.peer_identities.insert(
