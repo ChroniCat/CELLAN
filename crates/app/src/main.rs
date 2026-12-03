@@ -13563,6 +13563,16 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
     }
 
+    pub(crate) fn pivot_new_sheet_unavailable_reason(&self) -> Option<&'static str> {
+        if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+            Some("工作簿结构已受保护，无法新建透视报表工作表")
+        } else if self.tasks.open_rx.is_some() {
+            Some("正在加载或重算，完成后再新建工作表")
+        } else {
+            None
+        }
+    }
+
     fn can_change_sheets(&mut self) -> bool {
         if let Some(reason) = self.sheet_structure_unavailable_reason() {
             self.status = reason.into();

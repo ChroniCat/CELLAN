@@ -180,9 +180,14 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
     if app.editing.is_some() || app.dv_alert.is_some() {
         return Err("请先完成当前单元格输入，再更改工作簿结构或规则".into());
     }
+    let waiting_sync = if name == "manage_pivot" {
+        app.is_collab_guest() && !app.joined_doc && !app.room_lost
+    } else {
+        app.is_collab_guest() && (!app.joined_doc || app.room_lost)
+    };
     if app.deps_pending
         || app.in_snapshot
-        || (app.is_collab_guest() && (!app.joined_doc || app.room_lost))
+        || waiting_sync
         || app
             .net
             .as_ref()
@@ -190,7 +195,7 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
     {
         return Err("工作簿仍在构建依赖或等待协作同步，请稍后重试".into());
     }
-    if name != "edit_structure" && app.is_collab_guest() {
+    if !matches!(name, "edit_structure" | "manage_pivot") && app.is_collab_guest() {
         return Err("该工作簿元数据操作需由协作宿主执行".into());
     }
     let site = app.net.as_ref().map_or(0, |n| n.site);
