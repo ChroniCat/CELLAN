@@ -461,7 +461,13 @@ impl SheetApp {
 
     /// 立即向当前表插入一张纯内存图表（支持未保存工作簿，进入撤销栈，自动选中并打开设计器）。
     pub(crate) fn insert_chart_in_memory(&mut self, mut ch: Chart) -> Option<usize> {
-        if !self.object_edit_allowed("插入图表") { return None; }
+        let allowed = if ch.pivot_source.is_empty() {
+            self.object_edit_allowed("插入图表")
+        } else {
+            !self.waiting_for_shared_snapshot()
+                && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入图表")
+        };
+        if !allowed { return None; }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         let existing_count = self.wb.sheets[sh_idx].charts.len() as u32;

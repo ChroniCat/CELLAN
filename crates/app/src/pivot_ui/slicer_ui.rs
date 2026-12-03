@@ -526,7 +526,7 @@ impl SheetApp {
     pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
         let sheet_idx = self.sheet_idx;
         let pal = theme::palette();
-        let blocked = self.is_edit_blocked() || self.net.is_some() || self.room_lost;
+        let blocked = self.is_edit_blocked();
         let mut to_refresh: Vec<(u64, u32, Vec<String>, Option<Option<(String, String)>>)> =
             Vec::new();
         let mut drawn = HashSet::new();

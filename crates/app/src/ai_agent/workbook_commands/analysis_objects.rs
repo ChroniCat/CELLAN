@@ -136,14 +136,14 @@ impl ObjectPlan {
 
     pub(super) fn check_live(&self, app: &SheetApp, si: usize) -> Result<(), String> {
         use sheetcore::protection::ProtOp;
-        if app.room_lost || app.is_collab_guest() {
-            return Err("请在本地工作簿或协作宿主上管理分析对象".into());
-        }
-        if !matches!(
+        let is_pivot = !matches!(
             self.action,
             Action::NewChart(_) | Action::EditChart { .. } | Action::DeleteChart(_)
-        ) && app.pivot_ui.bg_rx.is_some()
-        {
+        );
+        if !is_pivot && (app.room_lost || app.is_collab_guest()) {
+            return Err("请在本地工作簿或协作宿主上管理分析对象".into());
+        }
+        if is_pivot && app.pivot_ui.bg_rx.is_some() {
             return Err("数据透视表正在后台刷新，请稍后再试".into());
         }
         if self.guards.first().is_none_or(|g| g.sheet != si) {
@@ -220,9 +220,15 @@ impl ObjectPlan {
                 }
             }
             Action::NewPivot(wizard, computed) => {
-                app.create_pivot_from_plan(wizard, Some(computed))
+                app.try_create_pivot_from_plan(&wizard, Some(computed))?;
             }
-            Action::DeletePivot(id) => app.delete_pivot_by_id(id),
+            Action::DeletePivot(id) => {
+                let existed = app.wb.pivots.iter().any(|p| p.id == id);
+                app.delete_pivot_by_id(id);
+                if existed && app.wb.pivots.iter().any(|p| p.id == id) {
+                    return Err(app.status.clone());
+                }
+            }
             Action::RefreshPivot {
                 id,
                 rev,
@@ -230,7 +236,7 @@ impl ObjectPlan {
                 computed,
             } => {
                 let before = app.wb.pivots.clone();
-                app.commit_computed_pivot(
+                if !app.commit_computed_pivot(
                     id,
                     rev,
                     source,
@@ -238,7 +244,9 @@ impl ObjectPlan {
                     "AI 刷新数据透视表",
                     true,
                     before,
-                );
+                ) {
+                    return Err(app.status.clone());
+                }
             }
         }
         Ok(())
@@ -934,5 +942,148 @@ mod tests {
         sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
         let reopened = sheetcore::xlsx::load(&saved).unwrap();
         assert_eq!(reopened.sheet(0).charts[0].title, "月报");
+    }
+
+    #[test]
+    fn ai_manage_pivot_allowed_in_collab_guest_and_room_lost_while_propagating_errors() {
+        let _env = crate::test_env::TestEnv::new("ai-pivot-collab-unblock");
+        let ctx = eframe::egui::Context::default();
+        let make_app = || {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.show_start = false;
+            app.has_open_workbook = true;
+            let sh = app.wb.sheet_mut(0);
+            for (r, label, amount) in [(0, "区域", 0.0), (1, "东", 10.0), (2, "西", 25.0)] {
+                sh.set(r, 0, Cell { value: Value::Text(label.into()), formula: None });
+                sh.set(
+                    r,
+                    1,
+                    Cell {
+                        value: if r == 0 { Value::Text("金额".into()) } else { Value::Number(amount) },
+                        formula: None,
+                    },
+                );
+            }
+            app
+        };
+
+        // 1) Connected collab guest: manage_pivot create/refresh/delete all succeed via both direct command & PreparedObject
+        {
+            let mut app = make_app();
+            let (host_net, port) = crate::net::host_for_test(1, "Host", "ai-pivot.xlsx", "pw");
+            let addr = format!("127.0.0.1:{port}");
+            app.net = Some(crate::net::join(2, "Guest".into(), "ai-pivot.xlsx".into(), &addr, "pw".into()).unwrap());
+            app.joined_doc = true;
+            let create_args = json!({
+                "sheet": "Sheet1",
+                "range": "A1:B3",
+                "operation": "create",
+                "group_column": 1,
+                "value_column": 2,
+                "destination": "E1"
+            });
+            let call = crate::ai_agent::ToolCallSpec {
+                name: "manage_pivot".into(),
+                arguments: create_args.clone(),
+            };
+            let prepared = super::super::prepare_ai_object(&app, &call, &ctx)
+                .unwrap()
+                .recv()
+                .unwrap()
+                .unwrap();
+            let (_, created) = prepared.apply(&mut app);
+            assert_eq!(created["ok"], true, "guest manage_pivot create must succeed: {created}");
+            assert_eq!(app.wb.pivots.len(), 1);
+
+            // Refresh via ai_workbook_command
+            app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(40.0), formula: None });
+            let area = app.wb.pivots[0].rect;
+            let area_str = range_label((area.0, area.1), (area.2, area.3));
+            let (_, refreshed) = app.ai_workbook_command(
+                "manage_pivot",
+                &json!({"sheet": "Sheet1", "range": area_str, "operation": "refresh"}),
+            );
+            assert_eq!(refreshed["ok"], true, "guest manage_pivot refresh must succeed: {refreshed}");
+
+            // Delete via ai_workbook_command
+            let (_, deleted) = app.ai_workbook_command(
+                "manage_pivot",
+                &json!({"sheet": "Sheet1", "range": area_str, "operation": "delete"}),
+            );
+            assert_eq!(deleted["ok"], true, "guest manage_pivot delete must succeed: {deleted}");
+            assert!(app.wb.pivots.is_empty());
+
+            // Non-pivot manage_chart remains blocked for guest
+            let (_, chart_res) = app.ai_workbook_command(
+                "manage_chart",
+                &json!({"sheet": "Sheet1", "range": "A1:B3", "operation": "create", "kind": "column", "title": "图"}),
+            );
+            assert_eq!(chart_res["ok"], false, "non-pivot manage_chart must still block collab guest");
+            drop(host_net);
+        }
+
+        // 2) Offline room_lost (both guest-disconnected and local room_lost): manage_pivot create + PreparedObject apply succeed
+        for with_guest_net in [true, false] {
+            let mut app = make_app();
+            let _host = if with_guest_net {
+                let (host_net, port) = crate::net::host_for_test(1, "Host", "ai-pivot-lost.xlsx", "pw");
+                let addr = format!("127.0.0.1:{port}");
+                app.net = Some(crate::net::join(2, "LostGuest".into(), "ai-pivot-lost.xlsx".into(), &addr, "pw".into()).unwrap());
+                app.joined_doc = true;
+                Some(host_net)
+            } else {
+                None
+            };
+            app.room_lost = true;
+            let create_args = json!({
+                "sheet": "Sheet1",
+                "range": "A1:B3",
+                "operation": "create",
+                "group_column": 1,
+                "value_column": 2,
+                "destination": "E1"
+            });
+            let call = crate::ai_agent::ToolCallSpec {
+                name: "manage_pivot".into(),
+                arguments: create_args,
+            };
+            let prepared = super::super::prepare_ai_object(&app, &call, &ctx)
+                .unwrap()
+                .recv()
+                .unwrap()
+                .unwrap();
+            let (_, created) = prepared.apply(&mut app);
+            assert_eq!(created["ok"], true, "room_lost manage_pivot must succeed: {created}");
+            assert_eq!(app.wb.pivots.len(), 1);
+        }
+
+        // 3) ObjectPlan::apply must propagate Err if pivot creation/deletion fails (e.g. destination occupied after planning)
+        {
+            let mut app = make_app();
+            let rect = (0, 0, 2, 1);
+            let args = json!({"operation":"create","group_column":1,"value_column":2,"destination":"E1"});
+            let planned = plan(&app, "manage_pivot", 0, rect, &args).unwrap();
+            // Occupy E1 without changing source sheet revision by inserting a pivot at E1 directly
+            let mut blocker = PivotTableModel::new(
+                "Blocker".into(),
+                "Sheet1".into(),
+                Some(app.wb.sheets[0].identity),
+                0,
+                (0, 4),
+                PivotSpec2 {
+                    source: rect,
+                    rows: Vec::new(),
+                    cols: Vec::new(),
+                    values: Vec::new(),
+                    filters: Vec::new(),
+                    layout: Default::default(),
+                },
+            );
+            blocker.rect = (0, 4, 3, 6);
+            app.wb.pivots.push(blocker);
+            let err = planned.apply(&mut app);
+            assert!(err.is_err(), "ObjectPlan::apply must propagate Err when pivot write fails");
+            assert_eq!(app.wb.pivots.len(), 1);
+        }
     }
 }
