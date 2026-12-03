@@ -231,32 +231,93 @@ impl SheetApp {
         let resp = surface.response;
         let readonly = surface.readonly;
         let grid_pal = theme::palette();
-        // Ctrl+点击追加的选区：同样的浅绿底 + 边框（裁剪到可视区避免整行/整列坐标溢出）
+        // Ctrl+点击追加的选区：同样的浅绿底 + 边框（按冻结区与正文区分区裁剪，并展开单格合并块）
         if !self.extra_sel.is_empty() {
-            let extra_clip = Rect::from_min_max(
-                egui::pos2(origin.x + head_w, origin.y + hh),
-                resp.rect.max,
-            )
-            .intersect(painter.clip_rect());
-            let extra_painter = painter.with_clip_rect(extra_clip);
-            let vis_pad = extra_clip.expand(4.0);
-            for &(er1, ec1, er2, ec2) in &self.extra_sel {
-                let x0 = view.x.position(ec1);
-                let y0 = view.y.position(er1);
-                let x1 = view.x.end_position(ec2);
-                let y1 = view.y.end_position(er2);
-                let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-                if !raw.intersects(extra_clip) {
-                    continue;
+            let fx = if view.split { 0 } else { view.x.frozen_index };
+            let fy = if view.split { 0 } else { view.y.frozen_index };
+            let body_x = if fx > 0 { view.x.body_start } else { origin.x + head_w };
+            let body_y = if fy > 0 { view.y.body_start } else { origin.y + hh };
+            let root_clip = painter.clip_rect();
+            let fill_col = grid_pal.accent.gamma_multiply(0.12);
+            let stroke = Stroke::new(1.5_f32, grid_pal.accent);
+            for &raw_rect in &self.extra_sel {
+                let (er1, ec1, er2, ec2) = self.expand_single_merge_rect(raw_rect);
+                let row_bands: [(bool, Option<(u32, u32)>); 2] = if fy > 0 && er1 < fy && er2 >= fy {
+                    [(true, Some((er1, fy - 1))), (false, Some((fy, er2)))]
+                } else {
+                    [(er1 < fy, Some((er1, er2))), (false, None)]
+                };
+                let col_bands: [(bool, Option<(u32, u32)>); 2] = if fx > 0 && ec1 < fx && ec2 >= fx {
+                    [(true, Some((ec1, fx - 1))), (false, Some((fx, ec2)))]
+                } else {
+                    [(ec1 < fx, Some((ec1, ec2))), (false, None)]
+                };
+                for &(r_frozen, r_opt) in &row_bands {
+                    let Some((br1, br2)) = r_opt else { continue };
+                    let (clip_y0, clip_y1) = if r_frozen {
+                        (origin.y + hh, body_y.min(resp.rect.max.y))
+                    } else {
+                        (body_y, resp.rect.max.y)
+                    };
+                    if clip_y1 <= clip_y0 {
+                        continue;
+                    }
+                    let y0 = if view.split {
+                        view.y.position(br1)
+                    } else if r_frozen {
+                        view.y.frozen(br1)
+                    } else {
+                        view.y.body(br1)
+                    };
+                    let y1 = if view.split {
+                        view.y.end_position(br2)
+                    } else if r_frozen {
+                        view.y.frozen(br2) + rows.size(br2)
+                    } else {
+                        view.y.body(br2) + rows.size(br2)
+                    };
+                    for &(c_frozen, c_opt) in &col_bands {
+                        let Some((bc1, bc2)) = c_opt else { continue };
+                        let (clip_x0, clip_x1) = if c_frozen {
+                            (origin.x + head_w, body_x.min(resp.rect.max.x))
+                        } else {
+                            (body_x, resp.rect.max.x)
+                        };
+                        if clip_x1 <= clip_x0 {
+                            continue;
+                        }
+                        let x0 = if view.split {
+                            view.x.position(bc1)
+                        } else if c_frozen {
+                            view.x.frozen(bc1)
+                        } else {
+                            view.x.body(bc1)
+                        };
+                        let x1 = if view.split {
+                            view.x.end_position(bc2)
+                        } else if c_frozen {
+                            view.x.frozen(bc2) + cols.size(bc2)
+                        } else {
+                            view.x.body(bc2) + cols.size(bc2)
+                        };
+                        let band_clip = Rect::from_min_max(
+                            egui::pos2(clip_x0, clip_y0),
+                            egui::pos2(clip_x1, clip_y1),
+                        )
+                        .intersect(root_clip);
+                        if band_clip.width() <= 0.0 || band_clip.height() <= 0.0 {
+                            continue;
+                        }
+                        let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                        if !raw.intersects(band_clip) {
+                            continue;
+                        }
+                        let r = raw.intersect(band_clip.expand(4.0));
+                        let extra_painter = painter.with_clip_rect(band_clip);
+                        extra_painter.rect_filled(r, 0.0, fill_col);
+                        extra_painter.rect_stroke(r, 0.0, stroke, egui::StrokeKind::Inside);
+                    }
                 }
-                let r = raw.intersect(vis_pad);
-                extra_painter.rect_filled(r, 0.0, grid_pal.accent.gamma_multiply(0.12));
-                extra_painter.rect_stroke(
-                    r,
-                    0.0,
-                    Stroke::new(1.5_f32, grid_pal.accent),
-                    egui::StrokeKind::Inside,
-                );
             }
         }
 

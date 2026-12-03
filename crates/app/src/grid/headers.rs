@@ -1402,12 +1402,28 @@ impl SheetApp {
         let extra_col_intervals: Vec<(u32, u32)> = if self.extra_sel.is_empty() {
             Vec::new()
         } else {
-            merge_intervals(self.extra_sel.iter().map(|&(_, c1, _, c2)| (c1, c2)).collect())
+            merge_intervals(
+                self.extra_sel
+                    .iter()
+                    .map(|&rect| {
+                        let (_, c1, _, c2) = self.expand_single_merge_rect(rect);
+                        (c1, c2)
+                    })
+                    .collect(),
+            )
         };
         let extra_row_intervals: Vec<(u32, u32)> = if self.extra_sel.is_empty() {
             Vec::new()
         } else {
-            merge_intervals(self.extra_sel.iter().map(|&(r1, _, r2, _)| (r1, r2)).collect())
+            merge_intervals(
+                self.extra_sel
+                    .iter()
+                    .map(|&rect| {
+                        let (r1, _, r2, _) = self.expand_single_merge_rect(rect);
+                        (r1, r2)
+                    })
+                    .collect(),
+            )
         };
         let interval_contains = |ivs: &[(u32, u32)], x: u32| -> bool {
             let idx = ivs.partition_point(|&(a, _)| a <= x);

@@ -21,7 +21,7 @@ impl SheetApp {
         self.cell_move_armed = None;
         self.fill_drag = None;
         self.header_move = None;
-        self.grid_press = None;
+        self.clear_grid_press();
     }
 
     fn finish_on_drag_sheet(&mut self) -> bool {

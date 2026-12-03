@@ -18959,3 +18959,476 @@ fn formula_popup_double_click_lower_row_and_zero_arg_never_fall_through_to_grid(
         "编辑栏双击 0 参函数后 fx_edit 必须保持焦点"
     );
 }
+
+#[test]
+fn ctrl_multi_frame_click_and_drag_non_contiguous_segments_update_status_stats() {
+    let _env = crate::test_env::TestEnv::new("ctrl-multi-frame-segments-stats");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let vals = [
+        313_000.0, 4_695.0, 51_220.0, 770.0, 626_000.0, 1_009_000.0, 15_135.0, 375_600.0, 15_340.0,
+        10_000.0,
+    ];
+    for (r, &v) in vals.iter().enumerate() {
+        app.wb.sheets[0].set(r as u32, 0, number(v));
+    }
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let ctrl_shift = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        shift: true,
+        ..Default::default()
+    };
+    let cell_pt = |app: &SheetApp, r: u32, c: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(
+            HEAD_W + sh.cols.pos(c) + sh.cols.size(c) * 0.5,
+            HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5,
+        )
+    };
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp,
+                    pos: egui::Pos2,
+                    button: Option<(egui::PointerButton, bool)>,
+                    mods: egui::Modifiers| {
+        t += 0.05;
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some((btn, pressed)) = button {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: btn,
+                pressed,
+                modifiers: mods,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 650.0),
+            )),
+            time: Some(t),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+    let stats = |app: &mut SheetApp| {
+        let rects = app.sel_rects();
+        let area: u64 = rects
+            .iter()
+            .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
+            .sum();
+        app.selection_stats_label(&ctx, &rects, area, 0b00_1011)
+    };
+
+    let p0 = cell_pt(&app, 0, 0);
+    let p1 = cell_pt(&app, 1, 0);
+    let p2 = cell_pt(&app, 2, 0);
+    let p4 = cell_pt(&app, 4, 0);
+    let p7 = cell_pt(&app, 7, 0);
+    let p8 = cell_pt(&app, 8, 0);
+    let p9 = cell_pt(&app, 9, 0);
+    step(&mut app, p0, None, Default::default());
+
+    // 1) 真实跨帧 Ctrl+点选隔行单格：A1、A3、A5、A8（即使其中一次提前松开 Ctrl 键也不能清掉多选）
+    step(&mut app, p0, Some((egui::PointerButton::Primary, true)), Default::default());
+    step(&mut app, p0, Some((egui::PointerButton::Primary, false)), Default::default());
+    step(&mut app, p2, Some((egui::PointerButton::Primary, true)), ctrl);
+    step(&mut app, p2, Some((egui::PointerButton::Primary, false)), Default::default());
+    assert_eq!(app.extra_sel, vec![(0, 0, 0, 0)], "松开鼠标前提前松开 Ctrl 不得清空已固化的旧选区");
+    assert_eq!(app.sel_rect(), (2, 0, 2, 0));
+    step(&mut app, p4, Some((egui::PointerButton::Primary, true)), ctrl);
+    step(&mut app, p4, Some((egui::PointerButton::Primary, false)), ctrl);
+    step(&mut app, p7, Some((egui::PointerButton::Primary, true)), ctrl);
+    step(&mut app, p7, Some((egui::PointerButton::Primary, false)), ctrl);
+    assert_eq!(
+        app.sel_rects(),
+        vec![(0, 0, 0, 0), (2, 0, 2, 0), (4, 0, 4, 0), (7, 0, 7, 0)]
+    );
+    let s1 = stats(&mut app);
+    assert!(s1.contains("计数: 4"), "隔行 Ctrl 多选 4 格应计数为 4：{s1}");
+    assert!(s1.contains("求和: 1365820"), "隔行 Ctrl 多选 4 格求和应为 1365820：{s1}");
+    assert!(s1.contains("平均值: 341455"), "平均值应为 341455：{s1}");
+
+    // 2) 真实跨帧 Ctrl 隔段拖选：先拖 A1:A5，再按住 Ctrl 拖选 A8:A9
+    let p4_end = p4;
+    step(&mut app, p0, Some((egui::PointerButton::Primary, true)), Default::default());
+    step(&mut app, p4_end, None, Default::default());
+    step(&mut app, p4_end, Some((egui::PointerButton::Primary, false)), Default::default());
+    assert_eq!(app.sel_rects(), vec![(0, 0, 4, 0)]);
+
+    step(&mut app, p7, Some((egui::PointerButton::Primary, true)), ctrl);
+    assert_eq!(app.extra_sel, vec![(0, 0, 4, 0)], "Ctrl 按下起新段时必须立即把旧段存入 extra_sel");
+    assert_eq!(app.sel_rect(), (7, 0, 7, 0));
+    step(&mut app, p8, None, ctrl);
+    assert_eq!(app.extra_sel, vec![(0, 0, 4, 0)]);
+    assert_eq!(app.sel_rect(), (7, 0, 8, 0));
+    step(&mut app, p8, Some((egui::PointerButton::Primary, false)), ctrl);
+    assert_eq!(app.sel_rects(), vec![(0, 0, 4, 0), (7, 0, 8, 0)]);
+    let s2 = stats(&mut app);
+    assert!(s2.contains("计数: 7"), "两段共 7 格应计数为 7：{s2}");
+    assert!(s2.contains("求和: 1386625"), "两段求和应为 1386625：{s2}");
+
+    // 3) Ctrl+Shift+点击扩展第二段到 A10，保留第一段 A1:A5
+    step(&mut app, p9, Some((egui::PointerButton::Primary, true)), ctrl_shift);
+    step(&mut app, p9, Some((egui::PointerButton::Primary, false)), ctrl_shift);
+    assert_eq!(app.sel_rects(), vec![(0, 0, 4, 0), (7, 0, 9, 0)]);
+    let s3 = stats(&mut app);
+    assert!(s3.contains("计数: 8"), "Ctrl+Shift 扩选后应计数为 8：{s3}");
+    assert!(s3.contains("求和: 1396625"), "Ctrl+Shift 扩选后求和应为 1396625：{s3}");
+
+    // 4) 右击落在 extra_sel 内部（A2）必须保留整组多选区，不得塌缩
+    step(&mut app, p1, Some((egui::PointerButton::Secondary, true)), Default::default());
+    step(&mut app, p1, Some((egui::PointerButton::Secondary, false)), Default::default());
+    assert_eq!(
+        app.sel_rects(),
+        vec![(0, 0, 4, 0), (7, 0, 9, 0)],
+        "右击 extra_sel 内部必须保留多选区"
+    );
+    app.ctx_menu = None;
+}
+
+#[test]
+fn ctrl_click_and_drag_deselect_splits_range_and_never_empties_selection() {
+    let _env = crate::test_env::TestEnv::new("ctrl-deselect-split-range");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    for r in 0..5u32 {
+        app.wb.sheets[0].set(r, 0, number((r + 1) as f64 * 10.0));
+    }
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let cell_pt = |app: &SheetApp, r: u32, c: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(
+            HEAD_W + sh.cols.pos(c) + sh.cols.size(c) * 0.5,
+            HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5,
+        )
+    };
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp,
+                    pos: egui::Pos2,
+                    pressed: Option<bool>,
+                    mods: egui::Modifiers| {
+        t += 0.04;
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(t),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+    let stats = |app: &mut SheetApp| {
+        let rects = app.sel_rects();
+        let area: u64 = rects
+            .iter()
+            .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
+            .sum();
+        app.selection_stats_label(&ctx, &rects, area, 0b00_1011)
+    };
+
+    let p0 = cell_pt(&app, 0, 0);
+    let p1 = cell_pt(&app, 1, 0);
+    let p2 = cell_pt(&app, 2, 0);
+    let p3 = cell_pt(&app, 3, 0);
+    let p4 = cell_pt(&app, 4, 0);
+    step(&mut app, p0, None, Default::default());
+    // 拖选 A1:A5（10, 20, 30, 40, 50）
+    step(&mut app, p0, Some(true), Default::default());
+    step(&mut app, p4, None, Default::default());
+    step(&mut app, p4, Some(false), Default::default());
+    assert!(stats(&mut app).contains("计数: 5"));
+
+    // 1) Ctrl+点 A2 与 A4 剔除偶数行，仅留 A1(10)、A3(30)、A5(50)
+    step(&mut app, p1, Some(true), ctrl);
+    step(&mut app, p1, Some(false), ctrl);
+    let s_after_a2 = stats(&mut app);
+    assert!(s_after_a2.contains("计数: 4"), "剔除 A2 后应剩 4 格：{s_after_a2}");
+    assert!(s_after_a2.contains("求和: 130"), "剔除 A2(20) 后求和应为 130：{s_after_a2}");
+
+    step(&mut app, p3, Some(true), ctrl);
+    step(&mut app, p3, Some(false), ctrl);
+    let s_after_a4 = stats(&mut app);
+    assert!(s_after_a4.contains("计数: 3"), "再剔除 A4 后应剩 3 格：{s_after_a4}");
+    assert!(s_after_a4.contains("求和: 90"), "A1+A3+A5 求和应为 90：{s_after_a4}");
+
+    // 2) Ctrl+拖选反选 A2:A4：先拖回 A1:A5，再从 A2 拖到 A4（中间往回拖到 A3 再拖回 A4 验证无损重算）
+    step(&mut app, p0, Some(true), Default::default());
+    step(&mut app, p4, None, Default::default());
+    step(&mut app, p4, Some(false), Default::default());
+    step(&mut app, p1, Some(true), ctrl);
+    step(&mut app, p3, None, ctrl);
+    assert!(stats(&mut app).contains("求和: 60"), "拖动扣掉 A2:A4 后实时求和应为 60");
+    step(&mut app, p2, None, ctrl);
+    assert!(stats(&mut app).contains("求和: 100"), "往回拖到 A3 时 A4 应无损恢复（10+40+50=100）");
+    step(&mut app, p3, None, ctrl);
+    step(&mut app, p3, Some(false), ctrl);
+    let s_drag_sub = stats(&mut app);
+    assert!(s_drag_sub.contains("计数: 2"), "最终应剩 A1 与 A5：{s_drag_sub}");
+    assert!(s_drag_sub.contains("求和: 60"), "最终求和应为 60：{s_drag_sub}");
+
+    // 3) 仅选中单格 A1 时 Ctrl+点 A1 不得把选区清空为 0 格
+    step(&mut app, p0, Some(true), Default::default());
+    step(&mut app, p0, Some(false), Default::default());
+    step(&mut app, p0, Some(true), ctrl);
+    step(&mut app, p0, Some(false), ctrl);
+    assert_eq!(app.sel_rects(), vec![(0, 0, 0, 0)], "单格反选不得置空选区");
+
+    // 4) 快速连续 Ctrl+双击同一格（先加选再反选）绝不能误触发格内编辑
+    step(&mut app, p2, Some(true), ctrl);
+    step(&mut app, p2, Some(false), ctrl);
+    step(&mut app, p2, Some(true), ctrl);
+    step(&mut app, p2, Some(false), ctrl);
+    assert!(app.editing.is_none(), "连续 Ctrl 点选/反选同一格不得进入单元格编辑态");
+    assert_eq!(app.sel_rects(), vec![(0, 0, 0, 0)]);
+}
+
+#[test]
+fn ctrl_header_click_and_drag_toggle_deselect_and_update_stats() {
+    let _env = crate::test_env::TestEnv::new("ctrl-header-toggle-deselect");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    for r in 0..5u32 {
+        app.wb.sheets[0].set(r, 0, number((r + 1) as f64 * 100.0));
+    }
+    let row_pt = |app: &SheetApp, r: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(HEAD_W * 0.5, HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5)
+    };
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp, pos: egui::Pos2, pressed: Option<bool>, mods: egui::Modifiers| {
+        t += 0.05;
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(t),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+
+    let r0 = row_pt(&app, 0);
+    let r1 = row_pt(&app, 1);
+    let r2 = row_pt(&app, 2);
+    let r3 = row_pt(&app, 3);
+    let r4 = row_pt(&app, 4);
+    step(&mut app, r0, None, Default::default());
+    // 选中第 1–5 行
+    step(&mut app, r0, Some(true), Default::default());
+    step(&mut app, r4, None, Default::default());
+    step(&mut app, r4, Some(false), Default::default());
+    assert_eq!(app.sel_rects(), vec![(0, 0, 4, 16_383)]);
+
+    // Ctrl+点第 2 行行号剔除第 2 行
+    step(&mut app, r1, Some(true), ctrl);
+    step(&mut app, r1, Some(false), ctrl);
+    let s1 = status_stats_rects(app.wb.sheet(0), &app.sel_rects(), 0b00_1011);
+    assert!(s1.contains("计数: 4"), "剔除第 2 行后应剩 4 行有值：{s1}");
+    assert!(s1.contains("求和: 1300"), "剔除第 2 行(200) 后求和应为 1300：{s1}");
+
+    // Ctrl+拖动第 3–4 行行号连续剔除两行，最终仅剩第 1、5 行
+    step(&mut app, r2, Some(true), ctrl);
+    step(&mut app, r3, None, ctrl);
+    step(&mut app, r3, Some(false), ctrl);
+    let s2 = status_stats_rects(app.wb.sheet(0), &app.sel_rects(), 0b00_1011);
+    assert!(s2.contains("计数: 2"), "再剔除第 3–4 行后应剩第 1、5 行：{s2}");
+    assert!(s2.contains("求和: 600"), "第 1(100)+第 5(500) 求和应为 600：{s2}");
+}
+
+#[test]
+fn ctrl_pick_in_formula_editing_appends_comma_separated_ranges_and_evaluates() {
+    let _env = crate::test_env::TestEnv::new("ctrl-formula-pick-ranges");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    for (r, v) in [(0u32, 10.0), (1, 20.0), (2, 999.0), (3, 30.0), (4, 999.0), (5, 40.0), (6, 50.0)] {
+        app.wb.sheets[0].set(r, 0, number(v));
+    }
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    app.begin_edit(Some("=SUM(".into()));
+
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let cell_pt = |app: &SheetApp, r: u32, c: u32| {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(
+            HEAD_W + sh.cols.pos(c) + sh.cols.size(c) * 0.5,
+            HEAD_H + sh.rows.pos(r) + sh.rows.size(r) * 0.5,
+        )
+    };
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp, pos: egui::Pos2, pressed: Option<bool>, mods: egui::Modifiers| {
+        t += 0.05;
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(t),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+
+    let p0 = cell_pt(&app, 0, 0);
+    let p1 = cell_pt(&app, 1, 0);
+    let p3 = cell_pt(&app, 3, 0);
+    let p5 = cell_pt(&app, 5, 0);
+    let p6 = cell_pt(&app, 6, 0);
+
+    // 拖选第一段 A1:A2
+    step(&mut app, p0, None, Default::default());
+    step(&mut app, p0, Some(true), Default::default());
+    step(&mut app, p1, None, Default::default());
+    step(&mut app, p1, Some(false), Default::default());
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:A2");
+
+    // Ctrl+点选 A4
+    step(&mut app, p3, Some(true), ctrl);
+    step(&mut app, p3, Some(false), ctrl);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:A2,A4");
+
+    // Ctrl+拖选第三段 A6:A7
+    step(&mut app, p5, Some(true), ctrl);
+    step(&mut app, p6, None, ctrl);
+    step(&mut app, p6, Some(false), ctrl);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:A2,A4,A6:A7");
+
+    // 提交公式并核对重算结果：10+20+30+40+50 = 150
+    app.commit_edit(None);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(150.0));
+}
+
+#[test]
+fn ctrl_click_hyperlink_keeps_existing_selection_on_press_and_follows_link() {
+    let _env = crate::test_env::TestEnv::new("ctrl-click-hyperlink-keeps-sel");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).hyperlinks.insert(
+        (0, 2),
+        sheetcore::hyperlinks::Hyperlink {
+            external: false,
+            target: String::new(),
+            location: "Sheet1!E5".into(),
+            ..Default::default()
+        },
+    );
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let c1 = {
+        let sh = &app.wb.sheets[0];
+        egui::pos2(
+            HEAD_W + sh.cols.pos(2) + sh.cols.size(2) * 0.5,
+            HEAD_H + sh.rows.pos(0) + sh.rows.size(0) * 0.5,
+        )
+    };
+    let run = |app: &mut SheetApp, pressed: Option<bool>, mods: egui::Modifiers| {
+        let mut events = vec![egui::Event::PointerMoved(c1)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos: c1,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+
+    run(&mut app, None, Default::default());
+    // 按下超链接帧不得先把原选区 A1:A2 改到 C1 或塞进 extra_sel
+    run(&mut app, Some(true), ctrl);
+    assert_eq!(app.sel_rect(), (0, 0, 1, 0));
+    assert!(app.extra_sel.is_empty());
+    // 松开后正常执行内部跳转至 E5
+    run(&mut app, Some(false), ctrl);
+    assert_eq!(app.sel, (4, 4), "Ctrl+点击内部超链接应跳转到目标 E5");
+}

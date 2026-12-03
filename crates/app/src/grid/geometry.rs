@@ -148,6 +148,111 @@ mod tests {
         // Dragging back onto original cell A1 returns zero delta (safe drop = no-op)
         assert_eq!(drag.update_and_delta(pos2(70.0, 29.0), (0, 0), false), (0, 0));
     }
+
+    #[test]
+    fn selection_rect_subtraction_and_coverage_split_cleanly_at_boundaries() {
+        // Punching one cell out of a 5-row vertical strip splits into top + bottom strips.
+        let split = subtract_rect_from_all(&[(383, 3, 387, 3)], (384, 3, 384, 3));
+        assert_eq!(split, vec![(383, 3, 383, 3), (385, 3, 387, 3)]);
+
+        // Punching center of 3x3 leaves 4 disjoint strips covering the remaining 8 cells.
+        let ring = subtract_rect_from_all(&[(0, 0, 2, 2)], (1, 1, 1, 1));
+        assert_eq!(ring, vec![(0, 0, 0, 2), (2, 0, 2, 2), (1, 0, 1, 0), (1, 2, 1, 2)]);
+        assert!(!rect_contains_cell((0, 0, 0, 2), (1, 1)));
+        assert!(ring.iter().all(|&r| !rect_contains_cell(r, (1, 1))));
+        let total_cells: u64 = ring
+            .iter()
+            .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
+            .sum();
+        assert_eq!(total_cells, 8);
+
+        // Removing the only selected cell yields empty so callers can guard against empty selection.
+        assert!(subtract_rect_from_all(&[(0, 0, 0, 0)], (0, 0, 0, 0)).is_empty());
+
+        // Whole-sheet / max-coordinate boundaries do not underflow or overflow.
+        let without_a1 = subtract_rect_from_all(&[(0, 0, 1_048_575, 16_383)], (0, 0, 0, 0));
+        assert_eq!(without_a1, vec![(1, 0, 1_048_575, 16_383), (0, 1, 0, 16_383)]);
+        let without_last = subtract_rect_from_all(
+            &[(0, 0, 1_048_575, 16_383)],
+            (1_048_575, 16_383, 1_048_575, 16_383),
+        );
+        assert_eq!(without_last, vec![(0, 0, 1_048_574, 16_383), (1_048_575, 0, 1_048_575, 16_382)]);
+
+        // Coverage checks across multi-area unions.
+        assert!(rect_fully_covered_by((384, 0, 384, 16_383), &[(383, 0, 387, 16_383)]));
+        assert!(!rect_fully_covered_by((384, 0, 384, 16_383), &[(384, 3, 384, 3)]));
+        assert!(rect_fully_covered_by((0, 0, 1, 1), &[(0, 0, 0, 1), (1, 0, 1, 1)]));
+    }
+}
+
+pub(crate) type CellRect = (u32, u32, u32, u32);
+
+#[inline]
+pub(crate) fn normalize_cell_rect(a: (u32, u32), b: (u32, u32)) -> CellRect {
+    (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
+
+#[inline]
+pub(crate) fn rect_contains_cell(rect: CellRect, cell: (u32, u32)) -> bool {
+    cell.0 >= rect.0 && cell.0 <= rect.2 && cell.1 >= rect.1 && cell.1 <= rect.3
+}
+
+/// Subtract `cut` from `rect`, appending 0..=4 non-overlapping remaining rectangles to `out`.
+pub(crate) fn subtract_cell_rect(rect: CellRect, cut: CellRect, out: &mut Vec<CellRect>) {
+    let (r1, c1, r2, c2) = rect;
+    let (kr1, kc1, kr2, kc2) = cut;
+    if r2 < kr1 || r1 > kr2 || c2 < kc1 || c1 > kc2 {
+        out.push(rect);
+        return;
+    }
+    let ir1 = r1.max(kr1);
+    let ir2 = r2.min(kr2);
+    let ic1 = c1.max(kc1);
+    let ic2 = c2.min(kc2);
+    if r1 < ir1 {
+        out.push((r1, c1, ir1 - 1, c2));
+    }
+    if ir2 < r2 {
+        out.push((ir2 + 1, c1, r2, c2));
+    }
+    if c1 < ic1 {
+        out.push((ir1, c1, ir2, ic1 - 1));
+    }
+    if ic2 < c2 {
+        out.push((ir1, ic2 + 1, ir2, c2));
+    }
+}
+
+/// Subtract `cut` from every rectangle in `rects`, returning all remaining non-empty pieces.
+pub(crate) fn subtract_rect_from_all(rects: &[CellRect], cut: CellRect) -> Vec<CellRect> {
+    let mut out = Vec::with_capacity(rects.len() + 3);
+    for &rect in rects {
+        subtract_cell_rect(rect, cut, &mut out);
+    }
+    out
+}
+
+/// True if every cell in `target` is covered by the union of `rects`.
+pub(crate) fn rect_fully_covered_by(target: CellRect, rects: &[CellRect]) -> bool {
+    let (tr1, tc1, tr2, tc2) = target;
+    let mut uncovered = vec![target];
+    for &(r1, c1, r2, c2) in rects {
+        if uncovered.is_empty() {
+            return true;
+        }
+        if r2 < tr1 || r1 > tr2 || c2 < tc1 || c1 > tc2 {
+            continue;
+        }
+        let mut next = Vec::with_capacity(uncovered.len() + 3);
+        for u in uncovered {
+            subtract_cell_rect(u, (r1, c1, r2, c2), &mut next);
+            if next.len() > 256 {
+                return false;
+            }
+        }
+        uncovered = next;
+    }
+    uncovered.is_empty()
 }
 
 pub(super) struct PaneAxis<'a> {
