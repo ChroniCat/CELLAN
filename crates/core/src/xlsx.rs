@@ -654,7 +654,7 @@ fn load_document_contents(
         if let Some(c) = ctrl.as_deref() {
             c.set_stage(LOAD_STAGE_READING);
         }
-        if let Some(pf) = crate::office_compat::preflight_biff(path)? {
+        if let Some(mut pf) = crate::office_compat::preflight_biff(path)? {
             if pf.is_password_encrypted {
                 anyhow::bail!(
                     "这个工作簿设置了打开密码（Office 加密），请提供打开密码"
@@ -676,6 +676,17 @@ fn load_document_contents(
             }
 
             // Fast Native Path (clean plain .xls) or fallback when Office is disabled/unavailable.
+            let mut raw_arc = pf.raw_bytes.take().map(std::sync::Arc::new);
+            let is_xls_ext = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"));
+            let mut bg_retain = if is_xls_ext && !pf.native_validation_properties && !office_enabled {
+                raw_arc.as_ref().map(|ab| {
+                    let ab_bg = std::sync::Arc::clone(ab);
+                    let p_bg = path.to_path_buf();
+                    std::thread::spawn(move || retain_package(&p_bg, ab_bg.as_slice()))
+                })
+            } else {
+                None
+            };
             let (mut wb, mut diag, cells_complete) = load_biff_native_stream(path, &pf, ctrl.clone())?;
 
             // Without a converter, a fully modeled validation workbook may still
@@ -689,7 +700,7 @@ fn load_document_contents(
             {
                 let mut source = crate::office_compat::Source::lazy_simple_biff(pf.digest, path.to_path_buf());
                 source.native_properties = Some(crate::office_compat::attachments::Original::capture_native_properties(
-                    path, pf.raw_bytes.as_deref(), pf.digest,
+                    path, raw_arc.as_deref().map(Vec::as_slice), pf.digest,
                 )?);
                 anyhow::ensure!(binary::native::digest(path)? == pf.digest, "打开期间来源已变化，请重新打开");
                 wb.office_source = Some(std::sync::Arc::new(source));
@@ -751,7 +762,7 @@ fn load_document_contents(
                 "打开期间来源已变化，请重新打开"
             );
             if (opaque || wb.has_vba || diag.has_fatal()) && biff8::known_diagnostics(&diag) {
-                match biff8::check_source(path) {
+                match biff8::check_source_bytes(raw_arc.as_deref().map(Vec::as_slice), &pf.wb_stream, path) {
                     Ok(()) => {
                         wb.biff8_source = Some(pf.digest);
                         diag.push(
@@ -773,12 +784,22 @@ fn load_document_contents(
             }
             if wb.biff8_source.is_none()
                 && wb.office_source.is_none()
-                && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"))
+                && is_xls_ext
             {
-                let mut source = retain_package(path, std::fs::File::open(path)?)?;
+                let mut source = if let Some(handle) = bg_retain.take() {
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("保留 XLS 工作簿基准副本线程异常退出"))??
+                } else if let Some(ab) = raw_arc.take() {
+                    retain_package(path, ab.as_slice())?
+                } else {
+                    retain_package(path, std::fs::File::open(path)?)?
+                };
                 anyhow::ensure!(source.digest == pf.digest, "打开期间 XLS 原件已变化，请重新打开");
                 source.ooxml_template = false;
                 wb.package_revision.set(Some(source));
+            } else if let Some(handle) = bg_retain.take() {
+                let _ = handle.join();
             }
             wb.load_incomplete = diag.has_fatal();
             return Ok((wb, diag));
@@ -945,7 +966,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 drawing = true;
             } else if name.contains("tables/table") {
                 table = true;
-            } else if name.contains("charts/chart") {
+            } else if name.contains("charts/chart") || name.to_ascii_lowercase().contains("chart") {
                 chart = true;
             } else if name.contains("comments") || name.contains("threadedComment") {
                 comments = true;
@@ -965,6 +986,34 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         )
     } else {
         (false, false, false, false, false, false, false, false, false, false)
+    };
+    let (may_have_charts, may_have_comments) = if let Some(zip) = shared_zip.as_mut() {
+        let small_zip = zip.len() <= 30;
+        let need_ct = zip_has_sheet_rels
+            && !small_zip
+            && (!(zip_has_chart || zip_has_drawing) || !zip_has_comments);
+        let ct_bytes = if need_ct {
+            zip.by_name("[Content_Types].xml").ok().and_then(|mut e| {
+                crate::fixups::read_zip_entry_limited(&mut e, crate::fixups::MAX_META_PART_BYTES)
+                    .ok()
+            })
+        } else {
+            None
+        };
+        let ct_has = |needle: &[u8]| -> bool {
+            ct_bytes.as_ref().is_none_or(|b| {
+                b.windows(needle.len())
+                    .any(|w| w.iter().zip(needle).all(|(&x, &y)| x.to_ascii_lowercase() == y))
+            })
+        };
+        (
+            zip_has_chart
+                || zip_has_drawing
+                || (zip_has_sheet_rels && (small_zip || ct_has(b"chart") || ct_has(b"drawing"))),
+            zip_has_comments || (zip_has_sheet_rels && (small_zip || ct_has(b"comment"))),
+        )
+    } else {
+        (false, false)
     };
     let sheets::WorkbookMetadata { xml: workbook_xml, targets, header } = shared_zip.as_mut()
         .map(sheets::workbook_metadata).transpose()
@@ -1030,7 +1079,10 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         },
         links_removed: false,
         links: if is_ooxml && (zip_has_xlinks || workbook_xml.contains("externalReference")) {
-            crate::xlinks::read(path)
+            shared_zip
+                .as_mut()
+                .map(crate::xlinks::read_from_zip)
+                .unwrap_or_else(|| crate::xlinks::read(path))
         } else {
             Vec::new()
         },
@@ -1160,7 +1212,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     };
     let mut style_ids = std::collections::HashMap::<u16, u16>::new();
     let mut page_names = std::collections::HashMap::new();
-    if workbook_xml.contains("definedName") {
+    if workbook_xml.contains("Print_Area") || workbook_xml.contains("Print_Titles") {
         for i in 0..names.len() as u32 {
             let settings = crate::page::parse_defined_names(&workbook_xml, i);
             if settings != (None, None, None) {
@@ -1548,22 +1600,6 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     if prof_load {
         eprintln!("[load] 总计 {:.2}s", t_all_load.elapsed().as_secs_f64());
     }
-    // 图表：drawing 是 OOXML 结构，BIFF(.xls) 没有，别拿 zip 扫描器去读
-    let charts_res = if is_ooxml && (zip_has_chart || zip_has_drawing || zip_has_sheet_rels) {
-        crate::charts::load_charts_all_in(path, &wb.sheets, Some(&wb.styles), wb.date_system)
-    } else {
-        Ok(Default::default())
-    };
-    match charts_res {
-        Ok(all) => {
-            for (idx, sheet) in wb.sheets.iter_mut().enumerate() {
-                if let Some(list) = all.get(&(idx as u32)) {
-                    sheet.charts = list.clone();
-                }
-            }
-        }
-        Err(e) => diag.push(None, "xl/charts", "全部图表", format!("{e:#}"), true),
-    }
 
     // 批注：OOXML 由并发旁路线程读取；BIFF/ODS 在此读取
     if is_ooxml {
@@ -1576,7 +1612,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 }
             }
         }
-        if zip_has_comments || zip_has_sheet_rels {
+        if may_have_comments {
             let threads_res = if let Some(zip) = shared_zip.as_mut() {
                 crate::notes::load_threaded_comments_from_zip(zip, &targets)
             } else {
@@ -1659,20 +1695,63 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 }
             }
         }
+        // 图表与透视表/嵌入图片/审计均只读工作簿与 ZIP，并发重叠以缩短打开延迟
+        let (charts_res, defs, zip_extras) = std::thread::scope(|s| {
+            let charts_handle = may_have_charts.then(|| {
+                let sheets_ref = &wb.sheets;
+                let styles_ref = &wb.styles;
+                let ds = wb.date_system;
+                s.spawn(move || {
+                    crate::charts::load_charts_all_in(path, sheets_ref, Some(styles_ref), ds)
+                })
+            });
+            let defs = pivot_definitions_with_zip(shared_zip.as_mut(), path);
+            let zip_extras = shared_zip.as_mut().map(|zip| {
+                let (pivots, external_pivots) = crate::pivot_parse::load_all_from_zip(zip, &wb);
+                let cell_images = crate::cell_images::read(zip);
+                let audit = crate::audit::read_from_zip(zip);
+                (pivots, external_pivots, cell_images, audit)
+            });
+            let charts_res = match charts_handle {
+                Some(h) => match h.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!("图表加载线程异常退出")),
+                },
+                None => Ok(Default::default()),
+            };
+            (charts_res, defs, zip_extras)
+        });
+        match charts_res {
+            Ok(all) => {
+                for (idx, sheet) in wb.sheets.iter_mut().enumerate() {
+                    if let Some(list) = all.get(&(idx as u32)) {
+                        sheet.charts = list.clone();
+                    }
+                }
+            }
+            Err(e) => diag.push(None, "xl/charts", "全部图表", format!("{e:#}"), true),
+        }
         wb.pivot_cache_base = std::sync::Arc::new(crate::model::PivotCacheBase {
-            definitions: pivot_definitions_with_zip(shared_zip.as_mut(), path),
+            definitions: defs,
             sheets: wb.sheets.iter().map(|s| (s.identity, s.name.clone())).collect(),
         });
-        if let Some(zip) = shared_zip.as_mut() {
-            (wb.pivots, wb.external_pivots) = crate::pivot_parse::load_all_from_zip(zip, &wb);
-            match crate::cell_images::read(zip) {
+        if let Some((pivots, external_pivots, cell_images_res, audit)) = zip_extras {
+            wb.pivots = pivots;
+            wb.external_pivots = external_pivots;
+            match cell_images_res {
                 Ok(assets) => {
                     wb.cell_image_catalog = assets.keys().cloned().collect();
                     wb.cell_images = assets;
-                },
-                Err(err) => diag.push(None, "xl/cellimages.xml", "单元格嵌入图片", format!("{err:#}"), true),
+                }
+                Err(err) => diag.push(
+                    None,
+                    "xl/cellimages.xml",
+                    "单元格嵌入图片",
+                    format!("{err:#}"),
+                    true,
+                ),
             }
-            wb.audit = crate::audit::read_from_zip(zip);
+            wb.audit = audit;
             if let Some(log) = wb.audit.log.as_ref().cloned() {
                 log.bind_workbook_sheets(&mut wb);
             }
@@ -2324,58 +2403,106 @@ fn verify_saved_package_against(
     let is_cfb = head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
     if is_cfb {
         // 两种合法情况：加了打开密码的 OOXML（CFB 里装 EncryptionInfo + EncryptedPackage），或老的 .xls（BIFF）。
-        // 先轻量检查 CFB 目录流，避免加密文件先试错 xls_read::load 再整文件读盘。
-        file.rewind()?;
-        if let Ok(mut cf) = cfb::CompoundFile::open(&mut file) {
-            if cf.exists("EncryptedPackage") && cf.exists("EncryptionInfo") {
-                let pkg_len = cf.open_stream("EncryptedPackage").map(|s| s.len()).unwrap_or(0);
-                let info_len = cf.open_stream("EncryptionInfo").map(|s| s.len()).unwrap_or(0);
-                if pkg_len >= 8 && info_len >= 8 {
+        // 单次顺序读盘 + 内存 CFB 解析 + 零分配结构化 BIFF8 校验，避免双重无缓冲 512B 随机 syscall 与整簿重建。
+        let meta_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let verify_stream = |wb_stream: &[u8]| -> Result<()> {
+            let mut off = 0usize;
+            let mut seen_eof = false;
+            while off < wb_stream.len() {
+                if seen_eof && wb_stream[off..].iter().all(|&b| b == 0) {
+                    break;
+                }
+                if off + 4 > wb_stream.len() {
+                    anyhow::bail!("保存产物 XLS BIFF 记录头被截断（偏移 {off}）");
+                }
+                let rec_id = u16::from_le_bytes([wb_stream[off], wb_stream[off + 1]]);
+                let rec_len = u16::from_le_bytes([wb_stream[off + 2], wb_stream[off + 3]]) as usize;
+                if rec_len > 8224 {
+                    anyhow::bail!("保存产物 XLS 含超长 BIFF 记录（{rec_len} > 8224 字节）");
+                }
+                if off + 4 + rec_len > wb_stream.len() {
+                    anyhow::bail!("保存产物 XLS BIFF 记录体被截断（偏移 {off}，长度 {rec_len}）");
+                }
+                seen_eof = rec_id == 0x000A;
+                off += 4 + rec_len;
+            }
+            if let Some(expected) = expected_biff.filter(|b| biff_text_io::has_resources(b)) {
+                let reopened = crate::xls_read::read_biff8_character_fonts(path, wb_stream)?;
+                biff_text_io::verify(expected, &reopened)?;
+            } else {
+                crate::xls_read::verify_biff8_stream(wb_stream)?;
+            }
+            Ok(())
+        };
+
+        if meta_len <= 64 * 1024 * 1024 {
+            drop(file);
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("读取保存产物失败：{}", path.display()))?;
+            if let Some(c) = crate::cfb::parse_biff_container_bytes(&bytes) {
+                if c.has_encrypted_package
+                    && let Ok(mut cf) = cfb::CompoundFile::open(std::io::Cursor::new(&bytes))
+                    && cf.exists("EncryptedPackage")
+                    && cf.exists("EncryptionInfo")
+                {
+                    let pkg_len = cf.open_stream("EncryptedPackage").map(|s| s.len()).unwrap_or(0);
+                    let info_len = cf.open_stream("EncryptionInfo").map(|s| s.len()).unwrap_or(0);
+                    if pkg_len >= 8 && info_len >= 8 {
+                        return Ok(());
+                    }
+                    anyhow::bail!("保存产物加密流长度异常（EncryptionInfo={info_len}, EncryptedPackage={pkg_len}）");
+                }
+                verify_stream(&c.stream)?;
+                return Ok(());
+            }
+            if let Ok(mut cf) = cfb::CompoundFile::open(std::io::Cursor::new(&bytes)) {
+                if cf.exists("EncryptedPackage") && cf.exists("EncryptionInfo") {
+                    let pkg_len = cf.open_stream("EncryptedPackage").map(|s| s.len()).unwrap_or(0);
+                    let info_len = cf.open_stream("EncryptionInfo").map(|s| s.len()).unwrap_or(0);
+                    if pkg_len >= 8 && info_len >= 8 {
+                        return Ok(());
+                    }
+                    anyhow::bail!("保存产物加密流长度异常（EncryptionInfo={info_len}, EncryptedPackage={pkg_len}）");
+                }
+                let stream_name = if cf.exists("Workbook") {
+                    Some("Workbook")
+                } else if cf.exists("Book") {
+                    Some("Book")
+                } else {
+                    None
+                };
+                if let Some(sname) = stream_name {
+                    let mut wb_stream = Vec::new();
+                    cf.open_stream(sname)?.read_to_end(&mut wb_stream)?;
+                    verify_stream(&wb_stream)?;
                     return Ok(());
                 }
-                anyhow::bail!("保存产物加密流长度异常（EncryptionInfo={info_len}, EncryptedPackage={pkg_len}）");
             }
-        }
-        // 校验 .xls 的 BIFF8 记录流：每条记录长度不得超过 8224 字节且不得截断
-        file.rewind()?;
-        if let Ok(mut cf) = cfb::CompoundFile::open(&mut file) {
-            let stream_name = if cf.exists("Workbook") {
-                Some("Workbook")
-            } else if cf.exists("Book") {
-                Some("Book")
-            } else {
-                None
-            };
-            if let Some(sname) = stream_name {
-                let mut wb_stream = Vec::new();
-                cf.open_stream(sname)?.read_to_end(&mut wb_stream)?;
-                let mut off = 0usize;
-                let mut seen_eof = false;
-                while off < wb_stream.len() {
-                    if seen_eof && wb_stream[off..].iter().all(|&b| b == 0) {
-                        break;
+        } else {
+            file.rewind()?;
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+            if let Ok(mut cf) = cfb::CompoundFile::open(&mut reader) {
+                if cf.exists("EncryptedPackage") && cf.exists("EncryptionInfo") {
+                    let pkg_len = cf.open_stream("EncryptedPackage").map(|s| s.len()).unwrap_or(0);
+                    let info_len = cf.open_stream("EncryptionInfo").map(|s| s.len()).unwrap_or(0);
+                    if pkg_len >= 8 && info_len >= 8 {
+                        return Ok(());
                     }
-                    if off + 4 > wb_stream.len() {
-                        anyhow::bail!("保存产物 XLS BIFF 记录头被截断（偏移 {off}）");
-                    }
-                    let rec_id = u16::from_le_bytes([wb_stream[off], wb_stream[off + 1]]);
-                    let rec_len = u16::from_le_bytes([wb_stream[off + 2], wb_stream[off + 3]]) as usize;
-                    if rec_len > 8224 {
-                        anyhow::bail!("保存产物 XLS 含超长 BIFF 记录（{rec_len} > 8224 字节）");
-                    }
-                    if off + 4 + rec_len > wb_stream.len() {
-                        anyhow::bail!("保存产物 XLS BIFF 记录体被截断（偏移 {off}，长度 {rec_len}）");
-                    }
-                    seen_eof = rec_id == 0x000A;
-                    off += 4 + rec_len;
+                    anyhow::bail!("保存产物加密流长度异常（EncryptionInfo={info_len}, EncryptedPackage={pkg_len}）");
                 }
-                if let Some(expected) = expected_biff.filter(|b| biff_text_io::has_resources(b)) {
-                    let reopened = crate::xls_read::read_biff8_character_fonts(path, &wb_stream)?;
-                    biff_text_io::verify(expected, &reopened)?;
+                let stream_name = if cf.exists("Workbook") {
+                    Some("Workbook")
+                } else if cf.exists("Book") {
+                    Some("Book")
                 } else {
-                    crate::xls_read::load_from_stream(path, &wb_stream)?;
+                    None
+                };
+                if let Some(sname) = stream_name {
+                    let mut wb_stream = Vec::new();
+                    cf.open_stream(sname)?.read_to_end(&mut wb_stream)?;
+                    verify_stream(&wb_stream)?;
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         if crate::xls_read::load(path).is_ok() {
@@ -4892,7 +5019,11 @@ fn save_plain_at(
     }
     delta::verify_note_sources(&original_base, wb)?;
     // .xls / .xlsb 这类二进制基准不是 zip 包：不能当包结构模板，按全新文件从模型重建。
-    let original_base = if crate::fixups::read_part(&original_base, "xl/workbook.xml").is_some() {
+    let original_base = if std::fs::File::open(&original_base)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok())
+        .is_some_and(|z| z.index_for_name("xl/workbook.xml").is_some())
+    {
         original_base
     } else {
         path.to_path_buf()
@@ -4966,8 +5097,6 @@ fn save_plain_at(
         );
     }
     let wb: &Workbook = input;
-    // 外链关系的原文（URL/TargetMode）
-    let external_rels = crate::notes::capture_external_rels(if base.exists() { &base } else { path });
     let sheet_needs_rebuild = |s: &crate::model::Sheet| -> bool {
         fresh_base
             || s.cell_data_needs_save()
@@ -4983,11 +5112,25 @@ fn save_plain_at(
         && base.exists()
         && has_restore_base
         && !fail_step_active
-        && crate::patch::read_date1904(&base) == wb.date_system.is_1904()
-        && {
-            let bt = crate::patch::sheet_targets(&base).unwrap_or_default();
-            bt.len() == wb.sheets.len() && wb.sheets.iter().all(|s| bt.contains_key(&s.name))
-        };
+        && std::fs::File::open(&base)
+            .ok()
+            .and_then(|f| {
+                zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok()
+            })
+            .is_some_and(|mut zip| {
+                let wb_xml = zip
+                    .index_for_name("xl/workbook.xml")
+                    .and_then(|_| read_zip_text(&mut zip, "xl/workbook.xml").ok());
+                let Some(wb_xml) = wb_xml else { return false };
+                if crate::patch::date1904_xml(&wb_xml) != wb.date_system.is_1904() {
+                    return false;
+                }
+                let rels_xml = zip
+                    .index_for_name("xl/_rels/workbook.xml.rels")
+                    .and_then(|_| read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels").ok());
+                let bt = crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
+                bt.len() == wb.sheets.len() && wb.sheets.iter().all(|s| bt.contains_key(&s.name))
+            });
 
     let t_write = std::time::Instant::now();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -5006,6 +5149,28 @@ fn save_plain_at(
     };
     let patched = delta_summary.patched;
     let can_bypass = reusable_package && (unchanged_cells || patched);
+    // 外链关系的原文（URL/TargetMode）：纯 Bypass 且没有任何会改写 .rels 的脏标记时无需整包扫描与回写
+    let any_rels_dirty = wb.sheets.iter().any(|s| {
+        s.hyperlinks_dirty
+            || s.notes_dirty
+            || s.threads_dirty
+            || s.tables_dirty
+            || s.charts_dirty
+            || !s.deleted_charts.is_empty()
+            || s.pictures_dirty
+            || s.textboxes_dirty
+            || s.source_part.is_none()
+            || s.charts.iter().any(|c| c.part.is_empty())
+    }) || wb.links_removed
+        || wb.links.iter().any(|l| l.part.is_empty())
+        || wb.pivots.iter().any(|p| p.needs_rebuild(wb))
+        || !wb.pivot_shifts.is_empty()
+        || !wb.external_pivots.is_empty();
+    let external_rels = if fresh_base || (can_bypass && !fail_step_active && !any_rels_dirty) {
+        Vec::new()
+    } else {
+        crate::notes::capture_external_rels(if has_restore_base { &restore_base } else { path })
+    };
     let mut trusted_parts = if patched {
         delta_summary.trusted_parts
     } else {
@@ -5058,10 +5223,17 @@ fn save_plain_at(
     }
 
     if let Some(v) = vba {
-        if fail_step_active || !crate::vba::has_macros(path) {
+        let has_vba_now = crate::patch::stage_entries(path)
+            .iter()
+            .any(|n| n == "xl/vbaProject.bin");
+        if fail_step_active || !has_vba_now {
             must_save!("vba", crate::vba::restore_vba(path, &v));
         }
-    } else if wb.has_vba && !crate::vba::has_macros(path) {
+    } else if wb.has_vba
+        && !crate::patch::stage_entries(path)
+            .iter()
+            .any(|n| n == "xl/vbaProject.bin")
+    {
         anyhow::bail!(
             "无法保留工作簿中的 VBA 宏工程（原始宏部件来源不可用），已中止保存以防静默丢失宏"
         );
@@ -5107,7 +5279,15 @@ fn save_plain_at(
     }
 
     // 数据源存成"自定义文档属性"
-    if std::env::var("SC_NO_SRC_PROP").is_err() {
+    let skip_sources = !fail_step_active
+        && wb.sources.is_empty()
+        && (fresh_base
+            || match crate::patch::stage_read_part(path, "docProps/custom.xml") {
+                Some(b) => !b.windows(8).any(|w| w == b"_sc_src_"),
+                None => crate::patch::stage_read_part(path, "_rels/.rels")
+                    .is_none_or(|b| !b.windows(18).any(|w| w == b"docProps/custom.xml")),
+            });
+    if std::env::var("SC_NO_SRC_PROP").is_err() && !skip_sources {
         must_save!(
             "sources",
             crate::external::write_sources_from(
@@ -5171,6 +5351,9 @@ fn save_plain_at(
         }
     }
 
+    // 第二批内存暂存合并：表格对象挂载/条件格式/数据验证/冻结/筛选/分页与外链缓存
+    crate::patch::begin_stage_for(path);
+
     // 表格对象挂载：仅新建表或故障注入检查时挂载（既有基准表的 tableParts 已由原生重打包完整保留）
     if !can_bypass {
         for sheet in wb.sheets.iter() {
@@ -5185,9 +5368,6 @@ fn save_plain_at(
             }
         }
     }
-
-    // 第二批内存暂存合并：条件格式/数据验证/冻结/筛选/分页与外链缓存
-    crate::patch::begin_stage_for(path);
 
     let any_cf = wb.sheets.iter().any(|s| {
         s.cf_dirty
@@ -5284,13 +5464,28 @@ fn save_plain_at(
     // 第三批内存暂存合并：布局、隐藏行、分级、标签色、保护、迷你图、页面设置与收尾校验
     crate::patch::begin_stage_for(path);
 
-    // 列宽/行高/手动隐藏的行列：流式 delta 或流式重建已顺手改写时直接跳过整包重扫
+    // 列宽/行高/手动隐藏的行列：流式 delta 或流式重建已顺手改写时直接跳过整包重扫；
+    // 全新流式写盘时由 `RowMetaCursor` 负责写出全部行属性，此处只需补列宽/隐藏列。
     if !delta_summary.handled_layout
         && !(delta_summary.handled_filter && !wb.sheets.iter().any(|s| s.layout_dirty))
     {
+        let cols_only_sheets: std::collections::HashSet<u64> = if fresh_base {
+            wb.sheets
+                .iter()
+                .zip(&streamed)
+                .filter_map(|(s, &is_streamed)| is_streamed.then_some(s.identity))
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         must_save!(
             "layout",
-            crate::patch::apply_layout_except(path, wb, &handled_layout_sheets)
+            crate::patch::apply_layout_except_cols_only_for(
+                path,
+                wb,
+                &handled_layout_sheets,
+                &cols_only_sheets,
+            )
         );
     }
     // 手动隐藏行来源写成隐藏 definedName（直接存闭区间 SCMH2，避免百万行展开 HashSet）
@@ -5351,7 +5546,7 @@ fn save_plain_at(
         );
     }
     // 确保 calcMode / 迭代计算设置始终与内存模型一致
-    if let Some(wb_bytes) = crate::fixups::read_part(path, "xl/workbook.xml") {
+    if let Some(wb_bytes) = crate::patch::stage_read_part(path, "xl/workbook.xml") {
         if let Ok(wb_xml) = String::from_utf8(wb_bytes) {
             let mode_xml = if crate::patch::calc_manual_xml(&wb_xml) == wb.calc_manual {
                 std::borrow::Cow::Borrowed(wb_xml.as_str())
@@ -5443,7 +5638,11 @@ fn save_plain_at(
     }
     crate::patch::begin_stage_for(path);
     must_save!("prune-content-types-final", crate::fixups::prune_content_types(path));
-    if target_is_xlsx && crate::vba::has_macros(path) {
+    if target_is_xlsx
+        && crate::patch::stage_entries(path)
+            .iter()
+            .any(|n| n == "xl/vbaProject.bin")
+    {
         anyhow::bail!("这份工作簿带 VBA 宏，只能另存为 .xlsm（写成 .xlsx 会丢宏）");
     }
     if wants_macro || target_is_xlsx {

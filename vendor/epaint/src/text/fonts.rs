@@ -475,6 +475,18 @@ impl Fonts {
         fonts_and_cache.galley_cache.flush_cache();
     }
 
+    /// Update [`FontDefinitions`] in-place without discarding the existing [`TextureAtlas`]
+    /// or re-parsing unchanged font faces.
+    ///
+    /// Unchanged font faces keep their cached [`FontImpl`] and rasterized glyphs in the atlas,
+    /// avoiding multi-tens-of-milliseconds stalls and glyph re-rasterization when dynamically
+    /// registering system fonts mid-session.
+    pub fn update_definitions_in_place(&self, definitions: FontDefinitions) {
+        let mut fonts_and_cache = self.0.lock();
+        fonts_and_cache.fonts.update_definitions_in_place(definitions);
+        fonts_and_cache.galley_cache.clear();
+    }
+
     /// Call at the end of each frame (before painting) to get the change to the font texture since last call.
     pub fn font_image_delta(&self) -> Option<crate::ImageDelta> {
         self.lock().fonts.atlas.lock().take_delta()
@@ -696,6 +708,40 @@ impl FontsImpl {
         &self.definitions
     }
 
+    /// Update font definitions in-place while preserving unchanged font faces,
+    /// sized family entries, and the existing glyph [`TextureAtlas`].
+    pub fn update_definitions_in_place(&mut self, definitions: FontDefinitions) {
+        let mut changed_or_removed: ahash::HashSet<String> = ahash::HashSet::default();
+        for (name, old_data) in &self.definitions.font_data {
+            let unchanged = definitions
+                .font_data
+                .get(name)
+                .is_some_and(|new_data| Arc::ptr_eq(old_data, new_data) || old_data == new_data);
+            if !unchanged {
+                changed_or_removed.insert(name.clone());
+            }
+        }
+        self.font_impl_cache
+            .update_font_data(&definitions.font_data, &changed_or_removed);
+
+        let old_families = &self.definitions.families;
+        let new_families = &definitions.families;
+        self.sized_family.retain(|(_size, family), _| {
+            let Some(new_chain) = new_families.get(family) else {
+                return false;
+            };
+            let Some(old_chain) = old_families.get(family) else {
+                return false;
+            };
+            old_chain == new_chain
+                && !new_chain
+                    .iter()
+                    .any(|font_name| changed_or_removed.contains(font_name))
+        });
+
+        self.definitions = definitions;
+    }
+
     /// Get the right font implementation from size and [`FontFamily`].
     pub fn font(&mut self, font_id: &FontId) -> &mut Font {
         let FontId { mut size, family } = font_id;
@@ -814,14 +860,71 @@ impl GalleyCache {
         });
         self.generation = self.generation.wrapping_add(1);
     }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+    }
 }
 
 // ----------------------------------------------------------------------------
+
+type ParsedFontEntry = (ab_glyph::FontArc, Option<Arc<DWriteFace>>);
+type ParsedFontKey = (usize, usize, u32, u8);
+
+#[inline]
+fn backend_mode_tag(mode: TextBackendMode) -> u8 {
+    match mode {
+        TextBackendMode::ClearTypeSubpixel => 0,
+        TextBackendMode::DirectWriteGrayscale => 1,
+        TextBackendMode::AbGlyph => 2,
+    }
+}
+
+fn parse_or_get_cached_font(
+    name: &str,
+    font_data: &FontData,
+    backend_mode: TextBackendMode,
+) -> ParsedFontEntry {
+    if let std::borrow::Cow::Borrowed(bytes) = &font_data.font {
+        static CACHE: std::sync::OnceLock<
+            crate::mutex::RwLock<ahash::HashMap<ParsedFontKey, ParsedFontEntry>>,
+        > = std::sync::OnceLock::new();
+        let key: ParsedFontKey = (
+            bytes.as_ptr() as usize,
+            bytes.len(),
+            font_data.index,
+            backend_mode_tag(backend_mode),
+        );
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(hit) = cache.read().get(&key) {
+            return hit.clone();
+        }
+        let ab_glyph = ab_glyph_font_from_font_data(name, font_data);
+        let dwrite_face = if backend_mode != TextBackendMode::AbGlyph {
+            DWriteFace::from_font_data(font_data)
+        } else {
+            None
+        };
+        let entry = (ab_glyph, dwrite_face);
+        let mut guard = cache.write();
+        return guard.entry(key).or_insert_with(|| entry.clone()).clone();
+    }
+    let ab_glyph = ab_glyph_font_from_font_data(name, font_data);
+    let dwrite_face = if backend_mode != TextBackendMode::AbGlyph {
+        DWriteFace::from_font_data(font_data)
+    } else {
+        None
+    };
+    (ab_glyph, dwrite_face)
+}
 
 struct FontImplCache {
     atlas: Arc<Mutex<TextureAtlas>>,
     pixels_per_point: f32,
     backend_mode: TextBackendMode,
+    /// Raw font definitions kept for lazy, on-demand parsing per font face.
+    font_data: BTreeMap<String, Arc<FontData>>,
+    /// Lazily parsed font faces keyed by font name.
     ab_glyph_fonts: BTreeMap<String, (FontTweak, bool, ab_glyph::FontArc, Option<Arc<DWriteFace>>)>,
 
     /// Map font pixel sizes and names to the cached [`FontImpl`].
@@ -835,37 +938,49 @@ impl FontImplCache {
         font_data: &BTreeMap<String, Arc<FontData>>,
         backend_mode: TextBackendMode,
     ) -> Self {
-        let ab_glyph_fonts = font_data
-            .iter()
-            .map(|(name, font_data)| {
-                let tweak = font_data.tweak;
-                let ab_glyph = ab_glyph_font_from_font_data(name, font_data);
-                let dwrite_face = if backend_mode != TextBackendMode::AbGlyph {
-                    DWriteFace::from_font_data(font_data)
-                } else {
-                    None
-                };
-                (name.clone(), (tweak, font_data.synthetic_bold, ab_glyph, dwrite_face))
-            })
-            .collect();
-
         Self {
             atlas,
             pixels_per_point,
             backend_mode,
-            ab_glyph_fonts,
+            font_data: font_data.clone(),
+            ab_glyph_fonts: BTreeMap::new(),
             cache: Default::default(),
+        }
+    }
+
+    pub fn update_font_data(
+        &mut self,
+        new_font_data: &BTreeMap<String, Arc<FontData>>,
+        changed_or_removed: &ahash::HashSet<String>,
+    ) {
+        self.font_data = new_font_data.clone();
+        if !changed_or_removed.is_empty() {
+            for name in changed_or_removed {
+                self.ab_glyph_fonts.remove(name);
+            }
+            self.cache
+                .retain(|(_size, name), _| !changed_or_removed.contains(name));
         }
     }
 
     pub fn font_impl(&mut self, scale_in_points: f32, font_name: &str) -> Arc<FontImpl> {
         use ab_glyph::Font as _;
 
-        let (tweak, synthetic_bold, ab_glyph_font, dwrite_face) = self
-            .ab_glyph_fonts
-            .get(font_name)
-            .unwrap_or_else(|| panic!("No font data found for {font_name:?}"))
-            .clone();
+        let (tweak, synthetic_bold, ab_glyph_font, dwrite_face) =
+            if let Some(parsed) = self.ab_glyph_fonts.get(font_name) {
+                parsed.clone()
+            } else {
+                let fd = self
+                    .font_data
+                    .get(font_name)
+                    .unwrap_or_else(|| panic!("No font data found for {font_name:?}"));
+                let (ab_glyph, dwrite_face) =
+                    parse_or_get_cached_font(font_name, fd, self.backend_mode);
+                let entry = (fd.tweak, fd.synthetic_bold, ab_glyph, dwrite_face);
+                self.ab_glyph_fonts
+                    .insert(font_name.to_owned(), entry.clone());
+                entry
+            };
 
         let em_size_dips = scale_in_points * tweak.scale;
         let scale_in_pixels = self.pixels_per_point * scale_in_points;

@@ -2657,7 +2657,7 @@ pub(super) fn worksheets<'a>(
         .max(1);
     let avail_cores = std::thread::available_parallelism()
         .map_or(1, usize::from);
-    let cores = avail_cores.min(8);
+    let cores = avail_cores.min(16);
     let workers = cores
         .min(names.len())
         .min((128_000_000 / largest_buffered).max(1) as usize)
@@ -2716,10 +2716,10 @@ pub(super) fn worksheets<'a>(
                 let mut stream_workers = (cores / workers).max(1);
                 let rem_large = remaining_large_ref.load(Ordering::Relaxed).max(1);
                 if sheet_size >= 32 * 1024 * 1024 && avail_cores >= 4 {
-                    stream_workers = (cores / rem_large).clamp(2, 6);
+                    stream_workers = (cores / rem_large).clamp(2, 10);
                 } else if stream_workers == 1 && cores >= 2 && sheet_size >= 4 * 1024 * 1024 {
                     stream_workers = if rem_large <= 2 && avail_cores >= 4 {
-                        (cores / rem_large).clamp(2, 4)
+                        (cores / rem_large).clamp(2, 6)
                     } else {
                         2
                     };

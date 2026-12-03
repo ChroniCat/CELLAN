@@ -306,17 +306,40 @@ fn missing_rows(
     Ok(true)
 }
 
-/// Fast-forward raw worksheet bytes from inside `<sheetData>` up through `</sheetData>`,
-/// writing everything through `</sheetData>` to `out` and appending the remaining suffix
-/// bytes after `</sheetData>` into `suffix_out`. Declines (`Ok(false)`) if comments/CDATA
+fn has_comment_or_cdata(slice: &[u8]) -> bool {
+    let mut i = 0usize;
+    while let Some(rel) = super::super::sheets::stream::simd_memchr(b'!', &slice[i..]) {
+        let pos = i + rel;
+        if pos > 0 && slice[pos - 1] == b'<' {
+            let tail = &slice[pos - 1..];
+            if tail.starts_with(b"<!--") || tail.starts_with(b"<![C") {
+                return true;
+            }
+        }
+        i = pos + 1;
+        if i >= slice.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Fast-forward raw worksheet bytes from inside `<sheetData>` up through `</{prefix}sheetData>`,
+/// writing everything through `</{prefix}sheetData>` to `out` and appending the remaining suffix
+/// bytes after `</{prefix}sheetData>` into `suffix_out`. Declines (`Ok(false)`) if comments/CDATA
 /// or non-canonical closing tags appear inside `<sheetData>`.
 fn fast_forward_sheet_data_end<R: Read>(
     mut win: Window<R>,
     out: &mut impl Write,
     suffix_out: &mut Vec<u8>,
+    prefix: &str,
 ) -> Result<bool> {
-    const NEEDLE: &[u8] = b"</sheetData>";
-    let mut carry = Vec::with_capacity(64);
+    let needle_s = format!("</{prefix}sheetData>");
+    let needle = needle_s.as_bytes();
+    let close_prefix_s = format!("</{prefix}sheetData");
+    let close_prefix = close_prefix_s.as_bytes();
+    let d_off = needle.len() - 5; // offset of 'D' in `</{prefix}sheetData>`
+    let mut carry = Vec::with_capacity(256 * 1024 + 64);
     carry.extend_from_slice(&win.bytes[win.first..]);
     win.bytes.clear();
     win.first = 0;
@@ -328,38 +351,40 @@ fn fast_forward_sheet_data_end<R: Read>(
         let consumed = chunk.len();
         win.input.consume(consumed);
 
-        if let Some(mut p) = super::super::sheets::stream::simd_memchr(b'<', &carry) {
-            loop {
-                if carry[p..].starts_with(b"<!--") || carry[p..].starts_with(b"<![C") {
-                    return Ok(false);
-                }
-                if carry[p..].starts_with(NEEDLE) {
-                    let end_sd = p + NEEDLE.len();
+        // Search for rare 'D' (from `</...sheetData>`) rather than every '<' (millions per sheet).
+        let mut search = 0usize;
+        while let Some(rel) = super::super::sheets::stream::simd_memchr(b'D', &carry[search..]) {
+            let d = search + rel;
+            if d >= d_off {
+                let p = d - d_off;
+                if carry[p..].starts_with(needle) {
+                    if has_comment_or_cdata(&carry[..p]) {
+                        return Ok(false);
+                    }
+                    let end_sd = p + needle.len();
                     out.write_all(&carry[..end_sd])?;
                     suffix_out.extend_from_slice(&carry[end_sd..]);
                     io::copy(&mut win.input, suffix_out)?;
                     return Ok(true);
                 }
-                if eof && carry[p..].starts_with(b"</sheetData") {
+                if eof && carry[p..].starts_with(close_prefix) {
                     return Ok(false);
                 }
-                let next = p + 1;
-                if next >= carry.len() {
-                    break;
-                }
-                let Some(rel) = super::super::sheets::stream::simd_memchr(b'<', &carry[next..])
-                else {
-                    break;
-                };
-                p = next + rel;
+            }
+            search = d + 1;
+            if search >= carry.len() {
+                break;
             }
         }
         if eof {
             return Ok(false);
         }
-        let keep = carry.len().min(NEEDLE.len() + 4);
+        let keep = carry.len().min(needle.len() + 4);
         let flush_len = carry.len() - keep;
         if flush_len > 0 {
+            if has_comment_or_cdata(&carry[..(flush_len + 4).min(carry.len())]) {
+                return Ok(false);
+            }
             out.write_all(&carry[..flush_len])?;
             carry.drain(..flush_len);
         }
@@ -863,6 +888,9 @@ fn finish_worksheet_tail<R: Read>(
     win: Window<R>,
     out: &mut impl Write,
     sheet: &Sheet,
+    prefix: &str,
+    root_open_tag: &str,
+    root_uri: &str,
     need_suffix_patch: bool,
     fast_forward_suffix: bool,
     filter_xml: Option<&str>,
@@ -873,10 +901,76 @@ fn finish_worksheet_tail<R: Read>(
         return Ok(false);
     }
     if need_suffix_patch {
+        if !prefix.is_empty() {
+            if page_edit || root_open_tag.is_empty() || (filter_xml.is_some() && root_uri != SHEET_NS) {
+                return Ok(false);
+            }
+            if sheet.merges_dirty {
+                let mut ranges = BTreeSet::new();
+                for &(r, c, z, d) in &sheet.merges {
+                    if !ranges.insert((r, c, z, d))
+                        || r > z
+                        || c > d
+                        || z >= 1_048_576
+                        || d >= 16_384
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            let mut suffix = Vec::new();
+            if fast_forward_suffix {
+                if !fast_forward_sheet_data_end(win, out, &mut suffix, prefix)? {
+                    return Ok(false);
+                }
+            } else {
+                win.copy_rest(&mut suffix)?;
+            }
+            let mut footer = std::str::from_utf8(&suffix)?.to_owned();
+            let wrapped = format!("{root_open_tag}{footer}");
+            let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+                return Ok(false);
+            };
+            if sheet.merges_dirty {
+                let root = doc.root_element();
+                let main_ns = root.tag_name().namespace();
+                for ch in root.children().filter(|n| n.is_element()) {
+                    if ch.tag_name().name() == "mergeCells" && ch.tag_name().namespace() == main_ns {
+                        if ch.attributes().any(|a| a.name() != "count") {
+                            return Ok(false);
+                        }
+                        for mc in ch.children().filter(|n| n.is_element()) {
+                            if mc.tag_name().name() != "mergeCell"
+                                || mc.tag_name().namespace() != main_ns
+                                || mc
+                                    .attribute("ref")
+                                    .and_then(crate::arr::parse_a1_range)
+                                    .is_none()
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(af) = filter_xml {
+                footer = super::super::fresh::patch_auto_filter(root_open_tag, &footer, af, prefix);
+            }
+            if sheet.merges_dirty {
+                footer = super::super::fresh::patch_merge_cells(
+                    root_open_tag,
+                    &footer,
+                    &sheet.merges,
+                    prefix,
+                );
+            }
+            out.write_all(footer.as_bytes())?;
+            return Ok(true);
+        }
         let wrapper_prefix = b"<worksheet><sheetPr/><sheetData/>";
         let mut suffix = wrapper_prefix.to_vec();
         if fast_forward_suffix {
-            if !fast_forward_sheet_data_end(win, out, &mut suffix)? {
+            if !fast_forward_sheet_data_end(win, out, &mut suffix, "")? {
                 return Ok(false);
             }
         } else {
@@ -960,17 +1054,14 @@ pub(super) fn worksheet(
     }
     let mut reader = Window::start(input, out)?;
     let mut buf = Vec::new();
-    let mut skip = Vec::new();
-    let mut in_data = false;
     let mut fast_forward_suffix = false;
     let mut prefix = String::new();
     let mut binding = String::from("xmlns");
     let mut root_uri = String::new();
-    let mut last_row = None;
+    let mut root_open_tag = String::new();
     let mut depth = 0usize;
     loop {
         buf.clear();
-        let event_start = reader.buffer_position();
         let event = reader.read_event_into(&mut buf)?;
         let start = matches!(event, Event::Start(_));
         let empty = matches!(event, Event::Empty(_));
@@ -982,14 +1073,23 @@ pub(super) fn worksheet(
                 if let Some((p,_)) = e.name().as_ref().split_once(':') {
                     prefix = format!("{p}:");
                     binding = format!("xmlns:{p}");
-                    if need_suffix_patch {
+                    if page_edit {
                         return Ok(false);
+                    }
+                    if need_suffix_patch {
+                        let Some(tag) = expanded_tag(e, "") else {
+                            return Ok(false);
+                        };
+                        root_open_tag = tag;
                     }
                 }
                 match attr(e,&binding) {
                     Some(uri) if uri == SHEET_NS || uri == STRICT_NS => root_uri = uri,
                     None if prefix.is_empty() => {}
                     _ => return Ok(false),
+                }
+                if !prefix.is_empty() && filter_xml.is_some() && root_uri != SHEET_NS {
+                    return Ok(false);
                 }
             }
             Event::Start(ref e) | Event::Empty(ref e)
@@ -1095,7 +1195,6 @@ pub(super) fn worksheet(
                     reader.get_mut().through(end)?;
                     break;
                 }
-                in_data = true;
                 if keys.is_empty()
                     && axis_rows.is_empty()
                     && layout_rows.is_empty()
@@ -1106,11 +1205,11 @@ pub(super) fn worksheet(
                     out.write_all(reader.get_mut().through(end)?)?;
                     if !need_suffix_patch {
                         break;
-                    } else if prefix.is_empty() {
+                    } else {
                         fast_forward_suffix = true;
                         break;
                     }
-                } else if prefix.is_empty() || !need_suffix_patch {
+                } else {
                     let end = reader.buffer_position();
                     out.write_all(reader.get_mut().through(end)?)?;
                     return match stream_sheet_data_fast(
@@ -1130,6 +1229,9 @@ pub(super) fn worksheet(
                             win,
                             out,
                             sheet,
+                            &prefix,
+                            &root_open_tag,
+                            &root_uri,
                             need_suffix_patch,
                             false,
                             filter_xml.as_deref(),
@@ -1140,6 +1242,9 @@ pub(super) fn worksheet(
                             win,
                             out,
                             sheet,
+                            &prefix,
+                            &root_open_tag,
+                            &root_uri,
                             need_suffix_patch,
                             true,
                             filter_xml.as_deref(),
@@ -1149,130 +1254,6 @@ pub(super) fn worksheet(
                         FastSheetOutcome::Declined => Ok(false),
                     };
                 }
-            }
-            Event::Start(ref e) | Event::Empty(ref e)
-                if in_data && depth == 2 && e.name().as_ref().strip_prefix(prefix.as_str()) == Some("row") =>
-            {
-                let Some(r) = attr(e, "r").and_then(|s| s.parse::<u32>().ok()?.checked_sub(1))
-                else {
-                    return Ok(false);
-                };
-                if last_row.is_some_and(|p| p >= r)
-                    || !missing_rows(
-                        out,
-                        &prefix,
-                        r,
-                        &mut keys,
-                        &mut axis_rows,
-                        &mut layout_rows,
-                        sheet,
-                        base,
-                        &styles,
-                        &shared_state,
-                    )?
-                {
-                    return Ok(false);
-                }
-                last_row = Some(r);
-                let tag_len = usize::try_from(reader.buffer_position() - event_start)?;
-                if start {
-                    skip.clear();
-                    reader.read_to_end_into(e.name(), &mut skip)?;
-                }
-                let end = reader.buffer_position();
-                let raw = reader.get_mut().through(end)?;
-                let axis_xf = axis_rows.remove(&r);
-                let mut lchg = layout_rows.remove(&r);
-                if let Some(xf) = axis_xf {
-                    lchg.get_or_insert_with(Default::default).style = Some(xf);
-                }
-                let styled;
-                let raw = if let Some(ch) = lchg {
-                    let (tag, body) = raw.split_at(tag_len);
-                    let Ok(styled_tag) =
-                        crate::patch::layout_xml::update_row_tag(std::str::from_utf8(tag)?, &ch)
-                    else {
-                        return Ok(false);
-                    };
-                    let mut bytes = styled_tag.into_bytes();
-                    bytes.extend_from_slice(body);
-                    styled = bytes;
-                    styled.as_slice()
-                } else {
-                    raw
-                };
-                if keys.first().is_some_and(|k| k.row == r) {
-                    let mut row_keys = BTreeSet::new();
-                    while keys.first().is_some_and(|k| k.row == r) {
-                        row_keys.insert(keys.pop_first().unwrap());
-                    }
-                    let raw_xml = std::str::from_utf8(raw)?;
-                    let normalized;
-                    let xml = if prefix.is_empty() && !raw_xml.contains("xmlns") {
-                        raw_xml
-                    } else {
-                        let Some(adapted) = rebind(raw_xml,&prefix,"") else { return Ok(false); };
-                        normalized = adapted;
-                        &normalized
-                    };
-                    let Some(edits) = row_edits(
-                        xml,
-                        sheet,
-                        base,
-                        row_keys,
-                        &styles,
-                        changed_sst,
-                        &mut shared_state,
-                        &mut keys,
-                    )
-                    else {
-                        return Ok(false);
-                    };
-                    if prefix.is_empty() {
-                        write_spans(out, xml, &edits)?;
-                    } else {
-                        let mut row = Vec::new();
-                        write_spans(&mut row,xml,&edits)?;
-                        let Some(tagged) = rebind(std::str::from_utf8(&row)?,"",&prefix) else { return Ok(false); };
-                        out.write_all(tagged.as_bytes())?;
-                    }
-                } else {
-                    out.write_all(raw)?;
-                }
-                if keys.is_empty()
-                    && axis_rows.is_empty()
-                    && layout_rows.is_empty()
-                    && shared_state.promote_master.is_empty()
-                    && shared_state.unshare.is_empty()
-                {
-                    if !need_suffix_patch {
-                        break;
-                    } else if prefix.is_empty() {
-                        fast_forward_suffix = true;
-                        break;
-                    }
-                }
-                continue;
-            }
-            Event::Start(_) | Event::Empty(_) if in_data => return Ok(false),
-            Event::End(ref e) if in_data && depth == 2 && e.name().as_ref().strip_prefix(prefix.as_str()) == Some("sheetData") => {
-                if !missing_rows(
-                    out,
-                    &prefix,
-                    u32::MAX,
-                    &mut keys,
-                    &mut axis_rows,
-                    &mut layout_rows,
-                    sheet,
-                    base,
-                    &styles,
-                    &shared_state,
-                )? {
-                    return Ok(false);
-                }
-                let end = reader.buffer_position();
-                out.write_all(reader.get_mut().through(end)?)?;
-                break;
             }
             Event::End(_) => depth = depth.checked_sub(1).context("无效的工作表 XML 层次")?,
             Event::Eof => return Ok(false),
@@ -1284,47 +1265,19 @@ pub(super) fn worksheet(
         if let Some(bytes) = &mut header { bytes.extend_from_slice(raw); }
         else { out.write_all(raw)?; }
     }
-    if !shared_state.promote_master.is_empty() || !shared_state.unshare.is_empty() {
-        return Ok(false);
-    }
-    if need_suffix_patch {
-        // Metadata elements after sheetData are ordered by schema; run the same
-        // schema/order checks on that small suffix without retaining the grid.
-        let wrapper_prefix = b"<worksheet><sheetPr/><sheetData/>";
-        let mut suffix = wrapper_prefix.to_vec();
-        if fast_forward_suffix {
-            if !fast_forward_sheet_data_end(reader.into_inner(), out, &mut suffix)? {
-                return Ok(false);
-            }
-        } else {
-            reader.into_inner().copy_rest(&mut suffix)?;
-        }
-        let mut xml = std::str::from_utf8(&suffix)?.to_owned();
-        if let Some(ref af) = filter_xml {
-            xml = crate::patch::insert_auto_filter(&xml, af);
-        }
-        if sheet.merges_dirty {
-            let Some(edit) = merge_edit(&xml, sheet) else {
-                return Ok(false);
-            };
-            let mut next = String::with_capacity(xml.len() + edit.text.len());
-            next.push_str(&xml[..edit.from]);
-            next.push_str(&edit.text);
-            next.push_str(&xml[edit.to..]);
-            xml = next;
-        }
-        if page_edit {
-            xml = crate::patch::set_page_xml(&xml, &sheet.page);
-            xml = crate::patch::set_page_setup(&xml, &sheet.page);
-        }
-        let Some(sd_pos) = xml.find("<sheetData/>") else {
-            return Ok(false);
-        };
-        out.write_all(&xml.as_bytes()[sd_pos + "<sheetData/>".len()..])?;
-    } else {
-        reader.into_inner().copy_rest(out)?;
-    }
-    Ok(true)
+    finish_worksheet_tail(
+        reader.into_inner(),
+        out,
+        sheet,
+        &prefix,
+        &root_open_tag,
+        &root_uri,
+        need_suffix_patch,
+        fast_forward_suffix,
+        filter_xml.as_deref(),
+        page_edit,
+        &shared_state,
+    )
 }
 
 #[cfg(test)]

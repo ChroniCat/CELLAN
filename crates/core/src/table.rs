@@ -480,7 +480,7 @@ fn attach_with_tables_inner(
     // Single pass over existing entry names (also sees staged additions/deletions).
     let mut next_id = 1u32;
     let mut rels_exists = false;
-    for entry_name in crate::fixups::entries_of(path) {
+    for entry_name in crate::patch::stage_entries(path) {
         if entry_name == rels_path {
             rels_exists = true;
         } else if let Some(n) = entry_name.strip_prefix("xl/tables/table")

@@ -564,7 +564,7 @@ fn patch_cells(
     Ok(Some(xml))
 }
 
-fn optional_part(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Option<String>> {
+fn optional_part<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Result<Option<String>> {
     if zip.index_for_name(name).is_some() {
         Ok(Some(part(zip, name)?))
     } else {
@@ -572,7 +572,7 @@ fn optional_part(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result
     }
 }
 
-fn signature(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<(u64, u32)> {
+fn signature<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<(u64, u32)> {
     let entry = zip.by_name(name).ok()?;
     Some((entry.size(), entry.crc32()))
 }
@@ -602,7 +602,7 @@ pub(super) fn sync(
     let mut base = source
         .filter(|p| *p != path)
         .and_then(|p| std::fs::File::open(p).ok())
-        .and_then(|f| zip::ZipArchive::new(f).ok());
+        .and_then(|f| zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok());
     let mut src_parts = [None, None, None, None];
     if let Some(b) = base.as_mut()
         && b.index_for_name(RELS).is_some()
@@ -613,7 +613,10 @@ pub(super) fn sync(
     if !has_base_rich && !has_modern.iter().any(|v| *v) {
         return Ok(Vec::new());
     }
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
+        64 * 1024,
+        std::fs::File::open(path)?,
+    ))?;
     let original_rels = part(&mut zip, RELS)?;
     let mut rels = original_rels.clone();
     let existing = part_paths(&rels)?;
@@ -649,13 +652,21 @@ pub(super) fn sync(
     };
     let targets =
         crate::patch::sheet_targets_xml(Some(&part(&mut zip, "xl/workbook.xml")?), Some(&rels));
+    let output_has_base_rich = has_base_rich
+        && files[0]
+            .0
+            .as_deref()
+            .is_some_and(|s| s.contains("XLRICHVALUE"))
+        && files[1].0.is_some();
     let mut changes = BTreeMap::new();
     for (sheet, has_modern) in wb.sheets.iter().zip(has_modern) {
         if !has_modern && !has_base_rich {
             continue;
         }
         let name = targets.get(&sheet.name).context("无法定位富值工作表")?;
-        if !has_modern
+        let can_skip_unchanged =
+            !has_modern || (output_has_base_rich && !sheet.cell_data_needs_save());
+        if can_skip_unchanged
             && let (Some(src), Some(p)) = (&mut base, &sheet.source_part)
             && let Some(before) = signature(src, p)
             && Some(before) == signature(&mut zip, name)

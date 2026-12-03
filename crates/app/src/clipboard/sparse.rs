@@ -312,43 +312,73 @@ impl SheetApp {
                 }
             };
             let mut fill_cache = sheetcore::refs::FillFormulas::default();
-            for (k, view) in src_sh.iter_rect_views(clip_rect) {
-                let Some(rel_r) = map_row(k.row) else {
-                    continue;
-                };
-                if view.is_blank() {
-                    continue;
-                }
-                let rr = dest_rows.at(rel_r);
-                let cc = c + (k.col - sc1);
-                let mut cell = view.to_cell();
-                if !values_only {
-                    let row_shift = rr as i64 - k.row as i64;
-                    if let Some(f) = cell.formula.as_deref() {
-                        let nf: std::sync::Arc<str> = if !f.contains('!') {
-                            fill_cache.translate(f, row_shift, dc).into()
-                        } else {
-                            sheetcore::refs::translate(f, row_shift, dc, &target_sheet_name).into()
-                        };
-                        cell.formula = Some(nf);
+            let unfiltered_contiguous = !dest_rows.filtered && vis_map.is_none();
+            let src_has_formulas = !values_only && src_sh.has_formulas();
+            {
+                let dst_sh = self.wb.sheet_mut(si);
+                for (k, view) in src_sh.iter_rect_views(clip_rect) {
+                    if view.is_blank() {
+                        continue;
                     }
-                } else {
-                    cell.value = cell.value.without_character_formatting();
-                    cell.formula = None;
-                }
-                if !cell.is_blank() {
-                    let declared = !values_only && src_sh.is_declared_dynamic_formula(k.row, k.col);
-                    self.wb
-                        .sheet_mut(si)
-                        .set_with_dynamic_declaration(rr, cc, cell, declared);
+                    let rr = if unfiltered_contiguous {
+                        r + (k.row - sr1)
+                    } else {
+                        let Some(rel_r) = map_row(k.row) else {
+                            continue;
+                        };
+                        dest_rows.at(rel_r)
+                    };
+                    let cc = c + (k.col - sc1);
+                    if values_only {
+                        let val = view.value().into_owned().without_character_formatting();
+                        if !matches!(val, Value::Empty) {
+                            dst_sh.set(rr, cc, Cell { value: val, formula: None });
+                        }
+                    } else if !src_has_formulas {
+                        let cell = view.to_cell();
+                        if !cell.is_blank() {
+                            dst_sh.set(rr, cc, cell);
+                        }
+                    } else {
+                        let mut cell = view.to_cell();
+                        let row_shift = rr as i64 - k.row as i64;
+                        let has_formula = if let Some(f) = cell.formula.as_deref() {
+                            let nf: std::sync::Arc<str> = if !f.contains('!') {
+                                fill_cache.translate(f, row_shift, dc).into()
+                            } else {
+                                sheetcore::refs::translate(f, row_shift, dc, &target_sheet_name).into()
+                            };
+                            cell.formula = Some(nf);
+                            true
+                        } else {
+                            false
+                        };
+                        if !cell.is_blank() {
+                            if has_formula {
+                                let declared = src_sh.is_declared_dynamic_formula(k.row, k.col);
+                                dst_sh.set_with_dynamic_declaration(rr, cc, cell, declared);
+                            } else {
+                                dst_sh.set(rr, cc, cell);
+                            }
+                        }
+                    }
                 }
             }
             if !values_only {
-                let mut style_map: HashMap<u16, u16> = HashMap::new();
+                let mut style_map: Vec<u16> = vec![u16::MAX; range.book().styles.len()];
                 let mut map_sid = |wb_styles: &mut sheetcore::style::StyleTable, src_sid: u16| -> u16 {
-                    *style_map.entry(src_sid).or_insert_with(|| {
+                    let idx = src_sid as usize;
+                    if idx < style_map.len() {
+                        let cached = style_map[idx];
+                        if cached != u16::MAX {
+                            return cached;
+                        }
+                        let mapped = wb_styles.intern(range.book().styles.get(src_sid).clone());
+                        style_map[idx] = mapped;
+                        mapped
+                    } else {
                         wb_styles.intern(range.book().styles.get(src_sid).clone())
-                    })
+                    }
                 };
                 // Apply styles in precedence order: col_styles -> row_styles -> explicit cell styles.
                 for src_c in sc1..=sc2 {
@@ -361,6 +391,10 @@ impl SheetApp {
                     let dst_sh = self.wb.sheet_mut(si);
                     if !dest_rows.filtered && r == 0 && h == sheetcore::sync::MAX_ROWS {
                         dst_sh.col_styles.insert(cc, mapped);
+                    } else if mapped != 0 {
+                        for &(_, top, bottom) in &dest_rows.runs {
+                            dst_sh.set_style_rect(top, cc, bottom, cc, mapped);
+                        }
                     } else {
                         for rel_r in 0..h {
                             dst_sh.set_style(dest_rows.at(rel_r), cc, mapped);
@@ -379,23 +413,95 @@ impl SheetApp {
                     let dst_sh = self.wb.sheet_mut(si);
                     if c == 0 && w == sheetcore::sync::MAX_COLS {
                         dst_sh.row_styles.insert(rr, mapped);
+                    } else if mapped != 0 {
+                        dst_sh.set_style_rect(rr, c, rr, c + w - 1, mapped);
                     } else {
                         for rel_c in 0..w {
                             dst_sh.set_style(rr, c + rel_c, mapped);
                         }
                     }
                 }
+                // Coalesce contiguous horizontal + vertical runs of identical explicit styles into
+                // `set_style_rect` calls (collapses 200k per-cell style writes to ~10 rect writes).
+                let mut active_rects: Vec<(u32, u32, u32, u32, u16)> = Vec::new();
+                let mut cur_row: Option<u32> = None;
+                let mut cur_row_runs: Vec<(u32, u32, u16)> = Vec::new();
+                let flush_row_runs = |dst_sh: &mut sheetcore::Sheet,
+                                      rr: u32,
+                                      row_runs: &mut Vec<(u32, u32, u16)>,
+                                      active: &mut Vec<(u32, u32, u32, u32, u16)>| {
+                    let mut next_active: Vec<(u32, u32, u32, u32, u16)> =
+                        Vec::with_capacity(active.len().max(row_runs.len()));
+                    let mut matched = vec![false; row_runs.len()];
+                    for &(r1, r2, c1, c2, sid) in active.iter() {
+                        if r2.checked_add(1) == Some(rr)
+                            && let Some(pos) = row_runs
+                                .iter()
+                                .enumerate()
+                                .position(|(i, &(rc1, rc2, rsid))| {
+                                    !matched[i] && rc1 == c1 && rc2 == c2 && rsid == sid
+                                })
+                        {
+                            matched[pos] = true;
+                            next_active.push((r1, rr, c1, c2, sid));
+                        } else {
+                            dst_sh.set_style_rect(r1, c1, r2, c2, sid);
+                        }
+                    }
+                    for (i, &(c1, c2, sid)) in row_runs.iter().enumerate() {
+                        if !matched[i] {
+                            next_active.push((rr, rr, c1, c2, sid));
+                        }
+                    }
+                    *active = next_active;
+                    row_runs.clear();
+                };
                 for (k, csid) in src_sh.styles.iter_rect(clip_rect) {
                     if csid == 0 {
                         continue;
                     }
-                    let Some(rel_r) = map_row(k.row) else {
-                        continue;
+                    let rr = if unfiltered_contiguous {
+                        r + (k.row - sr1)
+                    } else {
+                        let Some(rel_r) = map_row(k.row) else {
+                            continue;
+                        };
+                        dest_rows.at(rel_r)
                     };
+                    let cc = c + (k.col - sc1);
                     let mapped = map_sid(&mut self.wb.styles, csid);
-                    self.wb
-                        .sheet_mut(si)
-                        .set_style(dest_rows.at(rel_r), c + (k.col - sc1), mapped);
+                    if mapped == 0 {
+                        self.wb.sheet_mut(si).set_style(rr, cc, 0);
+                        continue;
+                    }
+                    if cur_row != Some(rr) {
+                        if let Some(prev_r) = cur_row {
+                            flush_row_runs(
+                                self.wb.sheet_mut(si),
+                                prev_r,
+                                &mut cur_row_runs,
+                                &mut active_rects,
+                            );
+                        }
+                        cur_row = Some(rr);
+                    }
+                    if let Some(last) = cur_row_runs.last_mut()
+                        && last.2 == mapped
+                        && last.1.checked_add(1) == Some(cc)
+                    {
+                        last.1 = cc;
+                    } else {
+                        cur_row_runs.push((cc, cc, mapped));
+                    }
+                }
+                {
+                    let dst_sh = self.wb.sheet_mut(si);
+                    if let Some(prev_r) = cur_row {
+                        flush_row_runs(dst_sh, prev_r, &mut cur_row_runs, &mut active_rects);
+                    }
+                    for (r1, r2, c1, c2, sid) in active_rects {
+                        dst_sh.set_style_rect(r1, c1, r2, c2, sid);
+                    }
                 }
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clip.as_ref().unwrap());
                 self.apply_pasted_notes(

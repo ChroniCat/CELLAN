@@ -136,10 +136,21 @@ pub(super) fn finish_open(
 
 pub(super) fn finish_open_with_aux(
     tx: &Sender<OpenMsg>,
+    wb: Workbook,
+    diag: LoadDiag,
+    hash: String,
+    aux: Option<OpenAuxConfig>,
+) {
+    finish_open_with_aux_xlinks(tx, wb, diag, hash, aux, None);
+}
+
+pub(super) fn finish_open_with_aux_xlinks(
+    tx: &Sender<OpenMsg>,
     mut wb: Workbook,
     mut diag: LoadDiag,
     hash: String,
     aux: Option<OpenAuxConfig>,
+    untrusted_xlinks: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 ) {
     let has_formulas = wb.sheets.iter().any(|s| s.has_formulas());
     let preserved_references = sheetcore::xlsx::is_preserved_biff_reference_warning(&wb, &diag);
@@ -169,15 +180,19 @@ pub(super) fn finish_open_with_aux(
         .as_ref()
         .and_then(|c| c.path.as_deref())
         .or(wb.path.as_deref());
-    let skip_audit_verify = is_non_ooxml_audit_unsupported(aux_path)
-        && wb.audit.log.is_none()
-        && !wb.audit.has_anomaly();
+    let skip_audit_verify = wb.audit.log.is_none()
+        && !wb.audit.has_anomaly()
+        && (is_non_ooxml_audit_unsupported(aux_path)
+            || !crate::audit_store::has_path_watermark(aux_path));
 
-    // Pure-data legacy/non-audit workbooks (e.g. large_data.xls with 0 formulas and no links):
+    // Pure-data non-audit workbooks (0 formulas, no links, no audit log or prior path watermark):
     // build the empty Deps immediately and move `wb` directly to the UI thread with zero
     // `Workbook::clone()` and zero extra thread spawn.
     if !has_formulas && wb.links.is_empty() && skip_audit_verify {
         let deps = Box::new(Deps::build(&wb));
+        if let Some(flag) = untrusted_xlinks.as_ref() {
+            flag.store(1, std::sync::atomic::Ordering::Release);
+        }
         if tx
             .send(OpenMsg::Loaded(Box::new(wb), false, Box::new(diag), hash))
             .is_err()
@@ -206,18 +221,31 @@ pub(super) fn finish_open_with_aux(
     // Run audit verification, recent-list touch, revision-log loading, and view preferences
     // on a parallel worker thread overlapping with dependency construction so the UI thread
     // never blocks on full-workbook SHA-256 / ECDSA / disk I/O after `OpenMsg::Loaded`.
-    // For `.xls` / legacy binary files that cannot carry embedded audit logs, skip cloning
-    // `wb`, loading DPAPI keypairs, and parsing `audit_watermarks.json`.
+    // For `.xls` / legacy binary files and un-audited `.xlsx` without a prior local path
+    // watermark, skip cloning `wb` and loading DPAPI keypairs.
     let mut aux_guard = JoinOnDrop(aux.map(|cfg| {
         let wb_aux = (!skip_audit_verify).then(|| wb.clone());
         std::thread::spawn(move || run_open_aux(cfg, wb_aux))
     }));
 
     // The external references in a retained BIFF8 file are opened offline.
-    let links_current = preserved_references || wb.links.is_empty() || {
+    let mut has_untrusted_xlinks = false;
+    let links_current = if wb.links.is_empty() {
+        true
+    } else if preserved_references {
+        has_untrusted_xlinks = sheetcore::xlinks::has_untrusted_auto_links(&wb);
+        true
+    } else {
         let (report, changed, skipped) = sheetcore::xlinks::refresh_auto_safe(&mut wb);
+        has_untrusted_xlinks = skipped > 0;
         report.failed.is_empty() && changed.is_empty() && skipped == 0
     };
+    if let Some(flag) = untrusted_xlinks.as_ref() {
+        flag.store(
+            if has_untrusted_xlinks { 2 } else { 1 },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
     if !automatic {
         let deps = Box::new(Deps::build(&wb));
         aux_guard.join_now();

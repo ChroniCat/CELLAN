@@ -918,7 +918,13 @@ impl TextFormat {
     }
 }
 
-fn set_formatted_text(sh: &mut Sheet, r: u32, c: u32, text: &Arc<str>, format: Option<&TextFormat>) {
+fn set_formatted_text(
+    sh: &mut Sheet,
+    r: u32,
+    c: u32,
+    text: &Arc<str>,
+    format: Option<&TextFormat>,
+) {
     let (cell_text, rich): (_, &[RichRun]) = match format {
         Some(TextFormat::Source(source)) => (
             CellText::with_biff_text(Arc::clone(text), Arc::clone(source)),
@@ -937,10 +943,945 @@ fn set_formatted_text(sh: &mut Sheet, r: u32, c: u32, text: &Arc<str>, format: O
 
 // A cell's default XF can override its row or column XF, even on BLANK records.
 #[inline]
-fn set_biff_cell_style(sheet: &mut Sheet, row: u32, col: u32, style: u16) {
-    if style != 0 || sheet.row_styles.contains_key(&row) || sheet.col_styles.contains_key(&col) {
-        sheet.styles.insert(CellRef::new(row, col), style);
+fn push_biff_cell_style(
+    sheet: &Sheet,
+    styles: &mut Vec<(CellRef, u16)>,
+    row: u32,
+    col: u32,
+    style: u16,
+) {
+    if style != 0
+        || (!sheet.row_styles.is_empty() && sheet.row_styles.contains_key(&row))
+        || (!sheet.col_styles.is_empty() && sheet.col_styles.contains_key(&col))
+    {
+        styles.push((CellRef::new(row, col), style));
     }
+}
+
+fn flush_biff_styles(sh: &mut Sheet, styles: &mut Vec<(CellRef, u16)>) {
+    if styles.len() >= 32 {
+        let mut strictly_ordered = true;
+        let mut prev: Option<(u32, u32)> = None;
+        for &(k, _) in styles.iter() {
+            let cur = (k.row, k.col);
+            if let Some(p) = prev
+                && cur <= p
+            {
+                strictly_ordered = false;
+                break;
+            }
+            prev = Some(cur);
+        }
+        if strictly_ordered {
+            styles.sort_unstable_by_key(|&(k, _)| (k.row / crate::store::PAGE_ROWS, k.col, k.row));
+        } else {
+            styles.sort_by_key(|&(k, _)| (k.row / crate::store::PAGE_ROWS, k.col, k.row));
+            let mut w = 0usize;
+            for r in 0..styles.len() {
+                if w > 0 && styles[w - 1].0 == styles[r].0 {
+                    styles[w - 1] = styles[r];
+                } else {
+                    styles[w] = styles[r];
+                    w += 1;
+                }
+            }
+            styles.truncate(w);
+        }
+        let mut idx = 0usize;
+        while idx < styles.len() {
+            let (first, sid) = styles[idx];
+            let page = first.row / crate::store::PAGE_ROWS;
+            let col = first.col;
+            let mut last_row = first.row;
+            idx += 1;
+            while idx < styles.len() {
+                let (k, s) = styles[idx];
+                if s == sid
+                    && k.col == col
+                    && k.row == last_row + 1
+                    && (k.row / crate::store::PAGE_ROWS) == page
+                {
+                    last_row = k.row;
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if last_row > first.row {
+                sh.styles.insert_rect(first.row, col, last_row, col, sid);
+            } else {
+                sh.styles.insert(first, sid);
+            }
+        }
+        styles.clear();
+    } else {
+        for (k, sid) in styles.drain(..) {
+            sh.styles.insert(k, sid);
+        }
+    }
+}
+
+struct SlotPassResult {
+    missing: BTreeSet<&'static str>,
+    text_issues: BTreeSet<&'static str>,
+    formulas_complete: bool,
+    formula_issues: Vec<(String, u32, u32, String)>,
+    dirty_formulas: Vec<(usize, u32, u32)>,
+    saw_uncalced: bool,
+    missing_cached_string: bool,
+    values_complete: bool,
+    calc_manual: Option<bool>,
+    uses_external_operand: bool,
+    uses_addin_operand: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_biff_worksheet_slot(
+    stream: &[u8],
+    start: usize,
+    limit: usize,
+    ws_idx: usize,
+    sh: &mut Sheet,
+    xf_ids: &[u16],
+    sst: &ParsedSst,
+    sst_formats: &HashMap<usize, TextFormat>,
+    formula_ctx: &DecodeContext,
+    resolved_fonts: &[ResolvedFont],
+    text_fonts: &std::sync::Mutex<TextFonts<'_>>,
+    retain_fonts: bool,
+) -> Result<SlotPassResult> {
+    check_sheet_bof(stream, start, true)?;
+    let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
+
+    let mut missing: BTreeSet<&'static str> = BTreeSet::new();
+    let mut text_issues: BTreeSet<&'static str> = BTreeSet::new();
+    let mut formulas_complete = true;
+    let mut formula_issues: Vec<(String, u32, u32, String)> = Vec::new();
+    let mut dirty_formulas: Vec<(usize, u32, u32)> = Vec::new();
+    let mut saw_uncalced = false;
+    let mut missing_cached_string = false;
+    let mut values_complete = true;
+    let mut calc_manual: Option<bool> = None;
+
+    let mut formula_scratch = DecodeScratch::new();
+    let mut u16_scratch: Vec<u16> = Vec::with_capacity(256);
+    let mut note_state = crate::notes::XlsSheetNoteState::default();
+
+    let mut frozen = false;
+    let mut windows_seen = 0;
+    let mut stream_depth = 0u32;
+    let mut saw_worksheet_eof = false;
+    let mut validations = crate::xls_validation::Collection::default();
+    let mut saw_dval = false;
+    let mut col_widths: Vec<(u32, f32)> = Vec::new();
+    let mut row_heights: Vec<(u32, f32)> = Vec::new();
+    let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
+    let mut hidden_rows: Vec<u32> = Vec::new();
+    let mut pending_string: Option<(u32, u32)> = None;
+    let mut shared_formulas: HashMap<(u32, u32), (Cow<'_, [u8]>, Cow<'_, [u8]>)> = HashMap::new();
+    let mut array_formulas: HashMap<(u32, u32), (Cow<'_, [u8]>, Cow<'_, [u8]>)> = HashMap::new();
+    let mut pending_ptg_exp: Vec<(u32, u32, u32, u32)> = Vec::new();
+
+    let mut pending_styles: Vec<(CellRef, u16)> = Vec::with_capacity(4096);
+    let mut cur_page: Option<u32> = None;
+
+    let mut p = start;
+    while p + 4 <= limit {
+        let bs = p + 4;
+        let mut be = p;
+        let (typ, body) = next_record(stream, &mut be)?;
+        let len = body.len();
+        if typ == 0 && len == 0 && stream[p..limit].iter().all(|&b| b == 0) {
+            break;
+        }
+
+        // Fast-path hot cell records that never match biff_unmodeled_feature and cannot
+        // participate in DVAL/DV unless an active DVAL collection is open.
+        let is_hot_cell = matches!(
+            typ,
+            MULRK | RK | NUMBER | LABELSST | BLANK | MULBLANK | BOOLERR | FORMULA | STRING | ROW_REC
+        );
+        // Flush styles per 256-row page so sorting stays inside L2 cache and coalesces into
+        // `StyleColumn::Uniform` pages via `insert_rect`, while cells write directly into `sh`.
+        if is_hot_cell
+            && typ != STRING
+            && body.len() >= 2
+            && pending_styles.len() >= 1024
+        {
+            let r_page = (u16le(body, 0).unwrap() as u32) / crate::store::PAGE_ROWS;
+            if cur_page.is_some_and(|cp| cp != r_page) || pending_styles.len() >= 16_384 {
+                flush_biff_styles(sh, &mut pending_styles);
+            }
+            cur_page = Some(r_page);
+        } else if is_hot_cell && typ != STRING && cur_page.is_none() && body.len() >= 2 {
+            cur_page = Some((u16le(body, 0).unwrap() as u32) / crate::store::PAGE_ROWS);
+        }
+        let valid_collection = if !is_hot_cell || saw_dval {
+            if typ == DVAL {
+                saw_dval = true;
+            }
+            let ok = validations.observe(typ, body);
+            if !ok {
+                missing.insert("数据验证");
+            }
+            ok
+        } else {
+            true
+        };
+        if !is_hot_cell {
+            if matches!(typ, DVAL | DV) {
+                if stream_depth != 1 {
+                    missing.insert("数据验证");
+                }
+            } else if typ == RSTRING {
+                if stream_depth != 1 || body.len() < 8 {
+                    text_issues.insert("RSTRING 分段格式");
+                }
+            } else if let Some(item) = biff_unmodeled_feature(typ, body) {
+                missing.insert(item);
+            }
+        } else if typ == LABELSST && body.len() < 10 {
+            text_issues.insert("无效的共享字符串索引");
+        }
+
+        if typ == BOF {
+            stream_depth += 1;
+            p = be;
+            continue;
+        }
+        if typ == EOF {
+            ensure!(len == 0, "工作表 EOF 记录长度错误");
+            if stream_depth > 1 {
+                stream_depth -= 1;
+                p = be;
+                continue;
+            }
+            if stream_depth == 1 {
+                saw_worksheet_eof = true;
+                break;
+            }
+            p = be;
+            continue;
+        }
+        if stream_depth != 1 {
+            p = be;
+            continue;
+        }
+
+        if pending_string.is_some()
+            && !matches!(typ, SHRFMLA | ARRAY_REC | TABLE_REC | STRING | CONTINUE)
+        {
+            pending_string = None;
+            missing_cached_string = true;
+        }
+
+        match typ {
+            DV if valid_collection => {
+                if let Some(rule) = crate::xls_validation::decode(body, formula_ctx, &mut formula_scratch) {
+                    sh.dv.push(rule);
+                } else {
+                    missing.insert("数据验证");
+                }
+            }
+            CALCMODE if calc_manual.is_none() && body.len() >= 2 => {
+                calc_manual = Some(u16le(body, 0) == Some(0));
+            }
+            UNCALCED => {
+                saw_uncalced = true;
+            }
+            NUMBER if body.len() >= 14 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c = u16le(body, 2).unwrap() as u32;
+                let sid = style_id(u16le(body, 4).unwrap());
+                push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+                let v = f64::from_le_bytes(body[6..14].try_into().unwrap());
+                sh.set(r, c, Cell { value: Value::Number(v), formula: None });
+            }
+            RK if body.len() >= 10 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c = u16le(body, 2).unwrap() as u32;
+                let sid = style_id(u16le(body, 4).unwrap());
+                push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+                let rk = u32le(body, 6).unwrap();
+                sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
+            }
+            MULRK if body.len() >= 6 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c1 = u16le(body, 2).unwrap() as u32;
+                let n = (body.len().saturating_sub(6)) / 6;
+                values_complete &= n > 0 && (body.len() - 6) % 6 == 0
+                    && u16le(body, body.len() - 2).map(u32::from) == Some(c1 + n as u32 - 1);
+                for k in 0..n {
+                    let c = c1 + k as u32;
+                    let sid = style_id(u16le(body, 4 + k * 6).unwrap());
+                    push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+                    if let Some(rk) = u32le(body, 4 + k * 6 + 2) {
+                        sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
+                    }
+                }
+            }
+            LABELSST if body.len() >= 10 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c = u16le(body, 2).unwrap() as u32;
+                let sid = style_id(u16le(body, 4).unwrap());
+                push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+                let idx = u32le(body, 6).unwrap() as usize;
+                values_complete &= idx < sst.texts.len();
+                if let Some(text) = sst.texts.get(idx) {
+                    set_formatted_text(
+                        sh,
+                        r,
+                        c,
+                        text,
+                        if sst_formats.is_empty() { None } else { sst_formats.get(&idx) },
+                    );
+                } else {
+                    text_issues.insert("无效的共享字符串索引");
+                }
+            }
+            LABEL | RSTRING if body.len() >= 8 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c = u16le(body, 2).unwrap() as u32;
+                let sid = style_id(u16le(body, 4).unwrap());
+                push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+                if typ == RSTRING {
+                    let mut input = StringChunks::new(stream, bs, len, 6);
+                    let text = input.word().and_then(|cch| {
+                        let flags = input.byte()?;
+                        input.complete &= flags <= 1 && cch <= 32767;
+                        input.chars(usize::from(cch), flags & 1 != 0, &mut u16_scratch)
+                    });
+                    values_complete &= text.is_some() && input.complete;
+                    let table = input.word().and_then(|n| input.runs(usize::from(n)));
+                    let format = if let (Some(text), Some(table)) = (&text, &table)
+                        && input.complete && input.remaining_chunk().is_none()
+                    {
+                        let mut tf = text_fonts.lock().unwrap();
+                        Some(TextFormat::read(text, table, None, &mut tf, resolved_fonts, &mut text_issues, retain_fonts))
+                    } else {
+                        text_issues.insert("RSTRING 分段格式");
+                        None
+                    };
+                    if let Some(text) = text {
+                        set_formatted_text(sh, r, c, &Arc::from(text), format.as_ref());
+                    }
+                    p = input.after;
+                    continue;
+                }
+                let (text_opt, after) =
+                    read_continued_xl_unicode_string(stream, bs, len, 6, &mut u16_scratch);
+                values_complete &= text_opt.is_some();
+                if let Some(text) = text_opt
+                    && !text.is_empty()
+                {
+                    sh.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
+                }
+                p = after;
+                continue;
+            }
+            BOOLERR if body.len() >= 8 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c = u16le(body, 2).unwrap() as u32;
+                let sid = style_id(u16le(body, 4).unwrap());
+                push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+                if body[7] == 0 {
+                    values_complete &= body[6] <= 1;
+                    sh.set(r, c, Cell { value: Value::Bool(body[6] != 0), formula: None });
+                } else if let Some(k) = err_kind_from_biff(body[6]) {
+                    values_complete &= body[7] == 1;
+                    sh.set(r, c, Cell { value: Value::Error(k), formula: None });
+                } else {
+                    values_complete = false;
+                }
+            }
+            BLANK if body.len() >= 6 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c = u16le(body, 2).unwrap() as u32;
+                let sid = style_id(u16le(body, 4).unwrap());
+                push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+            }
+            MULBLANK if body.len() >= 6 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let c1 = u16le(body, 2).unwrap() as u32;
+                let n = (body.len().saturating_sub(6)) / 2;
+                values_complete &= n > 0 && (body.len() - 6) % 2 == 0
+                    && u16le(body, body.len() - 2).map(u32::from) == Some(c1 + n as u32 - 1);
+                for k in 0..n {
+                    let sid = style_id(u16le(body, 4 + k * 2).unwrap());
+                    push_biff_cell_style(sh, &mut pending_styles, r, c1 + k as u32, sid);
+                }
+            }
+            FORMULA if body.len() >= 14 => {
+                let (payload, after) = assemble_continued(stream, bs, len);
+                let r = u16le(&payload, 0).unwrap() as u32;
+                let c = u16le(&payload, 2).unwrap() as u32;
+                let sid = style_id(u16le(&payload, 4).unwrap());
+                push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
+                if payload.len() >= 16 {
+                    let grbit = u16le(&payload, 14).unwrap();
+                    if grbit & 0x0003 != 0 {
+                        dirty_formulas.push((ws_idx, r, c));
+                    }
+                }
+                let val = if payload[12] == 0xFF && payload[13] == 0xFF {
+                    match payload[6] {
+                        0 => {
+                            pending_string = Some((r, c));
+                            Value::Empty
+                        }
+                        1 => Value::Bool(payload[8] != 0),
+                        2 => err_kind_from_biff(payload[8])
+                            .map(Value::Error)
+                            .unwrap_or_else(|| {
+                                missing_cached_string = true;
+                                Value::Empty
+                            }),
+                        3 => Value::Empty,
+                        _ => {
+                            missing_cached_string = true;
+                            Value::Empty
+                        }
+                    }
+                } else {
+                    let v = f64::from_le_bytes(payload[6..14].try_into().unwrap());
+                    Value::Number(v)
+                };
+
+                let mut formula_str: Option<Arc<str>> = None;
+                let mut is_ptg_exp = false;
+                if payload.len() >= 22 {
+                    let cce = u16le(&payload, 20).unwrap() as usize;
+                    if let Some(rgce) = payload.get(22..22 + cce) {
+                        let rgcb = &payload[22 + cce..];
+                        if rgce.len() == 5 && rgce[0] == 0x01 {
+                            let ar = u16le(rgce, 1).unwrap() as u32;
+                            let ac = u16le(rgce, 3).unwrap() as u32;
+                            if let Some((s_rgce, s_rgcb)) = shared_formulas.get(&(ar, ac)) {
+                                match formula_ctx.decode_rgce(
+                                    s_rgce.as_ref(),
+                                    s_rgcb.as_ref(),
+                                    (r, c),
+                                    Some((ar, ac)),
+                                    &mut formula_scratch,
+                                ) {
+                                    Ok(f) => formula_str = Some(f.into()),
+                                    Err(err) => {
+                                        formulas_complete = false;
+                                        formula_issues.push((
+                                            sh.name.clone(),
+                                            r,
+                                            c,
+                                            err.to_string(),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                is_ptg_exp = true;
+                                pending_ptg_exp.push((r, c, ar, ac));
+                            }
+                        } else if !rgce.is_empty() {
+                            match formula_ctx.decode_rgce(
+                                rgce,
+                                rgcb,
+                                (r, c),
+                                None,
+                                &mut formula_scratch,
+                            ) {
+                                Ok(f) => formula_str = Some(f.into()),
+                                Err(err) => {
+                                    formulas_complete = false;
+                                    formula_issues.push((
+                                        sh.name.clone(),
+                                        r,
+                                        c,
+                                        err.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if val != Value::Empty
+                    || formula_str.is_some()
+                    || is_ptg_exp
+                    || pending_string.is_some()
+                {
+                    sh.set(
+                        r,
+                        c,
+                        Cell {
+                            value: val,
+                            formula: formula_str,
+                        },
+                    );
+                }
+                p = after;
+                continue;
+            }
+            SHRFMLA if body.len() >= 10 => {
+                let (payload, after) = assemble_continued(stream, bs, len);
+                let rw_first = u16le(&payload, 0).unwrap() as u32;
+                let col_first = u32::from(payload[4]);
+                let cce = u16le(&payload, 8).unwrap() as usize;
+                if 10 + cce <= payload.len() {
+                    match payload {
+                        Cow::Borrowed(slice) => {
+                            shared_formulas.insert(
+                                (rw_first, col_first),
+                                (
+                                    Cow::Borrowed(&slice[10..10 + cce]),
+                                    Cow::Borrowed(&slice[10 + cce..]),
+                                ),
+                            );
+                        }
+                        Cow::Owned(vec) => {
+                            let rgce = vec[10..10 + cce].to_vec();
+                            let rgcb = vec[10 + cce..].to_vec();
+                            shared_formulas.insert(
+                                (rw_first, col_first),
+                                (Cow::Owned(rgce), Cow::Owned(rgcb)),
+                            );
+                        }
+                    }
+                }
+                p = after;
+                continue;
+            }
+            ARRAY_REC if body.len() >= 14 => {
+                let (payload, after) = assemble_continued(stream, bs, len);
+                let rw_first = u16le(&payload, 0).unwrap() as u32;
+                let rw_last = u16le(&payload, 2).unwrap() as u32;
+                let col_first = u32::from(payload[4]);
+                let col_last = u32::from(payload[5]);
+                let cce = u16le(&payload, 12).unwrap() as usize;
+                sh.arrays.push((
+                    CellRef::new(rw_first, col_first),
+                    (rw_first, col_first, rw_last, col_last),
+                ));
+                if 14 + cce <= payload.len() {
+                    match payload {
+                        Cow::Borrowed(slice) => {
+                            array_formulas.insert(
+                                (rw_first, col_first),
+                                (
+                                    Cow::Borrowed(&slice[14..14 + cce]),
+                                    Cow::Borrowed(&slice[14 + cce..]),
+                                ),
+                            );
+                        }
+                        Cow::Owned(vec) => {
+                            let rgce = vec[14..14 + cce].to_vec();
+                            let rgcb = vec[14 + cce..].to_vec();
+                            array_formulas.insert(
+                                (rw_first, col_first),
+                                (Cow::Owned(rgce), Cow::Owned(rgcb)),
+                            );
+                        }
+                    }
+                }
+                p = after;
+                continue;
+            }
+            TABLE_REC => {
+                formulas_complete = false;
+            }
+            STRING => {
+                let (text_opt, after) =
+                    read_continued_xl_unicode_string(stream, bs, len, 0, &mut u16_scratch);
+                if let Some((r, c)) = pending_string.take() {
+                    if let Some(text) = text_opt {
+                        let f = sh.get(r, c).and_then(|cell| cell.formula.clone());
+                        sh.set(
+                            r,
+                            c,
+                            Cell {
+                                value: Value::Text(text.into()),
+                                formula: f,
+                            },
+                        );
+                    } else {
+                        missing_cached_string = true;
+                    }
+                }
+                p = after;
+                continue;
+            }
+            MERGEDCELLS if body.len() >= 2 => {
+                let n = u16le(body, 0).unwrap_or(0) as usize;
+                for k in 0..n {
+                    let at = 2 + k * 8;
+                    if at + 8 > body.len() {
+                        break;
+                    }
+                    sh.merges.push((
+                        u16le(body, at).unwrap() as u32,
+                        u16le(body, at + 4).unwrap() as u32,
+                        u16le(body, at + 2).unwrap() as u32,
+                        u16le(body, at + 6).unwrap() as u32,
+                    ));
+                }
+            }
+            COLINFO if body.len() >= 6 => {
+                if let Some((c1, c2)) = crate::xls_layout::physical_columns(body) {
+                    if u16le(body, 8).is_some_and(|bits| bits & 1 != 0) {
+                        hidden_cols.push((c1, c2));
+                    }
+                    let chars = u16le(body, 4).unwrap() as f32 / 256.0;
+                    if chars > 0.0 {
+                        let px = crate::layout::col_width_to_px(chars);
+                        if (px - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
+                            if c2.saturating_sub(c1) < 1024 {
+                                for col in c1..=c2 {
+                                    col_widths.push((col, px));
+                                }
+                            } else {
+                                sh.cols.set_default(px);
+                            }
+                        }
+                    }
+                    if body.len() >= 8 {
+                        let ixfe = u16le(body, 6).unwrap_or(15);
+                        if ixfe != 0 && ixfe != 15 {
+                            let sid = style_id(ixfe);
+                            if sid != 0 {
+                                for col in c1..=c2 {
+                                    sh.set_col_style_loaded(col, sid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ROW_REC if body.len() >= 8 => {
+                let r = u16le(body, 0).unwrap() as u32;
+                let grbit = u16le(body, 12).unwrap_or(0);
+                if grbit & 0x0020 != 0 {
+                    hidden_rows.push(r);
+                }
+                let twips = u16le(body, 6).unwrap();
+                if twips != 0 && twips != 0x00FF {
+                    let px = crate::layout::pt_to_px(twips as f32 / 20.0);
+                    if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+                        row_heights.push((r, px));
+                    }
+                }
+                if body.len() >= 16 && grbit & 0x0080 != 0 {
+                    let ixfe = u16le(body, 14).unwrap_or(15) & 0x0FFF;
+                    let sid = style_id(ixfe);
+                    if sid != 0 {
+                        sh.set_row_style_loaded(r, sid);
+                    }
+                }
+            }
+            WINDOW2 if body.len() >= 2 => {
+                windows_seen += 1;
+                frozen = u16le(body, 0).unwrap() & 8 != 0;
+            }
+            SCL if windows_seen == 1 => {
+                if let Some(percent) = crate::xls_layout::scl_percent(body) {
+                    sh.zoom_scale = percent;
+                }
+            }
+            PANE if frozen && body.len() >= 10 => {
+                let pos = (
+                    u32::from(u16le(body, 2).unwrap()),
+                    u32::from(u16le(body, 0).unwrap()),
+                );
+                if pos != (0, 0) {
+                    sh.freeze = Some(pos);
+                }
+            }
+            HLINK => {
+                if let Some((addr, link)) = crate::xls_hyperlink::decode(body) {
+                    sh.hyperlinks.insert(addr, link);
+                }
+            }
+            PROTECT | PASSWORD | OBJPROTECT | SCENPROTECT if body.len() >= 2 => {
+                let n = u16le(body, 0).unwrap();
+                let prot = sh.protection.get_or_insert_with(|| {
+                    crate::protection::SheetProtection {
+                        sheet: false,
+                        objects: false,
+                        scenarios: false,
+                        ..Default::default()
+                    }
+                });
+                match typ {
+                    PROTECT => prot.sheet = n != 0,
+                    PASSWORD => prot.legacy = (n != 0).then_some(n),
+                    OBJPROTECT => {
+                        prot.objects = n != 0;
+                        prot.perms.edit_objects = n == 0;
+                    }
+                    _ => {
+                        prot.scenarios = n != 0;
+                        prot.perms.edit_scenarios = n == 0;
+                    }
+                }
+            }
+            0x005D | 0x01B6 | CONTINUE | 0x001C => {
+                note_state.feed(typ, body);
+            }
+            NUMBER | RK | MULRK | LABELSST | LABEL | BOOLERR | BLANK | MULBLANK | FORMULA => {
+                values_complete = false;
+            }
+            _ => {}
+        }
+        p = be;
+    }
+
+    if !saw_worksheet_eof {
+        bail!("工作表子流截断或缺少 EOF");
+    }
+    if pending_string.take().is_some() {
+        missing_cached_string = true;
+    }
+
+    // Flush remaining batched styles before expanding deferred PtgExp shared/array formulas.
+    flush_biff_styles(sh, &mut pending_styles);
+
+    for (r, c, ar, ac) in pending_ptg_exp {
+        if let Some((rgce, rgcb)) = shared_formulas.get(&(ar, ac)) {
+            match formula_ctx.decode_rgce(
+                rgce.as_ref(),
+                rgcb.as_ref(),
+                (r, c),
+                Some((ar, ac)),
+                &mut formula_scratch,
+            ) {
+                Ok(f) => {
+                    let arc: Arc<str> = f.into();
+                    if !sh.set_formula_in_place(r, c, arc.clone()) {
+                        sh.set(
+                            r,
+                            c,
+                            Cell {
+                                value: Value::Empty,
+                                formula: Some(arc),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    formulas_complete = false;
+                    formula_issues.push((sh.name.clone(), r, c, err.to_string()));
+                }
+            }
+        } else if let Some((rgce, rgcb)) = array_formulas.get(&(ar, ac)) {
+            if (r, c) == (ar, ac) {
+                match formula_ctx.decode_rgce(
+                    rgce.as_ref(),
+                    rgcb.as_ref(),
+                    (r, c),
+                    None,
+                    &mut formula_scratch,
+                ) {
+                    Ok(f) => {
+                        if let Some(existing) = sh.get_mut(r, c) {
+                            existing.formula = Some(f.into());
+                        } else {
+                            sh.set(
+                                r,
+                                c,
+                                Cell {
+                                    value: Value::Empty,
+                                    formula: Some(f.into()),
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        formulas_complete = false;
+                        formula_issues.push((sh.name.clone(), r, c, err.to_string()));
+                    }
+                }
+            }
+        } else {
+            formulas_complete = false;
+            formula_issues.push((
+                sh.name.clone(),
+                r,
+                c,
+                format!("未找到共享/数组公式定义 ({},{})", ar + 1, ac + 1),
+            ));
+        }
+    }
+
+    if !col_widths.is_empty() {
+        sh.cols.set_many(col_widths.into_iter());
+    }
+    if !row_heights.is_empty() {
+        sh.rows.set_many(row_heights.into_iter());
+    }
+    if !hidden_cols.is_empty() {
+        sh.hidden_cols = crate::layout::HiddenIndices::from_intervals(hidden_cols.into_iter());
+    }
+    if !hidden_rows.is_empty() {
+        sh.hidden_rows_user =
+            crate::layout::HiddenIndices::from_intervals(hidden_rows.into_iter().map(|r| (r, r)));
+    }
+    sh.protection = sh
+        .protection
+        .take()
+        .filter(|p| p.sheet || p.objects || p.scenarios);
+    for note in note_state.flush() {
+        sh.notes.insert(CellRef::new(note.r, note.c), note);
+    }
+    sh.loading = false;
+    sh.edited = false;
+
+    Ok(SlotPassResult {
+        missing,
+        text_issues,
+        formulas_complete,
+        formula_issues,
+        dirty_formulas,
+        saw_uncalced,
+        missing_cached_string,
+        values_complete,
+        calc_manual,
+        uses_external_operand: formula_scratch.uses_external_operand,
+        uses_addin_operand: formula_scratch.uses_addin_operand,
+    })
+}
+
+/// 零分配结构化 BIFF8 流完整性校验（用于保存后原子落盘校验，避免整簿重建与公式解码）；
+/// 对旧版 BIFF5 流回退到 `read_stream` 校验以保持兼容。
+pub(crate) fn verify_biff8_stream(stream: &[u8]) -> Result<()> {
+    if !is_biff8_workbook(stream) {
+        let sheets = read_stream(stream)?;
+        ensure!(!sheets.is_empty(), "文件里没有工作表");
+        return Ok(());
+    }
+    ensure!(u16le(stream, 2).is_some_and(|len| len >= 4), "工作簿 BOF 不完整");
+
+    let mut slots: Vec<(usize, bool)> = Vec::new();
+    let mut saw_worksheet = false;
+    let mut sst_count: Option<u32> = None;
+
+    // Pass 1: Globals
+    let mut i = 0usize;
+    while i + 4 <= stream.len() {
+        let typ = u16le(stream, i).unwrap();
+        let len = u16le(stream, i + 2).unwrap() as usize;
+        if len > 8224 {
+            bail!("保存产物 XLS 含超长 BIFF 记录（{len} > 8224 字节）");
+        }
+        let body_start = i + 4;
+        let Some(body_end) = body_start.checked_add(len).filter(|&e| e <= stream.len()) else {
+            bail!("保存产物 XLS BIFF 记录体被截断（偏移 {i}，长度 {len}）");
+        };
+        let body = &stream[body_start..body_end];
+        match typ {
+            EOF => {
+                ensure!(len == 0, "工作簿全局 EOF 记录长度错误");
+                break;
+            }
+            BOF if i != 0 => bail!("工作簿全局记录不完整"),
+            BOUNDSHEET => {
+                ensure!(body.len() >= 8, "工作表 BOUNDSHEET 不完整");
+                let pos = u32le(body, 0).unwrap() as usize;
+                let is_ws = body[5] == 0;
+                if is_ws {
+                    saw_worksheet = true;
+                }
+                slots.push((pos, is_ws));
+            }
+            SST => {
+                ensure!(body.len() >= 8, "共享字符串表 SST 记录头截断");
+                sst_count = u32le(body, 4);
+                let mut p = body_end;
+                while p + 4 <= stream.len() && u16le(stream, p) == Some(CONTINUE) {
+                    let clen = u16le(stream, p + 2).unwrap() as usize;
+                    if clen > 8224 {
+                        bail!("保存产物 XLS 含超长 CONTINUE 记录（{clen} > 8224 字节）");
+                    }
+                    let next = p + 4 + clen;
+                    if next > stream.len() {
+                        bail!("保存产物 XLS CONTINUE 记录体被截断");
+                    }
+                    p = next;
+                }
+                i = p;
+                continue;
+            }
+            _ => {}
+        }
+        i = body_end;
+    }
+    if u16le(stream, i) != Some(EOF) || u16le(stream, i + 2) != Some(0) {
+        bail!("工作簿全局记录不完整");
+    }
+    ensure!(saw_worksheet, "BIFF8 工作簿没有普通工作表");
+    let globals_end = i + 4;
+
+    // Pass 2: Validate each substream framing, BOF/EOF pairing, and basic cell record lengths.
+    slots.sort_by_key(|&(pos, _)| pos);
+    for idx in 0..slots.len() {
+        let (start, is_ws) = slots[idx];
+        let limit = slots.get(idx + 1).map(|&(p, _)| p).unwrap_or(stream.len());
+        check_sheet_bounds(start, limit, globals_end, stream.len())?;
+        if is_ws {
+            check_sheet_bof(stream, start, true)?;
+        }
+        let mut p = start;
+        let mut depth = 0u32;
+        let mut saw_eof = false;
+        while p + 4 <= limit {
+            let typ = u16le(stream, p).unwrap();
+            let len = u16le(stream, p + 2).unwrap() as usize;
+            if typ == 0 && len == 0 && stream[p..limit].iter().all(|&b| b == 0) {
+                break;
+            }
+            if len > 8224 {
+                bail!("保存产物 XLS 含超长 BIFF 记录（{len} > 8224 字节）");
+            }
+            let bs = p + 4;
+            let Some(be) = bs.checked_add(len).filter(|&e| e <= limit) else {
+                bail!("保存产物 XLS 工作表记录体被截断（偏移 {p}，长度 {len}）");
+            };
+            if typ == BOF {
+                depth += 1;
+            } else if typ == EOF {
+                ensure!(len == 0, "工作表 EOF 记录长度错误");
+                if depth > 1 {
+                    depth -= 1;
+                } else if depth == 1 {
+                    saw_eof = true;
+                    break;
+                }
+            } else if is_ws && depth == 1 {
+                let body = &stream[bs..be];
+                match typ {
+                    LABELSST => {
+                        ensure!(body.len() >= 10, "LABELSST 记录截断");
+                        if let Some(cnt) = sst_count {
+                            let sidx = u32le(body, 6).unwrap();
+                            ensure!(sidx < cnt, "LABELSST 索引越界（{sidx} >= {cnt}）");
+                        }
+                    }
+                    MULRK => {
+                        ensure!(body.len() >= 12 && (body.len() - 6) % 6 == 0, "MULRK 记录长度错误");
+                    }
+                    MULBLANK => {
+                        ensure!(body.len() >= 8 && (body.len() - 6) % 2 == 0, "MULBLANK 记录长度错误");
+                    }
+                    NUMBER => ensure!(body.len() >= 14, "NUMBER 记录截断"),
+                    RK => ensure!(body.len() >= 10, "RK 记录截断"),
+                    BOOLERR => ensure!(body.len() >= 8, "BOOLERR 记录截断"),
+                    BLANK => ensure!(body.len() >= 6, "BLANK 记录截断"),
+                    FORMULA => ensure!(body.len() >= 22, "FORMULA 记录截断"),
+                    _ => {}
+                }
+            }
+            p = be;
+        }
+        if is_ws && !saw_eof {
+            bail!("工作表子流截断或缺少 EOF");
+        }
+    }
+    Ok(())
 }
 
 /// 快速、稀疏、单流两趟（Globals + 逐表线性扫描）原生 BIFF8 加载器。
@@ -1013,6 +1954,7 @@ fn read_biff8(
     let mut recalc_id_nonzero = false;
 
     let mut u16_scratch: Vec<u16> = Vec::with_capacity(256);
+    let mut raw_names: Vec<(usize, Cow<'_, [u8]>)> = Vec::new();
 
     // ---- Pass 1: Workbook Globals (0 .. first EOF) ----
     let mut i = 0usize;
@@ -1136,8 +2078,11 @@ fn read_biff8(
                 parse_externsheet(body, &mut formula_ctx.extern_sheets);
             }
             NAME_REC => {
-                if let Some(dn) = parse_name_record(body) {
+                let (payload, after) = assemble_continued(stream, body_start, len);
+                let idx = formula_ctx.names.len();
+                if let Some(dn) = parse_name_record(&payload) {
                     formula_ctx.names.push(dn);
+                    raw_names.push((idx, payload));
                 } else {
                     formula_ctx.names.push(crate::xls_formula::DecodedName {
                         name: String::new(),
@@ -1145,6 +2090,8 @@ fn read_biff8(
                         scope_sheet: 0,
                     });
                 }
+                i = after;
+                continue;
             }
             SST => {
                 let (parsed, after) = parse_sst_full(stream, body_start, len);
@@ -1188,13 +2135,13 @@ fn read_biff8(
 
     let (xf_ids, resolved_fonts) = style_builder.finish_interned(&mut wb.styles);
     let mut sst_formats = HashMap::with_capacity(sst.formats.len());
-    for (index, raw) in sst.formats {
+    for (index, raw) in std::mem::take(&mut sst.formats) {
         if let Some(text) = sst.texts.get(index) {
             let format = TextFormat::read(text, &raw.runs, raw.extension, &mut text_fonts, &resolved_fonts, &mut text_issues, retain_fonts);
             sst_formats.insert(index, format);
         }
     }
-    let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
+    let bof_order_ws_idx: Vec<Option<usize>> = all_slots.iter().map(|s| s.ws_idx).collect();
 
     wb.sheets.clear();
     wb.sheets.reserve(ws_meta.len());
@@ -1206,20 +2153,70 @@ fn read_biff8(
         wb.sheets.push(sh);
     }
 
+    // Decode user-defined BIFF8 NAME records into `wb.names` so workbook formulas
+    // referencing defined names resolve cleanly without `#NAME?` or volatile_ref fallback.
+    if !raw_names.is_empty() {
+        let mut name_scratch = DecodeScratch::new();
+        for (idx, payload) in raw_names {
+            let Some(dn) = formula_ctx.names.get(idx) else {
+                continue;
+            };
+            if dn.is_builtin
+                || dn.name.is_empty()
+                || dn.name.starts_with("_xlfn.")
+                || dn.name.starts_with("_xlnm.")
+                || payload.len() < 15
+            {
+                continue;
+            }
+            let flags = u16le(&payload, 0).unwrap_or(0);
+            if flags & (0x0002 | 0x0004 | 0x0008 | 0x0020) != 0 {
+                continue;
+            }
+            let cch = usize::from(payload[3]);
+            let cce = u16le(&payload, 4).unwrap_or(0) as usize;
+            if cce == 0 {
+                continue;
+            }
+            let wide = (payload[14] & 1) != 0;
+            let Some(name_bytes) = cch.checked_mul(if wide { 2 } else { 1 }) else {
+                continue;
+            };
+            let rgce_start = 15 + name_bytes;
+            let Some(rgce) = payload.get(rgce_start..rgce_start + cce) else {
+                continue;
+            };
+            let rgcb = &payload[rgce_start + cce..];
+            let scope = if dn.scope_sheet == 0 {
+                None
+            } else {
+                match bof_order_ws_idx
+                    .get(usize::from(dn.scope_sheet - 1))
+                    .copied()
+                    .flatten()
+                {
+                    Some(ws) => Some(ws),
+                    None => continue,
+                }
+            };
+            if let Ok(decoded) =
+                formula_ctx.decode_rgce(rgce, rgcb, (0, 0), None, &mut name_scratch)
+            {
+                let text = decoded.trim_start_matches('=');
+                if !text.is_empty() {
+                    wb.names.push((dn.name.clone(), scope, text.to_owned()));
+                }
+            }
+        }
+    }
+
     // Sort all substreams by byte offset to determine exact end bounds for each substream.
     all_slots.sort_by_key(|s| s.bof_offset);
 
-    let mut formulas_complete = true;
-    let mut formula_issues: Vec<(String, u32, u32, String)> = Vec::new();
-    let mut dirty_formulas: Vec<(usize, u32, u32)> = Vec::new();
-    let mut saw_uncalced = false;
-    let mut missing_cached_string = false;
-    let mut values_complete = true;
-
-    let mut formula_scratch = DecodeScratch::new();
-    let mut note_state = crate::notes::XlsSheetNoteState::default();
-
-    // ---- Pass 2: Single linear pass per substream ----
+    // Pre-validate all substream bounds and check cancellation up front.
+    let mut slot_bounds: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(all_slots.len());
+    let mut ws_slot_count = 0usize;
+    let mut total_ws_bytes = 0usize;
     for slot_idx in 0..all_slots.len() {
         if cancelled.is_some_and(|f| f()) {
             bail!("已取消打开");
@@ -1230,12 +2227,19 @@ fn read_biff8(
             .map(|s| s.bof_offset)
             .unwrap_or(stream.len());
         check_sheet_bounds(start, limit, globals_end, stream.len())?;
-        // Continuation readers must stop at the same boundary as the record loop.
-        let stream = &stream[..limit];
+        let ws_idx = all_slots[slot_idx].ws_idx;
+        if ws_idx.is_some() {
+            ws_slot_count += 1;
+            total_ws_bytes += limit.saturating_sub(start);
+        }
+        slot_bounds.push((start, limit, ws_idx));
+    }
 
-        let Some(ws_idx) = all_slots[slot_idx].ws_idx else {
-            // Non-worksheet substream (chartsheet/macro): still collect unmodeled diagnostics.
-            scan_sheet_records(stream, start, false, |typ, body| {
+    // Scan non-worksheet substreams (chart/macro) first for deterministic diagnostics.
+    for &(start, limit, ws_idx) in &slot_bounds {
+        if ws_idx.is_none() {
+            let sub = &stream[..limit];
+            scan_sheet_records(sub, start, false, |typ, body| {
                 if typ == RSTRING {
                     text_issues.insert("RSTRING 分段格式");
                 } else if matches!(typ, DVAL | DV) {
@@ -1244,635 +2248,133 @@ fn read_biff8(
                     missing.insert(item);
                 }
             })?;
-            continue;
-        };
+        }
+    }
 
-        check_sheet_bof(stream, start, true)?;
-        let sh = &mut wb.sheets[ws_idx];
-        note_state.reset();
-        let mut frozen = false;
-        let mut windows_seen = 0;
-        let mut stream_depth = 0u32;
-        let mut saw_worksheet_eof = false;
-        let mut validations = crate::xls_validation::Collection::default();
-        let mut col_widths: Vec<(u32, f32)> = Vec::new();
-        let mut row_heights: Vec<(u32, f32)> = Vec::new();
-        let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
-        let mut hidden_rows: Vec<u32> = Vec::new();
-        let mut pending_string: Option<(u32, u32)> = None;
-        let mut shared_formulas: HashMap<(u32, u32), (Cow<'_, [u8]>, Cow<'_, [u8]>)> = HashMap::new();
-        let mut array_formulas: HashMap<(u32, u32), (Cow<'_, [u8]>, Cow<'_, [u8]>)> = HashMap::new();
-        let mut pending_ptg_exp: Vec<(u32, u32, u32, u32)> = Vec::new();
+    // ---- Pass 2: Worksheet substream parsing (parallel when >= 2 worksheets & >= 64 KiB) ----
+    let text_fonts_mutex = std::sync::Mutex::new(text_fonts);
+    let mut slot_results: Vec<Option<SlotPassResult>> = (0..slot_bounds.len()).map(|_| None).collect();
 
-        let mut p = start;
-        while p + 4 <= limit {
-            let bs = p + 4;
-            let mut be = p;
-            let (typ, body) = next_record(stream, &mut be)?;
-            let len = body.len();
-            if typ == 0 && len == 0 && stream[p..limit].iter().all(|&b| b == 0) {
-                break;
-            }
-
-            let valid_collection = validations.observe(typ, body);
-            if !valid_collection {
-                missing.insert("数据验证");
-            }
-            if matches!(typ, DVAL | DV) {
-                if stream_depth != 1 {
-                    missing.insert("数据验证");
-                }
-            } else if typ == RSTRING {
-                if stream_depth != 1 || body.len() < 8 {
-                    text_issues.insert("RSTRING 分段格式");
-                }
-            } else if typ == LABELSST && body.len() < 10 {
-                text_issues.insert("无效的共享字符串索引");
-            } else if let Some(item) = biff_unmodeled_feature(typ, body) {
-                missing.insert(item);
-            }
-
-            if typ == BOF {
-                stream_depth += 1;
-                p = be;
-                continue;
-            }
-            if typ == EOF {
-                ensure!(len == 0, "工作表 EOF 记录长度错误");
-                if stream_depth > 1 {
-                    stream_depth -= 1;
-                    p = be;
-                    continue;
-                }
-                if stream_depth == 1 {
-                    saw_worksheet_eof = true;
-                    break;
-                }
-                p = be;
-                continue;
-            }
-            if stream_depth != 1 {
-                p = be;
-                continue;
-            }
-
-            // Records other than SHRFMLA/ARRAY/TABLE/STRING/CONTINUE end a pending FORMULA string expectation.
-            if pending_string.is_some()
-                && !matches!(typ, SHRFMLA | ARRAY_REC | TABLE_REC | STRING | CONTINUE)
+    if ws_slot_count >= 2 && total_ws_bytes >= 64 * 1024 {
+        let mut ws_tasks: Vec<(usize, usize, usize, usize, Sheet)> = Vec::with_capacity(ws_slot_count);
+        let mut sheet_slots: Vec<Option<Sheet>> = wb.sheets.drain(..).map(Some).collect();
+        for (slot_idx, &(start, limit, ws_idx)) in slot_bounds.iter().enumerate() {
+            if let Some(wi) = ws_idx
+                && let Some(sh) = sheet_slots[wi].take()
             {
-                pending_string = None;
-                missing_cached_string = true;
+                ws_tasks.push((slot_idx, start, limit, wi, sh));
             }
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(12)
+            .min(ws_tasks.len());
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let task_slots: Vec<std::sync::Mutex<Option<(usize, usize, usize, usize, Sheet)>>> =
+            ws_tasks.into_iter().map(|t| std::sync::Mutex::new(Some(t))).collect();
+        let out_slots: Vec<std::sync::Mutex<Option<Result<(usize, usize, Sheet, SlotPassResult)>>>> =
+            (0..task_slots.len()).map(|_| std::sync::Mutex::new(None)).collect();
 
-            match typ {
-                DV if valid_collection => {
-                    if let Some(rule) = crate::xls_validation::decode(body, &formula_ctx, &mut formula_scratch) {
-                        sh.dv.push(rule);
-                    } else {
-                        missing.insert("数据验证");
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_task = &next_task;
+                let task_slots = &task_slots;
+                let out_slots = &out_slots;
+                let xf_ids = &xf_ids;
+                let sst = &sst;
+                let sst_formats = &sst_formats;
+                let formula_ctx = &formula_ctx;
+                let resolved_fonts = &resolved_fonts;
+                let text_fonts_mutex = &text_fonts_mutex;
+                s.spawn(move || loop {
+                    let ti = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ti >= task_slots.len() {
+                        break;
                     }
-                }
-                CALCMODE if !saw_calcmode && body.len() >= 2 => {
-                    calc_manual = u16le(body, 0) == Some(0);
-                    saw_calcmode = true;
-                }
-                UNCALCED => {
-                    saw_uncalced = true;
-                }
-                NUMBER if body.len() >= 14 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c = u16le(body, 2).unwrap() as u32;
-                    let sid = style_id(u16le(body, 4).unwrap());
-                    set_biff_cell_style(sh, r, c, sid);
-                    let v = f64::from_le_bytes(body[6..14].try_into().unwrap());
-                    sh.set(r, c, Cell { value: Value::Number(v), formula: None });
-                }
-                RK if body.len() >= 10 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c = u16le(body, 2).unwrap() as u32;
-                    let sid = style_id(u16le(body, 4).unwrap());
-                    set_biff_cell_style(sh, r, c, sid);
-                    let rk = u32le(body, 6).unwrap();
-                    sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
-                }
-                MULRK if body.len() >= 6 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c1 = u16le(body, 2).unwrap() as u32;
-                    let n = (body.len().saturating_sub(6)) / 6;
-                    values_complete &= n > 0 && (body.len() - 6) % 6 == 0
-                        && u16le(body, body.len() - 2).map(u32::from) == Some(c1 + n as u32 - 1);
-                    for k in 0..n {
-                        let c = c1 + k as u32;
-                        let sid = style_id(u16le(body, 4 + k * 6).unwrap());
-                        set_biff_cell_style(sh, r, c, sid);
-                        if let Some(rk) = u32le(body, 4 + k * 6 + 2) {
-                            sh.set(r, c, Cell { value: Value::Number(rk_value(rk)), formula: None });
-                        }
-                    }
-                }
-                LABELSST if body.len() >= 10 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c = u16le(body, 2).unwrap() as u32;
-                    let sid = style_id(u16le(body, 4).unwrap());
-                    set_biff_cell_style(sh, r, c, sid);
-                    let idx = u32le(body, 6).unwrap() as usize;
-                    values_complete &= idx < sst.texts.len();
-                    if let Some(text) = sst.texts.get(idx) {
-                        set_formatted_text(sh, r, c, text, sst_formats.get(&idx));
-                    } else {
-                        text_issues.insert("无效的共享字符串索引");
-                    }
-                }
-                LABEL | RSTRING if body.len() >= 8 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c = u16le(body, 2).unwrap() as u32;
-                    let sid = style_id(u16le(body, 4).unwrap());
-                    set_biff_cell_style(sh, r, c, sid);
-                    if typ == RSTRING {
-                        let mut input = StringChunks::new(stream, bs, len, 6);
-                        let text = input.word().and_then(|cch| {
-                            let flags = input.byte()?;
-                            input.complete &= flags <= 1 && cch <= 32767;
-                            input.chars(usize::from(cch), flags & 1 != 0, &mut u16_scratch)
-                        });
-                        values_complete &= text.is_some() && input.complete;
-                        let table = input.word().and_then(|n| input.runs(usize::from(n)));
-                        let format = if let (Some(text), Some(table)) = (&text, &table)
-                            && input.complete && input.remaining_chunk().is_none()
-                        {
-                            Some(TextFormat::read(text, table, None, &mut text_fonts, &resolved_fonts, &mut text_issues, retain_fonts))
-                        } else {
-                            text_issues.insert("RSTRING 分段格式");
-                            None
-                        };
-                        if let Some(text) = text {
-                            set_formatted_text(sh, r, c, &Arc::from(text), format.as_ref());
-                        }
-                        p = input.after;
+                    let Some((slot_idx, start, limit, wi, mut sh)) =
+                        task_slots[ti].lock().unwrap().take()
+                    else {
                         continue;
-                    }
-                    let (text_opt, after) =
-                        read_continued_xl_unicode_string(stream, bs, len, 6, &mut u16_scratch);
-                    values_complete &= text_opt.is_some();
-                    if let Some(text) = text_opt
-                        && !text.is_empty()
-                    {
-                        sh.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
-                    }
-                    p = after;
-                    continue;
-                }
-                BOOLERR if body.len() >= 8 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c = u16le(body, 2).unwrap() as u32;
-                    let sid = style_id(u16le(body, 4).unwrap());
-                    set_biff_cell_style(sh, r, c, sid);
-                    if body[7] == 0 {
-                        values_complete &= body[6] <= 1;
-                        sh.set(r, c, Cell { value: Value::Bool(body[6] != 0), formula: None });
-                    } else if let Some(k) = err_kind_from_biff(body[6]) {
-                        values_complete &= body[7] == 1;
-                        sh.set(r, c, Cell { value: Value::Error(k), formula: None });
-                    } else {
-                        values_complete = false;
-                    }
-                }
-                BLANK if body.len() >= 6 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c = u16le(body, 2).unwrap() as u32;
-                    let sid = style_id(u16le(body, 4).unwrap());
-                    set_biff_cell_style(sh, r, c, sid);
-                }
-                MULBLANK if body.len() >= 6 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let c1 = u16le(body, 2).unwrap() as u32;
-                    let n = (body.len().saturating_sub(6)) / 2;
-                    values_complete &= n > 0 && (body.len() - 6) % 2 == 0
-                        && u16le(body, body.len() - 2).map(u32::from) == Some(c1 + n as u32 - 1);
-                    for k in 0..n {
-                        let sid = style_id(u16le(body, 4 + k * 2).unwrap());
-                        set_biff_cell_style(sh, r, c1 + k as u32, sid);
-                    }
-                }
-                FORMULA if body.len() >= 14 => {
-                    let (payload, after) = assemble_continued(stream, bs, len);
-                    let r = u16le(&payload, 0).unwrap() as u32;
-                    let c = u16le(&payload, 2).unwrap() as u32;
-                    let sid = style_id(u16le(&payload, 4).unwrap());
-                    set_biff_cell_style(sh, r, c, sid);
-                    if payload.len() >= 16 {
-                        let grbit = u16le(&payload, 14).unwrap();
-                        if grbit & 0x0003 != 0 {
-                            dirty_formulas.push((ws_idx, r, c));
-                        }
-                    }
-                    let val = if payload[12] == 0xFF && payload[13] == 0xFF {
-                        match payload[6] {
-                            0 => {
-                                pending_string = Some((r, c));
-                                Value::Empty
-                            }
-                            1 => Value::Bool(payload[8] != 0),
-                            2 => err_kind_from_biff(payload[8])
-                                .map(Value::Error)
-                                .unwrap_or_else(|| {
-                                    missing_cached_string = true;
-                                    Value::Empty
-                                }),
-                            3 => Value::Empty,
-                            _ => {
-                                missing_cached_string = true;
-                                Value::Empty
-                            }
-                        }
-                    } else {
-                        let v = f64::from_le_bytes(payload[6..14].try_into().unwrap());
-                        Value::Number(v)
                     };
-
-                    let mut formula_str: Option<Arc<str>> = None;
-                    let mut is_ptg_exp = false;
-                    if payload.len() >= 22 {
-                        let cce = u16le(&payload, 20).unwrap() as usize;
-                        if let Some(rgce) = payload.get(22..22 + cce) {
-                            let rgcb = &payload[22 + cce..];
-                            if rgce.len() == 5 && rgce[0] == 0x01 {
-                                let ar = u16le(rgce, 1).unwrap() as u32;
-                                let ac = u16le(rgce, 3).unwrap() as u32;
-                                // In BIFF8, SHRFMLA immediately follows its top-left anchor FORMULA,
-                                // so ~98%+ of shared formula cells can be decoded inline here without
-                                // deferring or later promoting the slab via `get_mut`.
-                                if let Some((s_rgce, s_rgcb)) = shared_formulas.get(&(ar, ac)) {
-                                    match formula_ctx.decode_rgce(
-                                        s_rgce.as_ref(),
-                                        s_rgcb.as_ref(),
-                                        (r, c),
-                                        Some((ar, ac)),
-                                        &mut formula_scratch,
-                                    ) {
-                                        Ok(f) => formula_str = Some(f.into()),
-                                        Err(err) => {
-                                            formulas_complete = false;
-                                            formula_issues.push((
-                                                sh.name.clone(),
-                                                r,
-                                                c,
-                                                err.to_string(),
-                                            ));
-                                        }
-                                    }
-                                } else {
-                                    is_ptg_exp = true;
-                                    pending_ptg_exp.push((r, c, ar, ac));
-                                }
-                            } else if !rgce.is_empty() {
-                                match formula_ctx.decode_rgce(
-                                    rgce,
-                                    rgcb,
-                                    (r, c),
-                                    None,
-                                    &mut formula_scratch,
-                                ) {
-                                    Ok(f) => formula_str = Some(f.into()),
-                                    Err(err) => {
-                                        formulas_complete = false;
-                                        formula_issues.push((
-                                            sh.name.clone(),
-                                            r,
-                                            c,
-                                            err.to_string(),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if val != Value::Empty
-                        || formula_str.is_some()
-                        || is_ptg_exp
-                        || pending_string.is_some()
-                    {
-                        sh.set(
-                            r,
-                            c,
-                            Cell {
-                                value: val,
-                                formula: formula_str,
-                            },
-                        );
-                    }
-                    p = after;
-                    continue;
-                }
-                SHRFMLA if body.len() >= 10 => {
-                    let (payload, after) = assemble_continued(stream, bs, len);
-                    let rw_first = u16le(&payload, 0).unwrap() as u32;
-                    let col_first = u32::from(payload[4]);
-                    let cce = u16le(&payload, 8).unwrap() as usize;
-                    if 10 + cce <= payload.len() {
-                        match payload {
-                            Cow::Borrowed(slice) => {
-                                shared_formulas.insert(
-                                    (rw_first, col_first),
-                                    (
-                                        Cow::Borrowed(&slice[10..10 + cce]),
-                                        Cow::Borrowed(&slice[10 + cce..]),
-                                    ),
-                                );
-                            }
-                            Cow::Owned(vec) => {
-                                let rgce = vec[10..10 + cce].to_vec();
-                                let rgcb = vec[10 + cce..].to_vec();
-                                shared_formulas.insert(
-                                    (rw_first, col_first),
-                                    (Cow::Owned(rgce), Cow::Owned(rgcb)),
-                                );
-                            }
-                        }
-                    }
-                    p = after;
-                    continue;
-                }
-                ARRAY_REC if body.len() >= 14 => {
-                    let (payload, after) = assemble_continued(stream, bs, len);
-                    let rw_first = u16le(&payload, 0).unwrap() as u32;
-                    let rw_last = u16le(&payload, 2).unwrap() as u32;
-                    let col_first = u32::from(payload[4]);
-                    let col_last = u32::from(payload[5]);
-                    let cce = u16le(&payload, 12).unwrap() as usize;
-                    sh.arrays.push((
-                        CellRef::new(rw_first, col_first),
-                        (rw_first, col_first, rw_last, col_last),
-                    ));
-                    if 14 + cce <= payload.len() {
-                        match payload {
-                            Cow::Borrowed(slice) => {
-                                array_formulas.insert(
-                                    (rw_first, col_first),
-                                    (
-                                        Cow::Borrowed(&slice[14..14 + cce]),
-                                        Cow::Borrowed(&slice[14 + cce..]),
-                                    ),
-                                );
-                            }
-                            Cow::Owned(vec) => {
-                                let rgce = vec[14..14 + cce].to_vec();
-                                let rgcb = vec[14 + cce..].to_vec();
-                                array_formulas.insert(
-                                    (rw_first, col_first),
-                                    (Cow::Owned(rgce), Cow::Owned(rgcb)),
-                                );
-                            }
-                        }
-                    }
-                    p = after;
-                    continue;
-                }
-                TABLE_REC => {
-                    formulas_complete = false;
-                }
-                STRING => {
-                    let (text_opt, after) =
-                        read_continued_xl_unicode_string(stream, bs, len, 0, &mut u16_scratch);
-                    if let Some((r, c)) = pending_string.take() {
-                        if let Some(text) = text_opt {
-                            let val = Value::Text(text.into());
-                            if let Some(existing) = sh.get_mut(r, c) {
-                                existing.value = val;
-                            } else {
-                                sh.set(r, c, Cell { value: val, formula: None });
-                            }
-                        } else {
-                            missing_cached_string = true;
-                        }
-                    }
-                    p = after;
-                    continue;
-                }
-                MERGEDCELLS if body.len() >= 2 => {
-                    let n = u16le(body, 0).unwrap_or(0) as usize;
-                    for k in 0..n {
-                        let at = 2 + k * 8;
-                        if at + 8 > body.len() {
-                            break;
-                        }
-                        sh.merges.push((
-                            u16le(body, at).unwrap() as u32,
-                            u16le(body, at + 4).unwrap() as u32,
-                            u16le(body, at + 2).unwrap() as u32,
-                            u16le(body, at + 6).unwrap() as u32,
-                        ));
-                    }
-                }
-                COLINFO if body.len() >= 6 => {
-                    if let Some((c1, c2)) = crate::xls_layout::physical_columns(body) {
-                        if u16le(body, 8).is_some_and(|bits| bits & 1 != 0) {
-                            hidden_cols.push((c1, c2));
-                        }
-                        let chars = u16le(body, 4).unwrap() as f32 / 256.0;
-                        if chars > 0.0 {
-                            let px = crate::layout::col_width_to_px(chars);
-                            if (px - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
-                                if c2.saturating_sub(c1) < 1024 {
-                                    for col in c1..=c2 {
-                                        col_widths.push((col, px));
-                                    }
-                                } else {
-                                    sh.cols.set_default(px);
-                                }
-                            }
-                        }
-                        if body.len() >= 8 {
-                            let ixfe = u16le(body, 6).unwrap_or(15);
-                            if ixfe != 0 && ixfe != 15 {
-                                let sid = style_id(ixfe);
-                                if sid != 0 {
-                                    for col in c1..=c2 {
-                                        sh.set_col_style_loaded(col, sid);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                ROW_REC if body.len() >= 8 => {
-                    let r = u16le(body, 0).unwrap() as u32;
-                    let grbit = u16le(body, 12).unwrap_or(0);
-                    if grbit & 0x0020 != 0 {
-                        hidden_rows.push(r);
-                    }
-                    let twips = u16le(body, 6).unwrap();
-                    if twips != 0 && twips != 0x00FF {
-                        let px = crate::layout::pt_to_px(twips as f32 / 20.0);
-                        if (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
-                            row_heights.push((r, px));
-                        }
-                    }
-                    if body.len() >= 16 && grbit & 0x0080 != 0 {
-                        let ixfe = u16le(body, 14).unwrap_or(15) & 0x0FFF;
-                        let sid = style_id(ixfe);
-                        if sid != 0 {
-                            sh.set_row_style_loaded(r, sid);
-                        }
-                    }
-                }
-                WINDOW2 if body.len() >= 2 => {
-                    windows_seen += 1;
-                    frozen = u16le(body, 0).unwrap() & 8 != 0;
-                }
-                SCL if windows_seen == 1 => {
-                    if let Some(percent) = crate::xls_layout::scl_percent(body) {
-                        sh.zoom_scale = percent;
-                    }
-                }
-                PANE if frozen && body.len() >= 10 => {
-                    let pos = (
-                        u32::from(u16le(body, 2).unwrap()),
-                        u32::from(u16le(body, 0).unwrap()),
-                    );
-                    if pos != (0, 0) {
-                        sh.freeze = Some(pos);
-                    }
-                }
-                HLINK => {
-                    if let Some((addr, link)) = crate::xls_hyperlink::decode(body) {
-                        sh.hyperlinks.insert(addr, link);
-                    }
-                }
-                PROTECT | PASSWORD | OBJPROTECT | SCENPROTECT if body.len() >= 2 => {
-                    let n = u16le(body, 0).unwrap();
-                    let prot = sh.protection.get_or_insert_with(|| {
-                        crate::protection::SheetProtection {
-                            sheet: false,
-                            objects: false,
-                            scenarios: false,
-                            ..Default::default()
-                        }
-                    });
-                    match typ {
-                        PROTECT => prot.sheet = n != 0,
-                        PASSWORD => prot.legacy = (n != 0).then_some(n),
-                        OBJPROTECT => {
-                            prot.objects = n != 0;
-                            prot.perms.edit_objects = n == 0;
-                        }
-                        _ => {
-                            prot.scenarios = n != 0;
-                            prot.perms.edit_scenarios = n == 0;
-                        }
-                    }
-                }
-                0x005D | 0x01B6 | CONTINUE | 0x001C => {
-                    note_state.feed(typ, body);
-                }
-                NUMBER | RK | MULRK | LABELSST | LABEL | BOOLERR | BLANK | MULBLANK | FORMULA => {
-                    // The guarded decode arms above skip records shorter than their cell fields.
-                    values_complete = false;
-                }
-                _ => {}
+                    let res = parse_biff_worksheet_slot(
+                        &stream[..limit],
+                        start,
+                        limit,
+                        wi,
+                        &mut sh,
+                        xf_ids,
+                        sst,
+                        sst_formats,
+                        formula_ctx,
+                        resolved_fonts,
+                        text_fonts_mutex,
+                        retain_fonts,
+                    )
+                    .map(|r| (slot_idx, wi, sh, r));
+                    *out_slots[ti].lock().unwrap() = Some(res);
+                });
             }
-            p = be;
-        }
+        });
 
-        if !saw_worksheet_eof {
-            bail!("工作表子流截断或缺少 EOF");
-        }
-        if pending_string.take().is_some() {
-            missing_cached_string = true;
-        }
-
-        // Expand all PtgExp cells (SHRFMLA and ARRAY) for this worksheet.
-        for (r, c, ar, ac) in pending_ptg_exp {
-            if let Some((rgce, rgcb)) = shared_formulas.get(&(ar, ac)) {
-                match formula_ctx.decode_rgce(
-                    rgce.as_ref(),
-                    rgcb.as_ref(),
-                    (r, c),
-                    Some((ar, ac)),
-                    &mut formula_scratch,
-                ) {
-                    Ok(f) => {
-                        let arc: Arc<str> = f.into();
-                        if !sh.set_formula_in_place(r, c, arc.clone()) {
-                            sh.set(
-                                r,
-                                c,
-                                Cell {
-                                    value: Value::Empty,
-                                    formula: Some(arc),
-                                },
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        formulas_complete = false;
-                        formula_issues.push((sh.name.clone(), r, c, err.to_string()));
-                    }
-                }
-            } else if let Some((rgce, rgcb)) = array_formulas.get(&(ar, ac)) {
-                if (r, c) == (ar, ac) {
-                    match formula_ctx.decode_rgce(
-                        rgce.as_ref(),
-                        rgcb.as_ref(),
-                        (r, c),
-                        None,
-                        &mut formula_scratch,
-                    ) {
-                        Ok(f) => {
-                            if let Some(existing) = sh.get_mut(r, c) {
-                                existing.formula = Some(f.into());
-                            } else {
-                                sh.set(
-                                    r,
-                                    c,
-                                    Cell {
-                                        value: Value::Empty,
-                                        formula: Some(f.into()),
-                                    },
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            formulas_complete = false;
-                            formula_issues.push((sh.name.clone(), r, c, err.to_string()));
-                        }
-                    }
-                }
-            } else {
-                formulas_complete = false;
-                formula_issues.push((
-                    sh.name.clone(),
-                    r,
-                    c,
-                    format!("未找到共享/数组公式定义 ({},{})", ar + 1, ac + 1),
-                ));
+        let mut restored: Vec<Option<Sheet>> = (0..sheet_slots.len()).map(|_| None).collect();
+        for slot in out_slots {
+            if let Some(res) = slot.into_inner().unwrap() {
+                let (slot_idx, wi, sh, pass_res) = res?;
+                restored[wi] = Some(sh);
+                slot_results[slot_idx] = Some(pass_res);
             }
         }
+        wb.sheets = restored.into_iter().flatten().collect();
+    } else {
+        for (slot_idx, &(start, limit, ws_idx)) in slot_bounds.iter().enumerate() {
+            if cancelled.is_some_and(|f| f()) {
+                bail!("已取消打开");
+            }
+            let Some(wi) = ws_idx else { continue };
+            let sh = &mut wb.sheets[wi];
+            let pass_res = parse_biff_worksheet_slot(
+                &stream[..limit],
+                start,
+                limit,
+                wi,
+                sh,
+                &xf_ids,
+                &sst,
+                &sst_formats,
+                &formula_ctx,
+                &resolved_fonts,
+                &text_fonts_mutex,
+                retain_fonts,
+            )?;
+            slot_results[slot_idx] = Some(pass_res);
+        }
+    }
 
-        // Flush worksheet layout, protection, and notes.
-        if !col_widths.is_empty() {
-            sh.cols.set_many(col_widths.into_iter());
+    let mut formulas_complete = true;
+    let mut formula_issues: Vec<(String, u32, u32, String)> = Vec::new();
+    let mut dirty_formulas: Vec<(usize, u32, u32)> = Vec::new();
+    let mut saw_uncalced = false;
+    let mut missing_cached_string = false;
+    let mut values_complete = true;
+    let mut uses_external_operand = false;
+    let mut uses_addin_operand = false;
+
+    for pass_res in slot_results.into_iter().flatten() {
+        missing.extend(pass_res.missing);
+        text_issues.extend(pass_res.text_issues);
+        formulas_complete &= pass_res.formulas_complete;
+        formula_issues.extend(pass_res.formula_issues);
+        dirty_formulas.extend(pass_res.dirty_formulas);
+        saw_uncalced |= pass_res.saw_uncalced;
+        missing_cached_string |= pass_res.missing_cached_string;
+        values_complete &= pass_res.values_complete;
+        uses_external_operand |= pass_res.uses_external_operand;
+        uses_addin_operand |= pass_res.uses_addin_operand;
+        if !saw_calcmode && let Some(cm) = pass_res.calc_manual {
+            calc_manual = cm;
+            saw_calcmode = true;
         }
-        if !row_heights.is_empty() {
-            sh.rows.set_many(row_heights.into_iter());
-        }
-        if !hidden_cols.is_empty() {
-            sh.hidden_cols = crate::layout::HiddenIndices::from_intervals(hidden_cols.into_iter());
-        }
-        if !hidden_rows.is_empty() {
-            sh.hidden_rows_user =
-                crate::layout::HiddenIndices::from_intervals(hidden_rows.into_iter().map(|r| (r, r)));
-        }
-        sh.protection = sh
-            .protection
-            .take()
-            .filter(|p| p.sheet || p.objects || p.scenarios);
-        for note in note_state.flush() {
-            sh.notes.insert(CellRef::new(note.r, note.c), note);
-        }
-        sh.loading = false;
-        sh.edited = false;
     }
 
     wb.calc_manual = calc_manual;
@@ -1893,8 +2395,8 @@ fn read_biff8(
         missing_features: missing.into_iter().collect(),
         formulas_complete,
         values_complete: values_complete && !missing_cached_string,
-        uses_biff_external_operand: formula_scratch.uses_external_operand,
-        uses_biff_addin_operand: formula_scratch.uses_addin_operand,
+        uses_biff_external_operand: uses_external_operand,
+        uses_biff_addin_operand: uses_addin_operand,
         formula_issues,
         cache_declared_current,
         dirty_formulas,

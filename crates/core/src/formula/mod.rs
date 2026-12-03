@@ -2077,6 +2077,7 @@ pub struct Calc<'a> {
     /// 增量重算的范围：不在其中的公式单元格一律用缓存值
     scope: Option<&'a std::collections::HashSet<self::deps::CellKey>>,
     pub(super) fast_scope: Option<&'a FastScope>,
+    use_cached_cells: bool,
     pub(super) cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub(super) deadline: Option<std::time::Instant>,
     pub(super) aborted: bool,
@@ -2243,6 +2244,15 @@ impl<'a> Calc<'a> {
         Self::with_ctx(wb, ctx, true, prev_system, prev_now, None, None)
     }
 
+    /// Evaluator for read-only overlay expressions (such as conditional formatting)
+    /// that reads already-computed worksheet formula caches instead of recomputing
+    /// referenced formula dependency trees.
+    pub fn new_cached(wb: &'a Workbook) -> Self {
+        let mut calc = Self::new(wb);
+        calc.use_cached_cells = true;
+        calc
+    }
+
     pub(crate) fn new_worker(
         wb: &'a Workbook,
         ctx: functions::EvalCtx,
@@ -2304,6 +2314,7 @@ impl<'a> Calc<'a> {
             position_count: 0,
             scope,
             fast_scope: None,
+            use_cached_cells: false,
             cancel: None,
             deadline: None,
             aborted: false,
@@ -2446,7 +2457,9 @@ impl<'a> Calc<'a> {
 
     #[inline]
     fn in_scope(&self, key: deps::CellKey) -> bool {
-        if let Some(fs) = self.fast_scope {
+        if self.use_cached_cells {
+            false
+        } else if let Some(fs) = self.fast_scope {
             fs.contains(key)
         } else if let Some(s) = self.scope {
             s.contains(&key)
@@ -6068,7 +6081,9 @@ impl<'a> Calc<'a> {
                 let (has_row_crop, has_col_crop, crop_mr, crop_mc) =
                     self.collect_cropped_axis_bounds(nodes, si);
                 let multi_floor = self.collect_full_axis_bounds(nodes, si);
-                let out = if (2..=4).contains(&nodes.len())
+                let out = if let Some(v) = self.try_sparse_sumproduct(nodes, si) {
+                    v
+                } else if (2..=4).contains(&nodes.len())
                     && {
                         if let Some((fr, fc)) = multi_floor {
                             self.crop_floor = Some(match prev_floor {
@@ -11805,6 +11820,42 @@ impl<'a> Calc<'a> {
     }
 
     fn eval_binary(&mut self, op: BinOp, l: &Node, r: &Node, si: usize) -> FValue {
+        if matches!(
+            l,
+            Node::Ref(_) | Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Empty
+        ) && matches!(
+            r,
+            Node::Ref(_) | Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Empty
+        ) {
+            let lv = self.eval_node(l, si);
+            let rv = self.eval_node(r, si);
+            if !matches!(lv, FValue::Array(_)) && !matches!(rv, FValue::Array(_)) {
+                return bin_scalar(op, &lv, &rv);
+            }
+            let (left, right) = (Arg::Val(lv), Arg::Val(rv));
+            let (lr, lc) = functions::range_dims(&left);
+            let (rr, rc) = functions::range_dims(&right);
+            let (lv, rv) = (left.slice(), right.slice());
+            if lv.is_empty() || rv.is_empty() {
+                return FValue::Error(ErrKind::Value);
+            }
+            let Some((rows, cols)) = broadcast_dims((lr, lc), (rr, rc)) else {
+                return FValue::Error(ErrKind::Value);
+            };
+            let total = match checked_array_len(rows, cols, MAX_ARRAY_CELLS) {
+                Ok(n) => n,
+                Err(e) => return FValue::Error(e),
+            };
+            let mut out = Vec::with_capacity(total);
+            for i in 0..rows {
+                for j in 0..cols {
+                    let le = broadcast_get(lv, lr, lc, i, j);
+                    let re = broadcast_get(rv, rr, rc, i, j);
+                    out.push(bin_scalar(op, &le, &re));
+                }
+            }
+            return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
+        }
         let prev_floor = self.crop_floor;
         if matches!(
             l,
@@ -14253,9 +14304,9 @@ fn recalc_dirty_impl(
             functions::set_now_snapshot(prev_now);
             return None;
         }
-        let fast_scope = (dirty.len() >= 16).then(|| FastScope::from_std(&dirty));
         let results = if let Some(mut batch) = parallel {
             if !batch.pending.is_empty() {
+                let fast_scope = (dirty.len() >= 16).then(|| FastScope::from_std(&dirty));
                 let mut pending_updates = Vec::with_capacity(batch.pending.len());
                 {
                     let mut calc = Calc::new(wb);
@@ -14292,6 +14343,7 @@ fn recalc_dirty_impl(
             }
             batch.values
         } else {
+            let fast_scope = (dirty.len() >= 16).then(|| FastScope::from_std(&dirty));
             let mut calc = Calc::new(wb);
             calc.scope = Some(&dirty);
             calc.fast_scope = fast_scope.as_ref();
@@ -15013,7 +15065,9 @@ fn recalc_selected(
                 break;
             }
             let graph = cached_graph.get_or_insert_with(|| deps::Deps::build_filtered(wb, selected));
-            let mut affected = graph.closure(&changed_after_wb);
+            let mut local_seeds = changed_after_wb;
+            local_seeds.extend(graph.dynamic_cells());
+            let mut affected = graph.closure(&local_seeds);
             affected.extend(graph.dynamic_cells());
             if let Some(ref sc) = scope {
                 affected.retain(|k| sc.contains(k));
@@ -15021,83 +15075,188 @@ fn recalc_selected(
             if affected.is_empty() {
                 break;
             }
-            let touches_spill_anchor = affected.iter().any(|&(si, r, c)| {
-                wb.sheets[si]
-                    .spill_shapes
-                    .contains_key(&CellRef::new(r, c))
-            });
-            if !touches_spill_anchor && affected.len() * 2 < formulas.len() {
-                let mut sub_order: Vec<deps::CellKey> = affected.iter().copied().collect();
-                sub_order.sort_unstable();
-                let sub_shared = SharedCalcCaches::default();
-                let sub_parallel = if profile_enabled() {
-                    None
-                } else {
-                    dependency_batch::dirty(wb, &sub_order, &affected, &sub_shared, eval_ctx, cancel)
-                };
-                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return mark_cancelled(wb);
-                }
-                let mut produced_array = false;
-                let sub_results = if let Some(mut batch) = sub_parallel {
-                    if !batch.pending.is_empty() {
-                        let mut pending_updates = Vec::with_capacity(batch.pending.len());
-                        {
-                            let mut calc = Calc::new(wb);
-                            calc.scope = Some(&affected);
-                            calc.cancel = cancel;
-                            calc.shared = Some(&sub_shared);
-                            calc.batch_results = Some(BatchResults {
-                                values: &batch.values,
-                                pending: &batch.pending,
-                            });
-                            calc.volatile_values = std::mem::take(&mut volatile_values);
-                            for &slot in &batch.pending {
-                                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                                    drop(calc);
-                                    return mark_cancelled(wb);
+            if affected.len() * 2 < formulas.len() {
+                let mut local_converged = false;
+                for local_hop in 0..8usize {
+                    let mut sub_order: Vec<deps::CellKey> = affected.iter().copied().collect();
+                    sub_order.sort_unstable();
+                    let sub_shared = SharedCalcCaches::default();
+                    let sub_parallel = if profile_enabled() {
+                        None
+                    } else {
+                        dependency_batch::dirty(
+                            wb,
+                            &sub_order,
+                            &affected,
+                            &sub_shared,
+                            eval_ctx,
+                            cancel,
+                        )
+                    };
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return mark_cancelled(wb);
+                    }
+                    let fast_scope = (affected.len() >= 16).then(|| FastScope::from_std(&affected));
+                    let sub_results = if let Some(mut batch) = sub_parallel {
+                        if !batch.pending.is_empty() {
+                            let mut pending_updates = Vec::with_capacity(batch.pending.len());
+                            {
+                                let mut calc = Calc::new(wb);
+                                calc.scope = Some(&affected);
+                                calc.fast_scope = fast_scope.as_ref();
+                                calc.cancel = cancel;
+                                calc.shared = Some(&sub_shared);
+                                calc.batch_results = Some(BatchResults {
+                                    values: &batch.values,
+                                    pending: &batch.pending,
+                                });
+                                calc.volatile_values = std::mem::take(&mut volatile_values);
+                                for &slot in &batch.pending {
+                                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                        drop(calc);
+                                        return mark_cancelled(wb);
+                                    }
+                                    let (si, r, c) = sub_order[slot];
+                                    let v = calc.cell_value(si, r, c);
+                                    if calc.aborted {
+                                        drop(calc);
+                                        return mark_cancelled(wb);
+                                    }
+                                    pending_updates.push((slot, v));
                                 }
-                                let (si, r, c) = sub_order[slot];
-                                let v = calc.cell_value(si, r, c);
-                    if calc.aborted {
-                        drop(calc);
-                        return mark_cancelled(wb);
-                    }
-                                produced_array |= matches!(v, FValue::Array(_));
-                                pending_updates.push((slot, v));
+                                volatile_values = std::mem::take(&mut calc.volatile_values);
                             }
-                            volatile_values = std::mem::take(&mut calc.volatile_values);
+                            for (slot, v) in pending_updates {
+                                batch.values[slot].3 = v;
+                            }
                         }
-                        for (slot, v) in pending_updates {
-                            batch.values[slot].3 = v;
+                        batch.values
+                    } else {
+                        let mut calc = Calc::new(wb);
+                        calc.scope = Some(&affected);
+                        calc.fast_scope = fast_scope.as_ref();
+                        calc.cancel = cancel;
+                        calc.shared = Some(&sub_shared);
+                        calc.volatile_values = std::mem::take(&mut volatile_values);
+                        let mut sub_results = Vec::with_capacity(sub_order.len());
+                        for &(si, r, c) in &sub_order {
+                            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                drop(calc);
+                                return mark_cancelled(wb);
+                            }
+                            let v = calc.cell_value(si, r, c);
+                            if calc.aborted {
+                                drop(calc);
+                                return mark_cancelled(wb);
+                            }
+                            sub_results.push((si, r, c, v));
+                        }
+                        volatile_values = std::mem::take(&mut calc.volatile_values);
+                        sub_results
+                    };
+
+                    let mut old_shapes: Vec<(deps::CellKey, Option<(u32, u32)>)> = Vec::new();
+                    let mut array_footprints: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
+                    for (si, r, c, v) in &sub_results {
+                        let anchor = CellRef::new(*r, *c);
+                        let prev = wb.sheets[*si].spill_shapes.get(&anchor).copied();
+                        if prev.is_some() || matches!(v, FValue::Array(_)) {
+                            old_shapes.push(((*si, *r, *c), prev));
+                        }
+                        if let FValue::Array(a) = v
+                            && a.rows > 0
+                            && a.cols > 0
+                            && (a.rows > 1 || a.cols > 1)
+                        {
+                            array_footprints.push((*si, *r, *c, a.rows as u32, a.cols as u32));
                         }
                     }
-                    batch.values
-                } else {
-                    let mut calc = Calc::new(wb);
-                    calc.scope = Some(&affected);
-                    calc.cancel = cancel;
-                    calc.shared = Some(&sub_shared);
-                    calc.volatile_values = std::mem::take(&mut volatile_values);
-                    let mut sub_results = Vec::with_capacity(sub_order.len());
-                    for &(si, r, c) in &sub_order {
-                        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                            drop(calc);
-                            return mark_cancelled(wb);
+
+                    let Ok(changed_tails) = apply_dirty_results_local(wb, graph, sub_results)
+                    else {
+                        break;
+                    };
+
+                    // Guard 1: if any re-evaluated array was blocked by another anchor's spill tail,
+                    // fall back to full Pass 1 for exact global row-major spill priority.
+                    let mut spill_conflict = false;
+                    for &(si, r, c, rows, cols) in &array_footprints {
+                        if wb.sheets[si].spill_shapes.get(&CellRef::new(r, c)) == Some(&(0, 0))
+                            && (r as u64 + rows as u64) <= 1_048_576
+                            && (c as u64 + cols as u64) <= 16_384
+                        {
+                            'scan: for dy in 0..rows {
+                                for dx in 0..cols {
+                                    if (dy != 0 || dx != 0)
+                                        && wb.sheets[si]
+                                            .spilled
+                                            .contains(&CellRef::new(r + dy, c + dx))
+                                    {
+                                        spill_conflict = true;
+                                        break 'scan;
+                                    }
+                                }
+                            }
+                            if spill_conflict {
+                                break;
+                            }
                         }
-                        let v = calc.cell_value(si, r, c);
-                    if calc.aborted {
-                        drop(calc);
-                        return mark_cancelled(wb);
                     }
-                        produced_array |= matches!(v, FValue::Array(_));
-                        sub_results.push((si, r, c, v));
+                    if spill_conflict {
+                        break;
                     }
-                    volatile_values = std::mem::take(&mut calc.volatile_values);
-                    sub_results
-                };
-                if !produced_array {
-                    write_back(wb, sub_results);
+
+                    // Guard 2: refresh changed spill shapes in `graph`, and bail out to full Pass 1
+                    // if a shrinking/vanishing spill might unblock another `(0, 0)` anchor on the sheet.
+                    let mut refreshed_anchors: Vec<deps::CellKey> = Vec::new();
+                    let mut might_unblock = false;
+                    for (akey, prev_shape) in old_shapes {
+                        let anchor = CellRef::new(akey.1, akey.2);
+                        let now_shape = wb.sheets[akey.0].spill_shapes.get(&anchor).copied();
+                        if prev_shape != now_shape {
+                            refreshed_anchors.push(akey);
+                            if let Some((pr, pc)) = prev_shape
+                                && pr > 0
+                                && pc > 0
+                                && (pr > 1 || pc > 1)
+                                && now_shape.is_none_or(|(nr, nc)| nr < pr || nc < pc)
+                                && wb.sheets[akey.0]
+                                    .spill_shapes
+                                    .iter()
+                                    .any(|(&other, &sh)| other != anchor && sh == (0, 0))
+                            {
+                                might_unblock = true;
+                            }
+                        }
+                    }
+                    if !refreshed_anchors.is_empty() {
+                        graph.refresh_spills(wb, refreshed_anchors);
+                    }
+                    if might_unblock {
+                        break;
+                    }
+
+                    if changed_tails.is_empty() {
+                        local_converged = true;
+                        break;
+                    }
+                    let mut next_seeds = changed_tails;
+                    next_seeds.extend(graph.dynamic_cells());
+                    let mut next_affected = graph.closure(&next_seeds);
+                    next_affected.extend(graph.dynamic_cells());
+                    if let Some(ref sc) = scope {
+                        next_affected.retain(|k| sc.contains(k));
+                    }
+                    if next_affected.is_empty() {
+                        local_converged = true;
+                        break;
+                    }
+                    if local_hop + 1 == 8 || next_affected.len() * 2 >= formulas.len() {
+                        break;
+                    }
+                    affected = next_affected;
+                }
+                if local_converged {
                     break;
                 }
             }

@@ -279,6 +279,22 @@ fn normalized_path_hash(path: &Path) -> String {
     sheetcore::audit::hex_encode(&h.finalize())
 }
 
+/// 快速检查本机防回滚水印中是否记录过此路径的审计历史：
+/// 普通无审计 `.xlsx` 打开时可据此零克隆跳过全簿审计核验，同时对曾启用审计而被剥离的文件保持 100% 检出率。
+pub fn has_path_watermark(path: Option<&Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let wm_path = audit_path(WATERMARKS_FILE);
+    if !wm_path.is_file() {
+        return false;
+    }
+    let path_hash = normalized_path_hash(path);
+    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let store = WatermarkStore::load();
+    store.by_path_hash.contains_key(&path_hash)
+}
+
 /// 推进本机防回滚水印（仅在保存成功或通过验签的正常打开/协作同步时调用）
 pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
     let path_hash = path.map(normalized_path_hash).unwrap_or_default();
@@ -670,6 +686,161 @@ pub fn verify_workbook_full(
     }
 
     Some(verification)
+}
+
+/// 针对“保存前已知干净且本次由本机密钥新签/续签提交”的保存快速核验路径：
+/// 复用保存线程刚刚算出的 `current_state_hash`，单次获取本机存储锁完成防回滚/分叉检查、
+/// TOFU 身份核验与水印/信任库落盘，彻底省去保存后第 3 遍整簿 SHA-256 与重复 JSON 读写。
+pub fn verify_after_clean_save(
+    path: Option<&Path>,
+    log: &AuditLog,
+    current_state_hash: String,
+    my_pubkey: Option<&str>,
+) -> AuditVerification {
+    let path_hash = path.map(normalized_path_hash);
+    let embedded_bytes = log.encode_compact_bytes().map(|b| b.len()).unwrap_or(0);
+    let mut verification = AuditVerification {
+        severity: AuditSeverity::Verified,
+        doc_id: Some(log.doc_id.clone()),
+        head_seq: log.head_seq(),
+        head_hash: log.head_hash().to_string(),
+        current_state_hash,
+        expected_state_hash: log.head_state_hash().map(|s| s.to_string()),
+        embedded_bytes,
+        detailed_commit_count: log.commits.len(),
+        rolled_up_commit_count: log.rolled_up_count(),
+        blame_count: log.blame.len(),
+        issues: Vec::new(),
+    };
+
+    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wm_store = WatermarkStore::load();
+
+    let seq = log.head_seq();
+    let head_hash = log.head_hash();
+    if let Some(prev) = wm_store.by_doc_id.get(&log.doc_id) {
+        if seq < prev.max_seq {
+            verification.push_issue(AuditIssue {
+                severity: AuditSeverity::Tampered,
+                kind: AuditIssueKind::RollbackDetected,
+                seq: Some(seq),
+                message: format!(
+                    "检测到版本回退！本机曾见证此文档达到第 #{} 版（上次由 {} 提交），当前文件仅为第 #{} 版（疑似被旧备份覆盖）",
+                    prev.max_seq, prev.last_author, seq
+                ),
+            });
+        } else if seq == prev.max_seq && head_hash != prev.head_hash {
+            verification.push_issue(AuditIssue {
+                severity: AuditSeverity::Tampered,
+                kind: AuditIssueKind::ForkDetected,
+                seq: Some(seq),
+                message: format!(
+                    "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机此前见证（{}…）不一致",
+                    seq,
+                    &head_hash[..head_hash.len().min(10)],
+                    &prev.head_hash[..prev.head_hash.len().min(10)],
+                ),
+            });
+        }
+    }
+
+    let mut trust_store = TrustStore::load();
+    let now_ms = sheetcore::revision::now_ms();
+    let mut warned_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for author in &log.author_dict {
+        if author.pubkey_hex.is_empty() {
+            continue;
+        }
+        if my_pubkey.is_some_and(|pk| pk.eq_ignore_ascii_case(&author.pubkey_hex)) {
+            continue;
+        }
+        let fp = author.fingerprint();
+        for key in TrustStore::identity_keys(author) {
+            if let Some(records) = trust_store.by_identity.get(&key) {
+                if let Some(first) = records.first() {
+                    if !first.pubkey_hex.eq_ignore_ascii_case(&author.pubkey_hex)
+                        && warned_keys.insert(format!("{key}|{}", author.pubkey_hex))
+                    {
+                        verification.push_issue(AuditIssue {
+                            severity: AuditSeverity::Warning,
+                            kind: AuditIssueKind::IdentityKeyChanged,
+                            seq: None,
+                            message: format!(
+                                "作者身份指纹变化：{} 本次签名指纹为 {}，与本机首次信任记录（{}）不同（请核实是否更换设备或同名冒充）",
+                                author.short_label(),
+                                fp,
+                                first.fingerprint
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if verification.severity != AuditSeverity::Tampered {
+        let last_author = log
+            .head()
+            .and_then(|c| log.author_of(c.committer_idx))
+            .map(|a| a.short_label())
+            .unwrap_or_default();
+        let ph_str = path_hash.clone().unwrap_or_default();
+        wm_store.by_doc_id.insert(
+            log.doc_id.clone(),
+            WatermarkEntry {
+                doc_id: log.doc_id.clone(),
+                max_seq: seq,
+                head_hash: head_hash.to_string(),
+                last_seen_ms: now_ms,
+                last_author,
+                last_path_hash: ph_str,
+            },
+        );
+        if let Some(ph) = path_hash {
+            wm_store.by_path_hash.insert(
+                ph,
+                PathWatermark {
+                    doc_id: log.doc_id.clone(),
+                    max_seq: seq,
+                    head_hash: head_hash.to_string(),
+                    last_seen_ms: now_ms,
+                },
+            );
+        }
+        wm_store.save();
+
+        let mut trust_dirty = false;
+        for author in &log.author_dict {
+            if author.pubkey_hex.is_empty() {
+                continue;
+            }
+            for key in TrustStore::identity_keys(author) {
+                let list = trust_store.by_identity.entry(key).or_default();
+                if let Some(existing) = list
+                    .iter_mut()
+                    .find(|r| r.pubkey_hex.eq_ignore_ascii_case(&author.pubkey_hex))
+                {
+                    existing.last_seen_ms = now_ms;
+                } else {
+                    list.push(TrustRecord {
+                        pubkey_hex: author.pubkey_hex.clone(),
+                        fingerprint: author.fingerprint(),
+                        first_seen_ms: now_ms,
+                        last_seen_ms: now_ms,
+                        display_name: author.display_name.clone(),
+                        os_user: author.os_user.clone(),
+                        machine: author.machine.clone(),
+                    });
+                }
+                trust_dirty = true;
+            }
+        }
+        if trust_dirty {
+            trust_store.save();
+        }
+    }
+
+    verification
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

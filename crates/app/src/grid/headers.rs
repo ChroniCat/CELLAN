@@ -733,6 +733,7 @@ impl SheetApp {
             .merges
             .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.wb_epoch);
         let head_font = FontId::new(12.0, family_named("latin"));
+        let head_fonts_gen = system_fonts::generation();
         // 列标题
         // Excel：选区覆盖到的列在列头上整块加深（不是只有活动格那一列）。
         let mut pending_col_toggle: Vec<(u32, u32)> = Vec::new();
@@ -831,17 +832,22 @@ impl SheetApp {
                     } else {
                         frozen_colhead.clone()
                     };
-                    label_painter.text(
-                        egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
-                        Align2::CENTER_CENTER,
-                        col_label(c),
-                        head_font.clone(),
-                        if is_col_sel {
-                            selected_head_fg
-                        } else {
-                            head_fg
-                        },
+                    let fg = if is_col_sel { selected_head_fg } else { head_fg };
+                    let g = self.cf_inputs.header_galley(
+                        &painter,
+                        &head_font,
+                        head_fonts_gen,
+                        true,
+                        c,
+                        fg,
                     );
+                    let pos = Align2::CENTER_CENTER
+                        .anchor_size(
+                            egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
+                            g.size(),
+                        )
+                        .min;
+                    label_painter.galley(pos, g, fg);
                 }
                 col_outline_button(
                     ui,
@@ -917,17 +923,22 @@ impl SheetApp {
                         } else {
                             colhead.clone()
                         };
-                        label_painter.text(
-                            egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
-                            Align2::CENTER_CENTER,
-                            col_label(c),
-                            FontId::new(12.0, family_named("latin")),
-                            if is_col_sel {
-                                selected_head_fg
-                            } else {
-                                head_fg
-                            },
+                        let fg = if is_col_sel { selected_head_fg } else { head_fg };
+                        let g = self.cf_inputs.header_galley(
+                            &painter,
+                            &head_font,
+                            head_fonts_gen,
+                            true,
+                            c,
+                            fg,
                         );
+                        let pos = Align2::CENTER_CENTER
+                            .anchor_size(
+                                egui::pos2(x + w / 2.0, origin.y + (hh - col_depth * 11.0) / 2.0),
+                                g.size(),
+                            )
+                            .min;
+                        label_painter.galley(pos, g, fg);
                     }
                     col_outline_button(
                         ui,
@@ -987,13 +998,22 @@ impl SheetApp {
                 } else {
                     frozen_rowhead.clone()
                 };
-                label_painter.text(
-                    egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
-                    Align2::CENTER_CENTER,
-                    (r + 1).to_string(),
-                    FontId::new(12.0, family_named("latin")),
-                    row_num_fg(r, is_row_sel),
+                let fg = row_num_fg(r, is_row_sel);
+                let g = self.cf_inputs.header_galley(
+                    &painter,
+                    &head_font,
+                    head_fonts_gen,
+                    false,
+                    r,
+                    fg,
                 );
+                let pos = Align2::CENTER_CENTER
+                    .anchor_size(
+                        egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
+                        g.size(),
+                    )
+                    .min;
+                label_painter.galley(pos, g, fg);
             }
             if y >= origin.y + hh {
                 lines.horizontal(&mut grid_mesh, origin.x, origin.x + head_w, y, header_line);
@@ -1138,13 +1158,22 @@ impl SheetApp {
                         } else {
                             gutter.clone()
                         };
-                        label_painter.text(
-                            egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
-                            Align2::CENTER_CENTER,
-                            (r + 1).to_string(),
-                            FontId::new(12.0, family_named("latin")),
-                            row_num_fg(r, is_row_sel),
+                        let fg = row_num_fg(r, is_row_sel);
+                        let g = self.cf_inputs.header_galley(
+                            &painter,
+                            &head_font,
+                            head_fonts_gen,
+                            false,
+                            r,
+                            fg,
                         );
+                        let pos = Align2::CENTER_CENTER
+                            .anchor_size(
+                                egui::pos2(origin.x + (head_w - row_depth * 11.0) / 2.0, y + h / 2.0),
+                                g.size(),
+                            )
+                            .min;
+                        label_painter.galley(pos, g, fg);
                     }
                     // 分级显示：明细在下方时按钮画在组最后一行下面那行，在上方时画在上面那行（O(1) 哈希索引查询）
                     if has_row_outline

@@ -258,16 +258,61 @@ fn parse_cache_def(xml: &[u8], wb: &Workbook) -> Option<ParsedCache> {
     // historical selection of either representation if that serial was saved without a type.
     let date_styles = crate::pivot_field_filter::date::DateStyles::new(&wb.styles);
     if date_styles.has_dates() && let Some(source) = wb.sheets.iter().find(|s| s.name == source_sheet) {
+        let data_r1 = rect.0.saturating_add(1);
+        let data_r2 = rect.2;
+        let has_date_row_style = source
+            .row_styles
+            .iter()
+            .any(|(&r, &id)| r >= data_r1 && r <= data_r2 && date_styles.contains(id));
+        let mut col_date_runs: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        if !has_date_row_style {
+            source.styles.visit_column_style_runs(|c, r1, r2, id| {
+                if c >= rect.1
+                    && c <= rect.3
+                    && r2 >= data_r1
+                    && r1 <= data_r2
+                    && date_styles.contains(id)
+                {
+                    col_date_runs
+                        .entry(c)
+                        .or_default()
+                        .push((r1.max(data_r1), r2.min(data_r2)));
+                }
+            });
+        }
         for (i, (_, items, _)) in fields.iter_mut().enumerate() {
             if items.iter().any(|k| crate::pivot::member_date(k).is_some())
                 || !items.iter().any(|k| crate::pivot::member_number(k).is_some()) { continue; }
             let col = rect.1 + i as u32;
             if col > rect.3 { break; }
-            let dates: std::collections::HashSet<_> = source.iter_rect_views((rect.0.saturating_add(1), col, rect.2, col))
-                .filter_map(|(pos, cell)| match cell.value().as_ref() {
-                    crate::Value::Number(n) if date_styles.contains(source.style_of(pos.row, col)) => Some(n.to_bits()),
-                    _ => None,
-                }).collect();
+            let col_has_axis_date = source
+                .col_styles
+                .get(&col)
+                .is_some_and(|&id| date_styles.contains(id));
+            let dates: std::collections::HashSet<u64> = if has_date_row_style || col_has_axis_date {
+                source.iter_rect_views((data_r1, col, data_r2, col))
+                    .filter_map(|(pos, cell)| match cell.value().as_ref() {
+                        crate::Value::Number(n) if date_styles.contains(source.style_of(pos.row, col)) => Some(n.to_bits()),
+                        _ => None,
+                    }).collect()
+            } else if let Some(runs) = col_date_runs.get(&col) {
+                let mut set = std::collections::HashSet::new();
+                for &(r1, r2) in runs {
+                    for (pos, cell) in source.iter_rect_views((r1, col, r2, col)) {
+                        if let crate::Value::Number(n) = cell.value().as_ref()
+                            && date_styles.contains(source.style_of(pos.row, col))
+                        {
+                            set.insert(n.to_bits());
+                        }
+                    }
+                }
+                set
+            } else {
+                continue;
+            };
+            if dates.is_empty() {
+                continue;
+            }
             for key in items {
                 if let Some(n) = crate::pivot::member_number(key) && dates.contains(&n.to_bits()) {
                     *key = crate::pivot::legacy_number_key(n);

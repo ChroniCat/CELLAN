@@ -2689,7 +2689,7 @@ impl Deps {
 
     /// Certify a cached structural baseline when no formula needs updating.
     pub fn build_with_cached_baseline(wb: &crate::Workbook, trust_cached_values: bool) -> Self {
-        if trust_cached_values && wb.links.is_empty() {
+        if trust_cached_values {
             Self::build_for_cached_open(wb, Vec::new()).0
         } else {
             Self::build(wb)
@@ -2729,7 +2729,7 @@ impl Deps {
         mut dirty: Vec<CellKey>,
     ) -> OpenRecalc {
         if wb.calc_pending || wb.calc_manual
-            || self.has_uncertain_anchors() || !self.volatile_refs.is_empty()
+            || self.has_uncertain_anchors()
             || self.any_empty_cached_formula
         {
             return OpenRecalc::Full;
@@ -2755,9 +2755,10 @@ impl Deps {
         if dirty.is_empty() {
             return OpenRecalc::Reuse;
         }
-        // Iteration, displayed precision, data tables and imported array footprints need
-        // the whole-workbook evaluator to initialise their calculation context.
+        // Iteration, displayed precision, data tables, dynamic references on non-empty dirty
+        // seeds, and imported array footprints need the whole-workbook evaluator.
         if wb.calc_iterate || wb.precision_as_displayed
+            || !self.volatile_refs.is_empty()
             || wb.sheets.iter().any(|sh| !sh.arrays.is_empty() || !sh.spill_shapes.is_empty() || !sh.spilled.is_empty())
         {
             return OpenRecalc::Full;
@@ -3123,14 +3124,28 @@ impl Deps {
     }
 
     /// Supports incremental structural recalculation even when `wb.names`, `sheet.tables`,
-    /// or dynamic array spills exist: affected spill anchors are re-seeded and re-indexed
-    /// without forcing a full-sheet recalculation.
+    /// dynamic array spills, or legacy CSE arrays on unrelated sheets exist.
     pub fn supports_structural(&self, wb: &crate::Workbook) -> bool {
         self.computed_baseline
             && !self.has_uncertain_anchors()
             && !wb.precision_as_displayed
             && !wb.calc_iterate
-            && wb.sheets.iter().all(|s| s.arrays.is_empty())
+    }
+
+    fn touches_legacy_cse_arrays(
+        wb: &crate::Workbook,
+        sheet: usize,
+        affected: &FxHashSet<CellKey>,
+    ) -> bool {
+        if wb.sheets.iter().all(|s| s.arrays.is_empty()) {
+            return false;
+        }
+        if wb.sheets.get(sheet).is_some_and(|s| !s.arrays.is_empty()) {
+            return true;
+        }
+        affected
+            .iter()
+            .any(|&(si, _, _)| wb.sheets.get(si).is_some_and(|s| !s.arrays.is_empty()))
     }
 
     pub fn can_reuse_calculated_sheets(&self, wb: &crate::Workbook) -> bool {
@@ -3459,7 +3474,9 @@ impl Deps {
         op: &crate::structural::Structural,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<Self> {
-        if !self.supports_structural(wb) {
+        if !self.supports_structural(wb)
+            || wb.sheets.get(sheet).is_some_and(|s| !s.arrays.is_empty())
+        {
             return None;
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3475,6 +3492,9 @@ impl Deps {
         };
 
         let affected_old = self.collect_structural_affected_old(wb, sheet, op, None)?;
+        if Self::touches_legacy_cse_arrays(wb, sheet, &affected_old) {
+            return None;
+        }
 
         // Newly filled Table calculated-column formulas on `sheet` (InsertRows only).
         let mut table_new_keys: Vec<CellKey> = Vec::new();
@@ -4031,11 +4051,16 @@ impl Deps {
         op: &crate::structural::Structural,
         limit: usize,
     ) -> Option<Vec<CellKey>> {
-        if !self.supports_structural(wb) {
+        if !self.supports_structural(wb)
+            || wb.sheets.get(sheet).is_some_and(|s| !s.arrays.is_empty())
+        {
             return None;
         }
         let shift = op.reference_shift();
         let affected_old = self.collect_structural_affected_old(wb, sheet, op, Some(limit))?;
+        if Self::touches_legacy_cse_arrays(wb, sheet, &affected_old) {
+            return None;
+        }
         let mut slots = HashSet::with_capacity(affected_old.len().saturating_mul(2));
         for key in affected_old {
             let (si, row, col) = key;

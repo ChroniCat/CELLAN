@@ -111,7 +111,10 @@ pub fn label(link: &ExternalBook) -> String {
 
 // ---------------------------------------------------------------- 读
 
-fn read_zip_part(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Vec<u8>> {
+fn read_zip_part<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut entry = zip.by_name(name).ok()?;
     let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
@@ -200,10 +203,16 @@ pub fn read(path: &Path) -> Vec<ExternalBook> {
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file)) else {
         return Vec::new();
     };
-    let Some(bytes) = read_zip_part(&mut zip, "xl/workbook.xml") else {
+    read_from_zip(&mut zip)
+}
+
+pub(crate) fn read_from_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Vec<ExternalBook> {
+    let Some(bytes) = read_zip_part(zip, "xl/workbook.xml") else {
         return Vec::new();
     };
     let xml = String::from_utf8_lossy(&bytes);
@@ -211,7 +220,7 @@ pub fn read(path: &Path) -> Vec<ExternalBook> {
     if ids.is_empty() {
         return Vec::new();
     }
-    let rels = read_zip_part(&mut zip, "xl/_rels/workbook.xml.rels")
+    let rels = read_zip_part(zip, "xl/_rels/workbook.xml.rels")
         .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
 
@@ -219,10 +228,10 @@ pub fn read(path: &Path) -> Vec<ExternalBook> {
     for (i, rid) in ids.iter().enumerate() {
         let Some((target, _)) = rels.get(rid) else { continue };
         let part = join_part("xl", target);
-        let Some(pb) = read_zip_part(&mut zip, &part) else { continue };
+        let Some(pb) = read_zip_part(zip, &part) else { continue };
         let pxml = String::from_utf8_lossy(&pb);
         let parsed = parse_link_part(&pxml);
-        let prels = read_zip_part(&mut zip, &part_rels(&part))
+        let prels = read_zip_part(zip, &part_rels(&part))
             .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
             .unwrap_or_default();
         let target = parsed
@@ -1167,6 +1176,9 @@ pub fn link_differs_on_filter(
 
 /// 把刷新过的链接缓存写回 externalLink 部件（仅写入本工作簿实际引用的单元格，对标 Excel/WPS 杜绝体积暴涨）
 pub fn write_cache_for_wb(path: &Path, wb: &Workbook) -> Result<usize> {
+    if !wb.links.iter().any(|l| l.refreshed && !l.part.is_empty()) {
+        return Ok(0);
+    }
     let filters = build_book_filters(wb);
     write_cache_inner(path, &wb.links, Some(&filters))
 }
@@ -1186,7 +1198,7 @@ fn write_cache_inner(
         if !l.refreshed || l.part.is_empty() {
             continue;
         }
-        let Some(bytes) = crate::fixups::read_part(path, &l.part) else {
+        let Some(bytes) = crate::patch::stage_read_part(path, &l.part) else {
             continue;
         };
         let xml = String::from_utf8_lossy(&bytes).to_string();
@@ -1418,8 +1430,7 @@ fn xml_escape(s: &str) -> String {
 
 /// 按工作簿实际引用的范围补齐新建的 externalLink 部件。
 pub fn ensure_parts_for_wb(path: &Path, wb: &Workbook) -> Result<usize> {
-    let filters = build_book_filters(wb);
-    ensure_parts_inner(path, &wb.links, Some(&filters))
+    ensure_parts_inner(path, &wb.links, Some(wb))
 }
 
 /// 让包里的 externalLink 部件与 `wb.links` 对齐（用户手输新工作簿、或界面上加了链接）。
@@ -1433,19 +1444,20 @@ pub fn ensure_parts(path: &Path, links: &[ExternalBook]) -> Result<usize> {
 fn ensure_parts_inner(
     path: &Path,
     links: &[ExternalBook],
-    filters: Option<&[BookFilter]>,
+    wb_for_filters: Option<&Workbook>,
 ) -> Result<usize> {
-    let Some(wb_bytes) = crate::fixups::read_part(path, "xl/workbook.xml") else {
+    let Some(wb_bytes) = crate::patch::stage_read_part(path, "xl/workbook.xml") else {
         return Ok(0);
     };
     let wbxml = String::from_utf8_lossy(&wb_bytes).to_string();
     let mut ids = Vec::with_capacity(links.len());
-    let rels_bytes = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels").unwrap_or_default();
+    let rels_bytes = crate::patch::stage_read_part(path, "xl/_rels/workbook.xml.rels").unwrap_or_default();
     let mut rels = String::from_utf8_lossy(&rels_bytes).to_string();
     let mut rel_map = parse_rels(&rels);
-    let ct_bytes = crate::fixups::read_part(path, "[Content_Types].xml").unwrap_or_default();
+    let ct_bytes = crate::patch::stage_read_part(path, "[Content_Types].xml").unwrap_or_default();
     let mut ct = String::from_utf8_lossy(&ct_bytes).to_string();
     let mut changed_parts = 0usize;
+    let mut lazy_filters: Option<Vec<BookFilter>> = None;
 
     let previous = parse_external_ids(&wbxml);
     if links.is_empty() && previous.is_empty() && !rel_map.values().any(|(_, ty)| ty.ends_with("/externalLink")) {
@@ -1479,10 +1491,11 @@ fn ensure_parts_inner(
         let existing_part_bytes = if link.part.is_empty() {
             None
         } else {
-            crate::fixups::read_part(path, &part)
+            crate::patch::stage_read_part(path, &part)
         };
         if existing_part_bytes.is_none() {
-            let resolved = filters
+            let resolved = wb_for_filters
+                .map(|wb| lazy_filters.get_or_insert_with(|| build_book_filters(wb)))
                 .and_then(|fs| fs.get(i))
                 .map(|bf| bf.resolve(&link.sheets, &link.defined_names));
             crate::patch::append_entry(path, &part, link_xml(link, resolved.as_ref()).as_bytes())
@@ -1495,7 +1508,7 @@ fn ensure_parts_inner(
             // Preserve the rIds and unrelated relationships of imported links without parsing full sheetDataSet.
             let (book_rid, abs_rid) = parse_link_rids(&String::from_utf8_lossy(&bytes));
             let rel_path = part_rels(&part);
-            if let Some(original) = crate::fixups::read_part(path, &rel_path) {
+            if let Some(original) = crate::patch::stage_read_part(path, &rel_path) {
                 let xml = std::str::from_utf8(&original)?;
                 let doc = roxmltree::Document::parse(xml)?;
                 let mut result = xml.to_owned();
@@ -1858,31 +1871,33 @@ pub fn resolve_safe_local_path(link: &ExternalBook, base: &Path) -> Option<PathB
 
 /// 工作簿是否存在需要用户显式信任才允许访问磁盘/网络的外部链接（UNC / URL / 越界路径）
 pub fn has_untrusted_auto_links(wb: &Workbook) -> bool {
+    if wb.links.is_empty() {
+        return false;
+    }
     let base = wb
         .path
         .as_ref()
         .and_then(|p| p.parent())
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
-    let filters = build_book_filters(wb);
+    let mut suspect_indices = Vec::new();
     for (i, link) in wb.links.iter().enumerate() {
-        let Some(bf) = filters.get(i) else { continue };
-        if !bf.any_ref {
-            continue;
-        }
-        if is_network_or_remote_target(&link.target)
+        let untrusted = is_network_or_remote_target(&link.target)
             || link.abs.as_deref().is_some_and(is_network_or_remote_target)
-        {
-            return true;
-        }
-        if resolve_safe_local_path(link, &base).is_none()
-            && (has_external_path_syntax(&link.target)
-                || link.abs.as_deref().is_some_and(has_external_path_syntax))
-        {
-            return true;
+            || (resolve_safe_local_path(link, &base).is_none()
+                && (has_external_path_syntax(&link.target)
+                    || link.abs.as_deref().is_some_and(has_external_path_syntax)));
+        if untrusted {
+            suspect_indices.push(i);
         }
     }
-    false
+    if suspect_indices.is_empty() {
+        return false;
+    }
+    let filters = build_book_filters(wb);
+    suspect_indices
+        .into_iter()
+        .any(|i| filters.get(i).is_some_and(|bf| bf.any_ref))
 }
 
 /// 打开工作簿时的安全自动刷新：仅自动读取位于当前工作簿目录子树内的本地链接，

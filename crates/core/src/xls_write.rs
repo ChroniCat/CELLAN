@@ -314,6 +314,7 @@ fn encode_rk(n: f64) -> Option<u32> {
 #[derive(Default)]
 struct XlsSst<'a> {
     map: FxHashMap<&'a str, u32>,
+    ptr_map: FxHashMap<(usize, usize), u32>,
     entries: Vec<&'a str>,
     // Keep the common plain-string entry pointer-sized. Only rich entries
     // carry formatting and only their cells need a position-specific SST ID.
@@ -334,37 +335,29 @@ impl<'a> XlsSst<'a> {
     fn from_workbook(wb: &'a Workbook, tables: &mut Tables) -> Result<Self> {
         let mut rich_ids = FxHashMap::default();
         let mut source_ids = FxHashMap::default();
-        let mut counts: FxHashMap<&'a str, u32> = FxHashMap::default();
+        let mut ptr_counts: FxHashMap<(usize, usize), (&'a str, u32)> = FxHashMap::default();
+        let mut ptr_order: Vec<(usize, usize)> = Vec::new();
         let mut sst = Self::default();
-        // 单遍扫描所有非公式文本单元格：首次超 255 字符或第 2 次出现立即晋升入 SST
+        // 单遍扫描所有非公式文本单元格：O(1) 跳过 ColSlab::Numbers；纯文本先按 Arc<str> 指针聚合避免重复字符串哈希
         for (si, sh) in wb.sheets.iter().enumerate() {
-            let mut rich_count = 0;
-            for (pos, cell) in sh.iter_views() {
-                let (cell_text, formula_cache) = match cell {
-                    crate::store::CellView::Value(Value::Text(t)) => (t, false),
-                    crate::store::CellView::Cell(c) => match &c.value {
-                        Value::Text(t) => (t, c.formula.is_some()),
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
+            let mut rich_count = 0usize;
+            let has_rich_map = !sh.rich.is_empty();
+            let mut process_text = |row: u32, col: u32, cell_text: &'a crate::model::CellText, formula_cache: bool| -> Result<()> {
                 let s: &'a str = cell_text.as_ref();
                 // Both SST text and the STRING following a FORMULA have the
                 // same 32,767 UTF-16 unit limit. Check before writing either.
                 if s.len() > 32_767 && s.encode_utf16().nth(32_767).is_some() {
                     bail!("{}!{} 的文本超过 .xls 的 32767 个 UTF-16 码元上限",
-                        sh.name, crate::model::cell_name(pos.row, pos.col));
+                        sh.name, crate::model::cell_name(row, col));
                 }
                 if formula_cache {
-                    continue;
+                    return Ok(());
                 }
-                let runs = if sh.rich.is_empty() { None } else { sh.rich.get(&(pos.row, pos.col)).map(Vec::as_slice) };
+                let runs = if has_rich_map { sh.rich.get(&(row, col)).map(Vec::as_slice) } else { None };
                 rich_count += usize::from(runs.is_some());
                 let source = cell_text.biff_text();
                 if runs.is_some() || source.is_some() {
                     let unchanged = source.filter(|f| runs.unwrap_or_default() == f.projection);
-                    // An unchanged imported SST entry can be used by thousands of cells.
-                    // Both allocations live in the borrowed workbook for the whole scan.
                     let source_key = unchanged.map(|f| (std::ptr::from_ref(f), std::ptr::from_ref(s)));
                     let existing = source_key.and_then(|key| source_ids.get(&key).copied());
                     let id = if let Some(id) = existing {
@@ -376,7 +369,7 @@ impl<'a> XlsSst<'a> {
                             None => tables.rich_formats(s, runs.unwrap_or_default(), normal, &[])
                                 .map(StringFormat::from_runs),
                         }.with_context(|| format!("{}!{} 的富文本无法写入 .xls",
-                            sh.name, crate::model::cell_name(pos.row, pos.col)))?;
+                            sh.name, crate::model::cell_name(row, col)))?;
                         if formatting.runs.is_empty() && formatting.phonetics.is_none() {
                             None
                         } else {
@@ -391,30 +384,80 @@ impl<'a> XlsSst<'a> {
                         }
                     };
                     if let Some(id) = id {
-                        sst.rich_cells.insert((si, pos.row, pos.col), id);
+                        sst.rich_cells.insert((si, row, col), id);
                         sst.total_refs = sst.total_refs.checked_add(1).context("共享字符串引用过多")?;
-                        continue;
+                        return Ok(());
                     }
                 }
-                let cnt = counts.entry(s).or_insert(0);
-                *cnt = cnt.checked_add(1).context("共享字符串引用过多")?;
-                if *cnt == 1 {
-                    // UTF-16 码元数恒 <= UTF-8 字节数，仅字节数 > 255 时才需精确计数
-                    if s.len() > 255 && Self::char_len(s) > 255 {
-                        let idx = sst.entries.len() as u32;
-                        sst.map.insert(s, idx);
-                        sst.entries.push(s);
+                let pkey = (s.as_ptr() as usize, s.len());
+                match ptr_counts.entry(pkey) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        e.get_mut().1 = e.get().1.checked_add(1).context("共享字符串引用过多")?;
                     }
-                } else if *cnt == 2 && !sst.map.contains_key(s) {
-                    let idx = sst.entries.len() as u32;
-                    sst.map.insert(s, idx);
-                    sst.entries.push(s);
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((s, 1));
+                        ptr_order.push(pkey);
+                    }
+                }
+                Ok(())
+            };
+
+            for (pi, page) in sh.cells().iter_pages() {
+                let base = pi * crate::store::PAGE_ROWS;
+                for (col, slab) in page.cols.iter_entries() {
+                    match slab.as_ref() {
+                        crate::store::ColSlab::Numbers(_) => continue,
+                        crate::store::ColSlab::Values(vs) => {
+                            for (r_off, val) in vs.iter().enumerate() {
+                                if let Value::Text(t) = val {
+                                    process_text(base + r_off as u32, col, t, false)?;
+                                }
+                            }
+                        }
+                        crate::store::ColSlab::Mixed(cs) => {
+                            for (r_off, cell) in cs.iter().enumerate() {
+                                if let Value::Text(t) = &cell.value {
+                                    process_text(base + r_off as u32, col, t, cell.formula.is_some())?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             anyhow::ensure!(rich_count == sh.rich.len(), "{} 的富文本只支持现有的纯文本单元格", sh.name);
         }
-        for &plain in sst.map.keys() {
-            sst.total_refs = sst.total_refs.checked_add(counts[plain]).context("共享字符串引用过多")?;
+
+        // Collapse distinct Arc<str> pointers by string equality (preserving first-seen order).
+        let mut counts: FxHashMap<&'a str, u32> = FxHashMap::default();
+        counts.reserve(ptr_order.len());
+        let mut str_order: Vec<&'a str> = Vec::with_capacity(ptr_order.len());
+        for &pkey in &ptr_order {
+            let (s, c) = ptr_counts[&pkey];
+            match counts.entry(s) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    *e.get_mut() = e.get().checked_add(c).context("共享字符串引用过多")?;
+                }
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(c);
+                    str_order.push(s);
+                }
+            }
+        }
+        for s in str_order {
+            let cnt = counts[s];
+            if cnt >= 2 || (s.len() > 255 && Self::char_len(s) > 255) {
+                let idx = sst.entries.len() as u32;
+                sst.map.insert(s, idx);
+                sst.entries.push(s);
+                sst.total_refs = sst.total_refs.checked_add(cnt).context("共享字符串引用过多")?;
+            }
+        }
+        sst.ptr_map.reserve(ptr_order.len());
+        for &pkey in &ptr_order {
+            let (s, _) = ptr_counts[&pkey];
+            if let Some(&idx) = sst.map.get(s) {
+                sst.ptr_map.insert(pkey, idx);
+            }
         }
         Ok(sst)
     }
@@ -423,6 +466,10 @@ impl<'a> XlsSst<'a> {
     fn get(&self, sheet: usize, row: u32, col: u32, s: &str) -> Option<u32> {
         if !self.rich_cells.is_empty() && let Some(&index) = self.rich_cells.get(&(sheet, row, col)) {
             return Some(index);
+        }
+        let pkey = (s.as_ptr() as usize, s.len());
+        if let Some(&idx) = self.ptr_map.get(&pkey) {
+            return Some(idx);
         }
         self.map.get(s).copied()
     }
@@ -909,6 +956,41 @@ fn sheet_stream(
     note_drawings: &notes::NoteDrawings,
     calc_manual: bool,
 ) -> Result<Vec<u8>> {
+    let mut cell_xf = |sid: u16| {
+        let index = usize::from(sid);
+        if index >= styles_cache.len() {
+            styles_cache.resize(index + 1, u16::MAX);
+        }
+        if styles_cache[index] == u16::MAX {
+            styles_cache[index] = tables.xf(style_table.get(sid));
+        }
+        styles_cache[index]
+    };
+    sheet_stream_with_xf(
+        sheet,
+        sheet_index,
+        all_sheets,
+        Some((externs, names)),
+        books,
+        &mut cell_xf,
+        sst,
+        note_drawings,
+        calc_manual,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sheet_stream_with_xf(
+    sheet: &Sheet,
+    sheet_index: usize,
+    all_sheets: &[String],
+    mut formula_env: Option<(&mut crate::xls_formula::Externs, &mut crate::xls_formula::NameSpace)>,
+    books: &[crate::xls_formula::BookSheets],
+    cell_xf: &mut dyn FnMut(u16) -> u16,
+    sst: &XlsSst<'_>,
+    note_drawings: &notes::NoteDrawings,
+    calc_manual: bool,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256 + sheet.len().saturating_mul(14));
     {
         let s = begin_rec(&mut out, BOF);
@@ -932,16 +1014,6 @@ fn sheet_stream(
         rmax = rmax.max(row);
         cmax = cmax.max(col);
     }
-    let mut cell_xf = |sid: u16| {
-        let index = usize::from(sid);
-        if index >= styles_cache.len() {
-            styles_cache.resize(index + 1, u16::MAX);
-        }
-        if styles_cache[index] == u16::MAX {
-            styles_cache[index] = tables.xf(style_table.get(sid));
-        }
-        styles_cache[index]
-    };
     {
         let s = begin_rec(&mut out, DIMENSIONS);
         push_u32(&mut out, 0);
@@ -964,7 +1036,7 @@ fn sheet_stream(
         // 像素 → 字符数（内部 px 含 5px 内边距：BIFF 只存字符数）
         let chars = ((w - 5.0) / 8.0).max(0.0);
         push_u16(&mut out, (chars * 256.0).round().min(65535.0) as u16);
-        push_u16(&mut out, sheet.col_styles.get(&c).copied().map(&mut cell_xf).unwrap_or(0x0F));
+        push_u16(&mut out, sheet.col_styles.get(&c).copied().map(&mut *cell_xf).unwrap_or(0x0F));
         push_u16(&mut out, u16::from(sheet.hidden_cols.contains(&c)));
         push_u16(&mut out, 0);
         end_rec(&mut out, s);
@@ -986,7 +1058,7 @@ fn sheet_stream(
         let hidden = sheet.hidden_rows_user.contains(&r) || sheet.hidden_rows.contains(&r);
         let style = sheet.row_styles.get(&r).copied();
         push_u16(&mut out, 0x0140 | (u16::from(hidden) << 5) | (u16::from(style.is_some()) << 7));
-        push_u16(&mut out, style.map(&mut cell_xf).unwrap_or(0x0F));
+        push_u16(&mut out, style.map(&mut *cell_xf).unwrap_or(0x0F));
         end_rec(&mut out, s);
     }
 
@@ -999,6 +1071,7 @@ fn sheet_stream(
     let mut mulrk_row = 0u32;
     let mut mulrk_start_col = 0u32;
     let mut mulrk_next_col = 0u32;
+    let has_axis_styles = !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty();
 
     let flush_mulrk = |out: &mut Vec<u8>,
                        run: &mut Vec<(u16, u32)>,
@@ -1033,7 +1106,11 @@ fn sheet_stream(
     for (cref, cell, explicit_sid) in sheet.iter_with_styles() {
         let r = cref.row;
         let c = cref.col;
-        let sid = explicit_sid.unwrap_or_else(|| sheet.style_of(r, c));
+        let sid = match explicit_sid {
+            Some(s) => s,
+            None if !has_axis_styles => 0,
+            None => sheet.style_of(r, c),
+        };
         let xf = cell_xf(sid);
         let Some(cell) = cell else {
             flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
@@ -1061,6 +1138,9 @@ fn sheet_stream(
                     )
                 });
             if !cache_hit {
+                let (externs, names) = formula_env
+                    .as_mut()
+                    .context("并行工作表写入意外遇到公式")?;
                 let node = crate::formula::parse(text.trim_start_matches('='))
                     .map_err(|e| anyhow::anyhow!(
                         "{}!{} 的公式 {text} 解析失败（{e:?}），无法写入 .xls",
@@ -1070,8 +1150,8 @@ fn sheet_stream(
                 let mut comp = crate::xls_formula::Compiler {
                     sheets: all_sheets,
                     cur_sheet: sheet_index,
-                    externs,
-                    names,
+                    externs: *externs,
+                    names: *names,
                     books,
                     extra: std::mem::take(&mut extra_buf),
                 };
@@ -1230,8 +1310,11 @@ fn sheet_stream(
         if let Some(data)=crate::xls_hyperlink::encode(r,c,link){rec(&mut out,0x01b8,&data);}
     }
     if !sheet.dv.is_empty() {
+        let (externs, names) = formula_env
+            .as_mut()
+            .context("并行工作表写入意外遇到数据验证")?;
         let mut compiler = crate::xls_formula::Compiler {
-            sheets: all_sheets, cur_sheet: sheet_index, externs, names, books, extra: Vec::new(),
+            sheets: all_sheets, cur_sheet: sheet_index, externs: *externs, names: *names, books, extra: Vec::new(),
         };
         crate::xls_validation::write(&sheet.dv, &mut compiler, |id, body| rec(&mut out, id, body))?;
     }
@@ -1485,29 +1568,156 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
 
     let note_drawings = notes::NoteDrawings::new(wb)?;
     let sst = XlsSst::from_workbook(wb, &mut tables)?;
-    for (i, s) in wb.sheets.iter().enumerate() {
-        let stream = sheet_stream(
-            s,
-            i,
-            &sheet_names,
-            &mut externs,
-            &mut names,
-            &books,
-            &wb.styles,
-            &mut tables,
-            &mut cache,
-            &sst,
-            &note_drawings,
-            wb.calc_manual,
-        )
-        .with_context(|| {
-            format!(
-                "兼容提示：.xls 不能完整保存该公式/引用组合（工作表 {}）；\
-                 原文件和单元格里的公式、缓存值都保留，请另存为 .xlsx 或修改公式后重试",
-                s.name
+    let parallel_indices: Vec<usize> = wb
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.has_formulas() && s.dv.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let parallel_cells: usize = parallel_indices.iter().map(|&i| wb.sheets[i].len()).sum();
+    if parallel_indices.len() >= 2 && parallel_cells >= 16_384 {
+        // Pre-populate exact XF mappings only for style IDs actually used by parallel sheets.
+        let mut ensure_sid = |sid: u16| {
+            let idx = usize::from(sid);
+            if idx >= cache.len() {
+                cache.resize(idx + 1, u16::MAX);
+            }
+            if cache[idx] == u16::MAX {
+                cache[idx] = tables.xf(wb.styles.get(sid));
+            }
+        };
+        ensure_sid(0);
+        for &si in &parallel_indices {
+            let sh = &wb.sheets[si];
+            for &sid in sh.col_styles.values() {
+                ensure_sid(sid);
+            }
+            for &sid in sh.row_styles.values() {
+                ensure_sid(sid);
+            }
+            sh.styles.visit_column_style_runs(|_, _, _, sid| ensure_sid(sid));
+        }
+
+        let mut results: Vec<Option<Vec<u8>>> = (0..wb.sheets.len()).map(|_| None).collect();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(12)
+            .min(parallel_indices.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let par_out: Vec<std::sync::Mutex<Option<Result<Vec<u8>>>>> = (0..parallel_indices.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let cache_ro = &cache;
+        let parallel_indices_ref = &parallel_indices;
+        let sheet_names_ref = &sheet_names;
+        let books_ref = &books;
+        let sst_ref = &sst;
+        let note_drawings_ref = &note_drawings;
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_idx = &next_idx;
+                let par_out = &par_out;
+                s.spawn(move || loop {
+                    let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= parallel_indices_ref.len() {
+                        break;
+                    }
+                    let si = parallel_indices_ref[pos];
+                    let sh = &wb.sheets[si];
+                    let mut ro_xf = |sid: u16| -> u16 {
+                        cache_ro
+                            .get(usize::from(sid))
+                            .copied()
+                            .filter(|&v| v != u16::MAX)
+                            .unwrap_or(0x0F)
+                    };
+                    let res = sheet_stream_with_xf(
+                        sh,
+                        si,
+                        sheet_names_ref,
+                        None,
+                        books_ref,
+                        &mut ro_xf,
+                        sst_ref,
+                        note_drawings_ref,
+                        wb.calc_manual,
+                    );
+                    *par_out[pos].lock().unwrap() = Some(res);
+                });
+            }
+        });
+        for (pos, &si) in parallel_indices.iter().enumerate() {
+            let s = &wb.sheets[si];
+            let stream = par_out[pos]
+                .lock()
+                .unwrap()
+                .take()
+                .expect("parallel sheet stream missing")
+                .with_context(|| {
+                    format!(
+                        "兼容提示：.xls 不能完整保存该公式/引用组合（工作表 {}）；\
+                         原文件和单元格里的公式、缓存值都保留，请另存为 .xlsx 或修改公式后重试",
+                        s.name
+                    )
+                })?;
+            results[si] = Some(stream);
+        }
+        // Run any remaining sheets (with formulas or DV) sequentially on main thread.
+        for (i, s) in wb.sheets.iter().enumerate() {
+            if results[i].is_some() {
+                continue;
+            }
+            let stream = sheet_stream(
+                s,
+                i,
+                &sheet_names,
+                &mut externs,
+                &mut names,
+                &books,
+                &wb.styles,
+                &mut tables,
+                &mut cache,
+                &sst,
+                &note_drawings,
+                wb.calc_manual,
             )
-        })?;
-        sheets.push(stream);
+            .with_context(|| {
+                format!(
+                    "兼容提示：.xls 不能完整保存该公式/引用组合（工作表 {}）；\
+                     原文件和单元格里的公式、缓存值都保留，请另存为 .xlsx 或修改公式后重试",
+                    s.name
+                )
+            })?;
+            results[i] = Some(stream);
+        }
+        sheets = results.into_iter().flatten().collect();
+    } else {
+        for (i, s) in wb.sheets.iter().enumerate() {
+            let stream = sheet_stream(
+                s,
+                i,
+                &sheet_names,
+                &mut externs,
+                &mut names,
+                &books,
+                &wb.styles,
+                &mut tables,
+                &mut cache,
+                &sst,
+                &note_drawings,
+                wb.calc_manual,
+            )
+            .with_context(|| {
+                format!(
+                    "兼容提示：.xls 不能完整保存该公式/引用组合（工作表 {}）；\
+                     原文件和单元格里的公式、缓存值都保留，请另存为 .xlsx 或修改公式后重试",
+                    s.name
+                )
+            })?;
+            sheets.push(stream);
+        }
     }
 
     // 全局流：前缀、标准字体/XF 块都来自内嵌的合法骨架（Excel 生成），
@@ -1629,8 +1839,10 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     }
 
     // 定义名称 + _xlfn 名（索引必须与 ptgName 一致：先用户名称，再未来函数）
+    // MS-XLS Lbl.itab: 0 = 全局，1..=N = 1-based 工作表索引；wb.names 的 scope 为 0-based。
     for (name, scope, rgce) in names.user.iter() {
-        let body = crate::xls_formula::name_record(name, *scope, rgce, false);
+        let itab = scope.map(|s| s + 1);
+        let body = crate::xls_formula::name_record(name, itab, rgce, false);
         rec(&mut g, NAME, &body);
     }
     for f in names.future.iter() {
