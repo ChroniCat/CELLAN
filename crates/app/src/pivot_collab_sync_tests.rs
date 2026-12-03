@@ -1,0 +1,975 @@
+//! Comprehensive multi-peer, offline (`room_lost`), promotion, delegated-save,
+//! and legacy-host compatibility tests for full pivot table collaboration sync.
+
+use super::*;
+use sheetcore::model::{Cell, Value};
+use sheetcore::pivot::Agg;
+use sheetcore::pivot_engine::{next_pivot_id, PivotRowKind, PivotSlicerSpec};
+use sheetcore::pivot_multi::{AxisField, FilterField, ShowAs, ValueField};
+use sheetcore::pivot_sync::pivots_digest;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
+
+fn cell_text(s: &str) -> Cell {
+    Cell {
+        value: Value::Text(s.into()),
+        formula: None,
+    }
+}
+
+fn cell_num(n: f64) -> Cell {
+    Cell {
+        value: Value::Number(n),
+        formula: None,
+    }
+}
+
+fn make_sales_workbook() -> Workbook {
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    sh.name = "Data".into();
+    sh.set(0, 0, cell_text("Region"));
+    sh.set(0, 1, cell_text("Product"));
+    sh.set(0, 2, cell_text("Amount"));
+    sh.set(1, 0, cell_text("North"));
+    sh.set(1, 1, cell_text("Widget"));
+    sh.set(1, 2, cell_num(100.0));
+    sh.set(2, 0, cell_text("South"));
+    sh.set(2, 1, cell_text("Gadget"));
+    sh.set(2, 2, cell_num(250.0));
+    sh.set(3, 0, cell_text("North"));
+    sh.set(3, 1, cell_text("Gadget"));
+    sh.set(3, 2, cell_num(150.0));
+    wb.dirty = false;
+    wb
+}
+
+fn make_app_with_wb(wb: Workbook) -> SheetApp {
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.show_start = false;
+    app.has_open_workbook = true;
+    app.wb = wb;
+    app.sheet_idx = 0;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app
+}
+
+fn poll_all(apps: &mut [&mut SheetApp], mut cond: impl FnMut(&mut [&mut SheetApp]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        for app in apps.iter_mut() {
+            app.poll_net();
+        }
+        if cond(apps) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for peer convergence; statuses: {:?}",
+            apps.iter().map(|a| a.status.as_str()).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn start_room_host(wb: Workbook, site: u32, name: &str, pw: &str) -> (SheetApp, String) {
+    let mut host = make_app_with_wb(wb);
+    host.my_name = name.into();
+    host.room_password = pw.into();
+    let title = host.wb.title();
+    let mut peer = Peer::new(site);
+    peer.seed_workbook(&host.wb);
+    let session_id = crate::session_lock::new_session_id();
+    let started_ms = crate::session_lock::now_ms();
+    let net = net::host_auto_initialized(
+        site,
+        name.into(),
+        title,
+        pw.into(),
+        session_id,
+        started_ms,
+        |n| {
+            n.seed_snapshot(
+                &peer,
+                &host.wb,
+                sheetcore::sync::Cursor {
+                    sheet: 0,
+                    site,
+                    name: name.into(),
+                    color: (site % 7) as u8,
+                    row: 0,
+                    col: 0,
+                    end_row: Some(0),
+                    end_col: Some(0),
+                },
+            );
+        },
+    )
+    .expect("start test host");
+    let addr = format!("127.0.0.1:{}", net.port);
+    host.peer = Some(peer);
+    host.peers_list = vec![(site, name.into(), (site % 7) as u8)];
+    host.shift_intro.synced_pivots_digest = Some(pivots_digest(&host.wb));
+    host.shift_intro.last_known_pivots_digest = Some(pivots_digest(&host.wb));
+    host.undo.set_site(site);
+    host.net = Some(net);
+    host.poll_net(); // enables cell_shift_authority (`has_app = true`)
+    (host, addr)
+}
+
+fn join_room_guest(
+    wb: Workbook,
+    site: u32,
+    name: &str,
+    addr: &str,
+    pw: &str,
+    doc_title: &str,
+) -> SheetApp {
+    let mut guest = make_app_with_wb(wb);
+    guest.my_name = name.into();
+    guest.join_addr = addr.into();
+    guest.room_password = pw.into();
+    let net = net::join(site, name.into(), doc_title.into(), addr, pw.into())
+        .expect("join test room");
+    net.enable_fast_snapshot_handoff_with_styles(&guest.wb.styles);
+    guest.peer = Some(Peer::new(site));
+    guest.peers_list = vec![(site, name.into(), (site % 7) as u8)];
+    guest.undo.set_site(site);
+    guest.net = Some(net);
+    guest
+}
+
+fn sheet_names(app: &SheetApp) -> Vec<String> {
+    app.wb.sheets.iter().map(|s| s.name.clone()).collect()
+}
+
+fn create_pivot_via_wizard(
+    app: &mut SheetApp,
+    dest_new_sheet: bool,
+    dest_cell: &str,
+) -> u64 {
+    app.sheet_idx = 0;
+    app.sel = (0, 0);
+    app.sel_end = (3, 2);
+    app.open_pivot_create_wizard(None);
+    let mut wiz = app
+        .pivot_ui
+        .create_wizard
+        .take()
+        .expect("wizard should open");
+    wiz.source_text = "Data!A1:C4".into();
+    wiz.dest_new_sheet = dest_new_sheet;
+    if !dest_new_sheet {
+        wiz.dest_cell_text = dest_cell.into();
+    }
+    let before_ids: Vec<u64> = app.wb.pivots.iter().map(|p| p.id).collect();
+    app.try_create_pivot_from_plan(&wiz, None)
+        .expect("pivot creation must succeed");
+    let pid = app
+        .wb
+        .pivots
+        .iter()
+        .find(|p| !before_ids.contains(&p.id))
+        .expect("new pivot created")
+        .id;
+    // Populate rows=[Region], values=[Sum(Amount)], filters=[Product] and commit via `commit_computed_pivot`.
+    let idx = app.wb.pivots.iter().position(|p| p.id == pid).unwrap();
+    app.wb.pivots[idx].spec.rows = vec![AxisField::plain(0)];
+    app.wb.pivots[idx].spec.values = vec![ValueField {
+        col: 2,
+        agg: Agg::Sum,
+        label: None,
+        show_as: ShowAs::Normal,
+        base: None,
+    }];
+    app.wb.pivots[idx].spec.filters = vec![FilterField {
+        col: 1,
+        keep: Vec::new(),
+    }];
+    app.wb.pivots[idx].options.calc_fields = vec![("DoubleAmt".into(), "Amount * 2".into())];
+    app.wb.pivots[idx].ensure_ext_synced();
+    assert!(app.recompute_pivot_by_id_checked(pid, "配置透视表字段", true));
+    pid
+}
+
+fn assert_peers_converged(a: &SheetApp, b: &SheetApp, ctx_msg: &str) {
+    assert_eq!(
+        sheet_names(a),
+        sheet_names(b),
+        "{ctx_msg}: sheet names mismatch"
+    );
+    assert_eq!(
+        pivots_digest(&a.wb),
+        pivots_digest(&b.wb),
+        "{ctx_msg}: pivots_digest mismatch"
+    );
+    assert_eq!(
+        a.wb.pivots.len(),
+        b.wb.pivots.len(),
+        "{ctx_msg}: pivot count mismatch"
+    );
+    assert_eq!(
+        a.wb.pivots_removed_parts, b.wb.pivots_removed_parts,
+        "{ctx_msg}: pivots_removed_parts mismatch"
+    );
+    for (pa, pb) in a.wb.pivots.iter().zip(&b.wb.pivots) {
+        assert_eq!(pa.name, pb.name, "{ctx_msg}: pivot name");
+        assert_eq!(pa.target_sheet, pb.target_sheet, "{ctx_msg}: target_sheet");
+        assert_eq!(pa.anchor, pb.anchor, "{ctx_msg}: anchor");
+        assert_eq!(pa.rect, pb.rect, "{ctx_msg}: rect");
+        assert_eq!(pa.spec, pb.spec, "{ctx_msg}: spec");
+        // Verify rendered cell values across the entire pivot output rectangle match bit-for-bit.
+        let sha = &a.wb.sheets[pa.target_sheet];
+        let shb = &b.wb.sheets[pb.target_sheet];
+        for r in pa.rect.0..=pa.rect.2 {
+            for c in pa.rect.1..=pa.rect.3 {
+                assert_eq!(
+                    sha.value(r, c),
+                    shb.value(r, c),
+                    "{ctx_msg}: rendered cell ({},{},{}) mismatch",
+                    pa.target_sheet,
+                    r,
+                    c
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pivot_collab_solo_auto_host_late_join_blank_and_disk_backed_guests() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-solo-late-join");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // Seed disk-backed workbook with a local chart on `Data` to test `preserve_local_extras`.
+    let path = env.path("sales.xlsx");
+    let mut base_wb = make_sales_workbook();
+    base_wb.sheets[0].charts.push(sheetcore::charts::Chart {
+        title: "LocalChart".into(),
+        ..Default::default()
+    });
+    sheetcore::xlsx::save_atomic(&path, &base_wb).unwrap();
+
+    let host_wb = sheetcore::xlsx::load(&path).unwrap();
+    let (mut host, addr) = start_room_host(host_wb, 1, "Host", "pw");
+
+    // Solo host creates pivot on existing sheet AND on a new sheet, plus deletes an imported pivot
+    // to verify `pivots_removed_parts` syncs to late joiners!
+    let _pid_same = create_pivot_via_wizard(&mut host, false, "E1");
+    let _pid_new = create_pivot_via_wizard(&mut host, true, "");
+    let pid_imported = create_pivot_via_wizard(&mut host, false, "J1");
+    let imp_idx = host
+        .wb
+        .pivots
+        .iter()
+        .position(|p| p.id == pid_imported)
+        .unwrap();
+    host.wb.pivots[imp_idx].imported_part = Some("xl/pivotTables/pivotTable99.xml".into());
+    host.delete_pivot_by_id(pid_imported);
+    assert_eq!(host.wb.sheets.len(), 2);
+    assert_eq!(host.wb.pivots.len(), 2);
+    assert!(host
+        .wb
+        .pivots_removed_parts
+        .contains(&"xl/pivotTables/pivotTable99.xml".to_string()));
+
+    // 1) Late-joining BLANK guest (`wb.path == None`).
+    let mut blank_guest = join_room_guest(
+        Workbook::new_blank(),
+        2,
+        "BlankGuest",
+        &addr,
+        "pw",
+        "sales.xlsx",
+    );
+    poll_all(&mut [&mut host, &mut blank_guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot
+    });
+    assert_peers_converged(&host, &blank_guest, "solo host vs blank late joiner");
+    assert_eq!(blank_guest.wb.sheets[0].value(10, 0), Value::Empty);
+
+    // 2) Late-joining DISK-BACKED guest (`wb.path == Some(path)`, starts with 1 sheet + LocalChart).
+    let disk_wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(disk_wb.sheets.len(), 1);
+    assert_eq!(disk_wb.sheets[0].charts.len(), 1);
+    let mut disk_guest = join_room_guest(disk_wb, 3, "DiskGuest", &addr, "pw", "sales.xlsx");
+    poll_all(&mut [&mut host, &mut disk_guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot
+    });
+    assert_peers_converged(&host, &disk_guest, "solo host vs disk-backed late joiner");
+    assert_eq!(
+        disk_guest.wb.sheets[0].charts.len(),
+        1,
+        "disk-backed guest must preserve local chart extras on original sheet"
+    );
+    assert_eq!(disk_guest.wb.sheets[0].charts[0].title, "LocalChart");
+    assert!(
+        disk_guest.host_receipt_covers_workbook(),
+        "disk-backed late joiner with synced pivots must allow delegated save"
+    );
+
+    blank_guest.leave_session();
+    disk_guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_multi_user_three_peers_full_matrix_and_undo_redo() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-3peer-matrix");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let mut guest_a = join_room_guest(Workbook::new_blank(), 2, "GuestA", &addr, "pw", "未命名");
+    let mut guest_b = join_room_guest(Workbook::new_blank(), 3, "GuestB", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].joined_doc
+            && !apps[1].in_snapshot
+            && apps[2].joined_doc
+            && !apps[2].in_snapshot
+    });
+
+    // 1) Host creates Pivot 1 on existing sheet (`Data!E1`).
+    let pid_host = create_pivot_via_wizard(&mut host, false, "E1");
+    let target_digest = pivots_digest(&host.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        pivots_digest(&apps[1].wb) == target_digest
+            && pivots_digest(&apps[2].wb) == target_digest
+    });
+    assert_peers_converged(&host, &guest_a, "after host same-sheet create");
+    assert_peers_converged(&host, &guest_b, "after host same-sheet create (B)");
+
+    // 2) Guest A creates Pivot 2 on a NEW SHEET, then immediately runs rapid sequential ops (no self-fence!).
+    let pid_guest_new = create_pivot_via_wizard(&mut guest_a, true, "");
+    // Immediately attach a slicer and refresh on Guest A before waiting for acks.
+    let sid = next_pivot_id();
+    let idx_new = guest_a
+        .wb
+        .pivots
+        .iter()
+        .position(|p| p.id == pid_guest_new)
+        .unwrap();
+    guest_a.wb.pivots[idx_new].options.slicers.push(
+        PivotSlicerSpec {
+            id: sid,
+            col: 0,
+            title: "Region".into(),
+            ..Default::default()
+        },
+    );
+    assert!(guest_a.recompute_pivot_by_id_checked(pid_guest_new, "添加切片器并刷新", true));
+    let expected_digest = pivots_digest(&guest_a.wb);
+    let expected_sheets = sheet_names(&guest_a);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && sheet_names(apps[0]) == expected_sheets
+            && sheet_names(apps[2]) == expected_sheets
+            && pivots_digest(&apps[0].wb) == expected_digest
+            && pivots_digest(&apps[2].wb) == expected_digest
+    });
+    assert_peers_converged(&host, &guest_a, "after guest new-sheet + rapid slicer");
+    assert_peers_converged(&host, &guest_b, "after guest new-sheet + rapid slicer (B)");
+
+    // 3) Guest B drills down on Pivot 1 -> inserts a detail sheet synced to all 3 peers!
+    let (drill_sheet, drill_r, drill_c) = {
+        let p = guest_b
+            .wb
+            .pivots
+            .iter()
+            .find(|p| p.id == pid_host)
+            .unwrap();
+        let rel_r = p
+            .last_meta
+            .row_kinds
+            .iter()
+            .position(|k| *k == PivotRowKind::Detail)
+            .unwrap();
+        (
+            p.target_sheet,
+            p.anchor.0 + rel_r as u32,
+            p.anchor.1 + p.last_meta.row_label_cols,
+        )
+    };
+    guest_b.sheet_idx = drill_sheet;
+    guest_b.sel = (drill_r, drill_c);
+    guest_b.sel_end = (drill_r, drill_c);
+    let sheets_before_dd = guest_b.wb.sheets.len();
+    assert!(guest_b.try_drill_down_pivot_at(drill_r, drill_c));
+    assert_eq!(guest_b.wb.sheets.len(), sheets_before_dd + 1);
+    let dd_sheets = sheet_names(&guest_b);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[2].shift_intro.pending_pivot_sync.is_empty()
+            && sheet_names(apps[0]) == dd_sheets
+            && sheet_names(apps[1]) == dd_sheets
+    });
+    assert_peers_converged(&host, &guest_a, "after guest B drill-down");
+    assert_peers_converged(&host, &guest_b, "after guest B drill-down (B)");
+
+    // 4) Guest A lists calculated-field formulas (new sheet) -> all 3 peers converge!
+    let idx_p1 = guest_a
+        .wb
+        .pivots
+        .iter()
+        .position(|p| p.id == pid_host)
+        .unwrap();
+    guest_a.sheet_idx = guest_a.wb.pivots[idx_p1].target_sheet;
+    guest_a.sel = guest_a.wb.pivots[idx_p1].anchor;
+    guest_a.sel_end = guest_a.sel;
+    guest_a.pivot_ui.active_pivot_id = Some(pid_host);
+    let sheets_before_lf = guest_a.wb.sheets.len();
+    guest_a.pivot_list_formulas();
+    assert_eq!(guest_a.wb.sheets.len(), sheets_before_lf + 1);
+    let lf_sheets = sheet_names(&guest_a);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && sheet_names(apps[0]) == lf_sheets
+            && sheet_names(apps[2]) == lf_sheets
+    });
+    assert_peers_converged(&host, &guest_b, "after guest A list formulas");
+
+    // 5) Host shows report filter pages (multiple new sheets) -> all 3 peers converge!
+    let sheets_before_fp = host.wb.sheets.len();
+    let pages = host.show_pivot_filter_pages(pid_host, 1).unwrap();
+    assert!(pages >= 2);
+    assert_eq!(host.wb.sheets.len(), sheets_before_fp + pages);
+    let fp_sheets = sheet_names(&host);
+    let fp_digest = pivots_digest(&host.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        sheet_names(apps[1]) == fp_sheets
+            && sheet_names(apps[2]) == fp_sheets
+            && pivots_digest(&apps[1].wb) == fp_digest
+            && pivots_digest(&apps[2].wb) == fp_digest
+    });
+    assert_peers_converged(&host, &guest_a, "after host filter pages");
+
+    // 6) Guest A moves Pivot 1 on existing sheet (`J1`), clears filters, deletes Pivot 2 -> Undo -> Redo!
+    let idx_p1 = guest_a
+        .wb
+        .pivots
+        .iter()
+        .position(|p| p.id == pid_host)
+        .unwrap();
+    guest_a.sheet_idx = guest_a.wb.pivots[idx_p1].target_sheet;
+    guest_a.sel = guest_a.wb.pivots[idx_p1].anchor;
+    guest_a.sel_end = guest_a.sel;
+    guest_a.run_pivot_command("PivotMove");
+    let mut move_wiz = guest_a.pivot_ui.create_wizard.take().unwrap();
+    move_wiz.dest_new_sheet = false;
+    move_wiz.dest_cell_text = "J1".into();
+    guest_a.try_create_pivot_from_plan(&move_wiz, None).unwrap();
+    let mv_digest = pivots_digest(&guest_a.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && pivots_digest(&apps[0].wb) == mv_digest
+            && pivots_digest(&apps[2].wb) == mv_digest
+    });
+    assert_peers_converged(&host, &guest_b, "after guest A move pivot");
+
+    // Delete Pivot 2 on Guest A.
+    guest_a.delete_pivot_by_id(pid_guest_new);
+    let del_digest = pivots_digest(&guest_a.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && pivots_digest(&apps[0].wb) == del_digest
+            && pivots_digest(&apps[2].wb) == del_digest
+    });
+    assert!(!host.wb.pivots.iter().any(|p| p.id == pid_guest_new));
+    assert_peers_converged(&host, &guest_b, "after guest A delete pivot");
+
+    // Undo Delete Pivot 2 on Guest A -> Pivot 2 returns on ALL 3 peers!
+    assert!(guest_a.apply_undo(false), "pivot delete undo must succeed");
+    let undo_digest = pivots_digest(&guest_a.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && pivots_digest(&apps[0].wb) == undo_digest
+            && pivots_digest(&apps[2].wb) == undo_digest
+    });
+    assert!(host.wb.pivots.iter().any(|p| p.id == pid_guest_new));
+    assert_peers_converged(&host, &guest_b, "after guest A undo delete pivot");
+
+    // Redo Delete Pivot 2 on Guest A -> Pivot 2 removed again on ALL 3 peers!
+    assert!(guest_a.apply_undo(true), "pivot delete redo must succeed");
+    let redo_digest = pivots_digest(&guest_a.wb);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && pivots_digest(&apps[0].wb) == redo_digest
+            && pivots_digest(&apps[2].wb) == redo_digest
+    });
+    assert!(!host.wb.pivots.iter().any(|p| p.id == pid_guest_new));
+    assert_peers_converged(&host, &guest_b, "after guest A redo delete pivot");
+
+    // Host Undo of Filter Pages (removes multiple newly inserted sheets!) -> ALL 3 peers converge!
+    let sheets_before_host_undo = host.wb.sheets.len();
+    assert!(
+        host.apply_undo(false),
+        "host undo of filter pages must succeed"
+    );
+    assert_eq!(host.wb.sheets.len(), sheets_before_host_undo - pages);
+    let host_undo_sheets = sheet_names(&host);
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        sheet_names(apps[1]) == host_undo_sheets && sheet_names(apps[2]) == host_undo_sheets
+    });
+    assert_peers_converged(&host, &guest_a, "after host undo filter pages");
+    assert_peers_converged(&host, &guest_b, "after host undo filter pages (B)");
+
+    guest_a.leave_session();
+    guest_b.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_auto_refresh_host_broadcasts_with_zero_ping_pong() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-auto-refresh-no-pingpong");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let pid = create_pivot_via_wizard(&mut host, false, "E1");
+    let idx = host.wb.pivots.iter().position(|p| p.id == pid).unwrap();
+    host.wb.pivots[idx].options.auto_refresh = true;
+    assert!(host.recompute_pivot_by_id_checked(pid, "启用自动刷新", true));
+
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot
+    });
+    assert_peers_converged(&host, &guest, "initial auto-refresh join");
+
+    // Edit source data cell Data!C2 (100 -> 500) on Guest and broadcast to Host.
+    guest.wb.sheet_mut(0).set(1, 2, cell_num(500.0));
+    guest.broadcast_cells(&[(0, 1, 2)]);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[0].wb.sheet(0).value(1, 2) == Value::Number(500.0)
+    });
+
+    // Connected `pivot_sync` guest MUST defer automatic refresh to Host.
+    let guest_gen_before = guest.doc_gen;
+    guest.tick_pivot_auto_refresh();
+    assert_eq!(
+        guest.doc_gen, guest_gen_before,
+        "connected pivot_sync guest must defer auto-refresh to host"
+    );
+
+    // Host runs `tick_pivot_auto_refresh()` -> computes updated North=650 / GrandTotal=900 and broadcasts!
+    host.tick_pivot_auto_refresh();
+    let expected_digest = pivots_digest(&host.wb);
+    // Find grand total values on host: Sum(Amount) = 900 at col rect.3 - 1, DoubleAmt = 1800 at col rect.3.
+    let host_rect = host.wb.pivots[0].rect;
+    assert_eq!(
+        host.wb.sheet(0).value(host_rect.2, host_rect.3 - 1),
+        Value::Number(900.0)
+    );
+    assert_eq!(
+        host.wb.sheet(0).value(host_rect.2, host_rect.3),
+        Value::Number(1800.0)
+    );
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        pivots_digest(&apps[1].wb) == expected_digest
+            && apps[1].wb.sheet(0).value(host_rect.2, host_rect.3 - 1) == Value::Number(900.0)
+            && apps[1].wb.sheet(0).value(host_rect.2, host_rect.3) == Value::Number(1800.0)
+    });
+    assert_peers_converged(&host, &guest, "after host auto-refresh broadcast");
+
+    // Subsequent 10 ticks on BOTH peers must produce ZERO additional refreshes / ping-pong!
+    let host_gen_stable = host.doc_gen;
+    let guest_gen_stable = guest.doc_gen;
+    for _ in 0..10 {
+        host.tick_pivot_auto_refresh();
+        guest.tick_pivot_auto_refresh();
+        host.poll_net();
+        guest.poll_net();
+    }
+    assert_eq!(host.doc_gen, host_gen_stable, "host must not ping-pong");
+    assert_eq!(guest.doc_gen, guest_gen_stable, "guest must not ping-pong");
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_guest_delegated_save_covers_existing_and_new_sheet_pivots() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-delegated-save");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("shared_pivot.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap());
+    host.my_name = "Host".into();
+    host.start_host();
+    let info = session_lock::read(&path).expect("host lock card");
+
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap());
+    guest.my_name = "Guest".into();
+    guest.join_lock(&info);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot
+    });
+
+    // Guest creates Pivot 1 on existing sheet and Pivot 2 on a NEW SHEET.
+    let _p1 = create_pivot_via_wizard(&mut guest, false, "E1");
+    let _p2 = create_pivot_via_wizard(&mut guest, true, "");
+    let expected_digest = pivots_digest(&guest.wb);
+    let expected_sheets = sheet_names(&guest);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && sheet_names(apps[0]) == expected_sheets
+            && pivots_digest(&apps[0].wb) == expected_digest
+    });
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "guest with confirmed existing-sheet & new-sheet pivots must pass host_receipt_covers_workbook()"
+    );
+
+    // Delegated save from Guest -> Host writes `.xlsx` -> Guest receives `Saved` and clears `dirty`!
+    guest.save(false);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        // Pump host background save completion if spawned.
+        apps[0].poll_save();
+        !apps[1].wb.dirty && !apps[0].wb.dirty
+    });
+
+    let reloaded = sheetcore::xlsx::load(&path).expect("reload saved xlsx");
+    assert_eq!(reloaded.sheets.len(), 2);
+    assert_eq!(reloaded.pivots.len(), 2);
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_concurrent_guest_conflict_linearizes_and_converges() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-concurrent-conflict");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let mut guest_a = join_room_guest(Workbook::new_blank(), 2, "GuestA", &addr, "pw", "未命名");
+    let mut guest_b = join_room_guest(Workbook::new_blank(), 3, "GuestB", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[1].joined_doc
+            && !apps[1].in_snapshot
+            && apps[2].joined_doc
+            && !apps[2].in_snapshot
+    });
+
+    // Both Guest A and Guest B concurrently create pivots against the same empty-pivot base digest
+    // BEFORE Host polls either request.
+    let _pa = create_pivot_via_wizard(&mut guest_a, false, "E1");
+    let _pb = create_pivot_via_wizard(&mut guest_b, false, "J1");
+
+    // Resume polling on all 3 peers: Host commits one and rejects the stale competitor;
+    // the rejected guest resyncs automatically and ALL 3 peers converge with 1 intact pivot!
+    poll_all(&mut [&mut host, &mut guest_a, &mut guest_b], |apps| {
+        apps[0].wb.pivots.len() == 1
+            && !apps[1].in_snapshot
+            && !apps[2].in_snapshot
+            && apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && apps[2].shift_intro.pending_pivot_sync.is_empty()
+            && pivots_digest(&apps[1].wb) == pivots_digest(&apps[0].wb)
+            && pivots_digest(&apps[2].wb) == pivots_digest(&apps[0].wb)
+    });
+    assert_peers_converged(&host, &guest_a, "post-conflict convergence A");
+    assert_peers_converged(&host, &guest_b, "post-conflict convergence B");
+
+    guest_a.leave_session();
+    guest_b.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_offline_room_lost_guest_reconnect_and_outbox_replay_converges() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-offline-reconnect");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot
+    });
+
+    // Simulate network drop -> guest enters `room_lost = true`.
+    guest
+        .net
+        .as_ref()
+        .unwrap()
+        .inject_event_for_test(net::NetEvent::Disconnected("网络闪断".into()));
+    guest.poll_net();
+    assert!(guest.room_lost);
+
+    // While offline (`room_lost`), Guest creates Pivot 1 on existing sheet AND Pivot 2 on a NEW SHEET,
+    // and runs local auto-refresh without restriction!
+    let pid1 = create_pivot_via_wizard(&mut guest, false, "E1");
+    let pid2 = create_pivot_via_wizard(&mut guest, true, "");
+    let idx1 = guest.wb.pivots.iter().position(|p| p.id == pid1).unwrap();
+    guest.wb.pivots[idx1].options.auto_refresh = true;
+    guest.wb.sheet_mut(0).set(1, 2, cell_num(400.0));
+    guest.tick_pivot_auto_refresh();
+    let expected_rect = guest.wb.pivots[idx1].rect;
+    assert_eq!(
+        guest.wb.sheet(0).value(expected_rect.2, expected_rect.3 - 1),
+        Value::Number(800.0),
+        "offline room_lost guest must run auto-refresh locally"
+    );
+    assert_eq!(
+        guest.wb.sheet(0).value(expected_rect.2, expected_rect.3),
+        Value::Number(1600.0),
+        "offline room_lost guest calc field must update locally"
+    );
+    assert!(
+        guest.has_doc_rejoin_pivot_outbox(),
+        "offline pivot edits must queue into rejoin_pivot_outbox"
+    );
+    assert_eq!(guest.wb.sheets.len(), 2);
+    assert_eq!(guest.wb.pivots.len(), 2);
+
+    // Reconnect Guest to the SAME Host via a fresh client join (simulating recovery after outage).
+    if let Some(old) = guest.net.take() {
+        old.shutdown();
+    }
+    guest.stash_own_ops_for_rejoin();
+    guest.room_lost = false;
+    guest.joined_doc = false;
+    guest.in_snapshot = false;
+    let reconnected =
+        net::join(20, "Guest".into(), "未命名".into(), &addr, "pw".into()).expect("reconnect");
+    reconnected.enable_fast_snapshot_handoff_with_styles(&guest.wb.styles);
+    guest.peer = Some(Peer::new(20));
+    guest.net = Some(reconnected);
+
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].joined_doc
+            && !apps[1].in_snapshot
+            && apps[1].rejoin_pivot_outbox.is_empty()
+            && apps[1].shift_intro.replay_pivot_queue.is_empty()
+            && apps[1].shift_intro.pending_pivot_sync.is_empty()
+            && apps[0].wb.pivots.len() == 2
+            && apps[0].wb.sheets.len() == 2
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert!(host.wb.pivots.iter().any(|p| p.id == pid1));
+    assert!(host.wb.pivots.iter().any(|p| p.id == pid2));
+    assert_peers_converged(&host, &guest, "post-offline-reconnect convergence");
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn pivot_collab_offline_guest_promotes_to_host_and_late_joiner_receives_pivots() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-offline-promote");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let (mut orig_host, addr) = start_room_host(make_sales_workbook(), 1, "OrigHost", "pw");
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut orig_host, &mut guest], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot
+    });
+
+    // Original host leaves; guest becomes `room_lost`.
+    orig_host.leave_session();
+    guest
+        .net
+        .as_ref()
+        .unwrap()
+        .inject_event_for_test(net::NetEvent::Disconnected("宿主已断开".into()));
+    guest.poll_net();
+    assert!(guest.room_lost);
+
+    // Offline guest creates Pivot 1 (existing sheet) + Pivot 2 (new sheet).
+    let _p1 = create_pivot_via_wizard(&mut guest, false, "E1");
+    let _p2 = create_pivot_via_wizard(&mut guest, true, "");
+    assert_eq!(guest.wb.sheets.len(), 2);
+    assert_eq!(guest.wb.pivots.len(), 2);
+
+    // Guest promotes to Host!
+    guest.promote_to_host();
+    assert!(
+        guest.net.as_ref().is_some_and(|n| n.hosting),
+        "guest promotion must succeed: {}",
+        guest.status
+    );
+    let new_addr = format!("127.0.0.1:{}", guest.net.as_ref().unwrap().port);
+
+    // Late joiner joins promoted host and receives ALL offline-created pivots & new sheet!
+    let mut late = join_room_guest(
+        Workbook::new_blank(),
+        3,
+        "LateJoiner",
+        &new_addr,
+        "pw",
+        "未命名",
+    );
+    poll_all(&mut [&mut guest, &mut late], |apps| {
+        apps[1].joined_doc && !apps[1].in_snapshot
+    });
+    assert_peers_converged(&guest, &late, "promoted host vs late joiner");
+
+    late.leave_session();
+    guest.leave_session();
+}
+
+#[test]
+fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygiene() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-legacy-host");
+
+    // Spin up a real encrypted mock legacy host advertising `pivot_sync: false`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<sheetcore::sync::Msg>();
+    let server = std::thread::spawn(move || {
+        use sheetcore::sync::Msg;
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let salt_bytes = [7u8; 16];
+        let room_salt_bytes = [9u8; 16];
+        let nonce = 42u64;
+        let challenge = serde_json::to_string(&Msg::ChallengeSalt {
+            nonce,
+            salt: sheetcore::wire::b64_encode(&salt_bytes),
+            room_salt: sheetcore::wire::b64_encode(&room_salt_bytes),
+        })
+        .unwrap();
+        let _ = writeln!(stream, "{challenge}");
+        let _ = stream.flush();
+
+        let room = sheetcore::wire::RoomKey::derive("pw", &room_salt_bytes);
+        let mut sess = sheetcore::wire::Session::host_side(&room, &salt_bytes);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let plain = sess.open(line.trim()).expect("open Hello");
+        let hello: Msg = serde_json::from_str(&plain).expect("parse Hello");
+        assert!(
+            matches!(hello, Msg::Hello { pivot_sync: true, .. }),
+            "client must advertise pivot_sync: true in Hello"
+        );
+        let send = |s: &mut std::net::TcpStream, se: &mut sheetcore::wire::Session, m: &Msg| {
+            let f = se.seal(&serde_json::to_string(m).unwrap());
+            let _ = writeln!(s, "{f}");
+            let _ = s.flush();
+        };
+        send(
+            &mut stream,
+            &mut sess,
+            &Msg::Welcome {
+                site: 2,
+                doc: "未命名".into(),
+                peers: vec![(1, "LegacyHost".into(), 1)],
+                delta_sync: false,
+                clock: 1,
+                batch_ops: true,
+                cell_shifts: true,
+                room_tx: true,
+                full_tx_overlay: true,
+                conditional_paste: true,
+                reorder_tx: true,
+                table_image_sync: true,
+                pivot_sync: false, // Legacy host without PivotSync!
+                sort_permutation: true,
+                structural_ack: true,
+                thread_changes: true,
+                palette_styles: true,
+                room_id: "legacy-room".into(),
+                watermark: 1,
+                structure_revision: 0,
+                binary_v3: false,
+                compact_v3: false,
+                acked_op_ts: 0,
+            },
+        );
+        send(&mut stream, &mut sess, &Msg::Snapshot { ops: Vec::new() });
+
+        // Drain incoming degraded frames from guest until socket closes.
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Some(p) = sess.open(line.trim())
+                        && let Ok(m) = serde_json::from_str::<Msg>(&p)
+                    {
+                        let _ = seen_tx.send(m);
+                    }
+                }
+            }
+        }
+    });
+
+    let addr = format!("127.0.0.1:{port}");
+    let mut guest = join_room_guest(make_sales_workbook(), 2, "Guest", &addr, "pw", "未命名");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !guest.joined_doc || guest.in_snapshot {
+        guest.poll_net();
+        assert!(Instant::now() < deadline, "legacy handshake timeout");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !guest.net.as_ref().unwrap().supports_pivot_sync(),
+        "guest must detect legacy host (!pivot_sync)"
+    );
+
+    // Re-seed local source data (blank snapshot cleared cells on join).
+    guest.wb = make_sales_workbook();
+
+    // ZERO blocking on legacy host: same-sheet pivot, new-sheet pivot, local auto-refresh, undo/redo!
+    let pid_same = create_pivot_via_wizard(&mut guest, false, "E1");
+    let idx = guest.wb.pivots.iter().position(|p| p.id == pid_same).unwrap();
+    guest.wb.pivots[idx].options.auto_refresh = true;
+    guest.wb.sheet_mut(0).set(1, 2, cell_num(300.0));
+    guest.tick_pivot_auto_refresh();
+    let r = guest.wb.pivots[idx].rect;
+    assert_eq!(
+        guest.wb.sheet(0).value(r.2, r.3 - 1),
+        Value::Number(700.0),
+        "legacy host guest must still run auto-refresh locally"
+    );
+    assert_eq!(
+        guest.wb.sheet(0).value(r.2, r.3),
+        Value::Number(1400.0),
+        "legacy host guest calc field must update locally"
+    );
+    let _pid_new = create_pivot_via_wizard(&mut guest, true, "");
+    assert_eq!(guest.wb.sheets.len(), 2);
+    assert!(guest.apply_undo(false), "undo must work on legacy host");
+    assert!(guest.apply_undo(true), "redo must work on legacy host");
+
+    // Verify legacy host received standard rendered cell Ops/StyleOps (and ZERO PivotSyncRequest frames!).
+    let mut saw_cell_or_style = false;
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_deadline {
+        match seen_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(sheetcore::sync::Msg::PivotSyncRequest { .. }) => {
+                panic!("guest must never send PivotSyncRequest to a legacy !pivot_sync host");
+            }
+            Ok(
+                sheetcore::sync::Msg::Op(_)
+                | sheetcore::sync::Msg::Ops { .. }
+                | sheetcore::sync::Msg::StyleOp { .. }
+                | sheetcore::sync::Msg::StylePaletteOp { .. },
+            ) => {
+                saw_cell_or_style = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(
+        saw_cell_or_style,
+        "legacy host must receive gracefully degraded cell/style updates for same-sheet pivot"
+    );
+
+    // Multi-tab hygiene: park tab, switch to new tab, switch back, verify pivot sync state preserved.
+    let expected_digest = pivots_digest(&guest.wb);
+    guest.shift_intro.synced_pivots_digest = Some(expected_digest);
+    guest.open_in_new_tab(std::path::PathBuf::new());
+    assert!(
+        guest.shift_intro.synced_pivots_digest.is_none(),
+        "new tab must not inherit previous tab's synced_pivots_digest"
+    );
+    guest.switch_tab(0);
+    assert_eq!(
+        guest.shift_intro.synced_pivots_digest,
+        Some(expected_digest),
+        "switching back must restore tab's synced_pivots_digest"
+    );
+
+    guest.leave_session();
+    let _ = server.join();
+}

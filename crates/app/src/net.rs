@@ -15,7 +15,7 @@ use std::time::Duration;
 
 #[path = "net_cell_shift.rs"]
 mod cell_shift;
-pub(crate) use cell_shift::{cell_shift_ops,paste_cell_ops};
+pub(crate) use cell_shift::{cell_shift_ops, paste_cell_ops, pivot_sync_ops};
 use cell_shift::{
     CellShiftHost, RoomTxPending, ShiftPending, finish_shift_snapshot, reject_pending_room_tx,
     reject_pending_shift, structural_anchor,
@@ -100,6 +100,23 @@ pub enum NetEvent {
     CellShiftCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<CellShiftPatch>, first_ts: u64, seq: u64, snapshot: bool },
     CheckRoomTx { site: u32, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, reply: Sender<Result<Arc<RoomTxPatch>, String>> },
     RoomTxCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, seq: u64, first_ts:u64, snapshot: bool },
+    CheckPivotSync {
+        site: u32,
+        id: u64,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        reply: Sender<Result<Arc<sheetcore::pivot_sync::PivotSyncPatch>, String>>,
+    },
+    PivotSyncCommitted {
+        site: u32,
+        id: u64,
+        first_ts: u64,
+        seq: u64,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+    },
+    PivotSyncRejected {
+        id: u64,
+        reason: String,
+    },
     CaptureCellShiftOverlay(Sender<CellShiftOverlay>),
     CellShiftOverlay { overlay: Arc<CellShiftOverlay>, seq: u64 },
     StructureRevision(usize),
@@ -621,6 +638,7 @@ struct RoomRoster {
     conditional_paste_members: HashMap<u32, u64>,
     reorder_tx_members: HashMap<u32, u64>,
     table_image_sync_members: HashMap<u32, u64>,
+    pivot_sync_members: HashMap<u32, u64>,
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -666,6 +684,7 @@ impl RoomRoster {
             conditional_paste_members: HashMap::new(),
             reorder_tx_members: HashMap::new(),
             table_image_sync_members: HashMap::new(),
+            pivot_sync_members: HashMap::new(),
         }
     }
 
@@ -794,10 +813,27 @@ impl RoomRoster {
                 self.conditional_paste_members.remove(&site);
                 self.reorder_tx_members.remove(&site);
                 self.table_image_sync_members.remove(&site);
+                self.pivot_sync_members.remove(&site);
             }
             self.names.remove(&site);
         }
         Some(self.peers.values().map(|(_, ptx, _)| ptx.clone()).collect())
+    }
+
+    fn split_pivot_sync_senders(&self, exclude: Option<u32>) -> (Vec<LiveSender>, Vec<LiveSender>) {
+        let mut pivot = Vec::new();
+        let mut legacy = Vec::new();
+        for (&site, &(conn_id, ref ptx, _)) in &self.peers {
+            if Some(site) == exclude {
+                continue;
+            }
+            if self.pivot_sync_members.get(&site) == Some(&conn_id) {
+                pivot.push(ptx.clone());
+            } else {
+                legacy.push(ptx.clone());
+            }
+        }
+        (pivot, legacy)
     }
 
     fn other_senders(&self, exclude: Option<u32>) -> Vec<LiveSender> {
@@ -1833,6 +1869,125 @@ impl HostWatermark {
         self.style_log.clear();
         seq
     }
+
+    fn remap_sheets_insert(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.cached_axis = None;
+        remap_seq_map_sheets_insert(&mut self.op_seqs, at, count);
+        remap_seq_map_sheets_insert(&mut self.style_seqs, at, count);
+        for axis_table in [&mut self.axis_rows, &mut self.axis_cols] {
+            if !axis_table.is_empty() {
+                let mut next = HashMap::with_capacity(axis_table.len());
+                for (si, m) in Arc::make_mut(axis_table).drain() {
+                    let ns = if si >= at { si + count } else { si };
+                    next.insert(ns, m);
+                }
+                *Arc::make_mut(axis_table) = next;
+            }
+        }
+        if !self.merges.is_empty() {
+            for (_, msh, ..) in Arc::make_mut(&mut self.merges).iter_mut() {
+                if *msh >= at {
+                    *msh += count;
+                }
+            }
+        }
+        if !self.sheet_meta.is_empty() {
+            for (_, msh, _) in Arc::make_mut(&mut self.sheet_meta).iter_mut() {
+                if *msh >= at {
+                    *msh += count;
+                }
+            }
+        }
+        Arc::make_mut(&mut self.checkpoints).clear();
+        self.op_log.clear();
+        self.style_log.clear();
+    }
+
+    fn remap_sheets_remove(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let end = at.saturating_add(count);
+        self.cached_axis = None;
+        remap_seq_map_sheets_remove(&mut self.op_seqs, at, count);
+        remap_seq_map_sheets_remove(&mut self.style_seqs, at, count);
+        for axis_table in [&mut self.axis_rows, &mut self.axis_cols] {
+            if !axis_table.is_empty() {
+                let mut next = HashMap::with_capacity(axis_table.len());
+                for (si, m) in Arc::make_mut(axis_table).drain() {
+                    if si < at {
+                        next.insert(si, m);
+                    } else if si >= end {
+                        next.insert(si - count, m);
+                    }
+                }
+                *Arc::make_mut(axis_table) = next;
+            }
+        }
+        if !self.merges.is_empty() {
+            Arc::make_mut(&mut self.merges).retain_mut(|(_, msh, ..)| {
+                if *msh >= at && *msh < end {
+                    false
+                } else {
+                    if *msh >= end {
+                        *msh -= count;
+                    }
+                    true
+                }
+            });
+        }
+        if !self.sheet_meta.is_empty() {
+            Arc::make_mut(&mut self.sheet_meta).retain_mut(|(_, msh, _)| {
+                if *msh >= at && *msh < end {
+                    false
+                } else {
+                    if *msh >= end {
+                        *msh -= count;
+                    }
+                    true
+                }
+            });
+        }
+        Arc::make_mut(&mut self.checkpoints).clear();
+        self.op_log.clear();
+        self.style_log.clear();
+    }
+}
+
+fn remap_seq_map_sheets_insert(map: &mut SeqMap, at: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let source = map.clone();
+    let mut moved = Vec::new();
+    for (&key, &seq) in source.range((at, 0, 0)..) {
+        map.remove_cow(&key);
+        moved.push(((key.0 + count, key.1, key.2), seq));
+    }
+    for (k, seq) in moved {
+        map.insert_cow(k, seq);
+    }
+}
+
+fn remap_seq_map_sheets_remove(map: &mut SeqMap, at: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let end = at.saturating_add(count);
+    let source = map.clone();
+    let mut moved = Vec::new();
+    for (&key, &seq) in source.range((at, 0, 0)..) {
+        map.remove_cow(&key);
+        if key.0 >= end {
+            moved.push(((key.0 - count, key.1, key.2), seq));
+        }
+    }
+    for (k, seq) in moved {
+        map.insert_cow(k, seq);
+    }
 }
 
 #[cfg(test)]
@@ -2168,6 +2323,7 @@ pub struct Net {
     conditional_paste_cap: Arc<AtomicBool>,
     reorder_tx_cap: Arc<AtomicBool>,
     table_image_sync_cap: Arc<AtomicBool>,
+    pivot_sync_cap: Arc<AtomicBool>,
     shift_host: Option<Arc<CellShiftHost>>,
     shift_pending: ShiftPending,
     room_tx_pending: RoomTxPending,
@@ -3312,6 +3468,282 @@ fn permute_state(
     }
 }
 
+fn remap_grid_sheets_insert<T: Clone>(
+    grid: &SharedGrid<T>,
+    at: usize,
+    count: usize,
+    mut relocate: impl FnMut(&mut Arc<T>, usize),
+) {
+    if count == 0 {
+        return;
+    }
+    let mut guard = grid.lock().unwrap_or_else(|e| e.into_inner());
+    let source = guard.clone();
+    let mut moved = Vec::new();
+    let target = Arc::make_mut(&mut guard);
+    for (&key, val) in source.range((at, 0, 0)..) {
+        target.remove_cow(&key);
+        let ns = key.0 + count;
+        let mut next = val.clone();
+        relocate(&mut next, ns);
+        moved.push(((ns, key.1, key.2), next));
+    }
+    for (k, val) in moved {
+        target.insert_cow(k, val);
+    }
+}
+
+fn remap_grid_sheets_remove<T: Clone>(
+    grid: &SharedGrid<T>,
+    at: usize,
+    count: usize,
+    mut relocate: impl FnMut(&mut Arc<T>, usize),
+) {
+    if count == 0 {
+        return;
+    }
+    let end = at.saturating_add(count);
+    let mut guard = grid.lock().unwrap_or_else(|e| e.into_inner());
+    let source = guard.clone();
+    let mut moved = Vec::new();
+    let target = Arc::make_mut(&mut guard);
+    for (&key, val) in source.range((at, 0, 0)..) {
+        target.remove_cow(&key);
+        if key.0 >= end {
+            let ns = key.0 - count;
+            let mut next = val.clone();
+            relocate(&mut next, ns);
+            moved.push(((ns, key.1, key.2), next));
+        }
+    }
+    for (k, val) in moved {
+        target.insert_cow(k, val);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_host_sheets_insert(
+    baseline: &SharedBaseline,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    state: &SharedGrid<Op>,
+    delta_ops: &SharedGrid<Op>,
+    base_hash: &Arc<Mutex<String>>,
+    styles: &SharedStyles,
+    delta_styles: &SharedStyles,
+    locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
+    cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
+    threads: &HostThreads,
+    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
+    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
+    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    sheet_names: &Arc<Mutex<Vec<String>>>,
+    at: usize,
+    name: &str,
+) {
+    base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    {
+        let mut names = sheet_names.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = at.min(names.len());
+        names.insert(pos, name.to_string());
+    }
+    {
+        let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(base_arc) = base_guard.as_mut() {
+            Arc::make_mut(base_arc).insert_sheets(at, 1);
+        }
+    }
+    {
+        let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *fk);
+        *fk = old
+            .into_iter()
+            .map(|(s, r, c)| (if s >= at { s + 1 } else { s }, r, c))
+            .collect();
+    }
+    for cells in [state, delta_ops] {
+        remap_grid_sheets_insert(cells, at, 1, |value, ns| {
+            Arc::make_mut(value).sheet = ns;
+        });
+    }
+    for st in [styles, delta_styles] {
+        remap_grid_sheets_insert(st, at, 1, |_, _| {});
+    }
+    locks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shift_sheets_insert(at, 1);
+    {
+        let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        for cur in cm.values_mut() {
+            if cur.sheet >= at {
+                cur.sheet += 1;
+            }
+        }
+    }
+    {
+        let mut tm = threads.lock().unwrap_or_else(|e| e.into_inner());
+        if !tm.is_empty() {
+            let old = std::mem::take(&mut *tm);
+            *tm = old
+                .into_iter()
+                .map(|((s, r, c), v)| ((if s >= at { s + 1 } else { s }, r, c), v))
+                .collect();
+        }
+    }
+    {
+        let mut m = merges.lock().unwrap_or_else(|e| e.into_inner());
+        for (msh, ..) in m.iter_mut() {
+            if *msh >= at {
+                *msh += 1;
+            }
+        }
+    }
+    {
+        let mut log = meta_log.lock().unwrap_or_else(|e| e.into_inner());
+        for (msh, _) in log.iter_mut() {
+            if *msh >= at {
+                *msh += 1;
+            }
+        }
+    }
+    {
+        let mut hist = structs.lock().unwrap_or_else(|e| e.into_inner());
+        for (s, _) in hist.iter_mut() {
+            if *s != usize::MAX && *s >= at {
+                *s += 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_host_sheets_remove(
+    baseline: &SharedBaseline,
+    formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
+    state: &SharedGrid<Op>,
+    delta_ops: &SharedGrid<Op>,
+    base_hash: &Arc<Mutex<String>>,
+    styles: &SharedStyles,
+    delta_styles: &SharedStyles,
+    locks: &Arc<Mutex<sheetcore::sync::LockTable>>,
+    cursors: &Arc<Mutex<HashMap<u32, Cursor>>>,
+    threads: &HostThreads,
+    merges: &Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
+    meta_log: &Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
+    structs: &Arc<Mutex<Vec<(usize, sheetcore::structural::Structural)>>>,
+    sheet_names: &Arc<Mutex<Vec<String>>>,
+    at: usize,
+) {
+    base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let new_count = {
+        let mut names = sheet_names.lock().unwrap_or_else(|e| e.into_inner());
+        if at < names.len() {
+            names.remove(at);
+        }
+        names.len()
+    };
+    {
+        let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(base_arc) = base_guard.as_mut() {
+            Arc::make_mut(base_arc).remove_sheets(at, 1);
+        }
+    }
+    {
+        let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *fk);
+        *fk = old
+            .into_iter()
+            .filter_map(|(s, r, c)| {
+                if s < at {
+                    Some((s, r, c))
+                } else if s > at {
+                    Some((s - 1, r, c))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+    for cells in [state, delta_ops] {
+        remap_grid_sheets_remove(cells, at, 1, |value, ns| {
+            Arc::make_mut(value).sheet = ns;
+        });
+    }
+    for st in [styles, delta_styles] {
+        remap_grid_sheets_remove(st, at, 1, |_, _| {});
+    }
+    locks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shift_sheets_delete(at, 1);
+    {
+        let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        let clamp_max = new_count.saturating_sub(1);
+        for cur in cm.values_mut() {
+            if cur.sheet > at {
+                cur.sheet -= 1;
+            } else if cur.sheet == at {
+                cur.sheet = at.min(clamp_max);
+            }
+        }
+    }
+    {
+        let mut tm = threads.lock().unwrap_or_else(|e| e.into_inner());
+        if !tm.is_empty() {
+            let old = std::mem::take(&mut *tm);
+            *tm = old
+                .into_iter()
+                .filter_map(|((s, r, c), v)| {
+                    if s < at {
+                        Some(((s, r, c), v))
+                    } else if s > at {
+                        Some(((s - 1, r, c), v))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+    }
+    {
+        let mut m = merges.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain_mut(|(msh, ..)| {
+            if *msh == at {
+                false
+            } else {
+                if *msh > at {
+                    *msh -= 1;
+                }
+                true
+            }
+        });
+    }
+    {
+        let mut log = meta_log.lock().unwrap_or_else(|e| e.into_inner());
+        log.retain_mut(|(msh, _)| {
+            if *msh == at {
+                false
+            } else {
+                if *msh > at {
+                    *msh -= 1;
+                }
+                true
+            }
+        });
+    }
+    {
+        // Keep `structs.len()` monotonically non-decreasing so `structure_revision` never goes backward.
+        let mut hist = structs.lock().unwrap_or_else(|e| e.into_inner());
+        for (s, _) in hist.iter_mut() {
+            if *s == at {
+                *s = usize::MAX;
+            } else if *s != usize::MAX && *s > at {
+                *s -= 1;
+            }
+        }
+    }
+}
+
 // Allow for the authentication tag, sequence number and Base64 expansion.
 pub(super) const MAX_PLAIN_LINE: usize = MAX_LINE / 4 * 3 - 64;
 const SNAPSHOT_STYLE_CHUNK: usize = 1_024;
@@ -4447,6 +4879,12 @@ impl Net {
     }
     pub(crate) fn supports_full_tx_overlay(&self) -> bool {
         self.full_tx_overlay_cap.load(Ordering::Acquire)
+    }
+    pub(crate) fn supports_pivot_sync(&self) -> bool {
+        self.pivot_sync_cap.load(Ordering::Acquire)
+    }
+    pub(crate) fn force_full_snapshot_on_reconnect(&self) {
+        self.force_full.store(true, Ordering::Release);
     }
 
     pub fn pending_structure(&self) -> bool { self.pending_structure.load(Ordering::Acquire) }
@@ -6051,6 +6489,7 @@ fn host_initialized(
         sheet_names: sheet_names.clone(),
         state: state.clone(), delta: delta_ops.clone(), formula_keys: formula_keys.clone(), styles: styles.clone(),
         delta_styles: delta_styles.clone(), threads: host_threads.clone(), merges: delta_merges.clone(),
+        meta_log: meta_log.clone(),
         acked_ts: host_acked_ts.clone(),
         transactions: Default::default(), seed: Default::default(), has_app: Default::default(), t0,
     });
@@ -6519,6 +6958,7 @@ fn host_initialized(
                                 binary_v3,
                                 compact_v3,
                                 overlay_unicode_labels,
+                                pivot_sync,
                             } => {
                                 can_sort.store(sort_permutation, Ordering::Release);
                                 let use_compact_v3 = binary_v3 && compact_v3;
@@ -6604,6 +7044,11 @@ fn host_initialized(
                                         r.full_overlay_members.insert(site, conn_id);
                                     } else {
                                         r.full_overlay_members.remove(&site);
+                                    }
+                                    if pivot_sync {
+                                        r.pivot_sync_members.insert(site, conn_id);
+                                    } else {
+                                        r.pivot_sync_members.remove(&site);
                                     }
                                 }
                                 // 已认证成员可以长时间不说话（只看不改），取消认证前的读超时
@@ -6733,6 +7178,7 @@ fn host_initialized(
                                         conditional_paste: true,
                                         reorder_tx: true,
                                         table_image_sync: true,
+                                        pivot_sync: true,
                                         sort_permutation: true,
                                         structural_ack: true,
                                         thread_changes: true,
@@ -7138,6 +7584,7 @@ fn host_initialized(
                                     binary_v3: false,
                                     compact_v3: false,
                                     overlay_unicode_labels: false,
+                                    pivot_sync,
                                 })
                                 .unwrap();
                                 broadcast_line_to(&other_peers, hello);
@@ -7162,6 +7609,17 @@ fn host_initialized(
                                 if hello_site != Some(site) { break; }
                                 if let Err(reason) = shift_host.validate_and_commit_room_tx(site, id, phase, revision, patch, Some(hello_conn_id)) {
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::RoomTxRejected { id, phase, reason })));
+                                }
+                            }
+                            Msg::PivotSyncAck { site, seq } => {
+                                if hello_site != Some(site) { break; }
+                                let _order = lock_unpoison(&room_order);
+                                shift_host.ack(site, hello_conn_id, seq);
+                            }
+                            Msg::PivotSyncRequest { site, id, revision, patch } => {
+                                if hello_site != Some(site) { break; }
+                                if let Err(reason) = shift_host.validate_and_commit_pivot_sync(site, id, revision, patch, Some(hello_conn_id)) {
+                                    let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::PivotSyncRejected { id, reason })));
                                 }
                             }
                             Msg::SortReply { first_ts, outcome } if can_sort.load(Ordering::Acquire) => {
@@ -8335,6 +8793,7 @@ fn host_initialized(
         conditional_paste_cap: Arc::new(AtomicBool::new(true)),
         reorder_tx_cap: Arc::new(AtomicBool::new(true)),
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
+        pivot_sync_cap: Arc::new(AtomicBool::new(true)),
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
         sheet_names,
@@ -8759,6 +9218,8 @@ fn join_session(
     let reorder_tx_cap = Arc::new(AtomicBool::new(false));
     let reorder_tx_cap_reader = reorder_tx_cap.clone();
     let table_image_sync_cap_reader = table_image_sync_cap.clone();
+    let pivot_sync_cap = Arc::new(AtomicBool::new(false));
+    let pivot_sync_cap_reader = pivot_sync_cap.clone();
     let shift_pending: ShiftPending = Default::default();
     let shift_pending_reader = shift_pending.clone();
     let room_tx_pending: RoomTxPending = Default::default();
@@ -9189,6 +9650,7 @@ fn join_session(
                                 binary_v3: true,
                                 compact_v3: true,
                                 overlay_unicode_labels: true,
+                                pivot_sync: true,
                                 base_hash: if synced_once || force_snapshot {
                                     String::new()
                                 } else {
@@ -9218,6 +9680,7 @@ fn join_session(
                             conditional_paste,
                             reorder_tx,
                             table_image_sync,
+                            pivot_sync,
                             sort_permutation,
                             structural_ack,
                             thread_changes,
@@ -9320,6 +9783,7 @@ fn join_session(
                             conditional_paste_cap_reader.store(conditional_paste, Ordering::Release);
                             reorder_tx_cap_reader.store(reorder_tx, Ordering::Release);
                             table_image_sync_cap_reader.store(table_image_sync, Ordering::Release);
+                            pivot_sync_cap_reader.store(pivot_sync, Ordering::Release);
                             thread_changes_for_reader.store(thread_changes, Ordering::Release);
                             palette_for_reader.store(palette_styles, Ordering::Release);
                             got_welcome = true;
@@ -9600,6 +10064,19 @@ fn join_session(
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
                                 shift_receipt = true;
                                 let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, first_ts, patch, snapshot: true });
+                            }
+                        }
+                        Msg::PivotSyncRejected { id, reason } if pivot_sync_cap_reader.load(Ordering::Acquire) => {
+                            let _ = evt_tx.send(NetEvent::PivotSyncRejected { id, reason });
+                        }
+                        Msg::PivotSyncCommitted { site, id, first_ts, seq, patch } => {
+                            if in_initial_snapshot || !pivot_sync_cap_reader.load(Ordering::Acquire) { break; }
+                            if seq > room_tx_seq {
+                                room_tx_seq = seq;
+                                if patch.changes_sheets() {
+                                    shift_seq = shift_seq.max(seq);
+                                }
+                                let _ = evt_tx.send(NetEvent::PivotSyncCommitted { site, id, first_ts, seq, patch });
                             }
                         }
                         Msg::StructureRevision { revision } => {
@@ -10003,7 +10480,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, pivot_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
@@ -10530,6 +11007,7 @@ mod integrity_tests {
             binary_v3: false,
             compact_v3: false,
             overlay_unicode_labels: false,
+            pivot_sync: false,
         };
         let mut w = write_half;
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
@@ -11676,6 +12154,7 @@ mod integrity_tests {
             binary_v3,
             compact_v3: false,
             overlay_unicode_labels: false,
+            pivot_sync: false,
         };
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
         write_line(&mut w, &frame).unwrap();

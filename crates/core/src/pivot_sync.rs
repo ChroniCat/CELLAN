@@ -227,6 +227,14 @@ pub struct PortablePivotModel {
 
 impl PortablePivotModel {
     pub fn from_model(model: &PivotTableModel, wb: &Workbook) -> Self {
+        Self::from_model_with_extra_sheets(model, wb, &[])
+    }
+
+    fn from_model_with_extra_sheets(
+        model: &PivotTableModel,
+        wb: &Workbook,
+        extra_sheets: &[(usize, Sheet)],
+    ) -> Self {
         let mut options = model.options.clone();
         let mut slicer_display_sheets = Vec::with_capacity(options.slicers.len());
         let mut any_display_sheet = false;
@@ -235,6 +243,7 @@ impl PortablePivotModel {
                 wb.sheets
                     .iter()
                     .find(|sh| sh.identity == sid)
+                    .or_else(|| extra_sheets.iter().find(|(_, sh)| sh.identity == sid).map(|(_, sh)| sh))
                     .map(|sh| sh.name.clone())
             });
             if name.is_some() {
@@ -541,6 +550,24 @@ impl PortablePivotModel {
 /// `wb.pivots_removed_parts`, `wb.pivot_calc_fields`, `wb.pivot_shifts`),
 /// excluding process-local `Sheet.identity`, `last_source_rev`, and local style IDs.
 pub fn pivots_digest(wb: &Workbook) -> [u8; 32] {
+    pivots_digest_parts(
+        &wb.pivots,
+        &wb.pivots_removed_parts,
+        &wb.pivot_calc_fields,
+        &wb.pivot_shifts,
+        wb,
+        &[],
+    )
+}
+
+pub fn pivots_digest_parts(
+    models: &[PivotTableModel],
+    removed: &[String],
+    calc: &[(usize, String, String)],
+    shifts: &[(String, u8, u32, u32, bool)],
+    wb: &Workbook,
+    extra_sheets: &[(usize, Sheet)],
+) -> [u8; 32] {
     #[derive(Serialize)]
     struct DigestPayload {
         pivots: Vec<PortablePivotModel>,
@@ -548,21 +575,20 @@ pub fn pivots_digest(wb: &Workbook) -> [u8; 32] {
         calc_fields: Vec<(usize, String, String)>,
         pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
     }
-    let pivots: Vec<PortablePivotModel> = wb
-        .pivots
+    let pivots: Vec<PortablePivotModel> = models
         .iter()
-        .map(|p| PortablePivotModel::from_model(p, wb))
+        .map(|p| PortablePivotModel::from_model_with_extra_sheets(p, wb, extra_sheets))
         .collect();
-    let mut removed_parts = wb.pivots_removed_parts.clone();
+    let mut removed_parts = removed.to_vec();
     removed_parts.sort();
     removed_parts.dedup();
-    let mut calc_fields = wb.pivot_calc_fields.clone();
+    let mut calc_fields = calc.to_vec();
     calc_fields.sort();
     let payload = DigestPayload {
         pivots,
         removed_parts,
         calc_fields,
-        pivot_shifts: wb.pivot_shifts.clone(),
+        pivot_shifts: shifts.to_vec(),
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let hash = Sha256::digest(&bytes);
@@ -1104,6 +1130,9 @@ pub struct PivotSyncPatch {
     /// Optional authoritative post-action `wb.pivot_calc_fields`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pivot_calc_fields: Option<Vec<(usize, String, String)>>,
+    /// Optional pre-action `pivots_digest(wb_before)` for host linearizability CAS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_pivots_digest: Option<[u8; 32]>,
     /// Oversize fallback recomputation/clear targets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recompute_targets: Vec<PivotRecomputeTarget>,
@@ -1193,6 +1222,7 @@ impl PivotSyncPatch {
             pivots,
             pivots_removed_parts: wb_after.pivots_removed_parts.clone(),
             pivot_calc_fields: Some(wb_after.pivot_calc_fields.clone()),
+            base_pivots_digest: None,
             recompute_targets: Vec::new(),
         })
     }
@@ -1336,6 +1366,42 @@ impl PivotSyncPatch {
             .map(|p| PortablePivotModel::from_model(p, wb_after))
             .collect();
 
+        let (before_models, before_removed) = if forward {
+            (&edit.pivots_before, &edit.removed_before)
+        } else {
+            (&edit.pivots_after, &edit.removed_after)
+        };
+        let mut before_calc_fields = wb_after.pivot_calc_fields.clone();
+        if forward {
+            let mut ins_indices: Vec<usize> = edit.inserted_sheets.iter().map(|(i, _)| *i).collect();
+            ins_indices.sort_unstable();
+            for idx in ins_indices.into_iter().rev() {
+                for entry in &mut before_calc_fields {
+                    if entry.0 > idx {
+                        entry.0 -= 1;
+                    }
+                }
+            }
+        } else {
+            let mut ins_indices: Vec<usize> = edit.inserted_sheets.iter().map(|(i, _)| *i).collect();
+            ins_indices.sort_unstable();
+            for idx in ins_indices {
+                for entry in &mut before_calc_fields {
+                    if entry.0 >= idx {
+                        entry.0 += 1;
+                    }
+                }
+            }
+        }
+        let base_pivots_digest = Some(pivots_digest_parts(
+            before_models,
+            before_removed,
+            &before_calc_fields,
+            &wb_after.pivot_shifts,
+            wb_after,
+            &edit.inserted_sheets,
+        ));
+
         let mut patch = Self {
             label: label.into(),
             removed_sheets,
@@ -1348,6 +1414,7 @@ impl PivotSyncPatch {
             pivots,
             pivots_removed_parts: wb_after.pivots_removed_parts.clone(),
             pivot_calc_fields: Some(wb_after.pivot_calc_fields.clone()),
+            base_pivots_digest,
             recompute_targets: Vec::new(),
         };
 

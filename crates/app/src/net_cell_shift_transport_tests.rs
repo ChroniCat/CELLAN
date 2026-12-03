@@ -540,6 +540,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             conditional_paste: true,
             reorder_tx: true,
             table_image_sync: true,
+            pivot_sync: true,
             sort_permutation: true,
             structural_ack: true,
             thread_changes: true,

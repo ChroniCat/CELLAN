@@ -138,7 +138,7 @@ impl SheetApp {
         }
     }
 
-    pub(super) fn show_pivot_filter_pages(&mut self, id: u64, col: u32) -> Result<usize, String> {
+    pub(crate) fn show_pivot_filter_pages(&mut self, id: u64, col: u32) -> Result<usize, String> {
         self.filter_pages_guard(id)?;
         if !self.finish_pending_edit() {
             return Err("请先完成当前单元格编辑".into());

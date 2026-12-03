@@ -97,6 +97,8 @@ use error_opts::ErrorCheckOptions;
 #[cfg(test)]
 mod document_tests;
 #[cfg(test)]
+mod pivot_collab_sync_tests;
+#[cfg(test)]
 mod open_formula_tests;
 #[cfg(test)]
 mod xls_perf_ux_tests;
@@ -1925,6 +1927,7 @@ struct SheetApp {
     /// 断线期间暂存的本地样式与合并变更（绑定房间号与统一坐标纪元，重连后按纪元补发或取消）
     rejoin_style_outbox: Vec<cell_shift::RejoinStyleEntry>,
     rejoin_merge_outbox: Vec<cell_shift::RejoinMergeEntry>,
+    rejoin_pivot_outbox: Vec<cell_shift::RejoinPivotEntry>,
     /// 重连坐标冲突/切换房间时被取消的未确认离线编辑本地恢复草稿（有界去重，切文档/关闭时清理）
     pub(crate) cancelled_offline_drafts: Vec<cell_shift::CancelledOfflineDraft>,
     /// O(1) 去重索引：`(room_id, coord_epoch, sheet, row, col) -> index in cancelled_offline_drafts`
@@ -3415,6 +3418,7 @@ impl SheetApp {
             rejoin_outbox_meta: None,
             rejoin_style_outbox: Vec::new(),
             rejoin_merge_outbox: Vec::new(),
+            rejoin_pivot_outbox: Vec::new(),
             cancelled_offline_drafts: Vec::new(),
             cancelled_offline_draft_index: std::collections::HashMap::new(),
             cancelled_offline_drafts_dropped: 0,
@@ -6484,9 +6488,14 @@ impl SheetApp {
 
     fn host_receipt_covers_workbook(&self) -> bool {
         let wb = &self.wb;
+        let pivots_covered = self.shift_intro.synced_pivots_digest
+            == Some(sheetcore::pivot_sync::pivots_digest(wb))
+            || (!wb.pivots.iter().any(|p| p.needs_rebuild(wb))
+                && wb.pivots_removed_parts.is_empty()
+                && wb.pivot_calc_fields.is_empty()
+                && wb.pivot_shifts.is_empty());
         !wb.dirty || (self.only_shared_cell_edits() && !wb.names_dirty
-            && !wb.pivots.iter().any(|p| p.needs_rebuild(wb))
-            && wb.pivot_calc_fields.is_empty() && wb.pivot_shifts.is_empty()
+            && pivots_covered
             && wb.chart_edits.is_empty() && !wb.links.iter().any(|l| l.refreshed)
             && wb.encryption.as_ref().map(|e| (&e.password, e.spin))
                 == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
@@ -6533,7 +6542,7 @@ impl SheetApp {
             }
             self.synced_layout_revs.retain(|&(uid, _), _| uid != doc_uid);
             self.wb.dirty = false;
-            self.shared_cell_generation = None;
+            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
             if was_waiting {
                 self.delegated_save_pending = None;
                 self.status = "原文件已同步保存".into();
@@ -9706,6 +9715,7 @@ impl SheetApp {
         }
         self.rejoin_style_outbox.retain(|e| e.doc_uid != uid);
         self.rejoin_merge_outbox.retain(|e| e.doc_uid != uid);
+        self.rejoin_pivot_outbox.retain(|e| e.doc_uid != uid);
     }
 
     fn broadcast_cell_styles(&mut self, keys: &[(usize, u32, u32)]) {
@@ -13993,10 +14003,20 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
         let structural = if redo { self.undo.redo_is_structure() } else { self.undo.undo_is_structure() };
         let cell_shift = self.undo.next_is_cell_shift(redo);
-        if self.net.is_some() && structural {
+        let is_pivot = self.undo.next_is_pivot(redo);
+        if self.net.is_some() && structural && !is_pivot {
             self.status = "协作期间不能撤销或重做整表结构，请先断开协作".into();
             return false;
         }
+        let was_shared_only = self.only_shared_or_pending_pivot_edits();
+        let pivot_undo_snapshot = (is_pivot && (self.net.is_some() || self.room_lost))
+            .then(|| {
+                let (lbl, edit) = self.undo.peek_pivot_undo(redo)?;
+                let base_sheets: Vec<String> =
+                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                Some((lbl.to_string(), edit.clone(), base_sheets))
+            })
+            .flatten();
         // 协作时：只回退仍然是我改成的样子的格子
         let site = self.net.as_ref().map(|n| n.site);
         let owner = self.peer.as_ref();
@@ -14120,26 +14140,36 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
 
         // 协作广播
-        if applied.skipped == 0 && let Some(order) = permutation {
-            let sheet = applied.focus.0;
-            let styles: std::collections::HashSet<_> = applied.style_changes.iter().copied().collect();
-            let mut keys = applied.touched.clone();
-            if order.1 { keys.sort_unstable_by_key(|&(_,r,c)| (c,r)); } else { keys.sort_unstable(); }
-            if let Some(ts) = self.broadcast_line_permutation(sheet,order,keys.iter().map(|k| (k.1,k.2,styles.contains(k)))) {
-                self.undo.track_sort(ts,Some(redo));
-            }
+        if let Some((pivot_label, pivot_edit, base_sheets)) = pivot_undo_snapshot {
+            let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+                &pivot_label,
+                &pivot_edit,
+                &self.wb,
+                redo,
+            );
+            self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
         } else {
-            self.broadcast_cells(&applied.touched);
-            let changed_styles = if applied.structural { &applied.touched } else { &applied.style_changes };
-            self.broadcast_cell_styles(changed_styles);
-        }
-        if let Some(net) = &self.net {
-            // 合并结构与工作表元数据撤销也要同步；避免对端留下旧轮廓或旧列宽/批注/筛选。
-            for (sheet, rect, on) in applied.merge_changes.iter() {
-                net.broadcast_merge(*sheet, *rect, *on);
+            if applied.skipped == 0 && let Some(order) = permutation {
+                let sheet = applied.focus.0;
+                let styles: std::collections::HashSet<_> = applied.style_changes.iter().copied().collect();
+                let mut keys = applied.touched.clone();
+                if order.1 { keys.sort_unstable_by_key(|&(_,r,c)| (c,r)); } else { keys.sort_unstable(); }
+                if let Some(ts) = self.broadcast_line_permutation(sheet,order,keys.iter().map(|k| (k.1,k.2,styles.contains(k)))) {
+                    self.undo.track_sort(ts,Some(redo));
+                }
+            } else {
+                self.broadcast_cells(&applied.touched);
+                let changed_styles = if applied.structural { &applied.touched } else { &applied.style_changes };
+                self.broadcast_cell_styles(changed_styles);
             }
-            for (sheet, kind) in meta_sync {
-                net.broadcast_sheet_meta(sheet, kind);
+            if let Some(net) = &self.net {
+                // 合并结构与工作表元数据撤销也要同步；避免对端留下旧轮廓或旧列宽/批注/筛选。
+                for (sheet, rect, on) in applied.merge_changes.iter() {
+                    net.broadcast_merge(*sheet, *rect, *on);
+                }
+                for (sheet, kind) in meta_sync {
+                    net.broadcast_sheet_meta(sheet, kind);
+                }
             }
         }
         self.ensure_visible();
@@ -34423,6 +34453,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.image_links.forget(uid);
             self.synced_tables.retain(|&(doc, _), _| doc != uid);
             self.synced_record_metadata.retain(|&(doc, _), _| doc != uid);
+            self.rejoin_pivot_outbox.retain(|e| e.doc_uid != uid);
         }
         if idx == self.active_tab {
             self.clear_cancelled_offline_drafts();

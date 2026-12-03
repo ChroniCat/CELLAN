@@ -825,6 +825,24 @@ impl SheetApp {
                 replayed_count += 1;
             }
         }
+        let pivot_items: Vec<_> = {
+            let mut keep = Vec::new();
+            let mut take = Vec::new();
+            for entry in std::mem::take(&mut self.rejoin_pivot_outbox) {
+                if entry.doc_uid == uid {
+                    take.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            self.rejoin_pivot_outbox = keep;
+            take
+        };
+        if !pivot_items.is_empty() {
+            replayed_count += pivot_items.len();
+            self.shift_intro.replay_pivot_queue.extend(pivot_items);
+            self.pump_next_replay_pivot();
+        }
         if replayed_count > 0 {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);

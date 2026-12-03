@@ -234,10 +234,21 @@ impl SheetApp {
         edit: PivotUndoEdit,
     ) -> u64 {
         let label = label.into();
+        let was_shared_only = self.only_shared_or_pending_pivot_edits();
+        let sync_payload = (self.net.is_some() || self.room_lost).then(|| {
+            let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+                &label, &edit, &self.wb, true,
+            );
+            let base_sheets = Self::pre_pivot_sheet_names(&self.wb, &patch, &[]);
+            (patch, base_sheets)
+        });
         let commit = TxCommit::from_pivot(label.clone(), focus, edit);
         let effects = commit.effects.clone();
         let entry_id = self.undo.push_tx(commit);
         self.apply_tx_effects(&label, &effects);
+        if let Some((patch, base_sheets)) = sync_payload {
+            self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+        }
         entry_id
     }
 

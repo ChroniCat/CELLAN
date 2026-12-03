@@ -93,6 +93,15 @@ impl SheetApp {
                 net::NetEvent::CheckRoomTx { site, phase, patch, reply } => {
                     let _ = reply.send(self.validate_room_tx_request(site, phase, patch));
                 }
+                net::NetEvent::CheckPivotSync { site, id: _, patch, reply } => {
+                    let _ = reply.send(self.validate_pivot_sync_request(site, patch));
+                }
+                net::NetEvent::PivotSyncCommitted { site, id, first_ts, seq, patch } => {
+                    self.apply_committed_pivot_sync(site, id, first_ts, seq, patch);
+                }
+                net::NetEvent::PivotSyncRejected { id, reason } => {
+                    self.handle_pivot_sync_rejected(id, reason);
+                }
                 net::NetEvent::CheckStructural { sheet, op, reply } => {
                     let res = if self.deps_pending {
                         Err("大型工作簿正在后台构建依赖图，请稍候再操作".into())
@@ -851,6 +860,17 @@ impl SheetApp {
                             }
                         }
                     }
+                    let adopt_host_sheets = !self.snapshot_is_delta && self.wb.path.is_none();
+                    let was_clean_remote_book = adopt_host_sheets
+                        && !self.wb.dirty
+                        && self.rejoin_outbox.is_none()
+                        && !self.has_doc_rejoin_pivot_outbox();
+                    if !self.snapshot_is_delta
+                        && let Some((_, ref overlay)) = pending_overlay
+                    {
+                        let preserve_local_extras = self.wb.path.is_some();
+                        let _ = overlay.reconcile_sheets(&mut self.wb, preserve_local_extras);
+                    }
                     if !self.snapshot_is_delta {
                         if let Some(snap) = self.net.as_ref().and_then(|n| n.take_prepared_snapshot()) {
                             snap.install(&mut self.wb, self.peer.as_mut());
@@ -860,9 +880,6 @@ impl SheetApp {
                     }
                     let mut overlay_needs_full_recalc = false;
                     let mut overlay_applied = false;
-                    let adopt_host_sheets = !self.snapshot_is_delta && self.wb.path.is_none();
-                    let was_clean_remote_book =
-                        adopt_host_sheets && !self.wb.dirty && self.rejoin_outbox.is_none();
                     if let Some((seq, overlay)) = pending_overlay {
                         let names_before = self.wb.names.clone();
                         let tables_before: Vec<_> = self
@@ -879,6 +896,24 @@ impl SheetApp {
                         if applied {
                             overlay_applied = true;
                             self.manual_calc = self.wb.calc_manual;
+                            if overlay.has_pivot_models() {
+                                let d = sheetcore::pivot_sync::pivots_digest(&self.wb);
+                                self.shift_intro.synced_pivots_digest = Some(d);
+                                self.shift_intro.last_known_pivots_digest = Some(d);
+                                self.sync_pivot_auto_refresh_markers();
+                            }
+                            for si in 0..self.wb.sheets.len() {
+                                if self.wb.sheets[si].layout_dirty {
+                                    self.mark_sheet_layout_synced(si, true);
+                                }
+                                if self.wb.sheets[si].tables_dirty || self.wb.sheets[si].filter_dirty {
+                                    let sh = &self.wb.sheets[si];
+                                    self.synced_tables.insert(
+                                        (self.doc_uid, sh.identity),
+                                        (sh.tables.clone(), sh.filter.clone()),
+                                    );
+                                }
+                            }
                             let skipped_pics = overlay.skipped_pictures();
                             if adopt_host_sheets && skipped_pics > 0 {
                                 self.set_notice(NoticeBanner {
@@ -1014,6 +1049,12 @@ impl SheetApp {
                             std::sync::Arc::new(patch.to_tx_patch()),
                         );
                     }
+                    if self.snapshot_is_delta && self.has_doc_rejoin_pivot_outbox() {
+                        // Offline pivot edits (including potential sheet insertions) must replay
+                        // against a fresh full authoritative snapshot rather than an un-reconciled delta.
+                        self.resync_room_cell_shift();
+                        continue;
+                    }
                     let stale_discarded = self.discard_stale_rejoin_outboxes();
                     if stale_discarded > 0 {
                         self.shift_intro.pending_cancelled_edits = self
@@ -1032,6 +1073,10 @@ impl SheetApp {
                         continue;
                     }
                     self.shift_intro.needs_delta_resync_for_stale = false;
+                    if self.shift_intro.last_known_pivots_digest.is_none() {
+                        self.shift_intro.last_known_pivots_digest =
+                            Some(sheetcore::pivot_sync::pivots_digest(&self.wb));
+                    }
                     self.replay_rejoin_outbox();
                     let cancelled = std::mem::take(&mut self.shift_intro.pending_cancelled_edits);
                     if cancelled > 0 {
@@ -1332,6 +1377,7 @@ impl SheetApp {
                         }
                     } else {
                         self.room_lost = true;
+                        self.rescue_pending_pivot_sync_on_disconnect();
                         self.set_notice(NoticeBanner {
                             level: NoticeLevel::Warn,
                             title: "协作连接已断开".into(),

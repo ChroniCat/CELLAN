@@ -114,6 +114,7 @@ pub(super) struct CellShiftHost {
     pub(super) delta_styles: SharedStyles,
     pub(super) threads: HostThreads,
     pub(super) merges: Arc<Mutex<Vec<(usize, u32, u32, u32, u32, bool)>>>,
+    pub(super) meta_log: Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
     pub(super) acked_ts: Arc<Mutex<HashMap<u32, u64>>>,
     pub(super) transactions: Mutex<ShiftJournal>,
     pub(super) seed: Mutex<Option<(u64, Arc<CellShiftOverlay>)>>,
@@ -171,6 +172,50 @@ fn fingerprint_room_tx(patch: &RoomTxPatch) -> Result<[u8; 32], String> {
         return Err("协作事务操作超过单条消息上限".into());
     }
     Ok(sha256_bytes(&bytes))
+}
+
+fn fingerprint_pivot_sync(patch: &sheetcore::pivot_sync::PivotSyncPatch) -> Result<[u8; 32], String> {
+    let bytes = serde_json::to_vec(patch).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_PLAIN_LINE - 1024 {
+        return Err("透视表同步操作超过单条消息上限".into());
+    }
+    Ok(sha256_bytes(&bytes))
+}
+
+pub(crate) fn pivot_sync_ops(
+    site: u32,
+    first_ts: u64,
+    patch: &sheetcore::pivot_sync::PivotSyncPatch,
+) -> Vec<Op> {
+    let mut ops = Vec::with_capacity(patch.cell_op_count());
+    let mut next_ts = first_ts;
+    for ins in &patch.inserted_sheets {
+        for c in &ins.cells {
+            ops.push(Op {
+                site,
+                sheet: ins.index,
+                row: c.row,
+                col: c.col,
+                ts: next_ts,
+                value: c.value.value.clone(),
+                formula: c.value.formula.as_deref().map(Arc::from),
+            });
+            next_ts = next_ts.saturating_add(1);
+        }
+    }
+    for c in &patch.cells {
+        ops.push(Op {
+            site,
+            sheet: c.sheet,
+            row: c.row,
+            col: c.col,
+            ts: next_ts,
+            value: c.value.value.clone(),
+            formula: c.value.formula.as_deref().map(Arc::from),
+        });
+        next_ts = next_ts.saturating_add(1);
+    }
+    ops
 }
 
 impl CellShiftHost {
@@ -822,6 +867,498 @@ impl CellShiftHost {
         Ok(())
     }
 
+    fn check_pivot_sync_locks(
+        &self,
+        site: u32,
+        patch: &sheetcore::pivot_sync::PivotSyncPatch,
+    ) -> Result<(), String> {
+        if patch.cells.is_empty() {
+            return Ok(());
+        }
+        let locks = lock_unpoison(&self.locks);
+        let now = self.t0.elapsed().as_millis() as u64;
+        for c in &patch.cells {
+            if let Some(holder) = locks.holder_other(c.sheet, c.row, c.col, site, now) {
+                return Err(format!(
+                    "{} 正在编辑 {}，请稍后再操作透视表",
+                    holder.name,
+                    sheetcore::model::cell_name(c.row, c.col)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_pivot_patch_state(
+        &self,
+        wm: &mut HostWatermark,
+        site: u32,
+        first_ts: u64,
+        patch: &sheetcore::pivot_sync::PivotSyncPatch,
+    ) -> u64 {
+        // 1. Apply sheet removals (descending) then insertions (ascending) matching `apply_to_workbook`.
+        for &idx in patch.removed_sheets.iter().rev() {
+            remap_host_sheets_remove(
+                &self.baseline,
+                &self.formula_keys,
+                &self.state,
+                &self.delta,
+                &self.base_hash,
+                &self.styles,
+                &self.delta_styles,
+                &self.locks,
+                &self.cursors,
+                &self.threads,
+                &self.merges,
+                &self.meta_log,
+                &self.structs,
+                &self.sheet_names,
+                idx,
+            );
+            wm.remap_sheets_remove(idx, 1);
+        }
+        for ins in &patch.inserted_sheets {
+            remap_host_sheets_insert(
+                &self.baseline,
+                &self.formula_keys,
+                &self.state,
+                &self.delta,
+                &self.base_hash,
+                &self.styles,
+                &self.delta_styles,
+                &self.locks,
+                &self.cursors,
+                &self.threads,
+                &self.merges,
+                &self.meta_log,
+                &self.structs,
+                &self.sheet_names,
+                ins.index,
+                &ins.name,
+            );
+            wm.remap_sheets_insert(ins.index, 1);
+        }
+
+        // 2. Record all cell ops (inserted sheets + existing sheet deltas).
+        let ops = pivot_sync_ops(site, first_ts, patch);
+        if !ops.is_empty() {
+            wm.record_ops(ops.iter());
+            let last_ts = first_ts.saturating_add(ops.len() as u64 - 1);
+            update_host_shared_ops(
+                &self.state,
+                &self.delta,
+                &self.formula_keys,
+                &self.clock,
+                ops.into_iter().map(Arc::new),
+            );
+            self.clock.fetch_max(last_ts, Ordering::AcqRel);
+        }
+
+        // 3. Record cell styles from inserted sheets and deltas.
+        let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
+            BTreeMap::new();
+        let mut cleared: Vec<(usize, u32, u32)> = Vec::new();
+        for ins in &patch.inserted_sheets {
+            for c in &ins.cells {
+                if let Some(idx) = c.style_idx
+                    && let Some((st, _)) = patch.style_palette.get(idx as usize)
+                {
+                    by_sheet
+                        .entry(ins.index)
+                        .or_default()
+                        .push((c.row, c.col, st.clone()));
+                }
+            }
+        }
+        for c in &patch.cells {
+            if let Some(idx) = c.style_idx
+                && let Some((st, _)) = patch.style_palette.get(idx as usize)
+            {
+                by_sheet
+                    .entry(c.sheet)
+                    .or_default()
+                    .push((c.row, c.col, st.clone()));
+            } else {
+                cleared.push((c.sheet, c.row, c.col));
+                by_sheet.entry(c.sheet).or_default().push((
+                    c.row,
+                    c.col,
+                    sheetcore::style::CellStyle::default_dark(),
+                ));
+            }
+        }
+        for (sheet, items) in by_sheet {
+            update_host_styles(&self.styles, &self.delta_styles, sheet, &items);
+            wm.record_styles(sheet, &items);
+        }
+        if !cleared.is_empty() {
+            let mut styles = lock_unpoison(&self.styles);
+            let values = Arc::make_mut(&mut styles);
+            for key in cleared {
+                values.remove_cow(&key);
+            }
+        }
+
+        // 4. Record merges on newly inserted sheets.
+        if patch.inserted_sheets.iter().any(|s| !s.merges.is_empty()) {
+            let mut merges = lock_unpoison(&self.merges);
+            for ins in &patch.inserted_sheets {
+                for &rect in &ins.merges {
+                    merges.push((ins.index, rect.0, rect.1, rect.2, rect.3, true));
+                    wm.record_merge(ins.index, rect, true);
+                }
+            }
+        }
+
+        // 5. Record column widths (inserted sheets & existing sheets).
+        let mut widths_by_sheet: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+        for ins in &patch.inserted_sheets {
+            for &(lo, hi, w) in &ins.col_spans {
+                let count = hi.saturating_sub(lo).saturating_add(1);
+                if count <= 256 {
+                    let entry = widths_by_sheet.entry(ins.index).or_default();
+                    for c in lo..=hi {
+                        entry.push((c, w));
+                    }
+                }
+            }
+        }
+        for &(sh, col, width) in &patch.col_widths {
+            widths_by_sheet
+                .entry(sh)
+                .or_default()
+                .push((col, width.unwrap_or(sheetcore::layout::DEFAULT_COL_W)));
+        }
+        if !widths_by_sheet.is_empty() {
+            let mut meta_log = lock_unpoison(&self.meta_log);
+            for (sh, items) in widths_by_sheet {
+                if items.is_empty() {
+                    continue;
+                }
+                let kind = sheetcore::sync::SheetMetaKind::ColWidths(items);
+                if meta_log.len() >= 10_000 {
+                    meta_log.remove(0);
+                }
+                meta_log.push((sh, kind.clone()));
+                wm.record_sheet_meta(sh, kind);
+            }
+        }
+
+        // 6. Record relocation comments/threads if any.
+        if let Some(ref rel) = patch.relocation {
+            if !rel.threads.is_empty() || !rel.notes.is_empty() {
+                let mut comments = lock_unpoison(&self.threads);
+                for (si, r, c, tc) in &rel.threads {
+                    let key = (*si, *r, *c);
+                    comments.remove(&key);
+                    if let Some(thread) = tc {
+                        comments.insert(key, HostComment::Thread(thread.clone()));
+                    }
+                }
+                for (si, r, c, note) in &rel.notes {
+                    let key = (*si, *r, *c);
+                    if !matches!(comments.get(&key), Some(HostComment::Thread(_))) {
+                        if let Some(n) = note {
+                            comments.insert(key, HostComment::Note(n.clone()));
+                        } else {
+                            comments.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Advance watermark & invalidate incremental resume floors when sheets changed.
+        let seq = wm.bump();
+        if patch.changes_sheets() {
+            wm.log_floor_seq = seq;
+            wm.meta_floor_seq = wm.meta_floor_seq.max(seq);
+            wm.op_log.clear();
+            wm.style_log.clear();
+            Arc::make_mut(&mut wm.checkpoints).clear();
+        }
+        seq
+    }
+
+    fn broadcast_pivot_sync_to_peers(
+        &self,
+        site: u32,
+        id: u64,
+        first_ts: u64,
+        seq: u64,
+        patch: &Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+    ) {
+        let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
+        if !pivot_peers.is_empty() {
+            let msg = Msg::PivotSyncCommitted {
+                site,
+                id,
+                first_ts,
+                seq,
+                patch: patch.clone(),
+            };
+            let _ = self.cmd.send(Cmd::Deliver(pivot_peers, RoomChange::Message(msg)));
+        }
+        if !legacy_peers.is_empty() && !patch.changes_sheets() {
+            // Graceful degradation for legacy `!pivot_sync` guests: deliver rendered cells, styles, and widths.
+            let ops = pivot_sync_ops(site, first_ts, patch);
+            if !ops.is_empty() {
+                let _ = self.cmd.send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Cells(ops)));
+            }
+            let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
+                BTreeMap::new();
+            for c in &patch.cells {
+                let st = c
+                    .style_idx
+                    .and_then(|idx| patch.style_palette.get(idx as usize))
+                    .map(|(s, _)| s.clone())
+                    .unwrap_or_else(sheetcore::style::CellStyle::default_dark);
+                by_sheet.entry(c.sheet).or_default().push((c.row, c.col, st));
+            }
+            for (sheet, items) in by_sheet {
+                for chunk in items.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
+                    let msg = Msg::StyleOp {
+                        site,
+                        sheet,
+                        ts: 0,
+                        items: chunk.to_vec(),
+                    };
+                    let _ = self
+                        .cmd
+                        .send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Message(msg)));
+                }
+            }
+            if !patch.col_widths.is_empty() {
+                let mut widths: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+                for &(sh, col, w) in &patch.col_widths {
+                    widths
+                        .entry(sh)
+                        .or_default()
+                        .push((col, w.unwrap_or(sheetcore::layout::DEFAULT_COL_W)));
+                }
+                for (sheet, items) in widths {
+                    let msg = Msg::SheetMetaOp {
+                        site,
+                        sheet,
+                        ts: 0,
+                        kind: sheetcore::sync::SheetMetaKind::ColWidths(items),
+                    };
+                    let _ = self
+                        .cmd
+                        .send(Cmd::Deliver(legacy_peers.clone(), RoomChange::Message(msg)));
+                }
+            }
+        }
+    }
+
+    /// Synchronous commit path for host-originated pivot operations (already applied to host `Workbook`).
+    pub(super) fn commit_host_pivot_sync(
+        &self,
+        site: u32,
+        id: u64,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        fresh_overlay: Option<CellShiftOverlay>,
+    ) -> Result<(u64, u64), String> {
+        if id == 0 || !patch.wire_valid() {
+            return Err("无效的透视表同步操作".into());
+        }
+        fingerprint_pivot_sync(&patch)?;
+        let _order = lock_unpoison(&self.order);
+        let revision = lock_unpoison(&self.structs).len();
+        let mut wm = lock_unpoison(&self.wm);
+        let op_count = patch.cell_op_count();
+        let first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+        if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+            return Err("协作时钟超出范围".into());
+        }
+        let seq = self.record_pivot_patch_state(&mut wm, site, first_ts, &patch);
+        let accepted_ts = op_count
+            .checked_sub(1)
+            .map(|last| first_ts.saturating_add(last as u64));
+        if let Some(ts) = accepted_ts {
+            let mut acks = lock_unpoison(&self.acked_ts);
+            let entry = acks.entry(site).or_default();
+            *entry = (*entry).max(ts);
+        }
+        {
+            let mut journal = lock_unpoison(&self.transactions);
+            journal.seq = seq;
+            if patch.changes_sheets() {
+                journal.coord_ack_seq = seq;
+                // Auto-ack host author so rapid sequential sheet-inserting pivot ops never self-fence.
+                journal.acks.insert(site, (0, seq));
+            }
+        }
+        if let Some(ov) = fresh_overlay {
+            *lock_unpoison(&self.seed) = Some((seq, Arc::new(ov)));
+        }
+        drop(wm);
+        self.broadcast_pivot_sync_to_peers(site, id, first_ts, seq, &patch);
+        if let Some(ts) = accepted_ts {
+            emit_room_watermark_ack(&self.cmd, &self.roster, seq, revision, site, ts);
+        } else {
+            emit_room_watermark(&self.cmd, &self.roster, seq, revision);
+        }
+        Ok((first_ts, seq))
+    }
+
+    /// Guest-originated `PivotSyncRequest` validation & commit path on host.
+    pub(super) fn validate_and_commit_pivot_sync(
+        &self,
+        site: u32,
+        id: u64,
+        revision: usize,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        conn: Option<u64>,
+    ) -> Result<(), String> {
+        if id == 0 || !patch.wire_valid() {
+            return Err("无效的透视表同步操作".into());
+        }
+        fingerprint_pivot_sync(&patch)?;
+        let (tx, rx) = channel();
+        let observed = {
+            let _order = lock_unpoison(&self.order);
+            let roster = lock_unpoison(&self.roster);
+            if conn.is_some_and(|cid| roster.peers.get(&site).is_none_or(|peer| peer.0 != cid)) {
+                return Err("协作连接已更换，请重试".into());
+            }
+            drop(roster);
+            if self.needs_ack(site, conn.unwrap_or(0)) {
+                return Err("正在同步新的工作表位置，请稍后重试".into());
+            }
+            if revision != lock_unpoison(&self.structs).len() {
+                return Err("工作表结构已变更，已自动同步最新状态".into());
+            }
+            self.check_pivot_sync_locks(site, &patch)?;
+            let seq = lock_unpoison(&self.wm).seq;
+            self.events
+                .send(NetEvent::CheckPivotSync {
+                    site,
+                    id,
+                    patch: patch.clone(),
+                    reply: tx,
+                })
+                .map_err(|_| "宿主已关闭".to_string())?;
+            seq
+        };
+        let canonical = rx
+            .recv_timeout(Duration::from_secs(12))
+            .map_err(|_| "宿主未能及时核对透视表，请重试".to_string())??;
+        if !canonical.wire_valid() {
+            return Err("宿主核对后的透视表操作无效".into());
+        }
+        fingerprint_pivot_sync(&canonical)?;
+        let _order = lock_unpoison(&self.order);
+        {
+            let roster = lock_unpoison(&self.roster);
+            if conn.is_some_and(|cid| roster.peers.get(&site).is_none_or(|peer| peer.0 != cid)) {
+                return Err("协作连接已更换，请重试".into());
+            }
+        }
+        if self.needs_ack(site, conn.unwrap_or(0)) {
+            return Err("正在同步新的工作表位置，请稍后重试".into());
+        }
+        if revision != lock_unpoison(&self.structs).len() {
+            return Err("工作表结构已变更，已自动同步最新状态".into());
+        }
+        self.check_pivot_sync_locks(site, &canonical)?;
+        let mut wm = lock_unpoison(&self.wm);
+        if wm.seq != observed {
+            return Err("核对期间工作簿已有新编辑，已自动同步最新状态".into());
+        }
+        let op_count = canonical.cell_op_count();
+        let first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
+        if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+            return Err("协作时钟超出范围".into());
+        }
+        let seq = self.record_pivot_patch_state(&mut wm, site, first_ts, &canonical);
+        let accepted_ts = op_count
+            .checked_sub(1)
+            .map(|last| first_ts.saturating_add(last as u64));
+        if let Some(ts) = accepted_ts {
+            let mut acks = lock_unpoison(&self.acked_ts);
+            let entry = acks.entry(site).or_default();
+            *entry = (*entry).max(ts);
+        }
+        {
+            let mut journal = lock_unpoison(&self.transactions);
+            journal.seq = seq;
+            if canonical.changes_sheets() {
+                journal.coord_ack_seq = seq;
+                // Auto-ack requesting author so sequential guest pivot ops never self-fence.
+                journal.acks.insert(site, (conn.unwrap_or(0), seq));
+            }
+        }
+        drop(wm);
+        self.broadcast_pivot_sync_to_peers(site, id, first_ts, seq, &canonical);
+        let _ = self.events.send(NetEvent::PivotSyncCommitted {
+            site,
+            id,
+            first_ts,
+            seq,
+            patch: canonical,
+        });
+        if let Some(ts) = accepted_ts {
+            emit_room_watermark_ack(&self.cmd, &self.roster, seq, revision, site, ts);
+        } else {
+            emit_room_watermark(&self.cmd, &self.roster, seq, revision);
+        }
+        Ok(())
+    }
+
+    /// Synchronize host shadow cell/style state after applying an oversize `recompute_targets` pivot patch.
+    pub(super) fn sync_host_recomputed_cells(
+        &self,
+        ops: Vec<Op>,
+        styles: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
+        fresh_overlay: Option<CellShiftOverlay>,
+    ) {
+        let _order = lock_unpoison(&self.order);
+        let mut wm = lock_unpoison(&self.wm);
+        if !ops.is_empty() {
+            wm.record_ops(ops.iter());
+            if let Some(max_ts) = ops.iter().map(|o| o.ts).max() {
+                self.clock.fetch_max(max_ts, Ordering::AcqRel);
+            }
+            update_host_shared_ops(
+                &self.state,
+                &self.delta,
+                &self.formula_keys,
+                &self.clock,
+                ops.into_iter().map(Arc::new),
+            );
+        }
+        let mut by_sheet: BTreeMap<usize, Vec<(u32, u32, sheetcore::style::CellStyle)>> =
+            BTreeMap::new();
+        let mut cleared = Vec::new();
+        for (sh, r, c, st) in styles {
+            if let Some(style) = st {
+                by_sheet.entry(sh).or_default().push((r, c, style));
+            } else {
+                cleared.push((sh, r, c));
+                by_sheet
+                    .entry(sh)
+                    .or_default()
+                    .push((r, c, sheetcore::style::CellStyle::default_dark()));
+            }
+        }
+        for (sheet, items) in by_sheet {
+            update_host_styles(&self.styles, &self.delta_styles, sheet, &items);
+            wm.record_styles(sheet, &items);
+        }
+        if !cleared.is_empty() {
+            let mut styles_guard = lock_unpoison(&self.styles);
+            let values = Arc::make_mut(&mut styles_guard);
+            for key in cleared {
+                values.remove_cow(&key);
+            }
+        }
+        let seq = wm.seq;
+        if let Some(ov) = fresh_overlay {
+            *lock_unpoison(&self.seed) = Some((seq, Arc::new(ov)));
+        }
+    }
+
     pub(super) fn capture_intro<'a>(
         &'a self,
         mut order: MutexGuard<'a, ()>,
@@ -890,22 +1427,28 @@ impl CellShiftHost {
                 return Err("该房间已使用局部插删，请升级客户端后加入".into());
             }
             let supports_current_overlay = capable && overlay_unicode_labels;
-            if (seq == 0 || !capable) && !self.has_app.load(Ordering::Acquire) {
+            if !self.has_app.load(Ordering::Acquire) {
                 let wm = lock_unpoison(&self.wm).seq;
                 let seed = lock_unpoison(&self.seed);
-                let mut intro = ShiftIntro::default();
-                if let Some((seed_wm, overlay)) = seed.as_ref() {
-                    if !table_image_sync && overlay.has_cell_images() {
-                        return Err("此工作簿含单元格图片，请升级客户端后加入".into());
+                if seq == 0 || !capable || seed.as_ref().is_some_and(|(seed_wm, _)| *seed_wm == wm) {
+                    let mut intro = ShiftIntro {
+                        overlay: None,
+                        receipt,
+                        seq: coord_ack_seq,
+                    };
+                    if let Some((seed_wm, overlay)) = seed.as_ref() {
+                        if !table_image_sync && overlay.has_cell_images() {
+                            return Err("此工作簿含单元格图片，请升级客户端后加入".into());
+                        }
+                        if !supports_current_overlay {
+                            overlay.check_legacy_v190_compatibility()?;
+                        }
+                        if capable && *seed_wm == wm {
+                            intro.overlay = Some(overlay.clone());
+                        }
                     }
-                    if !supports_current_overlay {
-                        overlay.check_legacy_v190_compatibility()?;
-                    }
-                    if capable && *seed_wm == wm {
-                        intro.overlay = Some(overlay.clone());
-                    }
+                    return Ok((order, intro));
                 }
-                return Ok((order, intro));
             }
             // A live host can change workbook metadata without advancing the room clock.
             // Check the current workbook even when the peer itself cannot consume overlays.
@@ -1144,6 +1687,77 @@ impl Net {
             .is_err()
         {
             self.finish_structure();
+            return Err("协作发送队列已关闭".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_host_pivot_sync(
+        &self,
+        id: u64,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        fresh_overlay: Option<CellShiftOverlay>,
+    ) -> Result<(u64, u64), String> {
+        let Some(host) = &self.shift_host else {
+            return Err("仅宿主可直接提交透视表同步".into());
+        };
+        host.commit_host_pivot_sync(self.site, id, patch, fresh_overlay)
+    }
+
+    pub(crate) fn sync_host_pivot_recompute_cells(
+        &self,
+        ops: Vec<Op>,
+        styles: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
+        fresh_overlay: Option<CellShiftOverlay>,
+    ) {
+        if let Some(host) = &self.shift_host {
+            host.sync_host_recomputed_cells(ops, styles, fresh_overlay);
+        }
+    }
+
+    pub(crate) fn ack_pivot_sync(&self, seq: u64) {
+        if let Some(host) = &self.shift_host {
+            host.ack(self.site, 0, seq);
+            return;
+        }
+        if !self.hosting && self.is_live() && seq != 0 && self.pivot_sync_cap.load(Ordering::Acquire) {
+            let _ = self.cmd.send(Cmd::GuestStructure(
+                self.connection_generation.load(Ordering::Acquire),
+                Msg::PivotSyncAck {
+                    site: self.site,
+                    seq,
+                },
+            ));
+        }
+    }
+
+    pub(crate) fn request_pivot_sync(
+        &self,
+        id: u64,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+    ) -> Result<(), String> {
+        if !self.is_live() || !self.pivot_sync_cap.load(Ordering::Acquire) {
+            return Err("协作连接不可用或宿主不支持透视表同步".into());
+        }
+        if id == 0 || !patch.wire_valid() {
+            return Err("无效的透视表同步操作".into());
+        }
+        fingerprint_pivot_sync(&patch)?;
+        let revision = self.structure_seen();
+        let msg = Msg::PivotSyncRequest {
+            site: self.site,
+            id,
+            revision,
+            patch,
+        };
+        if self
+            .cmd
+            .send(Cmd::GuestStructure(
+                self.connection_generation.load(Ordering::Acquire),
+                msg,
+            ))
+            .is_err()
+        {
             return Err("协作发送队列已关闭".into());
         }
         Ok(())

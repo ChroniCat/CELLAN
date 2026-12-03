@@ -1900,6 +1900,12 @@ impl CellShiftOverlay {
         }
     }
 
+    /// Whether this overlay carries an authoritative `pivot_models` list (true for
+    /// current producers; false for legacy overlays that omitted `pivot_models`).
+    pub fn has_pivot_models(&self) -> bool {
+        self.pivot_models.is_some()
+    }
+
     /// Reconcile `wb.sheets` to match this authoritative overlay's sheet list
     /// BEFORE applying cell snapshots and calling [`Self::apply_to`] /
     /// [`Self::apply_to_adopting_sheets`].

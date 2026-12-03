@@ -1471,8 +1471,34 @@ impl SheetApp {
                 },
             );
         } else {
+            let col_widths = build_col_width_deltas(
+                &before_widths,
+                &self.wb.sheets[target_sheet],
+                full_r.1,
+                full_r.3,
+            );
             let mut changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
             changed.push((target_sheet, anchor.0, anchor.1));
+            let was_shared_only = self.only_shared_or_pending_pivot_edits();
+            let sync_payload = (self.net.is_some() || self.room_lost).then(|| {
+                let temp_edit = PivotUndoEdit {
+                    relocation: None,
+                    target_sheet,
+                    inserted_sheets: Vec::new(),
+                    linked_charts,
+                    deltas,
+                    col_widths,
+                    pivots_before,
+                    pivots_after: self.wb.pivots.clone(),
+                    removed_before,
+                    removed_after: self.wb.pivots_removed_parts.clone(),
+                };
+                let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+                    label, &temp_edit, &self.wb, true,
+                );
+                let base_sheets = Self::pre_pivot_sheet_names(&self.wb, &patch, &[]);
+                (patch, base_sheets)
+            });
             let effects = sheetcore::tx::TxEffects {
                 recalc: sheetcore::tx::RecalcScope::Cells(changed),
                 invalidate_render_caches: true,
@@ -1480,6 +1506,9 @@ impl SheetApp {
                 ..Default::default()
             };
             self.apply_tx_effects(label, &effects);
+            if let Some((patch, base_sheets)) = sync_payload {
+                self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+            }
         }
         self.sync_same_sheet_pivot_revs_after_recalc(
             target_sheet,
@@ -1937,6 +1966,18 @@ impl SheetApp {
                     self.recompute_pivot_by_id(id, "打开文件时刷新透视表", false);
                 }
             }
+            return;
+        }
+        // Connected `pivot_sync` guests defer automatic background refresh to the host
+        // so host broadcasts a single authoritative `PivotSyncCommitted` (zero ping-pong).
+        // Local, solo host, multi-user host, offline `room_lost` guests, and legacy `!pivot_sync`
+        // guests run auto-refresh locally without restriction.
+        if !self.room_lost
+            && self
+                .net
+                .as_ref()
+                .is_some_and(|n| !n.hosting && n.is_live() && n.supports_pivot_sync())
+        {
             return;
         }
         let mut to_refresh = Vec::new();
