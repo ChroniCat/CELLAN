@@ -1819,6 +1819,9 @@ struct SheetApp {
     ctx_rects: Vec<egui::Rect>,
     /// 拖动选区移动（统一使用 SelectionHitZones 与最小提交阈值防误拖）
     cell_move: Option<grid::CellMoveDrag>,
+    /// 按下左键当帧命中「既有选区外框」时预先锁定的移动快照：
+    /// 后续 `drag_started()` 只允许消费该快照，防止点击未选中格的交界线后被新选区边框反劫持成搬移。
+    cell_move_armed: Option<grid::CellMoveDrag>,
     /// 按 Esc 取消拖拽后直到松开鼠标前屏蔽误框选/重入拖拽
     drag_cancelled_until_release: bool,
     /// 拖动行号/列标移动整行整列：(是否行, 起始索引, 行/列数)
@@ -3375,6 +3378,7 @@ impl SheetApp {
             ctx_menu: None,
             ctx_rects: Vec::new(),
             cell_move: None,
+            cell_move_armed: None,
             drag_cancelled_until_release: false,
             header_move: None,
             pending_autofit: None,
@@ -16542,11 +16546,12 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         if self.editing.is_none()
             && !self.dialog_modal
             && (self.cell_move.is_some()
+                || self.cell_move_armed.is_some()
                 || self.fill_drag.is_some()
                 || self.header_move.is_some())
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
-            let msg = if self.cell_move.is_some() {
+            let msg = if self.cell_move.is_some() || self.cell_move_armed.is_some() {
                 "已取消移动单元格"
             } else if self.fill_drag.is_some() {
                 "已取消自动填充"
@@ -16554,6 +16559,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 "已取消移动行/列"
             };
             self.cell_move = None;
+            self.cell_move_armed = None;
             self.fill_drag = None;
             self.header_move = None;
             self.grid_press = None;

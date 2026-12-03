@@ -301,6 +301,7 @@ impl SheetApp {
         if self.dialog_modal {
             self.grid_press = None;
             self.cell_move = None;
+            self.cell_move_armed = None;
             self.fill_drag = None;
             self.header_move = None;
         }
@@ -1466,6 +1467,7 @@ impl SheetApp {
                     if drag.dragged() || drag.drag_started() || drag.drag_stopped() || (drag.hovered() && ctx.input(|i| i.pointer.primary_pressed())) {
                         dragging_page_break = true;
                         self.grid_press = None;
+                        self.cell_move_armed = None;
                     }
                     if let Some(p) = drag.interact_pointer_pos() {
                         if drag.dragged() {
@@ -1481,6 +1483,7 @@ impl SheetApp {
             }
             if dragging_page_break {
                 self.grid_press = None;
+                self.cell_move_armed = None;
             }
             if dumping { dump.push(format!("page-breaks x={} y={}", breaks.0.len(), breaks.1.len())); }
             dragging_page_break
@@ -1698,6 +1701,9 @@ impl SheetApp {
                         || self.palette_open
                         || self.file_menu_open
                         || handle_under_pivot_overlay
+                        || self.grid_press.is_some()
+                        || self.cell_move.is_some()
+                        || self.cell_move_armed.is_some()
                     {
                         egui::Sense::hover()
                     } else {
@@ -1711,6 +1717,9 @@ impl SheetApp {
                     let handle_blocked = self.dialog_modal
                         || self.palette_open
                         || self.file_menu_open
+                        || self.grid_press.is_some()
+                        || self.cell_move.is_some()
+                        || self.cell_move_armed.is_some()
                         || resp_h.hover_pos().is_some_and(|p| {
                             self.ctx_rects.iter().any(|r| r.contains(p))
                                 || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
@@ -2102,6 +2111,7 @@ impl SheetApp {
             &tb_rects,
             (sx, sy, sw, sh),
             &hit_zones,
+            (er1, ec1, er2, ec2),
         );
 
         self.draw_validation_list(ctx, &surface, (sx, sy, sw, sh), dumping, &mut dump);
@@ -2265,6 +2275,7 @@ impl SheetApp {
             || self.row_drag.is_some()
             || self.header_move.is_some()
             || self.cell_move.is_some()
+            || self.cell_move_armed.is_some()
             || self.fill_drag.is_some()
         {
             return;

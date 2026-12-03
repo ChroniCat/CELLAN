@@ -18,6 +18,7 @@ impl SheetApp {
         self.col_drag = None;
         self.row_drag = None;
         self.cell_move = None;
+        self.cell_move_armed = None;
         self.fill_drag = None;
         self.header_move = None;
         self.grid_press = None;

@@ -20,6 +20,7 @@ impl SheetApp {
         self.border_brush = (self.border_brush != Some(mode)).then_some(mode);
         self.border_brush_start = None;
         self.grid_press = None;
+        self.cell_move_armed = None;
         self.format_painter = None;
     }
 
