@@ -19,6 +19,7 @@ impl SheetApp {
         self.invalid_gen = u64::MAX;
         self.cf_cache = None;
         self.cf_inputs.grid.invalidate_viewport();
+        self.cf_inputs.clear_sheet_lru();
         *self.view_axes_cache.borrow_mut() = None;
         self.normal_page_breaks.invalidate_layout_and_pivot_caches();
     }

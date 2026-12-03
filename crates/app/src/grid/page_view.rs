@@ -1,5 +1,29 @@
 use super::*;
 
+/// Compute the half-open index range `lo..hi` of items at `origin + i * stride` with width `item_span`
+/// that may intersect `[clip_min, clip_max]`, in O(1) time instead of scanning all `count` pages.
+#[inline]
+pub(crate) fn visible_page_index_range(
+    origin: f32,
+    stride: f32,
+    item_span: f32,
+    count: usize,
+    clip_min: f32,
+    clip_max: f32,
+) -> std::ops::Range<usize> {
+    if count == 0 || stride <= 0.0 || clip_max <= clip_min {
+        return 0..0;
+    }
+    let lo_f = ((clip_min - origin - item_span) / stride).floor();
+    let hi_f = ((clip_max - origin) / stride).ceil();
+    if hi_f <= 0.0 {
+        return 0..0;
+    }
+    let lo = if lo_f <= 0.0 { 0 } else { (lo_f as usize).min(count) };
+    let hi = (hi_f as usize).min(count);
+    if lo >= hi { 0..0 } else { lo..hi }
+}
+
 impl SheetApp {
     pub(super) fn draw_page_paper(&self, surface: &GridSurface) {
         let view = surface.view;
@@ -16,13 +40,29 @@ impl SheetApp {
             );
             let pp = painter.with_clip_rect(body_clip);
             pp.rect_filled(resp.rect, 0.0, Color32::from_rgb(191, 191, 191));
-            for k in 0..g.pages_x {
-                let left = body_x + PAGE_PAD + k as f32 * (g.paper_w + PAGE_GAP) - off_x;
+            let stride_x = g.paper_w + PAGE_GAP;
+            let stride_y = g.paper_h + PAGE_GAP;
+            let base_x = body_x + PAGE_PAD - off_x;
+            let base_y = body_y + PAGE_PAD - off_y;
+            let k_range = visible_page_index_range(
+                base_x, stride_x, g.paper_w, g.pages_x, body_clip.min.x, body_clip.max.x,
+            );
+            let j_range = visible_page_index_range(
+                base_y, stride_y, g.paper_h, g.pages_y, body_clip.min.y, body_clip.max.y,
+            );
+            if k_range.is_empty() || j_range.is_empty() {
+                return;
+            }
+            let hctx = (self.view_mode == 1).then(|| print_studio::make_header_ctx(&self.wb, self.sheet_idx));
+            let hf_col = Color32::from_rgb(100, 116, 139);
+            let hf_font = FontId::proportional(11.0);
+            for k in k_range {
+                let left = base_x + k as f32 * stride_x;
                 if left >= body_clip.max.x || left + g.paper_w <= body_clip.min.x {
                     continue;
                 }
-                for j in 0..g.pages_y {
-                    let top = body_y + PAGE_PAD + j as f32 * (g.paper_h + PAGE_GAP) - off_y;
+                for j in j_range.clone() {
+                    let top = base_y + j as f32 * stride_y;
                     if top >= body_clip.max.y || top + g.paper_h <= body_clip.min.y {
                         continue;
                     }
@@ -50,7 +90,7 @@ impl SheetApp {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if self.view_mode == 1 {
+                    if let Some(hctx) = hctx.as_ref() {
                         let sh = self.wb.sheet(self.sheet_idx);
                         let total_pg = (g.pages_x * g.pages_y).max(1);
                         let p_idx_1 = if sh.page.page_order_over_then_down {
@@ -64,15 +104,12 @@ impl SheetApp {
                             .map(|f| f.saturating_sub(1) as usize + p_idx_1)
                             .unwrap_or(p_idx_1);
                         let (hdr_tpl, ftr_tpl) = sh.page.header_footer_for_page(p_idx_1);
-                        let hctx = print_studio::make_header_ctx(&self.wb, self.sheet_idx);
-                        let hf_col = Color32::from_rgb(100, 116, 139);
-                        let hf_font = FontId::proportional(11.0);
                         if !hdr_tpl.is_empty() {
                             let (hl, hc, hr) = sheetcore::print::header_parts_with_ctx(
                                 hdr_tpl,
                                 disp_no,
                                 total_pg,
-                                Some(&hctx),
+                                Some(hctx),
                             );
                             let hy = top + g.mt * 0.5;
                             if !hl.is_empty() {
@@ -90,7 +127,7 @@ impl SheetApp {
                                 ftr_tpl,
                                 disp_no,
                                 total_pg,
-                                Some(&hctx),
+                                Some(hctx),
                             );
                             let fy = top + g.paper_h - g.mb * 0.5;
                             if !fl.is_empty() {
@@ -100,7 +137,7 @@ impl SheetApp {
                                 pp.text(egui::pos2(left + g.paper_w * 0.5, fy), Align2::CENTER_CENTER, fc, hf_font.clone(), hf_col);
                             }
                             if !fr.is_empty() {
-                                pp.text(egui::pos2(left + g.paper_w - g.mr, fy), Align2::RIGHT_CENTER, fr, hf_font, hf_col);
+                                pp.text(egui::pos2(left + g.paper_w - g.mr, fy), Align2::RIGHT_CENTER, fr, hf_font.clone(), hf_col);
                             }
                         }
                     }
@@ -124,9 +161,23 @@ impl SheetApp {
             );
             let pp = painter.with_clip_rect(body_clip);
             let gray = Color32::from_rgb(191, 191, 191);
-            for k in 0..g.pages_x.saturating_sub(1) {
-                let x0 =
-                    body_x + PAGE_PAD + k as f32 * (g.paper_w + PAGE_GAP) + g.paper_w - off_x;
+            let stride_x = g.paper_w + PAGE_GAP;
+            let stride_y = g.paper_h + PAGE_GAP;
+            let base_x = body_x + PAGE_PAD - off_x;
+            let base_y = body_y + PAGE_PAD - off_y;
+            let gap_k_range = visible_page_index_range(
+                base_x + g.paper_w,
+                stride_x,
+                PAGE_GAP,
+                g.pages_x.saturating_sub(1),
+                body_clip.min.x,
+                body_clip.max.x,
+            );
+            for k in gap_k_range {
+                let x0 = base_x + k as f32 * stride_x + g.paper_w;
+                if x0 + PAGE_GAP <= body_clip.min.x || x0 >= body_clip.max.x {
+                    continue;
+                }
                 pp.rect_filled(
                     Rect::from_min_max(
                         egui::pos2(x0, origin.y),
@@ -136,9 +187,19 @@ impl SheetApp {
                     gray,
                 );
             }
-            for j in 0..g.pages_y.saturating_sub(1) {
-                let y0 =
-                    body_y + PAGE_PAD + j as f32 * (g.paper_h + PAGE_GAP) + g.paper_h - off_y;
+            let gap_j_range = visible_page_index_range(
+                base_y + g.paper_h,
+                stride_y,
+                PAGE_GAP,
+                g.pages_y.saturating_sub(1),
+                body_clip.min.y,
+                body_clip.max.y,
+            );
+            for j in gap_j_range {
+                let y0 = base_y + j as f32 * stride_y + g.paper_h;
+                if y0 + PAGE_GAP <= body_clip.min.y || y0 >= body_clip.max.y {
+                    continue;
+                }
                 pp.rect_filled(
                     Rect::from_min_max(
                         egui::pos2(origin.x, y0),
@@ -174,10 +235,18 @@ impl SheetApp {
             if self.view_mode == 2 {
                 let over_then_down = self.wb.sheet(self.sheet_idx).page.page_order_over_then_down;
                 let first_no = self.wb.sheet(self.sheet_idx).page.first_page_number;
-                for k in 0..g.pages_x {
-                    let left = body_x + PAGE_PAD + k as f32 * (g.paper_w + PAGE_GAP) - off_x;
-                    for j in 0..g.pages_y {
-                        let top = body_y + PAGE_PAD + j as f32 * (g.paper_h + PAGE_GAP) - off_y;
+                let k_range = visible_page_index_range(
+                    base_x, stride_x, g.paper_w, g.pages_x, body_clip.min.x, body_clip.max.x,
+                );
+                let j_range = visible_page_index_range(
+                    base_y, stride_y, g.paper_h, g.pages_y, body_clip.min.y, body_clip.max.y,
+                );
+                let wm_font = FontId::new(34.0, family_named("default-bold"));
+                let tag_font = FontId::proportional(11.0);
+                for k in k_range {
+                    let left = base_x + k as f32 * stride_x;
+                    for j in j_range.clone() {
+                        let top = base_y + j as f32 * stride_y;
                         let r = Rect::from_min_size(
                             egui::pos2(left, top),
                             Vec2::new(g.paper_w, g.paper_h),
@@ -197,7 +266,7 @@ impl SheetApp {
                                 r.center(),
                                 Align2::CENTER_CENTER,
                                 &label,
-                                FontId::new(34.0, family_named("default-bold")),
+                                wm_font.clone(),
                                 Color32::from_rgba_unmultiplied(37, 99, 235, 42),
                             );
                             // 页眉小标签
@@ -205,7 +274,7 @@ impl SheetApp {
                                 egui::pos2(r.center().x, r.top() - 8.0),
                                 Align2::CENTER_CENTER,
                                 label,
-                                FontId::proportional(11.0),
+                                tag_font.clone(),
                                 Color32::from_rgb(37, 99, 235),
                             );
                         }

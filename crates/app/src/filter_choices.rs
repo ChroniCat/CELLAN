@@ -356,6 +356,7 @@ impl FilterPopup {
             ops_anchor: egui::Pos2::ZERO,
             focus_search: true,
             meta: None,
+            meta_loading: None,
             date_selected: std::collections::HashSet::new(),
             date_mode: false,
             color_open: false,
@@ -430,30 +431,54 @@ impl FilterPopup {
             };
 
             if range.2.saturating_sub(range.0) > 2048 && wake.is_some() {
-                let snap_sheet = sheet.clone();
+                // Lightweight snapshot: only cells, styles, and hidden-row intervals needed by
+                // `cascading_column_choices` + `collect_column_dates_and_colors` (no charts/pics/cf/dv/merges).
+                let mut snap_sheet = sheet.search_snapshot();
+                snap_sheet.hidden_rows = sheet.hidden_rows.clone();
+                snap_sheet.hidden_rows_user = sheet.hidden_rows_user.clone();
                 let snap_filter = filter.clone();
                 let snap_styles = styles.clone();
                 let allows_bg = allows.clone();
                 let cancel_bg = popup.cancel_load.clone();
                 let wake_bg = wake.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
+                let (meta_tx, meta_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    if let Some(list) = build_cascading(
-                        &snap_sheet,
-                        &snap_filter,
-                        col,
-                        &snap_styles,
-                        sys,
-                        allows_bg.as_deref(),
-                        wake_bg.clone(),
-                        &cancel_bg,
-                    ) && tx.send(list).is_ok()
+                    let (list_opt, meta) = std::thread::scope(|s| {
+                        let h_meta = s.spawn(|| {
+                            sheetcore::sort_filter::collect_column_dates_and_colors(
+                                &snap_sheet,
+                                &snap_styles,
+                                sys,
+                                range,
+                                col,
+                            )
+                        });
+                        let list = build_cascading(
+                            &snap_sheet,
+                            &snap_filter,
+                            col,
+                            &snap_styles,
+                            sys,
+                            allows_bg.as_deref(),
+                            wake_bg.clone(),
+                            &cancel_bg,
+                        );
+                        let meta = h_meta.join().ok();
+                        (list, meta)
+                    });
+                    if let Some(meta) = meta {
+                        let _ = meta_tx.send(meta);
+                    }
+                    if let Some(list) = list_opt
+                        && tx.send(list).is_ok()
                         && let Some(ctx) = wake_bg
                     {
                         ctx.request_repaint();
                     }
                 });
                 popup.loading = Some(rx);
+                popup.meta_loading = Some(meta_rx);
             } else if let Some(list) = build_cascading(
                 sheet,
                 filter,
@@ -505,6 +530,7 @@ impl FilterPopup {
             ops_anchor: egui::Pos2::ZERO,
             focus_search: true,
             meta: None,
+            meta_loading: None,
             date_selected: std::collections::HashSet::new(),
             date_mode: false,
             color_open: false,

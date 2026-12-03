@@ -458,15 +458,30 @@ pub(crate) fn enrich_ui_families(definitions: &mut egui::FontDefinitions) {
     definitions.families.insert(ui_italic_key, italic);
 }
 
+fn active_ctx_id() -> egui::Id {
+    egui::Id::new("cellan_system_font_ctx_active")
+}
+
 pub fn install(ctx: &egui::Context, mut definitions: egui::FontDefinitions) {
     enrich_ui_families(&mut definitions);
-    ctx.set_fonts(definitions);
-    ctx.data_mut(|data| data.insert_temp(revision_id(), next_generation()));
+    let in_place_ready = ctx.data(|data| data.get_temp::<bool>(active_ctx_id()).unwrap_or(false))
+        || ctx.cumulative_pass_nr() > 0;
+    if in_place_ready {
+        // Mid-session font registration: update epaint::Fonts in-place so existing
+        // parsed FontImpls and rasterized glyph atlas entries are preserved (no 35ms+ freeze).
+        ctx.fonts(|fonts| fonts.update_definitions_in_place(definitions));
+        ctx.data_mut(|data| data.insert_temp(revision_id(), next_generation()));
+        begin_frame(ctx);
+    } else {
+        ctx.set_fonts(definitions);
+        ctx.data_mut(|data| data.insert_temp(revision_id(), next_generation()));
+    }
 }
 
 /// set_fonts 在下一次绘制才生效。以当前 Context 实际接受的字体族为准，
 /// 后台只负责缓存字节，不能使其他窗口或正在绘制的帧提前使用新字体。
 pub fn begin_frame(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(active_ctx_id(), true));
     let revision = ctx.data_mut(|data| {
         *data.get_temp_mut_or_insert_with(revision_id(), next_generation)
     });

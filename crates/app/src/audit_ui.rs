@@ -46,8 +46,8 @@ pub(crate) struct PendingStructuralOp {
 /// 单份文档标签页专属的审计运行态（与 `ParkedDoc` 一同停放/恢复）
 #[derive(Clone, Default)]
 pub(crate) struct DocAuditState {
-    /// 上次已落盘（或打开时）的 CoW 工作簿基线，用于保存时 O(变化页数) 计算净差
-    pub baseline: Option<Box<Workbook>>,
+    /// 上次已落盘（或打开时）的 CoW 工作簿基线，用于保存时 O(变化页数) 计算净差（`Arc` 共享消除保存派发时的整簿克隆）
+    pub baseline: Option<Arc<Workbook>>,
     /// 最近一次完整核验结果（哈希链 + 签名 + 状态根 + 本机水印 + TOFU）
     pub verification: Option<AuditVerification>,
     /// 打开或恢复时若检测到绕过审计的外部修改/基线缺口，暂存当时观察到的正文哈希，下次合规保存永久写入链中
@@ -82,7 +82,7 @@ impl DocAuditState {
     /// 为新建空白工作簿初始化默认开启防篡改审计的运行态（零磁盘 I/O，首次保存 `.xlsx` 时自动生成签名基线）
     pub(crate) fn new_for_blank(wb: &Workbook) -> Self {
         Self {
-            baseline: Some(Box::new(wb.clone())),
+            baseline: Some(Arc::new(wb.clone())),
             auto_enable_disabled: false,
             ..Self::default()
         }
@@ -197,13 +197,21 @@ fn invert_structural_coord(
     }
 }
 
+/// Drop an old audit baseline workbook off the UI thread when we hold the last strong reference.
+#[inline]
+pub(crate) fn drop_audit_baseline_arc(old: Arc<Workbook>) {
+    if let Ok(wb) = Arc::try_unwrap(old) {
+        crate::drop_large_workbook_and_collect(wb);
+    }
+}
+
 /// Drop an old audit baseline workbook off the UI thread when it is large.
 pub(crate) fn replace_audit_baseline(
-    slot: &mut Option<Box<Workbook>>,
-    next: Option<Box<Workbook>>,
+    slot: &mut Option<Arc<Workbook>>,
+    next: Option<Arc<Workbook>>,
 ) {
     if let Some(old) = std::mem::replace(slot, next) {
-        crate::drop_large_workbook_and_collect(*old);
+        drop_audit_baseline_arc(old);
     }
 }
 
@@ -219,7 +227,7 @@ pub(crate) fn init_audit_state_fast(wb: &mut Workbook, path: Option<&Path>) -> D
             .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"))
     });
     DocAuditState {
-        baseline: Some(Box::new(wb.clone())),
+        baseline: Some(Arc::new(wb.clone())),
         auto_enable_disabled: is_xls || wb.audit.has_anomaly(),
         ..DocAuditState::default()
     }
@@ -386,7 +394,7 @@ impl SheetApp {
                     .extension()
                     .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"))
             });
-            self.audit_state.baseline = Some(Box::new(self.wb.clone()));
+            self.audit_state.baseline = Some(Arc::new(self.wb.clone()));
             self.audit_state.auto_enable_disabled = is_xls || self.wb.audit.has_anomaly();
             self.audit_state.rev_count_at_last_save = 0;
             return;
@@ -423,14 +431,14 @@ impl SheetApp {
         }
 
         if let Some(orig_base) = recovered_base {
-            self.audit_state.baseline = Some(Box::new(orig_base));
+            self.audit_state.baseline = Some(Arc::new(orig_base));
             self.audit_state.verification = sheetcore::audit::verify_workbook_audit(&self.wb);
             self.audit_state.rev_count_at_last_save = self.rev.len();
             return;
         }
 
         // 2. 无法取得原已签名基线：以当前恢复草稿作为后续编辑基线；若与上次签名状态不同，显式钉下恢复缺口
-        self.audit_state.baseline = Some(Box::new(self.wb.clone()));
+        self.audit_state.baseline = Some(Arc::new(self.wb.clone()));
         let ver = sheetcore::audit::verify_workbook_audit(&self.wb);
         if expected_hash.as_deref() != Some(cur_hash.as_str()) {
             self.audit_state.pending_external_gap = Some(cur_hash);
@@ -540,7 +548,7 @@ impl SheetApp {
                             }
                         }
                     } else if let Some((_, _, base)) = res.verified {
-                        crate::drop_large_workbook_and_collect(*base);
+                        drop_audit_baseline_arc(base);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -593,7 +601,7 @@ impl SheetApp {
                                 );
                             }
                         } else if let Some((_, _, base)) = res.verified {
-                            crate::drop_large_workbook_and_collect(*base);
+                            drop_audit_baseline_arc(base);
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -614,7 +622,7 @@ impl SheetApp {
         rev_len: usize,
         arc: Arc<AuditLog>,
         ver: Option<AuditVerification>,
-        verified_baseline: Box<Workbook>,
+        verified_baseline: Arc<Workbook>,
         synced_event_seq: u64,
         had_concurrent_edits: bool,
     ) {
@@ -704,7 +712,7 @@ impl SheetApp {
                 self.wb.audit.parse_error = None;
                 self.wb.audit.strip_on_save = false;
                 self.wb.dirty = true;
-                self.audit_state.baseline = Some(Box::new(self.wb.clone()));
+                self.audit_state.baseline = Some(Arc::new(self.wb.clone()));
                 self.audit_state.dirty_cell_authors.clear();
                 self.audit_state.dirty_merge_authors.clear();
                 self.audit_state.dirty_bulk_ops.clear();
@@ -1190,9 +1198,17 @@ impl SheetApp {
             .map(|(&site, (seq, _))| (site, *seq))
             .collect();
 
+        let prior_clean_verified = (wb.audit.log.is_none() && auto_enable)
+            || audit_state.verification.as_ref().is_some_and(|v| {
+                v.severity == AuditSeverity::Verified
+                    && v.issues.is_empty()
+                    && !v.has_external_gap()
+            });
+
         tasks.next_audit_ctx = Some(AuditSaveContext {
             baseline: audit_state.baseline.clone(),
             auto_enable,
+            prior_clean_verified,
             committer,
             keypair: kp,
             action,
@@ -1232,10 +1248,10 @@ impl SheetApp {
             let had_audit = audit_rcpt.as_ref().is_some_and(|r| r.cleared_for_xls)
                 || audit_state.verification.is_some();
             if let Some(old_base) = audit_state.baseline.take() {
-                crate::drop_large_workbook_and_collect(*old_base);
+                drop_audit_baseline_arc(old_base);
             }
             if let Some(rcpt) = audit_rcpt {
-                crate::drop_large_workbook_and_collect(*rcpt.baseline);
+                drop_audit_baseline_arc(rcpt.baseline);
             }
             *audit_state = DocAuditState::default();
             if is_xls {
@@ -1282,7 +1298,7 @@ impl SheetApp {
                 audit_state.rev_count_at_last_save.max(rcpt.committed_rev_len);
         } else {
             if !wb.dirty {
-                replace_audit_baseline(&mut audit_state.baseline, Some(Box::new(wb.clone())));
+                replace_audit_baseline(&mut audit_state.baseline, Some(Arc::new(wb.clone())));
             }
             audit_state.dirty_bulk_ops.clear();
             audit_state.pending_structural_ops.clear();
@@ -1385,7 +1401,7 @@ impl SheetApp {
                     doc_uid,
                     doc_gen,
                     event_seq,
-                    verified: Some((arc, ver, Box::new(wb_snap))),
+                    verified: Some((arc, ver, Arc::new(wb_snap))),
                 });
             });
             return;
@@ -1410,7 +1426,7 @@ impl SheetApp {
         self.wb.audit.parse_error = None;
         audit_store::record_verified_watermark(self.wb.path.as_deref(), &arc);
         let ver = audit_store::verify_workbook_full(self.wb.path.as_deref(), &self.wb, my_pk.as_deref());
-        let verified_base = Box::new(self.wb.clone());
+        let verified_base = Arc::new(self.wb.clone());
         let seq = self.audit_state.next_event_seq;
         Self::apply_verified_audit_sync_for(
             &mut self.wb,
@@ -2766,7 +2782,7 @@ mod tests {
 
         // 5. 宿主应用访客改动并通过 DocumentTasks 后台保存生成第 #2 版协作提交
         let mut host_audit_state = DocAuditState::default();
-        host_audit_state.baseline = Some(Box::new(host_wb.clone()));
+        host_audit_state.baseline = Some(Arc::new(host_wb.clone()));
         host_audit_state.peer_identities.insert(2, verified_guest.clone());
         host_audit_state.dirty_cell_authors.insert(
             (host_wb.sheets[0].identity, 0, 1),

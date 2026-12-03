@@ -554,6 +554,7 @@ pub(crate) struct PreparedCell {
     pub cf_icon: Option<cf::IconMark>,
     pub accounting_line: Option<(Color32, bool)>,
     pub spark_idx: Option<usize>,
+    pub has_cell_image: bool,
     pub text: PreparedText,
 }
 
@@ -596,6 +597,9 @@ pub(crate) struct RetainedViewport {
     /// Cached visible in-cell `IMAGE`/`DISPIMG` resolutions for the current viewport so
     /// Tier-2 `viewport_hit` frames do zero grid scans and zero `cell_images::resolve` calls.
     pub cell_images: Vec<(sheetcore::cell_images::ImageSpec, Rect, Option<[u8; 3]>)>,
+    /// Coordinates of visible anchor cells whose formula passed `formula_might_be_cell_image`,
+    /// collected during `record_quadrant_cell` so `canvas.rs` never scans 800 cells per scroll frame.
+    pub cell_image_candidates: Vec<(u32, u32)>,
 }
 
 /// 录制象限绘制输出：
@@ -822,6 +826,7 @@ impl RetainedGridCache {
         self.viewport.extra_sparks.clear();
         self.viewport.extra_icons.clear();
         self.viewport.cell_images.clear();
+        self.viewport.cell_image_candidates.clear();
     }
 
     /// 局部淘汰单格/小批量脏格及其同行依赖溢出的邻格，保留其余未改动单元格的 `Galley`。
@@ -1074,6 +1079,26 @@ fn cf_sheet_expression_flags(cf_sheet: &cf::CfSheet) -> (bool, bool) {
     (expressions, cross_expressions)
 }
 
+const SHEET_RENDER_LRU_CAP: usize = 6;
+const SHEET_STASH_MAX_CELLS: usize = 4_096;
+
+struct SheetRenderStash {
+    sheet_id: u64,
+    sheet: Option<(u64, CellVersion, DateSystem)>,
+    observed: (u64, u64),
+    generation: u64,
+    definitions: cf::CfSheet,
+    index: cf::RuleIndex,
+    cf_rule_formulas: sheetcore::formula::RuleFormulas,
+    expressions: bool,
+    cross_expressions: bool,
+    stat_area: u64,
+    cf_stats: cf::CfStats,
+    cf_cache: Option<CfViewportCache>,
+    merges: MergeCache,
+    grid: RetainedGridCache,
+}
+
 #[derive(Default)]
 pub(super) struct Rules {
     pub index: cf::RuleIndex,
@@ -1094,6 +1119,14 @@ pub(super) struct Rules {
     /// 图表局部坐标系 `(0, 0, w, h)` 形状缓存，键为 `(chart_idx, [w_bits, h_bits])`，存 `(single_chart_fp, Arc<[Shape]>)`。
     pub(crate) charts: HashMap<(usize, [u32; 2]), (u64, Arc<[Shape]>)>,
     pub(crate) charts_epoch: Option<(u64, u64, u64, DateSystem, FontAtlasId)>,
+    /// Bounded per-sheet render LRU keyed by `sheet.identity` so switching tabs back and forth
+    /// reuses `RuleIndex`, `CfStats`, `cf_cache`, `MergeCache`, and `RetainedGridCache` in O(1).
+    active_sheet_id: Option<u64>,
+    lru_wb_epoch: u64,
+    sheet_lru: Vec<SheetRenderStash>,
+    /// Per-context row/column header text galley cache (keyed by `(is_col, index, color_u32)`).
+    header_galley_epoch: Option<(u32, u64, FontAtlasId)>,
+    header_galleys: HashMap<(bool, u32, u32), Arc<egui::Galley>>,
 }
 
 /// Result of `Rules::refresh_responsive`: distinguishes a full cache wipe (definitions,
@@ -1111,6 +1144,133 @@ pub(crate) enum CfRefreshOutcome {
 }
 
 impl Rules {
+    #[inline]
+    pub fn clear_sheet_lru(&mut self) {
+        self.sheet_lru.clear();
+    }
+
+    /// Stash the outgoing sheet's CF/merge/retained-grid caches into the bounded per-sheet LRU
+    /// and restore the incoming sheet's caches (if cached for the same `wb_epoch`).
+    pub fn activate_sheet(
+        &mut self,
+        sheet_id: u64,
+        wb_epoch: u64,
+        cf_stats: &mut cf::CfStats,
+        cf_cache: &mut Option<CfViewportCache>,
+        cf_stats_gen: &mut u64,
+    ) {
+        if self.lru_wb_epoch != wb_epoch {
+            self.sheet_lru.clear();
+            self.lru_wb_epoch = wb_epoch;
+        }
+        if self.active_sheet_id == Some(sheet_id) {
+            return;
+        }
+        if let Some(old_id) = self.active_sheet_id {
+            let mut old_grid = std::mem::take(&mut self.grid);
+            if old_grid.cells.len() > SHEET_STASH_MAX_CELLS {
+                old_grid.cells.clear();
+                old_grid.row_occupied_cols.clear();
+            }
+            let stash = SheetRenderStash {
+                sheet_id: old_id,
+                sheet: self.sheet.take(),
+                observed: self.observed,
+                generation: self.generation,
+                definitions: std::mem::take(&mut self.definitions),
+                index: std::mem::take(&mut self.index),
+                cf_rule_formulas: std::mem::take(&mut self.cf_rule_formulas),
+                expressions: self.expressions,
+                cross_expressions: self.cross_expressions,
+                stat_area: self.stat_area,
+                cf_stats: std::mem::take(cf_stats),
+                cf_cache: cf_cache.take(),
+                merges: std::mem::take(&mut self.merges),
+                grid: old_grid,
+            };
+            if let Some(pos) = self.sheet_lru.iter().position(|s| s.sheet_id == old_id) {
+                self.sheet_lru.remove(pos);
+            }
+            self.sheet_lru.push(stash);
+            while self.sheet_lru.len() > SHEET_RENDER_LRU_CAP {
+                self.sheet_lru.remove(0);
+            }
+        }
+        if let Some(pos) = self.sheet_lru.iter().position(|s| s.sheet_id == sheet_id) {
+            let restored = self.sheet_lru.remove(pos);
+            self.sheet = restored.sheet;
+            self.observed = restored.observed;
+            self.generation = restored.generation;
+            self.definitions = restored.definitions;
+            self.index = restored.index;
+            self.cf_rule_formulas = restored.cf_rule_formulas;
+            self.expressions = restored.expressions;
+            self.cross_expressions = restored.cross_expressions;
+            self.stat_area = restored.stat_area;
+            *cf_stats = restored.cf_stats;
+            *cf_cache = restored.cf_cache;
+            self.merges = restored.merges;
+            self.grid = restored.grid;
+            if *cf_stats_gen != u64::MAX {
+                *cf_stats_gen = self.generation;
+            }
+        } else {
+            self.sheet = None;
+            self.observed = (0, 0);
+            self.generation = self.generation.wrapping_add(1);
+            self.definitions = Default::default();
+            self.index = Default::default();
+            self.cf_rule_formulas = Default::default();
+            self.expressions = false;
+            self.cross_expressions = false;
+            self.stat_area = 0;
+            *cf_stats = Default::default();
+            *cf_cache = None;
+            self.merges = MergeCache::default();
+            self.grid = RetainedGridCache::default();
+        }
+        self.active_sheet_id = Some(sheet_id);
+    }
+
+    /// Cached header label galley (`A..XFD` / `1..1048576`) avoiding per-frame `String`
+    /// allocation and `epaint::layout` across ~65 visible row/column headers.
+    #[inline]
+    pub fn header_galley(
+        &mut self,
+        painter: &egui::Painter,
+        font: &egui::FontId,
+        fonts_gen: u64,
+        is_col: bool,
+        idx: u32,
+        color: Color32,
+    ) -> Arc<egui::Galley> {
+        let epoch = (
+            painter.pixels_per_point().to_bits(),
+            fonts_gen,
+            FontAtlasId::current(painter.ctx()),
+        );
+        if self.header_galley_epoch.as_ref() != Some(&epoch) {
+            self.header_galleys.clear();
+            self.header_galley_epoch = Some(epoch);
+        }
+        let color_bits = u32::from_le_bytes(color.to_array());
+        let key = (is_col, idx, color_bits);
+        if let Some(g) = self.header_galleys.get(&key) {
+            return g.clone();
+        }
+        if self.header_galleys.len() >= 1024 {
+            self.header_galleys.clear();
+        }
+        let text = if is_col {
+            crate::col_label(idx)
+        } else {
+            (idx + 1).to_string()
+        };
+        let g = painter.layout_no_wrap(text, font.clone(), color);
+        self.header_galleys.insert(key, g.clone());
+        g
+    }
+
     #[inline]
     pub fn has_definitions(&self) -> bool {
         !self.definitions.blocks.is_empty()
@@ -2602,6 +2762,7 @@ mod tests {
             accounting_line: None,
             cf_icon: None,
             spark_idx: None,
+            has_cell_image: false,
             text: PreparedText::Empty,
         };
         cache.cells.insert((0, 0), mk(cache.content_rev, false));

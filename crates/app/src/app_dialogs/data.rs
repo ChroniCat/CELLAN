@@ -701,8 +701,42 @@ impl SheetApp {
             .as_ref()
             .map(|f| f.dynamic_filters.contains_key(&col))
             .unwrap_or(false);
-        // 懒扫描日期层级树与单元格填充/字体色元数据
-        if st.meta.is_none() {
+        // 接收后台并行预计算的日期层级树与单元格颜色元数据；小表或非级联弹窗再按需懒扫描
+        let apply_filter_meta = |st: &mut crate::FilterPopup,
+                                 sh: &sheetcore::Sheet,
+                                 meta: sheetcore::sort_filter::ColumnFilterMeta| {
+            if !meta.dates.is_empty() {
+                let existing = sh.filter.as_ref().and_then(|f| f.date_groups.get(&col));
+                st.date_selected.clear();
+                for (&y, months) in &meta.dates {
+                    for (&m, days) in months {
+                        for &d in days {
+                            let ok = existing.is_none_or(|items| {
+                                items.iter().any(|g| g.matches(y, m, d))
+                            });
+                            if ok {
+                                st.date_selected.insert((y, m, d));
+                            }
+                        }
+                    }
+                }
+                st.date_mode = existing.is_some() || !meta.dates.is_empty();
+            }
+            st.meta = Some(meta);
+        };
+        if let Some(rx) = st.meta_loading.take() {
+            match rx.try_recv() {
+                Ok(meta) => {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    apply_filter_meta(&mut st, sh, meta);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    st.meta_loading = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if st.meta.is_none() && st.loading.is_none() && st.meta_loading.is_none() {
             if let Some(range) = filter_range {
                 let sh = self.wb.sheet(self.sheet_idx);
                 let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
@@ -712,24 +746,7 @@ impl SheetApp {
                     range,
                     col,
                 );
-                if !meta.dates.is_empty() {
-                    let existing = sh.filter.as_ref().and_then(|f| f.date_groups.get(&col));
-                    st.date_selected.clear();
-                    for (&y, months) in &meta.dates {
-                        for (&m, days) in months {
-                            for &d in days {
-                                let ok = existing.is_none_or(|items| {
-                                    items.iter().any(|g| g.matches(y, m, d))
-                                });
-                                if ok {
-                                    st.date_selected.insert((y, m, d));
-                                }
-                            }
-                        }
-                    }
-                    st.date_mode = existing.is_some() || !meta.dates.is_empty();
-                }
-                st.meta = Some(meta);
+                apply_filter_meta(&mut st, sh, meta);
             }
         }
         let sh = self.wb.sheet(self.sheet_idx);

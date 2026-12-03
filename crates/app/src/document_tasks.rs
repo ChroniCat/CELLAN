@@ -30,10 +30,13 @@ impl StructuralCalculation {
 
 #[derive(Clone)]
 pub(crate) struct AuditSaveContext {
-    pub baseline: Option<Box<Workbook>>,
+    pub baseline: Option<std::sync::Arc<Workbook>>,
     /// 当工作簿尚未落盘过审计日志（新建空白簿或首次在 CELLAN 编辑保存的旧 `.xlsx`）时为 `true`，
     /// 保存到 `.xlsx`/`.xlsm` 时自动以基线建立创世提交 `#1` 并把本轮净改动追加为 `#2`。
     pub auto_enable: bool,
+    /// 保存前已确认原链洁净通过核验（或本次将由本机密钥首次建立创世提交），
+    /// 允许保存完成后复用已算出的 `current_state_hash` 跳过重复的第 3 遍整簿 SHA-256。
+    pub prior_clean_verified: bool,
     pub committer: sheetcore::audit::AuditAuthor,
     pub keypair: sheetcore::audit::AuditKeyPair,
     pub action: String,
@@ -55,7 +58,7 @@ pub(crate) struct AuditSaveContext {
 
 #[derive(Clone)]
 pub(crate) struct AuditSaveReceipt {
-    pub baseline: Box<Workbook>,
+    pub baseline: std::sync::Arc<Workbook>,
     pub committed_bulk_seq: u64,
     pub committed_structural_seq: u64,
     pub committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
@@ -78,7 +81,7 @@ pub(crate) struct AuditSyncAsyncResult {
     pub verified: Option<(
         std::sync::Arc<sheetcore::audit::AuditLog>,
         Option<sheetcore::audit::AuditVerification>,
-        Box<Workbook>,
+        std::sync::Arc<Workbook>,
     )>,
 }
 
@@ -244,6 +247,9 @@ pub(crate) struct DocumentTasks {
     /// Dedicated side channel for parallel post-open audit verification, revision log, recent list,
     /// and saved views so `open_rx` keeps its exact `Loaded -> DepsReady/Recalced` protocol.
     pub open_aux_rx: Option<Receiver<super::OpenAuxData>>,
+    /// Worker-computed external-link trust result (`0 = unknown, 1 = no untrusted links, 2 = untrusted`)
+    /// so `poll_open` skips re-scanning 90k+ formulas on the UI thread when `DepsReady`/`Recalced` arrives.
+    pub open_untrusted_xlinks: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// When `true`, the open worker delivers `OpenAuxData` on `open_aux_rx` in parallel with
     /// dependency building so `OpenMsg::Loaded` does zero sync disk I/O or full-workbook hashing.
     pub open_aux_pending: bool,
@@ -899,11 +905,20 @@ impl DocumentTasks {
             let is_xls = target
                 .extension()
                 .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"));
-            let mut audit_saved_receipt: Option<AuditSaveReceipt> = None;
+            struct AuditSavePendingMeta {
+                committed_bulk_seq: u64,
+                committed_structural_seq: u64,
+                committed_merge_seqs: std::collections::HashMap<(u64, (u32, u32, u32, u32)), u64>,
+                committed_attest_seqs: std::collections::HashMap<u32, u64>,
+                consumed_external_gap: bool,
+                cleared_for_xls: bool,
+                committed_rev_len: usize,
+                clean_state_hash: Option<String>,
+            }
+            let mut audit_saved_meta: Option<AuditSavePendingMeta> = None;
             if is_xls {
                 if let Some(ctx) = audit_ctx {
-                    audit_saved_receipt = Some(AuditSaveReceipt {
-                        baseline: Box::new(Workbook::new_blank()),
+                    audit_saved_meta = Some(AuditSavePendingMeta {
                         committed_bulk_seq: ctx.committed_bulk_seq,
                         committed_structural_seq: ctx.committed_structural_seq,
                         committed_merge_seqs: ctx.committed_merge_seqs,
@@ -911,22 +926,46 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: true,
                         committed_rev_len: ctx.committed_rev_len,
-                        precomputed_verification: None,
+                        clean_state_hash: None,
                     });
                 }
             } else if let Some(ctx) = audit_ctx
                 && !target.extension().is_some_and(|ext|["xlsb","et","ett"].iter().any(|fmt|ext.eq_ignore_ascii_case(fmt))) {
                 let now_ms = sheetcore::revision::now_ms();
+                let mut precomputed_cur_state_hash: Option<String> = None;
                 // 默认开启防篡改审计：对新建工作簿或首次经 CELLAN 编辑保存的旧 .xlsx，
                 // 先以打开/新建基线生成创世提交 #1，再将本轮净变更追加为 #2。
+                // 当基线与当前快照独立时并行计算两者的状态根哈希，消除串行双倍整簿 SHA-256。
                 if snapshot.audit.log.is_none() && ctx.auto_enable && !snapshot.audit.has_anomaly() {
-                    let genesis_wb = ctx.baseline.as_deref().unwrap_or(&snapshot);
-                    match sheetcore::audit::AuditLog::enable(
-                        genesis_wb,
-                        ctx.committer.clone(),
-                        &ctx.keypair,
-                        now_ms,
-                    ) {
+                    let enable_res = if let Some(base) = ctx.baseline.as_deref() {
+                        let (res, snap_hash) = std::thread::scope(|s| {
+                            let committer = ctx.committer.clone();
+                            let keypair = &ctx.keypair;
+                            let h_enable = s.spawn(move || {
+                                sheetcore::audit::AuditLog::enable(base, committer, keypair, now_ms)
+                            });
+                            let snap_hash = sheetcore::audit::workbook_state_hash(&snapshot);
+                            let res = h_enable
+                                .join()
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("审计创世签名线程异常退出")));
+                            (res, snap_hash)
+                        });
+                        precomputed_cur_state_hash = Some(snap_hash);
+                        res
+                    } else {
+                        let res = sheetcore::audit::AuditLog::enable(
+                            &snapshot,
+                            ctx.committer.clone(),
+                            &ctx.keypair,
+                            now_ms,
+                        );
+                        if let Ok(ref init_log) = res {
+                            precomputed_cur_state_hash =
+                                init_log.head_state_hash().map(|s| s.to_string());
+                        }
+                        res
+                    };
+                    match enable_res {
                         Ok(mut init_log) => {
                             init_log.bind_workbook_sheets(&mut snapshot);
                             snapshot.audit.log = Some(std::sync::Arc::new(init_log));
@@ -940,16 +979,19 @@ impl DocumentTasks {
                     }
                 }
                 if let Some(existing_log) = snapshot.audit.log.as_ref() {
-                    let cur_state_hash = sheetcore::audit::workbook_state_hash(&snapshot);
+                    let cur_state_hash = precomputed_cur_state_hash
+                        .unwrap_or_else(|| sheetcore::audit::workbook_state_hash(&snapshot));
                     let state_changed = existing_log.head_state_hash() != Some(cur_state_hash.as_str());
                     let mut effective_gap = ctx.external_gap_hash.clone();
+                    let co_signers_empty = ctx.co_signers.is_empty();
+                    let had_gap_before = ctx.had_external_gap || effective_gap.is_some();
                     if let Some(base) = ctx.baseline.as_deref() {
                         let mut next_log = (**existing_log).clone();
                         let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
                         match next_log.append_commit_from_diff_with_state_hash(
                             base,
                             &snapshot,
-                            cur_state_hash,
+                            cur_state_hash.clone(),
                             ctx.committer,
                             &ctx.keypair,
                             &ctx.action,
@@ -958,7 +1000,7 @@ impl DocumentTasks {
                             &ctx.bulk_ops,
                             &ctx.structural_ops,
                             &ctx.co_signers,
-                            effective_gap,
+                            effective_gap.clone(),
                             commit_ts,
                             state_changed,
                         ) {
@@ -1012,13 +1054,13 @@ impl DocumentTasks {
                             let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
                             match next_log.append_commit_with_state_hash(
                                 &snapshot,
-                                cur_state_hash,
+                                cur_state_hash.clone(),
                                 ctx.committer,
                                 &ctx.keypair,
                                 &ctx.action,
                                 &delta,
                                 &ctx.co_signers,
-                                effective_gap,
+                                effective_gap.clone(),
                                 commit_ts,
                             ) {
                                 Ok(_) => {
@@ -1034,8 +1076,19 @@ impl DocumentTasks {
                             }
                         }
                     }
-                    audit_saved_receipt = Some(AuditSaveReceipt {
-                        baseline: Box::new(snapshot.clone()),
+                    let head_matches = snapshot
+                        .audit
+                        .log
+                        .as_ref()
+                        .and_then(|l| l.head_state_hash())
+                        == Some(cur_state_hash.as_str());
+                    let clean_state_hash = (ctx.prior_clean_verified
+                        && co_signers_empty
+                        && !had_gap_before
+                        && effective_gap.is_none()
+                        && head_matches)
+                        .then_some(cur_state_hash);
+                    audit_saved_meta = Some(AuditSavePendingMeta {
                         committed_bulk_seq: ctx.committed_bulk_seq,
                         committed_structural_seq: ctx.committed_structural_seq,
                         committed_merge_seqs: ctx.committed_merge_seqs,
@@ -1043,7 +1096,7 @@ impl DocumentTasks {
                         consumed_external_gap: ctx.had_external_gap,
                         cleared_for_xls: false,
                         committed_rev_len: ctx.committed_rev_len,
-                        precomputed_verification: None,
+                        clean_state_hash,
                     });
                 }
             }
@@ -1087,23 +1140,73 @@ impl DocumentTasks {
                     {
                         let _ = history_tx.send(format!("工作簿已保存，本地版本历史提示：{error:#}"));
                     }
-                    if let (Some(atx), Some(mut audit_rcpt)) = (audit_base_tx, audit_saved_receipt) {
-                        if !audit_rcpt.cleared_for_xls && snapshot.audit.log.is_some() {
-                            if let Some(log) = snapshot.audit.log.as_ref() {
+                    let mut precomputed_verification = None;
+                    if let (Some(_), Some(meta)) = (audit_base_tx.as_ref(), audit_saved_meta.as_ref()) {
+                        if !meta.cleared_for_xls && let Some(log) = snapshot.audit.log.as_ref() {
+                            let ver = if let Some(clean_hash) = meta.clean_state_hash.as_ref() {
+                                Some(crate::audit_store::verify_after_clean_save(
+                                    Some(&target),
+                                    log,
+                                    clean_hash.clone(),
+                                    audit_my_pubkey.as_deref(),
+                                ))
+                            } else {
                                 crate::audit_store::record_verified_watermark(Some(&target), log);
-                            }
-                            let ver = crate::audit_store::verify_workbook_full(
-                                Some(&target),
-                                &snapshot,
-                                audit_my_pubkey.as_deref(),
-                            );
-                            audit_rcpt.precomputed_verification = Some(ver);
+                                crate::audit_store::verify_workbook_full(
+                                    Some(&target),
+                                    &snapshot,
+                                    audit_my_pubkey.as_deref(),
+                                )
+                            };
+                            precomputed_verification = Some(ver);
                         }
-                        let _ = atx.send(audit_rcpt);
                     }
-                    (receipt, revisions.map(|revisions| CalculatedSnapshot {
-                        revisions, workbook: Box::new(snapshot),
-                    }), workbook_time)
+                    let (calculated, baseline_for_receipt) = match revisions {
+                        Some(revisions) => {
+                            let base = audit_saved_meta
+                                .as_ref()
+                                .map(|m| {
+                                    if m.cleared_for_xls {
+                                        std::sync::Arc::new(Workbook::new_blank())
+                                    } else {
+                                        std::sync::Arc::new(snapshot.clone())
+                                    }
+                                });
+                            (
+                                Some(CalculatedSnapshot {
+                                    revisions,
+                                    workbook: Box::new(snapshot),
+                                }),
+                                base,
+                            )
+                        }
+                        None => {
+                            let base = audit_saved_meta.as_ref().map(|m| {
+                                if m.cleared_for_xls {
+                                    std::sync::Arc::new(Workbook::new_blank())
+                                } else {
+                                    std::sync::Arc::new(snapshot)
+                                }
+                            });
+                            (None, base)
+                        }
+                    };
+                    if let (Some(atx), Some(meta), Some(baseline)) =
+                        (audit_base_tx, audit_saved_meta, baseline_for_receipt)
+                    {
+                        let _ = atx.send(AuditSaveReceipt {
+                            baseline,
+                            committed_bulk_seq: meta.committed_bulk_seq,
+                            committed_structural_seq: meta.committed_structural_seq,
+                            committed_merge_seqs: meta.committed_merge_seqs,
+                            committed_attest_seqs: meta.committed_attest_seqs,
+                            consumed_external_gap: meta.consumed_external_gap,
+                            cleared_for_xls: meta.cleared_for_xls,
+                            committed_rev_len: meta.committed_rev_len,
+                            precomputed_verification,
+                        });
+                    }
+                    (receipt, calculated, workbook_time)
                 })
                 .map_err(|e| format!("保存失败: {e:#}"));
             let _ = tx.send(result);
