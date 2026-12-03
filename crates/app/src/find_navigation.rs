@@ -2100,4 +2100,65 @@ mod tests {
             vec![2]
         );
     }
+
+    #[test]
+    fn context_menu_filter_by_cell_fill_and_font_color_and_fingerprint_multi_color() {
+        use sheetcore::sort_filter::{ColorFilter, Filter};
+
+        let _env = crate::test_env::TestEnv::new("ctx-menu-color-filter");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let blue = [180, 210, 255];
+        let red = [210, 30, 30];
+        let blue_id = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some(blue);
+            app.wb.styles.intern(st)
+        };
+        let red_id = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.color = red;
+            app.wb.styles.intern(st)
+        };
+        app.wb.sheets[0].set(0, 0, text("单号"));
+        app.wb.sheets[0].set(1, 0, text("A1"));
+        app.wb.sheets[0].set(2, 0, text("A2"));
+        app.wb.sheets[0].set(3, 0, text("A3"));
+        app.wb.sheets[0].set_style(1, 0, blue_id);
+        app.wb.sheets[0].set_style(2, 0, red_id);
+
+        // 右键菜单必须暴露底色/字色筛选入口
+        let rows = app.cell_ctx_menu_rows();
+        let filter_sub = rows.iter().find(|r| r.label == "筛选").unwrap();
+        assert!(filter_sub.children.iter().any(|r| r.act == Some(CtxAct::FilterByCellFillColor) && r.enabled));
+        assert!(filter_sub.children.iter().any(|r| r.act == Some(CtxAct::FilterByCellFontColor) && r.enabled));
+
+        // 选中蓝色行 -> 右键按底色筛选 -> 隐藏第 2、3 行 -> Ctrl+Z 完整撤销
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.ctx_menu_run(CtxAct::FilterByCellFillColor, 0, &ctx);
+        assert!(app.wb.sheets[0].hidden_rows.contains(&2));
+        assert!(app.wb.sheets[0].hidden_rows.contains(&3));
+        assert!(!app.wb.sheets[0].hidden_rows.contains(&1));
+        app.do_undo(false);
+        assert!(app.wb.sheets[0].hidden_rows.is_empty());
+
+        // 选中红字行 -> 右键按字色筛选 -> 仅保留红字行
+        app.sel = (2, 0);
+        app.sel_end = (2, 0);
+        app.ctx_menu_run(CtxAct::FilterByCellFontColor, 0, &ctx);
+        assert!(app.wb.sheets[0].hidden_rows.contains(&1));
+        assert!(app.wb.sheets[0].hidden_rows.contains(&3));
+        assert!(!app.wb.sheets[0].hidden_rows.contains(&2));
+
+        // grid_render_cache::filter_fingerprint 必须区分 multi_color_filters
+        let base_f = Filter::new(0, 0, 3, 0);
+        let mut multi_f = Filter::new(0, 0, 3, 0);
+        multi_f.set_col_colors(0, vec![ColorFilter::Fill(Some(blue)), ColorFilter::Font(red)]);
+        assert_ne!(
+            crate::grid_render_cache::filter_fingerprint(Some(&base_f)),
+            crate::grid_render_cache::filter_fingerprint(Some(&multi_f)),
+            "多色筛选必须改变 filter_fingerprint 以刷新表头漏斗图标"
+        );
+    }
 }

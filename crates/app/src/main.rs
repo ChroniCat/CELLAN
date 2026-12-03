@@ -2570,6 +2570,8 @@ enum CtxAct {
     EditComment,
     DeleteComment,
     FilterByCellValue,
+    FilterByCellFillColor,
+    FilterByCellFontColor,
     // 行号 / 列标
     SetRowHeight,
     SetColWidth,
@@ -2899,6 +2901,8 @@ fn ctx_menu_rows(has_filter: bool) -> Vec<CtxRow> {
             if has_filter {
                 vec![
                     CtxRow::item("按所选单元格的值筛选", None, "", CtxAct::FilterByCellValue),
+                    CtxRow::item("按所选单元格的颜色筛选", None, "", CtxAct::FilterByCellFillColor),
+                    CtxRow::item("按所选单元格的字体颜色筛选", None, "", CtxAct::FilterByCellFontColor),
                     CtxRow::item("清除筛选条件", None, "", CtxAct::ClearFilter),
                     CtxRow::item("重新应用", None, "", CtxAct::ReapplyFilter),
                     CtxRow::item("关闭筛选", None, "", CtxAct::DisableFilter),
@@ -2906,6 +2910,8 @@ fn ctx_menu_rows(has_filter: bool) -> Vec<CtxRow> {
             } else {
                 vec![
                     CtxRow::item("按所选单元格的值筛选", None, "", CtxAct::FilterByCellValue),
+                    CtxRow::item("按所选单元格的颜色筛选", None, "", CtxAct::FilterByCellFillColor),
+                    CtxRow::item("按所选单元格的字体颜色筛选", None, "", CtxAct::FilterByCellFontColor),
                     CtxRow::item("筛选", None, "Ctrl+Shift+L", CtxAct::ToggleFilter),
                 ]
             },
@@ -33066,6 +33072,8 @@ impl SheetApp {
                         | CtxAct::SortCustom
                         | CtxAct::ToggleFilter
                         | CtxAct::FilterByCellValue
+                        | CtxAct::FilterByCellFillColor
+                        | CtxAct::FilterByCellFontColor
                 )
             {
                 return false;
@@ -33333,6 +33341,8 @@ impl SheetApp {
             CtxAct::EditComment => self.open_note_editor(Some(ctx)),
             CtxAct::DeleteComment => self.delete_comments_in_selection("删除批注"),
             CtxAct::FilterByCellValue => self.filter_by_cell_value(),
+            CtxAct::FilterByCellFillColor => self.filter_by_cell_fill_color(),
+            CtxAct::FilterByCellFontColor => self.filter_by_cell_font_color(),
             CtxAct::SetRowHeight => {
                 let h = self.wb.sheet(self.sheet_idx).rows.size(self.sel.0);
                 self.size_dlg = Some((false, h));

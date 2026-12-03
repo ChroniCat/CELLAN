@@ -1625,6 +1625,11 @@ pub(crate) fn filter_fingerprint(
         x = (x ^ (x >> 28)).wrapping_mul(0x517c_c1b7_2722_0a95);
         acc ^= x;
     }
+    for &c in f.multi_color_filters.keys() {
+        let mut x = (u64::from(c) << 6) | 13;
+        x = (x ^ (x >> 24)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        acc ^= x;
+    }
     for &c in f.top_filters.keys() {
         let mut x = (u64::from(c) << 4) | 7;
         x = (x ^ (x >> 26)).wrapping_mul(0x94d0_49bb_1331_11eb);
