@@ -532,6 +532,8 @@ pub struct OverlayFilter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     color_filters: Vec<(u32, ColorFilter)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    multi_color_filters: Vec<(u32, Vec<ColorFilter>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     top_filters: Vec<(u32, TopFilter)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dynamic_filters: Vec<(u32, DynamicFilter)>,
@@ -565,6 +567,12 @@ impl OverlayFilter {
         let mut color_filters: Vec<(u32, ColorFilter)> =
             f.color_filters.iter().map(|(&c, &v)| (c, v)).collect();
         color_filters.sort_unstable_by_key(|(c, _)| *c);
+        let mut multi_color_filters: Vec<(u32, Vec<ColorFilter>)> = f
+            .multi_color_filters
+            .iter()
+            .map(|(&c, v)| (c, v.clone()))
+            .collect();
+        multi_color_filters.sort_unstable_by_key(|(c, _)| *c);
         let mut top_filters: Vec<(u32, TopFilter)> =
             f.top_filters.iter().map(|(&c, &v)| (c, v)).collect();
         top_filters.sort_unstable_by_key(|(c, _)| *c);
@@ -577,6 +585,7 @@ impl OverlayFilter {
             criteria,
             date_groups,
             color_filters,
+            multi_color_filters,
             top_filters,
             dynamic_filters,
         }
@@ -588,6 +597,7 @@ impl OverlayFilter {
             .saturating_add(self.criteria.len())
             .saturating_add(self.date_groups.iter().map(|(_, v)| 1 + v.len()).sum())
             .saturating_add(self.color_filters.len())
+            .saturating_add(self.multi_color_filters.iter().map(|(_, v)| 1 + v.len()).sum())
             .saturating_add(self.top_filters.len())
             .saturating_add(self.dynamic_filters.len())
     }
@@ -616,6 +626,10 @@ impl OverlayFilter {
                 .iter()
                 .all(|(c, _)| *c < crate::sync::MAX_COLS)
             && self
+                .multi_color_filters
+                .iter()
+                .all(|(c, _)| *c < crate::sync::MAX_COLS)
+            && self
                 .top_filters
                 .iter()
                 .all(|(c, _)| *c < crate::sync::MAX_COLS)
@@ -636,6 +650,7 @@ impl OverlayFilter {
             criteria: self.criteria.iter().cloned().collect(),
             date_groups: self.date_groups.iter().cloned().collect(),
             color_filters: self.color_filters.iter().copied().collect(),
+            multi_color_filters: self.multi_color_filters.iter().cloned().collect(),
             top_filters: self.top_filters.iter().copied().collect(),
             dynamic_filters: self.dynamic_filters.iter().copied().collect(),
         }

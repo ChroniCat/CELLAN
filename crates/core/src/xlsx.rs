@@ -1546,7 +1546,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                     if !f.allows.is_empty()
                         || !f.criteria.is_empty()
                         || !f.date_groups.is_empty()
-                        || !f.color_filters.is_empty()
+                        || f.has_any_color_filter()
                     {
                         if let Some(map) = &manual_hidden {
                             let user_ivs = map.get(&sheet.name).cloned().unwrap_or_default();
@@ -4420,7 +4420,7 @@ fn try_load_ooxml_from_memory(
                     if !f.allows.is_empty()
                         || !f.criteria.is_empty()
                         || !f.date_groups.is_empty()
-                        || !f.color_filters.is_empty()
+                        || f.has_any_color_filter()
                     {
                         if let Some(map) = &manual_hidden {
                             let user_ivs = map.get(&sheet.name).cloned().unwrap_or_default();
@@ -5390,7 +5390,7 @@ fn save_plain_at(
                     || ((fresh_base || s.source_part.is_none())
                         && s.filter
                             .as_ref()
-                            .is_some_and(|f| !f.color_filters.is_empty())))
+                            .is_some_and(|f| f.has_any_color_filter())))
         });
     let any_page = !delta_summary.handled_page && wb.sheets.iter().any(|s| s.page_dirty);
     let any_arr = fail_step_active && !can_bypass && wb.sheets.iter().any(|s| !s.arrays.is_empty());
@@ -5873,7 +5873,7 @@ fn apply_cf_patch(
             let has_color_filter = sheet
                 .filter
                 .as_ref()
-                .is_some_and(|f| !f.color_filters.is_empty());
+                .is_some_and(|f| f.has_any_color_filter());
             let filter_needed = !handled_filter_sheets.contains(&sheet.identity)
                 && (sheet.filter_dirty || (do_filter && has_color_filter));
             let af = if do_filter && filter_needed {

@@ -21,10 +21,24 @@ pub struct SearchOpts {
     pub use_wildcards: bool,
     /// 在单元格批注（notes）中查找
     pub in_comments: bool,
+    /// 仅搜索可见行：跳过筛选隐藏行（`hidden_rows`）和手动隐藏行（`hidden_rows_user`）
+    pub skip_hidden: bool,
     /// 按格式筛选：匹配单元格填充色（`Some(Some(rgb))` = 指定色，`Some(None)` = 无填充，`None` = 不限）
     pub match_fill: Option<Option<[u8; 3]>>,
+    /// 按格式筛选：匹配单元格字体颜色（`Some(rgb)` = 指定色，`None` = 不限）
+    pub match_font_color: Option<[u8; 3]>,
     /// 按格式筛选：匹配加粗状态（`Some(true/false)` = 必须匹配，`None` = 不限）
     pub match_bold: Option<bool>,
+}
+
+impl SearchOpts {
+    /// 是否启用了任意格式筛选条件（填充色 / 字体色 / 加粗）。
+    #[inline]
+    pub fn has_format_filter(&self) -> bool {
+        self.match_fill.is_some()
+            || self.match_font_color.is_some()
+            || self.match_bold.is_some()
+    }
 }
 
 /// 搜索推进顺序：行优先（默认）或列优先。
@@ -457,7 +471,7 @@ struct StyleSearchCache {
 impl StyleSearchCache {
     fn build(styles: &crate::style::StyleTable, opts: &SearchOpts) -> Self {
         let len = styles.len().max(1);
-        let has_fmt = opts.match_fill.is_some() || opts.match_bold.is_some();
+        let has_fmt = opts.has_format_filter();
         let mut text_verbatim = Vec::with_capacity(len);
         let mut is_general = Vec::with_capacity(len);
         let mut pure_ascii_numeric_fmt = Vec::with_capacity(len);
@@ -474,6 +488,7 @@ impl StyleSearchCache {
             pure_ascii_numeric_fmt.push(is_gen || style_is_pure_ascii_numeric_fmt(&st.format));
             if has_fmt {
                 let ok = opts.match_fill.is_none_or(|f| st.fill == f)
+                    && opts.match_font_color.is_none_or(|c| st.color == c)
                     && opts.match_bold.is_none_or(|b| st.bold == b);
                 any_matches_format |= ok;
                 matches_format.push(ok);
@@ -593,7 +608,15 @@ impl<'a> PreparedSearch<'a> {
 
     #[inline]
     fn has_format_filter(&self) -> bool {
-        self.opts.match_fill.is_some() || self.opts.match_bold.is_some()
+        self.opts.has_format_filter()
+    }
+
+    #[inline]
+    fn includes_styled_blanks(&self) -> bool {
+        self.needle.is_empty()
+            && !self.opts.in_formula
+            && !self.opts.in_comments
+            && self.opts.match_fill.is_some_and(|f| f.is_some())
     }
 
     #[inline]
@@ -604,6 +627,11 @@ impl<'a> PreparedSearch<'a> {
         let st = wb.styles.get(sh.style_of(row, col));
         if let Some(want_fill) = self.opts.match_fill
             && st.fill != want_fill
+        {
+            return false;
+        }
+        if let Some(want_fc) = self.opts.match_font_color
+            && st.color != want_fc
         {
             return false;
         }
@@ -664,6 +692,12 @@ impl<'a> PreparedSearch<'a> {
             return self.matches_str(f);
         }
         let val_cow = cell.value();
+        if self.needle.is_empty() {
+            return match val_cow.as_ref() {
+                crate::model::Value::Empty => self.includes_styled_blanks(),
+                _ => self.has_format_filter(),
+            };
+        }
         match val_cow.as_ref() {
             crate::model::Value::Empty => false,
             crate::model::Value::Text(s) => {
@@ -737,6 +771,70 @@ impl<'a> PreparedSearch<'a> {
     }
 }
 
+#[inline]
+fn row_is_hidden(sh: &crate::model::Sheet, row: u32) -> bool {
+    (!sh.hidden_rows.is_empty() && sh.hidden_rows.contains(&row))
+        || (!sh.hidden_rows_user.is_empty() && sh.hidden_rows_user.contains(&row))
+}
+
+enum PageHidden {
+    None,
+    Partial([u64; 4]),
+    All,
+}
+
+fn fill_hidden_mask(ivs: &[(u32, u32)], base: u32, mask: &mut [u64; 4]) {
+    if ivs.is_empty() {
+        return;
+    }
+    let page_hi = base + PAGE_ROWS - 1;
+    let mut idx = ivs.partition_point(|&(_, hi)| hi < base);
+    while idx < ivs.len() {
+        let (lo, hi) = ivs[idx];
+        if lo > page_hi {
+            break;
+        }
+        let a = lo.saturating_sub(base) as usize;
+        let b = (hi.min(page_hi) - base) as usize;
+        let wa = a / 64;
+        let wb = b / 64;
+        if wa == wb {
+            let count = b - a + 1;
+            let bits = if count == 64 {
+                !0u64
+            } else {
+                ((1u64 << count) - 1) << (a % 64)
+            };
+            mask[wa] |= bits;
+        } else {
+            mask[wa] |= !0u64 << (a % 64);
+            for w in (wa + 1)..wb {
+                mask[w] = !0u64;
+            }
+            let rem = (b % 64) + 1;
+            let end_bits = if rem == 64 { !0u64 } else { (1u64 << rem) - 1 };
+            mask[wb] |= end_bits;
+        }
+        idx += 1;
+    }
+}
+
+fn page_hidden_mask(sh: &crate::model::Sheet, base: u32) -> PageHidden {
+    if sh.hidden_rows.is_empty() && sh.hidden_rows_user.is_empty() {
+        return PageHidden::None;
+    }
+    let mut mask = [0u64; 4];
+    fill_hidden_mask(sh.hidden_rows.intervals(), base, &mut mask);
+    fill_hidden_mask(sh.hidden_rows_user.intervals(), base, &mut mask);
+    if mask == [0u64; 4] {
+        PageHidden::None
+    } else if mask == [!0u64; 4] {
+        PageHidden::All
+    } else {
+        PageHidden::Partial(mask)
+    }
+}
+
 fn search_comments_on_sheet(
     wb: &Workbook,
     si: usize,
@@ -748,6 +846,8 @@ fn search_comments_on_sheet(
     if sh.notes.is_empty() && sh.threads.is_empty() {
         return Some(Vec::new());
     }
+    let skip_hidden = prep.opts.skip_hidden
+        && (!sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty());
     let mut keys: Vec<crate::model::CellRef> =
         Vec::with_capacity(sh.notes.len() + sh.threads.len());
     keys.extend(sh.notes.keys().copied());
@@ -760,6 +860,9 @@ fn search_comments_on_sheet(
             && cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
         {
             return None;
+        }
+        if skip_hidden && row_is_hidden(sh, k.row) {
+            continue;
         }
         if !rects.is_empty()
             && !rects.iter().any(|&(r1, c1, r2, c2)| {
@@ -794,6 +897,7 @@ fn scan_slab_in_range(
     base: u32,
     col: u32,
     slab: &ColSlab,
+    hidden_mask: Option<&[u64; 4]>,
     r_lo: u32,
     r_hi: u32,
     prior_rects: &[(u32, u32, u32, u32)],
@@ -859,10 +963,14 @@ fn scan_slab_in_range(
         let hi = end - 1;
         let start_w = start / 64;
         let end_w = hi / 64;
+        let empty_needle = prep.needle.is_empty();
         let is_gen = style_cache.is_general(sid);
-        let fmt = if is_gen { "" } else { wb.styles.get(sid).format.as_str() };
+        let fmt = if is_gen || empty_needle { "" } else { wb.styles.get(sid).format.as_str() };
         for w in start_w..=end_w {
             let mut bits = ns.present[w];
+            if let Some(hm) = hidden_mask {
+                bits &= !hm[w];
+            }
             if w == start_w {
                 bits &= !0u64 << (start % 64);
             }
@@ -884,13 +992,17 @@ fn scan_slab_in_range(
                     {
                         return false;
                     }
-                    let n = ns.values[r_off];
-                    let matched = if is_gen {
-                        crate::model::with_formatted_number(n, |s| prep.matches_str(s))
+                    let matched = if empty_needle {
+                        true
                     } else {
-                        let formatted =
-                            crate::style::format_value(&crate::model::Value::Number(n), fmt);
-                        prep.matches_str(&formatted)
+                        let n = ns.values[r_off];
+                        if is_gen {
+                            crate::model::with_formatted_number(n, |s| prep.matches_str(s))
+                        } else {
+                            let formatted =
+                                crate::style::format_value(&crate::model::Value::Number(n), fmt);
+                            prep.matches_str(&formatted)
+                        }
                     };
                     if matched {
                         out.push(Hit { sheet: si, row, col });
@@ -932,7 +1044,13 @@ fn scan_slab_in_range(
         }
         for (off, &code) in codes[start..end].iter().enumerate() {
             if dict_hit[code as usize] {
-                let row = base + (start + off) as u32;
+                let r_off = start + off;
+                if let Some(hm) = hidden_mask
+                    && (hm[r_off >> 6] & (1u64 << (r_off & 63))) != 0
+                {
+                    continue;
+                }
+                let row = base + r_off as u32;
                 if !prior_rects
                     .iter()
                     .any(|&(pr1, pc1, pr2, pc2)| pr1 <= row && row <= pr2 && pc1 <= col && col <= pc2)
@@ -951,6 +1069,9 @@ fn scan_slab_in_range(
     let sparse_sc = page_sc.map(Arc::as_ref);
     for w in start_w..=end_w {
         let mut bits = mask[w];
+        if let Some(hm) = hidden_mask {
+            bits &= !hm[w];
+        }
         if w == start_w {
             bits &= !0u64 << (start % 64);
         }
@@ -990,9 +1111,122 @@ fn scan_slab_in_range(
     true
 }
 
+/// Scan explicit styled blank cells (cells with an explicit `sh.styles` entry but no stored
+/// entry in `sh.cells()`) when running a format-only search with a concrete non-empty fill color.
+/// Cells already present in `sh.cells()` are masked out via `occupied_mask` to prevent duplicates.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn scan_styled_blanks_in_range(
+    si: usize,
+    style_cache: &StyleSearchCache,
+    base: u32,
+    col: u32,
+    scol: &StyleColumn,
+    occupied_mask: [u64; 4],
+    hidden_mask: Option<&[u64; 4]>,
+    r_lo: u32,
+    r_hi: u32,
+    prior_rects: &[(u32, u32, u32, u32)],
+    visited: &mut usize,
+    cancelled: Option<&AtomicBool>,
+    out: &mut Vec<Hit>,
+) -> bool {
+    let start = r_lo as usize;
+    let end = (r_hi as usize + 1).min(PAGE_ROWS as usize);
+    if start >= end {
+        return true;
+    }
+    let hi = end - 1;
+    let start_w = start / 64;
+    let end_w = hi / 64;
+    match scol {
+        StyleColumn::Uniform(sid) => {
+            if !style_cache.matches_format(*sid) {
+                return true;
+            }
+            for w in start_w..=end_w {
+                let mut bits = !occupied_mask[w];
+                if let Some(hm) = hidden_mask {
+                    bits &= !hm[w];
+                }
+                if w == start_w {
+                    bits &= !0u64 << (start % 64);
+                }
+                if w == end_w && (hi % 64) < 63 {
+                    bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                }
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let row = base + (w * 64 + tz) as u32;
+                    if !prior_rects
+                        .iter()
+                        .any(|&(pr1, pc1, pr2, pc2)| pr1 <= row && row <= pr2 && pc1 <= col && col <= pc2)
+                    {
+                        *visited += 1;
+                        if (*visited & 511) == 0
+                            && cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            return false;
+                        }
+                        out.push(Hit { sheet: si, row, col });
+                    }
+                }
+            }
+        }
+        StyleColumn::Sparse { rows, ids } => {
+            let mut rank: usize = rows[..start_w].iter().map(|m| m.count_ones() as usize).sum();
+            for w in start_w..=end_w {
+                let word = rows[w];
+                if word == 0 {
+                    continue;
+                }
+                if w == start_w && (start % 64) != 0 {
+                    let below_mask = (1u64 << (start % 64)) - 1;
+                    rank += (word & below_mask).count_ones() as usize;
+                }
+                let mut bits = word;
+                if w == start_w {
+                    bits &= !0u64 << (start % 64);
+                }
+                if w == end_w && (hi % 64) < 63 {
+                    bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                }
+                let occ = occupied_mask[w];
+                let hid = hidden_mask.map_or(0, |hm| hm[w]);
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let sid = ids[rank];
+                    rank += 1;
+                    let bit = 1u64 << tz;
+                    if (occ & bit) != 0 || (hid & bit) != 0 || !style_cache.matches_format(sid) {
+                        continue;
+                    }
+                    let row = base + (w * 64 + tz) as u32;
+                    if !prior_rects
+                        .iter()
+                        .any(|&(pr1, pc1, pr2, pc2)| pr1 <= row && row <= pr2 && pc1 <= col && col <= pc2)
+                    {
+                        *visited += 1;
+                        if (*visited & 511) == 0
+                            && cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            return false;
+                        }
+                        out.push(Hit { sheet: si, row, col });
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 struct SheetStyleFlags {
     has_any_styles: bool,
     has_row_styles: bool,
+    skip_hidden: bool,
 }
 
 fn search_workbook_pages(
@@ -1007,6 +1241,7 @@ fn search_workbook_pages(
     if prep.has_format_filter() && !style_cache.any_matches_format {
         return Some(Vec::new());
     }
+    let include_styled_blanks = prep.includes_styled_blanks();
     let norm_rects: Vec<(u32, u32, u32, u32)> = rects
         .iter()
         .map(|&(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
@@ -1022,33 +1257,64 @@ fn search_workbook_pages(
                 || !sh.row_styles.is_empty()
                 || !sh.col_styles.is_empty(),
             has_row_styles: !sh.row_styles.is_empty(),
+            skip_hidden: prep.opts.skip_hidden
+                && (!sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty()),
         })
         .collect();
 
-    // Collect all `(sheet_idx, page_idx, &Page)` work items in strictly ascending `(si, pi)` order.
-    let mut work: Vec<(usize, u32, &Arc<crate::store::Page>)> = Vec::new();
+    // Collect all `(sheet_idx, page_idx, Option<&Page>, Option<&StylePage>)` work items
+    // in strictly ascending `(si, pi)` order.
+    let mut work: Vec<(
+        usize,
+        u32,
+        Option<&Arc<crate::store::Page>>,
+        Option<&Arc<crate::store::StylePage>>,
+    )> = Vec::new();
     let mut total_cells = 0usize;
     for (si, sh) in wb.sheets.iter().enumerate() {
         if sheet.is_some_and(|only| only != si) {
             continue;
         }
-        if sh.is_empty() {
+        if sh.is_empty() && (!include_styled_blanks || sh.styles.is_empty()) {
             continue;
         }
         total_cells += sh.len();
-        if norm_rects.is_empty() {
+        if include_styled_blanks && !sh.styles.is_empty() {
+            total_cells += sh.styles.len();
+            let mut pis: Vec<u32> = Vec::new();
+            if norm_rects.is_empty() {
+                for (pi, _) in sh.cells().iter_pages() {
+                    pis.push(pi);
+                }
+                for (pi, _) in sh.styles.iter_pages() {
+                    pis.push(pi);
+                }
+            } else {
+                for (pi, _) in sh.cells().iter_pages_in(min_p, max_p) {
+                    pis.push(pi);
+                }
+                for (pi, _) in sh.styles.iter_pages_in(min_p, max_p) {
+                    pis.push(pi);
+                }
+            }
+            pis.sort_unstable();
+            pis.dedup();
+            for pi in pis {
+                work.push((si, pi, sh.cells().page(pi), sh.styles.page(pi)));
+            }
+        } else if norm_rects.is_empty() {
             for (pi, page) in sh.cells().iter_pages() {
                 if prep.opts.in_formula && !page.may_have_formula {
                     continue;
                 }
-                work.push((si, pi, page));
+                work.push((si, pi, Some(page), None));
             }
         } else {
             for (pi, page) in sh.cells().iter_pages_in(min_p, max_p) {
                 if prep.opts.in_formula && !page.may_have_formula {
                     continue;
                 }
-                work.push((si, pi, page));
+                work.push((si, pi, Some(page), None));
             }
         }
     }
@@ -1059,48 +1325,31 @@ fn search_workbook_pages(
     let sort_page_row_major = order == SearchOrder::RowMajor;
     let scan_one_page = |si: usize,
                          pi: u32,
-                         page: &crate::store::Page,
+                         page_opt: Option<&crate::store::Page>,
+                         style_page_opt: Option<&crate::store::StylePage>,
                          visited: &mut usize,
                          out: &mut Vec<Hit>|
      -> bool {
         let sh = &wb.sheets[si];
         let fl = &sheet_flags[si];
         let base = pi * PAGE_ROWS;
-        let page_start = out.len();
-        if norm_rects.is_empty() {
-            for (col, slab) in page.cols.iter_entries() {
-                if !scan_slab_in_range(
-                    wb,
-                    si,
-                    sh,
-                    prep,
-                    style_cache,
-                    fl.has_any_styles,
-                    fl.has_row_styles,
-                    pi,
-                    base,
-                    col,
-                    slab,
-                    0,
-                    PAGE_ROWS - 1,
-                    &[],
-                    visited,
-                    cancelled,
-                    out,
-                ) {
-                    return false;
+        let hidden_buf: [u64; 4];
+        let hidden_mask: Option<&[u64; 4]> = if fl.skip_hidden {
+            match page_hidden_mask(sh, base) {
+                PageHidden::None => None,
+                PageHidden::All => return true,
+                PageHidden::Partial(m) => {
+                    hidden_buf = m;
+                    Some(&hidden_buf)
                 }
             }
         } else {
-            let page_hi = base + PAGE_ROWS - 1;
-            for (i, &(r1, c1, r2, c2)) in norm_rects.iter().enumerate() {
-                if r2 < base || r1 > page_hi {
-                    continue;
-                }
-                let r_lo = r1.saturating_sub(base);
-                let r_hi = (r2 - base).min(PAGE_ROWS - 1);
-                let prior = &norm_rects[..i];
-                for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+            None
+        };
+        let page_start = out.len();
+        if norm_rects.is_empty() {
+            if let Some(page) = page_opt {
+                for (col, slab) in page.cols.iter_entries() {
                     if !scan_slab_in_range(
                         wb,
                         si,
@@ -1113,14 +1362,105 @@ fn search_workbook_pages(
                         base,
                         col,
                         slab,
-                        r_lo,
-                        r_hi,
-                        prior,
+                        hidden_mask,
+                        0,
+                        PAGE_ROWS - 1,
+                        &[],
                         visited,
                         cancelled,
                         out,
                     ) {
                         return false;
+                    }
+                }
+            }
+            if let Some(sp) = style_page_opt {
+                for col in sp.iter_nonempty_cols(0, u32::MAX) {
+                    let Some(scol) = sp.get_col(col) else {
+                        continue;
+                    };
+                    let occ = page_opt
+                        .and_then(|p| p.cols.get(col))
+                        .map_or([0u64; 4], |slab| slab.row_mask());
+                    if !scan_styled_blanks_in_range(
+                        si,
+                        style_cache,
+                        base,
+                        col,
+                        scol,
+                        occ,
+                        hidden_mask,
+                        0,
+                        PAGE_ROWS - 1,
+                        &[],
+                        visited,
+                        cancelled,
+                        out,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            let page_hi = base + PAGE_ROWS - 1;
+            for (i, &(r1, c1, r2, c2)) in norm_rects.iter().enumerate() {
+                if r2 < base || r1 > page_hi {
+                    continue;
+                }
+                let r_lo = r1.saturating_sub(base);
+                let r_hi = (r2 - base).min(PAGE_ROWS - 1);
+                let prior = &norm_rects[..i];
+                if let Some(page) = page_opt {
+                    for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+                        if !scan_slab_in_range(
+                            wb,
+                            si,
+                            sh,
+                            prep,
+                            style_cache,
+                            fl.has_any_styles,
+                            fl.has_row_styles,
+                            pi,
+                            base,
+                            col,
+                            slab,
+                            hidden_mask,
+                            r_lo,
+                            r_hi,
+                            prior,
+                            visited,
+                            cancelled,
+                            out,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(sp) = style_page_opt {
+                    for col in sp.iter_nonempty_cols(c1, c2) {
+                        let Some(scol) = sp.get_col(col) else {
+                            continue;
+                        };
+                        let occ = page_opt
+                            .and_then(|p| p.cols.get(col))
+                            .map_or([0u64; 4], |slab| slab.row_mask());
+                        if !scan_styled_blanks_in_range(
+                            si,
+                            style_cache,
+                            base,
+                            col,
+                            scol,
+                            occ,
+                            hidden_mask,
+                            r_lo,
+                            r_hi,
+                            prior,
+                            visited,
+                            cancelled,
+                            out,
+                        ) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -1140,11 +1480,18 @@ fn search_workbook_pages(
         let mut out = Vec::new();
         let mut visited = 0usize;
         let ok = crate::formula::with_date_system(wb.date_system, || {
-            for &(si, pi, page) in &work {
+            for &(si, pi, page_opt, sp_opt) in &work {
                 if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return false;
                 }
-                if !scan_one_page(si, pi, page, &mut visited, &mut out) {
+                if !scan_one_page(
+                    si,
+                    pi,
+                    page_opt.map(Arc::as_ref),
+                    sp_opt.map(Arc::as_ref),
+                    &mut visited,
+                    &mut out,
+                ) {
                     return false;
                 }
             }
@@ -1181,14 +1528,21 @@ fn search_workbook_pages(
                     }
                     let end = (start + chunk_len).min(work.len());
                     let mut local = Vec::new();
-                    for &(si, pi, page) in &work[start..end] {
+                    for &(si, pi, page_opt, sp_opt) in &work[start..end] {
                         if aborted.load(Ordering::Relaxed)
                             || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
                         {
                             aborted.store(true, Ordering::Relaxed);
                             return;
                         }
-                        if !scan_one_page(si, pi, page, &mut visited, &mut local) {
+                        if !scan_one_page(
+                            si,
+                            pi,
+                            page_opt.map(Arc::as_ref),
+                            sp_opt.map(Arc::as_ref),
+                            &mut visited,
+                            &mut local,
+                        ) {
                             aborted.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -1219,13 +1573,20 @@ fn search_workbook_pages(
 
 /// A snapshot search can stop when its query or document has been superseded.
 /// Overlapping selection rectangles are tested in one pass, so a cell is counted once.
+///
+/// Format-only search (`needle.is_empty() && opts.has_format_filter()`):
+/// - Always matches non-empty cells whose effective style satisfies `match_fill`,
+///   `match_font_color`, and `match_bold` (respecting `opts.skip_hidden`).
+/// - When searching by a concrete fill color (`opts.match_fill == Some(Some(rgb))`) outside
+///   formula/comment mode, also matches blank cells that carry an explicit matching cell style
+///   in `sh.styles` (and stored `Value::Empty` cells with matching style), without enumerating
+///   unbounded blank rows/columns.
 pub fn scoped_hits(
     wb: &Workbook, sheet: Option<usize>, rects: &[(u32, u32, u32, u32)],
     needle: &str, opts: &SearchOpts, order: SearchOrder,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Vec<Hit> {
-    let has_fmt = opts.match_fill.is_some() || opts.match_bold.is_some();
-    if needle.is_empty() && !has_fmt {
+    if needle.is_empty() && !opts.has_format_filter() {
         return Vec::new();
     }
     let prep = PreparedSearch::new(needle, opts);
@@ -1293,6 +1654,12 @@ pub fn normalize_needle(needle: &str, opts: &SearchOpts) -> String {
 }
 
 /// 单格是否命中；needle 必须已经 normalize。
+///
+/// 与 `scoped_hits` 保持严格一致：
+/// - `opts.skip_hidden` 为 `true` 时，位于 `hidden_rows` 或 `hidden_rows_user` 的行直接返回 `false`；
+/// - 仅格式查找（`needle.is_empty() && opts.has_format_filter()`）时，非空格按有效样式匹配；
+///   指定具体填充色（`opts.match_fill == Some(Some(rgb))`）且非公式/批注模式下，
+///   带有显式单元格样式（`sh.styles`）的空白格同样命中。
 pub fn cell_matches(
     wb: &Workbook,
     sheet: usize,
@@ -1301,21 +1668,33 @@ pub fn cell_matches(
     needle: &str,
     opts: &SearchOpts,
 ) -> bool {
-    let has_fmt = opts.match_fill.is_some() || opts.match_bold.is_some();
-    if needle.is_empty() && !has_fmt {
+    if needle.is_empty() && !opts.has_format_filter() {
         return false;
     }
     let Some(sh) = wb.sheets.get(sheet) else {
         return false;
     };
+    if opts.skip_hidden && row_is_hidden(sh, row) {
+        return false;
+    }
     if opts.in_comments {
         let prep = PreparedSearch::new(needle, opts);
         return prep.matches_comment_at(wb, sh, row, col);
     }
-    let Some(cell) = sh.get(row, col) else {
-        return false;
-    };
-    matches_at(wb, sheet, row, col, cell.as_ref(), needle, opts)
+    if let Some(cell) = sh.get(row, col) {
+        return matches_at(wb, sheet, row, col, cell.as_ref(), needle, opts);
+    }
+    if needle.is_empty()
+        && !opts.in_formula
+        && opts.match_fill.is_some_and(|f| f.is_some())
+        && let Some(&sid) = sh.styles.get(&crate::model::CellRef::new(row, col))
+    {
+        let st = wb.styles.get(sid);
+        return opts.match_fill.is_none_or(|f| st.fill == f)
+            && opts.match_font_color.is_none_or(|c| st.color == c)
+            && opts.match_bold.is_none_or(|b| st.bold == b);
+    }
+    false
 }
 
 fn matches_at(wb: &Workbook, sheet: usize, row: u32, col: u32, cell: &Cell,
@@ -1500,6 +1879,221 @@ pub fn replace_in_text(text: &str, needle: &str, with: &str, match_case: bool) -
     out
 }
 
+fn parse_wild_toks_unanchored(needle: &str, match_case: bool) -> Vec<WildTok> {
+    let p_owned: String;
+    let p_str: &str = if match_case {
+        needle
+    } else {
+        p_owned = needle.to_lowercase();
+        &p_owned
+    };
+    let mut toks = Vec::with_capacity(p_str.len());
+    let mut it = p_str.chars();
+    while let Some(ch) = it.next() {
+        match ch {
+            '~' => {
+                if let Some(next) = it.next() {
+                    toks.push(WildTok::Lit(next));
+                } else {
+                    toks.push(WildTok::Lit('~'));
+                }
+            }
+            '*' => {
+                if !matches!(toks.last(), Some(WildTok::Star)) {
+                    toks.push(WildTok::Star);
+                }
+            }
+            '?' => toks.push(WildTok::Any),
+            other => toks.push(WildTok::Lit(other)),
+        }
+    }
+    toks
+}
+
+#[inline]
+fn close_wild_stars(states: &mut [bool], toks: &[WildTok]) {
+    for p in 0..toks.len() {
+        if states[p] && matches!(toks[p], WildTok::Star) {
+            states[p + 1] = true;
+        }
+    }
+}
+
+/// Polynomial-time NFA DP finding the longest (greedy) wildcard match starting at `start`
+/// whose end aligns with an original UTF-8 character boundary.
+fn longest_wild_match(
+    chars: &[char],
+    orig_spans: &[(usize, usize)],
+    start: usize,
+    toks: &[WildTok],
+    cur: &mut [bool],
+    next: &mut [bool],
+) -> Option<usize> {
+    let m = toks.len();
+    cur.fill(false);
+    cur[0] = true;
+    close_wild_stars(cur, toks);
+    let mut best_end: Option<usize> = None;
+    for i in start..chars.len() {
+        next.fill(false);
+        let mut any = false;
+        let ch = chars[i];
+        for p in 0..m {
+            if !cur[p] {
+                continue;
+            }
+            match toks[p] {
+                WildTok::Star => {
+                    next[p] = true;
+                    any = true;
+                }
+                WildTok::Any => {
+                    next[p + 1] = true;
+                    any = true;
+                }
+                WildTok::Lit(c) if c == ch => {
+                    next[p + 1] = true;
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        if !any {
+            break;
+        }
+        close_wild_stars(next, toks);
+        cur.copy_from_slice(next);
+        if cur[m] {
+            let end = i + 1;
+            if end == chars.len() || orig_spans[end - 1].0 != orig_spans[end].0 {
+                best_end = Some(end);
+            }
+        }
+    }
+    best_end
+}
+
+/// 按完整查找选项执行文本替换（支持 `whole_cell`、`match_case` 与 Excel 通配符 `*` / `?` / `~` 转义）。
+///
+/// - `opts.whole_cell == true`：整格匹配成功时返回 `with`，否则原样返回 `text`；
+/// - `!opts.whole_cell && !opts.use_wildcards`：直接委托 `replace_in_text`；
+/// - `!opts.whole_cell && opts.use_wildcards`：按 Excel 通配符进行从左到右不重叠贪婪替换，
+///   全链路保证 UTF-8 / CJK / Unicode 字符边界安全且绝不死循环。
+pub fn replace_with_opts(text: &str, needle: &str, with: &str, opts: &SearchOpts) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let has_wild_syntax = opts.use_wildcards
+        && (needle.contains('*') || needle.contains('?') || needle.contains('~'));
+    if opts.whole_cell {
+        let matched = if has_wild_syntax {
+            CompiledWildcard::compile(needle, opts.match_case, true).matches(text)
+        } else if opts.match_case {
+            text == needle
+        } else if text.is_ascii() && needle.is_ascii() {
+            text.eq_ignore_ascii_case(needle)
+        } else {
+            text.to_lowercase() == needle.to_lowercase()
+        };
+        return if matched {
+            with.to_owned()
+        } else {
+            text.to_owned()
+        };
+    }
+    if !has_wild_syntax {
+        return replace_in_text(text, needle, with, opts.match_case);
+    }
+
+    let toks = parse_wild_toks_unanchored(needle, opts.match_case);
+    if toks.is_empty() {
+        return text.to_owned();
+    }
+    // Pattern equivalent to `*`: matches the whole string once (avoids zero-length infinite loop).
+    if toks.len() == 1 && matches!(toks[0], WildTok::Star) {
+        return with.to_owned();
+    }
+    // Escaped literals only (e.g. `~*`, `~?`, `~~`): unescape and delegate to fast `replace_in_text`.
+    if toks.iter().all(|t| matches!(t, WildTok::Lit(_))) {
+        let mut lit = String::with_capacity(needle.len());
+        let mut it = needle.chars();
+        while let Some(ch) = it.next() {
+            if ch == '~' {
+                lit.push(it.next().unwrap_or('~'));
+            } else {
+                lit.push(ch);
+            }
+        }
+        return replace_in_text(text, &lit, with, opts.match_case);
+    }
+
+    // Build folded char array + original UTF-8 byte spans `(start_byte, end_byte)`.
+    let mut chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut orig_spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    if opts.match_case {
+        for (byte_idx, ch) in text.char_indices() {
+            chars.push(ch);
+            orig_spans.push((byte_idx, byte_idx + ch.len_utf8()));
+        }
+    } else if !text.contains('Σ') {
+        for (byte_idx, ch) in text.char_indices() {
+            let end_byte = byte_idx + ch.len_utf8();
+            for lc in ch.to_lowercase() {
+                chars.push(lc);
+                orig_spans.push((byte_idx, end_byte));
+            }
+        }
+    } else {
+        let lower = text.to_lowercase();
+        let mut l_chars = lower.chars();
+        for (byte_idx, ch) in text.char_indices() {
+            let end_byte = byte_idx + ch.len_utf8();
+            let cnt = ch.to_lowercase().count();
+            for _ in 0..cnt {
+                if let Some(lc) = l_chars.next() {
+                    chars.push(lc);
+                    orig_spans.push((byte_idx, end_byte));
+                }
+            }
+        }
+    }
+
+    let n = chars.len();
+    let m = toks.len();
+    let mut cur = vec![false; m + 1];
+    let mut next = vec![false; m + 1];
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    let mut matched_any = false;
+    while pos < n {
+        if pos > 0 && orig_spans[pos].0 == orig_spans[pos - 1].0 {
+            pos += 1;
+            continue;
+        }
+        if let Some(end) = longest_wild_match(&chars, &orig_spans, pos, &toks, &mut cur, &mut next) {
+            debug_assert!(end > pos);
+            if !matched_any {
+                out.reserve(text.len() + with.len());
+                matched_any = true;
+            }
+            let start_byte = orig_spans[pos].0;
+            let end_byte = orig_spans[end - 1].1;
+            out.push_str(&text[copied..start_byte]);
+            out.push_str(with);
+            copied = end_byte;
+            pos = end;
+        } else {
+            pos += 1;
+        }
+    }
+    if !matched_any {
+        return text.to_owned();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 #[cfg(test)]
 mod wave5_search_tests {
     use super::*;
@@ -1607,5 +2201,263 @@ mod wave5_search_tests {
         let fmt_hits = hits_in_sheet(&wb, 0, "PRE-TAG", &opts, SearchOrder::RowMajor);
         assert_eq!(fmt_hits, vec![Hit { sheet: 0, row: 0, col: 1 }]);
         assert!(cell_matches(&wb, 0, 0, 1, "PRE-TAG", &opts));
+    }
+
+    #[test]
+    fn skip_hidden_skips_filter_and_user_hidden_rows_across_all_paths() {
+        let mut wb = Workbook::new_blank();
+        let cats: [Arc<str>; 4] = ["华东".into(), "华南".into(), "华北".into(), "西南".into()];
+        // Populate 600 rows across 3 pages:
+        // - Col 0: DictText strings
+        // - Col 1: Pure Numbers slab
+        // - Col 2: Mixed slab (formulas + text)
+        for r in 0..600u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::text(cats[(r as usize) % 4].clone()),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set(
+                r,
+                1,
+                Cell {
+                    value: Value::Number(if r % 4 == 0 { 888.0 } else { 100.0 }),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set(
+                r,
+                2,
+                Cell {
+                    value: Value::Text(if r % 4 == 0 { "MIX-HIT".into() } else { "OTHER".into() }),
+                    formula: (r % 2 == 0).then(|| "=1+1".into()),
+                },
+            );
+        }
+        // Comments on rows 0, 4, 8, 12
+        for r in [0u32, 4, 8, 12] {
+            wb.sheets[0].notes.insert(
+                crate::model::CellRef::new(r, 0),
+                crate::notes::Note {
+                    r,
+                    c: 0,
+                    author: "A".into(),
+                    text: "复核备注".into(),
+                },
+            );
+        }
+        // Hide row 0 & entire page 1 (256..=511) via AutoFilter `hidden_rows`,
+        // and hide rows 4 and 520 via user `hidden_rows_user`.
+        wb.sheets[0].hidden_rows = crate::layout::HiddenIndices::from_intervals([(0, 0), (256, 511)]);
+        wb.sheets[0].hidden_rows_user = crate::layout::HiddenIndices::from_intervals([(4, 4), (520, 520)]);
+
+        let is_hidden = |r: u32| r == 0 || r == 4 || (256..=511).contains(&r) || r == 520;
+        let expected_rows: Vec<u32> = (0..600u32).filter(|&r| r % 4 == 0 && !is_hidden(r)).collect();
+
+        // 1. DictText fast path
+        let opts_vis = SearchOpts { skip_hidden: true, ..Default::default() };
+        let opts_all = SearchOpts::default();
+        let hits_txt_vis = hits_in_rect(&wb, 0, (0, 0, 599, 0), "华东", &opts_vis, SearchOrder::RowMajor);
+        let rows_txt_vis: Vec<u32> = hits_txt_vis.iter().map(|h| h.row).collect();
+        assert_eq!(rows_txt_vis, expected_rows);
+        assert_eq!(hits_in_rect(&wb, 0, (0, 0, 599, 0), "华东", &opts_all, SearchOrder::RowMajor).len(), 150);
+
+        // 2. Numbers fast path
+        let hits_num_vis = hits_in_rect(&wb, 0, (0, 1, 599, 1), "888", &opts_vis, SearchOrder::RowMajor);
+        let rows_num_vis: Vec<u32> = hits_num_vis.iter().map(|h| h.row).collect();
+        assert_eq!(rows_num_vis, expected_rows);
+
+        // 3. Mixed slab path
+        let hits_mix_vis = hits_in_rect(&wb, 0, (0, 2, 599, 2), "MIX-HIT", &opts_vis, SearchOrder::RowMajor);
+        let rows_mix_vis: Vec<u32> = hits_mix_vis.iter().map(|h| h.row).collect();
+        assert_eq!(rows_mix_vis, expected_rows);
+
+        // 4. Comments path
+        let opts_cmt_vis = SearchOpts {
+            in_comments: true,
+            skip_hidden: true,
+            ..Default::default()
+        };
+        let hits_cmt = hits_in_sheet(&wb, 0, "复核", &opts_cmt_vis, SearchOrder::RowMajor);
+        let rows_cmt: Vec<u32> = hits_cmt.iter().map(|h| h.row).collect();
+        assert_eq!(rows_cmt, vec![8, 12], "row 0 (filter) and row 4 (user) comments must be skipped");
+
+        // 5. cell_matches consistency
+        assert!(!cell_matches(&wb, 0, 0, 0, "华东", &opts_vis));
+        assert!(!cell_matches(&wb, 0, 4, 0, "华东", &opts_vis));
+        assert!(!cell_matches(&wb, 0, 260, 0, "华东", &opts_vis));
+        assert!(!cell_matches(&wb, 0, 520, 0, "华东", &opts_vis));
+        assert!(cell_matches(&wb, 0, 8, 0, "华东", &opts_vis));
+        assert!(cell_matches(&wb, 0, 0, 0, "华东", &opts_all));
+        assert!(!cell_matches(&wb, 0, 0, 0, "复核", &opts_cmt_vis));
+        assert!(cell_matches(&wb, 0, 8, 0, "复核", &opts_cmt_vis));
+    }
+
+    #[test]
+    fn format_only_search_fill_font_color_and_bold_including_styled_blanks() {
+        let mut wb = Workbook::new_blank();
+        let yellow = [255u8, 255, 0];
+        let red = [220u8, 20, 20];
+        let yellow_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some(yellow),
+            ..Default::default()
+        });
+        let red_bold_sid = wb.styles.intern(crate::style::CellStyle {
+            color: red,
+            bold: true,
+            ..Default::default()
+        });
+        let yellow_red_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some(yellow),
+            color: red,
+            bold: true,
+            ..Default::default()
+        });
+
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::Text("普通".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("黄底".into()), formula: None });
+        sh.set_style(1, 0, yellow_sid);
+        // Blank cell with explicit yellow fill (not in sh.cells())
+        sh.set_style(2, 0, yellow_sid);
+        // Hidden blank cell with explicit yellow fill
+        sh.set_style(3, 0, yellow_sid);
+        // Non-empty cell with red bold font
+        sh.set(4, 0, Cell { value: Value::Number(99.0), formula: None });
+        sh.set_style(4, 0, red_bold_sid);
+        // Non-empty cell with yellow fill + red bold font
+        sh.set(5, 0, Cell { value: Value::Text("警告".into()), formula: None });
+        sh.set_style(5, 0, yellow_red_sid);
+        sh.hidden_rows.insert(3);
+
+        // 1. Format-only fill search (includes styled blank row 2, skips hidden blank row 3 when skip_hidden)
+        let opts_fill = SearchOpts {
+            match_fill: Some(Some(yellow)),
+            skip_hidden: true,
+            ..Default::default()
+        };
+        let fill_hits = hits_in_sheet(&wb, 0, "", &opts_fill, SearchOrder::RowMajor);
+        assert_eq!(
+            fill_hits,
+            vec![
+                Hit { sheet: 0, row: 1, col: 0 },
+                Hit { sheet: 0, row: 2, col: 0 },
+                Hit { sheet: 0, row: 5, col: 0 },
+            ]
+        );
+        assert!(cell_matches(&wb, 0, 2, 0, "", &opts_fill));
+        assert!(!cell_matches(&wb, 0, 3, 0, "", &opts_fill));
+        assert!(!cell_matches(&wb, 0, 0, 0, "", &opts_fill));
+
+        // 2. Format-only font color search (non-empty cells with red font)
+        let opts_fc = SearchOpts {
+            match_font_color: Some(red),
+            ..Default::default()
+        };
+        let fc_hits = hits_in_sheet(&wb, 0, "", &opts_fc, SearchOrder::RowMajor);
+        assert_eq!(
+            fc_hits,
+            vec![
+                Hit { sheet: 0, row: 4, col: 0 },
+                Hit { sheet: 0, row: 5, col: 0 },
+            ]
+        );
+        assert!(cell_matches(&wb, 0, 4, 0, "", &opts_fc));
+        assert!(!cell_matches(&wb, 0, 1, 0, "", &opts_fc));
+
+        // 3. Combined fill + font color + bold
+        let opts_combo = SearchOpts {
+            match_fill: Some(Some(yellow)),
+            match_font_color: Some(red),
+            match_bold: Some(true),
+            ..Default::default()
+        };
+        let combo_hits = hits_in_sheet(&wb, 0, "", &opts_combo, SearchOrder::RowMajor);
+        assert_eq!(combo_hits, vec![Hit { sheet: 0, row: 5, col: 0 }]);
+
+        // 4. Format-only "no fill" (`Some(None)`) only returns non-empty cells (never infinite blanks)
+        let opts_nofill = SearchOpts {
+            match_fill: Some(None),
+            ..Default::default()
+        };
+        let nofill_hits = hits_in_sheet(&wb, 0, "", &opts_nofill, SearchOrder::RowMajor);
+        assert_eq!(
+            nofill_hits,
+            vec![
+                Hit { sheet: 0, row: 0, col: 0 },
+                Hit { sheet: 0, row: 4, col: 0 },
+            ]
+        );
+        assert!(!cell_matches(&wb, 0, 10, 10, "", &opts_nofill));
+
+        // 5. Sheet with ZERO cell values and ONLY a styled blank cell still finds it by fill!
+        wb.sheets.push(crate::model::Sheet::new("BlanksOnly"));
+        wb.sheets[1].set_style(7, 3, yellow_sid);
+        let blank_sheet_hits = hits_in_sheet(&wb, 1, "", &opts_fill, SearchOrder::RowMajor);
+        assert_eq!(blank_sheet_hits, vec![Hit { sheet: 1, row: 7, col: 3 }]);
+        assert!(cell_matches(&wb, 1, 7, 3, "", &opts_fill));
+    }
+
+    #[test]
+    fn replace_with_opts_wildcards_unicode_cjk_and_escapes() {
+        let wc_ci = SearchOpts {
+            use_wildcards: true,
+            ..Default::default()
+        };
+        let wc_cs = SearchOpts {
+            use_wildcards: true,
+            match_case: true,
+            ..Default::default()
+        };
+        let wc_whole = SearchOpts {
+            use_wildcards: true,
+            whole_cell: true,
+            ..Default::default()
+        };
+
+        // 1. `*` / `**` replaces once without infinite loop
+        assert_eq!(replace_with_opts("hello", "*", "X", &wc_ci), "X");
+        assert_eq!(replace_with_opts("hello", "**", "X", &wc_ci), "X");
+        assert_eq!(replace_with_opts("", "*", "X", &wc_ci), "X");
+
+        // 2. Partial wildcard spans & non-overlapping leftmost replacement
+        assert_eq!(replace_with_opts("CE2868-A", "CE*", "NEW", &wc_ci), "NEW");
+        assert_eq!(replace_with_opts("foo_bar_baz", "*bar", "X", &wc_ci), "X_baz");
+        assert_eq!(replace_with_opts("foo bar FOO baz", "f??", "Z", &wc_ci), "Z bar Z baz");
+        assert_eq!(replace_with_opts("foo bar FOO baz", "f??", "Z", &wc_cs), "Z bar FOO baz");
+        assert_eq!(replace_with_opts("hello", "z*", "X", &wc_ci), "hello");
+
+        // 3. CJK and tilde escapes (`~*`, `~?`, `~~`)
+        assert_eq!(replace_with_opts("项目甲，项目乙", "项目?", "合同", &wc_ci), "合同，合同");
+        assert_eq!(replace_with_opts("价格*100元", "~*100", "×200", &wc_ci), "价格×200元");
+        assert_eq!(replace_with_opts("为什么?", "~?", "!", &wc_ci), "为什么!");
+        assert_eq!(replace_with_opts("a~b~c", "~~", "-", &wc_ci), "a-b-c");
+        assert_eq!(replace_with_opts("*a *b", "~*?", "X", &wc_ci), "X X");
+
+        // 4. Whole-cell mode (wildcard & non-wildcard)
+        assert_eq!(replace_with_opts("华东研发中心", "华东*中心", "上海总部", &wc_whole), "上海总部");
+        assert_eq!(replace_with_opts("华南研发中心", "华东*中心", "上海总部", &wc_whole), "华南研发中心");
+        let exact_whole = SearchOpts { whole_cell: true, match_case: false, ..Default::default() };
+        assert_eq!(replace_with_opts("ABC", "abc", "DEF", &exact_whole), "DEF");
+        assert_eq!(replace_with_opts("ABCD", "abc", "DEF", &exact_whole), "ABCD");
+
+        // 5. Non-wildcard delegation
+        let plain = SearchOpts::default();
+        assert_eq!(replace_with_opts("a*b A*B", "a*b", "X", &plain), "X X");
+
+        // 6. Unicode case-folding char-boundary safety (Turkish İ, Greek Σ, Emoji) & no ReDoS
+        assert_eq!(replace_with_opts("İSTANBUL", "i*b?l", "CITY", &wc_ci), "CITY");
+        assert_eq!(replace_with_opts("İabc", "i?", "X", &wc_ci), "Xabc");
+        let _ = replace_with_opts("aİb", "?i", "X", &wc_ci); // must never panic on mid-char fold
+        assert_eq!(replace_with_opts("ΟΔΥΣΣΕΥΣ", "*ΕΥΣ", "GREEK", &wc_ci), "GREEK");
+        assert_eq!(replace_with_opts("ΟΔΥΣΣΕΥΣ", "*Σ", "GREEK", &wc_ci), "GREEKΕΥΣ");
+        assert_eq!(replace_with_opts("🚀A🎯B", "🚀?", "X", &wc_ci), "X🎯B");
+        assert_eq!(
+            replace_with_opts("aaaaaaaaaaaaaaaaaaaaaaaaa", "a*a*a*a*a*a*b", "X", &wc_ci),
+            "aaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
     }
 }

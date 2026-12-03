@@ -586,7 +586,7 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
         );
     }
     if let Some(f) = &sheet.filter
-        && f.color_filters.is_empty()
+        && !f.has_any_color_filter()
     {
         shell = crate::patch::insert_auto_filter(&shell, &crate::patch::auto_filter_xml(f));
     }
@@ -884,7 +884,7 @@ pub(super) fn can_write_direct(wb: &Workbook, wants_macro: bool) -> bool {
     }
     wb.sheets.iter().all(|s| {
         s.cf.dxfs.is_empty()
-            && s.filter.as_ref().is_none_or(|f| f.color_filters.is_empty())
+            && s.filter.as_ref().is_none_or(|f| !f.has_any_color_filter())
             && s.notes.is_empty()
             && s.threads.is_empty()
             && !s.scenario_settings.has_source()
@@ -6667,7 +6667,7 @@ fn try_parallel_rebuild_from_clean_shell(
     let has_color_filter = sheet
         .filter
         .as_ref()
-        .is_some_and(|f| !f.color_filters.is_empty());
+        .is_some_and(|f| f.has_any_color_filter());
     let handled_filter = sheet.filter_dirty && !has_color_filter;
     if handled_filter {
         let af_xml = filter_xml_for_sheet(sheet);
@@ -6804,7 +6804,7 @@ fn write_rebuilt_sheet(
     let has_color_filter = sheet
         .filter
         .as_ref()
-        .is_some_and(|f| !f.color_filters.is_empty());
+        .is_some_and(|f| f.has_any_color_filter());
     let handled_filter = sheet.filter_dirty && !has_color_filter;
     let handled_layout = sheet.layout_dirty;
     let layout_changes = if handled_layout || handled_filter {

@@ -380,6 +380,18 @@ struct FindState {
     in_comments: bool,
     /// 仅匹配加粗格式单元格
     match_bold: bool,
+    /// 按格式筛选：单元格填充底色（`Some(Some(rgb))` 指定底色，`Some(None)` 无填充，`None` 不限）
+    match_fill: Option<Option<[u8; 3]>>,
+    /// 按格式筛选：字体颜色（`Some(rgb)` 指定字色，`None` 不限）
+    match_font_color: Option<[u8; 3]>,
+    /// 仅查找/替换可见单元格（跳过筛选隐藏行与手动隐藏行）
+    skip_hidden: bool,
+    /// 本次查找会话中用户是否显式修改过 `skip_hidden`（避免覆盖用户主动选择）
+    skip_hidden_user_override: bool,
+    /// 最近搜索记录（最多 10 条，按最近使用去重排序）
+    history: Vec<String>,
+    /// 查找对话框当前是否处于键盘活跃态（用于区分对话框内 `↑`/`↓` 选结果与网格方向键）
+    dialog_kb_active: bool,
     /// 0 = 当前工作表，1 = 整个工作簿，2 = 当前选区
     scope: u8,
     /// false = 行优先，true = 列优先
@@ -415,6 +427,24 @@ struct FindState {
 }
 
 impl FindState {
+    fn has_format_filter(&self) -> bool {
+        self.match_bold || self.match_fill.is_some() || self.match_font_color.is_some()
+    }
+
+    fn has_query(&self) -> bool {
+        !self.find.is_empty() || self.has_format_filter()
+    }
+
+    fn record_history(&mut self) {
+        if self.find.trim().is_empty() {
+            return;
+        }
+        let term = self.find.clone();
+        self.history.retain(|h| h != &term);
+        self.history.insert(0, term);
+        self.history.truncate(10);
+    }
+
     fn clear_session_transient(&mut self) {
         self.session_rect = None;
         self.session_rects.clear();
@@ -424,6 +454,9 @@ impl FindState {
         self.observed_sel = None;
         self.debounce_since = None;
         self.results_dirty = true;
+        self.skip_hidden = false;
+        self.skip_hidden_user_override = false;
+        self.dialog_kb_active = false;
         if self.auto_selection_scope && self.scope == 2 {
             self.scope = self.non_selection_scope.min(1);
             self.auto_selection_scope = false;
@@ -13487,14 +13520,16 @@ impl SheetApp {
     }
 
     // ===== 查找替换 =====
-fn search_opts(&self) -> sheetcore::search::SearchOpts {
+    fn search_opts(&self) -> sheetcore::search::SearchOpts {
         sheetcore::search::SearchOpts {
             match_case: self.find.match_case,
             whole_cell: self.find.whole_cell,
             in_formula: self.find.in_formula,
             use_wildcards: self.find.use_wildcards,
             in_comments: self.find.in_comments,
-            match_fill: None,
+            skip_hidden: self.find.skip_hidden,
+            match_fill: self.find.match_fill,
+            match_font_color: self.find.match_font_color,
             match_bold: self.find.match_bold.then_some(true),
         }
     }
@@ -13552,6 +13587,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         }
         let sheet_changed = prev.0 != cur.0;
         self.find.observed_sel = Some(cur);
+        self.find.dialog_kb_active = false;
+        let has_query = self.find.has_query();
         if self.has_multi_cell_selection() {
             if self.find.scope != 2 {
                 self.find.non_selection_scope = self.find.scope.min(1);
@@ -13561,7 +13598,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.find.session_rect = None;
             self.find.session_rects.clear();
             self.find_navigation = None;
-            self.find.results_dirty = !self.find.find.is_empty();
+            self.find.results_dirty = has_query;
         } else if sheet_changed {
             if self.find.scope == 2 {
                 self.find.session_rect = None;
@@ -13571,9 +13608,9 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                     self.find.auto_selection_scope = false;
                 }
                 self.find_navigation = None;
-                self.find.results_dirty = !self.find.find.is_empty();
+                self.find.results_dirty = has_query;
             } else if self.find.scope == 0 {
-                self.find.results_dirty = !self.find.find.is_empty();
+                self.find.results_dirty = has_query;
             }
         } else if self.find.scope == 2
             && self.find.session_rects.is_empty()
@@ -13582,7 +13619,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.find.scope = self.find.non_selection_scope.min(1);
             self.find.auto_selection_scope = false;
             self.find_navigation = None;
-            self.find.results_dirty = !self.find.find.is_empty();
+            self.find.results_dirty = has_query;
         }
     }
 
@@ -13590,14 +13627,23 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
     /// 旧会话锁定的选区快照必须清掉，否则下一次“全部替换”仍会作用到旧区域；
     /// 若当前选中了多格区域（如整列 B、多行或局部区域），自动将查找范围切到「当前选区」，
     /// 若仅选中单格或全表全选，则自动恢复为工作表/工作簿范围。
+    /// 若当前表存在筛选隐藏行，默认开启「仅可见单元格」保护隐藏行数据不被误改。
     /// 连续 Next 不走这里，会话内定位继续使用已锁定快照。
     fn find_open_new_session(&mut self) {
+        let was_open = self.find.open;
         self.find_navigation = None;
         self.find.session_rect = None;
         self.find.session_rects.clear();
         self.find.find_all = Default::default();
         self.find.scroll_to_hit = None;
         self.find.debounce_since = None;
+        let has_filtered_hidden = !self.wb.sheet(self.sheet_idx).hidden_rows.is_empty();
+        if !was_open {
+            self.find.skip_hidden_user_override = false;
+            self.find.skip_hidden = has_filtered_hidden;
+        } else if !self.find.skip_hidden_user_override && has_filtered_hidden {
+            self.find.skip_hidden = true;
+        }
         if self.has_multi_cell_selection() {
             if self.find.scope != 2 {
                 self.find.non_selection_scope = self.find.scope.min(1);
@@ -13611,7 +13657,8 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             self.find.auto_selection_scope = false;
         }
         self.find.observed_sel = Some(self.current_sel_signature());
-        self.find.results_dirty = !self.find.find.is_empty();
+        self.find.dialog_kb_active = true;
+        self.find.results_dirty = self.find.has_query();
         self.find.open = true;
     }
 
@@ -13646,7 +13693,7 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
     fn find_hits(&self) -> Vec<sheetcore::search::Hit> {
         let opts = self.search_opts();
         let needle = sheetcore::search::normalize_needle(&self.find.find, &opts);
-        if needle.is_empty() {
+        if needle.is_empty() && !self.find.has_format_filter() {
             return Vec::new();
         }
         let order = self.search_order();
@@ -13707,20 +13754,37 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
 
 
     fn replace_current(&mut self) {
+        if self.find.find.is_empty() {
+            return;
+        }
+        self.find.record_history();
         let si = self.sheet_idx;
         let (r, c) = self.sel;
+        if self.find.skip_hidden {
+            let sh = self.wb.sheet(si);
+            if sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r) {
+                self.find_next(false);
+                return;
+            }
+        }
         if self.find.in_comments {
             let needle = self.find.find.clone();
             let replace = self.find.replace.clone();
-            match self.replace_comment_text_at(
-                si,
-                r,
-                c,
-                &needle,
-                &replace,
-                self.find.whole_cell,
-                self.find.match_case,
-            ) {
+            let opts = self.search_opts();
+            let res = if opts.use_wildcards {
+                self.replace_comment_text_at_opts(si, r, c, &needle, &replace, &opts)
+            } else {
+                self.replace_comment_text_at(
+                    si,
+                    r,
+                    c,
+                    &needle,
+                    &replace,
+                    self.find.whole_cell,
+                    self.find.match_case,
+                )
+            };
+            match res {
                 Ok(true) => {
                     self.status = format!("已替换 {} 的批注", cell_name(r, c));
                     self.find_next(false);
@@ -13771,12 +13835,311 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
     }
 
     fn replace_all(&mut self) {
+        if self.find.find.is_empty() {
+            return;
+        }
+        self.find.record_history();
         if self.find.in_comments {
-            self.replace_all_comments();
+            if self.find.use_wildcards {
+                self.replace_all_comments_with_opts();
+            } else {
+                self.replace_all_comments();
+            }
             return;
         }
         // 后台查找完成后在当前文档一次提交，生成单个撤销步骤。
         self.start_scan(1);
+    }
+
+    /// 支持通配符（`SearchOpts`）的单格批注/线程替换（与 `replace_comment_text_at` 同等保护、撤销与协作广播）。
+    fn replace_comment_text_at_opts(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        needle: &str,
+        replace: &str,
+        opts: &sheetcore::search::SearchOpts,
+    ) -> Result<bool, String> {
+        if sheet >= self.wb.sheets.len() || needle.is_empty() {
+            return Ok(false);
+        }
+        let key = sheetcore::model::CellRef::new(r, c);
+        let old_note = self.wb.sheet(sheet).notes.get(&key).cloned();
+        let old_thread = self.wb.sheet(sheet).threads.get(&key).cloned();
+        if old_note.is_none() && old_thread.is_none() {
+            return Ok(false);
+        }
+        let replace_one = |src: &str| sheetcore::search::replace_with_opts(src, needle, replace, opts);
+        let mut new_thread = old_thread.clone();
+        let mut thread_changed = false;
+        if let Some(ref mut tc) = new_thread {
+            for e in &mut tc.entries {
+                let next = replace_one(&e.text);
+                if next != e.text {
+                    e.text = next;
+                    thread_changed = true;
+                }
+            }
+        }
+        let mut new_note = old_note.clone();
+        let mut note_changed = false;
+        if thread_changed {
+            if let Some(ref tc) = new_thread {
+                let updated = sheetcore::notes::Note {
+                    r,
+                    c,
+                    text: tc.summary_text(),
+                    author: tc.root_author().to_string(),
+                };
+                if new_note.as_ref() != Some(&updated) {
+                    new_note = Some(updated);
+                    note_changed = true;
+                }
+            }
+        } else if let Some(ref mut n) = new_note {
+            let next = replace_one(&n.text);
+            if next != n.text {
+                n.text = next;
+                note_changed = true;
+            }
+        }
+        if thread_changed {
+            if !self.thread_change_allowed(true) {
+                return Err(self.status.clone());
+            }
+            if self.net.is_some()
+                && !sheetcore::sync::thread_snapshots_fit(
+                    old_thread.as_ref().into_iter().chain(new_thread.as_ref()),
+                )
+            {
+                let err = "批注会话过长，本次更改超出协作同步上限".to_owned();
+                self.status = err.clone();
+                return Err(err);
+            }
+        }
+        if !note_changed && !thread_changed {
+            return Ok(false);
+        }
+        if let Some(ref tc) = new_thread {
+            let texts: Vec<&str> = tc.entries.iter().map(|e| e.text.as_str()).collect();
+            let authors: Vec<&str> = tc.entries.iter().map(|e| e.author.as_str()).collect();
+            if let Err(err) = Self::validate_thread_limits(tc.entries.len(), &texts, &authors) {
+                self.status = err.clone();
+                return Err(err);
+            }
+        } else if let Some(ref n) = new_note
+            && let Err(err) = Self::validate_thread_limits(0, &[n.text.as_str()], &[n.author.as_str()])
+        {
+            self.status = err.clone();
+            return Err(err);
+        }
+        if !self.write_preflight_on(sheet, &[(r, c)], "替换批注") {
+            return Err(self.status.clone());
+        }
+        {
+            let sh = self.wb.sheet_mut(sheet);
+            if let Some(ref n) = new_note
+                && note_changed
+            {
+                sh.notes.insert(key, n.clone());
+                sh.notes_dirty = true;
+            }
+            if let Some(ref tc) = new_thread
+                && thread_changed
+            {
+                sh.threads.insert(key, tc.clone());
+                sh.threads_dirty = true;
+            }
+            sh.bump_display_style_revision();
+        }
+        let synced = if thread_changed {
+            self.broadcast_thread_change(
+                sheet,
+                r,
+                c,
+                old_thread.as_ref(),
+                new_thread.as_ref(),
+                old_note.as_ref(),
+                None,
+            )
+        } else if note_changed {
+            self.broadcast_note_meta(sheet, r, c, new_note.as_ref())
+        } else {
+            true
+        };
+        if !synced {
+            let sh = self.wb.sheet_mut(sheet);
+            match old_note {
+                Some(n) => {
+                    sh.notes.insert(key, n);
+                }
+                None => {
+                    sh.notes.remove(&key);
+                }
+            }
+            match old_thread {
+                Some(tc) => {
+                    sh.threads.insert(key, tc);
+                }
+                None => {
+                    sh.threads.remove(&key);
+                }
+            }
+            sh.bump_display_style_revision();
+            let err = format!("{} 的批注替换未能同步到协作成员，已撤回本地修改", cell_name(r, c));
+            self.status = err.clone();
+            return Err(err);
+        }
+        self.commit_meta_tx(
+            "替换批注",
+            (sheet, r, c),
+            sheetcore::undo::MetaEdit {
+                sheet,
+                notes: if note_changed {
+                    vec![((r, c), old_note, new_note)]
+                } else {
+                    Vec::new()
+                },
+                threads: if thread_changed {
+                    vec![((r, c), old_thread, new_thread)]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            },
+            sheetcore::tx::RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+        Ok(true)
+    }
+
+    /// 支持通配符（`SearchOpts`）的批量批注/线程「全部替换」（单步撤销 + 写前检查 + 协作广播）。
+    fn replace_all_comments_with_opts(&mut self) -> usize {
+        let needle = self.find.find.clone();
+        if needle.is_empty() {
+            return 0;
+        }
+        let replace = self.find.replace.clone();
+        let opts = self.search_opts();
+        let hits = self.find_hits();
+        if hits.is_empty() {
+            self.status = format!("未找到包含「{needle}」的批注");
+            return 0;
+        }
+        let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
+            std::collections::BTreeMap::new();
+        for h in hits {
+            by_sheet.entry(h.sheet).or_default().push((h.row, h.col));
+        }
+        let replace_one = |src: &str| sheetcore::search::replace_with_opts(src, &needle, &replace, &opts);
+        let changes_thread = by_sheet.iter().any(|(&si, coords)| {
+            coords.iter().any(|&(r, c)| {
+                self.wb
+                    .sheet(si)
+                    .threads
+                    .get(&sheetcore::model::CellRef::new(r, c))
+                    .is_some_and(|tc| tc.entries.iter().any(|entry| replace_one(&entry.text) != entry.text))
+            })
+        });
+        if !self.thread_change_allowed(changes_thread) {
+            return 0;
+        }
+        let mut total = 0usize;
+        for (si, mut coords) in by_sheet {
+            coords.sort_unstable();
+            coords.dedup();
+            if !self.write_preflight_on(si, &coords, "全部替换批注") {
+                continue;
+            }
+            let mut note_diffs = Vec::new();
+            let mut thread_diffs = Vec::new();
+            {
+                let sh = self.wb.sheet_mut(si);
+                for &(r, c) in &coords {
+                    let key = sheetcore::model::CellRef::new(r, c);
+                    let old_note = sh.notes.get(&key).cloned();
+                    let old_thread = sh.threads.get(&key).cloned();
+                    let mut new_thread = old_thread.clone();
+                    let mut tc_changed = false;
+                    if let Some(ref mut tc) = new_thread {
+                        for e in &mut tc.entries {
+                            let next = replace_one(&e.text);
+                            if next != e.text {
+                                e.text = next;
+                                tc_changed = true;
+                            }
+                        }
+                    }
+                    let mut new_note = old_note.clone();
+                    let mut n_changed = false;
+                    if tc_changed {
+                        if let Some(ref tc) = new_thread {
+                            let updated = sheetcore::notes::Note {
+                                r,
+                                c,
+                                text: tc.summary_text(),
+                                author: tc.root_author().to_string(),
+                            };
+                            if new_note.as_ref() != Some(&updated) {
+                                new_note = Some(updated);
+                                n_changed = true;
+                            }
+                        }
+                    } else if let Some(ref mut n) = new_note {
+                        let next = replace_one(&n.text);
+                        if next != n.text {
+                            n.text = next;
+                            n_changed = true;
+                        }
+                    }
+                    if n_changed || tc_changed {
+                        total += 1;
+                        if n_changed && let Some(ref n) = new_note {
+                            sh.notes.insert(key, n.clone());
+                            note_diffs.push(((r, c), old_note, Some(n.clone())));
+                        }
+                        if tc_changed && let Some(ref tc) = new_thread {
+                            sh.threads.insert(key, tc.clone());
+                            thread_diffs.push(((r, c), old_thread, Some(tc.clone())));
+                        }
+                    }
+                }
+                if !note_diffs.is_empty() {
+                    sh.notes_dirty = true;
+                }
+                if !thread_diffs.is_empty() {
+                    sh.threads_dirty = true;
+                }
+                if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+                    sh.bump_display_style_revision();
+                }
+            }
+            if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+                self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
+                let focus = (si, coords[0].0, coords[0].1);
+                self.commit_meta_tx(
+                    "全部替换批注",
+                    focus,
+                    sheetcore::undo::MetaEdit {
+                        sheet: si,
+                        notes: note_diffs,
+                        threads: thread_diffs,
+                        ..Default::default()
+                    },
+                    sheetcore::tx::RecalcScope::None,
+                    false,
+                    Vec::new(),
+                );
+            }
+        }
+        if total > 0 {
+            self.status = format!("已在 {total} 条批注中完成替换");
+        } else {
+            self.status = format!("未在批注中找到可替换的「{needle}」");
+        }
+        total
     }
 
     // ===== 工作表 =====
@@ -16610,6 +16973,32 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 self.repeat_last_action(ctx);
                 return;
             }
+        }
+        // F3 / Shift+F3：查找下一个 / 上一个（即使关闭查找对话框后仍可直接使用）
+        if self.editing.is_none()
+            && !self.dialog_modal
+            && !self.palette_open
+            && !self.ai.open
+            && ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::F3))
+        {
+            let shift = ctx.input(|i| i.modifiers.shift);
+            ctx.input_mut(|i| {
+                i.consume_key(
+                    if shift {
+                        egui::Modifiers::SHIFT
+                    } else {
+                        egui::Modifiers::NONE
+                    },
+                    Key::F3,
+                );
+            });
+            if self.find.has_query() {
+                self.find.debounce_since = None;
+                self.find.results_dirty = false;
+                self.find.record_history();
+                self.find_next(shift);
+            }
+            return;
         }
         // F9：Excel 同款“重算全部”；Shift+F9 重算当前工作表
         if self.editing.is_none() && ctx.input(|i| i.key_pressed(Key::F9)) {
@@ -29698,28 +30087,19 @@ impl SheetApp {
     /// 只清除筛选条件：保留筛选器（表头箭头仍在），恢复被筛选隐藏的行；
     /// 手动隐藏的 hidden_rows_user 不能被一并取消。
     fn clear_filter_criteria(&mut self) -> bool {
-        let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter.as_mut() else {
+        let si = self.sheet_idx;
+        let Some(f) = self.wb.sheet(si).filter.as_ref() else {
             self.status = "当前工作表没有筛选".into();
             return false;
         };
-        if f.allows.is_empty()
-            && f.criteria.is_empty()
-            && f.date_groups.is_empty()
-            && f.color_filters.is_empty()
-        {
+        if !f.has_any_active() {
             self.status = "当前没有活动的筛选条件".into();
             return false;
         }
-        f.allows.clear();
-        f.criteria.clear();
-        f.date_groups.clear();
-        let si = self.sheet_idx;
         let before_filter = self.wb.sheet(si).filter.clone();
         let before_hidden = self.wb.sheet(si).hidden_rows.clone();
         if let Some(f) = self.wb.sheet_mut(si).filter.as_mut() {
-            f.color_filters.clear();
-            f.top_filters.clear();
-            f.dynamic_filters.clear();
+            f.clear_all_criteria();
         }
         self.wb.sheet_mut(si).filter_dirty = true;
         self.recalc_filter_hidden();
@@ -29906,8 +30286,12 @@ impl SheetApp {
             .map(|f| {
                 let needs_rich = !f.date_groups.is_empty()
                     || !f.color_filters.is_empty()
+                    || !f.multi_color_filters.is_empty()
                     || !f.top_filters.is_empty()
                     || !f.dynamic_filters.is_empty()
+                    || sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
+                        mr1 > f.range.0 && mr2 > mr1 && mc1 <= f.range.3 && mc2 >= f.range.1
+                    })
                     || f.criteria.values().any(|c| {
                         c.second.is_some()
                             || c.val.contains('*')
@@ -31156,6 +31540,38 @@ impl SheetApp {
             return;
         }
         self.sync_find_scope_with_grid_selection();
+        let find_input_id_key = egui::Id::new("find_dialog_query_input_id");
+        let find_input_focused = ctx
+            .data(|d| d.get_temp::<egui::Id>(find_input_id_key))
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+        // 键盘 ↑ / ↓ 直接在内嵌结果列表中上下切换命中行（不干扰下拉框或网格编辑）
+        if self.editing.is_none()
+            && (find_input_focused || self.find.dialog_kb_active)
+            && self.find.has_query()
+            && !self.find.results_collapsed
+            && !ctx.memory(|m| m.any_popup_open())
+        {
+            let (down, up) = ctx.input(|i| {
+                let clean = !i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift;
+                (
+                    clean && i.key_pressed(Key::ArrowDown),
+                    clean && i.key_pressed(Key::ArrowUp),
+                )
+            });
+            if (down || up)
+                && let Some(hits) = self.current_find_hits()
+                && !hits.is_empty()
+            {
+                let key = if up { Key::ArrowUp } else { Key::ArrowDown };
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, key);
+                    i.events.retain(|ev| {
+                        !matches!(ev, egui::Event::Key { key: k, pressed: true, .. } if *k == key)
+                    });
+                });
+                self.step_find_result_list(&hits, up);
+            }
+        }
         let now = ctx.input(|i| i.time);
         let mut open = true;
         let mut close = false;
@@ -31165,6 +31581,7 @@ impl SheetApp {
         let mut do_all = false;
         let mut do_count = false;
         let mut do_list = false;
+        let mut do_select_all = false;
         let mut cancel_scan = false;
         let mut picked_hit: Option<(sheetcore::search::Hit, usize, usize)> = None;
         let mut switch_to_sheet_scope = false;
@@ -31177,8 +31594,23 @@ impl SheetApp {
                 ui.add_space(4.0);
                 let mut text_changed = false;
                 ui_kit::field(ui, "查找内容", |ui| {
-                    let r = ui_kit::text_input(ui, &mut self.find.find, "输入要查找的文本或数值…");
-                    ui_kit::autofocus(ui, &r);
+                    let hist_w = 30.0;
+                    let input_w = (ui.available_width() - hist_w - ui.spacing().item_spacing.x).max(120.0);
+                    let r = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(input_w, 34.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let r = ui_kit::text_input(ui, &mut self.find.find, "输入要查找的文本或数值…");
+                                ui_kit::autofocus(ui, &r);
+                                r
+                            },
+                        )
+                        .inner;
+                    ctx.data_mut(|d| d.insert_temp(find_input_id_key, r.id));
+                    if r.has_focus() || r.clicked() {
+                        self.find.dialog_kb_active = true;
+                    }
                     text_changed = r.changed();
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         if ui.input(|i| i.modifiers.shift) {
@@ -31187,9 +31619,69 @@ impl SheetApp {
                             do_find = true;
                         }
                     }
+                    let hist_popup_id = ui.make_persistent_id("find_history_popup");
+                    let hist_enabled = !self.find.history.is_empty();
+                    let pal = theme::palette();
+                    let hist_btn = ui
+                        .add_enabled_ui(hist_enabled, |ui| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new("▾").size(12.0).color(pal.text_weak),
+                            )
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.card_border))
+                            .corner_radius(5.0)
+                            .min_size(Vec2::new(28.0, 32.0));
+                            ui.add(btn)
+                        })
+                        .inner
+                        .on_hover_text(if hist_enabled {
+                            "最近搜索记录（点击快速复用）"
+                        } else {
+                            "暂无搜索记录"
+                        });
+                    if hist_btn.clicked() {
+                        self.find.dialog_kb_active = true;
+                        ui.memory_mut(|m| m.toggle_popup(hist_popup_id));
+                    }
+                    if ui.memory(|m| m.is_popup_open(hist_popup_id)) {
+                        egui::popup_below_widget(
+                            ui,
+                            hist_popup_id,
+                            &hist_btn,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(220.0);
+                                ui.set_max_width(340.0);
+                                let mut picked_term: Option<String> = None;
+                                let mut clear_hist = false;
+                                for item in &self.find.history {
+                                    if ui.selectable_label(self.find.find == *item, item).clicked() {
+                                        picked_term = Some(item.clone());
+                                    }
+                                }
+                                if !self.find.history.is_empty() {
+                                    ui.separator();
+                                    if ui.button("清空搜索历史").clicked() {
+                                        clear_hist = true;
+                                    }
+                                }
+                                if let Some(term) = picked_term {
+                                    self.find.find = term;
+                                    self.find.debounce_since = None;
+                                    self.find.results_dirty = true;
+                                    self.find.dialog_kb_active = true;
+                                    ui.memory_mut(|m| m.close_popup());
+                                } else if clear_hist {
+                                    self.find.history.clear();
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            },
+                        );
+                    }
                 });
                 if text_changed {
-                    if self.find.find.is_empty() {
+                    self.find.dialog_kb_active = true;
+                    if !self.find.has_query() {
                         self.find.debounce_since = None;
                         self.find.results_dirty = false;
                         if self.find_scan.is_none() {
@@ -31197,21 +31689,28 @@ impl SheetApp {
                         }
                         self.find.hits = 0;
                         self.find.find_all = Default::default();
+                    } else if self.find.find.is_empty() {
+                        self.find.debounce_since = None;
+                        self.find.results_dirty = true;
                     } else {
                         self.find.debounce_since = Some(now);
                     }
                 }
                 if self.find.tab == 1 {
                     ui_kit::field(ui, "替换为", |ui| {
-                        let _ = ui_kit::text_input(ui, &mut self.find.replace, "输入替换后的新内容…");
+                        let r = ui_kit::text_input(ui, &mut self.find.replace, "输入替换后的新内容…");
+                        if r.has_focus() || r.clicked() {
+                            self.find.dialog_kb_active = true;
+                        }
                     });
                 }
                 let pal = theme::palette();
-                let has_query = !self.find.find.is_empty();
+                let has_text_query = !self.find.find.is_empty();
+                let has_query_before_opts = self.find.has_query();
                 if self.find.tab == 1 {
                     ui.horizontal(|ui| {
                         ui.add_space(64.0);
-                        ui.add_enabled_ui(has_query, |ui| {
+                        ui.add_enabled_ui(has_text_query, |ui| {
                             if ui_kit::secondary_button(ui, "替换").clicked() { do_repl = true; }
                             if ui_kit::secondary_button(ui, "全部替换").clicked() { do_all = true; }
                         });
@@ -31221,6 +31720,11 @@ impl SheetApp {
                 let prev_in_formula = self.find.in_formula;
                 let prev_order_column = self.find.order_column;
                 let mut clear_selection_scope = false;
+                let (sheet_has_filtered_hidden, sheet_has_any_hidden) = {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    let f = !sh.hidden_rows.is_empty();
+                    (f, f || !sh.hidden_rows_user.is_empty())
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("范围").color(pal.text_weak));
                     egui::ComboBox::from_id_salt("find_scope")
@@ -31258,6 +31762,33 @@ impl SheetApp {
                             ui.selectable_value(&mut self.find.order_column, false, "按行");
                             ui.selectable_value(&mut self.find.order_column, true, "按列");
                         });
+                    if sheet_has_any_hidden && self.find.skip_hidden {
+                        if find_status_badge(
+                            ui,
+                            "已跳过隐藏行",
+                            true,
+                            "已启用「仅可见单元格」，查找和全部替换不会修改被筛选或隐藏的行；点击可切换",
+                        )
+                        .clicked()
+                        {
+                            self.find.skip_hidden = false;
+                            self.find.skip_hidden_user_override = true;
+                            self.find.results_dirty = self.find.has_query();
+                        }
+                    } else if sheet_has_filtered_hidden && !self.find.skip_hidden {
+                        if find_status_badge(
+                            ui,
+                            "含隐藏行",
+                            false,
+                            "当前工作表存在筛选隐藏行，查找/替换会包含隐藏行；点击可切回「仅可见单元格」",
+                        )
+                        .clicked()
+                        {
+                            self.find.skip_hidden = true;
+                            self.find.skip_hidden_user_override = true;
+                            self.find.results_dirty = self.find.has_query();
+                        }
+                    }
                 });
                 if clear_selection_scope {
                     self.find.scope = 0;
@@ -31266,7 +31797,7 @@ impl SheetApp {
                     self.find.session_rect = None;
                     self.find.session_rects.clear();
                     self.find_navigation = None;
-                    self.find.results_dirty = has_query;
+                    self.find.results_dirty = has_query_before_opts;
                 } else if self.find.scope != prev_scope {
                     self.find.auto_selection_scope = false;
                     if self.find.scope != 2 {
@@ -31275,10 +31806,10 @@ impl SheetApp {
                     self.find.session_rect = None;
                     self.find.session_rects.clear();
                     self.find_navigation = None;
-                    self.find.results_dirty = has_query;
+                    self.find.results_dirty = has_query_before_opts;
                 }
                 if self.find.in_formula != prev_in_formula || self.find.order_column != prev_order_column {
-                    self.find.results_dirty = has_query;
+                    self.find.results_dirty = has_query_before_opts;
                 }
 
                 let prev_opts = (
@@ -31287,13 +31818,19 @@ impl SheetApp {
                     self.find.use_wildcards,
                     self.find.in_comments,
                     self.find.match_bold,
+                    self.find.skip_hidden,
+                    self.find.match_fill,
+                    self.find.match_font_color,
                 );
                 let active_options = [
+                    (self.find.skip_hidden, "仅可见单元格"),
                     (self.find.match_case, "区分大小写"),
                     (self.find.whole_cell, "单元格完全匹配"),
                     (self.find.use_wildcards, "使用通配符"),
                     (self.find.in_comments, "搜索批注"),
                     (self.find.match_bold, "仅加粗格式"),
+                    (self.find.match_fill.is_some(), "按底色"),
+                    (self.find.match_font_color.is_some(), "按字色"),
                     (self.find.tab == 1 && self.find.replace_formula_results, "替换公式结果"),
                 ];
                 let mut enabled = active_options.iter().filter_map(|&(on, name)| on.then_some(name));
@@ -31314,6 +31851,15 @@ impl SheetApp {
                                 .on_hover_text("* 匹配多个字符，? 匹配一个字符，~ 用于转义。");
                         });
                         ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(&mut self.find.skip_hidden, "仅可见单元格")
+                                .on_hover_text(
+                                    "跳过被自动筛选或手动隐藏的行，避免查找和「全部替换」误改隐藏行数据。",
+                                )
+                                .changed()
+                            {
+                                self.find.skip_hidden_user_override = true;
+                            }
                             ui.checkbox(&mut self.find.in_comments, "搜索批注")
                                 .on_hover_text("搜索批注正文及作者，可替换批注正文。");
                             ui.checkbox(&mut self.find.match_bold, "仅加粗格式");
@@ -31322,16 +31868,93 @@ impl SheetApp {
                                     .on_hover_text("在值模式下，允许将命中的公式替换为常量。");
                             }
                         });
+                        ui.horizontal_wrapped(|ui| {
+                            if find_action_button(
+                                ui,
+                                "吸取当前格底色",
+                                self.find.match_fill.is_some(),
+                                "从当前选中单元格吸取填充底色（可不输入文字直接按底色查找）",
+                            )
+                            .clicked()
+                            {
+                                let sid = self.wb.sheet(self.sheet_idx).style_of(self.sel.0, self.sel.1);
+                                let fill = self.wb.styles.get(sid).fill;
+                                self.find.match_fill = Some(fill);
+                                self.find.dialog_kb_active = true;
+                            }
+                            if find_action_button(
+                                ui,
+                                "无填充",
+                                self.find.match_fill == Some(None),
+                                "仅匹配没有背景填充色的单元格",
+                            )
+                            .clicked()
+                            {
+                                self.find.match_fill = if self.find.match_fill == Some(None) {
+                                    None
+                                } else {
+                                    Some(None)
+                                };
+                                self.find.dialog_kb_active = true;
+                            }
+                            if find_action_button(
+                                ui,
+                                "吸取当前格字色",
+                                self.find.match_font_color.is_some(),
+                                "从当前选中单元格吸取字体颜色（如查找红字提醒，可不输入文字直接查找）",
+                            )
+                            .clicked()
+                            {
+                                let sid = self.wb.sheet(self.sheet_idx).style_of(self.sel.0, self.sel.1);
+                                let color = self.wb.styles.get(sid).color;
+                                self.find.match_font_color = Some(color);
+                                self.find.dialog_kb_active = true;
+                            }
+                        });
                     });
+                // 已选底色/字色条件以紧凑徽章常驻展示，收起“查找选项”时也一目了然且可一键清除
+                if self.find.match_fill.is_some() || self.find.match_font_color.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(fill_opt) = self.find.match_fill {
+                            let label = match fill_opt {
+                                Some([r, g, b]) => format!("底色 #{r:02X}{g:02X}{b:02X}"),
+                                None => "无填充".to_owned(),
+                            };
+                            if find_color_chip(ui, fill_opt, &label, "点击清除底色筛选条件").clicked() {
+                                self.find.match_fill = None;
+                            }
+                        }
+                        if let Some(rgb) = self.find.match_font_color {
+                            let label = format!("字色 #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                            if find_color_chip(ui, Some(rgb), &label, "点击清除字色筛选条件").clicked() {
+                                self.find.match_font_color = None;
+                            }
+                        }
+                    });
+                }
                 let new_opts = (
                     self.find.match_case,
                     self.find.whole_cell,
                     self.find.use_wildcards,
                     self.find.in_comments,
                     self.find.match_bold,
+                    self.find.skip_hidden,
+                    self.find.match_fill,
+                    self.find.match_font_color,
                 );
+                let has_query = self.find.has_query();
                 if new_opts != prev_opts {
-                    self.find.results_dirty = has_query;
+                    if has_query {
+                        self.find.results_dirty = true;
+                    } else {
+                        self.find.debounce_since = None;
+                        self.find.results_dirty = false;
+                        if self.find_scan.is_none() {
+                            self.find_navigation = None;
+                        }
+                        self.find.hits = 0;
+                        self.find.find_all = Default::default();
+                    }
                 }
 
                 // 自动刷新内嵌结果列表（键入过程走 180ms 防抖；切范围/选项立即刷新）
@@ -31375,6 +31998,7 @@ impl SheetApp {
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 }
                 let indexing = has_query && (self.is_find_indexing() || self.find.debounce_since.is_some());
+                let has_hits_now = current_hits.as_ref().is_some_and(|h| !h.is_empty());
 
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(has_query, |ui| {
@@ -31390,6 +32014,18 @@ impl SheetApp {
                         }
                         if find_action_button(ui, "统计数量", false, "统计当前范围的匹配数").clicked() {
                             do_count = true;
+                        }
+                    });
+                    ui.add_enabled_ui(has_hits_now, |ui| {
+                        if find_action_button(
+                            ui,
+                            "全选命中",
+                            false,
+                            "选中当前工作表的全部命中单元格（上限 2000 格），便于批量标色、加粗或复制",
+                        )
+                        .clicked()
+                        {
+                            do_select_all = true;
                         }
                     });
                     if has_query {
@@ -31476,40 +32112,53 @@ impl SheetApp {
                 });
             });
         if do_find {
+            self.find.dialog_kb_active = true;
             self.find.debounce_since = None;
             self.find.results_dirty = false;
             self.find_next(false);
         }
         if do_prev {
+            self.find.dialog_kb_active = true;
             self.find.debounce_since = None;
             self.find.results_dirty = false;
             self.find_next(true);
         }
         if do_repl {
+            self.find.dialog_kb_active = true;
             self.replace_current();
-            self.find.results_dirty = !self.find.find.is_empty();
+            self.find.results_dirty = self.find.has_query();
         }
         if do_all {
+            self.find.dialog_kb_active = true;
             self.replace_all();
         }
         if do_count {
+            self.find.dialog_kb_active = true;
             self.find.debounce_since = None;
             self.find.results_dirty = false;
             self.find_summary(false);
         }
         if do_list {
+            self.find.dialog_kb_active = true;
             self.find.debounce_since = None;
             self.find.results_dirty = false;
             self.find.results_collapsed = false;
             self.start_scan(0);
         }
+        if do_select_all {
+            self.find.dialog_kb_active = true;
+            self.select_all_find_hits();
+        }
         if cancel_scan {
             self.cancel_find_scan();
         }
         if let Some((h, idx, total)) = picked_hit {
+            self.find.dialog_kb_active = true;
+            self.find.record_history();
             self.jump_to_find_hit(h, Some((idx, total)));
         }
         if switch_to_sheet_scope {
+            self.find.dialog_kb_active = true;
             self.find.scope = 0;
             self.find.non_selection_scope = 0;
             self.find.auto_selection_scope = false;
@@ -31526,9 +32175,50 @@ impl SheetApp {
             self.find_navigation = None;
             self.find.find_all_open = false;
             self.find.debounce_since = None;
+            self.find.dialog_kb_active = false;
             // 对话框关闭后把键盘焦点还给网格；否则 Esc/× 后第一次键入仍被隐藏的查找框吃掉。
+            if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(find_input_id_key)) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
             ctx.memory_mut(|m| m.stop_text_input());
         }
+    }
+
+    /// 为内嵌查找结果提供行上下文线索：返回 `(列头名称, A列标识文本)`，
+    /// 其中 A 列自动穿透纵向合并单元格到锚点，便于长台账中一眼辨认每条命中所属客户/项目。
+    fn find_hit_row_context(
+        &self,
+        sheet_idx: usize,
+        row: u32,
+        col: u32,
+    ) -> (Option<String>, Option<String>) {
+        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+            return (None, None);
+        };
+        let display_at = |r: u32, c: u32| -> Option<String> {
+            let (ar, ac) = sh
+                .merge_at(r, c)
+                .map(|(mr1, mc1, _, _)| (mr1, mc1))
+                .unwrap_or((r, c));
+            let txt = sheetcore::style::format_cell_display(
+                sh,
+                &self.wb.styles,
+                self.wb.date_system,
+                ar,
+                ac,
+            );
+            let cleaned = txt.replace(['\r', '\n'], " ");
+            let trimmed = cleaned.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let header_row = sh.filter.as_ref().map(|f| f.range.0).unwrap_or(0);
+        let col_header = if row > header_row {
+            display_at(header_row, col)
+        } else {
+            None
+        };
+        let col_a = if col > 0 { display_at(row, 0) } else { None };
+        (col_header, col_a)
     }
 
     /// “查找全部”独立结果列表（仅在主查找窗口关闭、外部单独打开结果窗口时显示；
@@ -31781,7 +32471,24 @@ impl SheetApp {
                         })
                         .unwrap_or(("?", String::new(), None));
                     let primary_clean = primary_text.replace(['\r', '\n'], " ");
-                    let suffix_clean = suffix_text.map(|s| s.replace(['\r', '\n'], " "));
+                    let mut suffix_clean = suffix_text.map(|s| s.replace(['\r', '\n'], " "));
+                    let (col_header, col_a_ctx) = self.find_hit_row_context(h.sheet, h.row, h.col);
+                    if primary_clean.is_empty() && self.find.has_format_filter() && suffix_clean.is_none() {
+                        suffix_clean = Some("(空单元格)".to_owned());
+                    }
+                    if let Some(ref a_val) = col_a_ctx
+                        && !primary_clean.contains(a_val.as_str())
+                    {
+                        let short_a: String = if a_val.chars().count() > 14 {
+                            format!("{}…", a_val.chars().take(14).collect::<String>())
+                        } else {
+                            a_val.clone()
+                        };
+                        match suffix_clean.as_mut() {
+                            Some(s) => s.push_str(&format!("  · {short_a}")),
+                            None => suffix_clean = Some(format!("  · {short_a}")),
+                        }
+                    }
                     let address = cell_name(h.row, h.col);
                     let active = h.sheet == self.sheet_idx && self.sel == (h.row, h.col);
                     let (row, resp) =
@@ -31838,11 +32545,19 @@ impl SheetApp {
                         None => primary_clean,
                     };
                     let full_label = format!("{sheet}!{address}  {full_preview}");
+                    let mut tip_head = format!("{sheet}!{address}（第 {} 行", h.row + 1);
+                    if let Some(ref hdr) = col_header {
+                        tip_head.push_str(&format!(" · {hdr}"));
+                    }
+                    if let Some(ref a_val) = col_a_ctx {
+                        tip_head.push_str(&format!(" | A列: {a_val}"));
+                    }
+                    tip_head.push('）');
                     let tooltip = if full_preview.chars().count() > 240 {
                         let clipped: String = full_preview.chars().take(240).collect();
-                        format!("{sheet}!{address}（第 {} 行）\n{clipped}…", h.row + 1)
+                        format!("{tip_head}\n{clipped}…")
                     } else {
-                        format!("{sheet}!{address}（第 {} 行）\n{full_preview}", h.row + 1)
+                        format!("{tip_head}\n{full_preview}")
                     };
                     ui_kit::a11y_name(&resp, &full_label, true, Some(active));
                     ui_kit::focus_ring(ui, &resp, row, 3.0);
@@ -32292,7 +33007,7 @@ impl SheetApp {
         let filter_has_criteria = sh
             .filter
             .as_ref()
-            .is_some_and(|f| !f.allows.is_empty() || !f.criteria.is_empty());
+            .is_some_and(|f| f.has_any_active());
         let blocked = self.is_edit_blocked();
         let paste_ok = self.has_pasteable_clip() && !blocked;
         let merge_ok = self.can_merge_selection() && !blocked;
@@ -39731,6 +40446,113 @@ fn find_scope_chip(ui: &mut egui::Ui, label: &str, tip: &str) -> egui::Response 
         .anchor_size(rect.center(), galley.size())
         .min;
     ui.painter().galley(pos, galley, pal.accent);
+    ui_kit::focus_ring(ui, &resp, rect, 11.0);
+    ui_kit::a11y_name(&resp, &text, true, None);
+    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 查找状态徽章（如「已跳过隐藏行」/「含隐藏行」），点击可快速切换。
+fn find_status_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    protected: bool,
+    tip: &str,
+) -> egui::Response {
+    let pal = theme::palette();
+    let fg = if protected { pal.accent } else { pal.text_weak };
+    let base_bg = if protected { pal.accent_tint } else { pal.card_bg };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(11.0), fg);
+    let size = Vec2::new(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else if resp.hovered() {
+        base_bg.lerp_to_gamma(pal.accent, 0.14)
+    } else {
+        base_bg
+    };
+    ui.painter().rect(
+        rect,
+        11.0,
+        bg,
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() || protected {
+                pal.accent
+            } else {
+                pal.card_border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let pos = Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    ui.painter().galley(pos, galley, fg);
+    ui_kit::focus_ring(ui, &resp, rect, 11.0);
+    ui_kit::a11y_name(&resp, label, true, Some(protected));
+    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 格式筛选颜色徽章（带 10×10 色块与 `×` 清除按钮）。
+fn find_color_chip(
+    ui: &mut egui::Ui,
+    swatch: Option<[u8; 3]>,
+    label: &str,
+    tip: &str,
+) -> egui::Response {
+    let pal = theme::palette();
+    let text = format!("{label} ×");
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), FontId::proportional(11.5), pal.text);
+    let swatch_space = if swatch.is_some() { 15.0 } else { 0.0 };
+    let size = Vec2::new(galley.size().x + swatch_space + 14.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else if resp.hovered() {
+        pal.hover
+    } else {
+        pal.card_bg
+    };
+    ui.painter().rect(
+        rect,
+        11.0,
+        bg,
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() { pal.accent } else { pal.card_border },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let mut text_x = rect.left() + 7.0;
+    if let Some([r, g, b]) = swatch {
+        let sq = Rect::from_center_size(
+            egui::pos2(rect.left() + 12.0, rect.center().y),
+            Vec2::splat(10.0),
+        );
+        ui.painter().rect(
+            sq,
+            2.0,
+            Color32::from_rgb(r, g, b),
+            Stroke::new(1.0_f32, pal.card_border),
+            egui::StrokeKind::Inside,
+        );
+        text_x += swatch_space;
+    }
+    let pos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, pal.text);
     ui_kit::focus_ring(ui, &resp, rect, 11.0);
     ui_kit::a11y_name(&resp, &text, true, None);
     if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {

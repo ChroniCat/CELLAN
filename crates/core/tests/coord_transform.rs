@@ -592,6 +592,7 @@ fn axis_permute_updates_charts_sparklines_pivots_names_sources_and_sheet_metadat
         criteria: Default::default(),
         date_groups: Default::default(),
         color_filters: Default::default(),
+        multi_color_filters: Default::default(),
         top_filters: Default::default(),
         dynamic_filters: Default::default(),
     };
