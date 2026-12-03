@@ -61,7 +61,9 @@ impl SheetApp {
                 self.sel_end = (r, c);
             }
         }
-        if self.cell_in_any_pivot(self.sheet_idx, r, c) {
+        if self.cell_in_any_pivot(self.sheet_idx, r, c)
+            && self.pivot_inline_rename_target(self.sheet_idx, r, c).is_none()
+        {
             self.status = "不能直接修改数据透视表的局部内容（请通过右侧字段列表或更改数据源调整）".into();
             return;
         }
@@ -399,6 +401,14 @@ impl SheetApp {
         let cse_requested = std::mem::replace(&mut self.cse_pending, false);
         if let Some(ed) = self.editing.take() {
             let (r, c) = self.sel;
+            if let Some(target) = self.pivot_inline_rename_target(self.sheet_idx, r, c) {
+                if !self.commit_pivot_inline_rename(target, &ed.buf) {
+                    self.editing = Some(ed);
+                    return false;
+                }
+                self.release_lock();
+                return true;
+            }
             let old_sid_for_fmt = self.wb.sheet(self.sheet_idx).style_of(r, c);
             let is_text_fmt = self.wb.styles.get(old_sid_for_fmt).format.trim() == "@";
             let balanced_buf;

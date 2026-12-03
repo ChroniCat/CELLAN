@@ -240,9 +240,11 @@ pub(crate) fn build_model_with_formats(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"{n_records}\">{recs}</pivotCacheRecords>"
     );
 
-    // pivotFields：写出 axis / hidden items / sortType / defaultSubtotal
+    // pivotFields：写出 axis / hidden items / sortType / defaultSubtotal / custom caption / manual order
     let mut pfields = String::new();
     let mut filters = Vec::new();
+    let mut manual_orders_xml = String::new();
+    let mut item_captions_xml = String::new();
     for i in 0..total_cache_fields {
         if i >= calc_field_base_idx {
             pfields.push_str("<pivotField dataField=\"1\" compact=\"0\" outline=\"0\" showAll=\"0\"/>");
@@ -259,6 +261,9 @@ pub(crate) fn build_model_with_formats(
         if let Some(rp) = row_pos {
             attrs.push_str(" axis=\"axisRow\"");
             if let Some(ext) = opts.row_ext.get(rp) {
+                if let Some(cap) = ext.custom_caption.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = write!(attrs, r#" name="{}""#, esc(cap));
+                }
                 if ext.blank_line { attrs.push_str(r#" insertBlankRow="1""#); }
                 for h in &ext.hidden_items {
                     hidden_set.insert(h.as_str());
@@ -270,6 +275,9 @@ pub(crate) fn build_model_with_formats(
         } else if let Some(cp) = col_pos {
             attrs.push_str(" axis=\"axisCol\"");
             if let Some(ext) = opts.col_ext.get(cp) {
+                if let Some(cap) = ext.custom_caption.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = write!(attrs, r#" name="{}""#, esc(cap));
+                }
                 for h in &ext.hidden_items {
                     hidden_set.insert(h.as_str());
                 }
@@ -296,13 +304,33 @@ pub(crate) fn build_model_with_formats(
             attrs.push_str(" dataField=\"1\"");
         }
         let mut sort_scope = String::new();
-        if let Some(ext) = row_pos.and_then(|p| opts.row_ext.get(p)).or_else(|| col_pos.and_then(|p| opts.col_ext.get(p))) {
+        let axis_ext = row_pos
+            .and_then(|p| opts.row_ext.get(p))
+            .or_else(|| col_pos.and_then(|p| opts.col_ext.get(p)));
+        if let Some(ext) = axis_ext {
             let sort_type = match ext.sort {
                 FieldSortMode::PinyinDesc | FieldSortMode::ValueDesc(_) => "descending",
                 FieldSortMode::PinyinAsc | FieldSortMode::ValueAsc(_) => "ascending",
-                FieldSortMode::Source => "manual",
+                FieldSortMode::Source | FieldSortMode::Manual => "manual",
             };
             let _ = write!(attrs, r#" sortType="{sort_type}""#);
+            if ext.sort == FieldSortMode::Manual && !ext.manual_order.is_empty() {
+                let _ = write!(manual_orders_xml, r#"<cellan:manualOrder fld="{i}">"#);
+                for key in &ext.manual_order {
+                    let _ = write!(manual_orders_xml, r#"<cellan:item key="{}"/>"#, esc(key));
+                }
+                manual_orders_xml.push_str("</cellan:manualOrder>");
+            }
+            for (k, cap) in &ext.item_captions {
+                if !cap.is_empty() {
+                    let _ = write!(
+                        item_captions_xml,
+                        r#"<cellan:itemCaption fld="{i}" key="{}" caption="{}"/>"#,
+                        esc(k),
+                        esc(cap)
+                    );
+                }
+            }
             if opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Bottom {
                 attrs.push_str(r#" subtotalTop="0""#);
             }
@@ -351,9 +379,40 @@ pub(crate) fn build_model_with_formats(
             };
             let closed: HashSet<&str> = ext.into_iter().flat_map(|e| &e.collapsed_items).map(String::as_str)
                 .chain(saved.iter().filter(|p| page_pos.is_none() && p.len() == depth + 1).map(|p| p[depth].as_str())).collect();
+            let ordered_indices: Vec<usize> = if let Some(ext) = ext
+                && ext.sort == FieldSortMode::Manual
+                && !ext.manual_order.is_empty()
+            {
+                let mut order = Vec::with_capacity(items.len());
+                let mut seen = vec![false; items.len()];
+                for key in &ext.manual_order {
+                    if let Some(pos) = items.iter().position(|s| s == key)
+                        && !seen[pos]
+                    {
+                        seen[pos] = true;
+                        order.push(pos);
+                    }
+                }
+                for (pos, used) in seen.into_iter().enumerate() {
+                    if !used {
+                        order.push(pos);
+                    }
+                }
+                order
+            } else {
+                (0..items.len()).collect()
+            };
             let mut items_xml = String::new();
-            for (k_idx, s) in items.iter().enumerate() {
-                let caption = if groups.aliased(i) { format!(r#" n="{}""#, esc(&member_caption(s))) } else { String::new() };
+            for k_idx in ordered_indices {
+                let s = &items[k_idx];
+                let custom_cap = ext.and_then(|e| e.item_captions.get(s)).filter(|c| !c.is_empty());
+                let caption = if let Some(cap) = custom_cap {
+                    format!(r#" n="{}""#, esc(cap))
+                } else if groups.aliased(i) {
+                    format!(r#" n="{}""#, esc(&member_caption(s)))
+                } else {
+                    String::new()
+                };
                 let folded = if group.map_or_else(|| member_is_selected(s, &closed), |g| g.hidden(k_idx, &closed)) { r#" sd="0""# } else { "" };
                 if group.map_or_else(|| member_is_selected(s, &hidden_set), |g| g.hidden(k_idx, &hidden_set)) {
                     let _ = write!(items_xml, "<item{caption}{folded} h=\"1\" x=\"{k_idx}\"/>");
@@ -388,52 +447,73 @@ pub(crate) fn build_model_with_formats(
 
     // rowFields / colFields / pageFields / dataFields
     let k = spec.values.len() + valid_calc_fields.len();
-    let axis_items =
-        |fields: &[usize], path: Option<&Vec<String>>, kind: &str, value: Option<usize>| {
-            if kind == "blank" {
-                return "<i t=\"blank\"/>".to_owned();
-            }
-            let mut item = "<i".to_owned();
-            if !kind.is_empty() {
-                let _ = write!(item, r#" t="{kind}""#);
-            }
+    let values_on_rows = k > 1 && opts.values_axis == crate::pivot_engine::ValuesAxis::Row;
+    let val_row_pos = opts.values_pos.unwrap_or(row_fields.len()).min(row_fields.len());
+    let val_col_pos = opts.values_pos.unwrap_or(col_fields.len()).min(col_fields.len());
+    let axis_items = |fields: &[usize],
+                      path: Option<&Vec<String>>,
+                      kind: &str,
+                      value: Option<usize>,
+                      val_pos: Option<usize>| {
+        if kind == "blank" {
+            return "<i t=\"blank\"/>".to_owned();
+        }
+        let mut item = "<i".to_owned();
+        if !kind.is_empty() {
+            let _ = write!(item, r#" t="{kind}""#);
+        }
+        if let Some(v) = value
+            && v > 0
+        {
+            let _ = write!(item, r#" i="{v}""#);
+        }
+        item.push('>');
+        if kind == "grand" {
             if let Some(v) = value
+                && val_pos.is_some()
                 && v > 0
             {
-                let _ = write!(item, r#" i="{v}""#);
-            }
-            item.push('>');
-            if kind == "grand" {
-                item.push_str("<x/>");
+                let _ = write!(item, r#"<x v="{v}"/>"#);
             } else {
-                // 小计或分组标题行仅输出实际前缀层数，避免补写多余 `<x/>` 破坏 Excel 小计与下钻
-                let emit_len = match path {
-                    Some(p) if !p.is_empty() && p.len() < fields.len() => p.len(),
-                    _ => fields.len(),
-                };
-                for (i, &f) in fields.iter().take(emit_len).enumerate() {
-                    let idx = path
-                        .and_then(|p| p.get(i))
-                        .and_then(|key| match groups.at(f) {
-                            Some(g) => g.item_index(key),
-                            None => shared[f].member_index(key),
-                        });
-                    if let Some(idx) = idx {
-                        let _ = write!(item, r#"<x v="{idx}"/>"#);
-                    } else {
-                        item.push_str("<x/>");
-                    }
-                }
-                if k > 1
+                item.push_str("<x/>");
+            }
+        } else {
+            let emit_len = match path {
+                Some(p) if !p.is_empty() && p.len() < fields.len() => p.len(),
+                _ => fields.len(),
+            };
+            let mut emitted_val = false;
+            for i in 0..emit_len {
+                if val_pos == Some(i)
                     && let Some(v) = value
                 {
                     let _ = write!(item, r#"<x v="{v}"/>"#);
+                    emitted_val = true;
+                }
+                let f = fields[i];
+                let idx = path
+                    .and_then(|p| p.get(i))
+                    .and_then(|key| match groups.at(f) {
+                        Some(g) => g.item_index(key),
+                        None => shared[f].member_index(key),
+                    });
+                if let Some(idx) = idx {
+                    let _ = write!(item, r#"<x v="{idx}"/>"#);
+                } else {
+                    item.push_str("<x/>");
                 }
             }
-            item.push_str("</i>");
-            item
-        };
-    let row_fields_xml = if row_fields.is_empty() {
+            if !emitted_val
+                && val_pos.is_some()
+                && let Some(v) = value
+            {
+                let _ = write!(item, r#"<x v="{v}"/>"#);
+            }
+        }
+        item.push_str("</i>");
+        item
+    };
+    let row_fields_xml = if row_fields.is_empty() && !values_on_rows {
         if !col_fields.is_empty() || k > 1 {
             r#"<rowItems count="1"><i/></rowItems>"#.to_owned()
         } else {
@@ -441,11 +521,17 @@ pub(crate) fn build_model_with_formats(
         }
     } else {
         use crate::pivot_engine::PivotRowKind::*;
-        let inner = row_fields
-            .iter()
-            .map(|f| format!(r#"<field x="{f}"/>"#))
-            .collect::<String>();
-        let items = meta.row_kinds
+        let mut inner = String::new();
+        for idx in 0..=row_fields.len() {
+            if values_on_rows && idx == val_row_pos {
+                inner.push_str(r#"<field x="-2"/>"#);
+            }
+            if let Some(&f) = row_fields.get(idx) {
+                let _ = write!(inner, r#"<field x="{f}"/>"#);
+            }
+        }
+        let items = meta
+            .row_kinds
             .iter()
             .enumerate()
             .filter_map(|(i, kind)| {
@@ -456,13 +542,15 @@ pub(crate) fn build_model_with_formats(
                     Blank if i >= (meta.page_filter_rows + meta.header_rows) as usize => "blank",
                     _ => return None,
                 };
+                let rv = values_on_rows
+                    .then(|| meta.row_value_idx.get(i).copied().flatten())
+                    .flatten();
                 Some(axis_items(
                     &row_fields,
-                    meta.row_paths_by_grid_row
-                        .get(i)
-                        .and_then(Option::as_ref),
+                    meta.row_paths_by_grid_row.get(i).and_then(Option::as_ref),
                     kind,
-                    None,
+                    rv,
+                    values_on_rows.then_some(val_row_pos),
                 ))
             })
             .collect::<Vec<_>>();
@@ -473,42 +561,48 @@ pub(crate) fn build_model_with_formats(
         };
         format!(
             r#"<rowFields count="{}">{inner}</rowFields><rowItems count="{row_items_count}">{row_items_body}</rowItems>"#,
-            row_fields.len(),
+            row_fields.len() + usize::from(values_on_rows),
         )
     };
-    let col_fields_xml = if col_fields.is_empty() && row_fields.is_empty() && k <= 1 {
+    let col_has_values_field = !values_on_rows && k > 1;
+    let col_fields_xml = if col_fields.is_empty() && row_fields.is_empty() && !col_has_values_field && !values_on_rows {
         String::new()
-    } else if col_fields.is_empty() && k <= 1 {
+    } else if col_fields.is_empty() && !col_has_values_field {
         "<colItems count=\"1\"><i/></colItems>".to_owned()
     } else {
-        let mut inner = col_fields
-            .iter()
-            .map(|f| format!(r#"<field x="{f}"/>"#))
-            .collect::<String>();
-        if k > 1 {
-            inner.push_str(r#"<field x="-2"/>"#);
+        let mut inner = String::new();
+        for idx in 0..=col_fields.len() {
+            if col_has_values_field && idx == val_col_pos {
+                inner.push_str(r#"<field x="-2"/>"#);
+            }
+            if let Some(&f) = col_fields.get(idx) {
+                let _ = write!(inner, r#"<field x="{f}"/>"#);
+            }
         }
-        let items = meta.col_value_idx
+        let items = meta
+            .col_paths_by_grid_col
             .iter()
             .enumerate()
-            .filter_map(|(i, v)| {
+            .filter_map(|(i, cp)| {
                 if i < meta.row_label_cols as usize {
                     return None;
                 }
-                let kind = if meta.col_is_grand_total[i] {
+                let kind = if meta.col_is_grand_total.get(i).copied().unwrap_or(false) {
                     "grand"
-                } else if meta.col_is_subtotal[i] {
+                } else if meta.col_is_subtotal.get(i).copied().unwrap_or(false) {
                     "default"
                 } else {
                     ""
                 };
+                let cv = col_has_values_field
+                    .then(|| meta.col_value_idx.get(i).copied().flatten())
+                    .flatten();
                 Some(axis_items(
                     &col_fields,
-                    meta.col_paths_by_grid_col
-                        .get(i)
-                        .and_then(Option::as_ref),
+                    cp.as_ref(),
                     kind,
-                    *v,
+                    cv,
+                    col_has_values_field.then_some(val_col_pos),
                 ))
             })
             .collect::<Vec<_>>();
@@ -519,7 +613,7 @@ pub(crate) fn build_model_with_formats(
         };
         format!(
             r#"<colFields count="{}">{inner}</colFields><colItems count="{col_items_count}">{col_items_body}</colItems>"#,
-            col_fields.len() + usize::from(k > 1),
+            col_fields.len() + usize::from(col_has_values_field),
         )
     };
     let page_fields_xml = if page_fields.is_empty() {
@@ -698,13 +792,35 @@ pub(crate) fn build_model_with_formats(
         }
         extensions.push_str("</cellan:calcItems></ext>");
     }
+    if !manual_orders_xml.is_empty() {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{91C7E2D4-3B58-49F2-A48C-2B6E9A74C103}}"><cellan:manualOrders xmlns:cellan="{REFRESH_POLICY_NS}">{manual_orders_xml}</cellan:manualOrders></ext>"#
+        );
+    }
+    if !item_captions_xml.is_empty() {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{62A8D5E1-9C47-4B83-85F6-1E9D2A4C7B12}}"><cellan:itemCaptions xmlns:cellan="{REFRESH_POLICY_NS}">{item_captions_xml}</cellan:itemCaptions></ext>"#
+        );
+    }
     if !extensions.is_empty() {
         extensions = format!("<extLst>{extensions}</extLst>");
     }
 
     let data_caption = esc(&opts.data_caption);
+    let data_on_rows_attr = if values_on_rows { r#" dataOnRows="1""# } else { "" };
+    let grand_caption_attr = opts
+        .grand_total_caption
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(r#" grandTotalCaption="{}""#, esc(s)))
+        .unwrap_or_default();
+    let preserve_fmt_attr = if opts.preserve_formatting { "" } else { r#" preserveFormatting="0""# };
+    let show_drill_attr = if opts.show_drill { "" } else { r#" showDrill="0""# };
+    let show_headers_attr = if opts.show_headers { "" } else { r#" showHeaders="0""# };
     let table = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{data_caption}\" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"{fit}\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}{merge_attr}{error_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/>{filters}{extensions}</pivotTableDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{data_caption}\"{data_on_rows_attr}{grand_caption_attr}{preserve_fmt_attr}{show_drill_attr}{show_headers_attr} updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"{fit}\" itemPrintTitles=\"1\" indent=\"0\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"1\"{rgrand_attr}{cgrand_attr}{missing_attr}{merge_attr}{error_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/>{filters}{extensions}</pivotTableDefinition>",
         esc(table_name)
     );
 

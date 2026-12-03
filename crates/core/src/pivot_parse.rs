@@ -526,6 +526,11 @@ fn parse_pivot_table_xml(
     let mut cache_id: u32 = 0;
     let mut compact = false;
     let mut data_caption = "值".to_owned();
+    let mut grand_total_caption: Option<String> = None;
+    let mut data_on_rows = false;
+    let mut preserve_formatting = true;
+    let mut show_drill = true;
+    let mut show_headers = true;
     let mut outline = true;
     let mut row_grand = true;
     let mut col_grand = true;
@@ -618,6 +623,13 @@ fn parse_pivot_table_xml(
                     if let Some(caption) = attr(&e, "dataCaption") {
                         data_caption = caption;
                     }
+                    if let Some(gc) = attr(&e, "grandTotalCaption").filter(|s| !s.is_empty()) {
+                        grand_total_caption = Some(gc);
+                    }
+                    data_on_rows = matches!(attr(&e, "dataOnRows").as_deref(), Some("1" | "true"));
+                    preserve_formatting = !matches!(attr(&e, "preserveFormatting").as_deref(), Some("0" | "false"));
+                    show_drill = !matches!(attr(&e, "showDrill").as_deref(), Some("0" | "false"));
+                    show_headers = !matches!(attr(&e, "showHeaders").as_deref(), Some("0" | "false"));
                     if let Some(n) = attr(&e, "name") {
                         name = n;
                     }
@@ -871,15 +883,78 @@ fn parse_pivot_table_xml(
 
     let native_fields = document.root_element().children().find(|n| n.has_tag_name("pivotFields"))
         .into_iter().flat_map(|n| n.children().filter(|f| f.has_tag_name("pivotField"))).collect::<Vec<_>>();
+    let mut cellan_manual_orders: HashMap<usize, Vec<String>> = HashMap::new();
+    for mo in document
+        .descendants()
+        .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "manualOrder")))
+    {
+        if let Some(fld) = mo.attribute("fld").and_then(|s| s.parse::<usize>().ok()) {
+            let keys: Vec<String> = mo
+                .children()
+                .filter(|c| c.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "item")))
+                .filter_map(|c| c.attribute("key").map(str::to_owned))
+                .collect();
+            if !keys.is_empty() {
+                cellan_manual_orders.insert(fld, keys);
+            }
+        }
+    }
+    let mut cellan_item_captions: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+    for ic in document
+        .descendants()
+        .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "itemCaption")))
+    {
+        if let (Some(fld), Some(key), Some(cap)) = (
+            ic.attribute("fld").and_then(|s| s.parse::<usize>().ok()),
+            ic.attribute("key"),
+            ic.attribute("caption"),
+        ) && !cap.is_empty()
+        {
+            cellan_item_captions
+                .entry(fld)
+                .or_default()
+                .push((key.to_owned(), cap.to_owned()));
+        }
+    }
     for (&idx, ext) in row_axis_ids.iter().zip(&mut row_ext).chain(col_axis_ids.iter().zip(&mut col_ext)) {
         let Some(pf) = native_fields.get(idx) else { continue };
+        if let Some(cap) = pf.attribute("name").filter(|s| !s.is_empty()) {
+            let orig_name = cache.fields.get(idx).map(|(n, _, _)| n.as_str());
+            if orig_name != Some(cap) {
+                ext.custom_caption = Some(cap.to_owned());
+            }
+        }
+        let mut raw_item_keys: Vec<String> = Vec::new();
+        let mut raw_item_indices: Vec<usize> = Vec::new();
         for item in pf.children().filter(|n| n.has_tag_name("items")).flat_map(|n| n.children())
-            .filter(|n| n.has_tag_name("item") && matches!(n.attribute("sd"), Some("0" | "false"))) {
+            .filter(|n| n.has_tag_name("item")) {
             let Some(i) = item.attribute("x").and_then(|x| x.parse::<usize>().ok()) else { continue };
-            if let Some(group) = axis_group(idx) {
-                if let Some(keys) = group.keys.get(i) { ext.collapsed_items.extend(keys.iter().cloned()); }
-            } else if let Some(key) = cache.fields.get(idx).and_then(|f| f.1.get(i)) {
-                ext.collapsed_items.push(key.clone());
+            raw_item_indices.push(i);
+            let resolved_key = if let Some(group) = axis_group(idx) {
+                group.keys.get(i).and_then(|v| v.first()).cloned()
+            } else {
+                cache.fields.get(idx).and_then(|f| f.1.get(i)).cloned()
+            };
+            if let Some(ref k) = resolved_key {
+                raw_item_keys.push(k.clone());
+                if axis_group(idx).is_none()
+                    && let Some(n_cap) = item.attribute("n").filter(|s| !s.is_empty())
+                    && crate::pivot::member_caption(k) != n_cap
+                {
+                    ext.item_captions.insert(k.clone(), n_cap.to_owned());
+                }
+            }
+            if matches!(item.attribute("sd"), Some("0" | "false")) {
+                if let Some(group) = axis_group(idx) {
+                    if let Some(keys) = group.keys.get(i) { ext.collapsed_items.extend(keys.iter().cloned()); }
+                } else if let Some(key) = cache.fields.get(idx).and_then(|f| f.1.get(i)) {
+                    ext.collapsed_items.push(key.clone());
+                }
+            }
+        }
+        if let Some(caps) = cellan_item_captions.get(&idx) {
+            for (k, cap) in caps {
+                ext.item_captions.insert(k.clone(), cap.clone());
             }
         }
         ext.blank_line = matches!(pf.attribute("insertBlankRow"), Some("1" | "true"));
@@ -893,7 +968,19 @@ fn parse_pivot_table_xml(
         ext.sort = match (pf.attribute("sortType"), measure) {
             (Some("ascending"), Some(i)) => FieldSortMode::ValueAsc(i),
             (Some("descending"), Some(i)) => FieldSortMode::ValueDesc(i),
-            (Some("manual"), _) => FieldSortMode::Source,
+            (Some("manual"), _) => {
+                if let Some(order) = cellan_manual_orders.get(&idx) {
+                    ext.manual_order = order.clone();
+                    FieldSortMode::Manual
+                } else if raw_item_indices.len() >= 2
+                    && raw_item_indices.windows(2).any(|w| w[0] > w[1])
+                {
+                    ext.manual_order = raw_item_keys;
+                    FieldSortMode::Manual
+                } else {
+                    FieldSortMode::Source
+                }
+            }
             _ => ext.sort,
         };
     }
@@ -1153,11 +1240,24 @@ fn parse_pivot_table_xml(
     model.source_name = cache.source_name.clone();
     model.imported_part = Some(part_path.to_string());
     model.modified = false;
+    let row_val_pos = row_field_ids.iter().position(|&id| id == -2);
+    let col_val_pos = col_field_ids.iter().position(|&id| id == -2);
+    let (values_axis, values_pos) = if data_on_rows || row_val_pos.is_some() {
+        (crate::pivot_engine::ValuesAxis::Row, row_val_pos)
+    } else {
+        (crate::pivot_engine::ValuesAxis::Col, col_val_pos)
+    };
     model.options = PivotTableOptions {
         page_multiple,
         report_layout,
         data_caption,
+        grand_total_caption,
+        values_axis,
+        values_pos,
         hide_values_row,
+        preserve_formatting,
+        show_drill,
+        show_headers,
         merge_labels: matches!(document.root_element().attribute("mergeItem"), Some("1" | "true")),
         repeat_labels: document.descendants().any(|n| n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotTableDefinition"))
             && matches!(n.attribute("fillDownLabelsDefault"), Some("1" | "true")))
@@ -1255,10 +1355,14 @@ fn parse_pivot_table_xml(
                     continue;
                 }
                 let mut path = Vec::<String>::new();
+                let mut prev_measure = 0usize;
+                let xml_values_on_rows = model.options.values_axis == crate::pivot_engine::ValuesAxis::Row
+                    && (model.spec.values.len() + model.options.calc_fields.len()) >= 2;
                 if is_rows {
                     rows_populated_from_xml = true;
                     meta.row_kinds.resize(p_off + len, PivotRowKind::Header);
                     meta.row_paths_by_grid_row.resize(p_off + len, None);
+                    meta.row_value_idx.resize(p_off + len, None);
                     meta.row_indents.resize(p_off + len, 0);
                     for i in 0..p_off {
                         meta.row_kinds[i] = if page_filter_offsets
@@ -1270,11 +1374,13 @@ fn parse_pivot_table_xml(
                             PivotRowKind::Blank
                         };
                         meta.row_paths_by_grid_row[i] = None;
+                        meta.row_value_idx[i] = None;
                         meta.row_indents[i] = 0;
                     }
                     for i in 0..offset {
                         meta.row_kinds[p_off + i] = PivotRowKind::Header;
                         meta.row_paths_by_grid_row[p_off + i] = None;
+                        meta.row_value_idx[p_off + i] = None;
                         meta.row_indents[p_off + i] = 0;
                     }
                     meta.header_rows = offset as u32;
@@ -1291,11 +1397,13 @@ fn parse_pivot_table_xml(
                         .attribute("r")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
-                    path.truncate(repeat);
+                    let real_prefix = ids.iter().take(repeat).filter(|&&id| id >= 0).count();
+                    let kept_val = ids.iter().take(repeat).any(|&id| id < 0);
+                    path.truncate(real_prefix);
                     let mut measure = node
                         .attribute("i")
                         .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
+                        .unwrap_or(if kept_val { prev_measure } else { 0 });
                     if !ids.is_empty() {
                         for (fid, x) in ids
                             .iter()
@@ -1327,12 +1435,14 @@ fn parse_pivot_table_xml(
                             path.push(label.clone());
                         }
                     }
+                    prev_measure = measure;
                     let grand = ty == "grand";
                     let blank = ty == "blank";
                     let subtotal = !matches!(ty, "data" | "grand" | "blank");
                     let p = (!grand && !blank && !path.is_empty()).then(|| path.clone());
+                    let total_vals = model.spec.values.len() + model.options.calc_fields.len();
                     if is_rows {
-                        meta.row_kinds[p_off + offset + i] = if grand {
+                        let rk = if grand {
                             PivotRowKind::GrandTotal
                         } else if blank {
                             PivotRowKind::Blank
@@ -1346,11 +1456,15 @@ fn parse_pivot_table_xml(
                         } else {
                             PivotRowKind::Detail
                         };
+                        meta.row_kinds[p_off + offset + i] = rk;
                         meta.row_paths_by_grid_row[p_off + offset + i] = p;
+                        meta.row_value_idx[p_off + offset + i] = (xml_values_on_rows
+                            && matches!(rk, PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal)
+                            && measure < total_vals)
+                            .then_some(measure);
                     } else {
                         meta.col_paths_by_grid_col[offset + i] = p;
-                        meta.col_value_idx[offset + i] = (measure < model.spec.values.len()
-                            + model.options.calc_fields.len()).then_some(measure);
+                        meta.col_value_idx[offset + i] = (!xml_values_on_rows && measure < total_vals).then_some(measure);
                         meta.col_is_grand_total[offset + i] = grand;
                         meta.col_is_subtotal[offset + i] = subtotal;
                     }

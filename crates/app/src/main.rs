@@ -2524,10 +2524,28 @@ enum CtxAct {
     PivotSortValAsc,
     PivotSortLabelAsc,
     PivotSortLabelDesc,
+    PivotMoreSortOptions,
     PivotAgg(sheetcore::pivot::Agg),
     PivotShowAs(sheetcore::pivot_multi::ShowAs),
+    PivotExpandItem,
+    PivotCollapseItem,
+    PivotExpandEntireField,
+    PivotCollapseEntireField,
     PivotExpandAll,
     PivotCollapseAll,
+    PivotFilterKeepOnly,
+    PivotFilterHideSelected,
+    PivotFilterClearField,
+    PivotFilterOpenPopup(u8),
+    PivotMoveItem(i8),
+    PivotToggleSubtotalField,
+    PivotRemoveField,
+    PivotRemoveGrandTotal,
+    PivotGroupSelection,
+    PivotGroupField,
+    PivotUngroup,
+    PivotFieldSettings,
+    PivotNumberFormat,
     PivotToggleFieldList,
     PivotInsertSlicer,
     PivotOptions,
@@ -2536,7 +2554,7 @@ enum CtxAct {
 
 /// 一行菜单项；`strip` 为真的行画粘贴选项图标条
 struct CtxRow {
-    label: &'static str,
+    label: std::borrow::Cow<'static, str>,
     icon: Option<crate::ui_icons::Icon>,
     shortcut: &'static str,
     act: Option<CtxAct>,
@@ -2545,29 +2563,97 @@ struct CtxRow {
     /// 颜色块（标签颜色子菜单用）
     swatch: Option<[u8; 3]>,
     enabled: bool,
+    checked: bool,
 }
 
 impl CtxRow {
-    fn item(label: &'static str, icon: Option<crate::ui_icons::Icon>, shortcut: &'static str, act: CtxAct) -> Self {
-        Self { label, icon, shortcut, act: Some(act), children: Vec::new(), strip: false, swatch: None, enabled: true }
+    fn item(
+        label: impl Into<std::borrow::Cow<'static, str>>,
+        icon: Option<crate::ui_icons::Icon>,
+        shortcut: &'static str,
+        act: CtxAct,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            icon,
+            shortcut,
+            act: Some(act),
+            children: Vec::new(),
+            strip: false,
+            swatch: None,
+            enabled: true,
+            checked: false,
+        }
     }
-    fn parent(label: &'static str, icon: Option<crate::ui_icons::Icon>, children: Vec<CtxRow>) -> Self {
-        Self { label, icon, shortcut: "", act: None, children, strip: false, swatch: None, enabled: true }
+    fn parent(
+        label: impl Into<std::borrow::Cow<'static, str>>,
+        icon: Option<crate::ui_icons::Icon>,
+        children: Vec<CtxRow>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            icon,
+            shortcut: "",
+            act: None,
+            children,
+            strip: false,
+            swatch: None,
+            enabled: true,
+            checked: false,
+        }
     }
     fn split(
-        label: &'static str,
+        label: impl Into<std::borrow::Cow<'static, str>>,
         icon: Option<crate::ui_icons::Icon>,
         shortcut: &'static str,
         act: CtxAct,
         children: Vec<CtxRow>,
     ) -> Self {
-        Self { label, icon, shortcut, act: Some(act), children, strip: false, swatch: None, enabled: true }
+        Self {
+            label: label.into(),
+            icon,
+            shortcut,
+            act: Some(act),
+            children,
+            strip: false,
+            swatch: None,
+            enabled: true,
+            checked: false,
+        }
+    }
+    fn with_checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+    fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
     fn sep() -> Self {
-        Self { label: "", icon: None, shortcut: "", act: None, children: Vec::new(), strip: false, swatch: None, enabled: false }
+        Self {
+            label: std::borrow::Cow::Borrowed(""),
+            icon: None,
+            shortcut: "",
+            act: None,
+            children: Vec::new(),
+            strip: false,
+            swatch: None,
+            enabled: false,
+            checked: false,
+        }
     }
     fn paste_strip() -> Self {
-        Self { label: "", icon: None, shortcut: "", act: None, children: Vec::new(), strip: true, swatch: None, enabled: true }
+        Self {
+            label: std::borrow::Cow::Borrowed(""),
+            icon: None,
+            shortcut: "",
+            act: None,
+            children: Vec::new(),
+            strip: true,
+            swatch: None,
+            enabled: true,
+            checked: false,
+        }
     }
     fn is_sep(&self) -> bool {
         self.label.is_empty() && !self.strip
@@ -2674,7 +2760,7 @@ fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
 fn ctx_tab_rows() -> Vec<CtxRow> {
     let mut colors = vec![CtxRow::item("无颜色", None, "", CtxAct::TabColor(None))];
     for (name, rgb) in TAB_COLORS.iter() {
-        let mut r = CtxRow::item(name, None, "", CtxAct::TabColor(Some(*rgb)));
+        let mut r = CtxRow::item(*name, None, "", CtxAct::TabColor(Some(*rgb)));
         r.swatch = Some(*rgb);
         colors.push(r);
     }
@@ -15064,9 +15150,11 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
         ctx.request_repaint();
     }
 
-    /// UI-11.6：在表格上点一格 = 往公式缓冲里插引用（跨表时带表名）。
+    /// UI-11.6：在表格上点一格 = 往公式缓冲里插引用（跨表时带表名；透视表数值格默认自动生成 GETPIVOTDATA）。
     fn insert_pick_reference(&mut self, r: u32, c: u32) -> String {
-        let label = self.qualify_ref(&crate::cell_name(r, c));
+        let label = self
+            .build_getpivotdata_formula_at(r, c)
+            .unwrap_or_else(|| self.qualify_ref(&crate::cell_name(r, c)));
         let mut span = None;
         if let Some(ed) = self.editing.as_mut() {
             let (buf, caret) = insert_reference(&ed.buf, ed.caret, &label);
@@ -16323,7 +16411,9 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
             })
         });
         if alt_down {
-            self.dv_open_for_selection();
+            if !self.try_open_pivot_filter_at_sel() {
+                self.dv_open_for_selection();
+            }
             return;
         }
 
@@ -16496,7 +16586,13 @@ fn search_opts(&self) -> sheetcore::search::SearchOpts {
                 self.keytips = false;
                 self.keytip_tab = None;
                 self.keytip_prefix.clear();
-                if do_group {
+                if self.pivot_at_sel().is_some() {
+                    self.run_pivot_command(if do_group {
+                        "PivotGroupSelection"
+                    } else {
+                        "PivotUngroup"
+                    });
+                } else if do_group {
                     self.group_selection();
                 } else {
                     self.ungroup_selection();
@@ -31333,69 +31429,12 @@ impl SheetApp {
             }
         };
 
-        let mut rows = ctx_menu_rows(has_filter);
-        if is_native_pivot {
-            let mut pivot_rows = vec![
-                CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
-                CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
-                CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
-                CtxRow::parent(
-                    "透视排序",
-                    Some(Icon::SortDesc),
-                    vec![
-                        CtxRow::item("按汇总值降序（高→低）", Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
-                        CtxRow::item("按汇总值升序（低→高）", Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
-                        CtxRow::item("按标签升序（A→Z）", Some(Icon::SortAsc), "", CtxAct::PivotSortLabelAsc),
-                        CtxRow::item("按标签降序（Z→A）", Some(Icon::SortDesc), "", CtxAct::PivotSortLabelDesc),
-                    ],
-                ),
-                CtxRow::parent(
-                    "值汇总方式",
-                    Some(Icon::Sum),
-                    sheetcore::pivot::Agg::NATIVE.iter()
-                        .map(|&agg| CtxRow::item(agg.label(), None, "", CtxAct::PivotAgg(agg)))
-                        .collect(),
-                ),
-                CtxRow::parent(
-                    "值显示方式",
-                    Some(Icon::Percent),
-                    vec![
-                        CtxRow::item("无计算（原值）", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::Normal)),
-                        CtxRow::item("总计的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfTotal)),
-                        CtxRow::item("行汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfRow)),
-                        CtxRow::item("列汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfColumn)),
-                        CtxRow::item("父行汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfParentRow)),
-                        CtxRow::item("父列汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfParentCol)),
-                        CtxRow::item("父级汇总的百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentOfParent)),
-                        CtxRow::item("按行累计汇总", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::RunningTotal)),
-                        CtxRow::item("降序排名（大→小）", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::RankDesc)),
-                        CtxRow::item("升序排名（小→大）", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::RankAsc)),
-                        CtxRow::item("与上一项的差异", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::DifferencePrev)),
-                        CtxRow::item("与上一项的差异百分比", None, "", CtxAct::PivotShowAs(sheetcore::pivot_multi::ShowAs::PercentDifferencePrev)),
-                    ],
-                ),
-                CtxRow::parent(
-                    "展开/折叠",
-                    Some(Icon::ShowDetail),
-                    vec![
-                        CtxRow::item("展开全部字段", Some(Icon::ShowDetail), "", CtxAct::PivotExpandAll),
-                        CtxRow::item("折叠全部字段", Some(Icon::HideDetail), "", CtxAct::PivotCollapseAll),
-                    ],
-                ),
-                CtxRow::item("插入切片器…", Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
-                CtxRow::item(
-                    if self.pivot_ui.sidebar_open { "隐藏字段列表" } else { "显示字段列表" },
-                    Some(Icon::ViewPane),
-                    "",
-                    CtxAct::PivotToggleFieldList,
-                ),
-                CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
-                CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
-                CtxRow::sep(),
-            ];
-            pivot_rows.extend(rows);
-            rows = pivot_rows;
-        } else if is_ext_pivot {
+        let mut rows = if is_native_pivot {
+            self.pivot_ctx_menu_rows()
+        } else {
+            ctx_menu_rows(has_filter)
+        };
+        if !is_native_pivot && is_ext_pivot {
             let mut pivot_rows = vec![
                 CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
                 CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
@@ -31425,14 +31464,14 @@ impl SheetApp {
                         continue;
                     }
                     if let Some(a) = kid.act {
-                        kid.enabled = apply_act(a);
+                        kid.enabled = kid.enabled && apply_act(a);
                     }
                 }
                 let kids_ok = row.children.iter().any(|k| !k.is_sep() && k.enabled);
                 let main_ok = row.act.is_some_and(apply_act);
-                row.enabled = !blocked && (main_ok || kids_ok);
+                row.enabled = row.enabled && !blocked && (main_ok || kids_ok);
             } else if let Some(a) = row.act {
-                row.enabled = apply_act(a);
+                row.enabled = row.enabled && apply_act(a);
             }
         }
         rows
@@ -31731,17 +31770,72 @@ impl SheetApp {
             CtxAct::PivotSortLabelDesc => {
                 self.pivot_quick_sort(sheetcore::pivot_engine::FieldSortMode::PinyinDesc);
             }
+            CtxAct::PivotMoreSortOptions => {
+                self.pivot_open_more_sort_dialog();
+            }
             CtxAct::PivotAgg(agg) => {
                 self.pivot_quick_set_agg(agg);
             }
             CtxAct::PivotShowAs(sa) => {
                 self.pivot_quick_set_show_as(sa);
             }
+            CtxAct::PivotExpandItem => {
+                self.pivot_expand_or_collapse_at_sel(false, false);
+            }
+            CtxAct::PivotCollapseItem => {
+                self.pivot_expand_or_collapse_at_sel(true, false);
+            }
+            CtxAct::PivotExpandEntireField => {
+                self.pivot_expand_or_collapse_at_sel(false, true);
+            }
+            CtxAct::PivotCollapseEntireField => {
+                self.pivot_expand_or_collapse_at_sel(true, true);
+            }
             CtxAct::PivotExpandAll => {
                 self.run_pivot_command("PivotExpandAll");
             }
             CtxAct::PivotCollapseAll => {
                 self.run_pivot_command("PivotCollapseAll");
+            }
+            CtxAct::PivotFilterKeepOnly => {
+                self.pivot_filter_keep_or_hide_selected(true);
+            }
+            CtxAct::PivotFilterHideSelected => {
+                self.pivot_filter_keep_or_hide_selected(false);
+            }
+            CtxAct::PivotFilterClearField => {
+                self.pivot_clear_active_field_filter();
+            }
+            CtxAct::PivotFilterOpenPopup(mode) => {
+                self.pivot_open_filter_popup_for_sel(mode);
+            }
+            CtxAct::PivotMoveItem(dir) => {
+                self.pivot_move_selected_item(dir);
+            }
+            CtxAct::PivotToggleSubtotalField => {
+                self.pivot_toggle_subtotal_at_sel();
+            }
+            CtxAct::PivotRemoveField => {
+                self.pivot_remove_active_field();
+            }
+            CtxAct::PivotRemoveGrandTotal => {
+                self.pivot_remove_grand_total_at_sel();
+            }
+            CtxAct::PivotGroupSelection => {
+                self.run_pivot_command("PivotGroupSelection");
+            }
+            CtxAct::PivotGroupField => {
+                self.run_pivot_command("PivotGroupField");
+            }
+            CtxAct::PivotUngroup => {
+                self.run_pivot_command("PivotUngroup");
+            }
+            CtxAct::PivotFieldSettings => {
+                self.pivot_open_field_settings_at_sel();
+            }
+            CtxAct::PivotNumberFormat => {
+                self.open_format_dialog();
+                self.fmt_tab = 0;
             }
             CtxAct::PivotToggleFieldList => {
                 self.run_pivot_command("PivotFieldList");
@@ -35506,6 +35600,8 @@ impl eframe::App for SheetApp {
             || self.ff_dlg.is_some()
             || self.pivot_ui.field_settings.is_some()
             || self.pivot_ui.options_pivot_id.is_some()
+            || self.pivot_ui.group_dialog.is_some()
+            || self.pivot_ui.more_sort.is_some()
             || self.pivot_ui.slicer_picker_pivot_id.is_some()
             || self.pivot_ui.create_wizard.as_ref().is_some_and(|w| w.pick_target.is_none())
             || self.pivot_ui.change_source.as_ref().is_some_and(|d| !d.picking);
@@ -36064,6 +36160,8 @@ impl eframe::App for SheetApp {
         self.draw_pivot_filter_pages(ctx);
         self.draw_pivot_change_source_dialog(ctx);
         self.draw_pivot_options_dialog(ctx);
+        self.draw_pivot_group_dialog(ctx);
+        self.draw_pivot_more_sort_dialog(ctx);
         self.draw_pivot_grid_filter_popup(ctx);
         self.draw_pivot_slicer_picker(ctx);
         if !self.show_start && !self.backstage {

@@ -149,11 +149,16 @@ pub(super) fn label_merges(
             let mut start = 0;
             let mut active: Option<&[String]> = None;
             for r in 0..=meta.row_kinds.len() {
+                let has_row_val = meta.row_value_idx.get(r).copied().flatten().is_some();
                 let prefix = meta
                     .row_paths_by_grid_row
                     .get(r)
                     .and_then(Option::as_deref)
-                    .filter(|p| p.len() > depth + 1 && meta.row_kinds[r] != PivotRowKind::Blank)
+                    .filter(|p| {
+                        (p.len() + usize::from(has_row_val)) > depth + 1
+                            && p.len() > depth
+                            && meta.row_kinds[r] != PivotRowKind::Blank
+                    })
                     .map(|p| &p[..=depth]);
                 if prefix != active {
                     if active.is_some() && r > start + 1 {

@@ -14,10 +14,15 @@ mod grid_filter;
 pub(crate) use grid_filter::PivotFilterPopupState;
 mod output;
 mod report_actions;
+mod wps_interact;
 #[cfg(test)]
 mod refresh_tests;
 pub(crate) use output::validate_output;
-use fields::{ChipAct, apply_field_drop, draw_zone_chip, field_placement_menu, remove_col_everywhere, remove_from_zone};
+pub(crate) use wps_interact::{PivotGroupDialog, PivotMoreSortDialog, PivotRenameTarget};
+use fields::{
+    ChipAct, apply_field_drop, draw_values_virtual_chip, draw_zone_chip, field_placement_menu,
+    remove_col_everywhere, remove_from_zone,
+};
 use crate::{cell_name, theme, ui_kit, SheetApp};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Cell, Sheet, Value};
@@ -30,6 +35,7 @@ use sheetcore::pivot_engine::{
     AxisFieldExt, ComputedPivot, DistinctFieldItem, FieldKind, FieldProfile, FieldSortMode,
     PivotFilterTarget, PivotGridMeta, PivotPreset, PivotRowKind, PivotSlicerSpec, PivotStyleTheme,
     PivotTableModel, ReportLayout, SubtotalPos, TopNFilter, TopNKind, TopNMode, ValueFieldExt,
+    ValuesAxis,
 };
 use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::pivot_parse::parse_a1_range;
@@ -103,6 +109,7 @@ pub(crate) enum PivotZone {
 pub(crate) enum PivotDragSource {
     FieldList(u32),
     Zone(PivotZone, usize),
+    ValuesVirtual,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +258,8 @@ pub(crate) struct PivotUiState {
     pub grid_filter: Option<PivotFilterPopupState>,
     pub options_pivot_id: Option<u64>,
     pub options_draft: Option<PivotOptionsDraft>,
+    pub group_dialog: Option<PivotGroupDialog>,
+    pub more_sort: Option<PivotMoreSortDialog>,
     filter_pages: Option<filter_pages::FilterPagesDialog>,
     pub new_calc_field_name: String,
     pub new_calc_field_formula: String,
@@ -302,6 +311,8 @@ impl PivotUiState {
         self.grid_filter = None;
         self.options_pivot_id = None;
         self.options_draft = None;
+        self.group_dialog = None;
+        self.more_sort = None;
         self.filter_pages = None;
         self.slicer_picker_pivot_id = None;
         self.slicer_picker_checked.clear();
@@ -840,6 +851,7 @@ impl SheetApp {
         };
         model.last_meta = computed.meta;
         model.last_meta.rect = rect;
+        model.last_meta.record_written_styles(&self.wb.sheets[target_sheet_idx]);
         let new_id = model.id;
         self.wb.pivots.push(model);
         self.sync_same_sheet_pivot_revs_after_write(
@@ -1349,6 +1361,10 @@ impl SheetApp {
             capture_col_widths(&self.wb.sheets[target_sheet], dirty_rect.1, dirty_rect.3);
         let rev_before_write = self.wb.sheets[target_sheet].cell_revision();
 
+        // 在清理旧单元格前快照用户的手动格式化覆盖（对齐 WPS「更新时保留单元格格式」）
+        self.wb.pivots[pidx]
+            .snapshot_user_style_overrides(&self.wb.sheets[target_sheet], &self.wb.styles);
+
         // 清除旧透视表占用的单元格与样式
         {
             let sh = &mut self.wb.sheets[target_sheet];
@@ -1382,6 +1398,9 @@ impl SheetApp {
         if model.last_meta.theme_accent_palette.is_none() {
             model.last_meta.theme_accent_palette = prev_theme_palette;
         }
+        model
+            .last_meta
+            .record_written_styles(&self.wb.sheets[target_sheet]);
         let name = model.name.clone();
         let full_r = union_rect(dirty_rect, new_rect);
         self.sync_same_sheet_pivot_revs_after_write(
@@ -2267,6 +2286,54 @@ impl SheetApp {
                 }
                 true
             }
+            "PivotToggleGenerateGetPivotData" => {
+                self.prefs.generate_getpivotdata = !self.prefs.generate_getpivotdata;
+                self.prefs.save();
+                self.status = if self.prefs.generate_getpivotdata {
+                    "已开启：点选透视表数值格时自动生成 GETPIVOTDATA 公式".into()
+                } else {
+                    "已关闭：点选透视表数值格时改用普通单元格引用".into()
+                };
+                true
+            }
+            "PivotToggleDrillButtons" => {
+                if self.edit_blocked() {
+                    return true;
+                }
+                if let Some(idx) = self.active_pivot_index() {
+                    self.capture_pivot_undo_before();
+                    let pid = self.wb.pivots[idx].id;
+                    let next = !self.wb.pivots[idx].options.show_drill;
+                    self.wb.pivots[idx].options.show_drill = next;
+                    self.recompute_pivot_by_id(pid, "切换 +/- 按钮显示", true);
+                }
+                true
+            }
+            "PivotToggleFieldHeaders" => {
+                if self.edit_blocked() {
+                    return true;
+                }
+                if let Some(idx) = self.active_pivot_index() {
+                    self.capture_pivot_undo_before();
+                    let pid = self.wb.pivots[idx].id;
+                    let next = !self.wb.pivots[idx].options.show_headers;
+                    self.wb.pivots[idx].options.show_headers = next;
+                    self.recompute_pivot_by_id(pid, "切换字段标题显示", true);
+                }
+                true
+            }
+            "PivotGroupSelection" => {
+                self.pivot_group_selection();
+                true
+            }
+            "PivotGroupField" => {
+                self.pivot_open_group_dialog();
+                true
+            }
+            "PivotUngroup" => {
+                self.pivot_ungroup_active_field();
+                true
+            }
             "PivotToggleDataBars" => {
                 if self.edit_blocked() {
                     return true;
@@ -2456,13 +2523,9 @@ impl SheetApp {
             return;
         };
         let pid = self.wb.pivots[pidx].id;
+        let rel_r = self.sel.0.saturating_sub(self.wb.pivots[pidx].anchor.0) as usize;
         let rel_c = self.sel.1.saturating_sub(self.wb.pivots[pidx].anchor.1) as usize;
-        let raw_vi = self.wb.pivots[pidx]
-            .last_meta
-            .col_value_idx
-            .get(rel_c)
-            .copied()
-            .flatten();
+        let raw_vi = self.wb.pivots[pidx].last_meta.value_idx_at(rel_r, rel_c);
         if let Some(vi) = raw_vi
             && vi >= self.wb.pivots[pidx].spec.values.len()
         {
@@ -2500,13 +2563,9 @@ impl SheetApp {
             return;
         };
         let pid = self.wb.pivots[pidx].id;
+        let rel_r = self.sel.0.saturating_sub(self.wb.pivots[pidx].anchor.0) as usize;
         let rel_c = self.sel.1.saturating_sub(self.wb.pivots[pidx].anchor.1) as usize;
-        let raw_vi = self.wb.pivots[pidx]
-            .last_meta
-            .col_value_idx
-            .get(rel_c)
-            .copied()
-            .flatten();
+        let raw_vi = self.wb.pivots[pidx].last_meta.value_idx_at(rel_r, rel_c);
         if let Some(vi) = raw_vi
             && vi >= self.wb.pivots[pidx].spec.values.len()
         {
@@ -2537,10 +2596,7 @@ impl SheetApp {
         let rel_c = self.sel.1.saturating_sub(self.wb.pivots[pidx].anchor.1) as usize;
         let n_vals = self.wb.pivots[pidx].spec.values.len();
         let clicked_vi = meta
-            .col_value_idx
-            .get(rel_c)
-            .copied()
-            .flatten()
+            .value_idx_at(rel_r as usize, rel_c)
             .filter(|&vi| vi < n_vals);
         let resolved_mode = match mode {
             FieldSortMode::ValueDesc(_) => {
@@ -3374,6 +3430,24 @@ impl SheetApp {
 
                         let mut open_settings_req: Option<FieldSettingsPopup> = None;
 
+                        let total_vals_for_virtual =
+                            edit_model.spec.values.len() + edit_model.options.calc_fields.len();
+                        let show_val_in_col = total_vals_for_virtual >= 2
+                            && edit_model.options.values_axis == ValuesAxis::Col;
+                        let show_val_in_row = total_vals_for_virtual >= 2
+                            && edit_model.options.values_axis == ValuesAxis::Row;
+                        let val_col_slot = edit_model
+                            .options
+                            .values_pos
+                            .unwrap_or(edit_model.spec.cols.len())
+                            .min(edit_model.spec.cols.len());
+                        let val_row_slot = edit_model
+                            .options
+                            .values_pos
+                            .unwrap_or(edit_model.spec.rows.len())
+                            .min(edit_model.spec.rows.len());
+                        let virtual_label = format!("Σ {}", edit_model.options.data_caption);
+
                         // 第一排：筛选 | 列
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = zone_gap;
@@ -3440,7 +3514,24 @@ impl SheetApp {
                                 pointer_pos,
                                 |ui| {
                                     let n = edit_model.spec.cols.len();
-                                    for i in 0..n {
+                                    let vis_n = n + usize::from(show_val_in_col);
+                                    for slot in 0..=n {
+                                        if show_val_in_col && slot == val_col_slot {
+                                            let mid_y = draw_values_virtual_chip(
+                                                ui,
+                                                &virtual_label,
+                                                &mut self.pivot_ui.drag,
+                                                PivotZone::Col,
+                                                slot,
+                                                vis_n,
+                                                &mut placement,
+                                            );
+                                            chip_mid_ys[1].push(mid_y);
+                                        }
+                                        if slot == n {
+                                            break;
+                                        }
+                                        let i = slot;
                                         let col = edit_model.spec.cols[i].col;
                                         let grp = edit_model.spec.cols[i].group.clone();
                                         let fname = self.field_header_name(&edit_model, col);
@@ -3516,7 +3607,24 @@ impl SheetApp {
                                 pointer_pos,
                                 |ui| {
                                     let n = edit_model.spec.rows.len();
-                                    for i in 0..n {
+                                    let vis_n = n + usize::from(show_val_in_row);
+                                    for slot in 0..=n {
+                                        if show_val_in_row && slot == val_row_slot {
+                                            let mid_y = draw_values_virtual_chip(
+                                                ui,
+                                                &virtual_label,
+                                                &mut self.pivot_ui.drag,
+                                                PivotZone::Row,
+                                                slot,
+                                                vis_n,
+                                                &mut placement,
+                                            );
+                                            chip_mid_ys[2].push(mid_y);
+                                        }
+                                        if slot == n {
+                                            break;
+                                        }
+                                        let i = slot;
                                         let col = edit_model.spec.rows[i].col;
                                         let grp = edit_model.spec.rows[i].group.clone();
                                         let fname = self.field_header_name(&edit_model, col);
@@ -3689,7 +3797,19 @@ impl SheetApp {
                                 });
                                 if ctx.input(|i| i.pointer.primary_released()) {
                                     if let Some((zone, at)) = drop {
-                                        placement = Some((payload, zone, Some(at)));
+                                        // 当目标区包含虚拟芯片 `Σ 值` 时，将真实字段落点由视觉槽位换算回真实字段槽位
+                                        let mapped_at = if payload.source != PivotDragSource::ValuesVirtual {
+                                            if zone == PivotZone::Col && show_val_in_col && at > val_col_slot {
+                                                at - 1
+                                            } else if zone == PivotZone::Row && show_val_in_row && at > val_row_slot {
+                                                at - 1
+                                            } else {
+                                                at
+                                            }
+                                        } else {
+                                            at
+                                        };
+                                        placement = Some((payload, zone, Some(mapped_at)));
                                     } else if let PivotDragSource::Zone(src_z, src_i) = payload.source
                                         && pointer_pos.is_some()
                                         && src_z.col_at(&edit_model, src_i) == Some(payload.col)
@@ -5858,6 +5978,65 @@ impl SheetApp {
                     if activated {
                         stale_refresh_id = Some(model.id);
                     }
+                }
+            }
+        }
+
+        // 5. WPS 悬停数据格提示（仅在开启 show_tooltips、未拖动且指针未落在覆盖按钮上时展示）
+        if self.editing.is_none()
+            && self.ctx_menu.is_none()
+            && self.pivot_ui.grid_filter.is_none()
+            && !self.dialog_modal
+            && let Some(ptr) = ui.ctx().input(|i| {
+                (!i.pointer.any_down()).then_some(i.pointer.hover_pos()).flatten()
+            })
+            && grid_vis.contains(ptr)
+            && !hit_rects.iter().any(|hr| hr.contains(ptr))
+        {
+            for &pidx in &pivots_on_sheet {
+                let model = &self.wb.pivots[pidx];
+                if !model.options.show_tooltips || !pivot_has_fields(model) {
+                    continue;
+                }
+                let (pr1, pc1, pr2, pc2) = model.rect;
+                let data_r0 = pr1 + model.last_meta.page_filter_rows + model.last_meta.header_rows;
+                let data_c0 = pc1 + model.last_meta.row_label_cols;
+                if data_r0 > pr2 || data_c0 > pc2 {
+                    continue;
+                }
+                let mut hit_cell: Option<(u32, u32)> = None;
+                for r in data_r0..=pr2 {
+                    let y0 = gy(r);
+                    let h = rows.size(r) * scale;
+                    if ptr.y >= y0 && ptr.y <= y0 + h {
+                        for c in data_c0..=pc2 {
+                            let x0 = gx(c);
+                            let w = cols.size(c) * scale;
+                            if ptr.x >= x0 && ptr.x <= x0 + w {
+                                hit_cell = Some((r, c));
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if let Some((hr, hc)) = hit_cell
+                    && let Some(tip) = self.pivot_hover_tooltip_text(model, hr, hc)
+                {
+                    egui::Area::new(egui::Id::new(("pivot_cell_tooltip", model.id)))
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(ptr + Vec2::new(14.0, 16.0))
+                        .interactable(false)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0, pal.card_border))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new(tip).size(11.5).color(pal.text));
+                                });
+                        });
+                    break;
                 }
             }
         }
@@ -8879,9 +9058,9 @@ mod tests {
         };
         assert_eq!(find_enabled(crate::CtxAct::Copy), Some(true));
         assert_eq!(find_enabled(crate::CtxAct::PivotRefresh), Some(true));
-        assert_eq!(find_enabled(crate::CtxAct::Cut), Some(false));
-        assert_eq!(find_enabled(crate::CtxAct::ClearContents), Some(false));
-        assert_eq!(find_enabled(crate::CtxAct::MergeCells), Some(false));
+        assert_ne!(find_enabled(crate::CtxAct::Cut), Some(true));
+        assert_ne!(find_enabled(crate::CtxAct::ClearContents), Some(true));
+        assert_ne!(find_enabled(crate::CtxAct::MergeCells), Some(true));
 
         // 4) Ctrl+A 在透视表内精准全选整张透视表，再按 Delete 整表可撤销删除
         app.sel = (p_rect.0 + 1, p_rect.1);

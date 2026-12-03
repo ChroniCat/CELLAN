@@ -829,3 +829,233 @@ fn pivot_chart_compact_layout_unlink_on_delete_cross_sheet_auto_refresh_and_ext_
     assert_eq!(app.wb.sheet(1).value(20, 0), Value::Empty);
     assert!(app.wb.pivots_removed_parts.iter().any(|p| p == "xl/pivotTables/pivotTable9.xml"));
 }
+
+#[test]
+fn pivot_wps_role_ctx_menus_values_virtual_drag_and_manual_grouping() {
+    let _env = TestEnv::new("pivot-batch2-roles-virtual-group");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].name = "Data".into();
+    let rows_data = [
+        ["Region", "City", "Sales", "Qty"],
+        ["East", "SH", "100", "2"],
+        ["North", "BJ", "200", "5"],
+        ["West", "CD", "150", "3"],
+    ];
+    for (r, row) in rows_data.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            let cell = v.parse::<f64>().map(number).unwrap_or_else(|_| text(v));
+            app.wb.sheet_mut(0).set(r as u32, c as u32, cell);
+        }
+    }
+    app.wb.sheets.push(Sheet::new("Report"));
+    let mut model = PivotTableModel::new(
+        "Sales".into(),
+        "Data".into(),
+        Some(app.wb.sheet(0).identity),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 3, 3),
+            rows: vec![AxisField::plain(0)],
+            cols: vec![],
+            values: vec![
+                ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None },
+                ValueField { col: 3, agg: Agg::Count, label: None, show_as: ShowAs::Normal, base: None },
+            ],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        },
+    );
+    model.options.report_layout = ReportLayout::Tabular;
+    model.ensure_ext_synced();
+    let pid = model.id;
+    app.wb.pivots.push(model);
+    app.sheet_idx = 1;
+    assert!(app.recompute_pivot_by_id_checked(pid, "init", false));
+
+    // 1) Drag Σ 值 virtual chip to Row zone via apply_field_drop
+    let mut edited = app.wb.pivots[0].clone();
+    let payload = super::PivotDragPayload {
+        source: super::PivotDragSource::ValuesVirtual,
+        col: u32::MAX,
+        label: "Σ 值".into(),
+    };
+    let changed = super::fields::apply_field_drop(
+        &mut edited,
+        &payload,
+        super::PivotZone::Row,
+        Some(1),
+        app.wb.sheet(0),
+        &app.wb.styles,
+    );
+    assert!(changed);
+    assert_eq!(edited.options.values_axis, sheetcore::pivot_engine::ValuesAxis::Row);
+    app.wb.pivots[0] = edited;
+    assert!(app.recompute_pivot_by_id_checked(pid, "move-values-to-rows", true));
+    assert_eq!(app.wb.pivots[0].last_meta.row_label_cols, 2);
+
+    // 2) Role-differentiated context menu on ValueCell vs RowLabel vs GrandTotal
+    // Row 1 is East / Sum(Sales), col 2 is value cell
+    app.sel = (1, 2);
+    app.sel_end = (1, 2);
+    let val_rows = app.cell_ctx_menu_rows();
+    assert!(val_rows.iter().any(|r| r.label == "值汇总方式" && r.children.iter().any(|k| k.act == Some(crate::CtxAct::PivotAgg(Agg::Sum)) && k.checked)));
+    assert!(val_rows.iter().any(|r| r.label == "值显示方式" && r.children.len() == sheetcore::pivot_multi::ShowAs::ALL.len()));
+    assert!(val_rows.iter().any(|r| r.label == "查看明细（下钻）"));
+    assert!(!val_rows.iter().any(|r| r.label.starts_with("分类汇总")));
+
+    // Row 1, col 0 is RowLabel ("East")
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    let lbl_rows = app.cell_ctx_menu_rows();
+    assert!(lbl_rows.iter().any(|r| r.label.contains("分类汇总") && r.checked));
+    assert!(lbl_rows.iter().any(|r| r.label.contains("删除“Region”")));
+    assert!(lbl_rows.iter().any(|r| r.label == "移动"));
+    assert!(lbl_rows.iter().any(|r| r.label == "创建组…"));
+
+    // GrandTotal row
+    let gt_r = app.wb.pivots[0].rect.2;
+    app.sel = (gt_r, 0);
+    app.sel_end = (gt_r, 0);
+    let gt_rows = app.cell_ctx_menu_rows();
+    assert!(gt_rows.iter().any(|r| r.label == "删除总计"));
+
+    // 3) Manual item move ("North" -> move to top)
+    // Switch back to Col values for simpler 1-row-per-region coordinates
+    app.wb.pivots[0].options.values_axis = sheetcore::pivot_engine::ValuesAxis::Col;
+    assert!(app.recompute_pivot_by_id_checked(pid, "values-back-to-col", false));
+    // Rows: 1=East, 2=North, 3=West
+    app.sel = (2, 0);
+    app.sel_end = (2, 0);
+    app.pivot_move_selected_item(-2);
+    assert_eq!(app.wb.pivots[0].options.row_ext[0].sort, sheetcore::pivot_engine::FieldSortMode::Manual);
+    assert_eq!(app.wb.sheet(1).value(1, 0), Value::text("North"));
+
+    // 4) Manual selection grouping on rows 1..=2 ("North" & "East") -> "数据分组1", then Ungroup
+    app.sel = (1, 0);
+    app.sel_end = (2, 0);
+    assert!(app.run_pivot_command("PivotGroupSelection"));
+    assert!(matches!(app.wb.pivots[0].spec.rows[0].group, sheetcore::pivot::GroupBy::Manual(_)));
+    let grp_row = (1..=3)
+        .find(|&r| app.wb.sheet(1).value(r, 0) == Value::text("数据分组1"))
+        .expect("grouped label row should exist");
+    assert_eq!(app.wb.sheet(1).value(grp_row, 1), Value::Number(300.0));
+    app.sel = (grp_row, 0);
+    app.sel_end = (grp_row, 0);
+    assert!(app.run_pivot_command("PivotUngroup"));
+    assert_eq!(app.wb.pivots[0].spec.rows[0].group, sheetcore::pivot::GroupBy::None);
+}
+
+#[test]
+fn pivot_direct_grid_double_click_collapse_getpivotdata_inline_rename_and_preserve_fmt() {
+    let _env = TestEnv::new("pivot-batch2-direct-grid");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets[0].name = "Data".into();
+    let rows_data = [
+        ["Region", "City", "Sales"],
+        ["East", "HZ", "40"],
+        ["East", "SH", "60"],
+        ["West", "CD", "80"],
+    ];
+    for (r, row) in rows_data.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            let cell = v.parse::<f64>().map(number).unwrap_or_else(|_| text(v));
+            app.wb.sheet_mut(0).set(r as u32, c as u32, cell);
+        }
+    }
+    app.wb.sheets.push(Sheet::new("Report"));
+    let mut model = PivotTableModel::new(
+        "Sales".into(),
+        "Data".into(),
+        Some(app.wb.sheet(0).identity),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 3, 2),
+            rows: vec![AxisField::plain(0), AxisField::plain(1)],
+            cols: vec![],
+            values: vec![ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        },
+    );
+    model.options.report_layout = ReportLayout::Tabular;
+    model.ensure_ext_synced();
+    let pid = model.id;
+    app.wb.pivots.push(model);
+    app.sheet_idx = 1;
+    assert!(app.recompute_pivot_by_id_checked(pid, "init", false));
+    let rows_before_collapse = app.wb.pivots[0].rect.2;
+
+    // 1) Double-click outer row label ("East" at (1, 0)) toggles collapse & expand
+    assert!(app.try_toggle_pivot_label_collapse_at(1, 0));
+    assert!(app.wb.pivots[0].rect.2 < rows_before_collapse, "collapsing East must shrink report height");
+    assert!(app.try_toggle_pivot_label_collapse_at(1, 0));
+    assert_eq!(app.wb.pivots[0].rect.2, rows_before_collapse, "double-clicking again must re-expand");
+
+    // 2) Auto-generate GETPIVOTDATA on formula pick, toggleable via PivotToggleGenerateGetPivotData
+    app.sel = (0, 6);
+    app.sel_end = (0, 6);
+    app.begin_edit(Some("=".into()));
+    let picked = app.insert_pick_reference(1, 2);
+    assert!(picked.starts_with("GETPIVOTDATA("), "expected GETPIVOTDATA, got {picked}");
+    app.commit_edit(None);
+    assert_eq!(app.wb.sheet(1).value(0, 6), Value::Number(40.0));
+
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    assert!(app.run_pivot_command("PivotToggleGenerateGetPivotData"));
+    assert!(!app.prefs.generate_getpivotdata);
+    app.sel = (1, 6);
+    app.sel_end = (1, 6);
+    app.begin_edit(Some("=".into()));
+    let plain_pick = app.insert_pick_reference(1, 2);
+    assert_eq!(plain_pick, "C2");
+    app.commit_edit(None);
+
+    // 3) Inline rename: field header, item label, value caption, grand total — while data cells remain protected
+    app.sel = (1, 2);
+    app.sel_end = (1, 2);
+    app.begin_edit(None);
+    assert!(app.editing.is_none(), "data value cell must reject direct editing");
+
+    // Rename Region header at (0, 0) -> "大区"
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.begin_edit(Some("大区".into()));
+    assert!(app.editing.is_some());
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(1).value(0, 0), Value::text("大区"));
+
+    // Rename "East" item label at (1, 0) -> "华东"
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.begin_edit(Some("华东".into()));
+    assert!(app.commit_edit(None));
+    assert_eq!(app.wb.sheet(1).value(1, 0), Value::text("华东"));
+
+    // 4) Alt+Down on header filter button cell opens grid filter popup
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    assert!(app.try_open_pivot_filter_at_sel());
+    assert!(app.pivot_ui.grid_filter.is_some());
+    app.pivot_ui.grid_filter = None;
+
+    // 5) Preserve cell formatting across sort refresh
+    let mut custom = app.wb.styles.get(app.wb.sheet(1).style_of(1, 2)).clone();
+    custom.fill = Some([255, 220, 180]);
+    let custom_sid = app.wb.styles.intern(custom);
+    app.wb.sheet_mut(1).set_style(1, 2, custom_sid);
+    // Reverse outer Region sort so East (HZ/SH) moves down and West moves to row 1
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.pivot_quick_sort(sheetcore::pivot_engine::FieldSortMode::PinyinDesc);
+    // Row 1 is now West (CD) — must NOT have custom orange fill; East/HZ moved down — MUST keep fill!
+    assert_ne!(app.wb.styles.get(app.wb.sheet(1).style_of(1, 2)).fill, Some([255, 220, 180]));
+    let hz_row = (1..=app.wb.pivots[0].rect.2)
+        .find(|&r| app.wb.sheet(1).value(r, 1) == Value::text("HZ"))
+        .expect("HZ row present");
+    assert_eq!(app.wb.styles.get(app.wb.sheet(1).style_of(hz_row, 2)).fill, Some([255, 220, 180]));
+}

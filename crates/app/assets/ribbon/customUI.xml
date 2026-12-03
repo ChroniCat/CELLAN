@@ -1158,6 +1158,14 @@
             <box boxStyle="vertical">
               <labelControl id="PivotName" fontSize="11"/>
               <labelControl id="PivotSourceRange" style="weak" fontSize="10.5"/>
+              <toggleButton id="PivotToggleGenerateGetPivotData" label="生成GetPivotData" imageMso="Fx" screentip="在公式中点选透视表数值格时自动生成 GETPIVOTDATA 引用" onAction="PivotToggleGenerateGetPivotData" sizeString="128"/>
+            </box>
+          </group>
+          <group id="GroupPivotGroup" label="分组">
+            <box boxStyle="vertical">
+              <button id="PivotGroupSelection" label="组合选择" imageMso="GroupRows" screentip="将选中的多个透视项归为一组（Shift+Alt+→）" onAction="PivotGroupSelection" sizeString="86"/>
+              <button id="PivotGroupField" label="组合字段…" imageMso="GroupRows" screentip="按日期（年/季/月/日/天/时分秒）或数值步长区间对当前字段分组" onAction="PivotGroupField" sizeString="86"/>
+              <button id="PivotUngroup" label="取消组合" imageMso="UngroupRows" screentip="取消当前字段的日期/数值或手动分组（Shift+Alt+←）" onAction="PivotUngroup" sizeString="86"/>
             </box>
           </group>
           <group id="GroupPivotData" label="数据">
@@ -1200,6 +1208,10 @@
           </group>
           <group id="GroupPivotShow" label="显示">
             <toggleButton id="PivotFieldList" label="字段列表" size="large" imageMso="ViewPane" screentip="显示或隐藏右侧「数据透视表字段」停靠面板" onAction="PivotFieldList"/>
+            <box boxStyle="vertical">
+              <toggleButton id="PivotToggleDrillButtons" label="+/- 按钮" imageMso="ShowDetail" screentip="显示或隐藏透视表中的折叠/展开 +/- 按钮" onAction="PivotToggleDrillButtons" sizeString="86"/>
+              <toggleButton id="PivotToggleFieldHeaders" label="字段标题" imageMso="ShowHeadings" screentip="显示或隐藏行/列字段标题与筛选下拉按钮" onAction="PivotToggleFieldHeaders" sizeString="86"/>
+            </box>
           </group>
         </tab>
       </tabSet>

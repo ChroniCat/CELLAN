@@ -453,6 +453,15 @@ impl SheetApp {
                     self.pivot_ui.desktop_sidebar_open()
                 };
             }
+            "PivotToggleGenerateGetPivotData" => {
+                st.checked = self.prefs.generate_getpivotdata;
+            }
+            "PivotToggleDrillButtons" => {
+                st.checked = self.active_pivot().is_some_and(|p| p.options.show_drill);
+            }
+            "PivotToggleFieldHeaders" => {
+                st.checked = self.active_pivot().is_some_and(|p| p.options.show_headers);
+            }
             "PivotShowRowHeaders" => {
                 st.checked = self.active_pivot().is_some_and(|p| p.options.show_row_headers);
             }
@@ -1663,7 +1672,7 @@ impl SheetApp {
                 }
             }
             // ---------------------------------------------------- 数据透视表分析 & 设计
-            "PivotShowFilterPages" | "PivotMove" | "PivotClearFields" | "PivotClearFilters" | "PivotSelectReport" | "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotInsertSlicer" | "PivotTimeline" | "PivotChart" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
+            "PivotShowFilterPages" | "PivotMove" | "PivotClearFields" | "PivotClearFilters" | "PivotSelectReport" | "PivotRefresh" | "PivotRefreshAll" | "PivotChangeSource" | "PivotToggleAutoRefresh" | "PivotToggleGenerateGetPivotData" | "PivotToggleDrillButtons" | "PivotToggleFieldHeaders" | "PivotGroupSelection" | "PivotGroupField" | "PivotUngroup" | "PivotInsertSlicer" | "PivotTimeline" | "PivotChart" | "PivotDrillDown" | "PivotExpandAll" | "PivotCollapseAll" | "PivotCalcField" | "PivotOptionsDialog" | "PivotDelete" | "PivotFieldList" => { self.run_pivot_command(action); }
             "PivotLayoutCompact" | "PivotLayoutOutline" | "PivotLayoutTabular" | "PivotSubtotalsBottom" | "PivotSubtotalsTop" | "PivotSubtotalsOff" | "PivotGrandBoth" | "PivotGrandRow" | "PivotGrandCol" | "PivotGrandOff" | "PivotRepeatLabels" | "PivotBlankLines" => { self.run_pivot_command(action); }
             "PivotShowRowHeaders" | "PivotShowColHeaders" | "PivotBandedRows" | "PivotBandedCols" | "PivotToggleDataBars" | "PivotToggleOutliers" | "PivotStyleBlue" | "PivotStyleGreen" | "PivotStyleSlate" | "PivotStyleAmber" | "PivotStyleDark" | "PivotStyleMinimal" => { self.run_pivot_command(action); }
             "TableSelect" => {

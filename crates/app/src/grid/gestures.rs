@@ -1248,14 +1248,20 @@ impl SheetApp {
                     if self.format_painter.is_some() {
                         self.apply_format_painter();
                     }
-                    // 双击单元格：落在数据透视表数值格则下钻明细，透视表非数值格不进入编辑，普通格进入编辑
+                    // 双击单元格：透视表可折叠行/列标签先切换展开/折叠，数据格下钻明细，其余可重命名标题进入原地编辑
                     let body_double = resp.double_clicked()
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh;
                     if body_double {
                         if self.cell_in_any_pivot(self.sheet_idx, hit.0, hit.1) {
-                            if !self.try_drill_down_pivot_at(hit.0, hit.1) {
-                                self.status = "双击透视表的数值汇总单元格可查看源明细".into();
+                            if !self.try_toggle_pivot_label_collapse_at(hit.0, hit.1)
+                                && !self.try_drill_down_pivot_at(hit.0, hit.1)
+                            {
+                                if self.pivot_inline_rename_target(self.sheet_idx, hit.0, hit.1).is_some() {
+                                    self.begin_edit(None);
+                                } else {
+                                    self.status = "双击透视表的数值汇总单元格可查看源明细".into();
+                                }
                             }
                         } else {
                             self.begin_edit(None);

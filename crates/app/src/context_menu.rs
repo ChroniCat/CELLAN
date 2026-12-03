@@ -309,7 +309,7 @@ impl MenuPanel<'_> {
                 paint_fitted_label(
                     ui.painter(),
                     label,
-                    row.label,
+                    row.label.as_ref(),
                     FontId::proportional(12.0),
                     fg,
                 );
@@ -329,7 +329,7 @@ impl MenuPanel<'_> {
                 if ui_kit::is_accesskit_active(ui.ctx()) {
                     let _ = ui.ctx().accesskit_node_builder(main_resp.id, |node| {
                         node.set_role(egui::accesskit::Role::MenuItem);
-                        node.set_label(row.label);
+                        node.set_label(row.label.as_ref());
                         if !row.shortcut.is_empty() {
                             node.set_keyboard_shortcut(row.shortcut);
                         }
@@ -375,8 +375,8 @@ impl MenuPanel<'_> {
                 }
             }
             let color_item = matches!(row.act, Some(CtxAct::TabColor(_)));
-            let checked =
-                matches!(row.act, Some(CtxAct::TabColor(color)) if self.tab_color == color);
+            let checked = row.checked
+                || matches!(row.act, Some(CtxAct::TabColor(color)) if self.tab_color == color);
             if color_item {
                 let swatch = glyph.shrink(1.0);
                 let fill = row
@@ -439,14 +439,14 @@ impl MenuPanel<'_> {
             paint_fitted_label(
                 ui.painter(),
                 label,
-                row.label,
+                row.label.as_ref(),
                 FontId::proportional(12.0),
                 fg,
             );
             if ui_kit::is_accesskit_active(ui.ctx()) {
                 let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
                     node.set_role(egui::accesskit::Role::MenuItem);
-                    node.set_label(row.label);
+                    node.set_label(row.label.as_ref());
                     if !row.shortcut.is_empty() {
                         node.set_keyboard_shortcut(row.shortcut);
                     }
@@ -456,7 +456,7 @@ impl MenuPanel<'_> {
                     if !row.children.is_empty() {
                         node.set_has_popup(egui::accesskit::HasPopup::Menu);
                     }
-                    if color_item {
+                    if color_item || row.checked {
                         node.set_selected(checked);
                     }
                 });

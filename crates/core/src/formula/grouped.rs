@@ -120,7 +120,16 @@ impl Calc<'_> {
         };
         let mut row_keys = vec![None; p.spec.rows.len()];
         let mut col_keys = vec![None; p.spec.cols.len()];
-        let axis_matches_name = |field: &crate::pivot_multi::AxisField, query: &str| -> bool {
+        let axis_matches_name = |field: &crate::pivot_multi::AxisField,
+                                 ext: Option<&crate::pivot_engine::AxisFieldExt>,
+                                 query: &str|
+         -> bool {
+            if ext
+                .and_then(|e| e.custom_caption.as_deref())
+                .is_some_and(|c| !c.is_empty() && c.eq_ignore_ascii_case(query))
+            {
+                return true;
+            }
             let base = header(field.col);
             if base.eq_ignore_ascii_case(query) {
                 return true;
@@ -195,16 +204,43 @@ impl Calc<'_> {
                 else if has_date && !serial_text { date }
                 else { original }
             };
-            let pick_axis = |axes: &[crate::pivot_multi::AxisField], slots: &[Option<String>]| -> Option<usize> {
+            let pick_axis = |axes: &[crate::pivot_multi::AxisField],
+                             exts: &[crate::pivot_engine::AxisFieldExt],
+                             slots: &[Option<String>]|
+             -> Option<usize> {
                 axes.iter()
                     .enumerate()
-                    .find(|(i, f)| slots[*i].is_none() && axis_matches_name(f, name))
+                    .find(|(i, f)| slots[*i].is_none() && axis_matches_name(f, exts.get(*i), name))
                     .map(|(i, _)| i)
             };
-            if let Some(i) = pick_axis(&p.spec.rows, &row_keys) {
-                row_keys[i] = Some(key(&p.spec.rows[i].group, p.spec.rows[i].col));
-            } else if let Some(i) = pick_axis(&p.spec.cols, &col_keys) {
-                col_keys[i] = Some(key(&p.spec.cols[i].group, p.spec.cols[i].col));
+            if let Some(i) = pick_axis(&p.spec.rows, &p.options.row_ext, &row_keys) {
+                let raw_k = key(&p.spec.rows[i].group, p.spec.rows[i].col);
+                let resolved = p
+                    .options
+                    .row_ext
+                    .get(i)
+                    .and_then(|e| {
+                        e.item_captions
+                            .iter()
+                            .find(|(_, cap)| cap.eq_ignore_ascii_case(caption))
+                            .map(|(orig, _)| orig.clone())
+                    })
+                    .unwrap_or(raw_k);
+                row_keys[i] = Some(resolved);
+            } else if let Some(i) = pick_axis(&p.spec.cols, &p.options.col_ext, &col_keys) {
+                let raw_k = key(&p.spec.cols[i].group, p.spec.cols[i].col);
+                let resolved = p
+                    .options
+                    .col_ext
+                    .get(i)
+                    .and_then(|e| {
+                        e.item_captions
+                            .iter()
+                            .find(|(_, cap)| cap.eq_ignore_ascii_case(caption))
+                            .map(|(orig, _)| orig.clone())
+                    })
+                    .unwrap_or(raw_k);
+                col_keys[i] = Some(resolved);
             } else if !p.spec.filters.iter().any(|f| {
                 header(f.col).eq_ignore_ascii_case(name)
                     && f.keep.len() == 1
@@ -226,22 +262,22 @@ impl Calc<'_> {
                 })
         };
         let m = &p.last_meta;
+        let values_on_rows = m.row_value_idx.iter().any(Option::is_some);
         let row = m.row_kinds.iter().enumerate().find_map(|(i, k)| {
             (matches!(
                 k,
                 PivotRowKind::Detail | PivotRowKind::Subtotal(_) | PivotRowKind::GrandTotal
-            ) && matches(
-                &row_keys,
-                m.row_paths_by_grid_row.get(i).and_then(Option::as_ref),
-            ))
+            ) && (!values_on_rows || m.row_value_idx.get(i).copied().flatten() == Some(value))
+                && matches(
+                    &row_keys,
+                    m.row_paths_by_grid_row.get(i).and_then(Option::as_ref),
+                ))
             .then_some(i)
         });
-        let col = m.col_value_idx.iter().enumerate().find_map(|(i, v)| {
-            (*v == Some(value)
-                && matches(
-                    &col_keys,
-                    m.col_paths_by_grid_col.get(i).and_then(Option::as_ref),
-                ))
+        let col = m.col_paths_by_grid_col.iter().enumerate().find_map(|(i, cp)| {
+            (i >= m.row_label_cols as usize
+                && (values_on_rows || m.col_value_idx.get(i).copied().flatten() == Some(value))
+                && matches(&col_keys, cp.as_ref()))
             .then_some(i)
         });
         match (row, col) {

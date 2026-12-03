@@ -983,3 +983,158 @@ fn outline_layout_merges_subtotal_and_header_toggles_apply() {
     let hdr_sid = wb.sheets[1].style_of(p.anchor.0, p.anchor.1);
     assert!(wb.styles.get(hdr_sid).fill.is_none(), "show_col_headers=false should omit header fill");
 }
+
+#[test]
+fn values_on_rows_and_interleaved_positions_getpivotdata_and_xlsx_roundtrip() {
+    let (mut wb, mut p) = sales();
+    p.options.report_layout = ReportLayout::Tabular;
+    p.spec.rows = vec![AxisField::plain(0)];
+    p.spec.cols = vec![AxisField::plain(1)];
+    p.spec.values = vec![
+        ValueField { col: 2, agg: Agg::Sum, label: Some("总金额".into()), show_as: ShowAs::Normal, base: None },
+        ValueField { col: 2, agg: Agg::Sum, label: Some("列占比".into()), show_as: ShowAs::PercentOfColumn, base: None },
+    ];
+    p.options.values_axis = sheetcore::pivot_engine::ValuesAxis::Row;
+    p.options.values_pos = Some(1);
+    p.ensure_ext_synced();
+
+    let res = compute_table(wb.sheet(0), &p);
+    assert_eq!(res.meta.row_label_cols, 2, "Tabular [Region, Σ 值] needs 2 label cols");
+    assert!(res.meta.row_value_idx.iter().any(|&v| v == Some(0)));
+    assert!(res.meta.row_value_idx.iter().any(|&v| v == Some(1)));
+    // Write to sheet 1 and verify drill_filter_at + GETPIVOTDATA + number format per row
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta.clone();
+    // First data row is North / 总金额, second is North / 列占比
+    let data_r = p.anchor.0 + p.last_meta.header_rows;
+    let first_data_c = p.anchor.1 + p.last_meta.row_label_cols;
+    assert!(p.last_meta.drill_filter_at(data_r, first_data_c).is_some(), "drill down must work when values are on rows");
+    let pct_sid = wb.sheets[1].style_of(data_r + 1, first_data_c);
+    assert_eq!(wb.styles.get(pct_sid).format, "0.0%", "percent row must receive 0.0% format");
+
+    wb.pivots = vec![p.clone()];
+    wb.sheets[1].set(0, 8, Cell { value: Value::Empty, formula: Some(r#"=GETPIVOTDATA("总金额",$B$3,"Region","North")"#.into()) });
+    wb.sheets[1].set(1, 8, Cell { value: Value::Empty, formula: Some(r#"=GETPIVOTDATA("列占比",$B$3,"Region","North")"#.into()) });
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheet(1).value(0, 8), Value::Number(13.0));
+    match wb.sheet(1).value(1, 8) {
+        Value::Number(v) => assert!((v - 13.0 / 20.0).abs() < 1e-6, "got {v}"),
+        other => panic!("expected numeric ratio, got {other:?}"),
+    }
+
+    // XLSX roundtrip preserves dataOnRows & values_pos
+    let back = roundtrip(wb.clone(), p.clone());
+    let bp = &back.pivots[0];
+    assert_eq!(bp.options.values_axis, sheetcore::pivot_engine::ValuesAxis::Row);
+    assert_eq!(bp.options.values_pos, Some(1));
+    let res_back = compute_table(back.sheet(0), bp);
+    assert_eq!(res_back.grid.rows, res.grid.rows);
+
+    // Interleaved [Σ 值, Region] (values_pos = 0 on rows)
+    let mut p_lead = p.clone();
+    p_lead.options.values_pos = Some(0);
+    let res_lead = compute_table(wb.sheet(0), &p_lead);
+    assert_eq!(res_lead.grid.headers.last().unwrap()[0], "值");
+    assert_eq!(res_lead.grid.headers.last().unwrap()[1], "Region");
+    assert_eq!(res_lead.grid.rows[0][0], Value::text("总金额"));
+
+    // Interleaved [Σ 值, Item] (values_pos = 0 on cols)
+    let mut p_col_lead = p.clone();
+    p_col_lead.options.values_axis = sheetcore::pivot_engine::ValuesAxis::Col;
+    p_col_lead.options.values_pos = Some(0);
+    let res_cl = compute_table(wb.sheet(0), &p_col_lead);
+    assert_eq!(res_cl.grid.headers[0][1], "值");
+    assert_eq!(res_cl.grid.headers[1][1], "总金额");
+    wb.pivots.clear();
+    let back_cl = roundtrip(wb, p_col_lead);
+    assert_eq!(back_cl.pivots[0].options.values_axis, sheetcore::pivot_engine::ValuesAxis::Col);
+    assert_eq!(back_cl.pivots[0].options.values_pos, Some(0));
+}
+
+#[test]
+fn manual_item_sort_custom_captions_and_xlsx_roundtrip() {
+    let (mut wb, mut p) = sales();
+    p.options.report_layout = ReportLayout::Tabular;
+    p.spec.rows = vec![AxisField::plain(0)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.ensure_ext_synced();
+    p.options.row_ext[0].sort = sheetcore::pivot_engine::FieldSortMode::Manual;
+    p.options.row_ext[0].manual_order = vec!["South".into(), "North".into()];
+    p.options.row_ext[0].custom_caption = Some("销售大区".into());
+    p.options.row_ext[0].item_captions.insert("South".into(), "南部区".into());
+    p.options.grand_total_caption = Some("全部总计".into());
+
+    let res = compute_table(wb.sheet(0), &p);
+    assert_eq!(res.grid.headers[0][0], "销售大区");
+    assert_eq!(res.grid.rows[0][0], Value::text("南部区"));
+    assert_eq!(res.grid.rows[1][0], Value::text("North"));
+    assert_eq!(res.grid.rows[2][0], Value::text("全部总计"));
+
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta.clone();
+    wb.pivots = vec![p.clone()];
+    wb.sheets[1].set(0, 5, Cell { value: Value::Empty, formula: Some(r#"=GETPIVOTDATA("求和项:Sale",$B$3,"销售大区","南部区")"#.into()) });
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheet(1).value(0, 5), Value::Number(7.0));
+
+    let back = roundtrip(wb, p);
+    let bp = &back.pivots[0];
+    assert_eq!(bp.options.row_ext[0].sort, sheetcore::pivot_engine::FieldSortMode::Manual);
+    assert_eq!(bp.options.row_ext[0].manual_order, vec!["South".to_string(), "North".to_string()]);
+    assert_eq!(bp.options.row_ext[0].custom_caption.as_deref(), Some("销售大区"));
+    assert_eq!(bp.options.row_ext[0].item_captions.get("South").map(String::as_str), Some("南部区"));
+    assert_eq!(bp.options.grand_total_caption.as_deref(), Some("全部总计"));
+}
+
+#[test]
+fn preserve_formatting_follows_semantic_cells_across_refresh_and_sort() {
+    let (mut wb, mut p) = sales();
+    p.spec.rows = vec![AxisField::plain(0)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.options.preserve_formatting = true;
+    p.ensure_ext_synced();
+
+    let res1 = compute_table(wb.sheet(0), &p);
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res1, &p);
+    p.last_meta = res1.meta;
+    p.last_meta.record_written_styles(&wb.sheets[1]);
+
+    // Row 1 is East (asc), Row 2 is West. Apply red fill to East's value cell (r=1, c=1).
+    let east_r = p.anchor.0 + 1;
+    let val_c = p.anchor.1 + 1;
+    let mut custom = wb.styles.get(wb.sheets[1].style_of(east_r, val_c)).clone();
+    custom.fill = Some([255, 200, 200]);
+    let red_sid = wb.styles.intern(custom);
+    wb.sheets[1].set_style(east_r, val_c, red_sid);
+
+    // Snapshot overrides, reverse sort to Desc (now West is row 1, East moves to row 2), re-write.
+    p.snapshot_user_style_overrides(&wb.sheets[1], &wb.styles);
+    p.options.row_ext[0].sort = sheetcore::pivot_engine::FieldSortMode::PinyinDesc;
+    let res2 = compute_table(wb.sheet(0), &p);
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res2, &p);
+
+    // Verify red fill moved with East to row 2, while row 1 (West) does NOT have red fill!
+    assert_ne!(wb.styles.get(wb.sheets[1].style_of(east_r, val_c)).fill, Some([255, 200, 200]));
+    assert_eq!(wb.styles.get(wb.sheets[1].style_of(east_r + 1, val_c)).fill, Some([255, 200, 200]));
+}
+
+#[test]
+fn show_drill_and_show_headers_toggles_roundtrip() {
+    let (mut wb, mut p) = sales();
+    p.options.report_layout = ReportLayout::Tabular;
+    p.spec.rows = vec![AxisField::plain(0), AxisField::plain(1)];
+    p.spec.values = vec![measure(Agg::Sum)];
+    p.options.show_drill = false;
+    p.options.show_headers = false;
+    p.ensure_ext_synced();
+    let res = compute_table(wb.sheet(0), &p);
+    assert!(res.meta.collapse_buttons.is_empty(), "show_drill=false must hide +/- buttons");
+    assert!(res.meta.filter_buttons.is_empty(), "show_headers=false must hide row/col filter dropdowns");
+    assert!(res.grid.headers[0][0].is_empty() && res.grid.headers[0][1].is_empty());
+
+    p.rect = write_table_styled(&mut wb.sheets[1], &mut wb.styles, p.anchor, &res, &p);
+    p.last_meta = res.meta;
+    let back = roundtrip(wb, p);
+    assert!(!back.pivots[0].options.show_drill);
+    assert!(!back.pivots[0].options.show_headers);
+}
