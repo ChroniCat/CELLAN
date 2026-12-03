@@ -644,8 +644,6 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         );
         let fopen_ui_ms = ms(t_fopen.elapsed());
         let mut fbg_ms = 0.0;
-        let mut n_choices = 0usize;
-        let mut fsearch_ms = 0.0;
         if let Some(popup) = popup_opt.as_mut() {
             if let Some(rx) = popup.loading.take() {
                 let t_bg = Instant::now();
@@ -654,7 +652,7 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
                 }
                 fbg_ms = ms(t_bg.elapsed());
             }
-            n_choices = popup.list.items.len();
+            let n_choices = popup.list.items.len();
             let t_s = Instant::now();
             // Exercise Choices search via draw or public fields? search() is private to filter_choices,
             // so exercise popup via FilterPopup::draw or measure recalc_filter_hidden.
@@ -665,8 +663,7 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
                 .take(5)
                 .map(|(v, _)| v.clone())
                 .collect();
-            fsearch_ms = ms(t_s.elapsed());
-            let _ = (n_choices, fsearch_ms);
+            let fsearch_ms = ms(t_s.elapsed());
             if !sample_allow.is_empty() {
                 if let Some(f) = app.wb.sheet_mut(densest_sheet).filter.as_mut() {
                     f.allows.insert(fcol, sample_allow);
@@ -884,11 +881,16 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         sheetcore::xlsx::save_atomic(&core_save_path, &app.wb)
     };
     let core_save_ms = ms(t_core_save.elapsed());
-    println!(
-        "  [SAVE] ui_audit_prep={audit_prep_ui_ms:.2}ms + ui_start_save(wb.clone)={start_save_ui_ms:.2}ms (total_ui_stall={:.2}ms) | bg_total={app_save_total_ms:.2}ms (core_reported={reported_save_ms}ms, ui_poll={save_poll_ui_ms:.2}ms) | direct_core_save={core_save_ms:.2}ms (ok={})",
-        audit_prep_ui_ms + start_save_ui_ms,
-        core_res.is_ok()
-    );
+    match &core_res {
+        Ok(()) => println!(
+            "  [SAVE] ui_audit_prep={audit_prep_ui_ms:.2}ms + ui_start_save(wb.clone)={start_save_ui_ms:.2}ms (total_ui_stall={:.2}ms) | bg_total={app_save_total_ms:.2}ms (core_reported={reported_save_ms}ms, ui_poll={save_poll_ui_ms:.2}ms) | direct_core_save={core_save_ms:.2}ms (ok=true)",
+            audit_prep_ui_ms + start_save_ui_ms,
+        ),
+        Err(err) => println!(
+            "  [SAVE] ui_audit_prep={audit_prep_ui_ms:.2}ms + ui_start_save(wb.clone)={start_save_ui_ms:.2}ms (total_ui_stall={:.2}ms) | bg_total={app_save_total_ms:.2}ms (core_reported={reported_save_ms}ms, ui_poll={save_poll_ui_ms:.2}ms) | direct_core_save={core_save_ms:.2}ms (ok=false, err={err})",
+            audit_prep_ui_ms + start_save_ui_ms,
+        ),
+    }
     let _ = std::fs::remove_file(&app_save_path);
     let _ = std::fs::remove_file(&core_save_path);
 }

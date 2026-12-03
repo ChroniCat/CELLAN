@@ -30257,10 +30257,6 @@ impl SheetApp {
     /// 1) 优先同步同窗口已打开的源工作簿标签页（内存级零延迟）；
     /// 2) 每 1.5 秒在后台线程检测磁盘/共享盘源文件（含同目录、子目录、最近打开路径）的修改时间与大小，
     ///    仅按被引用区域重读外部数据并触发静默重算，不读入未引用数据、不误标未编辑文档为脏。
-    fn maybe_show_untrusted_xlink_banner(&mut self) {
-        self.maybe_show_untrusted_xlink_banner_with_hint(0);
-    }
-
     fn maybe_show_untrusted_xlink_banner_with_hint(&mut self, worker_hint: u8) {
         if self.wb.links.is_empty() || self.xlinks_trusted_docs.contains(&self.doc_uid) {
             return;
