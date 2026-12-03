@@ -637,7 +637,15 @@ impl SheetApp {
         };
         let bounds = ctx.screen_rect().shrink(4.0);
         let pal = theme::palette();
-        let width = 250.0_f32.min((bounds.width() - 2.0).max(1.0));
+        let max_w = (bounds.width() - 2.0).max(1.0);
+        let min_w = 220.0_f32.min(max_w);
+        let default_w = 280.0_f32;
+        let raw_w = if st.list.popup_width > 0.0 {
+            st.list.popup_width
+        } else {
+            default_w
+        };
+        let width = raw_w.clamp(min_w, max_w.min(640.0).max(min_w));
         let sub_width = 156.0_f32.min(bounds.width());
         let parent_right = (st.anchor.x.max(bounds.left()) + width + 2.0).min(bounds.right());
         let opens_right = parent_right + 2.0 + sub_width <= bounds.right();
@@ -680,13 +688,15 @@ impl SheetApp {
             .as_ref()
             .map(|f| f.date_groups.contains_key(&col))
             .unwrap_or(false);
-        let has_color_flt = self
+        let cur_colors: Vec<sheetcore::sort_filter::ColorFilter> = self
             .wb
             .sheet(self.sheet_idx)
             .filter
             .as_ref()
-            .map(|f| f.color_filters.contains_key(&col))
-            .unwrap_or(false);
+            .and_then(|f| f.color_filters.get(&col).copied())
+            .into_iter()
+            .collect();
+        let has_color_flt = !cur_colors.is_empty();
         let has_top_flt = self
             .wb
             .sheet(self.sheet_idx)
@@ -706,21 +716,36 @@ impl SheetApp {
                                  sh: &sheetcore::Sheet,
                                  meta: sheetcore::sort_filter::ColumnFilterMeta| {
             if !meta.dates.is_empty() {
-                let existing = sh.filter.as_ref().and_then(|f| f.date_groups.get(&col));
+                let existing_dg = sh.filter.as_ref().and_then(|f| f.date_groups.get(&col));
+                let existing_allows = sh.filter.as_ref().and_then(|f| f.allows.get(&col));
+                let blanks_only = existing_dg.is_none()
+                    && existing_allows.is_some_and(|a| a.len() == 1 && a.contains(""));
+                let empty_allows = existing_dg.is_none()
+                    && existing_allows.is_some_and(|a| a.is_empty());
                 st.date_selected.clear();
-                for (&y, months) in &meta.dates {
-                    for (&m, days) in months {
-                        for &d in days {
-                            let ok = existing.is_none_or(|items| {
-                                items.iter().any(|g| g.matches(y, m, d))
-                            });
-                            if ok {
-                                st.date_selected.insert((y, m, d));
+                if !blanks_only && !empty_allows {
+                    for (&y, months) in &meta.dates {
+                        for (&m, days) in months {
+                            for &d in days {
+                                let ok = existing_dg.is_none_or(|items| {
+                                    items.iter().any(|g| g.matches(y, m, d))
+                                });
+                                if ok {
+                                    st.date_selected.insert((y, m, d));
+                                }
                             }
                         }
                     }
                 }
-                st.date_mode = existing.is_some() || !meta.dates.is_empty();
+                st.list.date_include_blanks = if existing_dg.is_some() {
+                    existing_allows.is_some_and(|a| a.contains(""))
+                } else {
+                    existing_allows.is_none_or(|a| a.contains(""))
+                };
+                st.date_mode = existing_dg.is_some()
+                    || blanks_only
+                    || existing_allows.is_none()
+                    || !meta.dates.is_empty();
             }
             st.meta = Some(meta);
         };
@@ -755,7 +780,11 @@ impl SheetApp {
         }
         if let Some(rx) = &st.loading {
             match rx.try_recv() {
-                Ok(list) => { st.list = list; st.loading = None; }
+                Ok(mut list) => {
+                    list.preserve_ui_state(&st.list);
+                    st.list = list;
+                    st.loading = None;
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.status = "筛选值读取失败，请重新打开筛选".into();
                     return;
@@ -780,26 +809,24 @@ impl SheetApp {
 
         let mut apply = false;
         let mut cancel = false;
+        let mut is_resizing = false;
         let mut sort_req: Option<bool> = None;
         let mut clear_req = false;
         let mut crit_req: Option<Option<sheetcore::sort_filter::Criterion>> = None;
-        let mut color_req: Option<Option<sheetcore::sort_filter::ColorFilter>> = None;
+        let mut color_req: Option<Vec<sheetcore::sort_filter::ColorFilter>> = None;
         let mut top_req: Option<sheetcore::sort_filter::TopFilter> = None;
         let mut dyn_req: Option<sheetcore::sort_filter::DynamicFilter> = None;
         let mut open_crit: Option<sheetcore::sort_filter::CmpOp> = None;
         let mut open_top = false;
         let has_dates = st.meta.as_ref().is_some_and(|m| !m.dates.is_empty());
+        // TODO(core-merge): switch to `st.meta.as_ref().is_some_and(|m| m.has_blanks)` once `codex/swarm-core` merges.
+        let date_has_blanks = st.list.items.iter().any(|(v, _)| v.is_empty());
         let has_colors = st.meta.as_ref().is_some_and(|m| {
             m.fill_colors.len() > 1
                 || m.font_colors.len() > 1
                 || m.fill_colors.iter().any(|c| c.is_some())
+                || m.font_colors.iter().any(|&c| c != [0, 0, 0])
         });
-        let cur_color = self
-            .wb
-            .sheet(self.sheet_idx)
-            .filter
-            .as_ref()
-            .and_then(|f| f.color_filters.get(&col).copied());
 
         let menu_row = |ui: &mut egui::Ui, label: &str, enabled: bool, icon: Option<Icon>, arrow: Option<egui::Direction>, active: bool| {
             let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
@@ -852,8 +879,9 @@ impl SheetApp {
                 .show(ui, |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    let mut summary_text = String::new();
                     egui::ScrollArea::vertical().id_salt("filter_controls")
-                        .min_scrolled_height(0.0).max_height((bounds.height() - 47.0).max(1.0))
+                        .min_scrolled_height(0.0).max_height((bounds.height() - 66.0).max(1.0))
                         .auto_shrink([false, true]).show(ui, |ui| {
                     let sep_row = |ui: &mut egui::Ui| {
                         let (r, _) = ui.allocate_exact_size(
@@ -884,62 +912,98 @@ impl SheetApp {
                     ).clicked() {
                         clear_req = true;
                     }
-                    // 按颜色筛选（出现多种填充色或字体色时展示）
+                    // 按颜色筛选（支持多色叠加 OR 筛选；单点即生效，再次点击同一色块取消）
                     if has_colors {
+                        let color_label = if cur_colors.is_empty() {
+                            "按颜色筛选".to_string()
+                        } else {
+                            format!("按颜色筛选 (已选 {} 种)", cur_colors.len())
+                        };
                         if menu_row(
                             ui,
-                            "按颜色筛选", true, Some(Icon::Fill),
+                            &color_label, true, Some(Icon::Fill),
                             Some(if st.color_open { egui::Direction::TopDown } else { egui::Direction::LeftToRight }), st.color_open,
                         ).clicked() {
                             st.color_open = !st.color_open;
                         }
                         if st.color_open {
                             if let Some(meta) = st.meta.as_ref() {
+                                let paint_check = |painter: &egui::Painter, sw: egui::Rect, bg_rgb: [u8; 3]| {
+                                    let luma = 0.299 * f32::from(bg_rgb[0])
+                                        + 0.587 * f32::from(bg_rgb[1])
+                                        + 0.114 * f32::from(bg_rgb[2]);
+                                    let fg = if luma < 140.0 {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(20, 20, 20)
+                                    };
+                                    let st_ck = Stroke::new(1.8_f32, fg);
+                                    let p1 = egui::pos2(sw.left() + 5.0, sw.center().y + 0.5);
+                                    let p2 = egui::pos2(sw.left() + 8.5, sw.bottom() - 4.5);
+                                    let p3 = egui::pos2(sw.right() - 4.5, sw.top() + 4.5);
+                                    painter.line_segment([p1, p2], st_ck);
+                                    painter.line_segment([p2, p3], st_ck);
+                                };
+                                let toggle_color = |cf: sheetcore::sort_filter::ColorFilter| -> Vec<sheetcore::sort_filter::ColorFilter> {
+                                    let mut next = cur_colors.clone();
+                                    if let Some(pos) = next.iter().position(|x| *x == cf) {
+                                        next.remove(pos);
+                                    } else {
+                                        next.push(cf);
+                                    }
+                                    next
+                                };
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_space(10.0);
                                     for &fill in &meta.fill_colors {
                                         let cf = sheetcore::sort_filter::ColorFilter::Fill(fill);
-                                        let active = cur_color == Some(cf);
+                                        let active = cur_colors.contains(&cf);
                                         let (sw, sw_resp) = ui.allocate_exact_size(
-                                            egui::vec2(20.0, 18.0),
+                                            egui::vec2(22.0, 20.0),
                                             egui::Sense::click(),
                                         );
-                                        let bg = fill
-                                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                                            .unwrap_or(Color32::WHITE);
-                                        ui.painter().rect_filled(sw, 2.0, bg);
+                                        let bg_rgb = fill.unwrap_or([255, 255, 255]);
+                                        let bg = Color32::from_rgb(bg_rgb[0], bg_rgb[1], bg_rgb[2]);
+                                        ui.painter().rect_filled(sw, 3.0, bg);
                                         if fill.is_none() {
                                             ui.painter().line_segment(
                                                 [sw.left_bottom(), sw.right_top()],
-                                                Stroke::new(1.0, Color32::from_rgb(190, 60, 60)),
+                                                Stroke::new(1.0_f32, Color32::from_rgb(190, 60, 60)),
                                             );
+                                        }
+                                        if active {
+                                            paint_check(ui.painter(), sw, bg_rgb);
                                         }
                                         ui.painter().rect_stroke(
                                             sw,
-                                            2.0,
+                                            3.0,
                                             Stroke::new(
-                                                if active { 2.0 } else { 1.0 },
+                                                if active { 2.0_f32 } else { 1.0_f32 },
                                                 if active { pal.accent } else { pal.text_muted },
                                             ),
                                             egui::StrokeKind::Inside,
                                         );
-                                        let tip = match fill {
-                                            Some([r, g, b]) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选"),
-                                            None => "按无填充筛选".into(),
+                                        let tip = match (fill, active) {
+                                            (Some([r, g, b]), true) => format!("取消填充色 #{r:02X}{g:02X}{b:02X}（支持多选）"),
+                                            (Some([r, g, b]), false) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选（可叠加多选）"),
+                                            (None, true) => "取消无填充筛选（支持多选）".into(),
+                                            (None, false) => "按无填充筛选（可叠加多选）".into(),
                                         };
                                         if sw_resp.on_hover_text(tip).clicked() {
-                                            color_req = Some(Some(cf));
+                                            color_req = Some(toggle_color(cf));
                                         }
                                     }
-                                    if meta.font_colors.len() > 1 {
+                                    if meta.font_colors.len() > 1
+                                        || meta.font_colors.iter().any(|&c| c != [0, 0, 0])
+                                    {
                                         for &fc in &meta.font_colors {
                                             let cf = sheetcore::sort_filter::ColorFilter::Font(fc);
-                                            let active = cur_color == Some(cf);
+                                            let active = cur_colors.contains(&cf);
                                             let (sw, sw_resp) = ui.allocate_exact_size(
-                                                egui::vec2(20.0, 18.0),
+                                                egui::vec2(22.0, 20.0),
                                                 egui::Sense::click(),
                                             );
-                                            ui.painter().rect_filled(sw, 2.0, Color32::WHITE);
+                                            ui.painter().rect_filled(sw, 3.0, Color32::WHITE);
                                             ui.painter().text(
                                                 sw.center(),
                                                 Align2::CENTER_CENTER,
@@ -947,30 +1011,51 @@ impl SheetApp {
                                                 FontId::proportional(11.0),
                                                 Color32::from_rgb(fc[0], fc[1], fc[2]),
                                             );
+                                            if active {
+                                                let badge = egui::Rect::from_min_max(
+                                                    egui::pos2(sw.right() - 8.0, sw.top() + 1.0),
+                                                    egui::pos2(sw.right() - 1.0, sw.top() + 8.0),
+                                                );
+                                                ui.painter().rect_filled(badge, 2.0, pal.accent);
+                                                let st_ck = Stroke::new(1.2_f32, Color32::WHITE);
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(badge.left() + 1.5, badge.center().y),
+                                                        egui::pos2(badge.center().x, badge.bottom() - 1.5),
+                                                    ],
+                                                    st_ck,
+                                                );
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(badge.center().x, badge.bottom() - 1.5),
+                                                        egui::pos2(badge.right() - 1.2, badge.top() + 1.8),
+                                                    ],
+                                                    st_ck,
+                                                );
+                                            }
                                             ui.painter().rect_stroke(
                                                 sw,
-                                                2.0,
+                                                3.0,
                                                 Stroke::new(
-                                                    if active { 2.0 } else { 1.0 },
+                                                    if active { 2.0_f32 } else { 1.0_f32 },
                                                     if active { pal.accent } else { pal.text_muted },
                                                 ),
                                                 egui::StrokeKind::Inside,
                                             );
-                                            if sw_resp
-                                                .on_hover_text(format!(
-                                                    "按字体色 #{:02X}{:02X}{:02X} 筛选",
-                                                    fc[0], fc[1], fc[2]
-                                                ))
-                                                .clicked()
-                                            {
-                                                color_req = Some(Some(cf));
+                                            let tip = if active {
+                                                format!("取消字体色 #{:02X}{:02X}{:02X}（支持多选）", fc[0], fc[1], fc[2])
+                                            } else {
+                                                format!("按字体色 #{:02X}{:02X}{:02X} 筛选（可叠加多选）", fc[0], fc[1], fc[2])
+                                            };
+                                            if sw_resp.on_hover_text(tip).clicked() {
+                                                color_req = Some(toggle_color(cf));
                                             }
                                         }
                                     }
-                                    if cur_color.is_some()
+                                    if !cur_colors.is_empty()
                                         && ui.small_button("清除").clicked()
                                     {
-                                        color_req = Some(None);
+                                        color_req = Some(Vec::new());
                                     }
                                 });
                                 ui.add_space(4.0);
@@ -1010,7 +1095,7 @@ impl SheetApp {
                         });
                     }
 
-                    // 搜索框（Excel：细边框、灰色占位「搜索」）
+                    // 搜索框（Excel：细边框、灰色占位「搜索」，回车直接应用）
                     ui.add_space(6.0);
                     let w = ui.available_width() - 12.0;
                     ui.horizontal(|ui| {
@@ -1020,6 +1105,13 @@ impl SheetApp {
                         });
                         let te = field.inner;
                         let _ = te.ctx.accesskit_node_builder(te.id, |node| node.set_label("搜索筛选值"));
+                        if (te.lost_focus() || te.has_focus())
+                            && st.crit_dlg.is_none()
+                            && st.top_dlg.is_none()
+                            && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                        {
+                            apply = true;
+                        }
                         if std::env::var("SC_FILTER_Q").is_ok() {
                             eprintln!("[fdd] search={:?} te=({:.0},{:.0},{:.0},{:.0}) clip={:?}",
                                 st.search, te.rect.min.x, te.rect.min.y, te.rect.width(),
@@ -1035,8 +1127,14 @@ impl SheetApp {
                     });
                     ui.add_space(6.0);
 
-                    // 值列表（带边框，Excel 里是一个列表框）
-                    let list_h = (bounds.height() - 250.0).clamp(64.0, 168.0);
+                    // 值列表（带边框，Excel 里是一个列表框，支持拖拽右下/下边调整高度）
+                    let default_list_h = (bounds.height() - 265.0).clamp(64.0, 180.0);
+                    let max_list_h = (bounds.height() - 180.0).clamp(64.0, 480.0);
+                    let list_h = st
+                        .list
+                        .popup_list_height
+                        .unwrap_or(default_list_h)
+                        .clamp(64.0, max_list_h);
                     let mut list_rect = None;
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
@@ -1048,7 +1146,7 @@ impl SheetApp {
                         ui.painter().rect_stroke(
                             r,
                             0.0,
-                            egui::Stroke::new(1.0, pal.card_border),
+                            egui::Stroke::new(1.0_f32, pal.card_border),
                             egui::StrokeKind::Inside,
                         );
                         let mut child = ui.new_child(
@@ -1060,6 +1158,39 @@ impl SheetApp {
                         if st.date_mode && has_dates {
                             let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
                             let query = st.search.trim().to_lowercase();
+                            let searching = !query.is_empty();
+                            if !searching {
+                                if !st.list.date_search_query.is_empty() {
+                                    st.list.date_search_query.clear();
+                                    st.list.date_search_unchecked.clear();
+                                    st.list.date_search_blank_unchecked = false;
+                                    st.list.add_search_to_selection = false;
+                                }
+                            } else if st.list.date_search_query != query {
+                                st.list.date_search_query = query.clone();
+                                st.list.date_search_unchecked.clear();
+                                st.list.date_search_blank_unchecked = false;
+                            }
+                            let total_days: usize = dates
+                                .values()
+                                .flat_map(|ms| ms.values())
+                                .map(|ds| ds.len())
+                                .sum();
+                            let mut visible_days: Vec<(i32, u32, u32)> = Vec::new();
+                            if searching {
+                                for (&y, ms) in &dates {
+                                    for (&m, ds) in ms {
+                                        for &d in ds {
+                                            if filter_choices::date_day_matches_query(y, m, d, &query) {
+                                                visible_days.push((y, m, d));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let blank_visible = date_has_blanks
+                                && (!searching || filter_choices::date_blank_matches_query(&query));
+
                             ui_kit::style_list_scrollbar(&mut child);
                             egui::ScrollArea::vertical()
                                 .id_salt("filter_date_tree")
@@ -1069,55 +1200,96 @@ impl SheetApp {
                                     egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                                 )
                                 .show(&mut child, |ui| {
-                                let total_days: usize = dates
-                                    .values()
-                                    .flat_map(|ms| ms.values())
-                                    .map(|ds| ds.len())
-                                    .sum();
-                                let mut all_checked = st.date_selected.len() == total_days;
-                                if ui.checkbox(&mut all_checked, "(全选日期)").changed() {
-                                    if all_checked {
-                                        for (&y, ms) in &dates {
-                                            for (&m, ds) in ms {
-                                                for &d in ds {
-                                                    st.date_selected.insert((y, m, d));
-                                                }
+                                if searching {
+                                    let vis_total = visible_days.len() + usize::from(blank_visible);
+                                    let vis_checked = visible_days
+                                        .iter()
+                                        .filter(|k| !st.list.date_search_unchecked.contains(k))
+                                        .count()
+                                        + usize::from(blank_visible && !st.list.date_search_blank_unchecked);
+                                    let mut all_checked = vis_total > 0 && vis_checked == vis_total;
+                                    if ui.checkbox(&mut all_checked, "(全选搜索结果)").changed() {
+                                        if all_checked {
+                                            st.list.date_search_unchecked.clear();
+                                            st.list.date_search_blank_unchecked = false;
+                                        } else {
+                                            st.list.date_search_unchecked.extend(visible_days.iter().copied());
+                                            if blank_visible {
+                                                st.list.date_search_blank_unchecked = true;
                                             }
                                         }
-                                    } else {
-                                        st.date_selected.clear();
                                     }
-                                }
-                                for (&year, months) in &dates {
-                                    let y_str = format!("{year}年");
-                                    if !query.is_empty() && !y_str.contains(&query) {
-                                        let any_month = months
-                                            .keys()
-                                            .any(|m| format!("{year}-{m:02}").contains(&query));
-                                        if !any_month {
-                                            continue;
+                                } else {
+                                    let mut all_checked = st.date_selected.len() == total_days
+                                        && (!date_has_blanks || st.list.date_include_blanks);
+                                    if ui.checkbox(&mut all_checked, "(全选日期)").changed() {
+                                        if all_checked {
+                                            for (&y, ms) in &dates {
+                                                for (&m, ds) in ms {
+                                                    for &d in ds {
+                                                        st.date_selected.insert((y, m, d));
+                                                    }
+                                                }
+                                            }
+                                            if date_has_blanks {
+                                                st.list.date_include_blanks = true;
+                                            }
+                                        } else {
+                                            st.date_selected.clear();
+                                            st.list.date_include_blanks = false;
                                         }
                                     }
-                                    let expanded = self.filter_expanded_years.contains(&year);
+                                }
+                                let mut any_rendered = false;
+                                let q_ref = query.as_str();
+                                for (&year, months) in &dates {
                                     let y_days: Vec<(i32, u32, u32)> = months
                                         .iter()
-                                        .flat_map(|(&m, ds)| ds.iter().map(move |&d| (year, m, d)))
+                                        .flat_map(|(&m, ds)| {
+                                            ds.iter().filter_map(move |&d| {
+                                                if !searching
+                                                    || filter_choices::date_day_matches_query(year, m, d, q_ref)
+                                                {
+                                                    Some((year, m, d))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        })
                                         .collect();
-                                    let mut y_on = y_days.iter().all(|k| st.date_selected.contains(k));
+                                    if y_days.is_empty() {
+                                        continue;
+                                    }
+                                    any_rendered = true;
+                                    let y_str = format!("{year}年");
+                                    let expanded = searching || self.filter_expanded_years.contains(&year);
+                                    let mut y_on = if searching {
+                                        y_days.iter().all(|k| !st.list.date_search_unchecked.contains(k))
+                                    } else {
+                                        y_days.iter().all(|k| st.date_selected.contains(k))
+                                    };
                                     ui.horizontal(|ui| {
                                         if ui
                                             .small_button(if expanded { "▼" } else { "▶" })
                                             .clicked()
                                         {
-                                            if expanded {
-                                                self.filter_expanded_years.remove(&year);
-                                            } else {
-                                                self.filter_expanded_years.insert(year);
+                                            if !searching {
+                                                if expanded {
+                                                    self.filter_expanded_years.remove(&year);
+                                                } else {
+                                                    self.filter_expanded_years.insert(year);
+                                                }
                                             }
                                         }
                                         if ui.checkbox(&mut y_on, y_str).changed() {
                                             for k in y_days {
-                                                if y_on {
+                                                if searching {
+                                                    if y_on {
+                                                        st.list.date_search_unchecked.remove(&k);
+                                                    } else {
+                                                        st.list.date_search_unchecked.insert(k);
+                                                    }
+                                                } else if y_on {
                                                     st.date_selected.insert(k);
                                                 } else {
                                                     st.date_selected.remove(&k);
@@ -1127,45 +1299,79 @@ impl SheetApp {
                                     });
                                     if expanded {
                                         for (&month, days) in months {
-                                            let m_days: Vec<(i32, u32, u32)> =
-                                                days.iter().map(|&d| (year, month, d)).collect();
-                                            let mut m_on = m_days
+                                            let m_days: Vec<(i32, u32, u32)> = days
                                                 .iter()
-                                                .all(|k| st.date_selected.contains(k));
-                                            let m_exp = self.filter_expanded_months.contains(&(year, month));
+                                                .filter_map(|&d| {
+                                                    if !searching
+                                                        || filter_choices::date_day_matches_query(year, month, d, &query)
+                                                    {
+                                                        Some((year, month, d))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .collect();
+                                            if m_days.is_empty() {
+                                                continue;
+                                            }
+                                            let mut m_on = if searching {
+                                                m_days.iter().all(|k| !st.list.date_search_unchecked.contains(k))
+                                            } else {
+                                                m_days.iter().all(|k| st.date_selected.contains(k))
+                                            };
+                                            let m_exp = searching
+                                                || self.filter_expanded_months.contains(&(year, month));
                                             ui.horizontal(|ui| {
                                                 ui.add_space(16.0);
                                                 if ui
                                                     .small_button(if m_exp { "▼" } else { "▶" })
                                                     .clicked()
                                                 {
-                                                    if m_exp {
-                                                        self.filter_expanded_months.remove(&(year, month));
-                                                    } else {
-                                                        self.filter_expanded_months.insert((year, month));
+                                                    if !searching {
+                                                        if m_exp {
+                                                            self.filter_expanded_months.remove(&(year, month));
+                                                        } else {
+                                                            self.filter_expanded_months.insert((year, month));
+                                                        }
                                                     }
                                                 }
                                                 if ui
-                                                    .checkbox(&mut m_on, format!("{month}月 ({}天)", days.len()))
+                                                    .checkbox(&mut m_on, format!("{month}月 ({}天)", m_days.len()))
                                                     .changed()
                                                 {
-                                                    for k in m_days {
-                                                        if m_on {
-                                                            st.date_selected.insert(k);
+                                                    for k in &m_days {
+                                                        if searching {
+                                                            if m_on {
+                                                                st.list.date_search_unchecked.remove(k);
+                                                            } else {
+                                                                st.list.date_search_unchecked.insert(*k);
+                                                            }
+                                                        } else if m_on {
+                                                            st.date_selected.insert(*k);
                                                         } else {
-                                                            st.date_selected.remove(&k);
+                                                            st.date_selected.remove(k);
                                                         }
                                                     }
                                                 }
                                             });
                                             if m_exp {
-                                                for &day in days {
+                                                for &(_, _, day) in &m_days {
                                                     let key = (year, month, day);
-                                                    let mut d_on = st.date_selected.contains(&key);
+                                                    let mut d_on = if searching {
+                                                        !st.list.date_search_unchecked.contains(&key)
+                                                    } else {
+                                                        st.date_selected.contains(&key)
+                                                    };
                                                     ui.horizontal(|ui| {
                                                         ui.add_space(40.0);
                                                         if ui.checkbox(&mut d_on, format!("{day}日")).changed() {
-                                                            if d_on {
+                                                            if searching {
+                                                                if d_on {
+                                                                    st.list.date_search_unchecked.remove(&key);
+                                                                } else {
+                                                                    st.list.date_search_unchecked.insert(key);
+                                                                }
+                                                            } else if d_on {
                                                                 st.date_selected.insert(key);
                                                             } else {
                                                                 st.date_selected.remove(&key);
@@ -1177,12 +1383,75 @@ impl SheetApp {
                                         }
                                     }
                                 }
+                                if blank_visible {
+                                    any_rendered = true;
+                                    if searching {
+                                        let mut b_on = !st.list.date_search_blank_unchecked;
+                                        if ui.checkbox(&mut b_on, "(空白)").changed() {
+                                            st.list.date_search_blank_unchecked = !b_on;
+                                        }
+                                    } else {
+                                        ui.checkbox(&mut st.list.date_include_blanks, "(空白)");
+                                    }
+                                }
+                                if searching && !any_rendered {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(egui::RichText::new("无匹配项").size(12.0).weak());
+                                    });
+                                }
                             });
+                            let total_slots = total_days + usize::from(date_has_blanks);
+                            if searching {
+                                let matched = visible_days.len() + usize::from(blank_visible);
+                                let sel_vis = visible_days
+                                    .iter()
+                                    .filter(|k| !st.list.date_search_unchecked.contains(k))
+                                    .count()
+                                    + usize::from(blank_visible && !st.list.date_search_blank_unchecked);
+                                summary_text = format!("匹配 {matched} 项，已选 {sel_vis} 项");
+                            } else {
+                                let sel = st.date_selected.len()
+                                    + usize::from(date_has_blanks && st.list.date_include_blanks);
+                                summary_text = format!("已选 {sel} / {total_slots} 项");
+                            }
                         } else {
                             st.list.draw(&mut child, list_h - 2.0, &st.search, &mut st.changed_choices);
+                            let total = st.list.items.len();
+                            if st.list.is_search_active() {
+                                let matched = st.list.shown_len();
+                                let sel_in = st.list.search_checked_count();
+                                if st.list.add_search_to_selection {
+                                    let eff = st.list.preview_apply_count();
+                                    summary_text = format!("匹配 {matched} 项，已选 {sel_in} 项（合计 {eff}）");
+                                } else {
+                                    summary_text = format!("匹配 {matched} 项，已选 {sel_in} 项");
+                                }
+                            } else {
+                                summary_text = format!("已选 {} / {total} 项", st.list.checked_total);
+                            }
                         }
                     }
+                    if !st.search.trim().is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.checkbox(
+                                &mut st.list.add_search_to_selection,
+                                "将当前所选内容添加到筛选器",
+                            );
+                        });
+                    }
                     });
+                    if !summary_text.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(&summary_text)
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            );
+                        });
+                    }
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1192,6 +1461,84 @@ impl SheetApp {
                         });
                     });
                     ui.add_space(4.0);
+                    // 支持拖拽右侧 / 底部 / 右下角调整筛选弹窗宽高（长条目不截断）
+                    let popup_rect = ui.min_rect();
+                    let right_grip = egui::Rect::from_min_max(
+                        egui::pos2(popup_rect.right() - 5.0, popup_rect.top() + 8.0),
+                        egui::pos2(popup_rect.right() + 1.0, popup_rect.bottom() - 12.0),
+                    );
+                    let bottom_grip = egui::Rect::from_min_max(
+                        egui::pos2(popup_rect.left() + 8.0, popup_rect.bottom() - 5.0),
+                        egui::pos2(popup_rect.right() - 12.0, popup_rect.bottom() + 1.0),
+                    );
+                    let corner_grip = egui::Rect::from_min_max(
+                        egui::pos2(popup_rect.right() - 12.0, popup_rect.bottom() - 12.0),
+                        popup_rect.max,
+                    );
+                    let r_resp = ui.interact(right_grip, ui.id().with("flt_resize_r"), egui::Sense::drag());
+                    if r_resp.hovered() || r_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if r_resp.dragged() {
+                        is_resizing = true;
+                        st.list.popup_width = (width + r_resp.drag_delta().x)
+                            .clamp(min_w, max_w.min(640.0).max(min_w));
+                    } else if r_resp.drag_stopped() {
+                        is_resizing = true;
+                    }
+                    let b_resp = ui.interact(bottom_grip, ui.id().with("flt_resize_b"), egui::Sense::drag());
+                    if b_resp.hovered() || b_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if b_resp.dragged() {
+                        is_resizing = true;
+                        let cur_lh = st
+                            .list
+                            .popup_list_height
+                            .unwrap_or((bounds.height() - 265.0).clamp(64.0, 180.0));
+                        st.list.popup_list_height = Some(
+                            (cur_lh + b_resp.drag_delta().y)
+                                .clamp(64.0, (bounds.height() - 180.0).clamp(64.0, 480.0)),
+                        );
+                    } else if b_resp.drag_stopped() {
+                        is_resizing = true;
+                    }
+                    let c_resp = ui.interact(corner_grip, ui.id().with("flt_resize_c"), egui::Sense::drag());
+                    if c_resp.hovered() || c_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                    }
+                    if c_resp.dragged() {
+                        is_resizing = true;
+                        let d = c_resp.drag_delta();
+                        st.list.popup_width =
+                            (width + d.x).clamp(min_w, max_w.min(640.0).max(min_w));
+                        let cur_lh = st
+                            .list
+                            .popup_list_height
+                            .unwrap_or((bounds.height() - 265.0).clamp(64.0, 180.0));
+                        st.list.popup_list_height = Some(
+                            (cur_lh + d.y)
+                                .clamp(64.0, (bounds.height() - 180.0).clamp(64.0, 480.0)),
+                        );
+                    } else if c_resp.drag_stopped() {
+                        is_resizing = true;
+                    }
+                    // 右下角细斜线缩放手柄提示
+                    let g_stroke = Stroke::new(1.0_f32, pal.text_muted);
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(popup_rect.right() - 8.0, popup_rect.bottom() - 2.0),
+                            egui::pos2(popup_rect.right() - 2.0, popup_rect.bottom() - 8.0),
+                        ],
+                        g_stroke,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(popup_rect.right() - 4.5, popup_rect.bottom() - 2.0),
+                            egui::pos2(popup_rect.right() - 2.0, popup_rect.bottom() - 4.5),
+                        ],
+                        g_stroke,
+                    );
                 });
         });
         // 「文本筛选 / 数字筛选」的二级面板
@@ -1287,7 +1634,7 @@ impl SheetApp {
             }
         }
         // 点面板外面 = 取消
-        if ctx.input(|i| i.pointer.any_click()) {
+        if !is_resizing && ctx.input(|i| i.pointer.any_click()) {
             if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
                 if !resp.response.rect.contains(p)
                     && !ops_rect.contains(p)
@@ -1514,6 +1861,7 @@ impl SheetApp {
             {
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 if let Some(f) = sh.filter.as_mut() {
+                    // TODO(core-merge): switch to `f.clear_col_all(col)` once `codex/swarm-core` merges.
                     f.allows.remove(&col);
                     f.criteria.remove(&col);
                     f.date_groups.remove(&col);
@@ -1538,6 +1886,7 @@ impl SheetApp {
                 f.top_filters.insert(col, tf);
                 f.allows.remove(&col);
                 f.criteria.remove(&col);
+                f.date_groups.remove(&col);
                 f.dynamic_filters.remove(&col);
             }
             self.recalc_filter_hidden();
@@ -1556,6 +1905,7 @@ impl SheetApp {
                 f.dynamic_filters.insert(col, df);
                 f.allows.remove(&col);
                 f.criteria.remove(&col);
+                f.date_groups.remove(&col);
                 f.top_filters.remove(&col);
             }
             self.recalc_filter_hidden();
@@ -1567,19 +1917,18 @@ impl SheetApp {
             self.filter_popup = None;
             return;
         }
-        if let Some(cf_opt) = color_req {
+        if let Some(next_colors) = color_req {
             let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
             let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
+            let color_count = next_colors.len();
             {
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 if let Some(f) = sh.filter.as_mut() {
-                    match cf_opt {
-                        Some(cf) => {
-                            f.color_filters.insert(col, cf);
-                        }
-                        None => {
-                            f.color_filters.remove(&col);
-                        }
+                    // TODO(core-merge): switch to `f.set_col_colors(col, next_colors)` once `codex/swarm-core` merges.
+                    if let Some(&first) = next_colors.first() {
+                        f.color_filters.insert(col, first);
+                    } else {
+                        f.color_filters.remove(&col);
                     }
                 }
             }
@@ -1587,13 +1936,14 @@ impl SheetApp {
             self.record_filter_undo("按颜色筛选", before_filter, before_hidden);
             self.wb.dirty = true;
             self.status = self.filter_match_summary().unwrap_or_else(|| {
-                if cf_opt.is_some() {
-                    format!("{} 列已按颜色筛选", cell_name(0, col))
+                if color_count > 0 {
+                    format!("{} 列已按 {} 种颜色筛选", cell_name(0, col), color_count)
                 } else {
                     format!("{} 列已清除颜色筛选", cell_name(0, col))
                 }
             });
-            self.filter_popup = None;
+            // 保持筛选面板打开，方便用户连续勾选多种颜色（如 7月 + 8月）
+            self.filter_popup = Some(st);
             return;
         }
         if let Some(c) = crit_req {
@@ -1606,6 +1956,7 @@ impl SheetApp {
                         Some(crit) => {
                             f.criteria.insert(col, crit);
                             f.allows.remove(&col);
+                            f.date_groups.remove(&col);
                             f.top_filters.remove(&col);
                             f.dynamic_filters.remove(&col);
                         }
@@ -1628,23 +1979,84 @@ impl SheetApp {
             let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
             let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
             if st.date_mode && has_dates {
-                let total_days: usize = st
-                    .meta
-                    .as_ref()
-                    .map(|m| m.dates.values().flat_map(|ms| ms.values()).map(|ds| ds.len()).sum())
-                    .unwrap_or(0);
-                let all_on = st.date_selected.len() == total_days;
+                let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
+                let total_days: usize = dates
+                    .values()
+                    .flat_map(|ms| ms.values())
+                    .map(|ds| ds.len())
+                    .sum();
+                let query = st.search.trim().to_lowercase();
+                let (final_dates, final_include_blanks) = if query.is_empty() {
+                    (
+                        st.date_selected.clone(),
+                        date_has_blanks && st.list.date_include_blanks,
+                    )
+                } else {
+                    if st.list.date_search_query != query {
+                        st.list.date_search_query = query.clone();
+                        st.list.date_search_unchecked.clear();
+                        st.list.date_search_blank_unchecked = false;
+                    }
+                    let mut visible_set = std::collections::HashSet::new();
+                    for (&y, ms) in &dates {
+                        for (&m, ds) in ms {
+                            for &d in ds {
+                                if filter_choices::date_day_matches_query(y, m, d, &query) {
+                                    visible_set.insert((y, m, d));
+                                }
+                            }
+                        }
+                    }
+                    let blank_vis = date_has_blanks && filter_choices::date_blank_matches_query(&query);
+                    if !st.list.add_search_to_selection {
+                        let kept: std::collections::HashSet<(i32, u32, u32)> = visible_set
+                            .into_iter()
+                            .filter(|k| !st.list.date_search_unchecked.contains(k))
+                            .collect();
+                        let kept_blank = blank_vis && !st.list.date_search_blank_unchecked;
+                        (kept, kept_blank)
+                    } else {
+                        let mut kept: std::collections::HashSet<(i32, u32, u32)> = st
+                            .date_selected
+                            .iter()
+                            .copied()
+                            .filter(|k| !visible_set.contains(k))
+                            .collect();
+                        for k in visible_set {
+                            if !st.list.date_search_unchecked.contains(&k) {
+                                kept.insert(k);
+                            }
+                        }
+                        let kept_blank = if blank_vis {
+                            !st.list.date_search_blank_unchecked
+                        } else {
+                            date_has_blanks && st.list.date_include_blanks
+                        };
+                        (kept, kept_blank)
+                    }
+                };
+                let all_dates_on = final_dates.len() == total_days;
+                let all_on = all_dates_on && (!date_has_blanks || final_include_blanks);
                 let mut changed = false;
                 if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter.as_mut() {
                     changed |= f.criteria.remove(&col).is_some();
-                    changed |= f.allows.remove(&col).is_some();
                     changed |= f.top_filters.remove(&col).is_some();
                     changed |= f.dynamic_filters.remove(&col).is_some();
                     if all_on {
                         changed |= f.date_groups.remove(&col).is_some();
+                        changed |= f.allows.remove(&col).is_some();
+                    } else if final_dates.is_empty() {
+                        changed |= f.date_groups.remove(&col).is_some();
+                        let mut blanks_set = std::collections::HashSet::new();
+                        if final_include_blanks {
+                            blanks_set.insert(String::new());
+                        }
+                        if f.allows.get(&col) != Some(&blanks_set) {
+                            f.allows.insert(col, blanks_set);
+                            changed = true;
+                        }
                     } else {
-                        let mut items: Vec<sheetcore::sort_filter::DateGroupItem> = st
-                            .date_selected
+                        let mut items: Vec<sheetcore::sort_filter::DateGroupItem> = final_dates
                             .iter()
                             .map(|&(y, m, d)| sheetcore::sort_filter::DateGroupItem {
                                 year: y,
@@ -1657,6 +2069,16 @@ impl SheetApp {
                             f.date_groups.insert(col, items);
                             changed = true;
                         }
+                        if final_include_blanks {
+                            let mut blanks_set = std::collections::HashSet::new();
+                            blanks_set.insert(String::new());
+                            if f.allows.get(&col) != Some(&blanks_set) {
+                                f.allows.insert(col, blanks_set);
+                                changed = true;
+                            }
+                        } else {
+                            changed |= f.allows.remove(&col).is_some();
+                        }
                     }
                 }
                 if changed {
@@ -1667,14 +2089,26 @@ impl SheetApp {
                 self.status = self.filter_match_summary().unwrap_or_else(|| {
                     if all_on {
                         format!("{} 列已取消日期筛选", cell_name(0, col))
+                    } else if final_dates.is_empty() && final_include_blanks {
+                        format!("{} 列已筛选（仅空白）", cell_name(0, col))
+                    } else if final_include_blanks {
+                        format!(
+                            "{} 列已按日期筛选（保留 {} 个日期及空白）",
+                            cell_name(0, col),
+                            final_dates.len()
+                        )
                     } else {
-                        format!("{} 列已按日期筛选（保留 {} 个日期）", cell_name(0, col), st.date_selected.len())
+                        format!(
+                            "{} 列已按日期筛选（保留 {} 个日期）",
+                            cell_name(0, col),
+                            final_dates.len()
+                        )
                     }
                 });
                 return;
             }
-            let count = st.list.checked_total;
-            let all_on = count == st.list.items.len();
+            let (allowed, all_on, count) =
+                std::mem::take(&mut st.list).into_allowed_set_for_apply(&st.search);
             let mut changed = false;
             if let Some(f) = self.wb.sheet_mut(self.sheet_idx).filter.as_mut() {
                 changed |= f.criteria.remove(&col).is_some();
@@ -1683,12 +2117,9 @@ impl SheetApp {
                 changed |= f.dynamic_filters.remove(&col).is_some();
                 if all_on {
                     changed |= f.allows.remove(&col).is_some();
-                } else {
-                    let allowed = std::mem::take(&mut st.list).into_allowed_set();
-                    if f.allows.get(&col) != Some(&allowed) {
-                        f.allows.insert(col, allowed);
-                        changed = true;
-                    }
+                } else if f.allows.get(&col) != Some(&allowed) {
+                    f.allows.insert(col, allowed);
+                    changed = true;
                 }
             }
             if changed {
