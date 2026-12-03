@@ -34967,6 +34967,7 @@ impl eframe::App for SheetApp {
         }
         // 持久化主窗口大小、位置与最大化状态（跳过测试/无头探测/最小化；400ms 防抖避免拖窗时每帧写盘）
         if !cfg!(test) && !is_headless_probe_env() {
+            win_chrome::sync_window_surface_if_desynced(ctx);
             let (minimized, maximized, outer, inner) = ctx.input(|i| {
                 let vp = i.viewport();
                 (
@@ -39502,6 +39503,8 @@ fn main() -> eframe::Result<()> {
     {
         opts.wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoVsync;
         opts.wgpu_options.desired_maximum_frame_latency = Some(1);
+        opts.wgpu_options.on_surface_error =
+            std::sync::Arc::new(win_chrome::handle_wgpu_surface_error);
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = opts.wgpu_options.wgpu_setup
         {
             // wgpu 24 在 Windows 上总是编译 Vulkan，DX12 则取决于 Cargo feature。

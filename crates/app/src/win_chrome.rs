@@ -2,12 +2,17 @@
 //! 1. 查询系统滚轮滚动行数（`SPI_GETWHEELSCROLLLINES`）；
 //! 2. 为无边框窗口提供 Win11 最大化按钮贴靠布局（Snap Layouts：`WM_NCHITTEST -> HTMAXBUTTON`）子类化钩子；
 //! 3. 多显示器窗口位置合法性校验（防止外接屏拔出后窗口恢复到屏外）；
-//! 4. 原生 `winspool.drv` 快速枚举本机打印机（替代阻塞主线程的 PowerShell 子进程）。
+//! 4. 无边框窗口最小化 `160×28` 客户区防护与息屏/休眠/解锁后的渲染表面自动恢复；
+//! 5. 原生 `winspool.drv` 快速枚举本机打印机（替代阻塞主线程的 PowerShell 子进程）。
 
 use eframe::egui;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+#[cfg(any(feature = "wgpu", test))]
+use std::time::Instant;
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
 /// Windows 滚轮系统设置：`u32::MAX`（`WHEEL_PAGESCROLL`）表示一次滚一屏；否则表示滚动行数（默认 3）。
 pub fn system_wheel_scroll_lines() -> u32 {
@@ -148,6 +153,424 @@ static CELL_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CELL_CURSOR_SCALE_PCT: AtomicU32 = AtomicU32::new(100);
 #[cfg(windows)]
 const WM_APP_SYNC_CELL_CURSOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x41;
+
+// -----------------------------------------------------------------------------
+// Borderless minimize guard & sleep/display-wake surface recovery
+// -----------------------------------------------------------------------------
+
+#[cfg(windows)]
+const WM_APP_SYNC_SURFACE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x42;
+#[cfg(windows)]
+static LAST_DELIVERED_CLIENT_SIZE: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static WM_SIZE_DELIVERED_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static WINDOW_WAS_MINIMIZED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static SURFACE_SYNC_POSTED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static SURFACE_SYNC_REFRESH_FRAME: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static SURFACE_RESYNC_ON_WAKE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static DISPLAY_WAS_OFF: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static POWER_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
+static WTS_SESSION_REGISTERED: AtomicBool = AtomicBool::new(false);
+static WAKE_EGUI_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+
+#[cfg(any(feature = "wgpu", test))]
+static SURFACE_BACKOFF: OnceLock<Mutex<SurfaceRecoveryBackoff>> = OnceLock::new();
+
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn pack_client_size(width: u32, height: u32) -> u64 {
+    ((width as u64) << 32) | (height as u64)
+}
+
+/// Detects Windows's off-screen iconic window placement (`(-32000, -32000)`, `SM_CXMINIMIZED × SM_CYMINIMIZED`,
+/// typically `160 × 28`) so borderless `WM_NCCALCSIZE` collapses it to `0 × 0` instead of leaking a tiny client area.
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn is_minimized_nccalcsize_rect(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    let w = right.saturating_sub(left);
+    let h = bottom.saturating_sub(top);
+    left <= -30_000 && top <= -30_000 && w <= 320 && h <= 120
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn is_suspicious_maximized_client(width: u32, height: u32) -> bool {
+    width < 320 || height < 120
+}
+
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceWindowState {
+    MinimizedOrHidden,
+    PresentableSizeMismatch,
+    PresentableSizeMatched,
+    Unknown,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceErrorKind {
+    Outdated,
+    Lost,
+    Timeout,
+    Other,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfaceRecoveryPlan {
+    pub(crate) recreate_immediately: bool,
+    pub(crate) post_size_resync: bool,
+    pub(crate) mark_resync_on_wake: bool,
+    pub(crate) request_repaint_delay: Option<Duration>,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl SurfaceRecoveryPlan {
+    const NONE: Self = Self {
+        recreate_immediately: false,
+        post_size_resync: false,
+        mark_resync_on_wake: false,
+        request_repaint_delay: None,
+    };
+}
+
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Debug, Default)]
+pub(crate) struct SurfaceRecoveryBackoff {
+    streak: u32,
+    last_attempt: Option<Instant>,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl SurfaceRecoveryBackoff {
+    const QUIET_RESET: Duration = Duration::from_secs(3);
+
+    pub(crate) fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        if let Some(last) = self.last_attempt {
+            if now.saturating_duration_since(last) >= Self::QUIET_RESET {
+                self.streak = 0;
+            }
+        }
+        let cooldown = match self.streak {
+            0 | 1 => Duration::ZERO,
+            2 => Duration::from_millis(150),
+            3 => Duration::from_millis(500),
+            4 => Duration::from_millis(1500),
+            _ => Duration::from_secs(3),
+        };
+        if self.streak >= 2 {
+            if let Some(last) = self.last_attempt {
+                if now.saturating_duration_since(last) < cooldown {
+                    return None;
+                }
+            }
+        }
+        self.streak = self.streak.saturating_add(1);
+        self.last_attempt = Some(now);
+        Some(cooldown)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.streak = 0;
+        self.last_attempt = None;
+    }
+}
+
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) fn decide_surface_error_recovery(
+    kind: SurfaceErrorKind,
+    state: SurfaceWindowState,
+    retry_delay: Option<Duration>,
+) -> SurfaceRecoveryPlan {
+    match kind {
+        SurfaceErrorKind::Outdated | SurfaceErrorKind::Lost => match state {
+            SurfaceWindowState::MinimizedOrHidden => SurfaceRecoveryPlan {
+                mark_resync_on_wake: true,
+                ..SurfaceRecoveryPlan::NONE
+            },
+            SurfaceWindowState::PresentableSizeMismatch => match retry_delay {
+                Some(delay) if delay.is_zero() => SurfaceRecoveryPlan {
+                    post_size_resync: true,
+                    ..SurfaceRecoveryPlan::NONE
+                },
+                Some(delay) => SurfaceRecoveryPlan {
+                    mark_resync_on_wake: true,
+                    request_repaint_delay: Some(delay),
+                    ..SurfaceRecoveryPlan::NONE
+                },
+                None => SurfaceRecoveryPlan::NONE,
+            },
+            SurfaceWindowState::PresentableSizeMatched | SurfaceWindowState::Unknown => {
+                match retry_delay {
+                    Some(delay) => SurfaceRecoveryPlan {
+                        recreate_immediately: true,
+                        request_repaint_delay: Some(delay),
+                        ..SurfaceRecoveryPlan::NONE
+                    },
+                    None => SurfaceRecoveryPlan::NONE,
+                }
+            }
+        },
+        SurfaceErrorKind::Timeout => match state {
+            SurfaceWindowState::MinimizedOrHidden => SurfaceRecoveryPlan::NONE,
+            SurfaceWindowState::PresentableSizeMismatch
+            | SurfaceWindowState::PresentableSizeMatched
+            | SurfaceWindowState::Unknown => match retry_delay {
+                Some(delay) => SurfaceRecoveryPlan {
+                    request_repaint_delay: Some(delay.max(Duration::from_millis(100))),
+                    ..SurfaceRecoveryPlan::NONE
+                },
+                None => SurfaceRecoveryPlan::NONE,
+            },
+        },
+        SurfaceErrorKind::Other => SurfaceRecoveryPlan::NONE,
+    }
+}
+
+fn request_egui_repaint(delay: Duration) {
+    let Some(lock) = WAKE_EGUI_CTX.get() else {
+        return;
+    };
+    let ctx = lock.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(ctx) = ctx {
+        if delay.is_zero() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(delay);
+        }
+    }
+}
+
+#[cfg(any(feature = "wgpu", test))]
+fn reset_surface_backoff() {
+    if let Some(lock) = SURFACE_BACKOFF.get() {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+}
+
+#[cfg(all(windows, feature = "wgpu"))]
+fn current_surface_window_state() -> SurfaceWindowState {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, IsWindow, IsWindowVisible,
+    };
+
+    let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
+    if hwnd.is_null() {
+        return SurfaceWindowState::Unknown;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return SurfaceWindowState::MinimizedOrHidden;
+        }
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client) == 0 {
+            return SurfaceWindowState::Unknown;
+        }
+        let w = (client.right - client.left).max(0) as u32;
+        let h = (client.bottom - client.top).max(0) as u32;
+        if w == 0 || h == 0 {
+            return SurfaceWindowState::MinimizedOrHidden;
+        }
+        let last = LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire);
+        if last != 0 && last != pack_client_size(w, h) {
+            SurfaceWindowState::PresentableSizeMismatch
+        } else {
+            SurfaceWindowState::PresentableSizeMatched
+        }
+    }
+}
+
+#[cfg(all(not(windows), feature = "wgpu"))]
+fn current_surface_window_state() -> SurfaceWindowState {
+    SurfaceWindowState::Unknown
+}
+
+/// Custom `egui-wgpu` surface error handler replacing 0.31's default `SkipFrame` sink,
+/// which leaves the swapchain permanently stuck on `Outdated`/`Lost` after display sleep or unlock.
+#[cfg(feature = "wgpu")]
+pub fn handle_wgpu_surface_error(
+    err: eframe::wgpu::SurfaceError,
+) -> eframe::egui_wgpu::SurfaceErrorAction {
+    let kind = match err {
+        eframe::wgpu::SurfaceError::Outdated => SurfaceErrorKind::Outdated,
+        eframe::wgpu::SurfaceError::Lost => SurfaceErrorKind::Lost,
+        eframe::wgpu::SurfaceError::Timeout => SurfaceErrorKind::Timeout,
+        eframe::wgpu::SurfaceError::OutOfMemory | eframe::wgpu::SurfaceError::Other => {
+            SurfaceErrorKind::Other
+        }
+    };
+    let state = current_surface_window_state();
+    let retry_delay = match (kind, state) {
+        (SurfaceErrorKind::Other, _) | (_, SurfaceWindowState::MinimizedOrHidden) => None,
+        _ => {
+            let lock = SURFACE_BACKOFF.get_or_init(|| Mutex::new(SurfaceRecoveryBackoff::default()));
+            lock.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .next_delay(Instant::now())
+        }
+    };
+    let plan = decide_surface_error_recovery(kind, state, retry_delay);
+    #[cfg(windows)]
+    {
+        if plan.mark_resync_on_wake {
+            SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+        }
+        if plan.post_size_resync {
+            let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
+            if !hwnd.is_null() {
+                schedule_surface_resync_internal(hwnd, false);
+            }
+        }
+    }
+    if let Some(delay) = plan.request_repaint_delay {
+        request_egui_repaint(delay);
+    }
+    if !matches!(
+        (kind, state),
+        (SurfaceErrorKind::Outdated, SurfaceWindowState::MinimizedOrHidden)
+    ) {
+        eprintln!("[wgpu] surface error {err:?} (state={state:?}, plan={plan:?})");
+    }
+    if plan.recreate_immediately {
+        eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+    } else {
+        eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+    }
+}
+
+/// Per-frame cheap desync detector: catches silent DXGI `DXGI_SCALING_STRETCH` size drift
+/// (where DX12 presents without raising `Outdated`) and resyncs `winit`/`eframe` to the live client rect.
+pub fn sync_window_surface_if_desynced(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+        };
+        let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return;
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return;
+            }
+            let w = (client.right - client.left).max(0) as u32;
+            let h = (client.bottom - client.top).max(0) as u32;
+            if w == 0 || h == 0 {
+                return;
+            }
+            let zoomed = IsZoomed(hwnd) != 0;
+            let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel);
+            let last = LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire);
+            let size_drift = last != 0 && last != pack_client_size(w, h);
+            let bad_max_client = zoomed && is_suspicious_maximized_client(w, h);
+            if need_wake || size_drift || bad_max_client {
+                schedule_surface_resync_internal(hwnd, need_wake || bad_max_client);
+            }
+        }
+        let _ = ctx;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+    }
+}
+
+#[cfg(windows)]
+fn schedule_surface_resync_internal(hwnd: windows_sys::Win32::Foundation::HWND, refresh_frame: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    if hwnd.is_null() {
+        return;
+    }
+    if refresh_frame {
+        SURFACE_SYNC_REFRESH_FRAME.store(true, Ordering::Release);
+    }
+    if !SURFACE_SYNC_POSTED.swap(true, Ordering::AcqRel) {
+        let ok = unsafe { PostMessageW(hwnd, WM_APP_SYNC_SURFACE, 0, 0) };
+        if ok == 0 {
+            SURFACE_SYNC_POSTED.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn apply_minimized_nccalcsize_guard(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> Option<windows_sys::Win32::Foundation::LRESULT> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, IsIconic, NCCALCSIZE_PARAMS, WM_NCCALCSIZE,
+    };
+
+    let iconic = unsafe { IsIconic(hwnd) } != 0;
+    let min_rect = if lparam != 0 {
+        let rect = if wparam != 0 {
+            unsafe { &(*(lparam as *const NCCALCSIZE_PARAMS)).rgrc[0] }
+        } else {
+            unsafe { &*(lparam as *const RECT) }
+        };
+        is_minimized_nccalcsize_rect(rect.left, rect.top, rect.right, rect.bottom)
+    } else {
+        false
+    };
+    if !iconic && !min_rect {
+        return None;
+    }
+    let res = unsafe { DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam) };
+    if lparam != 0 {
+        let rect = if wparam != 0 {
+            unsafe { &mut (*(lparam as *mut NCCALCSIZE_PARAMS)).rgrc[0] }
+        } else {
+            unsafe { &mut *(lparam as *mut RECT) }
+        };
+        rect.right = rect.left;
+        rect.bottom = rect.top;
+    }
+    Some(res)
+}
+
+#[cfg(windows)]
+#[inline]
+fn guid_eq(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+#[cfg(windows)]
+unsafe fn call_orig_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+    if orig != 0 {
+        let proc_fn: windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC =
+            unsafe { std::mem::transmute(orig) };
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::CallWindowProcW(
+                proc_fn, hwnd, msg, wparam, lparam,
+            )
+        }
+    } else {
+        0
+    }
+}
 
 /// Quantizes a DPI scale factor into crisp 25% integer buckets (100%..=400%).
 pub(crate) fn quantize_cursor_scale_pct(native_ppp: f32) -> u32 {
@@ -602,8 +1025,16 @@ pub fn maximize_button_nc_hovered() -> bool {
     }
 }
 
-/// 安装 Win32 窗口过程子类化，启用无边框窗口的 Win11 贴靠布局浮层（悬停最大化按钮弹出 Snap Layouts）。
+/// 安装 Win32 窗口过程子类化，启用无边框窗口的 Win11 贴靠布局浮层、最小化 `160×28` 客户区防护，
+/// 以及息屏/休眠/锁屏唤醒后的渲染表面自动同步。
 pub fn install_snap_layouts(cc: &eframe::CreationContext<'_>) {
+    {
+        let lock = WAKE_EGUI_CTX.get_or_init(|| Mutex::new(None));
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(cc.egui_ctx.clone());
+    }
+    #[cfg(any(feature = "wgpu", test))]
+    reset_surface_backoff();
+
     #[cfg(windows)]
     {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -620,11 +1051,27 @@ pub fn install_snap_layouts(cc: &eframe::CreationContext<'_>) {
         if SUBCLASSED_HWND.swap(hwnd as isize, Ordering::AcqRel) == hwnd as isize {
             return;
         }
+        WINDOW_WAS_MINIMIZED.store(false, Ordering::Release);
+        SURFACE_SYNC_POSTED.store(false, Ordering::Release);
+        SURFACE_SYNC_REFRESH_FRAME.store(false, Ordering::Release);
+        SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
+        DISPLAY_WAS_OFF.store(false, Ordering::Release);
         unsafe {
+            use windows_sys::Win32::Foundation::RECT;
+            use windows_sys::Win32::System::Power::{
+                RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+            };
+            use windows_sys::Win32::System::RemoteDesktop::{
+                WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+            };
+            use windows_sys::Win32::System::SystemServices::{
+                GUID_CONSOLE_DISPLAY_STATE, GUID_MONITOR_POWER_ON, GUID_SESSION_DISPLAY_STATUS,
+            };
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, GWLP_WNDPROC,
-                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-                WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+                GetClientRect, GetWindowLongPtrW, IsIconic, SetWindowLongPtrW, SetWindowPos,
+                DEVICE_NOTIFY_WINDOW_HANDLE, GWL_STYLE, GWLP_WNDPROC, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_MAXIMIZEBOX,
+                WS_MINIMIZEBOX,
             };
             // Ensure WS_MAXIMIZEBOX is present so Windows 11 enables Snap Layouts on HTMAXBUTTON
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -643,11 +1090,46 @@ pub fn install_snap_layouts(cc: &eframe::CreationContext<'_>) {
             }
             let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, snap_wndproc as *const () as isize);
             ORIG_WNDPROC.store(prev, Ordering::Release);
+
+            if IsIconic(hwnd) == 0 {
+                let mut client = RECT::default();
+                if GetClientRect(hwnd, &mut client) != 0 {
+                    let w = (client.right - client.left).max(0) as u32;
+                    let h = (client.bottom - client.top).max(0) as u32;
+                    if w > 0 && h > 0 {
+                        LAST_DELIVERED_CLIENT_SIZE
+                            .store(pack_client_size(w, h), Ordering::Release);
+                    }
+                }
+            }
+
+            // Register display power-state notifications (Modern Standby / display auto-off -> wake)
+            let prev_power = POWER_NOTIFY_HANDLE.swap(0, Ordering::AcqRel);
+            if prev_power != 0 {
+                let _ = UnregisterPowerSettingNotification(prev_power);
+            }
+            let mut power_handle = 0isize;
+            for guid in [
+                &GUID_SESSION_DISPLAY_STATUS,
+                &GUID_CONSOLE_DISPLAY_STATE,
+                &GUID_MONITOR_POWER_ON,
+            ] {
+                let h = RegisterPowerSettingNotification(
+                    hwnd.cast(),
+                    guid,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                );
+                if h != 0 {
+                    power_handle = h;
+                    break;
+                }
+            }
+            POWER_NOTIFY_HANDLE.store(power_handle, Ordering::Release);
+
+            // Register lock/unlock & console/RDP reconnect notifications
+            let wts_ok = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+            WTS_SESSION_REGISTERED.store(wts_ok, Ordering::Release);
         }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cc;
     }
 }
 
@@ -659,15 +1141,215 @@ unsafe extern "system" fn snap_wndproc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+    use windows_sys::Win32::System::Power::{
+        UnregisterPowerSettingNotification, POWERBROADCAST_SETTING,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
+    use windows_sys::Win32::System::SystemServices::{
+        GUID_CONSOLE_DISPLAY_STATE, GUID_MONITOR_POWER_ON, GUID_SESSION_DISPLAY_STATUS,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetClientRect, IsZoomed, SetCursor, HTCLIENT, HTMAXBUTTON, WM_NCHITTEST,
-        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETCURSOR,
+        GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetCursor, SetWindowPos,
+        HTCLIENT, HTMAXBUTTON, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
+        PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, SIZE_MAXIMIZED,
+        SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+        WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_SETCURSOR, WM_SIZE, WM_WINDOWPOSCHANGED,
+        WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
     };
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
-    if msg == WM_NCHITTEST {
+    if msg == WM_NCCALCSIZE {
+        if let Some(res) = unsafe { apply_minimized_nccalcsize_guard(hwnd, wparam, lparam) } {
+            return res;
+        }
+    } else if msg == WM_SIZE {
+        let is_min = wparam == SIZE_MINIMIZED as usize || unsafe { IsIconic(hwnd) } != 0;
+        if is_min {
+            WINDOW_WAS_MINIMIZED.store(true, Ordering::Release);
+            // Force (0, 0) client size into winit on minimize so eframe/wgpu never reconfigures
+            // the swapchain to Windows's 160x28 minimized dimensions.
+            return unsafe { call_orig_wndproc(hwnd, msg, wparam, 0) };
+        }
+        let w = (lparam as u32) & 0xFFFF;
+        let h = ((lparam as u32) >> 16) & 0xFFFF;
+        if w > 0 && h > 0 {
+            LAST_DELIVERED_CLIENT_SIZE.store(pack_client_size(w, h), Ordering::Release);
+            WM_SIZE_DELIVERED_GEN.fetch_add(1, Ordering::AcqRel);
+            WINDOW_WAS_MINIMIZED.store(false, Ordering::Release);
+            SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
+            #[cfg(any(feature = "wgpu", test))]
+            reset_surface_backoff();
+        }
+    } else if msg == WM_WINDOWPOSCHANGED {
+        let res = unsafe { call_orig_wndproc(hwnd, msg, wparam, lparam) };
+        if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
+                let w = (client.right - client.left).max(0) as u32;
+                let h = (client.bottom - client.top).max(0) as u32;
+                let last = LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire);
+                if w > 0 && h > 0 && last != 0 && last != pack_client_size(w, h) {
+                    schedule_surface_resync_internal(hwnd, false);
+                }
+            }
+        }
+        return res;
+    } else if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+        #[cfg(any(feature = "wgpu", test))]
+        reset_surface_backoff();
+        if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
+            schedule_surface_resync_internal(hwnd, true);
+        } else {
+            SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+        }
+    } else if msg == WM_POWERBROADCAST {
+        let event = wparam as u32;
+        if matches!(
+            event,
+            PBT_APMRESUMEAUTOMATIC
+                | PBT_APMRESUMESUSPEND
+                | PBT_APMRESUMESTANDBY
+                | PBT_APMRESUMECRITICAL
+        ) {
+            DISPLAY_WAS_OFF.store(false, Ordering::Release);
+            #[cfg(any(feature = "wgpu", test))]
+            reset_surface_backoff();
+            if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
+                schedule_surface_resync_internal(hwnd, true);
+            } else {
+                SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+            }
+        } else if event == PBT_POWERSETTINGCHANGE && lparam != 0 {
+            let pbs = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+            let is_display_guid = guid_eq(&pbs.PowerSetting, &GUID_SESSION_DISPLAY_STATUS)
+                || guid_eq(&pbs.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE)
+                || guid_eq(&pbs.PowerSetting, &GUID_MONITOR_POWER_ON);
+            if is_display_guid && pbs.DataLength >= 1 {
+                let state = pbs.Data[0];
+                if state == 0 {
+                    DISPLAY_WAS_OFF.store(true, Ordering::Release);
+                    SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+                } else if state == 1 && DISPLAY_WAS_OFF.swap(false, Ordering::AcqRel) {
+                    #[cfg(any(feature = "wgpu", test))]
+                    reset_surface_backoff();
+                    if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
+                        schedule_surface_resync_internal(hwnd, true);
+                    } else {
+                        SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+    } else if msg == WM_WTSSESSION_CHANGE {
+        let event = wparam as u32;
+        if matches!(
+            event,
+            WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+        ) {
+            DISPLAY_WAS_OFF.store(false, Ordering::Release);
+            #[cfg(any(feature = "wgpu", test))]
+            reset_surface_backoff();
+            if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
+                schedule_surface_resync_internal(hwnd, true);
+            } else {
+                SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+            }
+        }
+    } else if msg == WM_ACTIVATE {
+        let active_kind = (wparam & 0xFFFF) as u32;
+        let minimized = ((wparam >> 16) & 0xFFFF) != 0;
+        if active_kind != WA_INACTIVE && !minimized && unsafe { IsIconic(hwnd) == 0 } {
+            let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel);
+            let mut client = RECT::default();
+            let size_drift = if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
+                let w = (client.right - client.left).max(0) as u32;
+                let h = (client.bottom - client.top).max(0) as u32;
+                let last = LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire);
+                w > 0 && h > 0 && last != 0 && last != pack_client_size(w, h)
+            } else {
+                false
+            };
+            if need_wake || size_drift {
+                schedule_surface_resync_internal(hwnd, need_wake);
+            }
+        }
+    } else if msg == WM_APP_SYNC_SURFACE {
+        SURFACE_SYNC_POSTED.store(false, Ordering::Release);
+        let refresh_frame = SURFACE_SYNC_REFRESH_FRAME.swap(false, Ordering::AcqRel);
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
+            SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+            return 0;
+        }
+        let gen_before = WM_SIZE_DELIVERED_GEN.load(Ordering::Acquire);
+        if refresh_frame && unsafe { IsZoomed(hwnd) != 0 } {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
+            let w = (client.right - client.left).max(0) as u32;
+            let h = (client.bottom - client.top).max(0) as u32;
+            if w > 0 && h > 0 {
+                let packed = pack_client_size(w, h);
+                let gen_after = WM_SIZE_DELIVERED_GEN.load(Ordering::Acquire);
+                let size_changed = packed != LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire);
+                if gen_after == gen_before || size_changed {
+                    LAST_DELIVERED_CLIENT_SIZE.store(packed, Ordering::Release);
+                    WM_SIZE_DELIVERED_GEN.fetch_add(1, Ordering::AcqRel);
+                    let size_type = if unsafe { IsZoomed(hwnd) != 0 } {
+                        SIZE_MAXIMIZED
+                    } else {
+                        SIZE_RESTORED
+                    };
+                    let lp = (((h.min(0xFFFF)) << 16) | (w.min(0xFFFF))) as isize;
+                    let _ = unsafe { call_orig_wndproc(hwnd, WM_SIZE, size_type as usize, lp) };
+                }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                request_egui_repaint(Duration::ZERO);
+            }
+        }
+        return 0;
+    } else if msg == WM_DESTROY {
+        let power = POWER_NOTIFY_HANDLE.swap(0, Ordering::AcqRel);
+        if power != 0 {
+            unsafe {
+                let _ = UnregisterPowerSettingNotification(power);
+            }
+        }
+        if WTS_SESSION_REGISTERED.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+            }
+        }
+        let _ = SUBCLASSED_HWND.compare_exchange(
+            hwnd as isize,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        LAST_DELIVERED_CLIENT_SIZE.store(0, Ordering::Release);
+        SURFACE_SYNC_POSTED.store(false, Ordering::Release);
+        SURFACE_SYNC_REFRESH_FRAME.store(false, Ordering::Release);
+        SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
+        if let Some(lock) = WAKE_EGUI_CTX.get() {
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    } else if msg == WM_NCHITTEST {
         let mut pt = POINT {
             x: (lparam & 0xFFFF) as i16 as i32,
             y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
@@ -725,14 +1407,7 @@ unsafe extern "system" fn snap_wndproc(
         return 0;
     }
 
-    let orig = ORIG_WNDPROC.load(Ordering::Acquire);
-    if orig != 0 {
-        let proc_fn: windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC =
-            unsafe { std::mem::transmute(orig) };
-        unsafe { CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam) }
-    } else {
-        0
-    }
+    unsafe { call_orig_wndproc(hwnd, msg, wparam, lparam) }
 }
 
 /// 快速枚举本机可用打印机（Windows 下直接调用 `winspool.drv` 的 `EnumPrintersW` + `GetDefaultPrinterW`，
@@ -832,5 +1507,532 @@ pub fn enumerate_printers_fast() -> (Vec<String>, String) {
     #[cfg(not(windows))]
     {
         (Vec::new(), String::new())
+    }
+}
+
+#[cfg(test)]
+mod surface_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn minimized_nccalcsize_rect_detection_matches_only_windows_iconic_sentinel() {
+        assert!(is_minimized_nccalcsize_rect(-32_000, -32_000, -31_840, -31_972));
+        assert!(is_minimized_nccalcsize_rect(-32_000, -32_000, -31_840, -31_969));
+        assert!(!is_minimized_nccalcsize_rect(0, 0, 1920, 1080));
+        assert!(!is_minimized_nccalcsize_rect(-2560, 0, 0, 1440));
+        assert!(!is_minimized_nccalcsize_rect(-3840, -2160, 0, 0));
+        assert!(!is_minimized_nccalcsize_rect(100, 100, 260, 128));
+        assert!(is_suspicious_maximized_client(160, 28));
+        assert!(!is_suspicious_maximized_client(1860, 1080));
+        assert!(!is_suspicious_maximized_client(760, 420));
+    }
+
+    #[test]
+    fn surface_error_recovery_handles_minimized_mismatch_and_backoff() {
+        // Minimized window must never recreate swapchain (prevents Vulkan 0x0 configure crash)
+        // and instead defers resync until wake/restore.
+        let min_outdated = decide_surface_error_recovery(
+            SurfaceErrorKind::Outdated,
+            SurfaceWindowState::MinimizedOrHidden,
+            Some(Duration::ZERO),
+        );
+        assert!(!min_outdated.recreate_immediately);
+        assert!(!min_outdated.post_size_resync);
+        assert!(min_outdated.mark_resync_on_wake);
+        assert_eq!(min_outdated.request_repaint_delay, None);
+
+        // Presentable window with drifted client rect must resync size via WM_APP_SYNC_SURFACE
+        // instead of reconfiguring with stale swapchain dimensions.
+        let drift_outdated = decide_surface_error_recovery(
+            SurfaceErrorKind::Outdated,
+            SurfaceWindowState::PresentableSizeMismatch,
+            Some(Duration::ZERO),
+        );
+        assert!(!drift_outdated.recreate_immediately);
+        assert!(drift_outdated.post_size_resync);
+        assert!(!drift_outdated.mark_resync_on_wake);
+
+        // Presentable window with matched dimensions recovers immediately via RecreateSurface
+        // AND requests a repaint so the dropped frame does not stay frozen.
+        for kind in [SurfaceErrorKind::Outdated, SurfaceErrorKind::Lost] {
+            let matched = decide_surface_error_recovery(
+                kind,
+                SurfaceWindowState::PresentableSizeMatched,
+                Some(Duration::ZERO),
+            );
+            assert!(matched.recreate_immediately);
+            assert!(!matched.post_size_resync);
+            assert_eq!(matched.request_repaint_delay, Some(Duration::ZERO));
+
+            let throttled = decide_surface_error_recovery(
+                kind,
+                SurfaceWindowState::PresentableSizeMatched,
+                None,
+            );
+            assert_eq!(throttled, SurfaceRecoveryPlan::NONE);
+        }
+
+        // Transient Timeout skips current frame and schedules a gentle repaint.
+        let timeout = decide_surface_error_recovery(
+            SurfaceErrorKind::Timeout,
+            SurfaceWindowState::PresentableSizeMatched,
+            Some(Duration::ZERO),
+        );
+        assert!(!timeout.recreate_immediately);
+        assert_eq!(timeout.request_repaint_delay, Some(Duration::from_millis(100)));
+
+        // Unknown window state (e.g. non-Windows or pre-subclass) still recovers via RecreateSurface.
+        let unknown = decide_surface_error_recovery(
+            SurfaceErrorKind::Outdated,
+            SurfaceWindowState::Unknown,
+            Some(Duration::ZERO),
+        );
+        assert!(unknown.recreate_immediately);
+        assert_eq!(unknown.request_repaint_delay, Some(Duration::ZERO));
+
+        // Unrecoverable Other/OutOfMemory never spins.
+        assert_eq!(
+            decide_surface_error_recovery(
+                SurfaceErrorKind::Other,
+                SurfaceWindowState::PresentableSizeMatched,
+                Some(Duration::ZERO),
+            ),
+            SurfaceRecoveryPlan::NONE
+        );
+
+        // Backoff: 2 immediate attempts, then exponential cooldown, then reset after quiet period.
+        let mut backoff = SurfaceRecoveryBackoff::default();
+        let t0 = Instant::now();
+        assert_eq!(backoff.next_delay(t0), Some(Duration::ZERO));
+        assert_eq!(backoff.next_delay(t0), Some(Duration::ZERO));
+        assert_eq!(backoff.next_delay(t0 + Duration::from_millis(50)), None);
+        assert_eq!(
+            backoff.next_delay(t0 + Duration::from_millis(150)),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(backoff.next_delay(t0 + Duration::from_millis(400)), None);
+        assert_eq!(
+            backoff.next_delay(t0 + Duration::from_millis(650)),
+            Some(Duration::from_millis(500))
+        );
+        // After quiet window, streak resets to immediate recovery.
+        assert_eq!(
+            backoff.next_delay(t0 + Duration::from_secs(4)),
+            Some(Duration::ZERO)
+        );
+        backoff.reset();
+        assert_eq!(backoff.next_delay(t0), Some(Duration::ZERO));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn borderless_minimize_guard_collapses_minimized_client_rect_and_restores_cleanly() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic,
+            RegisterClassW, SetWindowLongPtrW, ShowWindow, UnregisterClassW, GWLP_USERDATA,
+            NCCALCSIZE_PARAMS, SIZE_MINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+            WM_NCCALCSIZE, WM_SIZE, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+
+        struct ProbeState {
+            guard_enabled: AtomicBool,
+            min_wm_sizes: Mutex<Vec<(u32, u32)>>,
+        }
+
+        unsafe extern "system" fn probe_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let ptr = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+            } as *const ProbeState;
+            let guarded = !ptr.is_null() && unsafe { (*ptr).guard_enabled.load(Ordering::Acquire) };
+
+            if msg == WM_NCCALCSIZE {
+                if guarded {
+                    if let Some(res) = unsafe { apply_minimized_nccalcsize_guard(hwnd, wparam, lparam) } {
+                        return res;
+                    }
+                }
+                // Mimic winit 0.30 borderless WM_NCCALCSIZE behavior when !MARKER_DECORATIONS:
+                if wparam != 0 && lparam != 0 {
+                    let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+                    params.rgrc[0].top += 1;
+                    params.rgrc[0].bottom += 1;
+                    return 0;
+                }
+            } else if msg == WM_SIZE {
+                let effective_lp = if guarded && (wparam == SIZE_MINIMIZED as usize || unsafe { IsIconic(hwnd) } != 0) {
+                    0
+                } else {
+                    lparam
+                };
+                if !ptr.is_null() && wparam == SIZE_MINIMIZED as usize {
+                    let w = (effective_lp as u32) & 0xFFFF;
+                    let h = ((effective_lp as u32) >> 16) & 0xFFFF;
+                    unsafe { (*ptr).min_wm_sizes.lock().unwrap().push((w, h)) };
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class_name: Vec<u16> = format!(
+            "CellanMinGuardTest_{}\0",
+            std::process::id()
+        )
+        .encode_utf16()
+        .collect();
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(probe_wndproc),
+            hInstance: hinstance,
+            lpszClassName: class_name.as_ptr(),
+            ..unsafe { std::mem::zeroed() }
+        };
+        let atom = unsafe { RegisterClassW(&wc) };
+        assert_ne!(atom, 0, "RegisterClassW failed");
+
+        let state = Box::new(ProbeState {
+            guard_enabled: AtomicBool::new(false),
+            min_wm_sizes: Mutex::new(Vec::new()),
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                800,
+                500,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*state as *const ProbeState as isize) };
+
+        let client_size = |hwnd: HWND| -> (i32, i32) {
+            let mut r = RECT::default();
+            assert_ne!(unsafe { GetClientRect(hwnd, &mut r) }, 0);
+            (r.right - r.left, r.bottom - r.top)
+        };
+
+        // Phase 1: Confirm that without the guard, minimizing a borderless window reproduces
+        // Windows's non-zero minimized client rect (typically 160x28).
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+        assert_ne!(unsafe { IsIconic(hwnd) }, 0);
+        let unguarded_client = client_size(hwnd);
+        assert!(
+            unguarded_client.0 > 0 && unguarded_client.1 > 0,
+            "expected unguarded borderless minimize to leak non-zero client rect (e.g. 160x28), got {unguarded_client:?}"
+        );
+
+        // Phase 2: Restore, enable our production guard, minimize again -> client rect & WM_SIZE must be (0, 0).
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+        state.min_wm_sizes.lock().unwrap().clear();
+        state.guard_enabled.store(true, Ordering::Release);
+
+        unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        assert_ne!(unsafe { IsIconic(hwnd) }, 0);
+        assert_eq!(
+            client_size(hwnd),
+            (0, 0),
+            "guarded borderless minimize must collapse client rect to (0, 0)"
+        );
+        let min_sizes = state.min_wm_sizes.lock().unwrap().clone();
+        assert!(
+            !min_sizes.is_empty() && min_sizes.iter().all(|&(w, h)| w == 0 && h == 0),
+            "guarded WM_SIZE(SIZE_MINIMIZED) must only deliver (0, 0), got {min_sizes:?}"
+        );
+
+        // Phase 3: Restore again -> client rect returns to normal 800x500 cleanly.
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+        assert_eq!(client_size(hwnd), (800, 500));
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), hinstance);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snap_wndproc_resyncs_surface_on_display_wake_unlock_and_silent_drift() {
+        use std::sync::atomic::AtomicUsize;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Power::POWERBROADCAST_SETTING;
+        use windows_sys::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+            RegisterClassW, SendMessageW, SetWindowLongPtrW, ShowWindow, UnregisterClassW,
+            GWLP_USERDATA, GWLP_WNDPROC, MSG, NCCALCSIZE_PARAMS, PBT_POWERSETTINGCHANGE,
+            PM_REMOVE, SIZE_MINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DISPLAYCHANGE,
+            WM_NCCALCSIZE, WM_POWERBROADCAST, WM_SIZE, WM_WTSSESSION_CHANGE, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WTS_SESSION_UNLOCK,
+        };
+
+        struct BaseLog {
+            sizes: Mutex<Vec<(usize, u32, u32)>>,
+        }
+
+        unsafe extern "system" fn base_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_NCCALCSIZE && wparam != 0 && lparam != 0 {
+                let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+                params.rgrc[0].top += 1;
+                params.rgrc[0].bottom += 1;
+                return 0;
+            }
+            if msg == WM_SIZE {
+                let ptr = unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                        hwnd,
+                        GWLP_USERDATA,
+                    )
+                } as *const BaseLog;
+                if !ptr.is_null() {
+                    let w = (lparam as u32) & 0xFFFF;
+                    let h = ((lparam as u32) >> 16) & 0xFFFF;
+                    unsafe { (*ptr).sizes.lock().unwrap().push((wparam, w, h)) };
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let class_name: Vec<u16> = format!("CellanSnapWakeTest_{}_{}\0", std::process::id(), id)
+            .encode_utf16()
+            .collect();
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(base_wndproc),
+            hInstance: hinstance,
+            lpszClassName: class_name.as_ptr(),
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+
+        let log = Box::new(BaseLog {
+            sizes: Mutex::new(Vec::new()),
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                120,
+                120,
+                800,
+                500,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+
+        struct Cleanup {
+            hwnd: HWND,
+            class_name: Vec<u16>,
+            hinstance: windows_sys::Win32::Foundation::HMODULE,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    DestroyWindow(self.hwnd);
+                    UnregisterClassW(self.class_name.as_ptr(), self.hinstance);
+                }
+                ORIG_WNDPROC.store(0, Ordering::Release);
+                SUBCLASSED_HWND.store(0, Ordering::Release);
+                LAST_DELIVERED_CLIENT_SIZE.store(0, Ordering::Release);
+                WINDOW_WAS_MINIMIZED.store(false, Ordering::Release);
+                SURFACE_SYNC_POSTED.store(false, Ordering::Release);
+                SURFACE_SYNC_REFRESH_FRAME.store(false, Ordering::Release);
+                SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
+                DISPLAY_WAS_OFF.store(false, Ordering::Release);
+                #[cfg(any(feature = "wgpu", test))]
+                reset_surface_backoff();
+            }
+        }
+        let _cleanup = Cleanup {
+            hwnd,
+            class_name,
+            hinstance,
+        };
+
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER,
+            };
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*log as *const BaseLog as isize);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, snap_wndproc as *const () as isize);
+            ORIG_WNDPROC.store(prev, Ordering::Release);
+            SUBCLASSED_HWND.store(hwnd as isize, Ordering::Release);
+            LAST_DELIVERED_CLIENT_SIZE.store(pack_client_size(800, 500), Ordering::Release);
+            WINDOW_WAS_MINIMIZED.store(false, Ordering::Release);
+            SURFACE_SYNC_POSTED.store(false, Ordering::Release);
+            SURFACE_SYNC_REFRESH_FRAME.store(false, Ordering::Release);
+            SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
+            DISPLAY_WAS_OFF.store(false, Ordering::Release);
+            #[cfg(any(feature = "wgpu", test))]
+            reset_surface_backoff();
+        }
+
+        let pump = |hwnd: HWND| {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while unsafe { PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) } != 0 {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        };
+
+        // 1. Initial display-ON notification at startup must be ignored (no spurious WM_SIZE).
+        log.sizes.lock().unwrap().clear();
+        let mut pbs = POWERBROADCAST_SETTING {
+            PowerSetting: GUID_SESSION_DISPLAY_STATUS,
+            DataLength: 1,
+            Data: [1],
+        };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_POWERBROADCAST,
+                PBT_POWERSETTINGCHANGE as usize,
+                &pbs as *const POWERBROADCAST_SETTING as isize,
+            );
+        }
+        pump(hwnd);
+        assert!(log.sizes.lock().unwrap().is_empty());
+
+        // 2. Display OFF (0) followed by Display ON (1) triggers WM_APP_SYNC_SURFACE -> WM_SIZE(800, 500).
+        pbs.Data[0] = 0;
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_POWERBROADCAST,
+                PBT_POWERSETTINGCHANGE as usize,
+                &pbs as *const POWERBROADCAST_SETTING as isize,
+            );
+        }
+        pump(hwnd);
+        assert!(log.sizes.lock().unwrap().is_empty());
+
+        pbs.Data[0] = 1;
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_POWERBROADCAST,
+                PBT_POWERSETTINGCHANGE as usize,
+                &pbs as *const POWERBROADCAST_SETTING as isize,
+            );
+        }
+        pump(hwnd);
+        assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+
+        // 3. WM_DISPLAYCHANGE and WTS_SESSION_UNLOCK both trigger fresh WM_SIZE(800, 500).
+        log.sizes.lock().unwrap().clear();
+        unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, 32, (1080 << 16) | 1920) };
+        pump(hwnd);
+        assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+
+        log.sizes.lock().unwrap().clear();
+        unsafe { SendMessageW(hwnd, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize, 0) };
+        pump(hwnd);
+        assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+
+        // 4. Silent DXGI size drift (e.g. stale 160x28 vs live 800x500) is healed by per-frame check.
+        log.sizes.lock().unwrap().clear();
+        LAST_DELIVERED_CLIENT_SIZE.store(pack_client_size(160, 28), Ordering::Release);
+        let ctx = egui::Context::default();
+        sync_window_surface_if_desynced(&ctx);
+        pump(hwnd);
+        assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+        assert_eq!(
+            LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire),
+            pack_client_size(800, 500)
+        );
+
+        // 5. wgpu surface error handling: matched -> RecreateSurface; drifted -> SkipFrame + resync;
+        //    minimized -> SkipFrame + deferred wake resync (and WM_SIZE(SIZE_MINIMIZED) stays 0x0).
+        #[cfg(feature = "wgpu")]
+        {
+            reset_surface_backoff();
+            assert!(matches!(
+                handle_wgpu_surface_error(eframe::wgpu::SurfaceError::Outdated),
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            ));
+
+            log.sizes.lock().unwrap().clear();
+            reset_surface_backoff();
+            LAST_DELIVERED_CLIENT_SIZE.store(pack_client_size(160, 28), Ordering::Release);
+            assert!(matches!(
+                handle_wgpu_surface_error(eframe::wgpu::SurfaceError::Outdated),
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            ));
+            pump(hwnd);
+            assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+        }
+
+        log.sizes.lock().unwrap().clear();
+        unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        assert!(log
+            .sizes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(wp, w, h)| wp == SIZE_MINIMIZED as usize && w == 0 && h == 0));
+
+        #[cfg(feature = "wgpu")]
+        {
+            reset_surface_backoff();
+            assert!(matches!(
+                handle_wgpu_surface_error(eframe::wgpu::SurfaceError::Outdated),
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            ));
+            assert!(SURFACE_RESYNC_ON_WAKE.load(Ordering::Acquire));
+        }
+
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        pump(hwnd);
+        assert_eq!(
+            LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire),
+            pack_client_size(800, 500)
+        );
     }
 }
