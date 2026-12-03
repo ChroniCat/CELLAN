@@ -8,10 +8,12 @@ use crate::pivot_multi::{
     append_calc_item_expr, AxisField, AxisSort, ItemOp, PivotGrid, PivotLayout,
     PivotSpec2, ShowAs, ValueField,
 };
-use crate::sort_filter::FxHashSet;
+use crate::sort_filter::{FxHashMap, FxHashSet, data_pool, parallel_stable_sort, prefix_u64};
+use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
 use crate::style::{Border, BorderSide, CellStyle, StyleTable};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static NEXT_PIVOT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1228,12 +1230,15 @@ struct RichAcc {
     max: Option<f64>,
     product: f64,
     has_product: bool,
+    need_variance: bool,
+    need_minmax: bool,
+    need_product: bool,
     distinct: Option<FxHashSet<String>>,
     samples: Option<Vec<f64>>,
 }
 
 impl RichAcc {
-    fn new(need_distinct: bool, need_median: bool) -> Self {
+    fn for_agg(agg: Agg) -> Self {
         Self {
             error: None,
             count_nonempty: 0,
@@ -1245,8 +1250,11 @@ impl RichAcc {
             max: None,
             product: 1.0,
             has_product: false,
-            distinct: need_distinct.then(Default::default),
-            samples: need_median.then(Vec::new),
+            need_variance: matches!(agg, Agg::StdDev | Agg::StdDevP | Agg::Var | Agg::VarP),
+            need_minmax: matches!(agg, Agg::Min | Agg::Max),
+            need_product: agg == Agg::Product,
+            distinct: (agg == Agg::DistinctCount).then(Default::default),
+            samples: (agg == Agg::Median).then(Vec::new),
         }
     }
 
@@ -1258,17 +1266,23 @@ impl RichAcc {
         self.count_nonempty += 1;
         self.numeric += 1;
         self.sum += n;
-        let delta = n - self.mean;
-        self.mean += delta / self.numeric as f64;
-        let delta2 = n - self.mean;
-        self.m2 += delta * delta2;
-        self.min = Some(self.min.map_or(n, |m| m.min(n)));
-        self.max = Some(self.max.map_or(n, |m| m.max(n)));
-        if self.has_product {
-            self.product *= n;
-        } else {
-            self.product = n;
-            self.has_product = true;
+        if self.need_variance {
+            let delta = n - self.mean;
+            self.mean += delta / self.numeric as f64;
+            let delta2 = n - self.mean;
+            self.m2 += delta * delta2;
+        }
+        if self.need_minmax {
+            self.min = Some(self.min.map_or(n, |m| m.min(n)));
+            self.max = Some(self.max.map_or(n, |m| m.max(n)));
+        }
+        if self.need_product {
+            if self.has_product {
+                self.product *= n;
+            } else {
+                self.product = n;
+                self.has_product = true;
+            }
         }
         if let Some(d) = self.distinct.as_mut() {
             d.insert(crate::model::format_number(n));
@@ -1278,6 +1292,7 @@ impl RichAcc {
         }
     }
 
+    #[inline]
     fn push(&mut self, v: Option<&Value>) {
         let Some(v) = v else { return };
         match v {
@@ -1305,23 +1320,27 @@ impl RichAcc {
         self.count_nonempty += o.count_nonempty;
         self.error = self.error.or(o.error);
         if o.numeric > 0 {
-            let n_a = self.numeric as f64;
-            let n_b = o.numeric as f64;
-            let n = n_a + n_b;
-            let delta = o.mean - self.mean;
-            self.mean = (self.mean * n_a + o.mean * n_b) / n;
-            self.m2 = self.m2 + o.m2 + delta * delta * (n_a * n_b / n);
+            if self.need_variance {
+                let n_a = self.numeric as f64;
+                let n_b = o.numeric as f64;
+                let n = n_a + n_b;
+                let delta = o.mean - self.mean;
+                self.mean = (self.mean * n_a + o.mean * n_b) / n;
+                self.m2 = self.m2 + o.m2 + delta * delta * (n_a * n_b / n);
+            }
             self.numeric += o.numeric;
             self.sum += o.sum;
-            self.min = match (self.min, o.min) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            self.max = match (self.max, o.max) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            if o.has_product {
+            if self.need_minmax {
+                self.min = match (self.min, o.min) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                self.max = match (self.max, o.max) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            if self.need_product && o.has_product {
                 if self.has_product {
                     self.product *= o.product;
                 } else {
@@ -1734,90 +1753,334 @@ pub fn profile_source_fields(
         0
     };
     let sample_end = r2.min(first.saturating_add(3999));
-    let mut out = Vec::with_capacity((c2.saturating_sub(c1) + 1) as usize);
-    for (c, name) in (c1..=c2).zip(source_field_names(sheet, source)) {
-        let mut non_empty = 0usize;
-        let mut num_cnt = 0usize;
-        let mut date_cnt = 0usize;
-        let mut text_cnt = 0usize;
-        let mut uniq: FxHashSet<String> = Default::default();
-        let mut samples: Vec<String> = Vec::new();
-        let mut min_num: Option<f64> = None;
-        let mut max_num: Option<f64> = None;
-        if first <= sample_end {
-            for r in first..=sample_end {
-                let v = sheet.value_ref(r, c);
-                if matches!(v.as_ref(), Value::Empty) {
-                    continue;
+    let n_cols = (c2.saturating_sub(c1) + 1) as usize;
+    let field_names = source_field_names(sheet, source);
+
+    // Precompute date-style lookup table ONCE across all columns & sample rows.
+    let style_is_date: Vec<bool> = (0..styles.len().max(1))
+        .map(|id| {
+            let fmt = &styles.get(id as u16).format;
+            !fmt.is_empty() && crate::style::is_date_format(fmt)
+        })
+        .collect();
+    let any_date_style = style_is_date.contains(&true);
+    let any_row_date = any_date_style
+        && sheet
+            .row_styles
+            .values()
+            .any(|&sid| style_is_date.get(usize::from(sid)).copied().unwrap_or(false));
+
+    #[inline]
+    fn sid_is_date(table: &[bool], sid: u16) -> bool {
+        table.get(usize::from(sid)).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn text_could_be_date(ts: &str) -> bool {
+        match ts.as_bytes().first() {
+            Some(&b) => b.is_ascii_digit() || matches!(b, b'-' | b'/' | b'.') || b >= 128,
+            None => false,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PageDate {
+        AllFalse,
+        AllTrue,
+        PerRow,
+    }
+
+    struct ProfileAcc {
+        non_empty: usize,
+        num_cnt: usize,
+        date_cnt: usize,
+        text_cnt: usize,
+        uniq: FxHashSet<String>,
+        seen_num_bits: FxHashSet<u64>,
+        seen_date_bits: FxHashSet<u64>,
+        seen_ptrs: FxHashMap<usize, bool>,
+        samples: Vec<String>,
+        min_num: Option<f64>,
+        max_num: Option<f64>,
+    }
+    impl ProfileAcc {
+        fn new() -> Self {
+            Self {
+                non_empty: 0,
+                num_cnt: 0,
+                date_cnt: 0,
+                text_cnt: 0,
+                uniq: Default::default(),
+                seen_num_bits: Default::default(),
+                seen_date_bits: Default::default(),
+                seen_ptrs: Default::default(),
+                samples: Vec::new(),
+                min_num: None,
+                max_num: None,
+            }
+        }
+        fn record_num(&mut self, n: f64, fmt_is_date: bool) {
+            self.non_empty += 1;
+            if fmt_is_date && n >= 1.0 && n < 2_958_466.0 {
+                self.date_cnt += 1;
+                if self.uniq.len() < 1000 || self.samples.len() < 4 {
+                    let bits = if n == 0.0 { 0u64 } else { n.to_bits() };
+                    if self.seen_date_bits.insert(bits) {
+                        let d = group_key(&Value::Number(n), &GroupBy::Day);
+                        if self.samples.len() < 4 && !self.samples.contains(&d) {
+                            self.samples.push(d.clone());
+                        }
+                        if self.uniq.len() < 1000 {
+                            self.uniq.insert(d);
+                        }
+                    }
                 }
-                let st_id = sheet.style_of(r, c);
-                let fmt = &styles.get(st_id).format;
-                let fmt_is_date = !fmt.is_empty() && crate::style::is_date_format(fmt);
-                match v.as_ref() {
-                    Value::Number(n) => {
-                        non_empty += 1;
-                        if fmt_is_date && *n >= 1.0 && *n < 2_958_466.0 {
-                            date_cnt += 1;
-                            let d = group_key(v.as_ref(), &GroupBy::Day);
-                            if uniq.len() < 1000 {
-                                uniq.insert(d.clone());
-                            }
-                            if samples.len() < 4 && !samples.contains(&d) {
-                                samples.push(d);
-                            }
-                        } else {
-                            num_cnt += 1;
-                            min_num = Some(min_num.map_or(*n, |m| m.min(*n)));
-                            max_num = Some(max_num.map_or(*n, |m| m.max(*n)));
-                            let s = crate::model::format_number(*n);
-                            if uniq.len() < 1000 {
-                                uniq.insert(s.clone());
-                            }
-                            if samples.len() < 4 && !samples.contains(&s) {
-                                samples.push(s);
-                            }
+            } else {
+                self.num_cnt += 1;
+                self.min_num = Some(self.min_num.map_or(n, |m| m.min(n)));
+                self.max_num = Some(self.max_num.map_or(n, |m| m.max(n)));
+                if self.uniq.len() < 1000 || self.samples.len() < 4 {
+                    let bits = if n == 0.0 { 0u64 } else { n.to_bits() };
+                    if self.seen_num_bits.insert(bits) {
+                        let s = crate::model::format_number(n);
+                        if self.samples.len() < 4 && !self.samples.contains(&s) {
+                            self.samples.push(s.clone());
                         }
-                    }
-                    Value::Text(t) => {
-                        let ts = t.trim();
-                        if ts.is_empty() {
-                            continue;
-                        }
-                        non_empty += 1;
-                        if parse_date_ymd(v.as_ref()).is_some() {
-                            date_cnt += 1;
-                        } else {
-                            text_cnt += 1;
-                        }
-                        if uniq.len() < 1000 {
-                            uniq.insert(ts.to_string());
-                        }
-                        if samples.len() < 4 && !samples.iter().any(|x| x == ts) {
-                            samples.push(ts.to_string());
-                        }
-                    }
-                    other => {
-                        let s = other.display();
-                        if s.is_empty() {
-                            continue;
-                        }
-                        non_empty += 1;
-                        text_cnt += 1;
-                        if uniq.len() < 1000 {
-                            uniq.insert(s.clone());
-                        }
-                        if samples.len() < 4 && !samples.contains(&s) {
-                            samples.push(s);
+                        if self.uniq.len() < 1000 {
+                            self.uniq.insert(s);
                         }
                     }
                 }
             }
         }
-        let kind = if non_empty == 0 {
+        fn record_val(&mut self, v: &Value, fmt_is_date: bool) {
+            match v {
+                Value::Empty => {}
+                Value::Number(n) => self.record_num(*n, fmt_is_date),
+                Value::Text(t) => {
+                    let ts = t.trim();
+                    if ts.is_empty() {
+                        return;
+                    }
+                    self.non_empty += 1;
+                    let shared = Arc::strong_count(t) > 1;
+                    let ptr = Arc::as_ptr(t) as *const () as usize;
+                    if shared
+                        && let Some(&is_dt) = self.seen_ptrs.get(&ptr)
+                    {
+                        if is_dt {
+                            self.date_cnt += 1;
+                        } else {
+                            self.text_cnt += 1;
+                        }
+                        return;
+                    }
+                    let is_dt = text_could_be_date(ts) && parse_date_ymd(v).is_some();
+                    if is_dt {
+                        self.date_cnt += 1;
+                    } else {
+                        self.text_cnt += 1;
+                    }
+                    if shared {
+                        self.seen_ptrs.insert(ptr, is_dt);
+                    }
+                    if self.uniq.len() < 1000 && !self.uniq.contains(ts) {
+                        self.uniq.insert(ts.to_string());
+                    }
+                    if self.samples.len() < 4 && !self.samples.iter().any(|x| x == ts) {
+                        self.samples.push(ts.to_string());
+                    }
+                }
+                other => {
+                    let s = other.display();
+                    if s.is_empty() {
+                        return;
+                    }
+                    self.non_empty += 1;
+                    self.text_cnt += 1;
+                    if self.samples.len() < 4 && !self.samples.contains(&s) {
+                        self.samples.push(s.clone());
+                    }
+                    if self.uniq.len() < 1000 {
+                        self.uniq.insert(s);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n_cols);
+    for (c, name) in (c1..=c2).zip(field_names) {
+        let mut acc = ProfileAcc::new();
+
+        if first <= sample_end {
+            let p_lo = first / PAGE_ROWS;
+            let p_hi = sample_end / PAGE_ROWS;
+            let slabs = sheet.cells().col_page_slices(c, p_lo, p_hi);
+            let col_fb_date = any_date_style
+                && sid_is_date(&style_is_date, sheet.col_styles.get(&c).copied().unwrap_or(0));
+
+            for (page_idx, slab_opt) in slabs.into_iter().enumerate() {
+                let Some(slab) = slab_opt else {
+                    continue;
+                };
+                let pi = p_lo + page_idx as u32;
+                let base = pi * PAGE_ROWS;
+                let lo = first.saturating_sub(base) as usize;
+                let end = ((sample_end - base) as usize + 1).min(slab.len());
+                if lo >= end {
+                    continue;
+                }
+                let hi_idx = end - 1;
+                let page_date = if !any_date_style {
+                    PageDate::AllFalse
+                } else {
+                    match sheet.styles.page_col(pi, c).map(Arc::as_ref) {
+                        Some(StyleColumn::Uniform(sid)) => {
+                            if sid_is_date(&style_is_date, *sid) {
+                                PageDate::AllTrue
+                            } else {
+                                PageDate::AllFalse
+                            }
+                        }
+                        None if !any_row_date => {
+                            if col_fb_date {
+                                PageDate::AllTrue
+                            } else {
+                                PageDate::AllFalse
+                            }
+                        }
+                        _ => PageDate::PerRow,
+                    }
+                };
+                match slab {
+                    ColSlab::Numbers(ns) => {
+                        for w in (lo / 64)..=(hi_idx / 64) {
+                            let mut bits = ns.present[w];
+                            if w == lo / 64 {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                let is_d = match page_date {
+                                    PageDate::AllFalse => false,
+                                    PageDate::AllTrue => true,
+                                    PageDate::PerRow => sid_is_date(
+                                        &style_is_date,
+                                        sheet.style_of(base + r_off as u32, c),
+                                    ),
+                                };
+                                acc.record_num(ns.values[r_off], is_d);
+                            }
+                        }
+                    }
+                    ColSlab::Values(vs) => {
+                        if let Some((codes, dict)) = vs.dict_text() {
+                            let mut counts = [0usize; 129];
+                            for &code in &codes[lo..end] {
+                                counts[code as usize] += 1;
+                            }
+                            for code in 1..dict.len() {
+                                let cnt = counts[code];
+                                if cnt == 0 {
+                                    continue;
+                                }
+                                if let Value::Text(t) = &dict[code] {
+                                    let ts = t.trim();
+                                    if ts.is_empty() {
+                                        continue;
+                                    }
+                                    acc.non_empty += cnt;
+                                    let is_dt =
+                                        text_could_be_date(ts) && parse_date_ymd(&dict[code]).is_some();
+                                    if is_dt {
+                                        acc.date_cnt += cnt;
+                                    } else {
+                                        acc.text_cnt += cnt;
+                                    }
+                                    if acc.uniq.len() < 1000 && !acc.uniq.contains(ts) {
+                                        acc.uniq.insert(ts.to_string());
+                                    }
+                                    if acc.samples.len() < 4 && !acc.samples.iter().any(|x| x == ts) {
+                                        acc.samples.push(ts.to_string());
+                                    }
+                                } else {
+                                    for _ in 0..cnt {
+                                        acc.record_val(&dict[code], false);
+                                    }
+                                }
+                            }
+                        } else {
+                            for w in (lo / 64)..=(hi_idx / 64) {
+                                let mut bits = vs.present[w];
+                                if w == lo / 64 {
+                                    bits &= !0u64 << (lo % 64);
+                                }
+                                if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                                    bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                                }
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let r_off = w * 64 + tz;
+                                    if let Some(v) = vs.get_val(r_off) {
+                                        let is_d = matches!(v, Value::Number(_))
+                                            && match page_date {
+                                                PageDate::AllFalse => false,
+                                                PageDate::AllTrue => true,
+                                                PageDate::PerRow => sid_is_date(
+                                                    &style_is_date,
+                                                    sheet.style_of(base + r_off as u32, c),
+                                                ),
+                                            };
+                                        acc.record_val(v, is_d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ColSlab::Mixed(cs) => {
+                        let pm = cs.row_mask();
+                        for w in (lo / 64)..=(hi_idx / 64) {
+                            let mut bits = pm[w];
+                            if w == lo / 64 {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                if let Some(cell) = cs.get_cell(r_off) {
+                                    let is_d = matches!(cell.value, Value::Number(_))
+                                        && match page_date {
+                                            PageDate::AllFalse => false,
+                                            PageDate::AllTrue => true,
+                                            PageDate::PerRow => sid_is_date(
+                                                &style_is_date,
+                                                sheet.style_of(base + r_off as u32, c),
+                                            ),
+                                        };
+                                    acc.record_val(&cell.value, is_d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let kind = if acc.non_empty == 0 {
             FieldKind::Text
-        } else if date_cnt * 2 >= non_empty {
+        } else if acc.date_cnt * 2 >= acc.non_empty {
             FieldKind::Date
-        } else if num_cnt * 2 >= non_empty && text_cnt * 4 < non_empty {
+        } else if acc.num_cnt * 2 >= acc.non_empty && acc.text_cnt * 4 < acc.non_empty {
             // 像「年份/编号/工号」这类纯数字列若名称明显像 ID 则保留文本感知，否则数值
             let low = name.to_lowercase();
             let looks_id = low.contains("id")
@@ -1838,12 +2101,12 @@ pub fn profile_source_fields(
             col: c,
             name,
             kind,
-            non_empty,
+            non_empty: acc.non_empty,
             total_rows,
-            unique_count: uniq.len(),
-            min_num,
-            max_num,
-            samples,
+            unique_count: acc.uniq.len(),
+            min_num: acc.min_num,
+            max_num: acc.max_num,
+            samples: acc.samples,
         });
     }
     out
@@ -2164,6 +2427,142 @@ pub fn format_date_serial_label(serial: f64) -> Option<String> {
     }
 }
 
+/// 判断源表某列是否主要由带日期数字格式的 Excel 序列号构成（列式页块扫描，兼容整列 `A1:H1048576`）。
+fn is_date_formatted_col_with_ds(
+    sheet: &Sheet,
+    date_styles: &crate::pivot_field_filter::date::DateStyles,
+    source: (u32, u32, u32, u32),
+    col: u32,
+) -> bool {
+    if !date_styles.has_dates() {
+        return false;
+    }
+    let (r1, _, r2, _) = source;
+    let first = r1.saturating_add(1);
+    if first > r2 {
+        return false;
+    }
+    let scan_r2 = sheet
+        .used_bounds()
+        .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
+    if first > scan_r2 {
+        return false;
+    }
+    let any_row_date = sheet
+        .row_styles
+        .values()
+        .any(|&sid| date_styles.contains(sid));
+    let col_fb_date = date_styles.contains(sheet.col_styles.get(&col).copied().unwrap_or(0));
+
+    let mut date_nums = 0usize;
+    let mut other_nums = 0usize;
+
+    let p_lo = first / PAGE_ROWS;
+    let p_hi = scan_r2 / PAGE_ROWS;
+    'pages: for (pi, page) in sheet.cells().iter_pages_in(p_lo, p_hi) {
+        let Some(slab) = page.cols.get(col) else {
+            continue;
+        };
+        if let ColSlab::Values(vs) = slab.as_ref()
+            && vs.dict_text().is_some()
+        {
+            continue;
+        }
+        let base = pi * PAGE_ROWS;
+        let lo = first.saturating_sub(base) as usize;
+        let end = ((scan_r2 - base) as usize + 1).min(slab.len());
+        if lo >= end {
+            continue;
+        }
+        let hi_idx = end - 1;
+        // 0 = all false, 1 = all true, 2 = per row
+        let page_date: u8 = match sheet.styles.page_col(pi, col).map(Arc::as_ref) {
+            Some(StyleColumn::Uniform(sid)) => u8::from(date_styles.contains(*sid)),
+            None if !any_row_date => u8::from(col_fb_date),
+            _ => 2,
+        };
+        let mut inspect_num = |r_off: usize, n: f64| -> bool {
+            let is_d = match page_date {
+                0 => false,
+                1 => true,
+                _ => date_styles.contains(sheet.style_of(base + r_off as u32, col)),
+            };
+            if is_d && (1.0..2_958_466.0).contains(&n) {
+                date_nums += 1;
+            } else {
+                other_nums += 1;
+            }
+            date_nums + other_nums >= 128
+        };
+        match slab.as_ref() {
+            ColSlab::Numbers(ns) => {
+                for w in (lo / 64)..=(hi_idx / 64) {
+                    let mut bits = ns.present[w];
+                    if w == lo / 64 {
+                        bits &= !0u64 << (lo % 64);
+                    }
+                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                    }
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let r_off = w * 64 + tz;
+                        if inspect_num(r_off, ns.values[r_off]) {
+                            break 'pages;
+                        }
+                    }
+                }
+            }
+            ColSlab::Values(vs) => {
+                for w in (lo / 64)..=(hi_idx / 64) {
+                    let mut bits = vs.present[w];
+                    if w == lo / 64 {
+                        bits &= !0u64 << (lo % 64);
+                    }
+                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                    }
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let r_off = w * 64 + tz;
+                        if let Some(Value::Number(n)) = vs.get_val(r_off)
+                            && inspect_num(r_off, *n)
+                        {
+                            break 'pages;
+                        }
+                    }
+                }
+            }
+            ColSlab::Mixed(cs) => {
+                let pm = cs.row_mask();
+                for w in (lo / 64)..=(hi_idx / 64) {
+                    let mut bits = pm[w];
+                    if w == lo / 64 {
+                        bits &= !0u64 << (lo % 64);
+                    }
+                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                    }
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let r_off = w * 64 + tz;
+                        if let Some(cell) = cs.get_cell(r_off)
+                            && let Value::Number(n) = cell.value
+                            && inspect_num(r_off, n)
+                        {
+                            break 'pages;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    date_nums > 0 && date_nums * 2 >= (date_nums + other_nums)
+}
+
 /// 判断源表某列是否主要由带日期数字格式的 Excel 序列号构成（稀疏扫描，兼容整列 `A1:H1048576`）。
 pub fn is_date_formatted_col(
     sheet: &Sheet,
@@ -2171,43 +2570,8 @@ pub fn is_date_formatted_col(
     source: (u32, u32, u32, u32),
     col: u32,
 ) -> bool {
-    let (r1, _, r2, _) = source;
-    let first = r1.saturating_add(1);
-    if first > r2 {
-        return false;
-    }
-    let mut date_nums = 0usize;
-    let mut other_nums = 0usize;
-    let total_rows = (r2 - first + 1) as usize;
-    let mut inspect = |r: u32, v: &Value| -> bool {
-        if let Value::Number(n) = v {
-            let fmt = &styles.get(sheet.style_of(r, col)).format;
-            if !fmt.is_empty()
-                && crate::style::is_calendar_format(fmt)
-                && (1.0..2_958_466.0).contains(n)
-            {
-                date_nums += 1;
-            } else {
-                other_nums += 1;
-            }
-        }
-        date_nums + other_nums >= 128
-    };
-    if total_rows > 4096 && sheet.len() * 4 < total_rows {
-        for (pos, cell) in sheet.iter_rect_views((first, col, r2, col)) {
-            if inspect(pos.row, cell.value().as_ref()) {
-                break;
-            }
-        }
-    } else {
-        for r in first..=r2 {
-            let v = sheet.value_ref(r, col);
-            if inspect(r, v.as_ref()) {
-                break;
-            }
-        }
-    }
-    date_nums > 0 && date_nums * 2 >= (date_nums + other_nums)
+    let ds = crate::pivot_field_filter::date::DateStyles::new(styles);
+    is_date_formatted_col_with_ds(sheet, &ds, source, col)
 }
 
 /// 透视筛选搜索匹配：兼容展示标签、原始键以及 `2025/5/1` 与 `2025-05-01` / `2025/05` 等常见日期写法。
@@ -2258,69 +2622,405 @@ pub fn distinct_field_items_with_styles(
         return Vec::new();
     }
     let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
+    let any_date_style = date_styles.as_ref().is_some_and(|ds| ds.has_dates());
+    let any_row_date = any_date_style
+        && date_styles.as_ref().is_some_and(|ds| {
+            sheet.row_styles.values().any(|&sid| ds.contains(sid))
+        });
     let total_rows = (r2 - first + 1) as usize;
-    // key -> (formatted_label, optional_date_serial_for_chronological_sort)
-    let mut map: HashMap<String, (String, Option<f64>)> = HashMap::new();
-    let mut non_empty_rows = 0usize;
-    let mut has_blank = false;
-
-    let mut visit_cell = |r: u32, v: &Value| {
-        if matches!(v, Value::Empty) {
-            has_blank = true;
-            return;
-        }
-        non_empty_rows += 1;
-        let k = cached_source_key(sheet, date_styles.as_ref(), r, col, group);
-        let date_info = crate::pivot::member_date(&k)
-            .and_then(|n| Some((format_date_serial_label(n)?, n)));
-        match map.get_mut(&k) {
-            Some(entry) => {
-                if entry.1.is_none()
-                    && let Some((formatted, serial)) = date_info
-                {
-                    entry.0 = formatted;
-                    entry.1 = Some(serial);
-                }
-            }
-            None => {
+    let is_plain_group = *group == GroupBy::None;
+    struct DistinctCollector<'a> {
+        group: &'a GroupBy,
+        is_plain: bool,
+        direct: Vec<(Option<f64>, DistinctFieldItem)>,
+        map: FxHashMap<String, (String, Option<f64>)>,
+        seen_ptrs: FxHashSet<usize>,
+        seen_text: FxHashSet<&'a str>,
+        seen_num_bits: FxHashSet<u64>,
+        seen_date_bits: FxHashSet<u64>,
+        seen_bool: [bool; 2],
+        seen_errs: Vec<crate::formula::ErrKind>,
+        has_blank: bool,
+    }
+    impl<'a> DistinctCollector<'a> {
+        fn insert_key(&mut self, k: String) {
+            let date_info = crate::pivot::member_date(&k)
+                .and_then(|n| Some((format_date_serial_label(n)?, n)));
+            if self.is_plain {
                 let (label, serial) = match date_info {
                     Some((formatted, s)) => (formatted, Some(s)),
                     None => (member_caption(&k).into_owned(), None),
                 };
-                map.insert(k, (label, serial));
+                self.direct.push((serial, DistinctFieldItem { key: k, label }));
+                return;
+            }
+            match self.map.get_mut(&k) {
+                Some(entry) => {
+                    if entry.1.is_none()
+                        && let Some((formatted, serial)) = date_info
+                    {
+                        entry.0 = formatted;
+                        entry.1 = Some(serial);
+                    }
+                }
+                None => {
+                    let (label, serial) = match date_info {
+                        Some((formatted, s)) => (formatted, Some(s)),
+                        None => (member_caption(&k).into_owned(), None),
+                    };
+                    self.map.insert(k, (label, serial));
+                }
             }
         }
-    };
-
-    if total_rows > 4096 && sheet.len() * 4 < total_rows {
-        for (pos, cell) in sheet.iter_rect_views((first, col, r2, col)) {
-            visit_cell(pos.row, cell.value().as_ref());
+        fn visit_num(&mut self, n: f64, is_date_style: bool) {
+            let bits = if n == 0.0 {
+                0u64
+            } else if n.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                n.to_bits()
+            };
+            let is_date = is_date_style && crate::formula::serial_to_date_pub(n).is_some();
+            if is_date {
+                if !self.seen_date_bits.insert(bits) {
+                    return;
+                }
+            } else if !self.seen_num_bits.insert(bits) {
+                return;
+            }
+            let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, is_date);
+            self.insert_key(k);
         }
-        if non_empty_rows < total_rows {
-            has_blank = true;
-        }
-    } else {
-        for r in first..=r2 {
-            let v = sheet.value_ref(r, col);
-            visit_cell(r, v.as_ref());
+        fn visit_val(&mut self, v: &'a Value, is_date_style: bool) {
+            match v {
+                Value::Empty => {
+                    self.has_blank = true;
+                }
+                Value::Number(n) => self.visit_num(*n, is_date_style),
+                Value::Text(s) => {
+                    if Arc::strong_count(s) > 1 {
+                        let ptr = Arc::as_ptr(s) as *const () as usize;
+                        if !self.seen_ptrs.insert(ptr) {
+                            return;
+                        }
+                    }
+                    if !self.seen_text.insert(s.as_ref()) {
+                        return;
+                    }
+                    if self.is_plain {
+                        let key = crate::pivot::typed_member_key(v, self.group, false);
+                        let label = if s.is_empty() {
+                            "(空白)".to_owned()
+                        } else {
+                            s.to_string()
+                        };
+                        self.direct.push((None, DistinctFieldItem { key, label }));
+                    } else {
+                        let k = crate::pivot::typed_member_key(v, self.group, false);
+                        self.insert_key(k);
+                    }
+                }
+                Value::Bool(b) => {
+                    let idx = usize::from(*b);
+                    if self.seen_bool[idx] {
+                        return;
+                    }
+                    self.seen_bool[idx] = true;
+                    let k = crate::pivot::typed_member_key(v, self.group, false);
+                    self.insert_key(k);
+                }
+                Value::Error(e) => {
+                    if self.seen_errs.contains(e) {
+                        return;
+                    }
+                    self.seen_errs.push(*e);
+                    let k = crate::pivot::typed_member_key(v, self.group, false);
+                    self.insert_key(k);
+                }
+            }
         }
     }
 
-    let mut items: Vec<(Option<f64>, Vec<u8>, DistinctFieldItem)> = map
-        .into_iter()
-        .map(|(key, (label, serial))| {
-            let sk = crate::collate::sort_key(&label);
-            (serial, sk, DistinctFieldItem { key, label })
+    let p_lo = first / PAGE_ROWS;
+    let p_hi = r2 / PAGE_ROWS;
+    let mut est_high_card = 0usize;
+    if is_plain_group
+        && let Some((_, first_page)) = sheet.cells().iter_pages_in(p_lo, p_hi).next()
+        && let Some(slab) = first_page.cols.get(col)
+        && let ColSlab::Values(vs) = slab.as_ref()
+        && !vs.is_dict_text()
+        && vs.occupied_count() > 128
+    {
+        est_high_card = total_rows.min(131_072);
+    }
+
+    let mut col_acc = DistinctCollector {
+        group,
+        is_plain: is_plain_group,
+        direct: Vec::with_capacity(est_high_card),
+        map: Default::default(),
+        seen_ptrs: Default::default(),
+        seen_text: FxHashSet::with_capacity_and_hasher(est_high_card, Default::default()),
+        seen_num_bits: Default::default(),
+        seen_date_bits: Default::default(),
+        seen_bool: [false; 2],
+        seen_errs: Vec::new(),
+        has_blank: false,
+    };
+    let mut non_empty_rows = 0usize;
+
+    #[derive(Clone, Copy)]
+    enum PageDate {
+        AllFalse,
+        AllTrue,
+        PerRow,
+    }
+
+    let col_fb_date = any_date_style
+        && date_styles.as_ref().is_some_and(|ds| {
+            ds.contains(sheet.col_styles.get(&col).copied().unwrap_or(0))
+        });
+
+    for (pi, page) in sheet.cells().iter_pages_in(p_lo, p_hi) {
+        if !page.has_col(col) {
+            continue;
+        }
+        let Some(slab) = page.cols.get(col) else {
+            continue;
+        };
+        let base = pi * PAGE_ROWS;
+        let lo = first.saturating_sub(base) as usize;
+        let end = ((r2 - base) as usize + 1).min(slab.len());
+        if lo >= end {
+            continue;
+        }
+        let hi_idx = end - 1;
+        let page_date = if !any_date_style {
+            PageDate::AllFalse
+        } else {
+            let ds = date_styles.as_ref().unwrap();
+            match sheet.styles.page_col(pi, col).map(Arc::as_ref) {
+                Some(StyleColumn::Uniform(sid)) => {
+                    if ds.contains(*sid) {
+                        PageDate::AllTrue
+                    } else {
+                        PageDate::AllFalse
+                    }
+                }
+                None if !any_row_date => {
+                    if col_fb_date {
+                        PageDate::AllTrue
+                    } else {
+                        PageDate::AllFalse
+                    }
+                }
+                _ => PageDate::PerRow,
+            }
+        };
+        match slab.as_ref() {
+            ColSlab::Numbers(ns) => {
+                for w in (lo / 64)..=(hi_idx / 64) {
+                    let mut bits = ns.present[w];
+                    if w == lo / 64 {
+                        bits &= !0u64 << (lo % 64);
+                    }
+                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                    }
+                    non_empty_rows += bits.count_ones() as usize;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let r_off = w * 64 + tz;
+                        let is_d = match page_date {
+                            PageDate::AllFalse => false,
+                            PageDate::AllTrue => true,
+                            PageDate::PerRow => date_styles
+                                .as_ref()
+                                .is_some_and(|ds| ds.contains(sheet.style_of(base + r_off as u32, col))),
+                        };
+                        col_acc.visit_num(ns.values[r_off], is_d);
+                    }
+                }
+            }
+            ColSlab::Values(vs) => {
+                if let Some((codes, dict)) = vs.dict_text() {
+                    non_empty_rows += crate::store::NumberSlab::present_count_in(
+                        &vs.present,
+                        lo,
+                        end - lo,
+                    );
+                    let mut seen_codes = [false; 129];
+                    for &code in &codes[lo..end] {
+                        seen_codes[code as usize] = true;
+                    }
+                    for (code, seen) in seen_codes.iter().enumerate().take(dict.len()).skip(1) {
+                        if *seen {
+                            col_acc.visit_val(&dict[code], false);
+                        }
+                    }
+                } else {
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = vs.present[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r_off = w * 64 + tz;
+                            if let Some(v) = vs.get_val(r_off) {
+                                if !matches!(v, Value::Empty) {
+                                    non_empty_rows += 1;
+                                }
+                                let is_d = matches!(v, Value::Number(_))
+                                    && match page_date {
+                                        PageDate::AllFalse => false,
+                                        PageDate::AllTrue => true,
+                                        PageDate::PerRow => date_styles.as_ref().is_some_and(|ds| {
+                                            ds.contains(sheet.style_of(base + r_off as u32, col))
+                                        }),
+                                    };
+                                col_acc.visit_val(v, is_d);
+                            }
+                        }
+                    }
+                }
+            }
+            ColSlab::Mixed(cs) => {
+                let pm = cs.row_mask();
+                for w in (lo / 64)..=(hi_idx / 64) {
+                    let mut bits = pm[w];
+                    if w == lo / 64 {
+                        bits &= !0u64 << (lo % 64);
+                    }
+                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                    }
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let r_off = w * 64 + tz;
+                        if let Some(cell) = cs.get_cell(r_off) {
+                            if !matches!(cell.value, Value::Empty) {
+                                non_empty_rows += 1;
+                            }
+                            let is_d = matches!(cell.value, Value::Number(_))
+                                && match page_date {
+                                    PageDate::AllFalse => false,
+                                    PageDate::AllTrue => true,
+                                    PageDate::PerRow => date_styles.as_ref().is_some_and(|ds| {
+                                        ds.contains(sheet.style_of(base + r_off as u32, col))
+                                    }),
+                                };
+                            col_acc.visit_val(&cell.value, is_d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let has_blank = col_acc.has_blank || non_empty_rows < total_rows;
+
+    let items: Vec<(Option<f64>, DistinctFieldItem)> = if is_plain_group {
+        col_acc.direct
+    } else {
+        col_acc
+            .map
+            .into_iter()
+            .map(|(key, (label, serial))| (serial, DistinctFieldItem { key, label }))
+            .collect()
+    };
+    let n_items = items.len();
+
+    // Only compute zh-CN sort keys for non-numeric/non-date items, batched into one flat arena
+    // using the pure-ASCII fast path + parallel data pool.
+    let mut text_labels: Vec<&str> = Vec::with_capacity(n_items);
+    let mut item_meta: Vec<(u8, Option<f64>, u32)> = Vec::with_capacity(n_items);
+    for (serial, it) in &items {
+        let cls = member_class(&it.key);
+        let num = member_number(&it.key);
+        let sk_slot = if serial.is_none() && num.is_none() {
+            let slot = text_labels.len() as u32;
+            text_labels.push(it.label.as_str());
+            slot
+        } else {
+            u32::MAX
+        };
+        item_meta.push((cls, num, sk_slot));
+    }
+
+    let (key_arena, key_spans) = crate::collate::build_sort_key_arena_from_strs(&text_labels);
+    let ka = key_arena.as_slice();
+    let ks = key_spans.as_slice();
+
+    // Compact Copy entry: `(prefix_or_bits, item_idx)` for fast parallel sorting.
+    let mut order: Vec<(u64, u32)> = (0..n_items)
+        .map(|i| {
+            let sk_slot = item_meta[i].2;
+            let pref = if sk_slot != u32::MAX {
+                let (off, len) = ks[sk_slot as usize];
+                prefix_u64(&ka[off as usize..(off + len) as usize])
+            } else {
+                0
+            };
+            (pref, i as u32)
         })
         .collect();
-    // 日期项优先按时间先后排序，文本项按拼音排序
-    items.sort_by(|a, b| match (a.0, b.0) {
-        (Some(sa), Some(sb)) => sa
-            .total_cmp(&sb)
-            .then_with(|| a.2.key.cmp(&b.2.key)),
-        _ => compare_members(&a.2.key, &b.2.key, &a.1, &b.1),
+
+    let items_ref = items.as_slice();
+    let meta_ref = item_meta.as_slice();
+    parallel_stable_sort(&mut order, &|a, b| {
+        let ia = a.1 as usize;
+        let ib = b.1 as usize;
+        match (items_ref[ia].0, items_ref[ib].0) {
+            (Some(sa), Some(sb)) => sa
+                .total_cmp(&sb)
+                .then_with(|| items_ref[ia].1.key.cmp(&items_ref[ib].1.key)),
+            _ => {
+                let (ca, na, ska) = meta_ref[ia];
+                let (cb, nb, skb) = meta_ref[ib];
+                ca.cmp(&cb).then_with(|| match (na, nb) {
+                    (Some(x), Some(y)) => x.total_cmp(&y),
+                    _ => {
+                        let cmp_sk = if ska != u32::MAX && skb != u32::MAX {
+                            a.0.cmp(&b.0).then_with(|| {
+                                let (oa, la) = ks[ska as usize];
+                                let (ob, lb) = ks[skb as usize];
+                                ka[oa as usize..(oa + la) as usize]
+                                    .cmp(&ka[ob as usize..(ob + lb) as usize])
+                            })
+                        } else {
+                            let sa_bytes: &[u8] = if ska != u32::MAX {
+                                let (oa, la) = ks[ska as usize];
+                                &ka[oa as usize..(oa + la) as usize]
+                            } else {
+                                &[]
+                            };
+                            let sb_bytes: &[u8] = if skb != u32::MAX {
+                                let (ob, lb) = ks[skb as usize];
+                                &ka[ob as usize..(ob + lb) as usize]
+                            } else {
+                                &[]
+                            };
+                            sa_bytes.cmp(sb_bytes)
+                        };
+                        cmp_sk.then_with(|| items_ref[ia].1.key.cmp(&items_ref[ib].1.key))
+                    }
+                })
+            }
+        }
     });
-    let mut out: Vec<DistinctFieldItem> = items.into_iter().map(|(_, _, it)| it).collect();
+
+    let mut slots: Vec<Option<DistinctFieldItem>> =
+        items.into_iter().map(|(_, it)| Some(it)).collect();
+    let mut out: Vec<DistinctFieldItem> = Vec::with_capacity(n_items + usize::from(has_blank));
+    for (_, i) in order {
+        out.push(slots[i as usize].take().unwrap());
+    }
     if has_blank && (*group == GroupBy::None || !out.iter().any(|it| it.key == "(空白)")) {
         out.push(DistinctFieldItem {
             key: member_key(&Value::Empty, group),
@@ -2370,6 +3070,372 @@ pub fn compute_table_with_styles(
     compute_table_inner(source_sheet, Some(styles), model, None)
 }
 
+#[derive(Clone, Copy)]
+enum PageDateMode {
+    AllFalse,
+    AllTrue,
+    PerRow,
+}
+
+#[inline]
+fn resolve_page_date_mode(
+    sheet: &Sheet,
+    ds: Option<&crate::pivot_field_filter::date::DateStyles>,
+    any_row_date: bool,
+    pi: u32,
+    col: u32,
+    col_fb_date: bool,
+) -> PageDateMode {
+    let Some(ds) = ds else {
+        return PageDateMode::AllFalse;
+    };
+    if !ds.has_dates() {
+        return PageDateMode::AllFalse;
+    }
+    match sheet.styles.page_col(pi, col).map(Arc::as_ref) {
+        Some(StyleColumn::Uniform(sid)) => {
+            if ds.contains(*sid) {
+                PageDateMode::AllTrue
+            } else {
+                PageDateMode::AllFalse
+            }
+        }
+        None if !any_row_date => {
+            if col_fb_date {
+                PageDateMode::AllTrue
+            } else {
+                PageDateMode::AllFalse
+            }
+        }
+        _ => PageDateMode::PerRow,
+    }
+}
+
+#[inline]
+fn fmt_pivot_key(is_date_col: bool, group: &GroupBy, raw: &str) -> String {
+    if *group == GroupBy::None
+        && let Some(serial) = crate::pivot::member_date(raw).or_else(|| {
+            (is_date_col && crate::pivot::legacy_ambiguous(raw))
+                .then(|| member_number(raw).or_else(|| raw.parse().ok()))
+                .flatten()
+        })
+        && let Some(date_str) = format_date_serial_label(serial)
+    {
+        return date_str;
+    }
+    member_caption(raw).into_owned()
+}
+
+struct PageFilterEval<'a> {
+    col: u32,
+    allowed: &'a FxHashSet<&'a str>,
+    empty_res: Option<bool>,
+    bool_res: [Option<bool>; 2],
+    err_res: Vec<(crate::formula::ErrKind, bool)>,
+    ptr_map: FxHashMap<usize, bool>,
+    str_map: FxHashMap<&'a str, bool>,
+    num_map: FxHashMap<u64, bool>,
+    date_map: FxHashMap<u64, bool>,
+}
+
+impl<'a> PageFilterEval<'a> {
+    fn new(col: u32, allowed: &'a FxHashSet<&'a str>) -> Self {
+        Self {
+            col,
+            allowed,
+            empty_res: None,
+            bool_res: [None; 2],
+            err_res: Vec::new(),
+            ptr_map: Default::default(),
+            str_map: Default::default(),
+            num_map: Default::default(),
+            date_map: Default::default(),
+        }
+    }
+
+    #[inline]
+    fn eval_empty(&mut self) -> bool {
+        if let Some(res) = self.empty_res {
+            return res;
+        }
+        let k = crate::pivot::typed_member_key(&Value::Empty, &GroupBy::None, false);
+        let res = member_is_selected(&k, self.allowed);
+        self.empty_res = Some(res);
+        res
+    }
+
+    #[inline]
+    fn eval_num(&mut self, n: f64, is_date_style: bool) -> bool {
+        let bits = n.to_bits();
+        if is_date_style {
+            if let Some(&res) = self.date_map.get(&bits) {
+                return res;
+            }
+            let is_date = crate::formula::serial_to_date_pub(n).is_some();
+            let k = crate::pivot::typed_member_key(&Value::Number(n), &GroupBy::None, is_date);
+            let res = member_is_selected(&k, self.allowed);
+            self.date_map.insert(bits, res);
+            res
+        } else {
+            if let Some(&res) = self.num_map.get(&bits) {
+                return res;
+            }
+            let k = crate::pivot::typed_member_key(&Value::Number(n), &GroupBy::None, false);
+            let res = member_is_selected(&k, self.allowed);
+            self.num_map.insert(bits, res);
+            res
+        }
+    }
+
+    #[inline]
+    fn eval_val(&mut self, v: &'a Value, is_date_style: bool) -> bool {
+        match v {
+            Value::Empty => self.eval_empty(),
+            Value::Number(n) => self.eval_num(*n, is_date_style),
+            Value::Text(s) => {
+                if Arc::strong_count(s) > 1 {
+                    let ptr = Arc::as_ptr(s) as *const () as usize;
+                    if let Some(&res) = self.ptr_map.get(&ptr) {
+                        return res;
+                    }
+                    let res = match self.str_map.get(s.as_ref()) {
+                        Some(&r) => r,
+                        None => {
+                            let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                            let r = member_is_selected(&k, self.allowed);
+                            self.str_map.insert(s.as_ref(), r);
+                            r
+                        }
+                    };
+                    self.ptr_map.insert(ptr, res);
+                    return res;
+                }
+                if let Some(&res) = self.str_map.get(s.as_ref()) {
+                    return res;
+                }
+                let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                let res = member_is_selected(&k, self.allowed);
+                self.str_map.insert(s.as_ref(), res);
+                res
+            }
+            Value::Bool(b) => {
+                let idx = usize::from(*b);
+                if let Some(res) = self.bool_res[idx] {
+                    return res;
+                }
+                let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                let res = member_is_selected(&k, self.allowed);
+                self.bool_res[idx] = Some(res);
+                res
+            }
+            Value::Error(e) => {
+                if let Some(&(_, res)) = self.err_res.iter().find(|(ek, _)| ek == e) {
+                    return res;
+                }
+                let k = crate::pivot::typed_member_key(v, &GroupBy::None, false);
+                let res = member_is_selected(&k, self.allowed);
+                self.err_res.push((*e, res));
+                res
+            }
+        }
+    }
+}
+
+struct AxisFieldEncoder<'a> {
+    col: u32,
+    group: &'a GroupBy,
+    hidden: &'a FxHashSet<&'a str>,
+    label_filter: Option<&'a crate::pivot_field_filter::PivotPredicate>,
+    fmt_is_date_col: bool,
+    keys: Vec<String>,
+    key_to_id: FxHashMap<String, u32>,
+    empty_id: u32,
+    bool_ids: [u32; 2],
+    err_ids: Vec<(crate::formula::ErrKind, u32)>,
+    ptr_map: FxHashMap<usize, u32>,
+    str_map: FxHashMap<&'a str, u32>,
+    num_map: FxHashMap<u64, u32>,
+    date_map: FxHashMap<u64, u32>,
+}
+
+impl<'a> AxisFieldEncoder<'a> {
+    const REJECTED: u32 = u32::MAX;
+    const UNSEEN: u32 = u32::MAX - 1;
+
+    fn new(
+        col: u32,
+        group: &'a GroupBy,
+        hidden: &'a FxHashSet<&'a str>,
+        label_filter: Option<&'a crate::pivot_field_filter::PivotPredicate>,
+        fmt_is_date_col: bool,
+    ) -> Self {
+        Self {
+            col,
+            group,
+            hidden,
+            label_filter,
+            fmt_is_date_col,
+            keys: Vec::new(),
+            key_to_id: Default::default(),
+            empty_id: Self::UNSEEN,
+            bool_ids: [Self::UNSEEN; 2],
+            err_ids: Vec::new(),
+            ptr_map: Default::default(),
+            str_map: Default::default(),
+            num_map: Default::default(),
+            date_map: Default::default(),
+        }
+    }
+
+    fn intern_key(&mut self, k: String) -> u32 {
+        if let Some(&id) = self.key_to_id.get(&k) {
+            return id;
+        }
+        if !self.hidden.is_empty() && member_is_selected(&k, self.hidden) {
+            return Self::REJECTED;
+        }
+        if let Some(lf) = self.label_filter {
+            let cap = fmt_pivot_key(self.fmt_is_date_col, self.group, &k);
+            if !lf.matches_caption(&cap) {
+                return Self::REJECTED;
+            }
+        }
+        let id = self.keys.len() as u32;
+        self.keys.push(k.clone());
+        self.key_to_id.insert(k, id);
+        id
+    }
+
+    #[inline]
+    fn encode_empty(&mut self) -> u32 {
+        if self.empty_id != Self::UNSEEN {
+            return self.empty_id;
+        }
+        let k = crate::pivot::typed_member_key(&Value::Empty, self.group, false);
+        let id = self.intern_key(k);
+        self.empty_id = id;
+        id
+    }
+
+    #[inline]
+    fn encode_num(&mut self, n: f64, is_date_style: bool) -> u32 {
+        let bits = n.to_bits();
+        if is_date_style {
+            if let Some(&id) = self.date_map.get(&bits) {
+                return id;
+            }
+            let is_date = crate::formula::serial_to_date_pub(n).is_some();
+            let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, is_date);
+            let id = self.intern_key(k);
+            self.date_map.insert(bits, id);
+            id
+        } else {
+            if let Some(&id) = self.num_map.get(&bits) {
+                return id;
+            }
+            let k = crate::pivot::typed_member_key(&Value::Number(n), self.group, false);
+            let id = self.intern_key(k);
+            self.num_map.insert(bits, id);
+            id
+        }
+    }
+
+    #[inline]
+    fn encode_val(&mut self, v: &'a Value, is_date_style: bool) -> u32 {
+        match v {
+            Value::Empty => self.encode_empty(),
+            Value::Number(n) => self.encode_num(*n, is_date_style),
+            Value::Text(s) => {
+                if Arc::strong_count(s) > 1 {
+                    let ptr = Arc::as_ptr(s) as *const () as usize;
+                    if let Some(&id) = self.ptr_map.get(&ptr) {
+                        return id;
+                    }
+                    let id = match self.str_map.get(s.as_ref()) {
+                        Some(&id) => id,
+                        None => {
+                            let k = crate::pivot::typed_member_key(v, self.group, false);
+                            let id = self.intern_key(k);
+                            self.str_map.insert(s.as_ref(), id);
+                            id
+                        }
+                    };
+                    self.ptr_map.insert(ptr, id);
+                    return id;
+                }
+                if let Some(&id) = self.str_map.get(s.as_ref()) {
+                    return id;
+                }
+                let k = crate::pivot::typed_member_key(v, self.group, false);
+                let id = self.intern_key(k);
+                self.str_map.insert(s.as_ref(), id);
+                id
+            }
+            Value::Bool(b) => {
+                let idx = usize::from(*b);
+                if self.bool_ids[idx] != Self::UNSEEN {
+                    return self.bool_ids[idx];
+                }
+                let k = crate::pivot::typed_member_key(v, self.group, false);
+                let id = self.intern_key(k);
+                self.bool_ids[idx] = id;
+                id
+            }
+            Value::Error(e) => {
+                if let Some(&(_, id)) = self.err_ids.iter().find(|(ek, _)| ek == e) {
+                    return id;
+                }
+                let k = crate::pivot::typed_member_key(v, self.group, false);
+                let id = self.intern_key(k);
+                self.err_ids.push((*e, id));
+                id
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AxisPathId {
+    Inline([u32; 4], u8),
+    Heap(Box<[u32]>),
+}
+
+impl AxisPathId {
+    #[inline]
+    fn from_slice(ids: &[u32]) -> Self {
+        if ids.len() <= 4 {
+            let mut arr = [0u32; 4];
+            arr[..ids.len()].copy_from_slice(ids);
+            Self::Inline(arr, ids.len() as u8)
+        } else {
+            Self::Heap(ids.into())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(arr, len) => &arr[..*len as usize],
+            Self::Heap(b) => b.as_ref(),
+        }
+    }
+}
+
+type PivotCellBucket = (Vec<RichAcc>, Vec<f64>, usize);
+
+struct PivotChunkAgg {
+    row_keys: Vec<Vec<String>>,
+    col_keys: Vec<Vec<String>>,
+    row_paths: Vec<(AxisPathId, usize)>,
+    row_first_single: Vec<usize>,
+    row_first_empty: usize,
+    col_paths: Vec<(AxisPathId, usize)>,
+    col_first_single: Vec<usize>,
+    col_first_empty: usize,
+    buckets: FxHashMap<u64, PivotCellBucket>,
+    matched_row_count: usize,
+}
+
 pub(crate) fn compute_table_inner(
     source_sheet: &Sheet,
     styles: Option<&StyleTable>,
@@ -2384,11 +3450,17 @@ pub(crate) fn compute_table_inner(
     let hdr = |col: u32| col.checked_sub(c1)
         .and_then(|i| src_headers.get(i as usize)).cloned().unwrap_or_else(|| col_label(col));
 
+    let live_date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
+
     // 预检引用到的筛选/行/列字段哪些列为日期格式列，避免把序列号原样展示给用户
     let mut date_cols: FxHashSet<u32> = FxHashSet::default();
-    if let Some(st) = styles {
+    if let Some(ds) = &live_date_styles
+        && ds.has_dates()
+    {
         let mut check_col = |col: u32| {
-            if !date_cols.contains(&col) && is_date_formatted_col(source_sheet, st, spec.source, col) {
+            if !date_cols.contains(&col)
+                && is_date_formatted_col_with_ds(source_sheet, ds, spec.source, col)
+            {
                 date_cols.insert(col);
             }
         };
@@ -2407,16 +3479,7 @@ pub(crate) fn compute_table_inner(
         }
     }
     let fmt_key = |col: u32, group: &GroupBy, raw: &str| -> String {
-        if *group == GroupBy::None
-            && let Some(serial) = crate::pivot::member_date(raw).or_else(|| {
-                (date_cols.contains(&col) && crate::pivot::legacy_ambiguous(raw))
-                    .then(|| member_number(raw).or_else(|| raw.parse().ok())).flatten()
-            })
-            && let Some(date_str) = format_date_serial_label(serial)
-        {
-            return date_str;
-        }
-        member_caption(raw).into_owned()
+        fmt_pivot_key(date_cols.contains(&col), group, raw)
     };
     let fmt_row_key = |depth: usize, raw: &str| -> String {
         spec.rows
@@ -2454,17 +3517,6 @@ pub(crate) fn compute_table_inner(
     // 所有实际要输出的「值槽」：常规 ValueField + 计算字段
     let base_val_count = spec.values.len();
     let total_val_count = base_val_count + parsed_calc_fields.len();
-
-    let need_distinct: Vec<bool> = spec
-        .values
-        .iter()
-        .map(|v| v.agg == Agg::DistinctCount)
-        .collect();
-    let need_median: Vec<bool> = spec
-        .values
-        .iter()
-        .map(|v| v.agg == Agg::Median)
-        .collect();
     let has_calc_fields = !parsed_calc_fields.is_empty();
 
     // 页筛选标题区（所有配置了 FilterField 的都显示，即使 keep 为空也显示 "(全部)" 以便点击下拉筛选！）
@@ -2510,8 +3562,7 @@ pub(crate) fn compute_table_inner(
             Some((axis.col, predicate))
         })
         .collect();
-    let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new)
-        .or_else(|| model.last_meta.date_styles.clone());
+    let date_styles = live_date_styles.or_else(|| model.last_meta.date_styles.clone());
     let row_hidden: Vec<FxHashSet<&str>> = spec
         .rows
         .iter()
@@ -2536,10 +3587,12 @@ pub(crate) fn compute_table_inner(
         .collect();
 
     // 聚合容器：row_path -> col_path -> (Vec<RichAcc>, Option<Vec<f64>> source-col sums)
-    type CellBucket = (Vec<RichAcc>, Vec<f64>, usize);
+    type CellBucket = PivotCellBucket;
     let make_bucket = || -> CellBucket {
-        let accs = (0..base_val_count)
-            .map(|vi| RichAcc::new(need_distinct[vi], need_median[vi]))
+        let accs = spec
+            .values
+            .iter()
+            .map(|vf| RichAcc::for_agg(vf.agg))
             .collect();
         let sums = if has_calc_fields {
             vec![0.0f64; n_src_cols]
@@ -2561,99 +3614,6 @@ pub(crate) fn compute_table_inner(
     };
     let mut matched_row_count = 0usize;
 
-    if first_row <= r2 {
-        // The selection can span whole rows and columns. For a sparse source, scanning the
-        // actual cells once avoids a rectangular walk to discover that most rows are empty.
-        let area = source_row_count as u64 * u64::from(c2.saturating_sub(c1).saturating_add(1));
-        let sparse_rows = (area >= 65_536 && area > (source_sheet.len() as u64).saturating_mul(8)).then(|| {
-            let mut populated = vec![false; source_row_count];
-            for (pos, cell) in source_sheet.iter_rect_views((first_row, c1, r2, c2)) {
-                if !matches!(cell.value().as_ref(), Value::Empty) {
-                    populated[(pos.row - first_row) as usize] = true;
-                }
-            }
-            populated
-        });
-        for r in first_row..=r2 {
-            let any_in_row = sparse_rows.as_ref().map_or_else(
-                || (c1..=c2).any(|c| !matches!(source_sheet.value_ref(r, c).as_ref(), Value::Empty)),
-                |populated| populated[(r - first_row) as usize],
-            );
-            if !any_in_row {
-                continue;
-            }
-            // 2. 页筛选
-            let mut pass = true;
-            for (fc, allowed) in &compiled_page_filters {
-                if !member_is_selected(&cached_source_key(source_sheet, date_styles.as_ref(), r, *fc, &GroupBy::None), allowed) {
-                    pass = false;
-                    break;
-                }
-            }
-            if !pass {
-                continue;
-            }
-            if date_predicates.iter().any(|(col, filter)| {
-                date_styles.as_ref().is_some_and(|s| !s.contains(source_sheet.style_of(r, *col)))
-                    || !filter.matches(source_sheet.value_ref(r, *col).as_ref(), date_system)
-            }) {
-                continue;
-            }
-            // 3. 计算行/列路径并检查轴隐藏项
-            let mut rpath = Vec::with_capacity(spec.rows.len());
-            for (i, rf) in spec.rows.iter().enumerate() {
-                let k = cached_source_key(source_sheet, date_styles.as_ref(), r, rf.col, &rf.group);
-                if member_is_selected(&k, &row_hidden[i])
-                    || opts.row_ext.get(i).and_then(|e| e.label_filter.as_ref())
-                        .is_some_and(|f| !f.matches_caption(&fmt_row_key(i, &k))) {
-                    pass = false;
-                    break;
-                }
-                rpath.push(k);
-            }
-            if !pass {
-                continue;
-            }
-            let mut cpath = Vec::with_capacity(spec.cols.len());
-            for (i, cf) in spec.cols.iter().enumerate() {
-                let k = cached_source_key(source_sheet, date_styles.as_ref(), r, cf.col, &cf.group);
-                if member_is_selected(&k, &col_hidden[i])
-                    || opts.col_ext.get(i).and_then(|e| e.label_filter.as_ref())
-                        .is_some_and(|f| !f.matches_caption(&fmt_col_key(i, &k))) {
-                    pass = false;
-                    break;
-                }
-                cpath.push(k);
-            }
-            if !pass {
-                continue;
-            }
-            matched_row_count += 1;
-            let ord = matched_row_count;
-            row_first.entry(rpath.clone()).or_insert(ord);
-            col_first.entry(cpath.clone()).or_insert(ord);
-
-            let bucket = data
-                .entry(rpath)
-                .or_default()
-                .entry(cpath)
-                .or_insert_with(make_bucket);
-            bucket.2 += 1;
-            for (vi, vf) in spec.values.iter().enumerate() {
-                let v = source_sheet.value_ref(r, vf.col);
-                bucket.0[vi].push(Some(v.as_ref()));
-            }
-            if has_calc_fields {
-                for ci in 0..n_src_cols {
-                    let v = source_sheet.value_ref(r, c1 + ci as u32);
-                    if let Value::Number(n) = v.as_ref() && n.is_finite() {
-                        bucket.1[ci] += *n;
-                    }
-                }
-            }
-        }
-    }
-
     let merge_bucket = |dst: &mut CellBucket, src: &CellBucket| {
         dst.2 += src.2;
         for (d, s) in dst.0.iter_mut().zip(src.0.iter()) {
@@ -2663,6 +3623,904 @@ pub(crate) fn compute_table_inner(
             *d += *s;
         }
     };
+
+    let scan_r2 = source_sheet
+        .used_bounds()
+        .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
+
+    if first_row <= scan_r2 {
+        let p_lo = first_row / PAGE_ROWS;
+        let p_hi = scan_r2 / PAGE_ROWS;
+        let occupied_pages: Vec<(u32, &crate::store::Page)> = source_sheet
+            .cells()
+            .iter_pages_in(p_lo, p_hi)
+            .map(|(pi, p)| (pi, p.as_ref()))
+            .collect();
+
+        if !occupied_pages.is_empty() {
+            let ds_ref = date_styles.as_ref();
+            let any_row_date = ds_ref.is_some_and(|ds| {
+                ds.has_dates() && source_sheet.row_styles.values().any(|&sid| ds.contains(sid))
+            });
+            let col_is_fb_date = |col: u32| -> bool {
+                ds_ref.is_some_and(|ds| {
+                    ds.has_dates()
+                        && ds.contains(source_sheet.col_styles.get(&col).copied().unwrap_or(0))
+                })
+            };
+
+            let pf_fb_date: Vec<bool> = compiled_page_filters
+                .iter()
+                .map(|(c, _)| col_is_fb_date(*c))
+                .collect();
+            let dp_fb_date: Vec<bool> = date_predicates
+                .iter()
+                .map(|(c, _)| col_is_fb_date(*c))
+                .collect();
+            let row_fb_date: Vec<bool> = spec.rows.iter().map(|rf| col_is_fb_date(rf.col)).collect();
+            let col_fb_date: Vec<bool> = spec.cols.iter().map(|cf| col_is_fb_date(cf.col)).collect();
+
+            let row_fmt_date_col: Vec<bool> = spec
+                .rows
+                .iter()
+                .map(|rf| date_cols.contains(&rf.col))
+                .collect();
+            let col_fmt_date_col: Vec<bool> = spec
+                .cols
+                .iter()
+                .map(|cf| date_cols.contains(&cf.col))
+                .collect();
+
+            let run_pages = |pages: &[(u32, &crate::store::Page)]| -> PivotChunkAgg {
+                crate::formula::with_date_system(date_system, || {
+                    let mut pf_evals: Vec<PageFilterEval<'_>> = compiled_page_filters
+                        .iter()
+                        .map(|(fc, allowed)| PageFilterEval::new(*fc, allowed))
+                        .collect();
+                    let mut row_encs: Vec<AxisFieldEncoder<'_>> = spec
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rf)| {
+                            AxisFieldEncoder::new(
+                                rf.col,
+                                &rf.group,
+                                &row_hidden[i],
+                                opts.row_ext.get(i).and_then(|e| e.label_filter.as_ref()),
+                                row_fmt_date_col[i],
+                            )
+                        })
+                        .collect();
+                    let mut col_encs: Vec<AxisFieldEncoder<'_>> = spec
+                        .cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cf)| {
+                            AxisFieldEncoder::new(
+                                cf.col,
+                                &cf.group,
+                                &col_hidden[i],
+                                opts.col_ext.get(i).and_then(|e| e.label_filter.as_ref()),
+                                col_fmt_date_col[i],
+                            )
+                        })
+                        .collect();
+
+                    let mut pf_dict_caches: Vec<[u8; 129]> = vec![[0u8; 129]; pf_evals.len()];
+                    let mut row_dict_caches: Vec<[u32; 129]> =
+                        vec![[AxisFieldEncoder::UNSEEN; 129]; row_encs.len()];
+                    let mut col_dict_caches: Vec<[u32; 129]> =
+                        vec![[AxisFieldEncoder::UNSEEN; 129]; col_encs.len()];
+
+                    let mut pf_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(pf_evals.len());
+                    let mut pf_modes: Vec<PageDateMode> = Vec::with_capacity(pf_evals.len());
+                    let mut dp_slabs: Vec<Option<&ColSlab>> =
+                        Vec::with_capacity(date_predicates.len());
+                    let mut dp_modes: Vec<PageDateMode> =
+                        Vec::with_capacity(date_predicates.len());
+                    let mut row_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(row_encs.len());
+                    let mut row_modes: Vec<PageDateMode> = Vec::with_capacity(row_encs.len());
+                    let mut row_empty_ids: Vec<u32> = Vec::with_capacity(row_encs.len());
+                    let mut col_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(col_encs.len());
+                    let mut col_modes: Vec<PageDateMode> = Vec::with_capacity(col_encs.len());
+                    let mut col_empty_ids: Vec<u32> = Vec::with_capacity(col_encs.len());
+                    let mut val_slabs: Vec<Option<&ColSlab>> = Vec::with_capacity(base_val_count);
+                    let mut calc_slabs: Vec<Option<&ColSlab>> =
+                        Vec::with_capacity(if has_calc_fields { n_src_cols } else { 0 });
+
+                    let mut rids_buf: Vec<u32> = vec![0u32; row_encs.len()];
+                    let mut cids_buf: Vec<u32> = vec![0u32; col_encs.len()];
+
+                    let mut row_path_to_idx: FxHashMap<AxisPathId, u32> = Default::default();
+                    let mut row_paths: Vec<(AxisPathId, usize)> = Vec::new();
+                    let mut row_first_single: Vec<usize> = Vec::new();
+                    let mut row_first_empty: usize = usize::MAX;
+                    let mut col_path_to_idx: FxHashMap<AxisPathId, u32> = Default::default();
+                    let mut col_paths: Vec<(AxisPathId, usize)> = Vec::new();
+                    let mut col_first_single: Vec<usize> = Vec::new();
+                    let mut col_first_empty: usize = usize::MAX;
+                    let mut buckets: FxHashMap<u64, CellBucket> = Default::default();
+                    let mut chunk_matched = 0usize;
+
+                    'page_loop: for &(pi, page) in pages {
+                        let base = pi * PAGE_ROWS;
+                        let lo = first_row.saturating_sub(base) as usize;
+                        let hi = (scan_r2 - base).min(PAGE_ROWS - 1) as usize;
+                        if lo > hi {
+                            continue;
+                        }
+
+                        // 1. Compute exact non-empty row mask across c1..=c2 within [lo, hi].
+                        let mut range_mask = [0u64; 4];
+                        for w in (lo / 64)..=(hi / 64) {
+                            let mut m = !0u64;
+                            if w == lo / 64 {
+                                m &= !0u64 << (lo % 64);
+                            }
+                            if w == hi / 64 && (hi % 64) < 63 {
+                                m &= (1u64 << ((hi % 64) + 1)) - 1;
+                            }
+                            range_mask[w] = m;
+                        }
+                        let mut any_mask = [0u64; 4];
+                        let accumulate_slab = |slab: &ColSlab, any_mask: &mut [u64; 4]| match slab {
+                            ColSlab::Numbers(ns) => {
+                                for w in 0..4 {
+                                    any_mask[w] |= ns.present[w] & range_mask[w];
+                                }
+                            }
+                            ColSlab::Values(vs) => {
+                                for w in 0..4 {
+                                    any_mask[w] |= vs.present[w] & range_mask[w];
+                                }
+                            }
+                            ColSlab::Mixed(cs) => {
+                                let pm = cs.row_mask();
+                                for w in 0..4 {
+                                    let mut rem = (pm[w] & range_mask[w]) & !any_mask[w];
+                                    while rem != 0 {
+                                        let tz = rem.trailing_zeros() as usize;
+                                        rem &= rem - 1;
+                                        let r_off = w * 64 + tz;
+                                        if cs
+                                            .get_cell(r_off)
+                                            .is_some_and(|c| !matches!(c.value, Value::Empty))
+                                        {
+                                            any_mask[w] |= 1u64 << tz;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if c2.saturating_sub(c1) <= 64 {
+                            for c in c1..=c2 {
+                                if let Some(slab) = page.cols.get(c) {
+                                    accumulate_slab(slab.as_ref(), &mut any_mask);
+                                    if any_mask == range_mask {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (c, slab) in page.cols.iter_entries() {
+                                if c >= c1 && c <= c2 {
+                                    accumulate_slab(slab.as_ref(), &mut any_mask);
+                                    if any_mask == range_mask {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if any_mask == [0u64; 4] {
+                            continue;
+                        }
+
+                        // 2. Prepare per-page filter/axis/value slab pointers & quick whole-page rejects.
+                        pf_slabs.clear();
+                        pf_modes.clear();
+                        for (i, pf) in pf_evals.iter_mut().enumerate() {
+                            let slab = page.cols.get(pf.col).map(Arc::as_ref);
+                            if slab.is_none() {
+                                if !pf.eval_empty() {
+                                    continue 'page_loop;
+                                }
+                            } else if let Some(ColSlab::Values(vs)) = slab
+                                && let Some((_, dict)) = vs.dict_text()
+                            {
+                                pf_dict_caches[i][..dict.len()].fill(0);
+                            }
+                            pf_slabs.push(slab);
+                            pf_modes.push(resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                pf.col,
+                                pf_fb_date[i],
+                            ));
+                        }
+
+                        dp_slabs.clear();
+                        dp_modes.clear();
+                        for (i, &(dp_col, _)) in date_predicates.iter().enumerate() {
+                            let mode = resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                dp_col,
+                                dp_fb_date[i],
+                            );
+                            if ds_ref.is_some() && matches!(mode, PageDateMode::AllFalse) {
+                                continue 'page_loop;
+                            }
+                            let slab = page.cols.get(dp_col).map(Arc::as_ref);
+                            if slab.is_none()
+                                || matches!(slab, Some(ColSlab::Values(vs)) if vs.dict_text().is_some())
+                            {
+                                continue 'page_loop;
+                            }
+                            dp_slabs.push(slab);
+                            dp_modes.push(mode);
+                        }
+
+                        row_slabs.clear();
+                        row_modes.clear();
+                        row_empty_ids.clear();
+                        for (i, enc) in row_encs.iter_mut().enumerate() {
+                            let slab = page.cols.get(enc.col).map(Arc::as_ref);
+                            let mut eid = AxisFieldEncoder::UNSEEN;
+                            if slab.is_none() {
+                                eid = enc.encode_empty();
+                                if eid == AxisFieldEncoder::REJECTED {
+                                    continue 'page_loop;
+                                }
+                            } else if let Some(ColSlab::Values(vs)) = slab
+                                && let Some((_, dict)) = vs.dict_text()
+                            {
+                                row_dict_caches[i][..dict.len()].fill(AxisFieldEncoder::UNSEEN);
+                            }
+                            row_slabs.push(slab);
+                            row_modes.push(resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                enc.col,
+                                row_fb_date[i],
+                            ));
+                            row_empty_ids.push(eid);
+                        }
+
+                        col_slabs.clear();
+                        col_modes.clear();
+                        col_empty_ids.clear();
+                        for (i, enc) in col_encs.iter_mut().enumerate() {
+                            let slab = page.cols.get(enc.col).map(Arc::as_ref);
+                            let mut eid = AxisFieldEncoder::UNSEEN;
+                            if slab.is_none() {
+                                eid = enc.encode_empty();
+                                if eid == AxisFieldEncoder::REJECTED {
+                                    continue 'page_loop;
+                                }
+                            } else if let Some(ColSlab::Values(vs)) = slab
+                                && let Some((_, dict)) = vs.dict_text()
+                            {
+                                col_dict_caches[i][..dict.len()].fill(AxisFieldEncoder::UNSEEN);
+                            }
+                            col_slabs.push(slab);
+                            col_modes.push(resolve_page_date_mode(
+                                source_sheet,
+                                ds_ref,
+                                any_row_date,
+                                pi,
+                                enc.col,
+                                col_fb_date[i],
+                            ));
+                            col_empty_ids.push(eid);
+                        }
+
+                        val_slabs.clear();
+                        for vf in &spec.values {
+                            val_slabs.push(page.cols.get(vf.col).map(Arc::as_ref));
+                        }
+                        if has_calc_fields {
+                            calc_slabs.clear();
+                            for ci in 0..n_src_cols {
+                                calc_slabs.push(page.cols.get(c1 + ci as u32).map(Arc::as_ref));
+                            }
+                        }
+
+                        // 3. Hot row loop over non-empty bits in this page.
+                        for w in (lo / 64)..=(hi / 64) {
+                            let mut bits = any_mask[w];
+                            'row_loop: while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                let abs_row = base + r_off as u32;
+                                let bit_w = r_off / 64;
+                                let bit_m = 1u64 << (r_off % 64);
+
+                                // 3a. Page filters
+                                for i in 0..pf_evals.len() {
+                                    let Some(slab) = pf_slabs[i] else {
+                                        continue;
+                                    };
+                                    let pass = match slab {
+                                        ColSlab::Values(vs) => {
+                                            if let Some((codes, dict)) = vs.dict_text() {
+                                                let code = if r_off < codes.len() {
+                                                    codes[r_off] as usize
+                                                } else {
+                                                    0
+                                                };
+                                                let cached = pf_dict_caches[i][code];
+                                                if cached != 0 {
+                                                    cached == 1
+                                                } else {
+                                                    let ok = pf_evals[i].eval_val(&dict[code], false);
+                                                    pf_dict_caches[i][code] = if ok { 1 } else { 2 };
+                                                    ok
+                                                }
+                                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                                if let Some(v) = vs.get_val(r_off) {
+                                                    let is_d = matches!(v, Value::Number(_))
+                                                        && match pf_modes[i] {
+                                                            PageDateMode::AllFalse => false,
+                                                            PageDateMode::AllTrue => true,
+                                                            PageDateMode::PerRow => ds_ref
+                                                                .is_some_and(|ds| {
+                                                                    ds.contains(
+                                                                        source_sheet.style_of(
+                                                                            abs_row,
+                                                                            pf_evals[i].col,
+                                                                        ),
+                                                                    )
+                                                                }),
+                                                        };
+                                                    pf_evals[i].eval_val(v, is_d)
+                                                } else {
+                                                    pf_evals[i].eval_empty()
+                                                }
+                                            } else {
+                                                pf_evals[i].eval_empty()
+                                            }
+                                        }
+                                        ColSlab::Numbers(ns) => {
+                                            if (ns.present[bit_w] & bit_m) != 0 {
+                                                let is_d = match pf_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(
+                                                        |ds| {
+                                                            ds.contains(source_sheet.style_of(
+                                                                abs_row,
+                                                                pf_evals[i].col,
+                                                            ))
+                                                        },
+                                                    ),
+                                                };
+                                                pf_evals[i].eval_num(ns.values[r_off], is_d)
+                                            } else {
+                                                pf_evals[i].eval_empty()
+                                            }
+                                        }
+                                        ColSlab::Mixed(cs) => {
+                                            if let Some(cell) = cs.get_cell(r_off) {
+                                                let is_d = matches!(cell.value, Value::Number(_))
+                                                    && match pf_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref
+                                                            .is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(
+                                                                    abs_row,
+                                                                    pf_evals[i].col,
+                                                                ))
+                                                            }),
+                                                    };
+                                                pf_evals[i].eval_val(&cell.value, is_d)
+                                            } else {
+                                                pf_evals[i].eval_empty()
+                                            }
+                                        }
+                                    };
+                                    if !pass {
+                                        continue 'row_loop;
+                                    }
+                                }
+
+                                // 3b. Date predicates
+                                for (i, &(dp_col, filter)) in date_predicates.iter().enumerate() {
+                                    if let Some(ds) = ds_ref
+                                        && matches!(dp_modes[i], PageDateMode::PerRow)
+                                        && !ds.contains(source_sheet.style_of(abs_row, dp_col))
+                                    {
+                                        continue 'row_loop;
+                                    }
+                                    let num_opt = match dp_slabs[i].unwrap() {
+                                        ColSlab::Numbers(ns) => {
+                                            ((ns.present[bit_w] & bit_m) != 0)
+                                                .then(|| ns.values[r_off])
+                                        }
+                                        ColSlab::Values(vs) => {
+                                            if (vs.present[bit_w] & bit_m) != 0 {
+                                                match vs.get_val(r_off) {
+                                                    Some(Value::Number(n)) => Some(*n),
+                                                    _ => None,
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        ColSlab::Mixed(cs) => match cs.get_cell(r_off) {
+                                            Some(cell) => match cell.value {
+                                                Value::Number(n) => Some(n),
+                                                _ => None,
+                                            },
+                                            None => None,
+                                        },
+                                    };
+                                    let Some(n) = num_opt else {
+                                        continue 'row_loop;
+                                    };
+                                    if !filter.matches(&Value::Number(n), date_system) {
+                                        continue 'row_loop;
+                                    }
+                                }
+
+                                // 3c. Row axis fields -> dense IDs
+                                for i in 0..row_encs.len() {
+                                    let id = match row_slabs[i] {
+                                        None => row_empty_ids[i],
+                                        Some(ColSlab::Values(vs)) => {
+                                            if let Some((codes, dict)) = vs.dict_text() {
+                                                let code = if r_off < codes.len() {
+                                                    codes[r_off] as usize
+                                                } else {
+                                                    0
+                                                };
+                                                let cached = row_dict_caches[i][code];
+                                                if cached != AxisFieldEncoder::UNSEEN {
+                                                    cached
+                                                } else {
+                                                    let id =
+                                                        row_encs[i].encode_val(&dict[code], false);
+                                                    row_dict_caches[i][code] = id;
+                                                    id
+                                                }
+                                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                                if let Some(v) = vs.get_val(r_off) {
+                                                    let is_d = matches!(v, Value::Number(_))
+                                                        && match row_modes[i] {
+                                                            PageDateMode::AllFalse => false,
+                                                            PageDateMode::AllTrue => true,
+                                                            PageDateMode::PerRow => ds_ref
+                                                                .is_some_and(|ds| {
+                                                                    ds.contains(
+                                                                        source_sheet.style_of(
+                                                                            abs_row,
+                                                                            row_encs[i].col,
+                                                                        ),
+                                                                    )
+                                                                }),
+                                                        };
+                                                    row_encs[i].encode_val(v, is_d)
+                                                } else {
+                                                    row_encs[i].encode_empty()
+                                                }
+                                            } else {
+                                                row_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Numbers(ns)) => {
+                                            if (ns.present[bit_w] & bit_m) != 0 {
+                                                let is_d = match row_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(
+                                                        |ds| {
+                                                            ds.contains(source_sheet.style_of(
+                                                                abs_row,
+                                                                row_encs[i].col,
+                                                            ))
+                                                        },
+                                                    ),
+                                                };
+                                                row_encs[i].encode_num(ns.values[r_off], is_d)
+                                            } else {
+                                                row_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Mixed(cs)) => {
+                                            if let Some(cell) = cs.get_cell(r_off) {
+                                                let is_d = matches!(cell.value, Value::Number(_))
+                                                    && match row_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref
+                                                            .is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(
+                                                                    abs_row,
+                                                                    row_encs[i].col,
+                                                                ))
+                                                            }),
+                                                    };
+                                                row_encs[i].encode_val(&cell.value, is_d)
+                                            } else {
+                                                row_encs[i].encode_empty()
+                                            }
+                                        }
+                                    };
+                                    if id == AxisFieldEncoder::REJECTED {
+                                        continue 'row_loop;
+                                    }
+                                    rids_buf[i] = id;
+                                }
+
+                                // 3d. Col axis fields -> dense IDs
+                                for i in 0..col_encs.len() {
+                                    let id = match col_slabs[i] {
+                                        None => col_empty_ids[i],
+                                        Some(ColSlab::Values(vs)) => {
+                                            if let Some((codes, dict)) = vs.dict_text() {
+                                                let code = if r_off < codes.len() {
+                                                    codes[r_off] as usize
+                                                } else {
+                                                    0
+                                                };
+                                                let cached = col_dict_caches[i][code];
+                                                if cached != AxisFieldEncoder::UNSEEN {
+                                                    cached
+                                                } else {
+                                                    let id =
+                                                        col_encs[i].encode_val(&dict[code], false);
+                                                    col_dict_caches[i][code] = id;
+                                                    id
+                                                }
+                                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                                if let Some(v) = vs.get_val(r_off) {
+                                                    let is_d = matches!(v, Value::Number(_))
+                                                        && match col_modes[i] {
+                                                            PageDateMode::AllFalse => false,
+                                                            PageDateMode::AllTrue => true,
+                                                            PageDateMode::PerRow => ds_ref
+                                                                .is_some_and(|ds| {
+                                                                    ds.contains(
+                                                                        source_sheet.style_of(
+                                                                            abs_row,
+                                                                            col_encs[i].col,
+                                                                        ),
+                                                                    )
+                                                                }),
+                                                        };
+                                                    col_encs[i].encode_val(v, is_d)
+                                                } else {
+                                                    col_encs[i].encode_empty()
+                                                }
+                                            } else {
+                                                col_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Numbers(ns)) => {
+                                            if (ns.present[bit_w] & bit_m) != 0 {
+                                                let is_d = match col_modes[i] {
+                                                    PageDateMode::AllFalse => false,
+                                                    PageDateMode::AllTrue => true,
+                                                    PageDateMode::PerRow => ds_ref.is_some_and(
+                                                        |ds| {
+                                                            ds.contains(source_sheet.style_of(
+                                                                abs_row,
+                                                                col_encs[i].col,
+                                                            ))
+                                                        },
+                                                    ),
+                                                };
+                                                col_encs[i].encode_num(ns.values[r_off], is_d)
+                                            } else {
+                                                col_encs[i].encode_empty()
+                                            }
+                                        }
+                                        Some(ColSlab::Mixed(cs)) => {
+                                            if let Some(cell) = cs.get_cell(r_off) {
+                                                let is_d = matches!(cell.value, Value::Number(_))
+                                                    && match col_modes[i] {
+                                                        PageDateMode::AllFalse => false,
+                                                        PageDateMode::AllTrue => true,
+                                                        PageDateMode::PerRow => ds_ref
+                                                            .is_some_and(|ds| {
+                                                                ds.contains(source_sheet.style_of(
+                                                                    abs_row,
+                                                                    col_encs[i].col,
+                                                                ))
+                                                            }),
+                                                    };
+                                                col_encs[i].encode_val(&cell.value, is_d)
+                                            } else {
+                                                col_encs[i].encode_empty()
+                                            }
+                                        }
+                                    };
+                                    if id == AxisFieldEncoder::REJECTED {
+                                        continue 'row_loop;
+                                    }
+                                    cids_buf[i] = id;
+                                }
+
+                                // 3e. Row matched! Resolve compact row_idx & col_idx and accumulate bucket.
+                                chunk_matched += 1;
+                                let row_ord = abs_row as usize;
+
+                                let r_idx: u32 = match row_encs.len() {
+                                    0 => {
+                                        if row_ord < row_first_empty {
+                                            row_first_empty = row_ord;
+                                        }
+                                        0
+                                    }
+                                    1 => {
+                                        let id0 = rids_buf[0];
+                                        let u = id0 as usize;
+                                        if u >= row_first_single.len() {
+                                            row_first_single.resize(u + 1, usize::MAX);
+                                        }
+                                        if row_ord < row_first_single[u] {
+                                            row_first_single[u] = row_ord;
+                                        }
+                                        id0
+                                    }
+                                    _ => {
+                                        let pid = AxisPathId::from_slice(&rids_buf);
+                                        if let Some(&idx) = row_path_to_idx.get(&pid) {
+                                            idx
+                                        } else {
+                                            let idx = row_paths.len() as u32;
+                                            row_paths.push((pid.clone(), row_ord));
+                                            row_path_to_idx.insert(pid, idx);
+                                            idx
+                                        }
+                                    }
+                                };
+
+                                let c_idx: u32 = match col_encs.len() {
+                                    0 => {
+                                        if row_ord < col_first_empty {
+                                            col_first_empty = row_ord;
+                                        }
+                                        0
+                                    }
+                                    1 => {
+                                        let id0 = cids_buf[0];
+                                        let u = id0 as usize;
+                                        if u >= col_first_single.len() {
+                                            col_first_single.resize(u + 1, usize::MAX);
+                                        }
+                                        if row_ord < col_first_single[u] {
+                                            col_first_single[u] = row_ord;
+                                        }
+                                        id0
+                                    }
+                                    _ => {
+                                        let pid = AxisPathId::from_slice(&cids_buf);
+                                        if let Some(&idx) = col_path_to_idx.get(&pid) {
+                                            idx
+                                        } else {
+                                            let idx = col_paths.len() as u32;
+                                            col_paths.push((pid.clone(), row_ord));
+                                            col_path_to_idx.insert(pid, idx);
+                                            idx
+                                        }
+                                    }
+                                };
+
+                                let bkey = ((r_idx as u64) << 32) | (c_idx as u64);
+                                let bucket = buckets.entry(bkey).or_insert_with(make_bucket);
+                                bucket.2 += 1;
+
+                                for vi in 0..base_val_count {
+                                    let Some(slab) = val_slabs[vi] else {
+                                        continue;
+                                    };
+                                    match slab {
+                                        ColSlab::Numbers(ns) => {
+                                            if (ns.present[bit_w] & bit_m) != 0 {
+                                                bucket.0[vi].push_number(ns.values[r_off]);
+                                            }
+                                        }
+                                        ColSlab::Values(vs) => {
+                                            if let Some((codes, dict)) = vs.dict_text() {
+                                                if r_off < codes.len() {
+                                                    let code = codes[r_off] as usize;
+                                                    if code != 0 {
+                                                        bucket.0[vi].push(Some(&dict[code]));
+                                                    }
+                                                }
+                                            } else if (vs.present[bit_w] & bit_m) != 0 {
+                                                bucket.0[vi].push(vs.get_val(r_off));
+                                            }
+                                        }
+                                        ColSlab::Mixed(cs) => {
+                                            if let Some(cell) = cs.get_cell(r_off) {
+                                                bucket.0[vi].push(Some(&cell.value));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if has_calc_fields {
+                                    for ci in 0..n_src_cols {
+                                        let Some(slab) = calc_slabs[ci] else {
+                                            continue;
+                                        };
+                                        match slab {
+                                            ColSlab::Numbers(ns) => {
+                                                if (ns.present[bit_w] & bit_m) != 0 {
+                                                    let n = ns.values[r_off];
+                                                    if n.is_finite() {
+                                                        bucket.1[ci] += n;
+                                                    }
+                                                }
+                                            }
+                                            ColSlab::Values(vs) => {
+                                                if vs.dict_text().is_none()
+                                                    && (vs.present[bit_w] & bit_m) != 0
+                                                    && let Some(Value::Number(n)) =
+                                                        vs.get_val(r_off)
+                                                    && n.is_finite()
+                                                {
+                                                    bucket.1[ci] += *n;
+                                                }
+                                            }
+                                            ColSlab::Mixed(cs) => {
+                                                if let Some(cell) = cs.get_cell(r_off)
+                                                    && let Value::Number(n) = cell.value
+                                                    && n.is_finite()
+                                                {
+                                                    bucket.1[ci] += n;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    PivotChunkAgg {
+                        row_keys: row_encs.into_iter().map(|e| e.keys).collect(),
+                        col_keys: col_encs.into_iter().map(|e| e.keys).collect(),
+                        row_paths,
+                        row_first_single,
+                        row_first_empty,
+                        col_paths,
+                        col_first_single,
+                        col_first_empty,
+                        buckets,
+                        matched_row_count: chunk_matched,
+                    }
+                })
+            };
+
+            let n_pages = occupied_pages.len();
+            let n_workers = if n_pages >= 32 {
+                (n_pages / 16).min(data_pool::max_workers()).max(1)
+            } else {
+                1
+            };
+
+            let chunks: Vec<PivotChunkAgg> = if n_workers <= 1 {
+                vec![run_pages(&occupied_pages)]
+            } else {
+                let mut results: Vec<Option<PivotChunkAgg>> =
+                    (0..n_workers).map(|_| None).collect();
+                let chunk_sz = n_pages.div_ceil(n_workers);
+                let next_idx = AtomicUsize::new(0);
+                let res_ptr = results.as_mut_ptr() as usize;
+                let pages_slice = occupied_pages.as_slice();
+                data_pool::run_parallel(n_workers, |_| {
+                    loop {
+                        let wi = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if wi >= n_workers {
+                            break;
+                        }
+                        let start = wi * chunk_sz;
+                        let end = (start + chunk_sz).min(n_pages);
+                        let agg = if start < end {
+                            run_pages(&pages_slice[start..end])
+                        } else {
+                            run_pages(&[])
+                        };
+                        unsafe {
+                            *(res_ptr as *mut Option<PivotChunkAgg>).add(wi) = Some(agg);
+                        }
+                    }
+                });
+                results.into_iter().map(Option::unwrap).collect()
+            };
+
+            // Merge chunks in strictly ascending page order so `error` and `row_first`/`col_first`
+            // are 100% deterministic and match row-by-row source order.
+            for chunk in chunks {
+                matched_row_count += chunk.matched_row_count;
+                if chunk.buckets.is_empty() {
+                    continue;
+                }
+                let decode_rows = |r_idx: usize| -> (Vec<String>, usize) {
+                    match spec.rows.len() {
+                        0 => (Vec::new(), chunk.row_first_empty),
+                        1 => (
+                            vec![chunk.row_keys[0][r_idx].clone()],
+                            chunk.row_first_single[r_idx],
+                        ),
+                        _ => {
+                            let (pid, first_r) = &chunk.row_paths[r_idx];
+                            let path = pid
+                                .as_slice()
+                                .iter()
+                                .enumerate()
+                                .map(|(d, &id)| chunk.row_keys[d][id as usize].clone())
+                                .collect();
+                            (path, *first_r)
+                        }
+                    }
+                };
+                let decode_cols = |c_idx: usize| -> (Vec<String>, usize) {
+                    match spec.cols.len() {
+                        0 => (Vec::new(), chunk.col_first_empty),
+                        1 => (
+                            vec![chunk.col_keys[0][c_idx].clone()],
+                            chunk.col_first_single[c_idx],
+                        ),
+                        _ => {
+                            let (pid, first_r) = &chunk.col_paths[c_idx];
+                            let path = pid
+                                .as_slice()
+                                .iter()
+                                .enumerate()
+                                .map(|(d, &id)| chunk.col_keys[d][id as usize].clone())
+                                .collect();
+                            (path, *first_r)
+                        }
+                    }
+                };
+
+                let mut decoded_r: FxHashMap<u32, Vec<String>> = Default::default();
+                let mut decoded_c: FxHashMap<u32, Vec<String>> = Default::default();
+                for (bkey, bucket) in chunk.buckets {
+                    let r_idx = (bkey >> 32) as u32;
+                    let c_idx = bkey as u32;
+                    let rpath = decoded_r.entry(r_idx).or_insert_with(|| {
+                        let (p, ord) = decode_rows(r_idx as usize);
+                        row_first
+                            .entry(p.clone())
+                            .and_modify(|m| *m = (*m).min(ord))
+                            .or_insert(ord);
+                        p
+                    });
+                    let cpath = decoded_c.entry(c_idx).or_insert_with(|| {
+                        let (p, ord) = decode_cols(c_idx as usize);
+                        col_first
+                            .entry(p.clone())
+                            .and_modify(|m| *m = (*m).min(ord))
+                            .or_insert(ord);
+                        p
+                    });
+                    if let Some(cols_map) = data.get_mut(rpath) {
+                        if let Some(existing) = cols_map.get_mut(cpath) {
+                            merge_bucket(existing, &bucket);
+                        } else {
+                            cols_map.insert(cpath.clone(), bucket);
+                        }
+                    } else {
+                        let mut cols_map = BTreeMap::new();
+                        cols_map.insert(cpath.clone(), bucket);
+                        data.insert(rpath.clone(), cols_map);
+                    }
+                }
+            }
+        }
+    }
 
     let finish_slot = |bucket: &CellBucket, vi: usize| -> Value {
         if vi < base_val_count {

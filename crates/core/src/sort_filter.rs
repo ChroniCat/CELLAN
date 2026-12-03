@@ -110,7 +110,223 @@ fn merge_two_stable<T: Copy, F: Fn(&T, &T) -> Ordering>(
     }
 }
 
-/// Stable parallel merge sort using `std::thread::scope` for slices > 16,384 elements.
+/// Persistent worker thread pool for data operations (sort, search, collation, pivot).
+/// Eliminates per-call Windows OS thread creation overhead while staying zero-dependency,
+/// panic-safe, re-entrancy-safe, and safe under concurrent callers.
+pub(crate) mod data_pool {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    #[cfg(panic = "unwind")]
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    #[cfg(panic = "unwind")]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    thread_local! {
+        static IN_DATA_WORKER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct JobState {
+        func_ptr: *const (),
+        trampoline: fn(*const (), usize),
+        max_helpers: usize,
+        helpers_joined: usize,
+        helpers_finished: usize,
+        closed: bool,
+        #[cfg(panic = "unwind")]
+        panicked: AtomicBool,
+    }
+
+    struct JobEntry {
+        state: Mutex<JobState>,
+        done_cv: Condvar,
+    }
+
+    // Safety: `func_ptr` points to a `Sync` closure on caller's stack which remains valid
+    // until `CloseGuard` marks `closed = true` and waits for all joined helpers to finish.
+    unsafe impl Send for JobState {}
+    unsafe impl Sync for JobState {}
+    unsafe impl Send for JobEntry {}
+    unsafe impl Sync for JobEntry {}
+
+    struct PoolShared {
+        max_threads: usize,
+        queue: Mutex<VecDeque<Arc<JobEntry>>>,
+        wake_cv: Condvar,
+    }
+
+    static POOL_SHARED: OnceLock<Arc<PoolShared>> = OnceLock::new();
+
+    fn shared_pool() -> &'static Arc<PoolShared> {
+        POOL_SHARED.get_or_init(|| {
+            let total = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(16);
+            let bg_workers = total.saturating_sub(1);
+            let shared = Arc::new(PoolShared {
+                max_threads: total,
+                queue: Mutex::new(VecDeque::new()),
+                wake_cv: Condvar::new(),
+            });
+            for idx in 0..bg_workers {
+                let shared_clone = Arc::clone(&shared);
+                let builder = std::thread::Builder::new()
+                    .name(format!("cellan-data-{idx}"))
+                    .stack_size(2 * 1024 * 1024);
+                let _ = builder.spawn(move || worker_loop(shared_clone));
+            }
+            shared
+        })
+    }
+
+    fn worker_loop(shared: Arc<PoolShared>) {
+        IN_DATA_WORKER.with(|flag| flag.set(true));
+        loop {
+            let claimed = {
+                let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let mut found = None;
+                    for job_arc in q.iter() {
+                        let mut job = job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !job.closed && job.helpers_joined < job.max_helpers {
+                            job.helpers_joined += 1;
+                            let tid = job.helpers_joined;
+                            found = Some((Arc::clone(job_arc), job.func_ptr, job.trampoline, tid));
+                            break;
+                        }
+                    }
+                    if let Some(item) = found {
+                        break item;
+                    }
+                    q = shared.wake_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            let (job_arc, func_ptr, trampoline, tid) = claimed;
+            #[cfg(panic = "unwind")]
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                trampoline(func_ptr, tid);
+            }));
+            #[cfg(not(panic = "unwind"))]
+            trampoline(func_ptr, tid);
+
+            let mut job = job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(panic = "unwind")]
+            if res.is_err() {
+                job.panicked.store(true, Ordering::Release);
+            }
+            job.helpers_finished += 1;
+            if job.closed && job.helpers_finished == job.helpers_joined {
+                job_arc.done_cv.notify_all();
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_workers() -> usize {
+        shared_pool().max_threads
+    }
+
+    /// Execute `f(worker_id)` across up to `requested_threads` threads (caller runs `0`,
+    /// persistent helpers assist as `1..requested_threads`). Callers must use dynamic work
+    /// distribution (e.g., an `AtomicUsize` index) so completion does not depend on helper count.
+    pub(crate) fn run_parallel<F>(requested_threads: usize, f: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        let shared = shared_pool();
+        let threads = requested_threads.min(shared.max_threads);
+        if threads <= 1 || IN_DATA_WORKER.with(Cell::get) {
+            f(0);
+            return;
+        }
+
+        fn trampoline<F: Fn(usize) + Sync>(ptr: *const (), tid: usize) {
+            let func = unsafe { &*(ptr as *const F) };
+            func(tid);
+        }
+
+        let job_arc = Arc::new(JobEntry {
+            state: Mutex::new(JobState {
+                func_ptr: (&f as *const F) as *const (),
+                trampoline: trampoline::<F>,
+                max_helpers: threads - 1,
+                helpers_joined: 0,
+                helpers_finished: 0,
+                closed: false,
+                #[cfg(panic = "unwind")]
+                panicked: AtomicBool::new(false),
+            }),
+            done_cv: Condvar::new(),
+        });
+
+        {
+            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(Arc::clone(&job_arc));
+            if threads == 2 {
+                shared.wake_cv.notify_one();
+            } else {
+                shared.wake_cv.notify_all();
+            }
+        }
+
+        struct CloseGuard<'a> {
+            shared: &'a PoolShared,
+            job_arc: Arc<JobEntry>,
+        }
+
+        impl Drop for CloseGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut job = self.job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
+                    job.closed = true;
+                    q.retain(|j| !Arc::ptr_eq(j, &self.job_arc));
+                }
+                let mut job = self.job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
+                while job.helpers_finished < job.helpers_joined {
+                    job = self
+                        .job_arc
+                        .done_cv
+                        .wait(job)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+
+        let guard = CloseGuard {
+            shared,
+            job_arc: Arc::clone(&job_arc),
+        };
+
+        #[cfg(panic = "unwind")]
+        {
+            let caller_res = catch_unwind(AssertUnwindSafe(|| {
+                f(0);
+            }));
+            drop(guard);
+            if let Err(payload) = caller_res {
+                resume_unwind(payload);
+            }
+            let helper_panicked = job_arc
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .panicked
+                .load(Ordering::Acquire);
+            if helper_panicked {
+                panic!("data pool worker panicked");
+            }
+        }
+        #[cfg(not(panic = "unwind"))]
+        {
+            f(0);
+            drop(guard);
+        }
+    }
+}
+
+/// Stable parallel merge sort using the persistent data worker pool for slices > 16,384 elements.
 pub(crate) fn parallel_stable_sort<T, F>(slice: &mut [T], cmp: &F)
 where
     T: Copy + Send + Sync,
@@ -121,10 +337,7 @@ where
         slice.sort_by(cmp);
         return;
     }
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
+    let n_threads = data_pool::max_workers().min(8);
     if n_threads <= 1 {
         slice.sort_by(cmp);
         return;
@@ -139,11 +352,27 @@ where
             start = end;
         }
     }
-    std::thread::scope(|s| {
-        for chunk in slice.chunks_mut(chunk_size) {
-            s.spawn(move || chunk.sort_by(cmp));
-        }
-    });
+    {
+        let base_ptr = slice.as_mut_ptr() as usize;
+        let next_run = std::sync::atomic::AtomicUsize::new(0);
+        data_pool::run_parallel(runs.len().min(n_threads), |_| {
+            loop {
+                let idx = next_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= runs.len() {
+                    break;
+                }
+                let r = &runs[idx];
+                // Safety: `runs` are disjoint sub-ranges covering `slice`, and each `idx` is claimed once.
+                let chunk = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (base_ptr as *mut T).add(r.start),
+                        r.end - r.start,
+                    )
+                };
+                chunk.sort_by(cmp);
+            }
+        });
+    }
     let mut scratch = slice.to_vec();
     let mut in_scratch = false;
     while runs.len() > 1 {
@@ -153,42 +382,58 @@ where
         } else {
             (slice, &mut scratch)
         };
-        let mut tasks: Vec<(&[T], Option<&[T]>, &mut [T])> = Vec::with_capacity(runs.len().div_ceil(2));
-        let mut rem_dst = dst;
+        let mut tasks: Vec<(std::ops::Range<usize>, Option<std::ops::Range<usize>>, usize)> =
+            Vec::with_capacity(runs.len().div_ceil(2));
+        let mut dst_off = 0usize;
         let mut idx = 0usize;
         while idx < runs.len() {
             if idx + 1 < runs.len() {
-                let a = &runs[idx];
-                let b = &runs[idx + 1];
+                let a = runs[idx].clone();
+                let b = runs[idx + 1].clone();
                 let len = b.end - a.start;
-                let (out_chunk, rest) = rem_dst.split_at_mut(len);
-                rem_dst = rest;
-                tasks.push((&src[a.clone()], Some(&src[b.clone()]), out_chunk));
                 next_runs.push(a.start..b.end);
+                tasks.push((a, Some(b), dst_off));
+                dst_off += len;
                 idx += 2;
             } else {
-                let a = &runs[idx];
+                let a = runs[idx].clone();
                 let len = a.end - a.start;
-                let (out_chunk, rest) = rem_dst.split_at_mut(len);
-                rem_dst = rest;
-                tasks.push((&src[a.clone()], None, out_chunk));
                 next_runs.push(a.clone());
+                tasks.push((a, None, dst_off));
+                dst_off += len;
                 idx += 1;
             }
         }
         if tasks.len() > 1 {
-            std::thread::scope(|s| {
-                for (a, b_opt, out) in tasks {
-                    s.spawn(move || match b_opt {
-                        Some(b) => merge_two_stable(a, b, out, cmp),
-                        None => out.copy_from_slice(a),
-                    });
+            let dst_ptr = dst.as_mut_ptr() as usize;
+            let next_task = std::sync::atomic::AtomicUsize::new(0);
+            data_pool::run_parallel(tasks.len().min(n_threads), |_| {
+                loop {
+                    let ti = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ti >= tasks.len() {
+                        break;
+                    }
+                    let (ref a, ref b_opt, off) = tasks[ti];
+                    let a_slice = &src[a.clone()];
+                    let len = b_opt
+                        .as_ref()
+                        .map_or(a.end - a.start, |b| b.end - a.start);
+                    // Safety: each task writes to a disjoint `[off..off+len]` slice of `dst`.
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut((dst_ptr as *mut T).add(off), len)
+                    };
+                    match b_opt {
+                        Some(b) => merge_two_stable(a_slice, &src[b.clone()], out, cmp),
+                        None => out.copy_from_slice(a_slice),
+                    }
                 }
             });
-        } else if let Some((a, b_opt, out)) = tasks.into_iter().next() {
+        } else if let Some((a, b_opt, off)) = tasks.into_iter().next() {
+            let len = b_opt.as_ref().map_or(a.end - a.start, |b| b.end - a.start);
+            let out = &mut dst[off..off + len];
             match b_opt {
-                Some(b) => merge_two_stable(a, b, out, cmp),
-                None => out.copy_from_slice(a),
+                Some(b) => merge_two_stable(&src[a], &src[b], out, cmp),
+                None => out.copy_from_slice(&src[a]),
             }
         }
         runs = next_runs;
@@ -264,6 +509,37 @@ pub fn plan_sort_axis(
     let order = sort_order(sheet, region, key, asc, horizontal)?;
     if order.is_empty() { return Ok(Default::default()); }
     Ok(crate::data_tools::reorder_lines(sheet, sheet_idx, region, order, horizontal, false))
+}
+
+/// Large-region single-axis sort planner: uses zero-`CellDelta` columnar `CompactSort`
+/// on dense regions (>16k cells) while falling back to `RowChanges` on small/sparse selections.
+/// Identity permutations (`moved == 0`) short-circuit cleanly with an empty `RowChanges`.
+pub fn plan_large_sort_axis(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    key: u32,
+    asc: bool,
+    horizontal: bool,
+) -> Result<crate::data_tools::MultiSortPlan, String> {
+    let (r1, c1, r2, c2) = region;
+    if r1 > r2 || c1 > c2 {
+        return Ok(crate::data_tools::MultiSortPlan::Cells(Default::default()));
+    }
+    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    if area > 16_384 {
+        if let Some(compact) = crate::data_tools::CompactSort::plan_with_min_area(
+            sheet, sheet_idx, region, key, asc, horizontal, 16_384,
+        )? {
+            if compact.moved_lines() == 0 {
+                return Ok(crate::data_tools::MultiSortPlan::Cells(Default::default()));
+            }
+            return Ok(crate::data_tools::MultiSortPlan::Compact(compact));
+        }
+    }
+    Ok(crate::data_tools::MultiSortPlan::Cells(plan_sort_axis(
+        sheet, sheet_idx, region, key, asc, horizontal,
+    )?))
 }
 
 #[derive(Clone, Copy)]
@@ -380,41 +656,121 @@ pub(crate) fn sort_order(
         }
     };
 
+    let mut extra_text_hits = 0usize;
     if !horizontal {
-        for (base_row, slice) in sheet.column_typed_slices(first, last, key) {
-            let start_idx = (base_row - first) as usize;
-            match slice {
-                crate::store::ColSlice::Numbers { present, start, values } => {
-                    if crate::store::ColSlice::numbers_all_present(&present, start, values.len()) {
-                        for (i, &n) in values.iter().enumerate() {
-                            let line = base_row + i as u32;
-                            entries[start_idx + i] =
-                                SortEntry::new(line, SortEntry::KIND_NUM, 0, n.to_bits());
+        let p_lo = first / crate::store::PAGE_ROWS;
+        let p_hi = last / crate::store::PAGE_ROWS;
+        let slabs = sheet.cells().col_page_slices(key, p_lo, p_hi);
+        for (page_idx, slab_opt) in slabs.into_iter().enumerate() {
+            let Some(slab) = slab_opt else {
+                continue;
+            };
+            let base = (p_lo + page_idx as u32) * crate::store::PAGE_ROWS;
+            let lo = first.saturating_sub(base) as usize;
+            let end = ((last - base) as usize + 1).min(slab.len());
+            if lo >= end {
+                continue;
+            }
+            let hi_idx = end - 1;
+            match slab {
+                crate::store::ColSlab::Numbers(ns) => {
+                    if crate::store::NumberSlab::all_present_in(&ns.present, lo, end - lo) {
+                        for r_off in lo..end {
+                            let line = base + r_off as u32;
+                            entries[(line - first) as usize] = SortEntry::new(
+                                line,
+                                SortEntry::KIND_NUM,
+                                0,
+                                ns.values[r_off].to_bits(),
+                            );
                         }
                     } else {
-                        for (i, &n) in values.iter().enumerate() {
-                            let ro = start + i;
-                            if (present[ro / 64] & (1u64 << (ro % 64))) != 0 {
-                                let line = base_row + i as u32;
-                                entries[start_idx + i] =
-                                    SortEntry::new(line, SortEntry::KIND_NUM, 0, n.to_bits());
+                        for w in (lo / 64)..=(hi_idx / 64) {
+                            let mut bits = ns.present[w];
+                            if w == lo / 64 {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                let line = base + r_off as u32;
+                                entries[(line - first) as usize] = SortEntry::new(
+                                    line,
+                                    SortEntry::KIND_NUM,
+                                    0,
+                                    ns.values[r_off].to_bits(),
+                                );
                             }
                         }
                     }
                 }
-                crate::store::ColSlice::Values(vs) => {
-                    for (i, val) in vs.iter().enumerate() {
-                        if !val.is_empty() {
-                            let line = base_row + i as u32;
-                            entries[start_idx + i] = encode_value(line, val);
+                crate::store::ColSlab::Values(vs) => {
+                    if let Some((codes, dict)) = vs.dict_text() {
+                        let mut dict_enc: [Option<(u8, u32, u64)>; 129] = [None; 129];
+                        for r_off in lo..end {
+                            let code = codes[r_off] as usize;
+                            if code == 0 {
+                                continue;
+                            }
+                            let line = base + r_off as u32;
+                            if let Some((k, aux, pay)) = dict_enc[code] {
+                                if k == SortEntry::KIND_TEXT {
+                                    extra_text_hits += 1;
+                                }
+                                entries[(line - first) as usize] = SortEntry::new(line, k, aux, pay);
+                            } else {
+                                let e = encode_value(line, &dict[code]);
+                                dict_enc[code] = Some((e.kind(), e.aux(), e.payload));
+                                entries[(line - first) as usize] = e;
+                            }
+                        }
+                    } else {
+                        for w in (lo / 64)..=(hi_idx / 64) {
+                            let mut bits = vs.present[w];
+                            if w == lo / 64 {
+                                bits &= !0u64 << (lo % 64);
+                            }
+                            if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                                bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                            }
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let r_off = w * 64 + tz;
+                                if let Some(val) = vs.get_val(r_off)
+                                    && !val.is_empty()
+                                {
+                                    let line = base + r_off as u32;
+                                    entries[(line - first) as usize] = encode_value(line, val);
+                                }
+                            }
                         }
                     }
                 }
-                crate::store::ColSlice::Mixed(cs) => {
-                    for (i, cell) in cs.iter().enumerate() {
-                        if !cell.value.is_empty() {
-                            let line = base_row + i as u32;
-                            entries[start_idx + i] = encode_value(line, &cell.value);
+                crate::store::ColSlab::Mixed(cs) => {
+                    let pm = cs.row_mask();
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = pm[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r_off = w * 64 + tz;
+                            if let Some(cell) = cs.get_cell(r_off)
+                                && !cell.value.is_empty()
+                            {
+                                let line = base + r_off as u32;
+                                entries[(line - first) as usize] = encode_value(line, &cell.value);
+                            }
                         }
                     }
                 }
@@ -432,33 +788,42 @@ pub(crate) fn sort_order(
 
     // Deduplicated text rank fast path: use Chinese Pinyin collation when any non-ASCII text exists
     // (unifying Quick Sort with Multi-Key Sort and Chinese Excel!), keeping ASCII pure-byte fast path.
+    drop(encode_value);
+    text_count += extra_text_hits;
     let has_non_ascii = text_count > 0 && !arena.is_ascii();
     let text_ranked = if text_count > 0 && ((spans.len() * 2 <= text_count && spans.len() > 1) || (has_non_ascii && spans.len() > 1)) {
-        let mut unique: Vec<(u64, u32)> = spans
-            .iter()
-            .enumerate()
-            .map(|(id, &(off, blen))| {
-                let bytes = &arena[off as usize..(off + blen) as usize];
-                (prefix_u64(bytes), id as u32)
-            })
-            .collect();
-        let arena_ref = arena.as_slice();
-        let spans_ref = spans.as_slice();
         if has_non_ascii {
-            let mut key_cache = crate::collate::SortKeyCache::new();
-            let col_keys: Vec<Box<[u8]>> = spans
+            let (key_arena, key_spans) =
+                crate::collate::build_sort_key_arena_from_spans(&arena, &spans);
+            let mut unique: Vec<(u64, u32)> = key_spans
                 .iter()
-                .map(|&(off, blen)| {
-                    let s = std::str::from_utf8(&arena_ref[off as usize..(off + blen) as usize]).unwrap_or("");
-                    key_cache.get_or_compute(s).into()
+                .enumerate()
+                .map(|(id, &(off, blen))| {
+                    let bytes = &key_arena[off as usize..(off + blen) as usize];
+                    (prefix_u64(bytes), id as u32)
                 })
                 .collect();
-            parallel_stable_sort(&mut unique, &|a, b| col_keys[a.1 as usize].cmp(&col_keys[b.1 as usize]));
+            let ka_ref = key_arena.as_slice();
+            let ks_ref = key_spans.as_slice();
+            parallel_stable_sort(&mut unique, &|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    let (oa, la) = ks_ref[a.1 as usize];
+                    let (ob, lb) = ks_ref[b.1 as usize];
+                    ka_ref[oa as usize..(oa + la) as usize]
+                        .cmp(&ka_ref[ob as usize..(ob + lb) as usize])
+                })
+            });
             let mut ranks = vec![0u32; spans.len()];
             let mut cur_rank = 0u32;
             for i in 0..unique.len() {
-                if i > 0 && col_keys[unique[i - 1].1 as usize] != col_keys[unique[i].1 as usize] {
-                    cur_rank += 1;
+                if i > 0 {
+                    let (op, lp) = ks_ref[unique[i - 1].1 as usize];
+                    let (oc, lc) = ks_ref[unique[i].1 as usize];
+                    if ka_ref[op as usize..(op + lp) as usize]
+                        != ka_ref[oc as usize..(oc + lc) as usize]
+                    {
+                        cur_rank += 1;
+                    }
                 }
                 ranks[unique[i].1 as usize] = cur_rank;
             }
@@ -469,6 +834,16 @@ pub(crate) fn sort_order(
                 }
             }
         } else {
+            let mut unique: Vec<(u64, u32)> = spans
+                .iter()
+                .enumerate()
+                .map(|(id, &(off, blen))| {
+                    let bytes = &arena[off as usize..(off + blen) as usize];
+                    (prefix_u64(bytes), id as u32)
+                })
+                .collect();
+            let arena_ref = arena.as_slice();
+            let spans_ref = spans.as_slice();
             parallel_stable_sort(&mut unique, &|a, b| {
                 a.0.cmp(&b.0).then_with(|| {
                     let (oa, la) = spans_ref[a.1 as usize];
@@ -2489,33 +2864,179 @@ pub fn collect_column_dates_and_colors(
     if r1 >= r2 {
         return meta;
     }
-    let mut seen_fills: HashSet<Option<[u8; 3]>> = HashSet::new();
-    let mut seen_fonts: HashSet<[u8; 3]> = HashSet::new();
+    let first = r1 + 1;
+    let cap_end = r1 + (r2 - r1).min(200_000);
+    let mut seen_fills: FxHashSet<Option<[u8; 3]>> = FxHashSet::default();
+    let mut seen_fonts: FxHashSet<[u8; 3]> = FxHashSet::default();
+    let mut seen_sids: Vec<bool> = vec![false; styles.len().max(1)];
     let mut is_date_cache: Vec<Option<bool>> = vec![None; styles.len().max(1)];
-    let cap_rows = (r2 - r1).min(200_000);
-    for r in (r1 + 1)..=(r1 + cap_rows) {
-        let sid = sheet.style_of(r, col);
-        let st = styles.get(sid);
-        if seen_fills.insert(st.fill) {
-            meta.fill_colors.push(st.fill);
-        }
-        if seen_fonts.insert(st.color) {
-            meta.font_colors.push(st.color);
-        }
+    let mut seen_days: FxHashSet<i64> = FxHashSet::default();
+
+    let mut record_sid = |sid: u16| -> bool {
         let idx = usize::from(sid);
         if idx >= is_date_cache.len() {
             is_date_cache.resize(idx + 1, None);
+            seen_sids.resize(idx + 1, false);
         }
-        let is_date = *is_date_cache[idx]
-            .get_or_insert_with(|| crate::style::is_date_format(&st.format));
-        if is_date
-            && let Value::Number(n) = sheet.value_ref(r, col).as_ref()
-            && let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, *n)
+        if !seen_sids[idx] {
+            seen_sids[idx] = true;
+            let st = styles.get(sid);
+            if seen_fills.insert(st.fill) {
+                meta.fill_colors.push(st.fill);
+            }
+            if seen_fonts.insert(st.color) {
+                meta.font_colors.push(st.color);
+            }
+        }
+        *is_date_cache[idx]
+            .get_or_insert_with(|| crate::style::is_date_format(&styles.get(sid).format))
+    };
+
+    let mut record_date = |n: f64| {
+        if !n.is_finite() {
+            return;
+        }
+        let day = n.floor() as i64;
+        if seen_days.insert(day)
+            && let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, n)
         {
             meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
         }
+    };
+
+    let p_lo = first / crate::store::PAGE_ROWS;
+    let p_hi = cap_end / crate::store::PAGE_ROWS;
+    let col_slabs = sheet.cells().col_page_slices(col, p_lo, p_hi);
+    let has_row_styles = !sheet.row_styles.is_empty();
+    let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
+
+    for page_idx in 0..col_slabs.len() {
+        let pi = p_lo + page_idx as u32;
+        let base = pi * crate::store::PAGE_ROWS;
+        let lo = first.saturating_sub(base) as usize;
+        let hi = (cap_end - base).min(crate::store::PAGE_ROWS - 1) as usize;
+        let sc = sheet.styles.page_col(pi, col);
+        let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
+            Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
+            None if !has_row_styles => Some(col_fb),
+            _ => None,
+        };
+        if let Some(sid) = uniform_sid {
+            let is_date = record_sid(sid);
+            if !is_date {
+                continue;
+            }
+            let Some(slab) = col_slabs[page_idx] else {
+                continue;
+            };
+            let end = (hi + 1).min(slab.len());
+            if lo >= end {
+                continue;
+            }
+            let hi_idx = end - 1;
+            match slab {
+                crate::store::ColSlab::Numbers(ns) => {
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = ns.present[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            record_date(ns.values[w * 64 + tz]);
+                        }
+                    }
+                }
+                crate::store::ColSlab::Values(vs) => {
+                    if vs.is_dict_text() {
+                        continue;
+                    }
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = vs.present[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(Value::Number(n)) = vs.get_val(w * 64 + tz) {
+                                record_date(*n);
+                            }
+                        }
+                    }
+                }
+                crate::store::ColSlab::Mixed(cs) => {
+                    let pm = cs.row_mask();
+                    for w in (lo / 64)..=(hi_idx / 64) {
+                        let mut bits = pm[w];
+                        if w == lo / 64 {
+                            bits &= !0u64 << (lo % 64);
+                        }
+                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
+                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
+                        }
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(cell) = cs.get_cell(w * 64 + tz)
+                                && let Value::Number(n) = cell.value
+                            {
+                                record_date(n);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let slab = col_slabs[page_idx];
+            for r_off in lo..=hi {
+                let r = base + r_off as u32;
+                let sid = sc
+                    .and_then(|c| c.get(r_off as u32).copied())
+                    .or_else(|| has_row_styles.then(|| sheet.row_styles.get(&r).copied()).flatten())
+                    .unwrap_or(col_fb);
+                if record_sid(sid)
+                    && let Some(s) = slab
+                    && let Some(v) = s.value_ref(r_off as u32)
+                    && let Value::Number(n) = v.as_ref()
+                {
+                    record_date(*n);
+                }
+            }
+        }
     }
     meta
+}
+
+#[inline]
+fn parse_fast_f64(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.' | b'i' | b'I' | b'n' | b'N') {
+        return None;
+    }
+    // Exact fast path for 1..=15 ASCII digit integers (all <= 10^15 - 1 < 2^53).
+    let (neg, digits) = if first == b'-' {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if !digits.is_empty() && digits.len() <= 15 && digits.iter().all(u8::is_ascii_digit) {
+        let mut acc = 0u64;
+        for &b in digits {
+            acc = acc * 10 + u64::from(b - b'0');
+        }
+        let v = acc as f64;
+        return Some(if neg { -v } else { v });
+    }
+    s.parse::<f64>().ok()
 }
 
 /// 某列在筛选区域里的去重值（按显示文本，排序后返回）
@@ -2549,56 +3070,25 @@ impl FilterColumn {
     }
 
     pub fn choices_while(self, keep: impl Fn() -> bool) -> Option<(Vec<String>, bool)> {
-        let mut unique: FxHashSet<String> = FxHashSet::default();
+        // Pre-size `text_set` for dense high-cardinality non-dict text columns to avoid rehashing.
+        let est_text = match self.pages.first().map(|(_, s)| s.as_ref()) {
+            Some(crate::store::ColSlab::Values(vs)) if !vs.is_dict_text() && vs.occupied_count() > 128 => {
+                (self.pages.len() * 256).min(131_072)
+            }
+            _ => (self.pages.len() * 64).min(4096),
+        };
+        let mut text_set: FxHashSet<&str> =
+            FxHashSet::with_capacity_and_hasher(est_text, Default::default());
         let mut seen_ptrs: FxHashSet<usize> = FxHashSet::default();
         let mut seen_num_bits: FxHashSet<u64> = FxHashSet::default();
+        let mut num_vals: Vec<f64> = Vec::new();
         let mut seen_empty = false;
         let mut seen_true = false;
         let mut seen_false = false;
+        let mut err_strs: Vec<&'static str> = Vec::new();
         let mut populated = 0u32;
 
-        let mut insert_val = |v: &Value| {
-            match v {
-                Value::Empty => {
-                    if !seen_empty {
-                        seen_empty = true;
-                        unique.insert(String::new());
-                    }
-                }
-                Value::Number(n) => {
-                    let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
-                    if seen_num_bits.insert(nb) {
-                        unique.insert(crate::model::format_number(*n));
-                    }
-                }
-                Value::Text(s) => {
-                    let ptr = s.as_ptr() as usize;
-                    if seen_ptrs.insert(ptr) && !unique.contains(s.as_ref()) {
-                        unique.insert(s.to_string());
-                    }
-                }
-                Value::Bool(true) => {
-                    if !seen_true {
-                        seen_true = true;
-                        unique.insert("TRUE".to_string());
-                    }
-                }
-                Value::Bool(false) => {
-                    if !seen_false {
-                        seen_false = true;
-                        unique.insert("FALSE".to_string());
-                    }
-                }
-                Value::Error(e) => {
-                    let t = e.text();
-                    if !unique.contains(t) {
-                        unique.insert(t.to_string());
-                    }
-                }
-            }
-        };
-
-        for (base, cells) in self.pages {
+        for &(base, ref cells) in &self.pages {
             if !keep() { return None; }
             let start = self.header.saturating_add(1).saturating_sub(base) as usize;
             if self.last < base || start >= cells.len() { continue; }
@@ -2607,6 +3097,48 @@ impl FilterColumn {
             let hi = end - 1;
             let start_w = start / 64;
             let end_w = hi / 64;
+
+            macro_rules! record_value {
+                ($v:expr) => {
+                    match $v {
+                        Value::Empty => {
+                            seen_empty = true;
+                        }
+                        Value::Number(n) => {
+                            let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
+                            if seen_num_bits.insert(nb) {
+                                num_vals.push(*n);
+                            }
+                        }
+                        Value::Text(s) => {
+                            let s_ref: &str = s.as_ref();
+                            if s_ref.is_empty() {
+                                seen_empty = true;
+                            } else if std::sync::Arc::strong_count(s) > 1 {
+                                let ptr = s.as_ptr() as usize;
+                                if seen_ptrs.insert(ptr) {
+                                    text_set.insert(s_ref);
+                                }
+                            } else {
+                                text_set.insert(s_ref);
+                            }
+                        }
+                        Value::Bool(true) => {
+                            seen_true = true;
+                        }
+                        Value::Bool(false) => {
+                            seen_false = true;
+                        }
+                        Value::Error(e) => {
+                            let t = e.text();
+                            if !err_strs.contains(&t) {
+                                err_strs.push(t);
+                            }
+                        }
+                    }
+                };
+            }
+
             match cells.as_ref() {
                 crate::store::ColSlab::Numbers(ns) => {
                     for w in start_w..=end_w {
@@ -2621,7 +3153,11 @@ impl FilterColumn {
                         while bits != 0 {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
-                            insert_val(&Value::Number(ns.values[w * 64 + tz]));
+                            let n = ns.values[w * 64 + tz];
+                            let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
+                            if seen_num_bits.insert(nb) {
+                                num_vals.push(n);
+                            }
                         }
                     }
                 }
@@ -2638,7 +3174,7 @@ impl FilterColumn {
                         }
                         for (code, seen) in seen_codes.iter().enumerate().take(dict.len()).skip(1) {
                             if *seen {
-                                insert_val(&dict[code]);
+                                record_value!(&dict[code]);
                             }
                         }
                     } else {
@@ -2655,7 +3191,7 @@ impl FilterColumn {
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 if let Some(v) = vs.get_val(w * 64 + tz) {
-                                    insert_val(v);
+                                    record_value!(v);
                                 }
                             }
                         }
@@ -2676,7 +3212,7 @@ impl FilterColumn {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
                             if let Some(cell) = cs.get_cell(w * 64 + tz) {
-                                insert_val(&cell.value);
+                                record_value!(&cell.value);
                             }
                         }
                     }
@@ -2684,23 +3220,170 @@ impl FilterColumn {
             }
         }
         if populated < self.last.saturating_sub(self.header) {
-            unique.insert(String::new());
+            seen_empty = true;
         }
-        let mut nonempty = unique.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).peekable();
-        let numeric = nonempty.peek().is_some() && nonempty.all(|s| s.parse::<f64>().is_ok());
-        // A total ordering also handles mixed numeric and text columns consistently.
-        let mut choices: Vec<_> = unique.into_iter().map(|s| (s.parse::<f64>().ok(), s)).collect();
         if !keep() { return None; }
-        choices.sort_unstable_by(|(an, a), (bn, b)| {
-            use std::cmp::Ordering;
-            match (an, bn) {
-                (Some(x), Some(y)) => x.total_cmp(y).then_with(|| a.cmp(b)),
-                (Some(_), None) if !b.is_empty() => Ordering::Less,
-                (None, Some(_)) if !a.is_empty() => Ordering::Greater,
-                _ => a.cmp(b),
+
+        if seen_true {
+            text_set.insert("TRUE");
+        }
+        if seen_false {
+            text_set.insert("FALSE");
+        }
+        for e in err_strs {
+            text_set.insert(e);
+        }
+
+        // Partition distinct strings into:
+        // 1. "" (if seen_empty) -> always first
+        // 2. Numeric strings (parse_fast_f64 == Some) -> sorted by f64::total_cmp then string
+        // 3. Non-empty non-numeric strings -> sorted by byte order
+        let mut num_owned_items: Vec<(f64, String)> = Vec::with_capacity(num_vals.len());
+        let mut num_text_items: Vec<(f64, &str)> = Vec::new();
+        let mut txt_items: Vec<&str> = Vec::new();
+        let mut any_nonempty = false;
+        let mut all_trim_numeric = true;
+
+        if !num_vals.is_empty() {
+            let mut seen_num_strs: FxHashSet<String> =
+                FxHashSet::with_capacity_and_hasher(num_vals.len(), Default::default());
+            for n in num_vals {
+                let s = crate::model::format_number(n);
+                if text_set.contains(s.as_str()) {
+                    continue;
+                }
+                if seen_num_strs.insert(s.clone()) {
+                    any_nonempty = true;
+                    if let Some(parsed) = parse_fast_f64(&s) {
+                        num_owned_items.push((parsed, s));
+                    } else {
+                        all_trim_numeric = false;
+                    }
+                }
             }
-        });
-        keep().then(|| (choices.into_iter().map(|(_, s)| s).collect(), numeric))
+        }
+
+        // Also handle rare non-finite "#NUM!" from `num_vals` if any occurred.
+        let mut extra_txt: Vec<String> = Vec::new();
+        if !seen_num_bits.is_empty() && !all_trim_numeric && !text_set.contains("#NUM!") {
+            extra_txt.push("#NUM!".to_string());
+        }
+
+        if let Some(&first_s) = text_set.iter().next() {
+            if parse_fast_f64(first_s).is_some() {
+                num_text_items.reserve(text_set.len());
+            } else {
+                txt_items.reserve(text_set.len());
+            }
+        }
+        for &s in &text_set {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                any_nonempty = true;
+            }
+            if let Some(x) = parse_fast_f64(s) {
+                num_text_items.push((x, s));
+            } else {
+                if all_trim_numeric && !trimmed.is_empty() && parse_fast_f64(trimmed).is_none() {
+                    all_trim_numeric = false;
+                }
+                txt_items.push(s);
+            }
+        }
+        let numeric = any_nonempty && all_trim_numeric;
+
+        if !keep() { return None; }
+
+        let total_num = num_owned_items.len() + num_text_items.len();
+        let total_out = usize::from(seen_empty) + total_num + txt_items.len() + extra_txt.len();
+        let mut out = Vec::with_capacity(total_out);
+        if seen_empty {
+            out.push(String::new());
+        }
+
+        if num_owned_items.is_empty() && !num_text_items.is_empty() {
+            // Pure borrowed numeric text strings (e.g. 65k numeric IDs): zero String allocs before sort!
+            if num_text_items.len() > 8_192 {
+                let mut idx: Vec<(u64, u32)> = num_text_items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (x, _))| (x.to_bits(), i as u32))
+                    .collect();
+                let nref = num_text_items.as_slice();
+                parallel_stable_sort(&mut idx, &|a, b| {
+                    f64::from_bits(a.0)
+                        .total_cmp(&f64::from_bits(b.0))
+                        .then_with(|| nref[a.1 as usize].1.cmp(nref[b.1 as usize].1))
+                });
+                for (_, i) in idx {
+                    out.push(num_text_items[i as usize].1.to_string());
+                }
+            } else {
+                num_text_items
+                    .sort_unstable_by(|(an, a), (bn, b)| an.total_cmp(bn).then_with(|| a.cmp(b)));
+                for (_, s) in num_text_items {
+                    out.push(s.to_string());
+                }
+            }
+        } else if total_num > 0 {
+            num_owned_items.reserve(num_text_items.len());
+            for (x, s) in num_text_items {
+                num_owned_items.push((x, s.to_string()));
+            }
+            if num_owned_items.len() > 8_192 {
+                let mut idx: Vec<(u64, u32)> = num_owned_items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (x, _))| (x.to_bits(), i as u32))
+                    .collect();
+                let nref = num_owned_items.as_slice();
+                parallel_stable_sort(&mut idx, &|a, b| {
+                    f64::from_bits(a.0)
+                        .total_cmp(&f64::from_bits(b.0))
+                        .then_with(|| nref[a.1 as usize].1.cmp(&nref[b.1 as usize].1))
+                });
+                let mut slots: Vec<Option<String>> =
+                    num_owned_items.into_iter().map(|(_, s)| Some(s)).collect();
+                for (_, i) in idx {
+                    out.push(slots[i as usize].take().unwrap());
+                }
+            } else {
+                num_owned_items
+                    .sort_unstable_by(|(an, a), (bn, b)| an.total_cmp(bn).then_with(|| a.cmp(b)));
+                for (_, s) in num_owned_items {
+                    out.push(s);
+                }
+            }
+        }
+
+        if !extra_txt.is_empty() {
+            let mut all_txt: Vec<String> = Vec::with_capacity(txt_items.len() + extra_txt.len());
+            all_txt.extend(txt_items.into_iter().map(str::to_string));
+            all_txt.extend(extra_txt);
+            all_txt.sort_unstable();
+            out.extend(all_txt);
+        } else if txt_items.len() > 8_192 {
+            let mut idx: Vec<(u64, u32)> = txt_items
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (prefix_u64(s.as_bytes()), i as u32))
+                .collect();
+            let tref = txt_items.as_slice();
+            parallel_stable_sort(&mut idx, &|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| tref[a.1 as usize].cmp(tref[b.1 as usize]))
+            });
+            for (_, i) in idx {
+                out.push(txt_items[i as usize].to_string());
+            }
+        } else if !txt_items.is_empty() {
+            txt_items.sort_unstable();
+            for s in txt_items {
+                out.push(s.to_string());
+            }
+        }
+
+        keep().then_some((out, numeric))
     }
 }
 

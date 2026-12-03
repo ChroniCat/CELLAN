@@ -4,6 +4,10 @@
 //! 因此 A300、XFD1048576 这类远端格子和普通格子一样能被找到。
 
 use crate::model::{Cell, Workbook};
+use crate::sort_filter::data_pool;
+use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchOpts {
@@ -38,12 +42,339 @@ fn ordered_key(h: &Hit, order: SearchOrder) -> (usize, u32, u32) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WildTok {
+    Star,
+    Any,
+    Lit(char),
+}
+
+#[derive(Clone, Copy)]
+enum AsciiWildTok {
+    Star,
+    Any,
+    Lit(u8),
+}
+
+struct CompiledWildcard {
+    toks: Vec<WildTok>,
+    ascii_toks: Option<Vec<AsciiWildTok>>,
+    min_chars: usize,
+    /// Longest contiguous literal run inside the pattern (pre-lowercased when `!match_case`).
+    anchor: String,
+    anchor_exact_bytes: bool,
+    anchor_ascii_ci: bool,
+    match_case: bool,
+}
+
+impl CompiledWildcard {
+    fn compile(needle: &str, match_case: bool, whole_cell: bool) -> Self {
+        let p_owned: String;
+        let p_str: &str = if match_case {
+            needle
+        } else {
+            p_owned = needle.to_lowercase();
+            &p_owned
+        };
+        let mut toks: Vec<WildTok> = Vec::with_capacity(p_str.len() + 2);
+        if !whole_cell {
+            toks.push(WildTok::Star);
+        }
+        let mut it = p_str.chars();
+        while let Some(ch) = it.next() {
+            match ch {
+                '~' => {
+                    if let Some(next) = it.next() {
+                        toks.push(WildTok::Lit(next));
+                    } else {
+                        toks.push(WildTok::Lit('~'));
+                    }
+                }
+                '*' => {
+                    if !matches!(toks.last(), Some(WildTok::Star)) {
+                        toks.push(WildTok::Star);
+                    }
+                }
+                '?' => toks.push(WildTok::Any),
+                other => toks.push(WildTok::Lit(other)),
+            }
+        }
+        if !whole_cell && !matches!(toks.last(), Some(WildTok::Star)) {
+            toks.push(WildTok::Star);
+        }
+
+        let mut min_chars = 0usize;
+        let mut all_ascii = true;
+        let mut best_start = 0usize;
+        let mut best_len = 0usize;
+        let mut cur_start = 0usize;
+        let mut cur_len = 0usize;
+        for (i, &t) in toks.iter().enumerate() {
+            match t {
+                WildTok::Star => {
+                    cur_len = 0;
+                }
+                WildTok::Any => {
+                    min_chars += 1;
+                    cur_len = 0;
+                }
+                WildTok::Lit(c) => {
+                    min_chars += 1;
+                    if !c.is_ascii() {
+                        all_ascii = false;
+                    }
+                    if cur_len == 0 {
+                        cur_start = i;
+                    }
+                    cur_len += 1;
+                    if cur_len > best_len {
+                        best_start = cur_start;
+                        best_len = cur_len;
+                    }
+                }
+            }
+        }
+
+        let ascii_toks = all_ascii.then(|| {
+            toks.iter()
+                .map(|&t| match t {
+                    WildTok::Star => AsciiWildTok::Star,
+                    WildTok::Any => AsciiWildTok::Any,
+                    WildTok::Lit(c) => AsciiWildTok::Lit(c as u8),
+                })
+                .collect()
+        });
+
+        let mut anchor = String::new();
+        if best_len > 0 {
+            for &t in &toks[best_start..best_start + best_len] {
+                if let WildTok::Lit(c) = t {
+                    anchor.push(c);
+                }
+            }
+        }
+        let anchor_exact_bytes = match_case
+            || (!anchor.is_empty()
+                && anchor.chars().all(|ch| {
+                    ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+                        || (ch.is_ascii() && !ch.is_ascii_alphabetic())
+                }));
+        let anchor_ascii_ci = !match_case && !anchor_exact_bytes && anchor.is_ascii();
+
+        Self {
+            toks,
+            ascii_toks,
+            min_chars,
+            anchor,
+            anchor_exact_bytes,
+            anchor_ascii_ci,
+            match_case,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, text: &str) -> bool {
+        // Every UTF-8 char is at least 1 byte, so `text.len() < min_chars` cannot match.
+        if text.len() < self.min_chars {
+            return false;
+        }
+        if !self.anchor.is_empty() {
+            if self.anchor_exact_bytes {
+                if !text.contains(&self.anchor) {
+                    return false;
+                }
+            } else if self.anchor_ascii_ci && text.is_ascii() {
+                if !ascii_contains_ci(text.as_bytes(), self.anchor.as_bytes()) {
+                    return false;
+                }
+            }
+        }
+        if text.is_ascii()
+            && let Some(ref atoks) = self.ascii_toks
+        {
+            return match_ascii_wildcard(text.as_bytes(), atoks, self.match_case);
+        }
+        self.matches_unicode(text)
+    }
+
+    fn matches_unicode(&self, text: &str) -> bool {
+        let mut stack_buf = ['\0'; 64];
+        let heap_buf: Vec<char>;
+        let t: &[char] = if self.match_case {
+            let mut n = 0usize;
+            let mut overflow = false;
+            for ch in text.chars() {
+                if n < 64 {
+                    stack_buf[n] = ch;
+                    n += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if !overflow {
+                &stack_buf[..n]
+            } else {
+                heap_buf = text.chars().collect();
+                &heap_buf
+            }
+        } else if !text.contains('Σ') {
+            let mut n = 0usize;
+            let mut overflow = false;
+            'fill: for ch in text.chars() {
+                for lc in ch.to_lowercase() {
+                    if n < 64 {
+                        stack_buf[n] = lc;
+                        n += 1;
+                    } else {
+                        overflow = true;
+                        break 'fill;
+                    }
+                }
+            }
+            if !overflow {
+                &stack_buf[..n]
+            } else {
+                heap_buf = text.to_lowercase().chars().collect();
+                &heap_buf
+            }
+        } else {
+            heap_buf = text.to_lowercase().chars().collect();
+            &heap_buf
+        };
+        match_char_wildcard(t, &self.toks)
+    }
+}
+
+#[inline]
+fn match_ascii_wildcard(hay: &[u8], toks: &[AsciiWildTok], match_case: bool) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    let hlen = hay.len();
+    let plen = toks.len();
+    while ti < hlen {
+        if pi < plen {
+            match toks[pi] {
+                AsciiWildTok::Star => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                AsciiWildTok::Any => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                AsciiWildTok::Lit(c) => {
+                    let b = if match_case {
+                        hay[ti]
+                    } else {
+                        hay[ti].to_ascii_lowercase()
+                    };
+                    if b == c {
+                        ti += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < plen && matches!(toks[pi], AsciiWildTok::Star) {
+        pi += 1;
+    }
+    pi == plen
+}
+
+#[inline]
+fn match_char_wildcard(t: &[char], toks: &[WildTok]) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < toks.len() {
+            match toks[pi] {
+                WildTok::Star => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                WildTok::Any => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                WildTok::Lit(c) if c == t[ti] => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < toks.len() && matches!(toks[pi], WildTok::Star) {
+        pi += 1;
+    }
+    pi == toks.len()
+}
+
+#[inline]
+fn is_pure_ascii_numeric_char(ch: char) -> bool {
+    ch.is_ascii()
+        && matches!(
+            ch as u8,
+            b'0'..=b'9'
+                | b'.'
+                | b','
+                | b'-'
+                | b'+'
+                | b'%'
+                | b'/'
+                | b':'
+                | b'('
+                | b')'
+                | b' '
+                | b'E'
+                | b'e'
+                | b'#'
+                | b'N'
+                | b'n'
+                | b'U'
+                | b'u'
+                | b'M'
+                | b'm'
+                | b'!'
+        )
+}
+
 struct PreparedSearch<'a> {
     needle: &'a str,
     needle_lower: String,
     opts: &'a SearchOpts,
     ascii_ci: bool,
     uncased_utf8_needle: bool,
+    wildcard: Option<CompiledWildcard>,
+    /// False when `needle` contains a character that can NEVER be emitted by General
+    /// or pure numeric/date formats, allowing O(1) skipping of `ColSlab::Numbers`.
+    can_match_pure_ascii_numeric: bool,
 }
 
 #[inline]
@@ -56,24 +387,105 @@ fn style_text_is_verbatim(fmt: &str) -> bool {
     !fmt.contains('@') && fmt.bytes().filter(|&b| b == b';').count() < 3
 }
 
+/// True if formatting a `Value::Number` under `fmt` can ONLY emit characters in
+/// `is_pure_ascii_numeric_char` (no month/weekday words, no currency symbols, no literals).
+fn style_is_pure_ascii_numeric_fmt(fmt: &str) -> bool {
+    if is_general_format(fmt) {
+        return true;
+    }
+    let bytes = fmt.as_bytes();
+    let mut m_run = 0usize;
+    let mut d_run = 0usize;
+    for &b in bytes {
+        match b {
+            b'0'..=b'9'
+            | b'#'
+            | b'?'
+            | b'.'
+            | b','
+            | b'-'
+            | b'+'
+            | b'%'
+            | b'/'
+            | b':'
+            | b'('
+            | b')'
+            | b' '
+            | b';'
+            | b'E'
+            | b'e'
+            | b'y'
+            | b'Y'
+            | b'h'
+            | b'H'
+            | b's'
+            | b'S' => {
+                m_run = 0;
+                d_run = 0;
+            }
+            b'm' | b'M' => {
+                m_run += 1;
+                d_run = 0;
+                if m_run >= 3 {
+                    // `mmm` / `mmmm` emits alphabetic month names
+                    return false;
+                }
+            }
+            b'd' | b'D' => {
+                d_run += 1;
+                m_run = 0;
+                if d_run >= 3 {
+                    // `ddd` / `dddd` emits alphabetic weekday names
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 struct StyleSearchCache {
     text_verbatim: Vec<bool>,
     all_text_verbatim: bool,
+    is_general: Vec<bool>,
+    pure_ascii_numeric_fmt: Vec<bool>,
+    matches_format: Vec<bool>,
+    any_matches_format: bool,
 }
 
 impl StyleSearchCache {
-    fn build(styles: &crate::style::StyleTable) -> Self {
+    fn build(styles: &crate::style::StyleTable, opts: &SearchOpts) -> Self {
         let len = styles.len().max(1);
+        let has_fmt = opts.match_fill.is_some() || opts.match_bold.is_some();
         let mut text_verbatim = Vec::with_capacity(len);
+        let mut is_general = Vec::with_capacity(len);
+        let mut pure_ascii_numeric_fmt = Vec::with_capacity(len);
+        let mut matches_format = if has_fmt { Vec::with_capacity(len) } else { Vec::new() };
         let mut all_text_verbatim = true;
+        let mut any_matches_format = !has_fmt;
         for id in 0..len {
-            let v = style_text_is_verbatim(&styles.get(id as u16).format);
-            all_text_verbatim &= v;
-            text_verbatim.push(v);
+            let st = styles.get(id as u16);
+            let tv = style_text_is_verbatim(&st.format);
+            all_text_verbatim &= tv;
+            text_verbatim.push(tv);
+            let is_gen = is_general_format(&st.format);
+            is_general.push(is_gen);
+            pure_ascii_numeric_fmt.push(is_gen || style_is_pure_ascii_numeric_fmt(&st.format));
+            if has_fmt {
+                let ok = opts.match_fill.is_none_or(|f| st.fill == f)
+                    && opts.match_bold.is_none_or(|b| st.bold == b);
+                any_matches_format |= ok;
+                matches_format.push(ok);
+            }
         }
         Self {
             text_verbatim,
             all_text_verbatim,
+            is_general,
+            pure_ascii_numeric_fmt,
+            matches_format,
+            any_matches_format,
         }
     }
 
@@ -83,6 +495,33 @@ impl StyleSearchCache {
             .get(usize::from(id))
             .copied()
             .unwrap_or(true)
+    }
+
+    #[inline]
+    fn is_general(&self, id: u16) -> bool {
+        self.is_general
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or(true)
+    }
+
+    #[inline]
+    fn is_pure_ascii_numeric_fmt(&self, id: u16) -> bool {
+        self.pure_ascii_numeric_fmt
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or(true)
+    }
+
+    #[inline]
+    fn matches_format(&self, id: u16) -> bool {
+        if self.matches_format.is_empty() {
+            return true;
+        }
+        self.matches_format
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -111,84 +550,14 @@ fn is_general_format(fmt: &str) -> bool {
     fmt.is_empty() || fmt.eq_ignore_ascii_case("General")
 }
 
-fn wildcard_match(text: &str, pattern: &str, match_case: bool) -> bool {
-    let t: Vec<char> = if match_case {
-        text.chars().collect()
-    } else {
-        text.to_lowercase().chars().collect()
-    };
-    let p_str = if match_case {
-        pattern.to_string()
-    } else {
-        pattern.to_lowercase()
-    };
-    #[derive(Clone, Copy)]
-    enum Tok {
-        Star,
-        Any,
-        Lit(char),
-    }
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut it = p_str.chars();
-    while let Some(ch) = it.next() {
-        match ch {
-            '~' => {
-                if let Some(next) = it.next() {
-                    toks.push(Tok::Lit(next));
-                } else {
-                    toks.push(Tok::Lit('~'));
-                }
-            }
-            '*' => {
-                if !matches!(toks.last(), Some(Tok::Star)) {
-                    toks.push(Tok::Star);
-                }
-            }
-            '?' => toks.push(Tok::Any),
-            other => toks.push(Tok::Lit(other)),
-        }
-    }
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-    while ti < t.len() {
-        if pi < toks.len() {
-            match toks[pi] {
-                Tok::Star => {
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    pi += 1;
-                    continue;
-                }
-                Tok::Any => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                Tok::Lit(c) if c == t[ti] => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < toks.len() && matches!(toks[pi], Tok::Star) {
-        pi += 1;
-    }
-    pi == toks.len()
-}
-
 impl<'a> PreparedSearch<'a> {
     fn new(needle: &'a str, opts: &'a SearchOpts) -> Self {
+        let use_wild = opts.use_wildcards
+            && !needle.is_empty()
+            && (needle.contains('*') || needle.contains('?') || needle.contains('~'));
+        let wildcard = use_wild.then(|| {
+            CompiledWildcard::compile(needle, opts.match_case, opts.whole_cell)
+        });
         let ascii_ci = !opts.match_case && needle.is_ascii();
         // Pure CJK ideographs + ASCII digits/symbols cannot be matched via case-folding of any other codepoint.
         let uncased_utf8_needle = !opts.match_case
@@ -197,12 +566,19 @@ impl<'a> PreparedSearch<'a> {
                 ('\u{4E00}'..='\u{9FFF}').contains(&ch)
                     || (ch.is_ascii() && !ch.is_ascii_alphabetic())
             });
-        let needle_lower = if opts.match_case || uncased_utf8_needle {
+        let needle_lower = if use_wild || opts.match_case || uncased_utf8_needle {
             String::new()
         } else if ascii_ci {
             needle.to_ascii_lowercase()
         } else {
             needle.to_lowercase()
+        };
+        let can_match_pure_ascii_numeric = if needle.is_empty() {
+            true
+        } else if let Some(ref w) = wildcard {
+            w.anchor.is_empty() || w.anchor.chars().all(is_pure_ascii_numeric_char)
+        } else {
+            needle.chars().all(is_pure_ascii_numeric_char)
         };
         Self {
             needle,
@@ -210,6 +586,8 @@ impl<'a> PreparedSearch<'a> {
             opts,
             ascii_ci,
             uncased_utf8_needle,
+            wildcard,
+            can_match_pure_ascii_numeric,
         }
     }
 
@@ -242,15 +620,8 @@ impl<'a> PreparedSearch<'a> {
         if self.needle.is_empty() {
             return self.has_format_filter();
         }
-        if self.opts.use_wildcards
-            && (self.needle.contains('*') || self.needle.contains('?') || self.needle.contains('~'))
-        {
-            return if self.opts.whole_cell {
-                wildcard_match(text, self.needle, self.opts.match_case)
-            } else {
-                let pat = format!("*{}*", self.needle);
-                wildcard_match(text, &pat, self.opts.match_case)
-            };
+        if let Some(ref w) = self.wildcard {
+            return w.matches(text);
         }
         if self.opts.match_case || self.uncased_utf8_needle {
             return if self.opts.whole_cell {
@@ -276,18 +647,14 @@ impl<'a> PreparedSearch<'a> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn matches_cell_on_sheet(
+    fn matches_cell_with_sid(
         &self,
         wb: &Workbook,
-        sh: &crate::model::Sheet,
         style_cache: &StyleSearchCache,
-        has_any_styles: bool,
-        style0_general: bool,
-        row: u32,
-        col: u32,
+        sid: u16,
         cell: crate::store::CellView<'_>,
     ) -> bool {
-        if !self.matches_format(wb, sh, row, col) {
+        if !style_cache.matches_format(sid) {
             return false;
         }
         if self.opts.in_formula {
@@ -300,25 +667,15 @@ impl<'a> PreparedSearch<'a> {
         match val_cow.as_ref() {
             crate::model::Value::Empty => false,
             crate::model::Value::Text(s) => {
-                if style_cache.all_text_verbatim {
+                if style_cache.all_text_verbatim || style_cache.is_text_verbatim(sid) {
                     return self.matches_str(s);
                 }
-                let id = if has_any_styles { sh.style_of(row, col) } else { 0 };
-                if style_cache.is_text_verbatim(id) {
-                    return self.matches_str(s);
-                }
-                let fmt = &wb.styles.get(id).format;
-                let formatted = crate::style::format_value_in(wb.date_system, val_cow.as_ref(), fmt);
+                let fmt = &wb.styles.get(sid).format;
+                let formatted = crate::style::format_value(val_cow.as_ref(), fmt);
                 self.matches_str(&formatted)
             }
             v => {
-                let id = if has_any_styles { sh.style_of(row, col) } else { 0 };
-                let general = if id == 0 {
-                    style0_general
-                } else {
-                    is_general_format(&wb.styles.get(id).format)
-                };
-                if general {
+                if style_cache.is_general(sid) {
                     match v {
                         crate::model::Value::Text(s) => return self.matches_str(s),
                         crate::model::Value::Bool(b) => {
@@ -326,6 +683,9 @@ impl<'a> PreparedSearch<'a> {
                         }
                         crate::model::Value::Error(e) => return self.matches_str(e.text()),
                         crate::model::Value::Number(n) => {
+                            if !self.can_match_pure_ascii_numeric {
+                                return false;
+                            }
                             return crate::model::with_formatted_number(*n, |s| {
                                 self.matches_str(s)
                             });
@@ -333,8 +693,14 @@ impl<'a> PreparedSearch<'a> {
                         crate::model::Value::Empty => return false,
                     }
                 }
-                let fmt = &wb.styles.get(id).format;
-                let formatted = crate::style::format_value_in(wb.date_system, v, fmt);
+                if matches!(v, crate::model::Value::Number(_))
+                    && !self.can_match_pure_ascii_numeric
+                    && style_cache.is_pure_ascii_numeric_fmt(sid)
+                {
+                    return false;
+                }
+                let fmt = &wb.styles.get(sid).format;
+                let formatted = crate::style::format_value(v, fmt);
                 self.matches_str(&formatted)
             }
         }
@@ -423,20 +789,21 @@ fn scan_slab_in_range(
     prep: &PreparedSearch<'_>,
     style_cache: &StyleSearchCache,
     has_any_styles: bool,
-    style0_general: bool,
+    has_row_styles: bool,
+    pi: u32,
     base: u32,
     col: u32,
-    slab: &crate::store::ColSlab,
+    slab: &ColSlab,
     r_lo: u32,
     r_hi: u32,
     prior_rects: &[(u32, u32, u32, u32)],
     visited: &mut usize,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    cancelled: Option<&AtomicBool>,
     out: &mut Vec<Hit>,
 ) -> bool {
     if prep.opts.in_formula {
         match slab {
-            crate::store::ColSlab::Mixed(cs) if cs.has_formulas() => {}
+            ColSlab::Mixed(cs) if cs.has_formulas() => {}
             _ => return true,
         }
     }
@@ -446,12 +813,101 @@ fn scan_slab_in_range(
         return true;
     }
 
-    // Fast path for DictText columns (even on styled workbooks when no format changes text):
-    // evaluate `matches_str` at most once per unique dictionary entry (<= 128) instead of 256 per-row lookups!
+    // Resolve style once per (page, col) slab instead of per cell.
+    let col_fb = if has_any_styles {
+        sh.col_styles.get(&col).copied().unwrap_or(0)
+    } else {
+        0
+    };
+    let page_sc = if has_any_styles {
+        sh.styles.page_col(pi, col)
+    } else {
+        None
+    };
+    let uniform_sid: Option<u16> = if !has_any_styles {
+        Some(0)
+    } else {
+        match page_sc.map(Arc::as_ref) {
+            Some(StyleColumn::Uniform(sid)) => Some(*sid),
+            None if !has_row_styles => Some(col_fb),
+            _ => None,
+        }
+    };
+
+    if let Some(sid) = uniform_sid
+        && prep.has_format_filter()
+        && !style_cache.matches_format(sid)
+    {
+        return true;
+    }
+
+    // Fast path 1: pure `ColSlab::Numbers` (covers >50% of cells in large financial sheets).
     if !prep.opts.in_formula
-        && !prep.has_format_filter()
-        && style_cache.all_text_verbatim
-        && let crate::store::ColSlab::Values(vs) = slab
+        && let ColSlab::Numbers(ns) = slab
+        && let Some(sid) = uniform_sid
+    {
+        if !prep.can_match_pure_ascii_numeric && style_cache.is_pure_ascii_numeric_fmt(sid) {
+            *visited += end - start;
+            if *visited >= 512 {
+                *visited &= 511;
+                if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let hi = end - 1;
+        let start_w = start / 64;
+        let end_w = hi / 64;
+        let is_gen = style_cache.is_general(sid);
+        let fmt = if is_gen { "" } else { wb.styles.get(sid).format.as_str() };
+        for w in start_w..=end_w {
+            let mut bits = ns.present[w];
+            if w == start_w {
+                bits &= !0u64 << (start % 64);
+            }
+            if w == end_w && (hi % 64) < 63 {
+                bits &= (1u64 << ((hi % 64) + 1)) - 1;
+            }
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let r_off = w * 64 + tz;
+                let row = base + r_off as u32;
+                if !prior_rects
+                    .iter()
+                    .any(|&(pr1, pc1, pr2, pc2)| pr1 <= row && row <= pr2 && pc1 <= col && col <= pc2)
+                {
+                    *visited += 1;
+                    if (*visited & 511) == 0
+                        && cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        return false;
+                    }
+                    let n = ns.values[r_off];
+                    let matched = if is_gen {
+                        crate::model::with_formatted_number(n, |s| prep.matches_str(s))
+                    } else {
+                        let formatted =
+                            crate::style::format_value(&crate::model::Value::Number(n), fmt);
+                        prep.matches_str(&formatted)
+                    };
+                    if matched {
+                        out.push(Hit { sheet: si, row, col });
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Fast path 2: DictText columns (whenever style renders text verbatim and format matches):
+    // evaluate `matches_str` at most once per unique dictionary entry (<= 128) instead of 256 rows!
+    if !prep.opts.in_formula
+        && (style_cache.all_text_verbatim
+            || uniform_sid.is_some_and(|sid| style_cache.is_text_verbatim(sid)))
+        && (!prep.has_format_filter() || uniform_sid.is_some())
+        && let ColSlab::Values(vs) = slab
         && let Some((codes, dict)) = vs.dict_text()
     {
         let mut dict_hit = [false; 129];
@@ -467,7 +923,7 @@ fn scan_slab_in_range(
         *visited += end - start;
         if *visited >= 512 {
             *visited &= 511;
-            if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return false;
             }
         }
@@ -492,6 +948,7 @@ fn scan_slab_in_range(
     let start_w = start / 64;
     let end_w = hi / 64;
     let mask = slab.row_mask();
+    let sparse_sc = page_sc.map(Arc::as_ref);
     for w in start_w..=end_w {
         let mut bits = mask[w];
         if w == start_w {
@@ -512,20 +969,19 @@ fn scan_slab_in_range(
             {
                 *visited += 1;
                 if (*visited & 511) == 0
-                    && cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    && cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
                 {
                     return false;
                 }
-                if prep.matches_cell_on_sheet(
-                    wb,
-                    sh,
-                    style_cache,
-                    has_any_styles,
-                    style0_general,
-                    row,
-                    col,
-                    cell,
-                ) {
+                let sid = if let Some(u) = uniform_sid {
+                    u
+                } else {
+                    sparse_sc
+                        .and_then(|sc| sc.get(r_off).copied())
+                        .or_else(|| has_row_styles.then(|| sh.row_styles.get(&row).copied()).flatten())
+                        .unwrap_or(col_fb)
+                };
+                if prep.matches_cell_with_sid(wb, style_cache, sid, cell) {
                     out.push(Hit { sheet: si, row, col });
                 }
             }
@@ -534,190 +990,100 @@ fn scan_slab_in_range(
     true
 }
 
-fn search_sheet_pages_parallel(
-    wb: &Workbook,
-    si: usize,
-    sh: &crate::model::Sheet,
-    prep: &PreparedSearch<'_>,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
-) -> Option<Vec<Hit>> {
-    let style_cache = StyleSearchCache::build(&wb.styles);
-    let style_cache_ref = &style_cache;
-    let has_any_styles =
-        !sh.styles.is_empty() || !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
-    let style0_general = is_general_format(&wb.styles.get(0).format);
-    let pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> = sh.cells().iter_pages().collect();
-    if pages.is_empty() {
-        return Some(Vec::new());
-    }
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8);
-    if sh.len() < 32_768 || pages.len() < 4 || threads <= 1 {
-        let mut out = Vec::new();
-        let mut visited = 0usize;
-        for (pi, page) in pages {
-            if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return None;
-            }
-            if prep.opts.in_formula && !page.may_have_formula {
-                continue;
-            }
-            let base = pi * crate::store::PAGE_ROWS;
-            for (col, slab) in page.cols.iter_entries() {
-                if !scan_slab_in_range(
-                    wb,
-                    si,
-                    sh,
-                    prep,
-                    style_cache_ref,
-                    has_any_styles,
-                    style0_general,
-                    base,
-                    col,
-                    slab,
-                    0,
-                    crate::store::PAGE_ROWS - 1,
-                    &[],
-                    &mut visited,
-                    cancelled,
-                    &mut out,
-                ) {
-                    return None;
-                }
-            }
-        }
-        return Some(out);
-    }
-
-    let chunk_size = pages.len().div_ceil(threads);
-    let aborted = std::sync::atomic::AtomicBool::new(false);
-    let partial: Vec<Vec<Hit>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = pages
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let aborted_ref = &aborted;
-                scope.spawn(move || {
-                    let mut local = Vec::new();
-                    let mut visited = 0usize;
-                    for &(pi, page) in chunk {
-                        if aborted_ref.load(std::sync::atomic::Ordering::Relaxed)
-                            || cancelled
-                                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                        {
-                            aborted_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return Vec::new();
-                        }
-                        if prep.opts.in_formula && !page.may_have_formula {
-                            continue;
-                        }
-                        let base = pi * crate::store::PAGE_ROWS;
-                        for (col, slab) in page.cols.iter_entries() {
-                            if !scan_slab_in_range(
-                                wb,
-                                si,
-                                sh,
-                                prep,
-                                style_cache_ref,
-                                has_any_styles,
-                                style0_general,
-                                base,
-                                col,
-                                slab,
-                                0,
-                                crate::store::PAGE_ROWS - 1,
-                                &[],
-                                &mut visited,
-                                cancelled,
-                                &mut local,
-                            ) {
-                                aborted_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return Vec::new();
-                            }
-                        }
-                    }
-                    local
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-    });
-    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    let total: usize = partial.iter().map(Vec::len).sum();
-    let mut merged = Vec::with_capacity(total);
-    for v in partial {
-        merged.extend(v);
-    }
-    Some(merged)
+struct SheetStyleFlags {
+    has_any_styles: bool,
+    has_row_styles: bool,
 }
 
-fn search_rects_pages_parallel(
+fn search_workbook_pages(
     wb: &Workbook,
-    si: usize,
-    sh: &crate::model::Sheet,
+    sheet: Option<usize>,
     rects: &[(u32, u32, u32, u32)],
     prep: &PreparedSearch<'_>,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    style_cache: &StyleSearchCache,
+    order: SearchOrder,
+    cancelled: Option<&AtomicBool>,
 ) -> Option<Vec<Hit>> {
-    if rects.is_empty() {
+    if prep.has_format_filter() && !style_cache.any_matches_format {
         return Some(Vec::new());
     }
     let norm_rects: Vec<(u32, u32, u32, u32)> = rects
         .iter()
         .map(|&(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
         .collect();
-    let min_p = norm_rects.iter().map(|r| r.0 / crate::store::PAGE_ROWS).min().unwrap_or(0);
-    let max_p = norm_rects.iter().map(|r| r.2 / crate::store::PAGE_ROWS).max().unwrap_or(0);
-    let pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
-        sh.cells().iter_pages_in(min_p, max_p).collect();
-    if pages.is_empty() {
+    let min_p = norm_rects.iter().map(|r| r.0 / PAGE_ROWS).min().unwrap_or(0);
+    let max_p = norm_rects.iter().map(|r| r.2 / PAGE_ROWS).max().unwrap_or(0);
+
+    let sheet_flags: Vec<SheetStyleFlags> = wb
+        .sheets
+        .iter()
+        .map(|sh| SheetStyleFlags {
+            has_any_styles: !sh.styles.is_empty()
+                || !sh.row_styles.is_empty()
+                || !sh.col_styles.is_empty(),
+            has_row_styles: !sh.row_styles.is_empty(),
+        })
+        .collect();
+
+    // Collect all `(sheet_idx, page_idx, &Page)` work items in strictly ascending `(si, pi)` order.
+    let mut work: Vec<(usize, u32, &Arc<crate::store::Page>)> = Vec::new();
+    let mut total_cells = 0usize;
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        if sheet.is_some_and(|only| only != si) {
+            continue;
+        }
+        if sh.is_empty() {
+            continue;
+        }
+        total_cells += sh.len();
+        if norm_rects.is_empty() {
+            for (pi, page) in sh.cells().iter_pages() {
+                if prep.opts.in_formula && !page.may_have_formula {
+                    continue;
+                }
+                work.push((si, pi, page));
+            }
+        } else {
+            for (pi, page) in sh.cells().iter_pages_in(min_p, max_p) {
+                if prep.opts.in_formula && !page.may_have_formula {
+                    continue;
+                }
+                work.push((si, pi, page));
+            }
+        }
+    }
+    if work.is_empty() {
         return Some(Vec::new());
     }
-    let style_cache = StyleSearchCache::build(&wb.styles);
-    let style_cache_ref = &style_cache;
-    let has_any_styles =
-        !sh.styles.is_empty() || !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
-    let style0_general = is_general_format(&wb.styles.get(0).format);
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8);
 
-    let scan_page = |pi: u32,
-                     page: &crate::store::Page,
-                     visited: &mut usize,
-                     out: &mut Vec<Hit>|
+    let sort_page_row_major = order == SearchOrder::RowMajor;
+    let scan_one_page = |si: usize,
+                         pi: u32,
+                         page: &crate::store::Page,
+                         visited: &mut usize,
+                         out: &mut Vec<Hit>|
      -> bool {
-        if prep.opts.in_formula && !page.may_have_formula {
-            return true;
-        }
-        let base = pi * crate::store::PAGE_ROWS;
-        let page_hi = base + crate::store::PAGE_ROWS - 1;
-        for (i, &(r1, c1, r2, c2)) in norm_rects.iter().enumerate() {
-            if r2 < base || r1 > page_hi {
-                continue;
-            }
-            let r_lo = r1.saturating_sub(base);
-            let r_hi = (r2 - base).min(crate::store::PAGE_ROWS - 1);
-            let prior = &norm_rects[..i];
-            for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+        let sh = &wb.sheets[si];
+        let fl = &sheet_flags[si];
+        let base = pi * PAGE_ROWS;
+        let page_start = out.len();
+        if norm_rects.is_empty() {
+            for (col, slab) in page.cols.iter_entries() {
                 if !scan_slab_in_range(
                     wb,
                     si,
                     sh,
                     prep,
-                    style_cache_ref,
-                    has_any_styles,
-                    style0_general,
+                    style_cache,
+                    fl.has_any_styles,
+                    fl.has_row_styles,
+                    pi,
                     base,
                     col,
                     slab,
-                    r_lo,
-                    r_hi,
-                    prior,
+                    0,
+                    PAGE_ROWS - 1,
+                    &[],
                     visited,
                     cancelled,
                     out,
@@ -725,60 +1091,128 @@ fn search_rects_pages_parallel(
                     return false;
                 }
             }
+        } else {
+            let page_hi = base + PAGE_ROWS - 1;
+            for (i, &(r1, c1, r2, c2)) in norm_rects.iter().enumerate() {
+                if r2 < base || r1 > page_hi {
+                    continue;
+                }
+                let r_lo = r1.saturating_sub(base);
+                let r_hi = (r2 - base).min(PAGE_ROWS - 1);
+                let prior = &norm_rects[..i];
+                for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+                    if !scan_slab_in_range(
+                        wb,
+                        si,
+                        sh,
+                        prep,
+                        style_cache,
+                        fl.has_any_styles,
+                        fl.has_row_styles,
+                        pi,
+                        base,
+                        col,
+                        slab,
+                        r_lo,
+                        r_hi,
+                        prior,
+                        visited,
+                        cancelled,
+                        out,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Within a single 256-row page, sorting hits into row-major order fits in L1 cache
+        // and guarantees globally sorted `(sheet, row, col)` output without any global sort!
+        if sort_page_row_major && out.len() - page_start > 1 {
+            out[page_start..].sort_unstable_by_key(|h| (h.row, h.col));
         }
         true
     };
 
-    if pages.len() < 8 || threads <= 1 {
+    let workers = data_pool::max_workers().min(work.len());
+    let use_parallel = workers >= 2 && work.len() >= 4 && total_cells >= 8_192;
+
+    let mut merged = if !use_parallel {
         let mut out = Vec::new();
         let mut visited = 0usize;
-        for (pi, page) in pages {
-            if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return None;
+        let ok = crate::formula::with_date_system(wb.date_system, || {
+            for &(si, pi, page) in &work {
+                if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return false;
+                }
+                if !scan_one_page(si, pi, page, &mut visited, &mut out) {
+                    return false;
+                }
             }
-            if !scan_page(pi, page, &mut visited, &mut out) {
-                return None;
-            }
+            true
+        });
+        if !ok {
+            return None;
         }
-        return Some(out);
-    }
-
-    let chunk_size = pages.len().div_ceil(threads);
-    let aborted = std::sync::atomic::AtomicBool::new(false);
-    let partial: Vec<Vec<Hit>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = pages
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let aborted_ref = &aborted;
-                scope.spawn(move || {
+        out
+    } else {
+        let n_chunks = (workers * 4).min(work.len());
+        let chunk_len = work.len().div_ceil(n_chunks);
+        let mut partial: Vec<Vec<Hit>> = vec![Vec::new(); n_chunks];
+        let partial_ptr = partial.as_mut_ptr() as usize;
+        let next_ci = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        data_pool::run_parallel(workers, |_| {
+            crate::formula::with_date_system(wb.date_system, || {
+                let mut visited = 0usize;
+                loop {
+                    if aborted.load(Ordering::Relaxed)
+                        || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        aborted.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let ci = next_ci.fetch_add(1, Ordering::Relaxed);
+                    if ci >= n_chunks {
+                        break;
+                    }
+                    let start = ci * chunk_len;
+                    if start >= work.len() {
+                        continue;
+                    }
+                    let end = (start + chunk_len).min(work.len());
                     let mut local = Vec::new();
-                    let mut visited = 0usize;
-                    for &(pi, page) in chunk {
-                        if aborted_ref.load(std::sync::atomic::Ordering::Relaxed)
-                            || cancelled
-                                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    for &(si, pi, page) in &work[start..end] {
+                        if aborted.load(Ordering::Relaxed)
+                            || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
                         {
-                            aborted_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return Vec::new();
+                            aborted.store(true, Ordering::Relaxed);
+                            return;
                         }
-                        if !scan_page(pi, page, &mut visited, &mut local) {
-                            aborted_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return Vec::new();
+                        if !scan_one_page(si, pi, page, &mut visited, &mut local) {
+                            aborted.store(true, Ordering::Relaxed);
+                            return;
                         }
                     }
-                    local
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-    });
-    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    let total: usize = partial.iter().map(Vec::len).sum();
-    let mut merged = Vec::with_capacity(total);
-    for v in partial {
-        merged.extend(v);
+                    // Safety: each chunk index `ci` is claimed by at most one worker.
+                    unsafe {
+                        *(partial_ptr as *mut Vec<Hit>).add(ci) = local;
+                    }
+                }
+            });
+        });
+        if aborted.load(Ordering::Relaxed) {
+            return None;
+        }
+        let total: usize = partial.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for v in partial {
+            out.extend(v);
+        }
+        out
+    };
+
+    if order == SearchOrder::ColumnMajor {
+        merged.sort_unstable_by_key(|h| (h.sheet, h.col, h.row));
     }
     Some(merged)
 }
@@ -795,30 +1229,25 @@ pub fn scoped_hits(
         return Vec::new();
     }
     let prep = PreparedSearch::new(needle, opts);
-    let mut hits = Vec::new();
-    for (si, sh) in wb.sheets.iter().enumerate() {
-        if sheet.is_some_and(|only| only != si) { continue; }
-        if opts.in_comments {
+    if opts.in_comments {
+        let mut hits = Vec::new();
+        for (si, sh) in wb.sheets.iter().enumerate() {
+            if sheet.is_some_and(|only| only != si) {
+                continue;
+            }
             let Some(comment_hits) =
                 search_comments_on_sheet(wb, si, sh, rects, &prep, Some(cancelled))
             else {
                 return Vec::new();
             };
             hits.extend(comment_hits);
-            continue;
         }
-        let sheet_hits = if rects.is_empty() {
-            search_sheet_pages_parallel(wb, si, sh, &prep, Some(cancelled))
-        } else {
-            search_rects_pages_parallel(wb, si, sh, rects, &prep, Some(cancelled))
-        };
-        let Some(sheet_hits) = sheet_hits else {
-            return Vec::new();
-        };
-        hits.extend(sheet_hits);
+        hits.sort_unstable_by_key(|h| ordered_key(h, order));
+        return hits;
     }
-    hits.sort_unstable_by_key(|h| ordered_key(h, order));
-    hits
+    let style_cache = StyleSearchCache::build(&wb.styles, opts);
+    search_workbook_pages(wb, sheet, rects, &prep, &style_cache, order, Some(cancelled))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -893,20 +1322,11 @@ fn matches_at(wb: &Workbook, sheet: usize, row: u32, col: u32, cell: &Cell,
               needle: &str, opts: &SearchOpts) -> bool {
     let prep = PreparedSearch::new(needle, opts);
     if let Some(sh) = wb.sheets.get(sheet) {
-        let has_any_styles =
-            !sh.styles.is_empty() || !sh.row_styles.is_empty() || !sh.col_styles.is_empty();
-        let style0_general = is_general_format(&wb.styles.get(0).format);
-        let style_cache = StyleSearchCache::build(&wb.styles);
-        return prep.matches_cell_on_sheet(
-            wb,
-            sh,
-            &style_cache,
-            has_any_styles,
-            style0_general,
-            row,
-            col,
-            crate::store::CellView::Cell(cell),
-        );
+        let style_cache = StyleSearchCache::build(&wb.styles, opts);
+        let sid = sh.style_of(row, col);
+        return crate::formula::with_date_system(wb.date_system, || {
+            prep.matches_cell_with_sid(wb, &style_cache, sid, crate::store::CellView::Cell(cell))
+        });
     }
     let Some(text) = cell_text_at(wb, sheet, row, col, cell, opts.in_formula) else {
         return false;
@@ -922,24 +1342,11 @@ pub fn hits_in_sheet(
     opts: &SearchOpts,
     order: SearchOrder,
 ) -> Vec<Hit> {
-    let has_fmt = opts.match_fill.is_some() || opts.match_bold.is_some();
-    if needle.is_empty() && !has_fmt {
+    if sheet >= wb.sheets.len() {
         return Vec::new();
     }
-    let Some(sh) = wb.sheets.get(sheet) else {
-        return Vec::new();
-    };
-    let prep = PreparedSearch::new(needle, opts);
-    let mut out = if opts.in_comments {
-        search_comments_on_sheet(wb, sheet, sh, &[], &prep, None).unwrap_or_default()
-    } else {
-        search_sheet_pages_parallel(wb, sheet, sh, &prep, None).unwrap_or_default()
-    };
-    match order {
-        SearchOrder::RowMajor => out.sort_unstable(),
-        SearchOrder::ColumnMajor => out.sort_unstable_by_key(|h| (h.sheet, h.col, h.row)),
-    }
-    out
+    let never = AtomicBool::new(false);
+    scoped_hits(wb, Some(sheet), &[], needle, opts, order, &never)
 }
 
 /// 一张表某个矩形内的命中（稀疏页块过滤），按指定顺序排序。
@@ -951,24 +1358,11 @@ pub fn hits_in_rect(
     opts: &SearchOpts,
     order: SearchOrder,
 ) -> Vec<Hit> {
-    let has_fmt = opts.match_fill.is_some() || opts.match_bold.is_some();
-    if needle.is_empty() && !has_fmt {
+    if sheet >= wb.sheets.len() {
         return Vec::new();
     }
-    let Some(sh) = wb.sheets.get(sheet) else {
-        return Vec::new();
-    };
-    let prep = PreparedSearch::new(needle, opts);
-    let mut out = if opts.in_comments {
-        search_comments_on_sheet(wb, sheet, sh, &[rect], &prep, None).unwrap_or_default()
-    } else {
-        search_rects_pages_parallel(wb, sheet, sh, &[rect], &prep, None).unwrap_or_default()
-    };
-    match order {
-        SearchOrder::RowMajor => out.sort_unstable(),
-        SearchOrder::ColumnMajor => out.sort_unstable_by_key(|h| (h.sheet, h.col, h.row)),
-    }
-    out
+    let never = AtomicBool::new(false);
+    scoped_hits(wb, Some(sheet), &[rect], needle, opts, order, &never)
 }
 
 /// 工作表（Some）或整个工作簿（None）的命中，按 (表, 行, 列) 升序。
@@ -979,14 +1373,8 @@ pub fn hits(
     opts: &SearchOpts,
     order: SearchOrder,
 ) -> Vec<Hit> {
-    let mut out = Vec::new();
-    for si in 0..wb.sheets.len() {
-        if sheet.is_some_and(|only| only != si) {
-            continue;
-        }
-        out.extend(hits_in_sheet(wb, si, needle, opts, order));
-    }
-    out
+    let never = AtomicBool::new(false);
+    scoped_hits(wb, sheet, &[], needle, opts, order, &never)
 }
 
 /// 循环取下一处；`cur` 为当前活动格。forward=false 时反向。
