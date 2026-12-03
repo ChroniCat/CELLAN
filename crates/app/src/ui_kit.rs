@@ -19,11 +19,15 @@ pub const ACCENT: Color32 = Color32::from_rgb(33, 115, 70);
 /// 分区分隔线 / 控件边框
 pub const BORDER: Color32 = Color32::from_rgb(208, 208, 208);
 
-/// CELLAN 品牌色板：瑞士极简 2×2 几何 C-网格（深海蓝 C + 翡翠青与叠层薄荷绿协同格，取自官方矢量标志）。
+/// CELLAN 品牌色板：Material 3 双区极光流体 2×2 C-网格（蓝紫电光 C + 青翠翡翠叠角协同格）。
+/// `BRAND_NAVY` 保持高对比度墨水深蓝，供浅色主题徽章/按钮图标与无障碍文字墨水使用。
 pub const BRAND_NAVY: Color32 = Color32::from_rgb(31, 69, 158);
-pub const BRAND_MINT: Color32 = Color32::from_rgb(15, 168, 126);
-pub const BRAND_AQUA: Color32 = Color32::from_rgb(69, 214, 172);
-pub const BRAND_AQUA_LIGHT: Color32 = Color32::from_rgb(132, 238, 208);
+#[allow(dead_code)]
+pub const BRAND_MINT: Color32 = Color32::from_rgb(16, 185, 129);
+#[allow(dead_code)]
+pub const BRAND_AQUA: Color32 = Color32::from_rgb(6, 182, 212);
+#[allow(dead_code)]
+pub const BRAND_AQUA_LIGHT: Color32 = Color32::from_rgb(153, 246, 228);
 
 /// 悬浮卡片：纯白四圆角卡片浮于柔和 PAGE_BG 之上，配清晰利落的 1px CARD_BORDER（与 Light 调色板对齐）。
 pub const PAGE_BG: Color32 = Color32::from_rgb(243, 245, 248);
@@ -36,118 +40,512 @@ pub const HOVER_ON_PAGE: Color32 = Color32::from_rgb(231, 236, 243);
 /// 卡片圆角：功能区卡片 8px
 pub const CARD_R: u8 = 8;
 
-/// 纯矢量绘制 CELLAN 品牌标志（240×240 归一化坐标系，与 `assets/logo.svg` 严格同源）。
-/// 结构：瑞士极简 2×2 几何 C-网格——左侧深海蓝建筑感 C，右上翡翠青单元格，
-/// 右下薄荷青单元格内置叠层高光块，象征单元格级实时无锁协同。
+const BRAND_LOGO_C_COLORS: ([f32; 3], [f32; 3], [f32; 3]) = (
+    [99.0, 102.0, 241.0],  // #6366F1
+    [59.0, 130.0, 246.0],  // #3B82F6
+    [14.0, 165.0, 233.0],  // #0EA5E9
+);
+
+#[inline]
+fn brand_rgb_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn brand_lin_t(x: f32, y: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    (((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn brand_rad_t(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    ((x - cx).hypot(y - cy) / r).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn brand_stop3_alpha(t: f32, c0: [f32; 3], a0: f32, m: f32, c1: [f32; 3], a1: f32) -> ([f32; 3], f32) {
+    if t <= m {
+        let k = (t / m).clamp(0.0, 1.0);
+        (brand_rgb_lerp(c0, c1, k), a0 + (a1 - a0) * k)
+    } else {
+        let k = ((t - m) / (1.0 - m)).clamp(0.0, 1.0);
+        (c1, a1 * (1.0 - k))
+    }
+}
+
+#[inline]
+fn brand_to_color32(rgb: [f32; 3]) -> Color32 {
+    Color32::from_rgb(
+        rgb[0].round().clamp(0.0, 255.0) as u8,
+        rgb[1].round().clamp(0.0, 255.0) as u8,
+        rgb[2].round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// 精确还原 `assets/logo.svg` 左侧 C 环的双区极光流体渐变（240×240 坐标系）。
+fn brand_eval_c_rgb(x: f32, y: f32) -> [f32; 3] {
+    let (c0, c1, c2) = BRAND_LOGO_C_COLORS;
+    let tb = brand_lin_t(x, y, 12.0, 16.0, 114.0, 224.0);
+    let mut rgb = if tb <= 0.48 {
+        brand_rgb_lerp(c0, c1, tb / 0.48)
+    } else {
+        brand_rgb_lerp(c1, c2, (tb - 0.48) / 0.52)
+    };
+    let (b1_c, b1_a) = brand_stop3_alpha(
+        brand_rad_t(x, y, 30.0, 40.0, 110.0),
+        [99.0, 102.0, 241.0],
+        1.0,
+        0.55,
+        [79.0, 70.0, 229.0],
+        0.40,
+    );
+    rgb = brand_rgb_lerp(rgb, b1_c, b1_a);
+    let (b2_c, b2_a) = brand_stop3_alpha(
+        brand_rad_t(x, y, 95.0, 206.0, 105.0),
+        [34.0, 211.0, 238.0],
+        1.0,
+        0.55,
+        [6.0, 182.0, 212.0],
+        0.50,
+    );
+    brand_rgb_lerp(rgb, b2_c, b2_a)
+}
+
+/// 精确还原 `assets/logo.svg` 右侧双格的青翠翡翠流体渐变（240×240 坐标系）。
+fn brand_eval_r_rgb(x: f32, y: f32) -> [f32; 3] {
+    let tb = brand_lin_t(x, y, 132.0, 16.0, 228.0, 224.0);
+    let mut rgb = if tb <= 0.46 {
+        brand_rgb_lerp([6.0, 182.0, 212.0], [16.0, 185.0, 129.0], tb / 0.46)
+    } else {
+        brand_rgb_lerp([16.0, 185.0, 129.0], [52.0, 211.0, 153.0], (tb - 0.46) / 0.54)
+    };
+    let (b1_c, b1_a) = brand_stop3_alpha(
+        brand_rad_t(x, y, 145.0, 30.0, 100.0),
+        [56.0, 189.0, 248.0],
+        1.0,
+        0.55,
+        [6.0, 182.0, 212.0],
+        0.55,
+    );
+    rgb = brand_rgb_lerp(rgb, b1_c, b1_a);
+    let (b2_c, b2_a) = brand_stop3_alpha(
+        brand_rad_t(x, y, 222.0, 110.0, 95.0),
+        [5.0, 150.0, 105.0],
+        1.0,
+        0.60,
+        [5.0, 150.0, 105.0],
+        0.35,
+    );
+    rgb = brand_rgb_lerp(rgb, b2_c, b2_a);
+    let (b3_c, b3_a) = brand_stop3_alpha(
+        brand_rad_t(x, y, 215.0, 215.0, 110.0),
+        [110.0, 231.0, 183.0],
+        1.0,
+        0.55,
+        [52.0, 211.0, 153.0],
+        0.55,
+    );
+    brand_rgb_lerp(rgb, b3_c, b3_a)
+}
+
+/// 精确还原 `assets/logo.svg` 右下 Material 3 叠角叠加在底格上的混合色（240×240 坐标系）。
+fn brand_eval_fold_rgb(x: f32, y: f32) -> [f32; 3] {
+    let base = brand_eval_r_rgb(x, y);
+    let tf = brand_lin_t(x, y, 132.0, 128.0, 188.0, 184.0);
+    let fc = brand_rgb_lerp([236.0, 253.0, 245.0], [153.0, 246.0, 228.0], tf);
+    let fa = 0.72 + (0.35 - 0.72) * tf;
+    brand_rgb_lerp(base, fc, fa)
+}
+
+/// 计算顺时针闭合多边形每个顶点的单位外法线（屏幕坐标 y 向下），用于 sRGB 零白边羽化抗锯齿。
+fn brand_cw_outward_normals(pts: &[egui::Pos2]) -> Vec<Vec2> {
+    let n = pts.len();
+    let mut edge_n = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let d = b - a;
+        let len = d.length();
+        if len > 1e-5 {
+            edge_n.push(Vec2::new(d.y / len, -d.x / len));
+        } else {
+            edge_n.push(Vec2::ZERO);
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let n0 = edge_n[(i + n - 1) % n];
+        let n1 = edge_n[i];
+        let sum = n0 + n1;
+        let len = sum.length();
+        if len > 1e-4 {
+            let dir = sum / len;
+            let cos_half = dir.dot(n1).max(0.62);
+            out.push(dir / cos_half);
+        } else {
+            out.push(n1);
+        }
+    }
+    out
+}
+
+/// 纯矢量绘制 CELLAN 品牌标志（240×240 归一化坐标系，与 `assets/logo.svg`、`assets/app.ico` 严格同源）。
+/// 结构：Material 3 双区极光流体 2×2 C-网格——左侧紫蓝→天青流畅 C 环，右上天青→翡翠格，
+/// 右下翡翠→薄荷格配 Material 3 叠角。全程采用逐顶点 sRGB 渐变三角网 + 零白边羽化抗锯齿，
+/// 彻底规避 SRGB 纹理线性采样产生的边缘白晕，在任意尺寸与 DPI 下均锐利顺滑。
 pub fn draw_brand_logo(painter: &egui::Painter, rect: Rect) {
     let side = rect.width().min(rect.height());
     if side < 6.0 {
         return;
     }
-    let sq = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    let tx = |x: f32| sq.left() + x / 240.0 * side;
-    let ty = |y: f32| sq.top() + y / 240.0 * side;
-    let ts = |v: f32| v / 240.0 * side;
+    let ppp = painter.pixels_per_point().max(1.0);
+    let x0 = ((rect.center().x - side * 0.5) * ppp).round() / ppp;
+    let y0 = ((rect.center().y - side * 0.5) * ppp).round() / ppp;
+    let sq = Rect::from_min_size(egui::pos2(x0, y0), Vec2::splat(side));
+    let to_screen = |x: f32, y: f32| egui::pos2(sq.left() + x / 240.0 * side, sq.top() + y / 240.0 * side);
+    let to_logo = |p: egui::Pos2| ((p.x - sq.left()) / side * 240.0, (p.y - sq.top()) / side * 240.0);
+    let half_f = (0.5 / ppp).min(side * 0.04);
 
-    let dark = painter.ctx().style().visuals.dark_mode;
-    let navy = if dark {
-        Color32::from_rgb(78, 128, 244)
-    } else {
-        BRAND_NAVY
+    let mut mesh = egui::epaint::Mesh::default();
+
+    // 通用凸多边形渐变填充（同心 3 环加密渐变 + 外圈 sRGB 羽化抗锯齿，可选仅羽化部分边）
+    let fill_convex_grad = |mesh: &mut egui::epaint::Mesh,
+                            logo_pts: &[(f32, f32)],
+                            feather_edges: Option<&[bool]>,
+                            eval_rgb: &dyn Fn(f32, f32) -> [f32; 3]| {
+        let n = logo_pts.len();
+        if n < 3 {
+            return;
+        }
+        let scr_pts: Vec<egui::Pos2> = logo_pts.iter().map(|&(x, y)| to_screen(x, y)).collect();
+        let normals = brand_cw_outward_normals(&scr_pts);
+
+        // 内缩半像素得到内轮廓（不透明）；外扩半像素得到羽化外轮廓（全零透明）。
+        // 即使某条边在 `feather_edges` 中关闭外羽化，也统一沿法线内缩半像素，
+        // 保证叠层与底格的外轮廓逐像素精确重合、不露底缝也不外溢。
+        let mut inner = Vec::with_capacity(n);
+        let mut outer = Vec::with_capacity(n);
+        for i in 0..n {
+            let shift = normals[i] * half_f;
+            inner.push(scr_pts[i] - shift);
+            outer.push(scr_pts[i] + shift);
+        }
+
+        // 质心 + 3 圈同心细分环，确保径向光晕在块内部无比顺滑
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        for &(x, y) in logo_pts {
+            cx += x;
+            cy += y;
+        }
+        cx /= n as f32;
+        cy /= n as f32;
+        let center_scr = to_screen(cx, cy);
+        let center_idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(center_scr, brand_to_color32(eval_rgb(cx, cy)));
+
+        let ring_t = [0.38f32, 0.72f32, 1.0f32];
+        let mut ring_bases = [0u32; 3];
+        for (ri, &t) in ring_t.iter().enumerate() {
+            ring_bases[ri] = mesh.vertices.len() as u32;
+            for i in 0..n {
+                let p = if ri == 2 {
+                    inner[i]
+                } else {
+                    egui::pos2(
+                        center_scr.x + (inner[i].x - center_scr.x) * t,
+                        center_scr.y + (inner[i].y - center_scr.y) * t,
+                    )
+                };
+                let (lx, ly) = to_logo(p);
+                mesh.colored_vertex(p, brand_to_color32(eval_rgb(lx, ly)));
+            }
+        }
+        // 中心到第 0 环
+        for i in 0..n as u32 {
+            let next = (i + 1) % (n as u32);
+            mesh.add_triangle(center_idx, ring_bases[0] + i, ring_bases[0] + next);
+        }
+        // 环与环之间
+        for ri in 0..2 {
+            let b0 = ring_bases[ri];
+            let b1 = ring_bases[ri + 1];
+            for i in 0..n as u32 {
+                let next = (i + 1) % (n as u32);
+                mesh.add_triangle(b0 + i, b1 + i, b1 + next);
+                mesh.add_triangle(b0 + i, b1 + next, b0 + next);
+            }
+        }
+        // 外圈羽化抗锯齿带（sRGB 线性到 TRANSPARENT，绝对零白边）
+        let in_base = ring_bases[2];
+        let out_base = mesh.vertices.len() as u32;
+        for &p in &outer {
+            mesh.colored_vertex(p, Color32::TRANSPARENT);
+        }
+        for i in 0..n {
+            if let Some(mask) = feather_edges {
+                if !mask[i] {
+                    continue;
+                }
+            }
+            let iu = i as u32;
+            let nu = ((i + 1) % n) as u32;
+            mesh.add_triangle(in_base + iu, out_base + iu, out_base + nu);
+            mesh.add_triangle(in_base + iu, out_base + nu, in_base + nu);
+        }
     };
-    let jade = BRAND_MINT;
-    let aqua = BRAND_AQUA;
-    let aqua_hi = BRAND_AQUA_LIGHT;
 
-    // 按四角独立半径绘制凸圆角矩形 [nw, ne, se, sw]
-    let fill_rrect4 = |p: &egui::Painter, x0: f32, y0: f32, w: f32, h: f32, rad: [f32; 4], col: Color32| {
-        let max_r = (w * 0.49).min(h * 0.49);
-        let [nw, ne, se, sw] = rad.map(|r| r.clamp(0.0, max_r));
-        const SEG: usize = 6;
+    // 构造顺时针圆角矩形点列（每角 8 段圆弧）
+    let build_rrect = |x: f32, y: f32, w: f32, h: f32, rad: [f32; 4]| -> Vec<(f32, f32)> {
+        const SEG: usize = 7;
+        let [nw, ne, se, sw] = rad;
+        let corners = [
+            (x + w - ne, y + ne, ne, -std::f32::consts::FRAC_PI_2, 0.0f32, (x + w, y)),
+            (x + w - se, y + h - se, se, 0.0, std::f32::consts::FRAC_PI_2, (x + w, y + h)),
+            (x + sw, y + h - sw, sw, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, (x, y + h)),
+            (x + nw, y + nw, nw, std::f32::consts::PI, 1.5 * std::f32::consts::PI, (x, y)),
+        ];
         let mut pts = Vec::with_capacity(4 * (SEG + 1));
-        let push_corner = |pts: &mut Vec<egui::Pos2>, cx: f32, cy: f32, r: f32, a0: f32, corner: egui::Pos2| {
+        for (cx, cy, r, a0, a1, corner) in corners {
             if r <= 0.05 {
                 pts.push(corner);
             } else {
                 for k in 0..=SEG {
-                    let a = a0 + std::f32::consts::FRAC_PI_2 * (k as f32 / SEG as f32);
-                    pts.push(egui::pos2(cx + r * a.cos(), cy + r * a.sin()));
+                    let a = a0 + (a1 - a0) * (k as f32 / SEG as f32);
+                    pts.push((cx + r * a.cos(), cy + r * a.sin()));
                 }
             }
+        }
+        pts
+    };
+
+    // ---------------- 1. 左侧紫蓝→天青 C 环（无自交连续条带 + 闭合外轮廓零白边羽化） ----------------
+    {
+        let mut outer_side: Vec<(f32, f32)> = Vec::with_capacity(48);
+        let mut inner_side: Vec<(f32, f32)> = Vec::with_capacity(48);
+        let push_pair = |o: &mut Vec<(f32, f32)>, i: &mut Vec<(f32, f32)>, op: (f32, f32), ip: (f32, f32)| {
+            o.push(op);
+            i.push(ip);
         };
-        push_corner(&mut pts, x0 + w - ne, y0 + ne, ne, -std::f32::consts::FRAC_PI_2, egui::pos2(x0 + w, y0));
-        push_corner(&mut pts, x0 + w - se, y0 + h - se, se, 0.0, egui::pos2(x0 + w, y0 + h));
-        push_corner(&mut pts, x0 + sw, y0 + h - sw, sw, std::f32::consts::FRAC_PI_2, egui::pos2(x0, y0 + h));
-        push_corner(&mut pts, x0 + nw, y0 + nw, nw, std::f32::consts::PI, egui::pos2(x0, y0));
-        p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
-    };
 
-    // 绘制 C 形内腔凹圆角倒角（三角扇填充 + 弧边微抗锯齿）
-    let fill_inner_fillet = |p: &egui::Painter, corner: egui::Pos2, center: egui::Pos2, r: f32, a0: f32, a1: f32, col: Color32| {
-        if r < 0.4 {
-            return;
+        // 上臂右端圆头：从右中点 (114, 38) 分开沿右上/右下 r=14 圆弧到 x=100
+        push_pair(&mut outer_side, &mut inner_side, (114.0, 34.0), (114.0, 42.0));
+        const CAP_SEG: usize = 6;
+        for k in 0..=CAP_SEG {
+            let t = k as f32 / CAP_SEG as f32;
+            let ao = -std::f32::consts::FRAC_PI_2 * t;
+            let ai = std::f32::consts::FRAC_PI_2 * t;
+            push_pair(
+                &mut outer_side,
+                &mut inner_side,
+                (100.0 + 14.0 * ao.cos(), 30.0 + 14.0 * ao.sin()),
+                (100.0 + 14.0 * ai.cos(), 46.0 + 14.0 * ai.sin()),
+            );
         }
-        const SEG: usize = 8;
-        let mut mesh = egui::epaint::Mesh::default();
-        mesh.colored_vertex(corner, col);
-        let mut arc = Vec::with_capacity(SEG + 1);
+        // 上横臂
+        for k in 1..=3 {
+            let t = k as f32 / 3.0;
+            push_pair(
+                &mut outer_side,
+                &mut inner_side,
+                (100.0 + (36.0 - 100.0) * t, 16.0),
+                (100.0 + (68.0 - 100.0) * t, 60.0),
+            );
+        }
+        // 左上弯角（外 r=24 圆心 (36,40)，内 r=14 圆心 (68,74)，同步转角 -90° -> -180°）
+        const BEND_SEG: usize = 8;
+        for k in 1..=BEND_SEG {
+            let a = -std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2 * (k as f32 / BEND_SEG as f32);
+            push_pair(
+                &mut outer_side,
+                &mut inner_side,
+                (36.0 + 24.0 * a.cos(), 40.0 + 24.0 * a.sin()),
+                (68.0 + 14.0 * a.cos(), 74.0 + 14.0 * a.sin()),
+            );
+        }
+        // 左竖干
+        for k in 1..=5 {
+            let t = k as f32 / 5.0;
+            push_pair(
+                &mut outer_side,
+                &mut inner_side,
+                (12.0, 40.0 + (200.0 - 40.0) * t),
+                (54.0, 74.0 + (166.0 - 74.0) * t),
+            );
+        }
+        // 左下弯角（外 r=24 圆心 (36,200)，内 r=14 圆心 (68,166)，同步转角 180° -> 90°）
+        for k in 1..=BEND_SEG {
+            let a = std::f32::consts::PI - std::f32::consts::FRAC_PI_2 * (k as f32 / BEND_SEG as f32);
+            push_pair(
+                &mut outer_side,
+                &mut inner_side,
+                (36.0 + 24.0 * a.cos(), 200.0 + 24.0 * a.sin()),
+                (68.0 + 14.0 * a.cos(), 166.0 + 14.0 * a.sin()),
+            );
+        }
+        // 下横臂
+        for k in 1..=3 {
+            let t = k as f32 / 3.0;
+            push_pair(
+                &mut outer_side,
+                &mut inner_side,
+                (36.0 + (100.0 - 36.0) * t, 224.0),
+                (68.0 + (100.0 - 68.0) * t, 180.0),
+            );
+        }
+        // 下臂右端圆头
+        for k in 1..=CAP_SEG {
+            let t = k as f32 / CAP_SEG as f32;
+            let ao = std::f32::consts::FRAC_PI_2 * (1.0 - t);
+            let ai = -std::f32::consts::FRAC_PI_2 * (1.0 - t);
+            push_pair(
+                &mut outer_side,
+                &mut inner_side,
+                (100.0 + 14.0 * ao.cos(), 210.0 + 14.0 * ao.sin()),
+                (100.0 + 14.0 * ai.cos(), 194.0 + 14.0 * ai.sin()),
+            );
+        }
+        push_pair(&mut outer_side, &mut inner_side, (114.0, 206.0), (114.0, 198.0));
+
+        // 拼成顺时针闭合外轮廓：inner_side 正序 + outer_side 逆序（屏幕坐标系 y 向下，经核对为严格顺时针）
+        let m = outer_side.len();
+        let mut loop_scr: Vec<egui::Pos2> = Vec::with_capacity(2 * m);
+        for &(x, y) in &inner_side {
+            loop_scr.push(to_screen(x, y));
+        }
+        for &(x, y) in outer_side.iter().rev() {
+            loop_scr.push(to_screen(x, y));
+        }
+        let normals = brand_cw_outward_normals(&loop_scr);
+        let loop_n = loop_scr.len();
+
+        let mut in_ring = Vec::with_capacity(loop_n);
+        let mut out_ring = Vec::with_capacity(loop_n);
+        for i in 0..loop_n {
+            let sh = normals[i] * half_f;
+            in_ring.push(loop_scr[i] - sh);
+            out_ring.push(loop_scr[i] + sh);
+        }
+
+        // 添加内轮廓顶点（与外羽化带共享）
+        let in_base = mesh.vertices.len() as u32;
+        for &p in &in_ring {
+            let (lx, ly) = to_logo(p);
+            mesh.colored_vertex(p, brand_to_color32(brand_eval_c_rgb(lx, ly)));
+        }
+        // 中轴采样顶点，进一步提升横截面渐变精度
+        let mid_base = mesh.vertices.len() as u32;
+        for k in 0..m {
+            let pi = in_ring[k];
+            let po = in_ring[loop_n - 1 - k];
+            let pm = egui::pos2((pi.x + po.x) * 0.5, (pi.y + po.y) * 0.5);
+            let (lx, ly) = to_logo(pm);
+            mesh.colored_vertex(pm, brand_to_color32(brand_eval_c_rgb(lx, ly)));
+        }
+        // 两排内部三角带连接 inner <-> mid <-> outer
+        for k in 0..(m - 1) {
+            let i0 = in_base + k as u32;
+            let i1 = in_base + (k + 1) as u32;
+            let m0 = mid_base + k as u32;
+            let m1 = mid_base + (k + 1) as u32;
+            let o0 = in_base + (loop_n - 1 - k) as u32;
+            let o1 = in_base + (loop_n - 2 - k) as u32;
+            mesh.add_triangle(i0, m0, m1);
+            mesh.add_triangle(i0, m1, i1);
+            mesh.add_triangle(m0, o0, o1);
+            mesh.add_triangle(m0, o1, m1);
+        }
+        // 外圈完整闭合零白边羽化抗锯齿带
+        let out_base = mesh.vertices.len() as u32;
+        for &p in &out_ring {
+            mesh.colored_vertex(p, Color32::TRANSPARENT);
+        }
+        for i in 0..loop_n {
+            let iu = i as u32;
+            let nu = ((i + 1) % loop_n) as u32;
+            mesh.add_triangle(in_base + iu, out_base + iu, out_base + nu);
+            mesh.add_triangle(in_base + iu, out_base + nu, in_base + nu);
+        }
+    }
+
+    // ---------------- 2. 右上天青→翡翠单元格（132..228 × 16..112，r=24） ----------------
+    let tr_pts = build_rrect(132.0, 16.0, 96.0, 96.0, [24.0; 4]);
+    fill_convex_grad(&mut mesh, &tr_pts, None, &brand_eval_r_rgb);
+
+    // ---------------- 3. 右下翡翠→薄荷单元格 + Material 3 叠角（132..228 × 128..224，r=24） ----------------
+    // 在顶边 x=188 与左边 y=184 处插入极窄切分点，使底格属于叠角段的外缘羽化直接采用叠角色，
+    // 非叠角段严格保持纯翡翠色——既零露底绿点、零串色，又保持整块外轮廓单层完美抗锯齿。
+    {
+        const SEG: usize = 7;
+        let mut br_pts: Vec<(f32, f32)> = Vec::with_capacity(4 * (SEG + 1) + 4);
+        // 顶边分段：(156,128) 经 (187.95,128) | (188.05,128) 到右上圆角 (204,128)
+        br_pts.push((187.95, 128.0));
+        br_pts.push((188.05, 128.0));
+        // 右上角 r=24 圆心 (204, 152)
         for k in 0..=SEG {
-            let a = a0 + (a1 - a0) * (k as f32 / SEG as f32);
-            let pt = egui::pos2(center.x + r * a.cos(), center.y + r * a.sin());
-            mesh.colored_vertex(pt, col);
-            arc.push(pt);
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (k as f32 / SEG as f32);
+            br_pts.push((204.0 + 24.0 * a.cos(), 152.0 + 24.0 * a.sin()));
         }
-        for k in 0..SEG as u32 {
-            mesh.add_triangle(0, 1 + k, 2 + k);
+        // 右下角 r=24 圆心 (204, 200)
+        for k in 0..=SEG {
+            let a = std::f32::consts::FRAC_PI_2 * (k as f32 / SEG as f32);
+            br_pts.push((204.0 + 24.0 * a.cos(), 200.0 + 24.0 * a.sin()));
         }
-        p.add(egui::Shape::mesh(mesh));
-        if side >= 14.0 {
-            // 沿弧线内缩 0.35px 补一条微细抗锯齿边，消除三角扇斜边锯齿
-            let r_aa = (r + 0.35).max(0.5);
-            let aa_pts: Vec<egui::Pos2> = (0..=SEG)
-                .map(|k| {
-                    let a = a0 + (a1 - a0) * (k as f32 / SEG as f32);
-                    egui::pos2(center.x + r_aa * a.cos(), center.y + r_aa * a.sin())
-                })
-                .collect();
-            p.add(egui::Shape::line(aa_pts, Stroke::new(0.75, col)));
+        // 左下角 r=24 圆心 (156, 200)
+        for k in 0..=SEG {
+            let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (k as f32 / SEG as f32);
+            br_pts.push((156.0 + 24.0 * a.cos(), 200.0 + 24.0 * a.sin()));
         }
-    };
+        // 左边分段：(132,200) 经 (132,184.05) | (132,183.95) 到左上圆角 (132,152)
+        br_pts.push((132.0, 184.05));
+        br_pts.push((132.0, 183.95));
+        // 左上角 r=24 圆心 (156, 152)
+        for k in 0..=SEG {
+            let a = std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * (k as f32 / SEG as f32);
+            br_pts.push((156.0 + 24.0 * a.cos(), 152.0 + 24.0 * a.sin()));
+        }
+        let eval_br_split = |x: f32, y: f32| {
+            // 仅外缘属于叠角区段 (x <= 188.0 && y <= 184.0) 采样叠角色，内部统一由上方 fold 叠片精确绘制
+            if x <= 188.0 && y <= 184.0 && (x <= 156.5 || y <= 152.5 || (x <= 188.0 && y <= 132.0) || (x <= 136.0 && y <= 184.0)) {
+                brand_eval_fold_rgb(x, y)
+            } else {
+                brand_eval_r_rgb(x, y)
+            }
+        };
+        fill_convex_grad(&mut mesh, &br_pts, None, &eval_br_split);
+    }
 
-    // 1. 左侧深海蓝建筑感 C（0..111 × 0..240，壁厚 38，外圆角 22，内倒角 14，右口平齐）
-    let r_out = ts(22.0);
-    let r_in = ts(14.0);
-    let r_cell = ts(20.0);
-    let r_hi = ts(16.0);
+    // 叠角凸多边形（左上 r=24 与右下格共享完全一致的内缩边界；仅在内侧右边、右下 r=20 圆弧与底边做羽化抗锯齿）
+    {
+        const SEG: usize = 7;
+        let mut fold_pts: Vec<(f32, f32)> = Vec::with_capacity(2 * SEG + 4);
+        let mut feather_mask: Vec<bool> = Vec::with_capacity(2 * SEG + 4);
 
-    fill_rrect4(painter, tx(0.0), ty(0.0), ts(38.0), ts(240.0), [r_out, 0.0, 0.0, r_out], navy);
-    fill_rrect4(painter, tx(22.0), ty(0.0), ts(89.0), ts(38.0), [0.0, 0.0, 0.0, 0.0], navy);
-    fill_rrect4(painter, tx(22.0), ty(202.0), ts(89.0), ts(38.0), [0.0, 0.0, 0.0, 0.0], navy);
-    fill_inner_fillet(
-        painter,
-        egui::pos2(tx(37.5), ty(37.5)),
-        egui::pos2(tx(52.0), ty(52.0)),
-        r_in,
-        -std::f32::consts::FRAC_PI_2,
-        -std::f32::consts::PI,
-        navy,
-    );
-    fill_inner_fillet(
-        painter,
-        egui::pos2(tx(37.5), ty(202.5)),
-        egui::pos2(tx(52.0), ty(188.0)),
-        r_in,
-        std::f32::consts::PI,
-        std::f32::consts::FRAC_PI_2,
-        navy,
-    );
+        // 右上直角 (188, 128) -> 右下圆弧 r=20 圆心 (168, 164) -> 左下直角 (132, 184) -> 左上圆弧 r=24 圆心 (156, 152)
+        fold_pts.push((188.0, 128.0));
+        feather_mask.push(true); // 内部右侧直边 (188,128)->(188,164)
+        for k in 0..=SEG {
+            let a = std::f32::consts::FRAC_PI_2 * (k as f32 / SEG as f32);
+            fold_pts.push((168.0 + 20.0 * a.cos(), 164.0 + 20.0 * a.sin()));
+            feather_mask.push(true); // 右下圆弧与内部底边 (168,184)->(132,184)
+        }
+        fold_pts.push((132.0, 184.0));
+        feather_mask.push(false); // 贴合右下格左外边，不额外羽化
+        for k in 0..=SEG {
+            let a = std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * (k as f32 / SEG as f32);
+            fold_pts.push((156.0 + 24.0 * a.cos(), 152.0 + 24.0 * a.sin()));
+            feather_mask.push(false); // 贴合右下格左上外圆角与顶外边，不额外羽化
+        }
+        fill_convex_grad(&mut mesh, &fold_pts, Some(&feather_mask), &brand_eval_fold_rgb);
+    }
 
-    // 2. 右上翡翠青单元格（129..240 × 0..111）
-    fill_rrect4(painter, tx(129.0), ty(0.0), ts(111.0), ts(111.0), [0.0, r_out, r_cell, r_cell], jade);
-
-    // 3. 右下薄荷青协同格 + 内置叠层同步高光块（129..240 × 129..240）
-    fill_rrect4(painter, tx(129.0), ty(129.0), ts(111.0), ts(111.0), [r_cell, r_cell, r_out, 0.0], aqua);
-    fill_rrect4(painter, tx(129.0), ty(129.0), ts(79.0), ts(79.0), [r_cell, 0.0, r_hi, 0.0], aqua_hi);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Chrome 风格标签页轮廓：顶部圆角 + 底部左右外撇凹圆角平滑过渡到底栏，避免“上圆下尖”。
@@ -3964,6 +4362,16 @@ mod state_tests {
 
     #[test]
     fn brand_logo_renders_across_sizes_and_themes() {
+        // Verify Fusion B gradient evaluator endpoints match SVG palette (indigo-blue C -> cyan-emerald cells)
+        let c_top = brand_to_color32(brand_eval_c_rgb(30.0, 40.0));
+        let c_bot = brand_to_color32(brand_eval_c_rgb(95.0, 206.0));
+        let r_tr = brand_to_color32(brand_eval_r_rgb(150.0, 35.0));
+        let r_br = brand_to_color32(brand_eval_r_rgb(215.0, 215.0));
+        assert!(c_top.b() > 200 && c_top.r() > 70, "C top should be indigo-blue, got {c_top:?}");
+        assert!(c_bot.b() > 200 && c_bot.g() > 170, "C bottom should flow to cyan, got {c_bot:?}");
+        assert!(r_tr.g() > 150 && r_tr.b() > 180, "TR cell should be cyan-teal, got {r_tr:?}");
+        assert!(r_br.g() > 200, "BR cell should be vivid mint-emerald, got {r_br:?}");
+
         for dark in [false, true] {
             let ctx = egui::Context::default();
             ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
@@ -3976,7 +4384,23 @@ mod state_tests {
                     }
                 });
             });
-            assert!(!out.shapes.is_empty(), "brand logo should emit vector shapes");
+            let vector_meshes: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(0) && !m.indices.is_empty() => Some(m),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                vector_meshes.len() >= 5,
+                "expected >= 5 pure-vector gradient meshes for sides >= 6.0 (dark={dark}), got {}",
+                vector_meshes.len()
+            );
+            assert!(
+                vector_meshes.iter().all(|m| m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT)),
+                "each logo mesh should include zero-halo transparent feather ring"
+            );
         }
     }
 
