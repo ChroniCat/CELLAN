@@ -289,6 +289,18 @@ impl DataValidation {
             _ => m.to_string(),
         })
     }
+
+    /// 校验该规则时是否需要调用公式求值器（自定义公式或非常量阈值公式）。
+    pub fn needs_formula_eval(&self, sys: crate::model::DateSystem) -> bool {
+        match self.kind {
+            DvKind::Any | DvKind::List => false,
+            DvKind::Custom => !self.f1.trim().is_empty(),
+            DvKind::Whole | DvKind::Decimal | DvKind::Date | DvKind::Time | DvKind::TextLength => {
+                parse_bound_in(&self.f1, sys).is_none()
+                    || (self.op.needs_pair() && parse_bound_in(&self.f2, sys).is_none())
+            }
+        }
+    }
 }
 
 impl Default for DataValidation {
@@ -1638,7 +1650,11 @@ where
             if f.is_empty() {
                 return true;
             }
-            matches!(formula_eval(f, r, c), crate::formula::FValue::Bool(true))
+            match formula_eval(f, r, c) {
+                crate::formula::FValue::Bool(true) => true,
+                crate::formula::FValue::Number(n) => n.is_finite() && n != 0.0,
+                _ => false,
+            }
         }
         DvKind::TextLength => {
             let len = value.with_display_str(|s| s.chars().count()) as f64;
@@ -1913,6 +1929,24 @@ mod tests {
         let custom = DataValidation { kind: DvKind::Custom, f1: "MOD(A1,2)=0".into(), ..Default::default() };
         assert!(validate(&custom, &Value::Number(4.0), &sh, 0, 0, |_, _, _| crate::formula::FValue::Bool(true)));
         assert!(!validate(&custom, &Value::Number(4.0), &sh, 0, 0, |_, _, _| crate::formula::FValue::Bool(false)));
+        assert!(validate(&custom, &Value::Number(4.0), &sh, 0, 0, |_, _, _| crate::formula::FValue::Number(2.0)));
+        assert!(!validate(&custom, &Value::Number(4.0), &sh, 0, 0, |_, _, _| crate::formula::FValue::Number(0.0)));
+        assert!(!validate(&custom, &Value::Number(4.0), &sh, 0, 0, |_, _, _| crate::formula::FValue::Error(crate::formula::ErrKind::Value)));
+        assert!(!validate(&custom, &Value::Number(4.0), &sh, 0, 0, |_, _, _| crate::formula::FValue::Text("TRUE".into())));
+
+        let sys = crate::model::DateSystem::default();
+        assert!(custom.needs_formula_eval(sys));
+        assert!(!dv.needs_formula_eval(sys));
+        let formula_bound = DataValidation {
+            kind: DvKind::Whole,
+            op: DvOp::Between,
+            f1: "1".into(),
+            f2: "=$B$1".into(),
+            ..Default::default()
+        };
+        assert!(formula_bound.needs_formula_eval(sys));
+        let list = DataValidation { kind: DvKind::List, f1: "=$A$1:$A$3".into(), ..Default::default() };
+        assert!(!list.needs_formula_eval(sys));
     }
 
     #[test]

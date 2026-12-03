@@ -250,6 +250,15 @@ pub(crate) fn subtract_rect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) ->
 impl SheetApp {
     pub(super) fn replace_validation_rule(&mut self, rect: (u32, u32, u32, u32),
                                           rule: Option<dv::DataValidation>) -> bool {
+        self.replace_validation_rule_labeled(rect, rule, "设置数据验证")
+    }
+
+    pub(crate) fn replace_validation_rule_labeled(
+        &mut self,
+        rect: (u32, u32, u32, u32),
+        rule: Option<dv::DataValidation>,
+        set_label: &str,
+    ) -> bool {
         if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
             self.status = "工作表受保护，无法更改数据验证".into();
             return false;
@@ -277,7 +286,7 @@ impl SheetApp {
             rule.ranges = vec![rect];
             sheet.dv.push(rule);
             changed = true;
-            "设置数据验证"
+            set_label
         } else if !changed {
             return false;
         } else {

@@ -552,6 +552,8 @@ struct EditState {
     /// 当前是否处于输入法组合态（收到非空 Preedit 置 true，Commit/空 Preedit/Disabled 清 false），
     /// 防止中文 IME 按 ↑↓ 选候选词的中间帧误触发方向键提交拼音。
     ime_composing: bool,
+    /// 最近一次被数据验证「停止」样式拦截时的错误提示，在编辑格旁醒目展示，修改内容后自动清除。
+    dv_error: Option<String>,
     /// 缓存公式/文本排版 `Galley` `(buf, caret_if_formula, color_rgba, font_size_bits, wrap_w_bits, Arc<Galley>)`，
     /// 避免光标闪烁帧重复解析着色，同时在公式光标移动时即时刷新匹配括号高亮。
     cached_galley: std::cell::RefCell<
@@ -590,6 +592,7 @@ impl EditState {
             autocomplete_suffix: None,
             autocomplete_full: None,
             ime_composing: false,
+            dv_error: None,
             cached_galley: std::cell::RefCell::new(None),
             cached_max_line_w: std::cell::RefCell::new(None),
             reference_resize: None,
@@ -37662,6 +37665,7 @@ impl eframe::App for SheetApp {
                         if te.changed() {
                             clear_pick = true;
                             ed.help_dismissed_at = None;
+                            ed.dv_error = None;
                             if ed.mode == EditMode::Point {
                                 ed.mode = EditMode::Enter;
                             }

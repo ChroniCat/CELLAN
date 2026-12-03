@@ -2163,6 +2163,42 @@ impl SheetApp {
         }
 
         self.draw_page_gaps(&surface);
+        // 数据验证停止拦截提示：就近显示在当前编辑格下方（贴底时自动翻到上方），提醒用户修改或按 Esc 取消
+        if !readonly
+            && let Some(err) = self.editing.as_ref().and_then(|ed| ed.dv_error.as_deref())
+        {
+            let (r, c) = self.sel;
+            let clip = painter.clip_rect();
+            let w = 280.0_f32.min((clip.width() - 8.0).max(120.0));
+            let text = format!("{err}\n修改后按 Enter 重试，或按 Esc 取消");
+            let fg = Color32::from_rgb(148, 27, 32);
+            let galley = painter.layout(text.clone(), FontId::proportional(12.0), fg, w - 16.0);
+            let h = galley.size().y + 12.0;
+            let x = (view.x.position(c) + 2.0)
+                .clamp(clip.left() + 4.0, (clip.right() - w - 4.0).max(clip.left() + 4.0));
+            let below_y = view.y.end_position(r) + 4.0;
+            let y = if below_y + h <= clip.bottom() - 4.0 {
+                below_y
+            } else {
+                (view.y.position(r) - h - 4.0).max(clip.top() + 4.0)
+            };
+            let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
+            if clip.intersects(rect) {
+                painter.rect_filled(rect, 3.0, Color32::from_rgb(255, 242, 242));
+                painter.rect_stroke(
+                    rect,
+                    3.0,
+                    Stroke::new(1.0, Color32::from_rgb(209, 52, 56)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(rect.min + egui::vec2(8.0, 6.0), galley, fg);
+                dump.push(format!(
+                    "dv-error ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) text={:?}",
+                    r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, err
+                ));
+            }
+        }
+
         // 数据验证输入提示：Excel 在选中格下方显示提示框（showInputMessage）
         if !readonly && self.editing.is_none() {
             let tip = {
