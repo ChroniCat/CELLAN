@@ -4336,11 +4336,68 @@ impl SheetApp {
         });
     }
 
+    fn is_biff8_compat_inplace_open(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+        wb.biff8_source.is_some()
+            && wb.document_signature_source.is_none()
+            && wb.source_encryption.is_none()
+            && wb.encryption.is_none()
+            && sheetcore::xlsx::can_save_compat_diagnostics(wb, diag)
+    }
+
+    fn is_compat_inplace_load(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+        if wb.biff8_source.is_some() {
+            Self::is_biff8_compat_inplace_open(wb, diag)
+        } else {
+            sheetcore::xlsx::can_save_compat_diagnostics(wb, diag)
+        }
+    }
+
     fn should_open_load_diag(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
         if diag.has_fatal() {
-            return !sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag);
+            return !sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag)
+                && !Self::is_biff8_compat_inplace_open(wb, diag);
         }
         diag.problems.iter().any(|p| p.what == "兼容提示")
+    }
+
+    fn build_load_incomplete_notice(
+        wb: &Workbook,
+        diag: &sheetcore::xlsx::LoadDiag,
+        doc_uid: u64,
+    ) -> Option<NoticeBanner> {
+        if !diag.has_fatal() || sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag) {
+            return None;
+        }
+        let compat_inplace = Self::is_compat_inplace_load(wb, diag);
+        let (level, title, detail) = if compat_inplace {
+            let fatal = diag.problems.iter().filter(|p| p.fatal).count();
+            (
+                NoticeLevel::Warn,
+                "原格式受限兼容打开（复杂编辑需另存为）".into(),
+                format!(
+                    "已保留原文件并支持受限原位保存，复杂编辑或结构修改请使用「另存为」导出 XLSX 副本（{} 处诊断，其中 {fatal} 处原生写入受限）。",
+                    diag.problems.len()
+                ),
+            )
+        } else {
+            let summary = diag.summary();
+            (
+                NoticeLevel::Error,
+                "打开不完整，已禁止覆盖保存".into(),
+                format!("{summary}。请查看详情或使用「另存为」保存抢救副本。"),
+            )
+        };
+        Some(NoticeBanner {
+            level,
+            title,
+            detail,
+            actions: vec![
+                ("查看详情".into(), NoticeAction::OpenLoadDiag),
+                ("另存为".into(), NoticeAction::SaveAs),
+            ],
+            tag: Some("load_incomplete"),
+            target_doc_uid: Some(doc_uid),
+        })
     }
 
     /// 工作簿读取问题及原格式保存限制。
@@ -4360,7 +4417,7 @@ impl SheetApp {
         let mut close = false;
         let fatal = diag.problems.iter().filter(|p| p.fatal).count();
         let preserved_refs = sheetcore::xlsx::is_preserved_biff_reference_warning(&self.wb, &diag);
-        let compat_inplace = sheetcore::xlsx::can_save_compat_diagnostics(&self.wb, &diag);
+        let compat_inplace = Self::is_compat_inplace_load(&self.wb, &diag);
         ui_kit::window(ctx, "工作簿加载诊断", 560.0)
             .open(&mut open)
             .resizable(true)
@@ -4408,7 +4465,7 @@ impl SheetApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                     for p in &diag.problems {
-                        let qualifier = match (p.fatal, preserved_refs) {
+                        let qualifier = match (p.fatal, preserved_refs || compat_inplace) {
                             (true, true) => "（原格式保存限制）",
                             (true, false) => "（致命）",
                             _ => "",
@@ -4430,7 +4487,7 @@ impl SheetApp {
                     if ui_kit::primary_button(ui, "关闭").clicked() {
                         close = true;
                     }
-                    let save_label = if preserved_refs { "另存为副本…" } else { "另存抢救副本…" };
+                    let save_label = if preserved_refs || compat_inplace { "另存为副本…" } else { "另存抢救副本…" };
                     if ui_kit::secondary_button(ui, save_label).clicked() {
                         self.save(true);
                         self.show_load_diag = false;
@@ -4721,35 +4778,13 @@ impl SheetApp {
                             });
                         }
                     }
-                    // 不完整时必须压过普通提示：用户第一眼就要知道这份文件没读全，并挂上持久警告横幅
-                    if let Some(diag) = self.load_diag.as_ref().filter(|d| self.show_load_diag && d.has_fatal()) {
-                        let summary = diag.summary();
-                        let compat_inplace =
-                            sheetcore::xlsx::can_save_compat_diagnostics(&self.wb, diag);
-                        let (title, detail) = if compat_inplace {
-                            (
-                                "原格式受限兼容打开（复杂编辑需另存为）".into(),
-                                format!(
-                                    "{summary}。已保留原文件，仅支持受限原位保存，复杂编辑或结构修改请使用「另存为」。"
-                                ),
-                            )
-                        } else {
-                            (
-                                "打开不完整，已禁止覆盖保存".into(),
-                                format!("{summary}。请查看详情或使用「另存为」保存抢救副本。"),
-                            )
-                        };
-                        self.set_notice(NoticeBanner {
-                            level: NoticeLevel::Warn,
-                            title,
-                            detail,
-                            actions: vec![
-                                ("查看详情".into(), NoticeAction::OpenLoadDiag),
-                                ("另存为".into(), NoticeAction::SaveAs),
-                            ],
-                            tag: Some("load_incomplete"),
-                            target_doc_uid: Some(self.doc_uid),
-                        });
+                    // 不完整或原格式受限兼容时必须压过普通提示：挂上持久分级横幅，用户可随时点击「查看详情」
+                    if let Some(banner) = self
+                        .load_diag
+                        .as_ref()
+                        .and_then(|d| Self::build_load_incomplete_notice(&self.wb, d, self.doc_uid))
+                    {
+                        self.set_notice(banner);
                     }
                     eprintln!(
                         "[open] 已显示缓存值 {n} 格，距启动 {}ms",
@@ -5968,9 +6003,11 @@ impl SheetApp {
                     self.tasks.busy = false;
                     finished = true;
                     let n: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
-                    self.status = if let Some(diag) = self.load_diag.as_ref().filter(|d|
-                        d.has_fatal() && !sheetcore::xlsx::is_preserved_biff_reference_warning(&self.wb, d)
-                    ) {
+                    self.status = if let Some(diag) = self.load_diag.as_ref().filter(|d| {
+                        d.has_fatal()
+                            && !sheetcore::xlsx::is_preserved_biff_reference_warning(&self.wb, d)
+                            && !Self::is_biff8_compat_inplace_open(&self.wb, d)
+                    }) {
                         diag.summary()
                     } else if !xlinks_auto_updated.is_empty() {
                         format!(
@@ -6225,6 +6262,35 @@ impl SheetApp {
                             if let Some(b) = audit_banner {
                                 doc.notice = Some(b);
                             }
+                        }
+                        if let Some(sharing) = &doc.wb.file_sharing {
+                            if sharing.requires_password() || sharing.read_only_recommended {
+                                doc.notice = Some(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: if sharing.requires_password() {
+                                        "原文件设置了修改密码"
+                                    } else {
+                                        "作者建议以只读方式打开"
+                                    }
+                                    .into(),
+                                    detail: if sharing.requires_password() {
+                                        "保存到原路径时请输入修改密码，也可另存为副本。"
+                                    } else {
+                                        "可将改动另存为副本，保留原文件。"
+                                    }
+                                    .into(),
+                                    actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+                                    tag: Some("file_sharing"),
+                                    target_doc_uid: Some(doc.doc_uid),
+                                });
+                            }
+                        }
+                        if let Some(banner) = doc
+                            .load_diag
+                            .as_ref()
+                            .and_then(|d| Self::build_load_incomplete_notice(&doc.wb, d, doc.doc_uid))
+                        {
+                            doc.notice = Some(banner);
                         }
                     }
                     OpenMsg::DepsReady(deps, links) => {
@@ -6924,6 +6990,7 @@ impl SheetApp {
                             self.load_diag = None;
                             self.show_load_diag = false;
                             self.wb.load_incomplete = false;
+                            self.clear_notice_tag("load_incomplete");
                         }
                         if let (Some(net), Some((clock, cursor))) = (&self.net, saved_host) {
                             if cursor.is_some() {
@@ -7026,6 +7093,9 @@ impl SheetApp {
                                 doc.load_diag = None;
                                 doc.show_load_diag = false;
                                 doc.wb.load_incomplete = false;
+                                if doc.notice.as_ref().is_some_and(|n| n.tag == Some("load_incomplete")) {
+                                    doc.notice = None;
+                                }
                             }
                         }
                         if !doc.wb.dirty {
@@ -38104,6 +38174,11 @@ impl eframe::App for SheetApp {
                                     "原格式保存限制"
                                 };
                                 (label.into(), status_pal.text)
+                            } else if Self::is_biff8_compat_inplace_open(&self.wb, d) {
+                                (
+                                    format!("原格式受限兼容 {}", d.problems.len()),
+                                    status_pal.warn_fg,
+                                )
                             } else if d.has_fatal() {
                                 (
                                     format!("加载问题 {}", d.problems.len()),

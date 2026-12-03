@@ -631,6 +631,177 @@ fn nested_chart_bof_and_shrfmla_with_continued_string_handled_cleanly() {
 }
 
 #[test]
+fn shrfmla_with_detached_top_cell_indexes_owner_formula_and_preserves_relative_refs() {
+    fn build_single_sheet_stream(sheet_records: &[u8]) -> Vec<u8> {
+        let mut globals = Vec::new();
+        globals.extend(bof(0x0005));
+        let bs_placeholder = boundsheet(0, 0, 0, "Sheet1");
+        let bs_pos = globals.len() + 4;
+        globals.extend(bs_placeholder);
+        globals.extend(rec(0x000A, &[]));
+        let sheet_off = globals.len() as u32;
+        globals[bs_pos..bs_pos + 4].copy_from_slice(&sheet_off.to_le_bytes());
+        let mut stream = globals;
+        stream.extend(bof(0x0010));
+        stream.extend_from_slice(sheet_records);
+        stream.extend(rec(0x000A, &[]));
+        stream
+    }
+
+    fn formula_num(r: u16, c: u16, val: f64, grbit: u16, rgce: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(22 + rgce.len());
+        body.extend_from_slice(&r.to_le_bytes());
+        body.extend_from_slice(&c.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes()); // ixfe
+        body.extend_from_slice(&val.to_le_bytes());
+        body.extend_from_slice(&grbit.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // chn
+        body.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
+        body.extend_from_slice(rgce);
+        rec(0x0006, &body)
+    }
+
+    fn formula_str_exp(r: u16, c: u16, ar: u16, ac: u16) -> Vec<u8> {
+        let mut body = Vec::with_capacity(27);
+        body.extend_from_slice(&r.to_le_bytes());
+        body.extend_from_slice(&c.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes()); // ixfe
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xFF, 0xFF]); // cached string marker
+        body.extend_from_slice(&0x0008u16.to_le_bytes()); // fShrFmla
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&5u16.to_le_bytes());
+        body.push(0x01); // PtgExp
+        body.extend_from_slice(&ar.to_le_bytes());
+        body.extend_from_slice(&ac.to_le_bytes());
+        rec(0x0006, &body)
+    }
+
+    fn ptg_exp(ar: u16, ac: u16) -> [u8; 5] {
+        let r = ar.to_le_bytes();
+        let c = ac.to_le_bytes();
+        [0x01, r[0], r[1], c[0], c[1]]
+    }
+
+    fn shrfmla(r1: u16, r2: u16, c1: u8, c2: u8, rgce: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(10 + rgce.len());
+        body.extend_from_slice(&r1.to_le_bytes());
+        body.extend_from_slice(&r2.to_le_bytes());
+        body.push(c1);
+        body.push(c2);
+        body.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        body.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
+        body.extend_from_slice(rgce);
+        rec(0x04BC, &body)
+    }
+
+    fn string_rec(text: &str) -> Vec<u8> {
+        let mut body = Vec::with_capacity(3 + text.len());
+        body.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        body.push(0); // compressed 8-bit
+        body.extend_from_slice(text.as_bytes());
+        rec(0x0207, &body)
+    }
+
+    let mut sheet = Vec::new();
+
+    // 1. Detached-top constant SHRFMLA (real Excel/WPS pattern: N10 standalone, N11:N13 PtgExp(10,13),
+    //    SHRFMLA Ref8U still starts at N10 = (9, 13)).
+    let mut rgce_const = Vec::new();
+    rgce_const.extend_from_slice(&[0x1E, 208, 0]); // PtgInt(208)
+    rgce_const.extend_from_slice(&[0x1E, 0x58, 0x02]); // PtgInt(600)
+    rgce_const.push(0x05); // *
+    rgce_const.push(0x1F);
+    rgce_const.extend_from_slice(&1.03f64.to_le_bytes()); // PtgNum(1.03)
+    rgce_const.push(0x05); // *
+    sheet.extend(formula_num(9, 13, 128_544.0, 0x0000, &rgce_const));
+    sheet.extend(formula_num(10, 13, 128_544.0, 0x0008, &ptg_exp(10, 13)));
+    sheet.extend(shrfmla(9, 12, 13, 13, &rgce_const));
+    sheet.extend(formula_num(11, 13, 128_544.0, 0x0008, &ptg_exp(10, 13)));
+    sheet.extend(formula_num(12, 13, 128_544.0, 0x0008, &ptg_exp(10, 13)));
+
+    // 2. Detached-top relative SHRFMLA with PtgRefN + PtgAreaN, while the detached top cell D10
+    //    (9, 3) ALSO owns its own distinct SHRFMLA (D10:E10 = A10*2) that must not be clobbered!
+    let rgce_d10 = [
+        0x4C, 0x00, 0x00, 0xFD, 0xC0, // PtgRefN(dr=0, dc=-3) -> A10 at D10, B10 at E10
+        0x1E, 2, 0, // PtgInt(2)
+        0x05, // *
+    ];
+    sheet.extend(formula_num(9, 3, 20.0, 0x0008, &ptg_exp(9, 3)));
+    sheet.extend(shrfmla(9, 9, 3, 4, &rgce_d10));
+    sheet.extend(formula_num(9, 4, 40.0, 0x0008, &ptg_exp(9, 3)));
+
+    // D11:D12 have PtgExp(10, 3) with stale Ref8U=(9..=11, 3..=3): =SUM($A$10:C11)+C11
+    let rgce_rel = [
+        0x2D, // PtgAreaN
+        9, 0, // r1 = abs row 10 (0-based 9)
+        0, 0, // r2 = rel row +0
+        0x00, 0x00, // c1 = abs col A (0-based 0, !col_rel, !row_rel)
+        0xFF, 0xC0, // c2 = rel col -1, rel row
+        0x19, 0x10, 0x00, 0x00, // PtgAttrSum
+        0x4C, 0, 0, 0xFF, 0xC0, // PtgRefN(dr=0, dc=-1)
+        0x03, // +
+    ];
+    sheet.extend(formula_num(10, 3, 100.0, 0x0008, &ptg_exp(10, 3)));
+    sheet.extend(shrfmla(9, 11, 3, 3, &rgce_rel));
+    sheet.extend(formula_num(11, 3, 200.0, 0x0008, &ptg_exp(10, 3)));
+
+    // 3. Detached-top SHRFMLA with cached STRING companion record: F11:F12 = SUM(D11:E11)&E11
+    let rgce_str_rel = [
+        0x2D, // PtgAreaN
+        0, 0, // r1 = rel row 0
+        0, 0, // r2 = rel row 0
+        0xFE, 0xC0, // c1 = rel col -2 (D)
+        0xFF, 0xC0, // c2 = rel col -1 (E)
+        0x19, 0x10, 0x00, 0x00, // PtgAttrSum
+        0x4C, 0, 0, 0xFF, 0xC0, // PtgRefN(dr=0, dc=-1) (E)
+        0x08, // &
+    ];
+    sheet.extend(formula_str_exp(10, 5, 10, 5));
+    sheet.extend(shrfmla(9, 11, 5, 5, &rgce_str_rel));
+    sheet.extend(string_rec("ok11"));
+    sheet.extend(formula_str_exp(11, 5, 10, 5));
+    sheet.extend(string_rec("ok12"));
+
+    let stream = build_single_sheet_stream(&sheet);
+    let res = load_biff_fast_stream(Path::new("detached_shrfmla.xls"), &stream, false, None).unwrap();
+    assert!(res.formulas_complete, "issues={:?}", res.formula_issues);
+    assert!(res.formula_issues.is_empty());
+    let sh = &res.workbook.sheets[0];
+    for r in 9..=12 {
+        assert_eq!(sh.formula_of(r, 13), Some("=208*600*1.03"), "N{}", r + 1);
+    }
+    assert_eq!(sh.formula_of(9, 3), Some("=A10*2"));
+    assert_eq!(sh.formula_of(9, 4), Some("=B10*2"));
+    assert_eq!(sh.formula_of(10, 3), Some("=SUM($A$10:C11)+C11"));
+    assert_eq!(sh.formula_of(11, 3), Some("=SUM($A$10:C12)+C12"));
+    assert_eq!(sh.value(10, 5), Value::Text("ok11".into()));
+    assert_eq!(sh.formula_of(10, 5), Some("=SUM(D11:E11)&E11"));
+    assert_eq!(sh.value(11, 5), Value::Text("ok12".into()));
+    assert_eq!(sh.formula_of(11, 5), Some("=SUM(D12:E12)&E12"));
+
+    // 4. Non-companion record between FORMULA and SHRFMLA must clear owner tracking
+    //    so unrelated formulas are never falsely paired.
+    let mut sheet2 = Vec::new();
+    sheet2.extend(formula_num(20, 0, 0.0, 0x0008, &ptg_exp(20, 0)));
+    let mut num = Vec::new();
+    num.extend_from_slice(&20u16.to_le_bytes());
+    num.extend_from_slice(&1u16.to_le_bytes());
+    num.extend_from_slice(&0u16.to_le_bytes());
+    num.extend_from_slice(&42.0f64.to_le_bytes());
+    sheet2.extend(rec(0x0203, &num)); // NUMBER breaks FORMULA -> SHRFMLA pairing
+    sheet2.extend(shrfmla(25, 26, 0, 0, &[0x1E, 1, 0, 0x1E, 2, 0, 0x03]));
+    sheet2.extend(formula_num(25, 0, 3.0, 0x0008, &ptg_exp(25, 0)));
+
+    let stream2 = build_single_sheet_stream(&sheet2);
+    let res2 = load_biff_fast_stream(Path::new("orphan_shrfmla.xls"), &stream2, false, None).unwrap();
+    assert!(!res2.formulas_complete);
+    assert_eq!(res2.formula_issues.len(), 1);
+    assert_eq!(res2.formula_issues[0].1, 20);
+    assert_eq!(res2.formula_issues[0].2, 0);
+    assert_eq!(res2.workbook.sheets[0].formula_of(25, 0), Some("=1+2"));
+}
+
+#[test]
 fn real_fixtures_parity_with_fast_biff_loader() {
     for rel in [
         "real_excel.xls",

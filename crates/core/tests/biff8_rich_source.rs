@@ -1161,3 +1161,165 @@ fn newly_exported_supported_runs_remain_editable() {
         book.sheets[0].rich[&(0, 0)]
     );
 }
+
+#[test]
+fn duplicate_offset_format_runs_load_cleanly_and_roundtrip_without_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dup-runs.xls");
+    let mut book = Workbook::new_blank();
+    book.sheets[0].set(0, 0, cell(Value::Text("ABCDEFGHI".into())));
+    book.sheets[0].set(1, 0, cell(Value::Text("0123456789ABCDEFG".into())));
+    book.sheets[0].set(2, 0, cell(Value::Text("XYZ123456".into())));
+    let bold_run = RichRun {
+        bold: true,
+        font: Some("Arial".into()),
+        ..RichRun::plain("ABCDEF")
+    };
+    let under_run = RichRun {
+        underline: true,
+        font: Some("Arial".into()),
+        ..RichRun::plain("GHI")
+    };
+    book.sheets[0]
+        .rich
+        .insert((0, 0), vec![bold_run.clone(), under_run.clone()]);
+    book.sheets[0].rich.insert(
+        (1, 0),
+        vec![
+            RichRun::plain("012345678"),
+            RichRun {
+                text: "9ABCDEFG".into(),
+                ..under_run
+            },
+        ],
+    );
+    book.sheets[0].rich.insert(
+        (2, 0),
+        vec![
+            RichRun::plain("XYZ123"),
+            RichRun {
+                text: "456".into(),
+                ..bold_run
+            },
+        ],
+    );
+    xls_write::write(&path, &book).unwrap();
+
+    // Extract the bold and underlined FONT indices, upgrade the underlined font to
+    // unmodeled double underline (ulsDouble=2), and rewrite SST with consecutive
+    // duplicate-offset FormatRuns matching real Excel/WPS files.
+    let mut bytes = workbook_stream(&path);
+    let sst_orig = first(&bytes, SST).1.to_vec();
+    let mut cursor = &sst_orig[8..];
+    let mut read_runs = || {
+        let cch = read_word(&mut cursor);
+        let flags = take(&mut cursor, 1)[0];
+        let nruns = if flags & 8 != 0 { read_word(&mut cursor) } else { 0 };
+        let stride = 1 + usize::from(flags & 1);
+        let _chars = take(&mut cursor, cch * stride);
+        (0..nruns)
+            .map(|_| (read_word(&mut cursor) as u16, read_word(&mut cursor) as u16))
+            .collect::<Vec<_>>()
+    };
+    let s0_runs = read_runs();
+    let _s1_runs = read_runs();
+    let _s2_runs = read_runs();
+    let ifnt_bold = s0_runs[0].1;
+    let ifnt_double = s0_runs[1].1;
+    let double_slot = usize::from(ifnt_double) - usize::from(ifnt_double > 4);
+    let double_at = records(&bytes)
+        .filter(|r| r.1 == FONT)
+        .nth(double_slot)
+        .unwrap()
+        .0
+        + 4;
+    bytes[double_at + 10] = 2; // ulsDouble (unmodeled BIFF8 attribute)
+
+    fn push_sst_entry(out: &mut Vec<u8>, text: &str, runs: &[(u16, u16)]) {
+        out.extend((text.len() as u16).to_le_bytes());
+        out.push(0x08); // compressed 8-bit + fRichSt
+        out.extend((runs.len() as u16).to_le_bytes());
+        out.extend(text.as_bytes());
+        for &(ich, ifnt) in runs {
+            out.extend(ich.to_le_bytes());
+            out.extend(ifnt.to_le_bytes());
+        }
+    }
+
+    let mut patched_sst = Vec::new();
+    patched_sst.extend(3u32.to_le_bytes()); // cstTotal
+    patched_sst.extend(3u32.to_le_bytes()); // cstUnique
+    // Offset 0 duplicated with two different fonts: last run (ifnt_bold) must win.
+    push_sst_entry(
+        &mut patched_sst,
+        "ABCDEFGHI",
+        &[(0, 0), (0, ifnt_bold), (6, ifnt_double)],
+    );
+    // Real-world pattern [(9, f), (9, f)].
+    push_sst_entry(
+        &mut patched_sst,
+        "0123456789ABCDEFG",
+        &[(9, ifnt_double), (9, ifnt_double)],
+    );
+    // Real-world pattern [(0, 0), (0, 0), (6, f)].
+    push_sst_entry(
+        &mut patched_sst,
+        "XYZ123456",
+        &[(0, 0), (0, 0), (6, ifnt_bold)],
+    );
+    replace_record(&mut bytes, SST, SST, &patched_sst);
+    store_stream(&path, &bytes);
+
+    let expected = texts(&path, 0);
+    let container = sheetcore::cfb::read_biff_container_file(&path, true).unwrap();
+    let fast = sheetcore::xls_read::load_biff_fast_stream(&path, &container.stream, false, None)
+        .unwrap();
+    assert!(
+        fast.missing_features.is_empty(),
+        "duplicate FormatRun offsets must not emit diagnostics: {:?}",
+        fast.missing_features
+    );
+
+    let (mut loaded, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(!diag.has_fatal(), "{}", diag.summary());
+    let r0 = &loaded.sheets[0].rich[&(0, 0)];
+    assert_eq!(r0.len(), 2);
+    assert_eq!(r0[0].text, "ABCDEF");
+    assert!(r0[0].bold);
+    assert_eq!(r0[1].text, "GHI");
+    assert!(r0[1].underline);
+
+    // Edit and save back natively: BiffText preservation & save verification must pass
+    // with deduplicated strictly-increasing runs and identical visual semantics.
+    loaded.sheets[0].rich.get_mut(&(0, 0)).unwrap()[1].italic = true;
+    loaded.sheets[0].rich_dirty = true;
+    loaded.sheets[0].set(5, 0, cell(Value::Number(123.5)));
+    xlsx::save_atomic(&path, &loaded).unwrap();
+    assert_eq!(texts(&path, 0)[&(0, 0)], expected[&(0, 0)]);
+    assert_eq!(texts(&path, 0)[&(1, 0)], expected[&(1, 0)]);
+    assert_eq!(texts(&path, 0)[&(2, 0)], expected[&(2, 0)]);
+    let (reopened, diag2) = xlsx::load_diag(&path).unwrap();
+    assert!(!diag2.has_fatal(), "{}", diag2.summary());
+    assert!(reopened.sheets[0].rich[&(0, 0)][1].italic);
+
+    // Strictly decreasing offsets must STILL be rejected with "无效的字符格式范围".
+    let bad_path = dir.path().join("decreasing-runs.xls");
+    std::fs::copy(&path, &bad_path).unwrap();
+    let mut bad_bytes = workbook_stream(&bad_path);
+    let mut bad_sst = Vec::new();
+    bad_sst.extend(3u32.to_le_bytes());
+    bad_sst.extend(3u32.to_le_bytes());
+    push_sst_entry(&mut bad_sst, "ABCDEFGHI", &[(6, ifnt_double), (0, ifnt_bold)]);
+    push_sst_entry(&mut bad_sst, "0123456789ABCDEFG", &[(9, ifnt_double)]);
+    push_sst_entry(&mut bad_sst, "XYZ123456", &[(6, ifnt_bold)]);
+    replace_record(&mut bad_bytes, SST, SST, &bad_sst);
+    store_stream(&bad_path, &bad_bytes);
+    let bad_c = sheetcore::cfb::read_biff_container_file(&bad_path, true).unwrap();
+    let bad_res =
+        sheetcore::xls_read::load_biff_fast_stream(&bad_path, &bad_c.stream, false, None).unwrap();
+    assert!(
+        bad_res.missing_features.contains(&"无效的字符格式范围"),
+        "decreasing FormatRuns must still be rejected: {:?}",
+        bad_res.missing_features
+    );
+}

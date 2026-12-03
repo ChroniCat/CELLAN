@@ -3,7 +3,7 @@
 
 use crate::richtext::RichRun;
 use crate::xls_style::DEFAULT_PALETTE;
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct BiffFont {
@@ -381,16 +381,46 @@ fn boundary(units: &[u16], offset: usize) -> bool {
 }
 
 /// MS-XLS FormatRun ignores a terminal entry at cch, including its font.
-pub(crate) fn checked_runs<'a>(units: &[u16], runs: &'a [(u16, u16)]) -> Option<&'a [(u16, u16)]> {
-    if runs.windows(2).any(|r| r[0].0 >= r[1].0)
-        || runs
-            .iter()
-            .any(|&(offset, _)| !boundary(units, usize::from(offset)))
+/// Excel/WPS also emit consecutive entries at identical offsets (zero-length
+/// runs); keep only the last run at each offset while rejecting strictly
+/// decreasing, out-of-bounds, or mid-surrogate-pair offsets.
+pub(crate) fn checked_runs<'a>(
+    units: &[u16],
+    runs: &'a [(u16, u16)],
+) -> Option<Cow<'a, [(u16, u16)]>> {
+    let mut has_dup = false;
+    for pair in runs.windows(2) {
+        if pair[0].0 > pair[1].0 {
+            return None;
+        }
+        if pair[0].0 == pair[1].0 {
+            has_dup = true;
+        }
+    }
+    if runs
+        .iter()
+        .any(|&(offset, _)| !boundary(units, usize::from(offset)))
     {
         return None;
     }
-    let terminal = runs.last().is_some_and(|r| usize::from(r.0) == units.len());
-    Some(&runs[..runs.len() - usize::from(terminal)])
+    if !has_dup {
+        let terminal = runs.last().is_some_and(|r| usize::from(r.0) == units.len());
+        return Some(Cow::Borrowed(&runs[..runs.len() - usize::from(terminal)]));
+    }
+    let mut out: Vec<(u16, u16)> = Vec::with_capacity(runs.len());
+    for &(offset, font) in runs {
+        if usize::from(offset) == units.len() {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.0 == offset
+        {
+            last.1 = font;
+        } else {
+            out.push((offset, font));
+        }
+    }
+    Some(Cow::Owned(out))
 }
 
 impl BiffPhonetics {
@@ -615,7 +645,10 @@ mod character_resource_tests {
     fn pronunciation_and_format_ranges_use_utf16_character_boundaries() {
         let units: Vec<_> = "日🌱本".encode_utf16().collect();
         let table = [(0, 0), (3, 1), (4, 4)];
-        assert_eq!(checked_runs(&units, &table), Some(&table[..2]));
+        assert!(matches!(
+            checked_runs(&units, &table),
+            Some(Cow::Borrowed(runs)) if runs == &table[..2]
+        ));
         assert!(checked_runs(&units, &[(2, 0)]).is_none());
         assert!(checked_runs(&units, &[(3, 0), (1, 1)]).is_none());
         let body = font(8);
@@ -645,5 +678,38 @@ mod character_resource_tests {
         }
         ext.pop();
         assert!(BiffPhonetics::read(ext, &units, &mut fonts).is_none());
+    }
+
+    #[test]
+    fn checked_runs_tolerates_duplicate_offsets_and_rejects_invalid_ranges() {
+        let nine: Vec<_> = "ABCDEFGHI".encode_utf16().collect();
+        assert_eq!(
+            checked_runs(&nine, &[(0, 0), (0, 0), (6, 18)]).as_deref(),
+            Some(&[(0, 0), (6, 18)][..])
+        );
+        let seventeen: Vec<_> = "0123456789ABCDEFG".encode_utf16().collect();
+        assert_eq!(
+            checked_runs(&seventeen, &[(9, 33), (9, 33)]).as_deref(),
+            Some(&[(9, 33)][..])
+        );
+        // Zero-length runs at the same offset are overridden by the last run at that offset.
+        assert_eq!(
+            checked_runs(&nine, &[(0, 5), (0, 8), (3, 12), (3, 15), (9, 99), (9, 100)]).as_deref(),
+            Some(&[(0, 8), (3, 15)][..])
+        );
+        let surrogate: Vec<_> = "日🌱本".encode_utf16().collect();
+        assert_eq!(
+            checked_runs(&surrogate, &[(4, 1), (4, 2)]).as_deref(),
+            Some(&[][..])
+        );
+        assert_eq!(
+            checked_runs(&surrogate, &[(0, 1), (0, 2), (3, 5), (3, 6), (4, 9)]).as_deref(),
+            Some(&[(0, 2), (3, 6)][..])
+        );
+        // Strictly decreasing, out-of-bounds, and mid-surrogate-pair offsets remain rejected.
+        assert!(checked_runs(&nine, &[(0, 0), (0, 1), (3, 2), (2, 3)]).is_none());
+        assert!(checked_runs(&nine, &[(10, 0)]).is_none());
+        assert!(checked_runs(&nine, &[(0, 0), (10, 1), (10, 2)]).is_none());
+        assert!(checked_runs(&surrogate, &[(0, 0), (2, 1), (2, 2)]).is_none());
     }
 }

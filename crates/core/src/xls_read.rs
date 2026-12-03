@@ -892,10 +892,10 @@ impl TextFormat {
             missing.insert("无效的字符格式范围");
             return Self::Projected(build_rich_runs(text, runs, resolved, fonts).unwrap_or_default());
         };
-        let projection = build_rich_runs(text, runs, resolved, fonts).unwrap_or_default();
+        let projection = build_rich_runs(text, &runs, resolved, fonts).unwrap_or_default();
         let mut source_runs = Vec::with_capacity(runs.len());
         let mut special = false;
-        for &(offset, index) in runs {
+        for &(offset, index) in runs.iter() {
             let Some(font) = fonts.get(index) else {
                 missing.insert("无效的分段字体引用");
                 return Self::Projected(projection);
@@ -1078,7 +1078,9 @@ fn parse_biff_worksheet_slot(
     let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
     let mut hidden_rows: Vec<u32> = Vec::new();
     let mut pending_string: Option<(u32, u32)> = None;
-    let mut shared_formulas: HashMap<(u32, u32), (Cow<'_, [u8]>, Cow<'_, [u8]>)> = HashMap::new();
+    let mut last_formula_cell: Option<(u32, u32)> = None;
+    let mut shared_formulas: HashMap<(u32, u32), ((u32, u32), Cow<'_, [u8]>, Cow<'_, [u8]>)> =
+        HashMap::new();
     let mut array_formulas: HashMap<(u32, u32), (Cow<'_, [u8]>, Cow<'_, [u8]>)> = HashMap::new();
     let mut pending_ptg_exp: Vec<(u32, u32, u32, u32)> = Vec::new();
 
@@ -1146,11 +1148,13 @@ fn parse_biff_worksheet_slot(
 
         if typ == BOF {
             stream_depth += 1;
+            last_formula_cell = None;
             p = be;
             continue;
         }
         if typ == EOF {
             ensure!(len == 0, "工作表 EOF 记录长度错误");
+            last_formula_cell = None;
             if stream_depth > 1 {
                 stream_depth -= 1;
                 p = be;
@@ -1173,6 +1177,12 @@ fn parse_biff_worksheet_slot(
         {
             pending_string = None;
             missing_cached_string = true;
+        }
+        if last_formula_cell.is_some()
+            && typ != SHRFMLA
+            && !(typ == STRING && pending_string.is_some())
+        {
+            last_formula_cell = None;
         }
 
         match typ {
@@ -1315,6 +1325,7 @@ fn parse_biff_worksheet_slot(
                 let (payload, after) = assemble_continued(stream, bs, len);
                 let r = u16le(&payload, 0).unwrap() as u32;
                 let c = u16le(&payload, 2).unwrap() as u32;
+                last_formula_cell = Some((r, c));
                 let sid = style_id(u16le(&payload, 4).unwrap());
                 push_biff_cell_style(sh, &mut pending_styles, r, c, sid);
                 if payload.len() >= 16 {
@@ -1356,12 +1367,12 @@ fn parse_biff_worksheet_slot(
                         if rgce.len() == 5 && rgce[0] == 0x01 {
                             let ar = u16le(rgce, 1).unwrap() as u32;
                             let ac = u16le(rgce, 3).unwrap() as u32;
-                            if let Some((s_rgce, s_rgcb)) = shared_formulas.get(&(ar, ac)) {
+                            if let Some((origin, s_rgce, s_rgcb)) = shared_formulas.get(&(ar, ac)) {
                                 match formula_ctx.decode_rgce(
                                     s_rgce.as_ref(),
                                     s_rgcb.as_ref(),
                                     (r, c),
-                                    Some((ar, ac)),
+                                    Some(*origin),
                                     &mut formula_scratch,
                                 ) {
                                     Ok(f) => formula_str = Some(f.into()),
@@ -1419,34 +1430,52 @@ fn parse_biff_worksheet_slot(
                 p = after;
                 continue;
             }
-            SHRFMLA if body.len() >= 10 => {
-                let (payload, after) = assemble_continued(stream, bs, len);
-                let rw_first = u16le(&payload, 0).unwrap() as u32;
-                let col_first = u32::from(payload[4]);
-                let cce = u16le(&payload, 8).unwrap() as usize;
-                if 10 + cce <= payload.len() {
-                    match payload {
-                        Cow::Borrowed(slice) => {
-                            shared_formulas.insert(
-                                (rw_first, col_first),
-                                (
-                                    Cow::Borrowed(&slice[10..10 + cce]),
-                                    Cow::Borrowed(&slice[10 + cce..]),
-                                ),
-                            );
-                        }
-                        Cow::Owned(vec) => {
-                            let rgce = vec[10..10 + cce].to_vec();
-                            let rgcb = vec[10 + cce..].to_vec();
-                            shared_formulas.insert(
-                                (rw_first, col_first),
-                                (Cow::Owned(rgce), Cow::Owned(rgcb)),
-                            );
+            SHRFMLA => {
+                let owner_cell = last_formula_cell.take();
+                if body.len() >= 10 {
+                    let (payload, after) = assemble_continued(stream, bs, len);
+                    let rw_first = u16le(&payload, 0).unwrap() as u32;
+                    let rw_last = u16le(&payload, 2).unwrap() as u32;
+                    let col_first = u32::from(payload[4]);
+                    let col_last = u32::from(payload[5]);
+                    let cce = u16le(&payload, 8).unwrap() as usize;
+                    if 10 + cce <= payload.len() {
+                        let (rgce, rgcb) = match payload {
+                            Cow::Borrowed(slice) => (
+                                Cow::Borrowed(&slice[10..10 + cce]),
+                                Cow::Borrowed(&slice[10 + cce..]),
+                            ),
+                            Cow::Owned(vec) => (
+                                Cow::Owned(vec[10..10 + cce].to_vec()),
+                                Cow::Owned(vec[10 + cce..].to_vec()),
+                            ),
+                        };
+                        let ref_key = (rw_first, col_first);
+                        if let Some((hr, hc)) = owner_cell
+                            && (hr, hc) != ref_key
+                        {
+                            // Excel/WPS can detach the top cell into a standalone FORMULA while
+                            // keeping SHRFMLA's original Ref8U immediately after the first
+                            // remaining shared FORMULA cell (hr, hc). Preserve any existing
+                            // definition at ref_key and index the owning host cell too.
+                            let origin = if (rw_first..=rw_last).contains(&hr)
+                                && (col_first..=col_last).contains(&hc)
+                            {
+                                ref_key
+                            } else {
+                                (hr, hc)
+                            };
+                            shared_formulas
+                                .entry(ref_key)
+                                .or_insert_with(|| (ref_key, rgce.clone(), rgcb.clone()));
+                            shared_formulas.insert((hr, hc), (origin, rgce, rgcb));
+                        } else {
+                            shared_formulas.insert(ref_key, (ref_key, rgce, rgcb));
                         }
                     }
+                    p = after;
+                    continue;
                 }
-                p = after;
-                continue;
             }
             ARRAY_REC if body.len() >= 14 => {
                 let (payload, after) = assemble_continued(stream, bs, len);
@@ -1642,12 +1671,12 @@ fn parse_biff_worksheet_slot(
     flush_biff_styles(sh, &mut pending_styles);
 
     for (r, c, ar, ac) in pending_ptg_exp {
-        if let Some((rgce, rgcb)) = shared_formulas.get(&(ar, ac)) {
+        if let Some((origin, rgce, rgcb)) = shared_formulas.get(&(ar, ac)) {
             match formula_ctx.decode_rgce(
                 rgce.as_ref(),
                 rgcb.as_ref(),
                 (r, c),
-                Some((ar, ac)),
+                Some(*origin),
                 &mut formula_scratch,
             ) {
                 Ok(f) => {

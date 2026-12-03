@@ -5482,8 +5482,9 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
     let env = crate::test_env::TestEnv::new("c14_compat_banner");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
+    app.show_start = false;
 
-    // 1. 真正损坏的 xlsx：横幅应显示「打开不完整，已禁止覆盖保存」
+    // 1. 真正损坏的 xlsx：必须自动弹出诊断弹窗，并挂上红色「打开不完整，已禁止覆盖保存」横幅
     let bad = env.path("bad.xlsx");
     let mut wb = Workbook::new_blank();
     wb.sheets[0].name = "数据".into();
@@ -5498,12 +5499,18 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
     tx.send(crate::OpenMsg::Loaded(Box::new(wb_bad), false, Box::new(diag_bad), String::new())).unwrap();
     drop(tx);
     app.poll_open();
-    assert_eq!(
-        app.notice.as_ref().map(|n| n.title.as_str()),
-        Some("打开不完整，已禁止覆盖保存")
+    assert!(app.show_load_diag, "真正损坏/缺数据的文档必须继续自动弹出工作簿加载诊断窗口");
+    let bad_banner = app.notice.as_ref().expect("损坏文档必须挂顶部错误横幅");
+    assert_eq!(bad_banner.level, NoticeLevel::Error);
+    assert_eq!(bad_banner.tag, Some("load_incomplete"));
+    assert_eq!(bad_banner.title.as_str(), "打开不完整，已禁止覆盖保存");
+    assert!(
+        bad_banner.actions.iter().any(|(_, act)| matches!(act, NoticeAction::OpenLoadDiag)),
+        "损坏文档横幅必须提供查看详情按钮：{:?}",
+        bad_banner.actions
     );
 
-    // 2. BIFF8 受限原位兼容打开：横幅应如实提示受限兼容而非完全禁止保存
+    // 2. BIFF8 受限原位兼容打开：不自动弹出阻塞模态窗，改用顶部非阻塞警告横幅（可随时点「查看详情」打开诊断窗）
     let xls = env.path("compat.xls");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../core/tests/fixtures/office-compat/metadata.xls");
@@ -5515,12 +5522,242 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
     );
     let (tx2, rx2) = std::sync::mpsc::channel();
     app.tasks.open_rx = Some(rx2);
-    tx2.send(crate::OpenMsg::Loaded(Box::new(wb_xls), false, Box::new(diag_xls), String::new())).unwrap();
+    tx2.send(crate::OpenMsg::Loaded(Box::new(wb_xls.clone()), true, Box::new(diag_xls.clone()), String::new())).unwrap();
+    app.poll_open();
+    assert!(
+        !app.show_load_diag,
+        "BIFF8 原包受限兼容打开不应自动弹出阻塞式工作簿加载诊断窗口"
+    );
+    assert_eq!(app.load_diag.as_ref(), Some(&diag_xls), "必须保留加载诊断供随时查看详情");
+    let compat_banner = app.notice.as_ref().expect("BIFF8 受限兼容打开必须展示顶部非阻塞提示横幅");
+    assert_eq!(compat_banner.level, NoticeLevel::Warn);
+    assert_eq!(compat_banner.tag, Some("load_incomplete"));
+    assert_eq!(compat_banner.title.as_str(), "原格式受限兼容打开（复杂编辑需另存为）");
+    assert!(
+        compat_banner.detail.contains("受限原位保存") && compat_banner.detail.contains("XLSX"),
+        "横幅正文应明确说明受限原位保存与另存为 XLSX：{}",
+        compat_banner.detail
+    );
+    assert!(
+        !compat_banner.detail.contains("会丢数据"),
+        "BIFF8 原包受限兼容提示不应误报「会丢数据」：{}",
+        compat_banner.detail
+    );
+    assert!(
+        compat_banner.actions.iter().any(|(_, act)| matches!(act, NoticeAction::OpenLoadDiag)),
+        "横幅必须包含可点击的 OpenLoadDiag 操作：{:?}",
+        compat_banner.actions
+    );
+
+    // 后台重算完成后，状态栏也不应被 diag.summary() 的「会丢数据」覆盖
+    tx2.send(crate::OpenMsg::Recalced(
+        Box::new(wb_xls),
+        Box::new(sheetcore::formula::deps::Deps::empty()),
+    ))
+    .unwrap();
     drop(tx2);
     app.poll_open();
-    assert_eq!(
-        app.notice.as_ref().map(|n| n.title.as_str()),
-        Some("原格式受限兼容打开（复杂编辑需另存为）")
+    assert!(!app.show_load_diag, "重算完成后仍不应自动弹出模态窗");
+    assert!(
+        !app.status.contains("会丢数据"),
+        "BIFF8 原包受限兼容重算完成后状态栏不应误报会丢数据：{}",
+        app.status
+    );
+
+    // 点击顶部横幅上的「查看详情」按钮应立即打开「工作簿加载诊断」弹窗
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| app.draw_notice_banner(ctx),
+    );
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+    let btn_rect = find_text_rect(&out.shapes, "查看详情")
+        .expect("顶部横幅必须渲染「查看详情」按钮");
+    let click_pos = btn_rect.center();
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| app.draw_notice_banner(ctx),
+    );
+    assert!(app.show_load_diag, "点击顶部横幅「查看详情」必须打开加载诊断弹窗");
+    let _ = ui_kit::take_dialog_shown(&ctx);
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| app.load_diag_ui(ctx),
+    );
+    assert!(ui_kit::take_dialog_shown(&ctx), "加载诊断详情弹窗必须正常渲染");
+    drop(env);
+}
+
+#[test]
+fn biff8_compat_open_policy_covers_background_tab_guards_and_missing_formulas() {
+    let env = crate::test_env::TestEnv::new("biff8_compat_policy");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.has_open_workbook = true;
+    app.show_start = false;
+
+    let xls = env.path("compat_bg.xls");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/office-compat/metadata.xls");
+    std::fs::copy(fixture, &xls).unwrap();
+    let (wb_xls, diag_xls) = sheetcore::xlsx::load_diag(&xls).unwrap();
+    assert!(
+        wb_xls.biff8_source.is_some()
+            && sheetcore::xlsx::can_save_compat_diagnostics(&wb_xls, &diag_xls)
+            && !sheetcore::xlsx::is_preserved_biff_reference_warning(&wb_xls, &diag_xls),
+        "预期 metadata.xls 命中 BIFF8 原包受限兼容打开：{diag_xls:?}"
+    );
+
+    // 1. 后台标签页打开 BIFF8 受限兼容工作簿：切过去时同样不弹模态窗，但顶部非阻塞横幅必须完整就绪
+    app.open_in_new_tab(std::path::PathBuf::new());
+    let (tx_bg, rx_bg) = std::sync::mpsc::channel();
+    app.tasks.open_rx = Some(rx_bg);
+    app.switch_tab(0);
+    tx_bg
+        .send(crate::OpenMsg::Loaded(
+            Box::new(wb_xls.clone()),
+            false,
+            Box::new(diag_xls.clone()),
+            String::new(),
+        ))
+        .unwrap();
+    drop(tx_bg);
+    app.poll_open();
+    assert!(!app.show_load_diag, "后台标签加载不应影响当前干净标签");
+    assert!(app.notice.is_none(), "后台标签横幅不应串到当前标签");
+
+    app.switch_tab(1);
+    assert!(!app.show_load_diag, "切到后台打开的 BIFF8 受限兼容标签也不应自动弹模态窗");
+    assert_eq!(app.load_diag.as_ref(), Some(&diag_xls));
+    let bg_banner = app.notice.as_ref().expect("后台打开的 BIFF8 标签切回后必须显示非阻塞提示横幅");
+    assert_eq!(bg_banner.level, NoticeLevel::Warn);
+    assert_eq!(bg_banner.tag, Some("load_incomplete"));
+    assert_eq!(bg_banner.title.as_str(), "原格式受限兼容打开（复杂编辑需另存为）");
+    assert_eq!(bg_banner.target_doc_uid, Some(app.doc_uid));
+    assert!(
+        bg_banner.actions.iter().any(|(_, act)| matches!(act, NoticeAction::OpenLoadDiag)),
+        "后台打开的 BIFF8 横幅必须支持点击查看详情：{:?}",
+        bg_banner.actions
+    );
+
+    // 另存为干净 .xlsx 后，旧的 BIFF8 诊断和受限兼容横幅应一并清掉
+    let exported = env.path("exported.xlsx");
+    env.sc("SC_SAVE_AS", exported.to_str().unwrap());
+    app.save(true);
+    wait_save(&mut app);
+    assert!(exported.is_file());
+    assert!(app.load_diag.is_none(), "另存为 XLSX 后应清除旧诊断");
+    assert!(
+        !app.notice.as_ref().is_some_and(|n| n.tag == Some("load_incomplete")),
+        "另存为 XLSX 后应清除受限兼容提示横幅：{:?}",
+        app.notice
+    );
+
+    // 切回标签 0：干净标签无横幅残留
+    app.switch_tab(0);
+    assert!(app.notice.is_none());
+
+    // 2. 存在真实数据/公式缺失（例如致命「全部公式」）时：can_save_compat_diagnostics 为 false，必须自动弹模态窗 + 红条
+    let mut diag_missing_formula = diag_xls.clone();
+    diag_missing_formula.push(
+        None,
+        "Workbook",
+        "全部公式",
+        "Sheet1!B2：未找到共享/数组公式定义".into(),
+        true,
+    );
+    assert!(!sheetcore::xlsx::can_save_compat_diagnostics(&wb_xls, &diag_missing_formula));
+    assert!(
+        SheetApp::should_open_load_diag(&wb_xls, &diag_missing_formula),
+        "含致命「全部公式」缺失时必须自动弹出诊断窗口"
+    );
+    let (tx_bad, rx_bad) = std::sync::mpsc::channel();
+    app.tasks.open_rx = Some(rx_bad);
+    tx_bad
+        .send(crate::OpenMsg::Loaded(
+            Box::new(wb_xls.clone()),
+            false,
+            Box::new(diag_missing_formula),
+            String::new(),
+        ))
+        .unwrap();
+    drop(tx_bad);
+    app.poll_open();
+    assert!(app.show_load_diag, "致命公式缺失打开时必须自动弹出工作簿加载诊断窗口");
+    let err_banner = app.notice.as_ref().expect("致命公式缺失必须挂红色错误横幅");
+    assert_eq!(err_banner.level, NoticeLevel::Error);
+    assert_eq!(err_banner.title.as_str(), "打开不完整，已禁止覆盖保存");
+
+    // 3. 签名或加密的 BIFF8 原件不能静默跳过诊断弹窗（受限原位写回会被保存守卫拒绝）
+    let mut signed_wb = wb_xls.clone();
+    signed_wb.document_signature_source = Some([7u8; 32]);
+    assert!(
+        SheetApp::should_open_load_diag(&signed_wb, &diag_xls),
+        "带整簿签名的 BIFF8 原件不应静默隐藏加载诊断窗口"
+    );
+    let mut encrypted_wb = wb_xls.clone();
+    encrypted_wb.source_encryption = Some(sheetcore::crypto::EncryptionSettings {
+        password: "secret".into(),
+        spin: 100_000,
+    });
+    assert!(
+        SheetApp::should_open_load_diag(&encrypted_wb, &diag_xls),
+        "带来源加密设置的 BIFF8 原件不应静默隐藏加载诊断窗口"
+    );
+    let mut target_encrypted_wb = wb_xls.clone();
+    target_encrypted_wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+        password: "secret".into(),
+        spin: 100_000,
+    });
+    assert!(
+        SheetApp::should_open_load_diag(&target_encrypted_wb, &diag_xls),
+        "带目标加密设置的 BIFF8 原件不应静默隐藏加载诊断窗口"
+    );
+
+    // 4. XLSB 原包兼容导入行为保持不变（不因 BIFF8 策略改动意外改变 XLSB 弹窗策略）
+    let mut xlsb_wb = Workbook::new_blank();
+    xlsb_wb.xlsb_source = Some([9u8; 32]);
+    let mut xlsb_diag = sheetcore::xlsx::LoadDiag::default();
+    xlsb_diag.push(None, "Workbook", "XLSB 兼容导入", "保留原始 XLSB 原包".into(), true);
+    assert!(sheetcore::xlsx::can_save_compat_diagnostics(&xlsb_wb, &xlsb_diag));
+    assert!(
+        SheetApp::should_open_load_diag(&xlsb_wb, &xlsb_diag),
+        "XLSB 兼容导入策略保持不变"
     );
     drop(env);
 }

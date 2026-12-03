@@ -271,6 +271,134 @@ fn incomplete_dval_or_unmodeled_ime_raises_a_native_diagnostic() {
     }
 }
 
+fn write_patched_dval_xls(path: &Path, patch: impl FnOnce(&mut [u8])) {
+    use std::io::Write;
+    std::fs::write(
+        path,
+        include_bytes!("fixtures/office-compat/gb2312-double-underline-validation.xls"),
+    )
+    .unwrap();
+    let mut wb_bytes = stream(path);
+    let dval = records(&wb_bytes).find(|r| r.0 == 0x1b2).unwrap().1;
+    let offset = dval.as_ptr() as usize - wb_bytes.as_ptr() as usize;
+    let len = dval.len();
+    patch(&mut wb_bytes[offset..offset + len]);
+    let mut cf = cfb::open_rw(path).unwrap();
+    let mut s = cf.open_stream("/Workbook").unwrap();
+    s.set_len(0).unwrap();
+    s.write_all(&wb_bytes).unwrap();
+    drop(s);
+    cf.flush().unwrap();
+}
+
+#[test]
+fn dval_cached_flag_loads_cleanly_and_roundtrips_without_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cached-dval.xls");
+    // Real Excel/WPS files emit wDValFlags = 0x0004 (fWNSCached) with zeroed prompt
+    // position and idObj = 0xFFFFFFFF.
+    write_patched_dval_xls(&path, |dval| {
+        assert_eq!(dval.len(), 18);
+        dval[0..2].copy_from_slice(&0x0004u16.to_le_bytes());
+    });
+
+    let bytes = stream(&path);
+    let fast = xls_read::load_biff_fast_stream(&path, &bytes, false, None).unwrap();
+    assert!(
+        !fast.missing_features.contains(&"数据验证"),
+        "unexpected missing features: {:?}",
+        fast.missing_features
+    );
+    assert_eq!(fast.workbook.sheets[0].dv.len(), 1);
+    assert_eq!(fast.workbook.sheets[0].dv[0].f1, "\"Yes,No\"");
+    assert_eq!(fast.workbook.sheets[0].dv[0].ranges, [(1, 1, 1, 1)]);
+
+    let (wb, diag) = xlsx::load_diag(&path).unwrap();
+    assert!(!diag.has_fatal(), "{}", diag.summary());
+    assert!(wb.biff8_source.is_none() && wb.office_source.is_none());
+    assert_eq!(wb.sheets[0].dv.len(), 1);
+    assert_eq!(wb.sheets[0].dv[0].f1, "\"Yes,No\"");
+    assert_eq!(wb.sheets[0].dv[0].ranges, [(1, 1, 1, 1)]);
+
+    let saved = dir.path().join("roundtrip.xls");
+    xlsx::save_atomic(&saved, &wb).unwrap();
+    let (reopened, diag) = xlsx::load_diag(&saved).unwrap();
+    assert!(!diag.has_fatal(), "{}", diag.summary());
+    assert_eq!(reopened.sheets[0].dv, wb.sheets[0].dv);
+}
+
+#[test]
+fn dval_unsupported_flags_position_and_obj_remain_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.xls");
+    std::fs::write(
+        &base_path,
+        include_bytes!("fixtures/office-compat/gb2312-double-underline-validation.xls"),
+    )
+    .unwrap();
+    let source = stream(&base_path);
+    let dval_offset = {
+        let dval = records(&source).find(|r| r.0 == 0x1b2).unwrap().1;
+        dval.as_ptr() as usize - source.as_ptr() as usize
+    };
+
+    let cases: [(&str, fn(&mut [u8])); 10] = [
+        ("fWnClosed (0x0001)", |d| d[0..2].copy_from_slice(&0x0001u16.to_le_bytes())),
+        ("fWnPinned (0x0002)", |d| d[0..2].copy_from_slice(&0x0002u16.to_le_bytes())),
+        ("fWnClosed|fWNSCached (0x0005)", |d| d[0..2].copy_from_slice(&0x0005u16.to_le_bytes())),
+        ("fWnPinned|fWNSCached (0x0006)", |d| d[0..2].copy_from_slice(&0x0006u16.to_le_bytes())),
+        ("reserved bit (0x0008)", |d| d[0..2].copy_from_slice(&0x0008u16.to_le_bytes())),
+        ("high-byte bit (0x0400)", |d| d[0..2].copy_from_slice(&0x0400u16.to_le_bytes())),
+        ("non-zero xLeft with fWNSCached", |d| {
+            d[0..2].copy_from_slice(&0x0004u16.to_le_bytes());
+            d[2..6].copy_from_slice(&12u32.to_le_bytes());
+        }),
+        ("non-zero yTop with fWNSCached", |d| {
+            d[0..2].copy_from_slice(&0x0004u16.to_le_bytes());
+            d[6..10].copy_from_slice(&34u32.to_le_bytes());
+        }),
+        ("non-0xFFFFFFFF idObj with fWNSCached", |d| {
+            d[0..2].copy_from_slice(&0x0004u16.to_le_bytes());
+            d[10..14].copy_from_slice(&7u32.to_le_bytes());
+        }),
+        ("zero idObj", |d| d[10..14].copy_from_slice(&0u32.to_le_bytes())),
+    ];
+
+    for (label, mutate) in cases {
+        let mut bytes = source.clone();
+        mutate(&mut bytes[dval_offset..dval_offset + 18]);
+        let loaded = xls_read::load_biff_fast_stream(&base_path, &bytes, false, None).unwrap();
+        assert!(
+            loaded.missing_features.contains(&"数据验证"),
+            "{label} must flag 数据验证 as unmodeled"
+        );
+        assert!(
+            loaded.workbook.sheets[0].dv.is_empty(),
+            "{label} must not decode rules under an unmodeled DVal"
+        );
+    }
+
+    // Confirm preflight/load_diag also treats fWnClosed and non-zero xLeft as unmodeled.
+    for (name, mutate) in [
+        ("closed.xls", (|d: &mut [u8]| d[0..2].copy_from_slice(&0x0001u16.to_le_bytes())) as fn(&mut [u8])),
+        ("xleft.xls", (|d: &mut [u8]| {
+            d[0..2].copy_from_slice(&0x0004u16.to_le_bytes());
+            d[2..6].copy_from_slice(&1u32.to_le_bytes());
+        }) as fn(&mut [u8])),
+    ] {
+        let p = dir.path().join(name);
+        write_patched_dval_xls(&p, mutate);
+        let (wb, diag) = xlsx::load_diag(&p).unwrap();
+        assert!(diag.has_fatal(), "{name} must raise a fatal diagnostic");
+        assert!(
+            diag.problems.iter().any(|prob| prob.detail.contains("数据验证")),
+            "{name} diagnostic should mention 数据验证: {}",
+            diag.summary()
+        );
+        assert!(wb.sheets[0].dv.is_empty());
+    }
+}
+
 const PROPERTY_STREAMS: [&str; 2] = [
     "/\u{5}SummaryInformation",
     "/\u{5}DocumentSummaryInformation",
