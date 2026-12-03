@@ -1987,12 +1987,18 @@ impl DateGroupItem {
     }
 }
 
-/// 筛选列里的日期树（年 -> 月 -> 日）和唯一填充/字体颜色。
-#[derive(Clone, Debug, Default)]
+/// 筛选列里的日期树（年 -> 月 -> 日）、各日期/颜色计数和唯一填充/字体颜色。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnFilterMeta {
     pub dates: std::collections::BTreeMap<i32, std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>>>,
+    /// 每个 `(年, 月, 日)` 在当前筛选列中出现的行数
+    pub date_counts: std::collections::BTreeMap<(i32, u32, u32), u32>,
     pub fill_colors: Vec<Option<[u8; 3]>>,
+    /// 与 `fill_colors` 一一对应的单元格行数
+    pub fill_color_counts: Vec<u32>,
     pub font_colors: Vec<[u8; 3]>,
+    /// 与 `font_colors` 一一对应的单元格行数
+    pub font_color_counts: Vec<u32>,
 }
 
 /// 一个筛选器：区域 + 每列允许的值 / 条件 / 日期分组 / 颜色筛选 / Top10 / 动态筛选
@@ -2616,23 +2622,58 @@ pub fn cascading_column_choices(
     styles: &crate::style::StyleTable,
     sys: crate::model::DateSystem,
 ) -> (Vec<(String, String)>, bool) {
+    let (items, numeric) = cascading_column_choices_with_counts(sheet, filter, col, styles, sys);
+    (
+        items.into_iter().map(|(k, lbl, _)| (k, lbl)).collect(),
+        numeric,
+    )
+}
+
+/// 级联筛选候选项（含同类项计数）：仅收集满足**其他列**筛选条件的行，
+/// 返回 `(原始显示键, 带数字/日期格式展示标签, 同类项行数)` 及是否纯数值列。
+pub fn cascading_column_choices_with_counts(
+    sheet: &Sheet,
+    filter: &Filter,
+    col: u32,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+) -> (Vec<(String, String, u32)>, bool) {
     let other = filter.without_col(col);
     let other_hidden = if other.has_any_active() {
         Some(other.hidden_row_intervals_with_styles(sheet, styles, sys))
     } else {
         None
     };
-    let (r1, _, mut r2, _) = filter.range;
+    cascading_column_choices_with_counts_and_hidden(
+        sheet,
+        filter.range,
+        col,
+        styles,
+        sys,
+        other_hidden.as_ref(),
+    )
+}
+
+/// 在已预计算 `other_hidden`（其他列筛选隐藏行）的前提下收集级联候选项及每项计数。
+pub fn cascading_column_choices_with_counts_and_hidden(
+    sheet: &Sheet,
+    range: (u32, u32, u32, u32),
+    col: u32,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+    other_hidden: Option<&crate::layout::HiddenIndices>,
+) -> (Vec<(String, String, u32)>, bool) {
+    let (r1, _, mut r2, _) = range;
     let used_max_r = sheet.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(r1);
     if r2 > used_max_r.saturating_add(64) {
         r2 = used_max_r.saturating_add(1).min(r2);
     }
-    let mut map: HashMap<String, String> = HashMap::new();
+    let mut map: FxHashMap<String, (String, u32)> = FxHashMap::default();
     let mut all_numeric = true;
     let mut any_nonempty = false;
     let cap_end = r2.min(r1.saturating_add(200_000));
     for r in (r1 + 1)..=cap_end {
-        if other_hidden.as_ref().is_some_and(|h| h.contains(&r)) {
+        if other_hidden.is_some_and(|h| h.contains(&r)) {
             continue;
         }
         let v = sheet.value_ref(r, col);
@@ -2643,30 +2684,36 @@ pub fn cascading_column_choices(
                 all_numeric = false;
             }
         }
-        map.entry(raw_key.clone()).or_insert_with(|| {
-            if raw_key.is_empty() {
+        if let Some((_, count)) = map.get_mut(&raw_key) {
+            *count = count.saturating_add(1);
+        } else {
+            let lbl = if raw_key.is_empty() {
                 String::new()
             } else {
                 let fmt = &styles.get(sheet.style_of(r, col)).format;
                 if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
-                    raw_key
+                    raw_key.clone()
                 } else {
                     crate::style::format_value_in(sys, v.as_ref(), fmt)
                 }
-            }
-        });
+            };
+            map.insert(raw_key, (lbl, 1));
+        }
     }
-    let mut pairs: Vec<(Option<f64>, String, String)> = map
+    let mut pairs: Vec<(Option<f64>, String, String, u32)> = map
         .into_iter()
-        .map(|(k, lbl)| (k.trim().parse::<f64>().ok(), k, lbl))
+        .map(|(k, (lbl, cnt))| (k.trim().parse::<f64>().ok(), k, lbl, cnt))
         .collect();
-    pairs.sort_unstable_by(|(an, a, _), (bn, b, _)| match (an, bn) {
+    pairs.sort_unstable_by(|(an, a, _, _), (bn, b, _, _)| match (an, bn) {
         (Some(x), Some(y)) => x.total_cmp(y).then_with(|| a.cmp(b)),
         (Some(_), None) if !b.is_empty() => Ordering::Less,
         (None, Some(_)) if !a.is_empty() => Ordering::Greater,
         _ => a.cmp(b),
     });
-    let out = pairs.into_iter().map(|(_, k, lbl)| (k, lbl)).collect();
+    let out = pairs
+        .into_iter()
+        .map(|(_, k, lbl, cnt)| (k, lbl, cnt))
+        .collect();
     (out, any_nonempty && all_numeric)
 }
 
@@ -2847,13 +2894,49 @@ pub fn advanced_filter(
     }
 }
 
-/// 扫描筛选列内的日期层级（年 -> 月 -> 日）以及出现的填充色/字体色。
+/// 扫描筛选列内的日期层级（年 -> 月 -> 日）、各日期/颜色计数以及出现的填充色/字体色。
 pub fn collect_column_dates_and_colors(
     sheet: &Sheet,
     styles: &crate::style::StyleTable,
     sys: crate::model::DateSystem,
     range: (u32, u32, u32, u32),
     col: u32,
+) -> ColumnFilterMeta {
+    collect_column_dates_and_colors_with_hidden(sheet, styles, sys, range, col, None)
+}
+
+/// 扫描筛选列内的日期层级与颜色元数据，支持按其他列已生效的筛选条件级联过滤。
+pub fn collect_column_dates_and_colors_for_filter(
+    sheet: &Sheet,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+    filter: &Filter,
+    col: u32,
+) -> ColumnFilterMeta {
+    let other = filter.without_col(col);
+    let other_hidden = if other.has_any_active() {
+        Some(other.hidden_row_intervals_with_styles(sheet, styles, sys))
+    } else {
+        None
+    };
+    collect_column_dates_and_colors_with_hidden(
+        sheet,
+        styles,
+        sys,
+        filter.range,
+        col,
+        other_hidden.as_ref(),
+    )
+}
+
+/// 在已预计算 `other_hidden` 的前提下扫描筛选列内的日期层级（含每日计数）与颜色（含每色计数）。
+pub fn collect_column_dates_and_colors_with_hidden(
+    sheet: &Sheet,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+    range: (u32, u32, u32, u32),
+    col: u32,
+    other_hidden: Option<&crate::layout::HiddenIndices>,
 ) -> ColumnFilterMeta {
     let (r1, _, mut r2, _) = range;
     let used_max_r = sheet.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(r1);
@@ -2866,42 +2949,52 @@ pub fn collect_column_dates_and_colors(
     }
     let first = r1 + 1;
     let cap_end = r1 + (r2 - r1).min(200_000);
-    let mut seen_fills: FxHashSet<Option<[u8; 3]>> = FxHashSet::default();
-    let mut seen_fonts: FxHashSet<[u8; 3]> = FxHashSet::default();
-    let mut seen_sids: Vec<bool> = vec![false; styles.len().max(1)];
-    let mut is_date_cache: Vec<Option<bool>> = vec![None; styles.len().max(1)];
-    let mut seen_days: FxHashSet<i64> = FxHashSet::default();
+    let mut seen_fills: FxHashMap<Option<[u8; 3]>, usize> = FxHashMap::default();
+    let mut seen_fonts: FxHashMap<[u8; 3], usize> = FxHashMap::default();
+    let mut sid_color_idx: Vec<Option<(usize, usize, bool)>> = vec![None; styles.len().max(1)];
+    let mut day_counts: FxHashMap<i64, u32> = FxHashMap::default();
 
-    let mut record_sid = |sid: u16| -> bool {
+    let mut record_sid_n = |sid: u16, n: u32| -> bool {
         let idx = usize::from(sid);
-        if idx >= is_date_cache.len() {
-            is_date_cache.resize(idx + 1, None);
-            seen_sids.resize(idx + 1, false);
+        if idx >= sid_color_idx.len() {
+            sid_color_idx.resize(idx + 1, None);
         }
-        if !seen_sids[idx] {
-            seen_sids[idx] = true;
-            let st = styles.get(sid);
-            if seen_fills.insert(st.fill) {
-                meta.fill_colors.push(st.fill);
+        let (fi, foi, is_date) = match sid_color_idx[idx] {
+            Some(entry) => entry,
+            None => {
+                let st = styles.get(sid);
+                let fi = *seen_fills.entry(st.fill).or_insert_with(|| {
+                    let i = meta.fill_colors.len();
+                    meta.fill_colors.push(st.fill);
+                    meta.fill_color_counts.push(0);
+                    i
+                });
+                let foi = *seen_fonts.entry(st.color).or_insert_with(|| {
+                    let i = meta.font_colors.len();
+                    meta.font_colors.push(st.color);
+                    meta.font_color_counts.push(0);
+                    i
+                });
+                let is_date = crate::style::is_date_format(&st.format);
+                let entry = (fi, foi, is_date);
+                sid_color_idx[idx] = Some(entry);
+                entry
             }
-            if seen_fonts.insert(st.color) {
-                meta.font_colors.push(st.color);
-            }
-        }
-        *is_date_cache[idx]
-            .get_or_insert_with(|| crate::style::is_date_format(&styles.get(sid).format))
+        };
+        meta.fill_color_counts[fi] = meta.fill_color_counts[fi].saturating_add(n);
+        meta.font_color_counts[foi] = meta.font_color_counts[foi].saturating_add(n);
+        is_date
     };
 
     let mut record_date = |n: f64| {
-        if !n.is_finite() {
+        if !n.is_finite() || n < 0.0 {
             return;
         }
         let day = n.floor() as i64;
-        if seen_days.insert(day)
-            && let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, n)
-        {
-            meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
-        }
+        day_counts
+            .entry(day)
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
     };
 
     let p_lo = first / crate::store::PAGE_ROWS;
@@ -2915,6 +3008,12 @@ pub fn collect_column_dates_and_colors(
         let base = pi * crate::store::PAGE_ROWS;
         let lo = first.saturating_sub(base) as usize;
         let hi = (cap_end - base).min(crate::store::PAGE_ROWS - 1) as usize;
+        if lo > hi {
+            continue;
+        }
+        let page_r_lo = base + lo as u32;
+        let page_r_hi = base + hi as u32;
+        let page_hidden = other_hidden.filter(|h| h.intersects_range(page_r_lo, page_r_hi));
         let sc = sheet.styles.page_col(pi, col);
         let uniform_sid = match sc.map(std::sync::Arc::as_ref) {
             Some(crate::store::StyleColumn::Uniform(sid)) => Some(*sid),
@@ -2922,7 +3021,18 @@ pub fn collect_column_dates_and_colors(
             _ => None,
         };
         if let Some(sid) = uniform_sid {
-            let is_date = record_sid(sid);
+            let visible_rows = match page_hidden {
+                Some(h) => h
+                    .complement_in(page_r_lo, page_r_hi)
+                    .into_iter()
+                    .map(|(a, b)| b - a + 1)
+                    .sum::<u32>(),
+                None => (hi - lo + 1) as u32,
+            };
+            if visible_rows == 0 {
+                continue;
+            }
+            let is_date = record_sid_n(sid, visible_rows);
             if !is_date {
                 continue;
             }
@@ -2947,7 +3057,11 @@ pub fn collect_column_dates_and_colors(
                         while bits != 0 {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
-                            record_date(ns.values[w * 64 + tz]);
+                            let r_off = w * 64 + tz;
+                            if page_hidden.is_some_and(|h| h.contains(&(base + r_off as u32))) {
+                                continue;
+                            }
+                            record_date(ns.values[r_off]);
                         }
                     }
                 }
@@ -2966,7 +3080,11 @@ pub fn collect_column_dates_and_colors(
                         while bits != 0 {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
-                            if let Some(Value::Number(n)) = vs.get_val(w * 64 + tz) {
+                            let r_off = w * 64 + tz;
+                            if page_hidden.is_some_and(|h| h.contains(&(base + r_off as u32))) {
+                                continue;
+                            }
+                            if let Some(Value::Number(n)) = vs.get_val(r_off) {
                                 record_date(*n);
                             }
                         }
@@ -2985,7 +3103,11 @@ pub fn collect_column_dates_and_colors(
                         while bits != 0 {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
-                            if let Some(cell) = cs.get_cell(w * 64 + tz)
+                            let r_off = w * 64 + tz;
+                            if page_hidden.is_some_and(|h| h.contains(&(base + r_off as u32))) {
+                                continue;
+                            }
+                            if let Some(cell) = cs.get_cell(r_off)
                                 && let Value::Number(n) = cell.value
                             {
                                 record_date(n);
@@ -2998,11 +3120,14 @@ pub fn collect_column_dates_and_colors(
             let slab = col_slabs[page_idx];
             for r_off in lo..=hi {
                 let r = base + r_off as u32;
+                if page_hidden.is_some_and(|h| h.contains(&r)) {
+                    continue;
+                }
                 let sid = sc
                     .and_then(|c| c.get(r_off as u32).copied())
                     .or_else(|| has_row_styles.then(|| sheet.row_styles.get(&r).copied()).flatten())
                     .unwrap_or(col_fb);
-                if record_sid(sid)
+                if record_sid_n(sid, 1)
                     && let Some(s) = slab
                     && let Some(v) = s.value_ref(r_off as u32)
                     && let Value::Number(n) = v.as_ref()
@@ -3010,6 +3135,15 @@ pub fn collect_column_dates_and_colors(
                     record_date(*n);
                 }
             }
+        }
+    }
+    for (day, cnt) in day_counts {
+        if let Some((y, m, d)) = crate::formula::functions::serial_to_date_in(sys, day as f64) {
+            meta.dates.entry(y).or_default().entry(m).or_default().insert(d);
+            meta.date_counts
+                .entry((y, m, d))
+                .and_modify(|c| *c = c.saturating_add(cnt))
+                .or_insert(cnt);
         }
     }
     meta
@@ -3054,10 +3188,18 @@ pub struct FilterColumn {
 
 impl FilterColumn {
     pub fn new(sheet: &Sheet, range: (u32, u32, u32, u32), col: u32) -> Self {
+        let used_max_r = sheet.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(range.0);
+        let last = if range.2 > used_max_r.saturating_add(64) {
+            used_max_r.saturating_add(1).min(range.2)
+        } else {
+            range.2
+        };
         let mut pages = sheet.column_pages(col);
-        pages.retain(|(base, cells)| *base <= range.2 && base.saturating_add(cells.len() as u32) > range.0.saturating_add(1));
+        pages.retain(|(base, cells)| {
+            *base <= last && base.saturating_add(cells.len() as u32) > range.0.saturating_add(1)
+        });
         pages.sort_unstable_by_key(|(base, _)| *base);
-        Self { pages, header: range.0, last: range.2 }
+        Self { pages, header: range.0, last }
     }
 
     pub fn same_pages(&self, other: &Self) -> bool {
@@ -3070,23 +3212,34 @@ impl FilterColumn {
     }
 
     pub fn choices_while(self, keep: impl Fn() -> bool) -> Option<(Vec<String>, bool)> {
-        // Pre-size `text_set` for dense high-cardinality non-dict text columns to avoid rehashing.
+        let (items, numeric) = self.choices_with_counts_while(keep)?;
+        Some((items.into_iter().map(|(s, _)| s).collect(), numeric))
+    }
+
+    pub fn choices_with_counts(self) -> (Vec<(String, u32)>, bool) {
+        self.choices_with_counts_while(|| true).unwrap()
+    }
+
+    pub fn choices_with_counts_while(
+        self,
+        keep: impl Fn() -> bool,
+    ) -> Option<(Vec<(String, u32)>, bool)> {
+        // Pre-size `text_counts` for dense high-cardinality non-dict text columns to avoid rehashing.
         let est_text = match self.pages.first().map(|(_, s)| s.as_ref()) {
             Some(crate::store::ColSlab::Values(vs)) if !vs.is_dict_text() && vs.occupied_count() > 128 => {
                 (self.pages.len() * 256).min(131_072)
             }
             _ => (self.pages.len() * 64).min(4096),
         };
-        let mut text_set: FxHashSet<&str> =
-            FxHashSet::with_capacity_and_hasher(est_text, Default::default());
-        let mut seen_ptrs: FxHashSet<usize> = FxHashSet::default();
-        let mut seen_num_bits: FxHashSet<u64> = FxHashSet::default();
-        let mut num_vals: Vec<f64> = Vec::new();
-        let mut seen_empty = false;
-        let mut seen_true = false;
-        let mut seen_false = false;
-        let mut err_strs: Vec<&'static str> = Vec::new();
-        let mut populated = 0u32;
+        let mut text_counts: FxHashMap<&str, u32> =
+            FxHashMap::with_capacity_and_hasher(est_text, Default::default());
+        let mut ptr_counts: FxHashMap<usize, (&str, u32)> = FxHashMap::default();
+        let mut num_counts: FxHashMap<u64, (f64, u32)> = FxHashMap::default();
+        let mut empty_count = 0u32;
+        let mut true_count = 0u32;
+        let mut false_count = 0u32;
+        let mut err_counts: Vec<(&'static str, u32)> = Vec::new();
+        let mut counted_rows = 0u32;
 
         for &(base, ref cells) in &self.pages {
             if !keep() { return None; }
@@ -3099,44 +3252,53 @@ impl FilterColumn {
             let end_w = hi / 64;
 
             macro_rules! record_value {
-                ($v:expr) => {
+                ($v:expr, $cnt:expr) => {{
+                    let cnt: u32 = $cnt;
+                    counted_rows = counted_rows.saturating_add(cnt);
                     match $v {
                         Value::Empty => {
-                            seen_empty = true;
+                            empty_count = empty_count.saturating_add(cnt);
                         }
                         Value::Number(n) => {
                             let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
-                            if seen_num_bits.insert(nb) {
-                                num_vals.push(*n);
-                            }
+                            num_counts
+                                .entry(nb)
+                                .and_modify(|e| e.1 = e.1.saturating_add(cnt))
+                                .or_insert((*n, cnt));
                         }
                         Value::Text(s) => {
                             let s_ref: &str = s.as_ref();
                             if s_ref.is_empty() {
-                                seen_empty = true;
+                                empty_count = empty_count.saturating_add(cnt);
                             } else if std::sync::Arc::strong_count(s) > 1 {
                                 let ptr = s.as_ptr() as usize;
-                                if seen_ptrs.insert(ptr) {
-                                    text_set.insert(s_ref);
-                                }
+                                ptr_counts
+                                    .entry(ptr)
+                                    .and_modify(|e| e.1 = e.1.saturating_add(cnt))
+                                    .or_insert((s_ref, cnt));
                             } else {
-                                text_set.insert(s_ref);
+                                text_counts
+                                    .entry(s_ref)
+                                    .and_modify(|c| *c = c.saturating_add(cnt))
+                                    .or_insert(cnt);
                             }
                         }
                         Value::Bool(true) => {
-                            seen_true = true;
+                            true_count = true_count.saturating_add(cnt);
                         }
                         Value::Bool(false) => {
-                            seen_false = true;
+                            false_count = false_count.saturating_add(cnt);
                         }
                         Value::Error(e) => {
                             let t = e.text();
-                            if !err_strs.contains(&t) {
-                                err_strs.push(t);
+                            if let Some((_, c)) = err_counts.iter_mut().find(|(k, _)| *k == t) {
+                                *c = c.saturating_add(cnt);
+                            } else {
+                                err_counts.push((t, cnt));
                             }
                         }
                     }
-                };
+                }};
             }
 
             match cells.as_ref() {
@@ -3149,32 +3311,28 @@ impl FilterColumn {
                         if w == end_w && (hi % 64) < 63 {
                             bits &= (1u64 << ((hi % 64) + 1)) - 1;
                         }
-                        populated += bits.count_ones();
+                        counted_rows = counted_rows.saturating_add(bits.count_ones());
                         while bits != 0 {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
                             let n = ns.values[w * 64 + tz];
                             let nb = if n == 0.0 { 0u64 } else { n.to_bits() };
-                            if seen_num_bits.insert(nb) {
-                                num_vals.push(n);
-                            }
+                            num_counts
+                                .entry(nb)
+                                .and_modify(|e| e.1 = e.1.saturating_add(1))
+                                .or_insert((n, 1));
                         }
                     }
                 }
                 crate::store::ColSlab::Values(vs) => {
                     if let Some((codes, dict)) = vs.dict_text() {
-                        populated += crate::store::NumberSlab::present_count_in(
-                            &vs.present,
-                            start,
-                            end - start,
-                        ) as u32;
-                        let mut seen_codes = [false; 129];
+                        let mut code_counts = [0u32; 129];
                         for &code in &codes[start..end] {
-                            seen_codes[code as usize] = true;
+                            code_counts[code as usize] += 1;
                         }
-                        for (code, seen) in seen_codes.iter().enumerate().take(dict.len()).skip(1) {
-                            if *seen {
-                                record_value!(&dict[code]);
+                        for (code, &cnt) in code_counts.iter().enumerate().take(dict.len()).skip(1) {
+                            if cnt > 0 {
+                                record_value!(&dict[code], cnt);
                             }
                         }
                     } else {
@@ -3186,12 +3344,11 @@ impl FilterColumn {
                             if w == end_w && (hi % 64) < 63 {
                                 bits &= (1u64 << ((hi % 64) + 1)) - 1;
                             }
-                            populated += bits.count_ones();
                             while bits != 0 {
                                 let tz = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
                                 if let Some(v) = vs.get_val(w * 64 + tz) {
-                                    record_value!(v);
+                                    record_value!(v, 1);
                                 }
                             }
                         }
@@ -3207,87 +3364,112 @@ impl FilterColumn {
                         if w == end_w && (hi % 64) < 63 {
                             bits &= (1u64 << ((hi % 64) + 1)) - 1;
                         }
-                        populated += bits.count_ones();
                         while bits != 0 {
                             let tz = bits.trailing_zeros() as usize;
                             bits &= bits - 1;
                             if let Some(cell) = cs.get_cell(w * 64 + tz) {
-                                record_value!(&cell.value);
+                                record_value!(&cell.value, 1);
                             }
                         }
                     }
                 }
             }
         }
-        if populated < self.last.saturating_sub(self.header) {
-            seen_empty = true;
+        let total_rows = self.last.saturating_sub(self.header);
+        if counted_rows < total_rows {
+            empty_count = empty_count.saturating_add(total_rows - counted_rows);
         }
+        let seen_empty = empty_count > 0;
         if !keep() { return None; }
 
-        if seen_true {
-            text_set.insert("TRUE");
+        for (_, (s_ref, cnt)) in ptr_counts {
+            text_counts
+                .entry(s_ref)
+                .and_modify(|c| *c = c.saturating_add(cnt))
+                .or_insert(cnt);
         }
-        if seen_false {
-            text_set.insert("FALSE");
+        if true_count > 0 {
+            text_counts
+                .entry("TRUE")
+                .and_modify(|c| *c = c.saturating_add(true_count))
+                .or_insert(true_count);
         }
-        for e in err_strs {
-            text_set.insert(e);
+        if false_count > 0 {
+            text_counts
+                .entry("FALSE")
+                .and_modify(|c| *c = c.saturating_add(false_count))
+                .or_insert(false_count);
+        }
+        for (e, cnt) in err_counts {
+            text_counts
+                .entry(e)
+                .and_modify(|c| *c = c.saturating_add(cnt))
+                .or_insert(cnt);
         }
 
         // Partition distinct strings into:
         // 1. "" (if seen_empty) -> always first
         // 2. Numeric strings (parse_fast_f64 == Some) -> sorted by f64::total_cmp then string
         // 3. Non-empty non-numeric strings -> sorted by byte order
-        let mut num_owned_items: Vec<(f64, String)> = Vec::with_capacity(num_vals.len());
-        let mut num_text_items: Vec<(f64, &str)> = Vec::new();
-        let mut txt_items: Vec<&str> = Vec::new();
+        let mut num_owned_items: Vec<(f64, String, u32)> = Vec::with_capacity(num_counts.len());
+        let mut num_text_items: Vec<(f64, &str, u32)> = Vec::new();
+        let mut txt_items: Vec<(&str, u32)> = Vec::new();
+        let mut extra_txt: Vec<(String, u32)> = Vec::new();
         let mut any_nonempty = false;
         let mut all_trim_numeric = true;
 
-        if !num_vals.is_empty() {
-            let mut seen_num_strs: FxHashSet<String> =
-                FxHashSet::with_capacity_and_hasher(num_vals.len(), Default::default());
-            for n in num_vals {
+        if !num_counts.is_empty() {
+            let mut seen_num_idx: FxHashMap<String, usize> =
+                FxHashMap::with_capacity_and_hasher(num_counts.len(), Default::default());
+            let mut nonfinite_num_count = 0u32;
+            for (_, (n, cnt)) in num_counts {
                 let s = crate::model::format_number(n);
-                if text_set.contains(s.as_str()) {
+                if let Some(tc) = text_counts.get_mut(s.as_str()) {
+                    *tc = tc.saturating_add(cnt);
                     continue;
                 }
-                if seen_num_strs.insert(s.clone()) {
-                    any_nonempty = true;
-                    if let Some(parsed) = parse_fast_f64(&s) {
-                        num_owned_items.push((parsed, s));
-                    } else {
-                        all_trim_numeric = false;
-                    }
+                if let Some(&idx) = seen_num_idx.get(&s) {
+                    num_owned_items[idx].2 = num_owned_items[idx].2.saturating_add(cnt);
+                    continue;
+                }
+                any_nonempty = true;
+                if let Some(parsed) = parse_fast_f64(&s) {
+                    let idx = num_owned_items.len();
+                    seen_num_idx.insert(s.clone(), idx);
+                    num_owned_items.push((parsed, s, cnt));
+                } else {
+                    all_trim_numeric = false;
+                    nonfinite_num_count = nonfinite_num_count.saturating_add(cnt);
+                }
+            }
+            if nonfinite_num_count > 0 {
+                if let Some(tc) = text_counts.get_mut("#NUM!") {
+                    *tc = tc.saturating_add(nonfinite_num_count);
+                } else {
+                    extra_txt.push(("#NUM!".to_string(), nonfinite_num_count));
                 }
             }
         }
 
-        // Also handle rare non-finite "#NUM!" from `num_vals` if any occurred.
-        let mut extra_txt: Vec<String> = Vec::new();
-        if !seen_num_bits.is_empty() && !all_trim_numeric && !text_set.contains("#NUM!") {
-            extra_txt.push("#NUM!".to_string());
-        }
-
-        if let Some(&first_s) = text_set.iter().next() {
+        if let Some((&first_s, _)) = text_counts.iter().next() {
             if parse_fast_f64(first_s).is_some() {
-                num_text_items.reserve(text_set.len());
+                num_text_items.reserve(text_counts.len());
             } else {
-                txt_items.reserve(text_set.len());
+                txt_items.reserve(text_counts.len());
             }
         }
-        for &s in &text_set {
+        for (s, cnt) in text_counts {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
                 any_nonempty = true;
             }
             if let Some(x) = parse_fast_f64(s) {
-                num_text_items.push((x, s));
+                num_text_items.push((x, s, cnt));
             } else {
                 if all_trim_numeric && !trimmed.is_empty() && parse_fast_f64(trimmed).is_none() {
                     all_trim_numeric = false;
                 }
-                txt_items.push(s);
+                txt_items.push((s, cnt));
             }
         }
         let numeric = any_nonempty && all_trim_numeric;
@@ -3298,7 +3480,7 @@ impl FilterColumn {
         let total_out = usize::from(seen_empty) + total_num + txt_items.len() + extra_txt.len();
         let mut out = Vec::with_capacity(total_out);
         if seen_empty {
-            out.push(String::new());
+            out.push((String::new(), empty_count));
         }
 
         if num_owned_items.is_empty() && !num_text_items.is_empty() {
@@ -3307,7 +3489,7 @@ impl FilterColumn {
                 let mut idx: Vec<(u64, u32)> = num_text_items
                     .iter()
                     .enumerate()
-                    .map(|(i, (x, _))| (x.to_bits(), i as u32))
+                    .map(|(i, (x, _, _))| (x.to_bits(), i as u32))
                     .collect();
                 let nref = num_text_items.as_slice();
                 parallel_stable_sort(&mut idx, &|a, b| {
@@ -3316,25 +3498,26 @@ impl FilterColumn {
                         .then_with(|| nref[a.1 as usize].1.cmp(nref[b.1 as usize].1))
                 });
                 for (_, i) in idx {
-                    out.push(num_text_items[i as usize].1.to_string());
+                    let (_, s, cnt) = num_text_items[i as usize];
+                    out.push((s.to_string(), cnt));
                 }
             } else {
                 num_text_items
-                    .sort_unstable_by(|(an, a), (bn, b)| an.total_cmp(bn).then_with(|| a.cmp(b)));
-                for (_, s) in num_text_items {
-                    out.push(s.to_string());
+                    .sort_unstable_by(|(an, a, _), (bn, b, _)| an.total_cmp(bn).then_with(|| a.cmp(b)));
+                for (_, s, cnt) in num_text_items {
+                    out.push((s.to_string(), cnt));
                 }
             }
         } else if total_num > 0 {
             num_owned_items.reserve(num_text_items.len());
-            for (x, s) in num_text_items {
-                num_owned_items.push((x, s.to_string()));
+            for (x, s, cnt) in num_text_items {
+                num_owned_items.push((x, s.to_string(), cnt));
             }
             if num_owned_items.len() > 8_192 {
                 let mut idx: Vec<(u64, u32)> = num_owned_items
                     .iter()
                     .enumerate()
-                    .map(|(i, (x, _))| (x.to_bits(), i as u32))
+                    .map(|(i, (x, _, _))| (x.to_bits(), i as u32))
                     .collect();
                 let nref = num_owned_items.as_slice();
                 parallel_stable_sort(&mut idx, &|a, b| {
@@ -3342,44 +3525,48 @@ impl FilterColumn {
                         .total_cmp(&f64::from_bits(b.0))
                         .then_with(|| nref[a.1 as usize].1.cmp(&nref[b.1 as usize].1))
                 });
-                let mut slots: Vec<Option<String>> =
-                    num_owned_items.into_iter().map(|(_, s)| Some(s)).collect();
+                let mut slots: Vec<Option<(String, u32)>> = num_owned_items
+                    .into_iter()
+                    .map(|(_, s, cnt)| Some((s, cnt)))
+                    .collect();
                 for (_, i) in idx {
                     out.push(slots[i as usize].take().unwrap());
                 }
             } else {
                 num_owned_items
-                    .sort_unstable_by(|(an, a), (bn, b)| an.total_cmp(bn).then_with(|| a.cmp(b)));
-                for (_, s) in num_owned_items {
-                    out.push(s);
+                    .sort_unstable_by(|(an, a, _), (bn, b, _)| an.total_cmp(bn).then_with(|| a.cmp(b)));
+                for (_, s, cnt) in num_owned_items {
+                    out.push((s, cnt));
                 }
             }
         }
 
         if !extra_txt.is_empty() {
-            let mut all_txt: Vec<String> = Vec::with_capacity(txt_items.len() + extra_txt.len());
-            all_txt.extend(txt_items.into_iter().map(str::to_string));
+            let mut all_txt: Vec<(String, u32)> =
+                Vec::with_capacity(txt_items.len() + extra_txt.len());
+            all_txt.extend(txt_items.into_iter().map(|(s, c)| (s.to_string(), c)));
             all_txt.extend(extra_txt);
-            all_txt.sort_unstable();
+            all_txt.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             out.extend(all_txt);
         } else if txt_items.len() > 8_192 {
             let mut idx: Vec<(u64, u32)> = txt_items
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (prefix_u64(s.as_bytes()), i as u32))
+                .map(|(i, (s, _))| (prefix_u64(s.as_bytes()), i as u32))
                 .collect();
             let tref = txt_items.as_slice();
             parallel_stable_sort(&mut idx, &|a, b| {
                 a.0.cmp(&b.0)
-                    .then_with(|| tref[a.1 as usize].cmp(tref[b.1 as usize]))
+                    .then_with(|| tref[a.1 as usize].0.cmp(tref[b.1 as usize].0))
             });
             for (_, i) in idx {
-                out.push(txt_items[i as usize].to_string());
+                let (s, cnt) = txt_items[i as usize];
+                out.push((s.to_string(), cnt));
             }
         } else if !txt_items.is_empty() {
-            txt_items.sort_unstable();
-            for s in txt_items {
-                out.push(s.to_string());
+            txt_items.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (s, cnt) in txt_items {
+                out.push((s.to_string(), cnt));
             }
         }
 
@@ -3911,5 +4098,177 @@ mod tests {
             zebra.set_style_loaded(r, 0, sid);
         }
         assert_eq!(sort_header_rows(&zebra, (0, 0, 2, 0)), 0);
+    }
+
+    #[test]
+    fn cascading_and_column_choices_with_counts_cover_duplicates_blanks_mixed_types_and_dates() {
+        use crate::formula::ErrKind;
+        use crate::style::{CellStyle, StyleTable};
+
+        let mut styles = StyleTable::new();
+        let num_fmt = styles.intern(CellStyle {
+            format: "#,##0.00".into(),
+            fill: Some([230, 244, 234]),
+            ..CellStyle::default()
+        });
+        let date_fmt = styles.intern(CellStyle {
+            format: "yyyy-mm-dd".into(),
+            color: [180, 40, 40],
+            ..CellStyle::default()
+        });
+
+        // 1. 级联筛选计数：验证重复值、格式化展示、空白计数及按其他列级联过滤
+        let mut sh = Sheet::new("CascadingCounts");
+        let txt = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        let num = |n: f64| Cell { value: Value::Number(n), formula: None };
+        sh.set(0, 0, txt("客户"));
+        sh.set(0, 1, txt("金额"));
+        sh.set(0, 2, txt("日期"));
+        let rows: [(&str, Option<f64>, f64); 7] = [
+            ("甲", Some(20_000.0), 45_658.0), // 2025-01-01
+            ("甲", Some(20_000.0), 45_658.0), // 2025-01-01
+            ("甲", Some(18_362.4), 45_659.0), // 2025-01-02
+            ("甲", None, 45_689.0),           // 2025-02-01
+            ("乙", Some(20_000.0), 45_658.0), // 2025-01-01
+            ("乙", Some(30_000.0), 45_689.0), // 2025-02-01
+            ("乙", None, 45_689.0),           // 2025-02-01
+        ];
+        for (i, (cust, amt, serial)) in rows.into_iter().enumerate() {
+            let r = (i + 1) as u32;
+            sh.set(r, 0, txt(cust));
+            if let Some(v) = amt {
+                sh.set(r, 1, num(v));
+                sh.set_style(r, 1, num_fmt);
+            }
+            sh.set(r, 2, num(serial));
+            sh.set_style(r, 2, date_fmt);
+        }
+
+        let mut f = Filter::new(0, 0, 7, 2);
+        let (all_amt, numeric) = cascading_column_choices_with_counts(
+            &sh,
+            &f,
+            1,
+            &styles,
+            crate::model::DateSystem::D1900,
+        );
+        assert!(numeric);
+        assert_eq!(
+            all_amt,
+            vec![
+                ("".into(), "".into(), 2),
+                ("18362.4".into(), "18,362.40".into(), 1),
+                ("20000".into(), "20,000.00".into(), 3),
+                ("30000".into(), "30,000.00".into(), 1),
+            ]
+        );
+        assert_eq!(all_amt.iter().map(|x| x.2).sum::<u32>(), 7);
+
+        // 客户列筛选为「甲」后，金额列和日期/颜色元数据都应只统计「甲」对应的 4 行
+        f.allows.insert(0, ["甲".to_string()].into_iter().collect());
+        let (cust_a_amt, _) = cascading_column_choices_with_counts(
+            &sh,
+            &f,
+            1,
+            &styles,
+            crate::model::DateSystem::D1900,
+        );
+        assert_eq!(
+            cust_a_amt,
+            vec![
+                ("".into(), "".into(), 1),
+                ("18362.4".into(), "18,362.40".into(), 1),
+                ("20000".into(), "20,000.00".into(), 2),
+            ]
+        );
+
+        let meta_all = collect_column_dates_and_colors(
+            &sh,
+            &styles,
+            crate::model::DateSystem::D1900,
+            f.range,
+            2,
+        );
+        assert_eq!(meta_all.date_counts.get(&(2025, 1, 1)), Some(&3));
+        assert_eq!(meta_all.date_counts.get(&(2025, 1, 2)), Some(&1));
+        assert_eq!(meta_all.date_counts.get(&(2025, 2, 1)), Some(&3));
+        assert_eq!(meta_all.font_color_counts, vec![7]);
+
+        let meta_casc = collect_column_dates_and_colors_for_filter(
+            &sh,
+            &styles,
+            crate::model::DateSystem::D1900,
+            &f,
+            2,
+        );
+        assert_eq!(meta_casc.date_counts.get(&(2025, 1, 1)), Some(&2));
+        assert_eq!(meta_casc.date_counts.get(&(2025, 1, 2)), Some(&1));
+        assert_eq!(meta_casc.date_counts.get(&(2025, 2, 1)), Some(&1));
+        assert_eq!(meta_casc.font_color_counts, vec![4]);
+
+        let meta_amt = collect_column_dates_and_colors_for_filter(
+            &sh,
+            &styles,
+            crate::model::DateSystem::D1900,
+            &f,
+            1,
+        );
+        let fill_map: HashMap<Option<[u8; 3]>, u32> = meta_amt
+            .fill_colors
+            .into_iter()
+            .zip(meta_amt.fill_color_counts)
+            .collect();
+        assert_eq!(fill_map.get(&Some([230, 244, 234])), Some(&3));
+        assert_eq!(fill_map.get(&None), Some(&1));
+
+        // 2. FilterColumn::choices_with_counts：验证 DictText、-0.0/+0.0、同显示值混合类型合并与空白精确计数
+        let mut big = Sheet::new("BigCounts");
+        big.set(0, 0, txt("状态"));
+        big.set(0, 1, txt("混合"));
+        let shared: [std::sync::Arc<str>; 2] = ["正常".into(), "作废".into()];
+        for r in 1..=300u32 {
+            if r <= 200 {
+                big.set(r, 0, Cell { value: Value::text(shared[0].clone()), formula: None });
+            } else if r <= 280 {
+                big.set(r, 0, Cell { value: Value::text(shared[1].clone()), formula: None });
+            }
+            // 281..=300 留空（20 行）
+        }
+        let (st_counts, st_num) = FilterColumn::new(&big, (0, 0, 300, 1), 0).choices_with_counts();
+        assert!(!st_num);
+        assert_eq!(
+            st_counts,
+            vec![
+                ("".into(), 20),
+                ("作废".into(), 80),
+                ("正常".into(), 200),
+            ]
+        );
+
+        // 混合列：数值 10 与文本 "10" 合并计数；-0.0 与 0.0 合并；TRUE 与 "TRUE" 合并；#NUM! 与 NaN 合并；空串/Empty/缺格合并
+        big.set(1, 1, num(10.0));
+        big.set(2, 1, txt("10"));
+        big.set(3, 1, num(-0.0));
+        big.set(4, 1, num(0.0));
+        big.set(5, 1, Cell { value: Value::Bool(true), formula: None });
+        big.set(6, 1, txt("TRUE"));
+        big.set(7, 1, Cell { value: Value::Error(ErrKind::Num), formula: None });
+        big.set(8, 1, num(f64::NAN));
+        big.set(9, 1, txt(""));
+        big.set(10, 1, Cell { value: Value::Empty, formula: Some("=Z1".into()) });
+        // row 11, 12 缺失 -> 共 4 个空白（9, 10, 11, 12）
+        let (mix_counts, mix_num) = FilterColumn::new(&big, (0, 1, 12, 1), 1).choices_with_counts();
+        assert!(!mix_num);
+        assert_eq!(
+            mix_counts,
+            vec![
+                ("".into(), 4),
+                ("0".into(), 2),
+                ("10".into(), 2),
+                ("#NUM!".into(), 2),
+                ("TRUE".into(), 2),
+            ]
+        );
+        assert_eq!(mix_counts.iter().map(|x| x.1).sum::<u32>(), 12);
     }
 }

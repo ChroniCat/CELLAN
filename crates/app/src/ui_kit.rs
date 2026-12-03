@@ -3785,6 +3785,23 @@ pub fn style_list_scrollbar(ui: &mut egui::Ui) {
     ui.visuals_mut().widgets.active.bg_fill = thumb_active;
 }
 
+/// 将非负整数格式化为带千分位逗号的计数文本（例如 `128`、`1,234`）。
+pub(crate) fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    if s.len() <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + (s.len() - 1) / 3);
+    let rem = s.len() % 3;
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && i >= rem && (i - rem) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// 铺满整行宽度的三态筛选复选行（带悬停高亮、矢量勾选/半选、超长裁切自动悬停提示与 A11y 元信息）。
 pub fn checklist_row(
     ui: &mut egui::Ui,
@@ -3793,13 +3810,35 @@ pub fn checklist_row(
     mixed: bool,
     row_h: f32,
 ) -> bool {
+    checklist_row_with_count(ui, label, None, checked, mixed, row_h)
+}
+
+/// 带右侧计数标签的三态筛选复选行（用于自动筛选列表与日期树展示同类项计数）。
+pub fn checklist_row_with_count(
+    ui: &mut egui::Ui,
+    label: &str,
+    count_text: Option<&str>,
+    checked: bool,
+    mixed: bool,
+    row_h: f32,
+) -> bool {
     let pal = crate::theme::palette();
+    let count_clean = count_text.filter(|s| !s.is_empty());
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(80.0), row_h),
         egui::Sense::click(),
     );
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label)
+        if let Some(cnt) = count_clean {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                true,
+                checked,
+                format!("{label} ({cnt})"),
+            )
+        } else {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label)
+        }
     });
     if mixed {
         let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
@@ -3846,13 +3885,49 @@ pub fn checklist_row(
         p.line_segment([mid, egui::pos2(boxr.right() - box_sz * 0.17, boxr.top() + box_sz * 0.25)], st_ck);
     }
     let text_left = boxr.right() + 7.0;
-    let max_text_w = (rect.right() - text_left - 4.0).max(20.0);
-    let font = FontId::proportional(12.0);
-    let galley = p.layout_no_wrap(label.to_string(), font, pal.text);
-    let clipped = galley.size().x > max_text_w;
+    let mut text_right = rect.right() - 4.0;
+    if let Some(cnt) = count_clean {
+        let count_galley = p.layout_no_wrap(cnt.to_string(), FontId::proportional(11.0), pal.text_weak);
+        let pad_x = 5.0;
+        let pill_w = (count_galley.size().x + pad_x * 2.0).max(18.0);
+        let pill_h = (count_galley.size().y + 2.0).min((row_h - 3.0).max(12.0));
+        let pill_left = rect.right() - 6.0 - pill_w;
+        if pill_left > text_left + 14.0 {
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(pill_left, rect.center().y - pill_h * 0.5),
+                Vec2::new(pill_w, pill_h),
+            );
+            let pill_fill = if pal.theme.is_dark() {
+                if resp.hovered() || resp.is_pointer_button_down_on() {
+                    Color32::from_white_alpha(24)
+                } else {
+                    Color32::from_white_alpha(14)
+                }
+            } else if resp.hovered() || resp.is_pointer_button_down_on() {
+                Color32::from_black_alpha(18)
+            } else {
+                Color32::from_black_alpha(10)
+            };
+            p.rect_filled(pill_rect, 3.0, pill_fill);
+            let cx = pill_rect.center().x - count_galley.size().x * 0.5;
+            let cy = pill_rect.center().y - count_galley.size().y * 0.5;
+            p.galley(egui::pos2(cx, cy), count_galley, pal.text_weak);
+            text_right = pill_rect.left() - 6.0;
+        }
+    }
+    let max_text_w = (text_right - text_left).max(12.0);
+    let label_widget: egui::WidgetText =
+        egui::RichText::new(label).size(12.0).color(pal.text).into();
+    let galley = label_widget.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Button,
+    );
+    let clipped = galley.elided || galley.size().x > max_text_w;
     let text_clip = egui::Rect::from_min_max(
         egui::pos2(text_left, rect.top()),
-        egui::pos2(rect.right() - 4.0, rect.bottom()),
+        egui::pos2(text_right.max(text_left), rect.bottom()),
     );
     p.with_clip_rect(ui.clip_rect().intersect(text_clip)).galley(
         egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
@@ -3864,7 +3939,11 @@ pub fn checklist_row(
         resp.scroll_to_me(None);
     }
     if clipped {
-        resp.on_hover_text(label).clicked()
+        if let Some(cnt) = count_clean {
+            resp.on_hover_text(format!("{label}（本列共 {cnt} 个）")).clicked()
+        } else {
+            resp.on_hover_text(label).clicked()
+        }
     } else {
         resp.clicked()
     }

@@ -42,6 +42,14 @@ pub(super) struct Choices {
     pub(super) items: Vec<(String, bool)>,
     /// 与 `items` 一一对应的格式化展示文本（空表示直接使用 `items[i].0`）
     pub(super) labels: Vec<String>,
+    /// 与 `items` 一一对应的本列同类项行数计数
+    pub(super) counts: Vec<u32>,
+    /// 本列（经其他列级联后）全部候选行的总计数
+    pub(super) total_rows: u64,
+    /// 当前搜索可见候选项对应的总行数
+    pub(super) shown_rows: u64,
+    /// 当前已勾选候选项对应的总行数
+    pub(super) checked_rows_total: u64,
     /// 非 ASCII 项的小写紧凑拼接池；纯 ASCII 项记 `(u32::MAX, 0)` 直接零分配字节匹配，
     /// 百万唯一单号/数字列节省 ~32MB 独立 `String` 分配。
     folded_arena: String,
@@ -68,6 +76,11 @@ impl Choices {
     pub(super) fn item_checked(&self, idx: usize) -> bool {
         let base = self.default_override.unwrap_or(self.items[idx].1);
         base ^ self.toggled.contains(&idx)
+    }
+
+    #[inline]
+    pub(super) fn item_count(&self, idx: usize) -> u32 {
+        self.counts.get(idx).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -147,16 +160,17 @@ impl Choices {
         bulk_draft: Option<bool>,
         cancel: &AtomicBool,
     ) -> Option<Self> {
-        let (values, numeric) = column.choices_while(|| !cancel.load(Ordering::Relaxed))?;
+        let (values, numeric) = column.choices_with_counts_while(|| !cancel.load(Ordering::Relaxed))?;
         let mut list = Self {
             numeric,
             items: Vec::with_capacity(values.len()),
+            counts: Vec::with_capacity(values.len()),
             folded_spans: Vec::with_capacity(values.len()),
             all_shown: true,
             bulk_draft,
             ..Self::default()
         };
-        for (i, value) in values.into_iter().enumerate() {
+        for (i, (value, cnt)) in values.into_iter().enumerate() {
             if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -166,6 +180,11 @@ impl Choices {
                 .or(bulk_draft)
                 .unwrap_or_else(|| allows.is_none_or(|a| a.contains(&value)));
             list.checked += usize::from(checked);
+            let cnt64 = u64::from(cnt);
+            list.total_rows += cnt64;
+            if checked {
+                list.checked_rows_total += cnt64;
+            }
             if value.is_ascii() {
                 list.folded_spans.push((u32::MAX, 0));
             } else {
@@ -176,8 +195,10 @@ impl Choices {
                 let len = list.folded_arena.len() as u32 - start;
                 list.folded_spans.push((start, len));
             }
+            list.counts.push(cnt);
             list.items.push((value, checked));
         }
+        list.shown_rows = list.total_rows;
         list.checked_total = list.checked;
         Some(list)
     }
@@ -191,6 +212,7 @@ impl Choices {
             self.shown.clear();
             self.all_shown = true;
             self.checked = self.checked_total;
+            self.shown_rows = self.total_rows;
             return;
         }
         let q = text.to_lowercase();
@@ -202,25 +224,30 @@ impl Choices {
         if narrow {
             let mut checked = 0usize;
             let mut write = 0usize;
+            let mut shown_rows = 0u64;
             for read in 0..self.shown.len() {
                 let idx = self.shown[read];
                 if self.matches_folded(idx, &q, q_ascii) {
                     self.shown[write] = idx;
                     write += 1;
                     checked += usize::from(self.item_checked(idx));
+                    shown_rows += u64::from(self.item_count(idx));
                 }
             }
             self.shown.truncate(write);
             self.checked = checked;
+            self.shown_rows = shown_rows;
             return;
         }
         self.all_shown = false;
         self.shown.clear();
         self.checked = 0;
+        self.shown_rows = 0;
         for i in 0..self.items.len() {
             if self.matches_folded(i, &q, q_ascii) {
                 self.shown.push(i);
                 self.checked += usize::from(self.item_checked(i));
+                self.shown_rows += u64::from(self.item_count(i));
             }
         }
     }
@@ -244,7 +271,19 @@ impl Choices {
                 for row in rows {
                     if row == 0 {
                         let all = visible_len > 0 && self.checked == visible_len;
-                        if checkbox(ui, "(全选)", all, self.checked > 0 && !all) {
+                        let all_label = if self.all_shown {
+                            "(全选)"
+                        } else {
+                            "(全选搜索结果)"
+                        };
+                        let all_count = ui_kit::format_count(self.shown_rows);
+                        if checkbox_with_count(
+                            ui,
+                            all_label,
+                            Some(all_count.as_str()),
+                            all,
+                            self.checked > 0 && !all,
+                        ) {
                             let target = !all;
                             if self.all_shown {
                                 // O(1) 全选/取消全选：零循环、零 String 克隆！
@@ -254,12 +293,20 @@ impl Choices {
                                 Arc::make_mut(changes).clear();
                                 self.checked = if target { visible_len } else { 0 };
                                 self.checked_total = self.checked;
+                                self.checked_rows_total = if target { self.total_rows } else { 0 };
                             } else {
                                 for pos in 0..visible_len {
                                     let i = self.shown[pos];
                                     if self.item_checked(i) != target {
                                         if !self.toggled.insert(i) {
                                             self.toggled.remove(&i);
+                                        }
+                                        let c = u64::from(self.item_count(i));
+                                        if target {
+                                            self.checked_rows_total += c;
+                                        } else {
+                                            self.checked_rows_total =
+                                                self.checked_rows_total.saturating_sub(c);
                                         }
                                     }
                                     if visible_len <= 4_096 {
@@ -287,7 +334,9 @@ impl Choices {
                         } else {
                             disp
                         };
-                        if checkbox(ui, label, on, false) {
+                        let cnt = self.item_count(i);
+                        let cnt_text = (cnt > 0).then(|| ui_kit::format_count(u64::from(cnt)));
+                        if checkbox_with_count(ui, label, cnt_text.as_deref(), on, false) {
                             let next = !on;
                             if !self.toggled.insert(i) {
                                 self.toggled.remove(&i);
@@ -297,12 +346,16 @@ impl Choices {
                                 self.items[i].1 = next;
                             }
                             Arc::make_mut(changes).insert(self.items[i].0.clone(), next);
+                            let c = u64::from(cnt);
                             if next {
                                 self.checked += 1;
                                 self.checked_total += 1;
+                                self.checked_rows_total += c;
                             } else {
                                 self.checked -= 1;
                                 self.checked_total -= 1;
+                                self.checked_rows_total =
+                                    self.checked_rows_total.saturating_sub(c);
                             }
                         }
                     }
@@ -311,8 +364,14 @@ impl Choices {
     }
 }
 
-fn checkbox(ui: &mut egui::Ui, label: &str, checked: bool, mixed: bool) -> bool {
-    ui_kit::checklist_row(ui, label, checked, mixed, 20.0)
+fn checkbox_with_count(
+    ui: &mut egui::Ui,
+    label: &str,
+    count_text: Option<&str>,
+    checked: bool,
+    mixed: bool,
+) -> bool {
+    ui_kit::checklist_row_with_count(ui, label, count_text, checked, mixed, 20.0)
 }
 
 impl FilterPopup {
@@ -364,10 +423,11 @@ impl FilterPopup {
         };
         if popup.use_cascading {
             let build_cascading = |sheet: &Sheet,
-                                   filter: &Filter,
+                                   range: (u32, u32, u32, u32),
                                    col: u32,
                                    styles: &sheetcore::style::StyleTable,
                                    sys: sheetcore::model::DateSystem,
+                                   other_hidden: Option<&sheetcore::layout::HiddenIndices>,
                                    allows: Option<&HashSet<String>>,
                                    wake: Option<egui::Context>,
                                    cancel: &AtomicBool|
@@ -375,13 +435,15 @@ impl FilterPopup {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                let (pairs, numeric) = sheetcore::sort_filter::cascading_column_choices(
-                    sheet,
-                    filter,
-                    col,
-                    styles,
-                    sys,
-                );
+                let (pairs, numeric) =
+                    sheetcore::sort_filter::cascading_column_choices_with_counts_and_hidden(
+                        sheet,
+                        range,
+                        col,
+                        styles,
+                        sys,
+                        other_hidden,
+                    );
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -389,18 +451,24 @@ impl FilterPopup {
                     numeric,
                     items: Vec::with_capacity(pairs.len()),
                     labels: Vec::with_capacity(pairs.len()),
+                    counts: Vec::with_capacity(pairs.len()),
                     folded_spans: Vec::with_capacity(pairs.len()),
                     label_folded_spans: Vec::with_capacity(pairs.len()),
                     all_shown: true,
                     wake,
                     ..Choices::default()
                 };
-                for (i, (raw, lbl)) in pairs.into_iter().enumerate() {
+                for (i, (raw, lbl, cnt)) in pairs.into_iter().enumerate() {
                     if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
                         return None;
                     }
                     let checked = allows.is_none_or(|a| a.contains(&raw));
                     list.checked += usize::from(checked);
+                    let cnt64 = u64::from(cnt);
+                    list.total_rows += cnt64;
+                    if checked {
+                        list.checked_rows_total += cnt64;
+                    }
                     if raw.is_ascii() {
                         list.folded_spans.push((u32::MAX, 0));
                     } else {
@@ -424,8 +492,10 @@ impl FilterPopup {
                         list.label_folded_spans.push((start, len));
                     }
                     list.labels.push(lbl);
+                    list.counts.push(cnt);
                     list.items.push((raw, checked));
                 }
+                list.shown_rows = list.total_rows;
                 list.checked_total = list.checked;
                 Some(list)
             };
@@ -444,22 +514,34 @@ impl FilterPopup {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (meta_tx, meta_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
+                    let other = snap_filter.without_col(col);
+                    let other_hidden = if other.has_any_active() {
+                        Some(other.hidden_row_intervals_with_styles(
+                            &snap_sheet,
+                            &snap_styles,
+                            sys,
+                        ))
+                    } else {
+                        None
+                    };
                     let (list_opt, meta) = std::thread::scope(|s| {
                         let h_meta = s.spawn(|| {
-                            sheetcore::sort_filter::collect_column_dates_and_colors(
+                            sheetcore::sort_filter::collect_column_dates_and_colors_with_hidden(
                                 &snap_sheet,
                                 &snap_styles,
                                 sys,
                                 range,
                                 col,
+                                other_hidden.as_ref(),
                             )
                         });
                         let list = build_cascading(
                             &snap_sheet,
-                            &snap_filter,
+                            range,
                             col,
                             &snap_styles,
                             sys,
+                            other_hidden.as_ref(),
                             allows_bg.as_deref(),
                             wake_bg.clone(),
                             &cancel_bg,
@@ -479,17 +561,26 @@ impl FilterPopup {
                 });
                 popup.loading = Some(rx);
                 popup.meta_loading = Some(meta_rx);
-            } else if let Some(list) = build_cascading(
-                sheet,
-                filter,
-                col,
-                styles,
-                sys,
-                allows.as_deref(),
-                wake,
-                &popup.cancel_load,
-            ) {
-                popup.list = list;
+            } else {
+                let other = filter.without_col(col);
+                let other_hidden = if other.has_any_active() {
+                    Some(other.hidden_row_intervals_with_styles(sheet, styles, sys))
+                } else {
+                    None
+                };
+                if let Some(list) = build_cascading(
+                    sheet,
+                    range,
+                    col,
+                    styles,
+                    sys,
+                    other_hidden.as_ref(),
+                    allows.as_deref(),
+                    wake,
+                    &popup.cancel_load,
+                ) {
+                    popup.list = list;
+                }
             }
         } else {
             popup.prepare_choices();
@@ -1165,5 +1256,187 @@ mod tests {
         let expected = choices.items[1].0.clone();
         let allowed = choices.into_allowed_set();
         assert_eq!(allowed, [expected].into_iter().collect());
+    }
+
+    #[test]
+    fn filter_popup_renders_item_counts_search_totals_and_date_counts() {
+        let _env = crate::test_env::TestEnv::new("filter-item-counts-ui");
+        assert_eq!(ui_kit::format_count(0), "0");
+        assert_eq!(ui_kit::format_count(999), "999");
+        assert_eq!(ui_kit::format_count(1_000), "1,000");
+        assert_eq!(ui_kit::format_count(12_345), "12,345");
+        assert_eq!(ui_kit::format_count(1_048_575), "1,048,575");
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let amt_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "#,##0.00".into(),
+            ..Default::default()
+        });
+        let date_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("客户".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("已付供应商款".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("日期".into()), formula: None });
+            let rows: [(&str, Option<f64>, f64); 6] = [
+                ("A", Some(20_000.0), 45_658.0), // 2025-01-01
+                ("A", Some(20_000.0), 45_658.0), // 2025-01-01
+                ("A", Some(18_362.4), 45_659.0), // 2025-01-02
+                ("B", Some(20_000.0), 45_658.0), // 2025-01-01
+                ("A", None, 45_689.0),           // 2025-02-01
+                ("B", None, 45_689.0),           // 2025-02-01
+            ];
+            for (i, (cust, amt, serial)) in rows.into_iter().enumerate() {
+                let r = (i + 1) as u32;
+                sh.set(r, 0, Cell { value: Value::Text(cust.into()), formula: None });
+                if let Some(n) = amt {
+                    sh.set(r, 1, Cell { value: Value::Number(n), formula: None });
+                    sh.set_style(r, 1, amt_sid);
+                }
+                sh.set(r, 2, Cell { value: Value::Number(serial), formula: None });
+                sh.set_style(r, 2, date_sid);
+            }
+            sh.filter = Some(Filter::new(0, 0, 6, 2));
+        }
+
+        // 1. 无其他列筛选：金额列共有 6 行（空白 2、18,362.40 共 1、20,000.00 共 3）
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0),
+            &app.wb.styles,
+            app.wb.date_system,
+            app.doc_gen,
+            1,
+            egui::pos2(120.0, 80.0),
+            Some(ctx.clone()),
+        );
+        let st = app.filter_popup.as_ref().expect("amount popup");
+        assert_eq!(st.list.total_rows, 6);
+        assert_eq!(st.list.shown_rows, 6);
+        assert_eq!(st.list.checked_rows_total, 6);
+        let pairs: Vec<(&str, u32)> = st
+            .list
+            .items
+            .iter()
+            .zip(&st.list.counts)
+            .map(|((k, _), &c)| (k.as_str(), c))
+            .collect();
+        assert_eq!(pairs, vec![("", 2), ("18362.4", 1), ("20000", 3)]);
+
+        // 渲染并校验无障碍树中的复选框标签带有同类项计数
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            );
+            if let Some(upd) = out.platform_output.accesskit_update {
+                names = upd
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().map(str::to_string))
+                    .collect();
+            }
+        }
+        assert!(names.iter().any(|s| s == "(全选) (6)"), "应显示全选总计数: {names:?}");
+        assert!(names.iter().any(|s| s == "（空白） (2)"), "应显示空白计数: {names:?}");
+        assert!(names.iter().any(|s| s == "18,362.40 (1)"), "应显示 18,362.40 计数: {names:?}");
+        assert!(names.iter().any(|s| s == "20,000.00 (3)"), "应显示 20,000.00 计数: {names:?}");
+
+        // 搜索 "20,000" 后，shown_rows 收缩为 3，全选行显示搜索结果总计 3
+        app.filter_popup.as_mut().unwrap().search = "20,000".into();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| app.filter_dialog(ctx),
+        );
+        let st = app.filter_popup.as_ref().unwrap();
+        assert_eq!(st.list.shown_rows, 3);
+        assert_eq!(st.list.total_rows, 6);
+        if let Some(upd) = out.platform_output.accesskit_update {
+            let search_names: Vec<String> = upd
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .collect();
+            assert!(
+                search_names.iter().any(|s| s == "(全选搜索结果) (3)"),
+                "搜索后全选行应显示匹配总行数: {search_names:?}"
+            );
+        }
+
+        // 2. 级联筛选：客户列仅选 "A" 后，金额列总行数变为 4（空白 1、18,362.40 共 1、20,000.00 共 2）
+        app.wb
+            .sheet_mut(0)
+            .filter
+            .as_mut()
+            .unwrap()
+            .allows
+            .insert(0, ["A".to_string()].into_iter().collect());
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0),
+            &app.wb.styles,
+            app.wb.date_system,
+            app.doc_gen,
+            1,
+            egui::pos2(120.0, 80.0),
+            Some(ctx.clone()),
+        );
+        let st = app.filter_popup.as_ref().unwrap();
+        assert_eq!(st.list.total_rows, 4);
+        let casc_pairs: Vec<(&str, u32)> = st
+            .list
+            .items
+            .iter()
+            .zip(&st.list.counts)
+            .map(|((k, _), &c)| (k.as_str(), c))
+            .collect();
+        assert_eq!(casc_pairs, vec![("", 1), ("18362.4", 1), ("20000", 2)]);
+
+        // 3. 日期列（同样受客户="A"级联）：2025年共 4 行（1月 3 行、2月 1 行）
+        app.filter_popup = FilterPopup::open_with_styles(
+            app.wb.sheet(0),
+            &app.wb.styles,
+            app.wb.date_system,
+            app.doc_gen,
+            2,
+            egui::pos2(120.0, 80.0),
+            Some(ctx.clone()),
+        );
+        app.filter_expanded_years.insert(2025);
+        app.filter_expanded_months.insert((2025, 1));
+        let mut date_names: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.filter_dialog(ctx),
+            );
+            if let Some(upd) = out.platform_output.accesskit_update {
+                date_names = upd
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().map(str::to_string))
+                    .collect();
+            }
+        }
+        assert!(date_names.iter().any(|s| s == "(全选日期) (4)"), "{date_names:?}");
+        assert!(date_names.iter().any(|s| s == "2025年 (4)"), "{date_names:?}");
+        assert!(date_names.iter().any(|s| s == "1月 (3)"), "{date_names:?}");
+        assert!(date_names.iter().any(|s| s == "1日 (2)"), "{date_names:?}");
+        assert!(date_names.iter().any(|s| s == "2日 (1)"), "{date_names:?}");
+        assert!(date_names.iter().any(|s| s == "2月 (1)"), "{date_names:?}");
     }
 }

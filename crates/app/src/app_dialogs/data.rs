@@ -637,7 +637,7 @@ impl SheetApp {
         };
         let bounds = ctx.screen_rect().shrink(4.0);
         let pal = theme::palette();
-        let width = 250.0_f32.min((bounds.width() - 2.0).max(1.0));
+        let width = 268.0_f32.min((bounds.width() - 2.0).max(1.0));
         let sub_width = 156.0_f32.min(bounds.width());
         let parent_right = (st.anchor.x.max(bounds.left()) + width + 2.0).min(bounds.right());
         let opens_right = parent_right + 2.0 + sub_width <= bounds.right();
@@ -739,13 +739,23 @@ impl SheetApp {
         if st.meta.is_none() && st.loading.is_none() && st.meta_loading.is_none() {
             if let Some(range) = filter_range {
                 let sh = self.wb.sheet(self.sheet_idx);
-                let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
-                    sh,
-                    &self.wb.styles,
-                    self.wb.date_system,
-                    range,
-                    col,
-                );
+                let meta = if let Some(filter) = sh.filter.as_ref() {
+                    sheetcore::sort_filter::collect_column_dates_and_colors_for_filter(
+                        sh,
+                        &self.wb.styles,
+                        self.wb.date_system,
+                        filter,
+                        col,
+                    )
+                } else {
+                    sheetcore::sort_filter::collect_column_dates_and_colors(
+                        sh,
+                        &self.wb.styles,
+                        self.wb.date_system,
+                        range,
+                        col,
+                    )
+                };
                 apply_filter_meta(&mut st, sh, meta);
             }
         }
@@ -897,7 +907,7 @@ impl SheetApp {
                             if let Some(meta) = st.meta.as_ref() {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_space(10.0);
-                                    for &fill in &meta.fill_colors {
+                                    for (idx, &fill) in meta.fill_colors.iter().enumerate() {
                                         let cf = sheetcore::sort_filter::ColorFilter::Fill(fill);
                                         let active = cur_color == Some(cf);
                                         let (sw, sw_resp) = ui.allocate_exact_size(
@@ -923,16 +933,23 @@ impl SheetApp {
                                             ),
                                             egui::StrokeKind::Inside,
                                         );
+                                        let cnt_suffix = meta
+                                            .fill_color_counts
+                                            .get(idx)
+                                            .copied()
+                                            .filter(|&c| c > 0)
+                                            .map(|c| format!("（共 {} 个）", ui_kit::format_count(u64::from(c))))
+                                            .unwrap_or_default();
                                         let tip = match fill {
-                                            Some([r, g, b]) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选"),
-                                            None => "按无填充筛选".into(),
+                                            Some([r, g, b]) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选{cnt_suffix}"),
+                                            None => format!("按无填充筛选{cnt_suffix}"),
                                         };
                                         if sw_resp.on_hover_text(tip).clicked() {
                                             color_req = Some(Some(cf));
                                         }
                                     }
                                     if meta.font_colors.len() > 1 {
-                                        for &fc in &meta.font_colors {
+                                        for (idx, &fc) in meta.font_colors.iter().enumerate() {
                                             let cf = sheetcore::sort_filter::ColorFilter::Font(fc);
                                             let active = cur_color == Some(cf);
                                             let (sw, sw_resp) = ui.allocate_exact_size(
@@ -956,9 +973,16 @@ impl SheetApp {
                                                 ),
                                                 egui::StrokeKind::Inside,
                                             );
+                                            let cnt_suffix = meta
+                                                .font_color_counts
+                                                .get(idx)
+                                                .copied()
+                                                .filter(|&c| c > 0)
+                                                .map(|c| format!("（共 {} 个）", ui_kit::format_count(u64::from(c))))
+                                                .unwrap_or_default();
                                             if sw_resp
                                                 .on_hover_text(format!(
-                                                    "按字体色 #{:02X}{:02X}{:02X} 筛选",
+                                                    "按字体色 #{:02X}{:02X}{:02X} 筛选{cnt_suffix}",
                                                     fc[0], fc[1], fc[2]
                                                 ))
                                                 .clicked()
@@ -1059,6 +1083,11 @@ impl SheetApp {
                         child.set_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
                         if st.date_mode && has_dates {
                             let dates = st.meta.as_ref().map(|m| m.dates.clone()).unwrap_or_default();
+                            let date_counts = st
+                                .meta
+                                .as_ref()
+                                .map(|m| m.date_counts.clone())
+                                .unwrap_or_default();
                             let query = st.search.trim().to_lowercase();
                             ui_kit::style_list_scrollbar(&mut child);
                             egui::ScrollArea::vertical()
@@ -1074,9 +1103,23 @@ impl SheetApp {
                                     .flat_map(|ms| ms.values())
                                     .map(|ds| ds.len())
                                     .sum();
-                                let mut all_checked = st.date_selected.len() == total_days;
-                                if ui.checkbox(&mut all_checked, "(全选日期)").changed() {
-                                    if all_checked {
+                                let total_date_rows: u64 = date_counts
+                                    .values()
+                                    .map(|&c| u64::from(c))
+                                    .sum();
+                                let all_checked = total_days > 0 && st.date_selected.len() == total_days;
+                                let all_mixed = !st.date_selected.is_empty() && !all_checked;
+                                let total_cnt_str = (total_date_rows > 0)
+                                    .then(|| ui_kit::format_count(total_date_rows));
+                                if ui_kit::checklist_row_with_count(
+                                    ui,
+                                    "(全选日期)",
+                                    total_cnt_str.as_deref(),
+                                    all_checked,
+                                    all_mixed,
+                                    20.0,
+                                ) {
+                                    if !all_checked {
                                         for (&y, ms) in &dates {
                                             for (&m, ds) in ms {
                                                 for &d in ds {
@@ -1103,8 +1146,19 @@ impl SheetApp {
                                         .iter()
                                         .flat_map(|(&m, ds)| ds.iter().map(move |&d| (year, m, d)))
                                         .collect();
-                                    let mut y_on = y_days.iter().all(|k| st.date_selected.contains(k));
+                                    let y_rows: u64 = y_days
+                                        .iter()
+                                        .map(|k| u64::from(date_counts.get(k).copied().unwrap_or(0)))
+                                        .sum();
+                                    let y_sel = y_days
+                                        .iter()
+                                        .filter(|k| st.date_selected.contains(k))
+                                        .count();
+                                    let y_on = !y_days.is_empty() && y_sel == y_days.len();
+                                    let y_mixed = y_sel > 0 && !y_on;
+                                    let y_cnt = (y_rows > 0).then(|| ui_kit::format_count(y_rows));
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
                                         if ui
                                             .small_button(if expanded { "▼" } else { "▶" })
                                             .clicked()
@@ -1115,9 +1169,17 @@ impl SheetApp {
                                                 self.filter_expanded_years.insert(year);
                                             }
                                         }
-                                        if ui.checkbox(&mut y_on, y_str).changed() {
+                                        if ui_kit::checklist_row_with_count(
+                                            ui,
+                                            &y_str,
+                                            y_cnt.as_deref(),
+                                            y_on,
+                                            y_mixed,
+                                            20.0,
+                                        ) {
+                                            let target = !y_on;
                                             for k in y_days {
-                                                if y_on {
+                                                if target {
                                                     st.date_selected.insert(k);
                                                 } else {
                                                     st.date_selected.remove(&k);
@@ -1129,12 +1191,24 @@ impl SheetApp {
                                         for (&month, days) in months {
                                             let m_days: Vec<(i32, u32, u32)> =
                                                 days.iter().map(|&d| (year, month, d)).collect();
-                                            let mut m_on = m_days
+                                            let m_rows: u64 = m_days
                                                 .iter()
-                                                .all(|k| st.date_selected.contains(k));
+                                                .map(|k| {
+                                                    u64::from(date_counts.get(k).copied().unwrap_or(0))
+                                                })
+                                                .sum();
+                                            let m_sel = m_days
+                                                .iter()
+                                                .filter(|k| st.date_selected.contains(k))
+                                                .count();
+                                            let m_on = !m_days.is_empty() && m_sel == m_days.len();
+                                            let m_mixed = m_sel > 0 && !m_on;
+                                            let m_cnt = (m_rows > 0)
+                                                .then(|| ui_kit::format_count(m_rows));
                                             let m_exp = self.filter_expanded_months.contains(&(year, month));
                                             ui.horizontal(|ui| {
                                                 ui.add_space(16.0);
+                                                ui.spacing_mut().item_spacing.x = 2.0;
                                                 if ui
                                                     .small_button(if m_exp { "▼" } else { "▶" })
                                                     .clicked()
@@ -1145,12 +1219,17 @@ impl SheetApp {
                                                         self.filter_expanded_months.insert((year, month));
                                                     }
                                                 }
-                                                if ui
-                                                    .checkbox(&mut m_on, format!("{month}月 ({}天)", days.len()))
-                                                    .changed()
-                                                {
+                                                if ui_kit::checklist_row_with_count(
+                                                    ui,
+                                                    &format!("{month}月"),
+                                                    m_cnt.as_deref(),
+                                                    m_on,
+                                                    m_mixed,
+                                                    20.0,
+                                                ) {
+                                                    let target = !m_on;
                                                     for k in m_days {
-                                                        if m_on {
+                                                        if target {
                                                             st.date_selected.insert(k);
                                                         } else {
                                                             st.date_selected.remove(&k);
@@ -1161,11 +1240,25 @@ impl SheetApp {
                                             if m_exp {
                                                 for &day in days {
                                                     let key = (year, month, day);
-                                                    let mut d_on = st.date_selected.contains(&key);
+                                                    let d_on = st.date_selected.contains(&key);
+                                                    let d_rows = date_counts
+                                                        .get(&key)
+                                                        .copied()
+                                                        .unwrap_or(0);
+                                                    let d_cnt = (d_rows > 0).then(|| {
+                                                        ui_kit::format_count(u64::from(d_rows))
+                                                    });
                                                     ui.horizontal(|ui| {
-                                                        ui.add_space(40.0);
-                                                        if ui.checkbox(&mut d_on, format!("{day}日")).changed() {
-                                                            if d_on {
+                                                        ui.add_space(36.0);
+                                                        if ui_kit::checklist_row_with_count(
+                                                            ui,
+                                                            &format!("{day}日"),
+                                                            d_cnt.as_deref(),
+                                                            d_on,
+                                                            false,
+                                                            20.0,
+                                                        ) {
+                                                            if !d_on {
                                                                 st.date_selected.insert(key);
                                                             } else {
                                                                 st.date_selected.remove(&key);
@@ -1185,10 +1278,83 @@ impl SheetApp {
                     });
                     ui.separator();
                     ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let (summary_text, summary_tip) = if st.date_mode && has_dates {
+                            let total_r: u64 = st
+                                .meta
+                                .as_ref()
+                                .map(|m| m.date_counts.values().map(|&c| u64::from(c)).sum())
+                                .unwrap_or(0);
+                            let sel_r: u64 = st
+                                .meta
+                                .as_ref()
+                                .map(|m| {
+                                    st.date_selected
+                                        .iter()
+                                        .map(|k| u64::from(m.date_counts.get(k).copied().unwrap_or(0)))
+                                        .sum()
+                                })
+                                .unwrap_or(0);
+                            let total_days: usize = st
+                                .meta
+                                .as_ref()
+                                .map(|m| m.dates.values().flat_map(|ms| ms.values()).map(|ds| ds.len()).sum())
+                                .unwrap_or(0);
+                            let txt = if sel_r == total_r {
+                                format!("共 {} 行", ui_kit::format_count(total_r))
+                            } else {
+                                format!(
+                                    "已选 {}/{}",
+                                    ui_kit::format_count(sel_r),
+                                    ui_kit::format_count(total_r)
+                                )
+                            };
+                            let tip = format!(
+                                "已选 {}/{} 个日期，本列共 {}/{} 行",
+                                ui_kit::format_count(st.date_selected.len() as u64),
+                                ui_kit::format_count(total_days as u64),
+                                ui_kit::format_count(sel_r),
+                                ui_kit::format_count(total_r),
+                            );
+                            (txt, tip)
+                        } else {
+                            let total_r = st.list.total_rows;
+                            let sel_r = st.list.checked_rows_total;
+                            let distinct = st.list.items.len();
+                            let sel_distinct = st.list.checked_total;
+                            let txt = if sel_r == total_r {
+                                format!("共 {} 行", ui_kit::format_count(total_r))
+                            } else {
+                                format!(
+                                    "已选 {}/{}",
+                                    ui_kit::format_count(sel_r),
+                                    ui_kit::format_count(total_r)
+                                )
+                            };
+                            let tip = format!(
+                                "已选 {}/{} 个唯一项，本列共 {}/{} 行",
+                                ui_kit::format_count(sel_distinct as u64),
+                                ui_kit::format_count(distinct as u64),
+                                ui_kit::format_count(sel_r),
+                                ui_kit::format_count(total_r),
+                            );
+                            (txt, tip)
+                        };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(6.0);
                             if ui_kit::secondary_button(ui, "取消").clicked() { cancel = true; }
                             if ui_kit::primary_button(ui, "确定").clicked() { apply = true; }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(summary_text)
+                                            .size(11.0)
+                                            .color(pal.text_weak),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(summary_tip);
+                            });
                         });
                     });
                     ui.add_space(4.0);
