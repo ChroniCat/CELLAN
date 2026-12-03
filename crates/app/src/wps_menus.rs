@@ -3962,31 +3962,636 @@ impl SheetApp {
     }
 
     // ========================================================================
-    //  清除 / 格式 / 图表 / 符号 / 数据验证补充动作
+    //  清除 / 删除 / 格式 / 图表 / 符号 / 数据验证补充动作
     // ========================================================================
+
+    pub(crate) fn selection_has_dv(&self) -> bool {
+        let rects = self.sel_rects();
+        let sh = self.wb.sheet(self.sheet_idx);
+        sh.dv.iter().any(|d| {
+            d.ranges.iter().any(|&(a, b, c, d2)| {
+                rects
+                    .iter()
+                    .any(|&(r1, c1, r2, c2)| a <= r2 && c >= r1 && b <= c2 && d2 >= c1)
+            })
+        })
+    }
+
+    pub(crate) fn selection_has_hyperlink(&self) -> bool {
+        let rects = self.sel_rects();
+        let sh = self.wb.sheet(self.sheet_idx);
+        sh.hyperlinks.iter().any(|(&pos, link)| {
+            let (lr1, lc1, lr2, lc2) = link.rect(pos);
+            rects
+                .iter()
+                .any(|&(r1, c1, r2, c2)| lr1 <= r2 && lr2 >= r1 && lc1 <= c2 && lc2 >= c1)
+        })
+    }
+
+    pub(crate) fn selection_has_pictures_or_textboxes(&self) -> bool {
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.pictures.is_empty() && sh.textboxes.is_empty() {
+            return false;
+        }
+        let rects = self.sel_rects();
+        if rects.len() == 1 && rects[0].0 == rects[0].2 && rects[0].1 == rects[0].3 {
+            return true;
+        }
+        let overlaps = |or1: u32, oc1: u32, or2: u32, oc2: u32| -> bool {
+            rects
+                .iter()
+                .any(|&(r1, c1, r2, c2)| or1 <= r2 && or2 >= r1 && oc1 <= c2 && oc2 >= c1)
+        };
+        sh.pictures
+            .iter()
+            .any(|p| overlaps(p.rect.0, p.rect.1, p.rect.2, p.rect.3))
+            || sh.textboxes.iter().any(|tb| {
+                let r1 = tb.from.2.min(tb.to.2);
+                let c1 = tb.from.0.min(tb.to.0);
+                let r2 = tb.from.2.max(tb.to.2);
+                let c2 = tb.from.0.max(tb.to.0);
+                overlaps(r1, c1, r2, c2)
+            })
+    }
 
     pub(crate) fn clear_comments_in_sel(&mut self) {
         self.delete_comments_in_selection("清除批注");
     }
 
     pub(crate) fn clear_hyperlinks_in_sel(&mut self) {
+        if self.edit_blocked() || self.block_unsynced_guest_edit("清除超链接") {
+            return;
+        }
+        let si = self.sheet_idx;
         let rects = self.sel_rects();
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        let before = sh.hyperlinks.len();
-        sh.hyperlinks.retain(|&(r, c), _| {
-            !rects
+        if rects.iter().any(|&r| self.rect_overlaps_any_pivot(si, r)) {
+            self.status = "不能直接修改数据透视表区域的超链接".into();
+            return;
+        }
+        let mut matched: Vec<((u32, u32), sheetcore::hyperlinks::Hyperlink)> = {
+            let sh = self.wb.sheet(si);
+            sh.hyperlinks
                 .iter()
-                .any(|&(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
-        });
-        let removed = before - sh.hyperlinks.len();
+                .filter_map(|(&pos, link)| {
+                    let (lr1, lc1, lr2, lc2) = link.rect(pos);
+                    let hit = rects
+                        .iter()
+                        .any(|&(r1, c1, r2, c2)| lr1 <= r2 && lr2 >= r1 && lc1 <= c2 && lc2 >= c1);
+                    hit.then(|| (pos, link.clone()))
+                })
+                .collect()
+        };
+        if matched.is_empty() {
+            self.status = "所选区域没有超链接".into();
+            return;
+        }
+        matched.sort_by_key(|(pos, _)| *pos);
+        let gate: Vec<(u32, u32)> = matched.iter().map(|&(pos, _)| pos).collect();
+        if !self.write_preflight(&gate, "清除超链接") {
+            return;
+        }
+        let mut meta_changes = Vec::with_capacity(matched.len());
+        let mut sync_kinds = Vec::with_capacity(matched.len());
+        {
+            let sh = self.wb.sheet_mut(si);
+            for (pos, old_link) in matched {
+                if sh.hyperlinks.remove(&pos).is_some() {
+                    sh.hyperlinks_dirty = true;
+                    meta_changes.push((pos, Some(old_link), None));
+                    sync_kinds.push((
+                        si,
+                        sheetcore::sync::SheetMetaKind::Hyperlink {
+                            row: pos.0,
+                            col: pos.1,
+                            target: None,
+                            tooltip: String::new(),
+                        },
+                    ));
+                }
+            }
+        }
+        let removed = meta_changes.len();
         if removed > 0 {
-            sh.hyperlinks_dirty = true;
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.commit_meta_tx(
+                "清除超链接",
+                (si, self.sel.0, self.sel.1),
+                sheetcore::undo::MetaEdit {
+                    sheet: si,
+                    hyperlinks: meta_changes,
+                    ..Default::default()
+                },
+                sheetcore::tx::RecalcScope::None,
+                false,
+                sync_kinds,
+            );
             self.status = format!("已清除 {removed} 个超链接");
         } else {
             self.status = "所选区域没有超链接".into();
         }
+    }
+
+    /// 清除数据(保留公式)：仅清空选区可见的非公式常量单元格，保留所有公式与单元格格式。
+    pub(crate) fn clear_data_keep_formulas(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        self.commit_edit(None);
+        let rects = self.visible_rects_for_filter(&self.sel_rects());
+        if rects.is_empty() {
+            self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
+            return;
+        }
+        let si = self.sheet_idx;
+        if rects.iter().any(|&r| self.rect_overlaps_any_pivot(si, r)) {
+            self.status = "不能直接清除数据透视表的局部内容".into();
+            return;
+        }
+        let mut keys: Vec<(u32, u32)> = Vec::new();
+        {
+            let sh = self.wb.sheet(si);
+            for &rect in &rects {
+                for (cr, cell) in sh.iter_rect(rect) {
+                    if cell.formula.is_none() && !cell.is_blank() && !sh.spilled.contains(&cr) {
+                        keys.push((cr.row, cr.col));
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            self.status = "选区内没有可清除的非公式数据".into();
+            return;
+        }
+        if !self.write_preflight(&keys, "清除数据(保留公式)") {
+            return;
+        }
+        let before = sheetcore::undo::capture(self.wb.sheet(si), si, &keys);
+        {
+            let sh = self.wb.sheet_mut(si);
+            for &(r, c) in &keys {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Empty,
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
+        let cleared = deltas.len();
+        if cleared > 0 {
+            self.record_deltas("清除数据(保留公式)", deltas);
+            let keys3: Vec<(usize, u32, u32)> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
+            self.recalc_and_broadcast(&keys3);
+            self.status = format!("已清除 {cleared} 个数据单元格（保留公式）");
+        } else {
+            self.status = "选区内没有可清除的非公式数据".into();
+        }
+    }
+
+    /// 清除公式(仅保留值)：将选区可见的公式单元格转为当前计算结果的静态值，保留格式。
+    pub(crate) fn clear_formulas_keep_values(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        self.commit_edit(None);
+        let rects = self.visible_rects_for_filter(&self.sel_rects());
+        if rects.is_empty() {
+            self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
+            return;
+        }
+        let si = self.sheet_idx;
+        if rects.iter().any(|&r| self.rect_overlaps_any_pivot(si, r)) {
+            self.status = "不能直接修改数据透视表的局部内容".into();
+            return;
+        }
+        let mut updates: std::collections::BTreeMap<(u32, u32), Value> =
+            std::collections::BTreeMap::new();
+        let mut formula_count = 0usize;
+        {
+            let sh = self.wb.sheet(si);
+            let mut spill_boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
+            for &rect in &rects {
+                for (cr, cell) in sh.iter_rect(rect) {
+                    if cell.formula.is_some() {
+                        if updates.insert((cr.row, cr.col), cell.value.clone()).is_none() {
+                            formula_count += 1;
+                        }
+                        if let Some(&(rows, cols)) = sh.spill_shapes.get(&cr) {
+                            if rows > 0 && cols > 0 {
+                                spill_boxes.push((
+                                    cr.row,
+                                    cr.col,
+                                    cr.row.saturating_add(rows - 1),
+                                    cr.col.saturating_add(cols - 1),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // 若选区同时覆盖了被转静态值的动态数组溢出区，一并固化其缓存值以免重算清空
+            for sb in spill_boxes {
+                for (cr, cell) in sh.iter_rect(sb) {
+                    if sh.spilled.contains(&cr)
+                        && rects.iter().any(|&(r1, c1, r2, c2)| {
+                            cr.row >= r1 && cr.row <= r2 && cr.col >= c1 && cr.col <= c2
+                        })
+                    {
+                        updates.entry((cr.row, cr.col)).or_insert_with(|| cell.value.clone());
+                    }
+                }
+            }
+        }
+        if updates.is_empty() {
+            self.status = "选区内没有包含公式的单元格".into();
+            return;
+        }
+        let keys: Vec<(u32, u32)> = updates.keys().copied().collect();
+        if !self.write_preflight(&keys, "清除公式(仅保留值)") {
+            return;
+        }
+        let before = sheetcore::undo::capture(self.wb.sheet(si), si, &keys);
+        {
+            let sh = self.wb.sheet_mut(si);
+            for ((r, c), val) in updates {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: val,
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
+        if !deltas.is_empty() {
+            self.record_deltas("清除公式(仅保留值)", deltas);
+            let keys3: Vec<(usize, u32, u32)> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
+            self.recalc_and_broadcast(&keys3);
+            self.status = format!("已将 {formula_count} 个公式转为静态值");
+        } else {
+            self.status = "选区内没有包含公式的单元格".into();
+        }
+    }
+
+    /// 清除错误值：清空选区可见区域内计算结果为错误值（如 #DIV/0!、#N/A、#VALUE!）的单元格，保留格式。
+    pub(crate) fn clear_errors_in_sel(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        self.commit_edit(None);
+        let rects = self.visible_rects_for_filter(&self.sel_rects());
+        if rects.is_empty() {
+            self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
+            return;
+        }
+        let si = self.sheet_idx;
+        if rects.iter().any(|&r| self.rect_overlaps_any_pivot(si, r)) {
+            self.status = "不能直接清除数据透视表的局部内容".into();
+            return;
+        }
+        let mut keys: Vec<(u32, u32)> = Vec::new();
+        {
+            let sh = self.wb.sheet(si);
+            for &rect in &rects {
+                for (cr, cell) in sh.iter_rect(rect) {
+                    if matches!(cell.value, Value::Error(_)) && !sh.spilled.contains(&cr) {
+                        keys.push((cr.row, cr.col));
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            self.status = "选区内没有错误值单元格".into();
+            return;
+        }
+        if !self.write_preflight(&keys, "清除错误值") {
+            return;
+        }
+        let before = sheetcore::undo::capture(self.wb.sheet(si), si, &keys);
+        {
+            let sh = self.wb.sheet_mut(si);
+            for &(r, c) in &keys {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Empty,
+                        formula: None,
+                    },
+                );
+            }
+        }
+        let deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
+        let cleared = deltas.len();
+        if cleared > 0 {
+            self.record_deltas("清除错误值", deltas);
+            let keys3: Vec<(usize, u32, u32)> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
+            self.recalc_and_broadcast(&keys3);
+            self.status = format!("已清除 {cleared} 个错误值单元格");
+        } else {
+            self.status = "选区内没有错误值单元格".into();
+        }
+    }
+
+    /// 删除空行：扫描选区（单格选区自动扫描当前表数据区 0..=末行），删除无数据的整空行。
+    /// 自动保留筛选隐藏行、跨行合并单元格涉及行以及透视表区域，单人模式下合并为单步 Undo。
+    pub(crate) fn delete_empty_rows_in_sel(&mut self) {
+        if self.edit_blocked() {
+            return;
+        }
+        if self.deps_pending {
+            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
+        if self.prot_denied(sheetcore::protection::ProtOp::DeleteRows, "删除空行") {
+            return;
+        }
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let idx = self.sheet_idx;
+        let Some((_, _, used_r2, _)) = self.wb.sheet(idx).used_bounds() else {
+            self.status = "当前工作表没有数据，无需删除空行".into();
+            return;
+        };
+        let rects = self.sel_rects();
+        let mut scan_ranges: Vec<(u32, u32)> =
+            if rects.len() == 1 && rects[0].0 == rects[0].2 {
+                vec![(0, used_r2)]
+            } else {
+                let mut v: Vec<(u32, u32)> = rects
+                    .iter()
+                    .filter_map(|&(r1, _, r2, _)| {
+                        let hi = r2.min(used_r2);
+                        (r1 <= hi).then_some((r1, hi))
+                    })
+                    .collect();
+                v.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::new();
+                for (lo, hi) in v {
+                    if let Some(last) = merged.last_mut() {
+                        if lo <= last.1.saturating_add(1) {
+                            last.1 = last.1.max(hi);
+                            continue;
+                        }
+                    }
+                    merged.push((lo, hi));
+                }
+                merged
+            };
+        if scan_ranges.is_empty() {
+            self.status = "所选范围内没有可删除的空行".into();
+            return;
+        }
+        let max_scan_r = scan_ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
+        let intervals: Vec<(u32, u32)> = {
+            let sh = self.wb.sheet(idx);
+            let mut occupied = std::collections::HashSet::<u32>::new();
+            for (cr, cell) in sh.iter() {
+                if cr.row <= max_scan_r && (cell.formula.is_some() || !cell.is_blank()) {
+                    occupied.insert(cr.row);
+                }
+            }
+            // 保护跨行合并单元格，避免删除中间空行破坏纵向合并结构
+            for &(mr1, _, mr2, _) in &sh.merges {
+                if mr2 > mr1 && mr1 <= max_scan_r {
+                    for r in mr1..=mr2.min(max_scan_r) {
+                        occupied.insert(r);
+                    }
+                }
+            }
+            // 保护透视表区域行
+            for p in &self.wb.pivots {
+                if p.target_sheet == idx && p.rect.0 <= max_scan_r {
+                    for r in p.rect.0..=p.rect.2.min(max_scan_r) {
+                        occupied.insert(r);
+                    }
+                }
+            }
+            let sid = sh.identity;
+            for ep in &self.wb.external_pivots {
+                if ep.sheet_id == sid && ep.rect.0 <= max_scan_r {
+                    for r in ep.rect.0..=ep.rect.2.min(max_scan_r) {
+                        occupied.insert(r);
+                    }
+                }
+            }
+            let mut out: Vec<(u32, u32)> = Vec::new();
+            for (lo, hi) in scan_ranges.drain(..) {
+                let mut cur: Option<(u32, u32)> = None;
+                for r in lo..=hi {
+                    let is_empty = !occupied.contains(&r) && !sh.hidden_rows.contains(&r);
+                    if is_empty {
+                        match &mut cur {
+                            Some((_, end)) => *end = r,
+                            None => cur = Some((r, r)),
+                        }
+                    } else if let Some(iv) = cur.take() {
+                        out.push(iv);
+                    }
+                }
+                if let Some(iv) = cur.take() {
+                    out.push(iv);
+                }
+            }
+            out
+        };
+        if intervals.is_empty() {
+            self.status = "所选范围内没有可删除的空行".into();
+            return;
+        }
+        let total_deleted: u32 = intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+        if intervals.len() == 1 {
+            let (lo, hi) = intervals[0];
+            let gen_before = self.doc_gen;
+            self.structural(sheetcore::structural::Structural::DeleteRows {
+                at: lo,
+                n: hi - lo + 1,
+            });
+            if self.doc_gen != gen_before {
+                self.status = format!("已删除 {total_deleted} 个空行（可 Ctrl+Z 撤销）");
+            }
+            return;
+        }
+        for &(lo, hi) in &intervals {
+            let op = sheetcore::structural::Structural::DeleteRows {
+                at: lo,
+                n: hi - lo + 1,
+            };
+            if let Some((holder, r, c)) = self.structural_lease_conflict(idx, &op) {
+                self.status = format!(
+                    "{holder} 正在编辑受影响区域的 {}，请待其完成后再删除空行",
+                    cell_name(r, c)
+                );
+                return;
+            }
+        }
+        if let Some(net) = &self.net {
+            if !net.hosting {
+                self.status = "协作访客暂不支持一次删除多段不连续空行，请分区域删除".into();
+                return;
+            }
+            for &(lo, hi) in intervals.iter().rev() {
+                self.structural(sheetcore::structural::Structural::DeleteRows {
+                    at: lo,
+                    n: hi - lo + 1,
+                });
+            }
+            self.status = format!("已删除 {total_deleted} 个空行");
+            return;
+        }
+        let first_lo = intervals[0].0;
+        let summary_op = sheetcore::structural::Structural::DeleteRows {
+            at: first_lo,
+            n: total_deleted,
+        };
+        let before = sheetcore::undo::snapshot_structure(&self.wb, idx, &summary_op);
+        let pivots_before = self.wb.pivots.len();
+        crate::apply_delete_row_intervals_wb(&mut self.wb, idx, &intervals);
+        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
+        let after = before.capture_after(&self.wb);
+        let label = format!("删除 {total_deleted} 个空行");
+        let effects = sheetcore::tx::TxEffects {
+            recalc: sheetcore::tx::RecalcScope::Full,
+            invalidate_deps: true,
+            invalidate_render_caches: true,
+            coord_changed: true,
+            structural: true,
+            detached_sources: false,
+            revision_deltas: Vec::new(),
+            touched_sheets: vec![idx],
+            new_focus: None,
+        };
+        self.commit_structure_tx(
+            label,
+            (idx, self.sel.0, self.sel.1),
+            before,
+            after,
+            effects,
+        );
+        self.shift_collab_coordinates(idx, &summary_op);
+        self.status = format!("已删除 {total_deleted} 个空行（可 Ctrl+Z 撤销）");
+        if removed_pivots > 0 {
+            self.status.push_str(&format!(
+                "；已移除 {removed_pivots} 个源区域被删除的透视表定义"
+            ));
+        }
+    }
+
+    /// 删除图片及文本框：多格选区删除与选区重叠的对象，单格选区删除当前工作表全部图片与文本框（单步可撤销）。
+    pub(crate) fn delete_pictures_and_textboxes_in_sel(&mut self) {
+        if !self.object_edit_allowed("删除图片及文本框") {
+            return;
+        }
+        let si = self.sheet_idx;
+        let rects = self.sel_rects();
+        let all_sheet = rects.len() == 1 && rects[0].0 == rects[0].2 && rects[0].1 == rects[0].3;
+        let overlaps = |or1: u32, oc1: u32, or2: u32, oc2: u32| -> bool {
+            all_sheet
+                || rects
+                    .iter()
+                    .any(|&(r1, c1, r2, c2)| or1 <= r2 && or2 >= r1 && oc1 <= c2 && oc2 >= c1)
+        };
+        let before_pics = self.wb.sheet(si).pictures.clone();
+        let before_tbs = self.wb.sheet(si).textboxes.clone();
+        let removed_pic_indices: Vec<usize> = before_pics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| overlaps(p.rect.0, p.rect.1, p.rect.2, p.rect.3).then_some(i))
+            .collect();
+        let removed_tb_indices: Vec<usize> = before_tbs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tb)| {
+                let r1 = tb.from.2.min(tb.to.2);
+                let c1 = tb.from.0.min(tb.to.0);
+                let r2 = tb.from.2.max(tb.to.2);
+                let c2 = tb.from.0.max(tb.to.0);
+                overlaps(r1, c1, r2, c2).then_some(i)
+            })
+            .collect();
+        if removed_pic_indices.is_empty() && removed_tb_indices.is_empty() {
+            self.status = "所选区域没有图片或文本框".into();
+            return;
+        }
+        let mut chart_depths = Vec::new();
+        {
+            let sh = self.wb.sheet_mut(si);
+            if !removed_pic_indices.is_empty() {
+                for chart in &mut sh.charts {
+                    let old = chart.picture_depth;
+                    if old != usize::MAX {
+                        let dec = removed_pic_indices.iter().filter(|&&i| i < old).count();
+                        if dec > 0 {
+                            chart.picture_depth = old - dec;
+                            chart_depths.push((chart.uid.raw(), old, chart.picture_depth));
+                        }
+                    }
+                }
+                sh.charts_dirty |= !chart_depths.is_empty();
+                for &i in removed_pic_indices.iter().rev() {
+                    sh.pictures.remove(i);
+                }
+                sh.pictures_dirty = true;
+            }
+            if !removed_tb_indices.is_empty() {
+                for &i in removed_tb_indices.iter().rev() {
+                    sh.textboxes.remove(i);
+                }
+                sh.textboxes_dirty = true;
+            }
+        }
+        if !removed_pic_indices.is_empty() {
+            self.pic_sel = None;
+            self.pic_crop_dlg = None;
+        }
+        if !removed_tb_indices.is_empty() {
+            self.tb_sel = None;
+            self.tb_dlg = None;
+        }
+        let after_pics = self.wb.sheet(si).pictures.clone();
+        let after_tbs = self.wb.sheet(si).textboxes.clone();
+        let pic_edit = (!removed_pic_indices.is_empty()).then(|| sheetcore::undo::PictureEdit {
+            sheet: si,
+            before: before_pics,
+            after: after_pics,
+            chart_depths,
+        });
+        let shape_edit = (!removed_tb_indices.is_empty()).then(|| sheetcore::undo::ShapeEdit {
+            sheet: si,
+            before: before_tbs,
+            after: after_tbs,
+        });
+        self.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "删除图片及文本框".into(),
+                merges: None,
+                deltas: Vec::new(),
+                focus: (si, self.sel.0, self.sel.1),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: pic_edit,
+                shapes: shape_edit,
+                refresh_sizes: None,
+            },
+            false,
+            sheetcore::tx::RecalcScope::None,
+            false,
+        );
+        self.status = match (removed_pic_indices.len(), removed_tb_indices.len()) {
+            (p, 0) => format!("已删除 {p} 张图片（可撤销）"),
+            (0, t) => format!("已删除 {t} 个文本框（可撤销）"),
+            (p, t) => format!("已删除 {p} 张图片和 {t} 个文本框（可撤销）"),
+        };
     }
 
     pub(crate) fn insert_chart_of_kind(&mut self, kind: ChartKind) {
@@ -4000,7 +4605,8 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_dv_in_sel(&mut self) {
-        if self.replace_validation_rule(self.sel_rect(), None) {
+        let rects = self.sel_rects();
+        if self.clear_validation_rects(&rects) {
             self.status = "已清除所选范围的数据验证".into();
         } else {
             self.status = "所选范围没有数据验证".into();

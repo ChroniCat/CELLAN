@@ -300,6 +300,58 @@ impl SheetApp {
         true
     }
 
+    pub(crate) fn clear_validation_rects(&mut self, rects: &[(u32, u32, u32, u32)]) -> bool {
+        if rects.is_empty() {
+            return false;
+        }
+        if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {
+            self.status = "工作表受保护，无法更改数据验证".into();
+            return false;
+        }
+        if self.block_unsynced_guest_edit("清除数据验证") {
+            return false;
+        }
+        let si = self.sheet_idx;
+        let before_dv = self.wb.sheet(si).dv.clone();
+        let sheet = self.wb.sheet_mut(si);
+        let mut changed = false;
+        for d in &mut sheet.dv {
+            let mut current = std::mem::take(&mut d.ranges);
+            for &rect in rects {
+                let mut next = Vec::with_capacity(current.len());
+                for r in current {
+                    let carved = subtract_rect(r, rect);
+                    if carved.len() != 1 || carved[0] != r {
+                        changed = true;
+                    }
+                    next.extend(carved);
+                }
+                current = next;
+            }
+            d.ranges = current;
+        }
+        if !changed {
+            return false;
+        }
+        sheet.dv.retain(|d| !d.ranges.is_empty());
+        sheet.dv_dirty = true;
+        let after_dv = sheet.dv.clone();
+        let focus = (si, self.sel.0, self.sel.1);
+        self.commit_meta_tx(
+            "清除数据验证",
+            focus,
+            sheetcore::undo::MetaEdit {
+                sheet: si,
+                dv: Some((before_dv, after_dv)),
+                ..Default::default()
+            },
+            sheetcore::tx::RecalcScope::None,
+            true,
+            Vec::new(),
+        );
+        true
+    }
+
     pub(super) fn validation_generation(&mut self) -> u64 {
         // List sources and custom rules may read any sheet, including formula
         // results installed by a worker without a user edit to the target sheet.

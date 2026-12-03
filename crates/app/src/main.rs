@@ -2407,10 +2407,22 @@ enum CtxAct {
     InsertCells,
     InsertRows,
     InsertCols,
-    DeleteCells,
+    DeleteShiftLeft,
+    DeleteShiftUp,
     DeleteRows,
     DeleteCols,
+    DeleteEmptyRows,
     ClearContents,
+    ClearAll,
+    ClearFormats,
+    ClearDataKeepFormulas,
+    ClearFormulasKeepValues,
+    ClearDuplicates,
+    ClearErrors,
+    ClearValidation,
+    ClearComments,
+    ClearHyperlinks,
+    DeletePicturesAndTextBoxes,
     ToggleFilter,
     ClearFilter,
     ReapplyFilter,
@@ -2484,14 +2496,26 @@ impl CtxRow {
     fn parent(label: &'static str, icon: Option<crate::ui_icons::Icon>, children: Vec<CtxRow>) -> Self {
         Self { label, icon, shortcut: "", act: None, children, strip: false, swatch: None, enabled: true }
     }
+    fn split(
+        label: &'static str,
+        icon: Option<crate::ui_icons::Icon>,
+        shortcut: &'static str,
+        act: CtxAct,
+        children: Vec<CtxRow>,
+    ) -> Self {
+        Self { label, icon, shortcut, act: Some(act), children, strip: false, swatch: None, enabled: true }
+    }
     fn sep() -> Self {
-        Self { label: "", icon: None, shortcut: "", act: None, children: Vec::new(), strip: false, swatch: None, enabled: true }
+        Self { label: "", icon: None, shortcut: "", act: None, children: Vec::new(), strip: false, swatch: None, enabled: false }
     }
     fn paste_strip() -> Self {
         Self { label: "", icon: None, shortcut: "", act: None, children: Vec::new(), strip: true, swatch: None, enabled: true }
     }
     fn is_sep(&self) -> bool {
         self.label.is_empty() && !self.strip
+    }
+    fn is_split(&self) -> bool {
+        self.act.is_some() && !self.children.is_empty()
     }
 }
 
@@ -2532,7 +2556,26 @@ const TAB_COLORS: [(&str, [u8; 3]); 8] = [
     ("灰色", [128, 128, 128]),
 ];
 
-/// 行号 / 列标菜单（Excel 365 的行头与列头菜单，条目一致，只是「行高/列宽」互换）
+/// 「清除内容 | >」子菜单（对齐 WPS 实用完整档，单元格与行号/列标右键共用）
+fn ctx_clear_children() -> Vec<CtxRow> {
+    vec![
+        CtxRow::item("清除全部", Some(crate::ui_icons::Icon::Eraser), "", CtxAct::ClearAll),
+        CtxRow::item("清除格式", Some(crate::ui_icons::Icon::ClearFmt), "", CtxAct::ClearFormats),
+        CtxRow::item("清除内容", Some(crate::ui_icons::Icon::Eraser), "", CtxAct::ClearContents),
+        CtxRow::sep(),
+        CtxRow::item("清除数据(保留公式)", Some(crate::ui_icons::Icon::Grid), "", CtxAct::ClearDataKeepFormulas),
+        CtxRow::item("清除公式(仅保留值)", Some(crate::ui_icons::Icon::Fx), "", CtxAct::ClearFormulasKeepValues),
+        CtxRow::item("清除重复值…", Some(crate::ui_icons::Icon::RemoveDup), "", CtxAct::ClearDuplicates),
+        CtxRow::item("清除错误值", Some(crate::ui_icons::Icon::ErrorCheck), "", CtxAct::ClearErrors),
+        CtxRow::sep(),
+        CtxRow::item("清除数据验证", Some(crate::ui_icons::Icon::Validation), "", CtxAct::ClearValidation),
+        CtxRow::item("清除批注", Some(crate::ui_icons::Icon::Comment), "", CtxAct::ClearComments),
+        CtxRow::item("清除超链接", Some(crate::ui_icons::Icon::Link), "", CtxAct::ClearHyperlinks),
+        CtxRow::item("删除图片及文本框", Some(crate::ui_icons::Icon::Image), "", CtxAct::DeletePicturesAndTextBoxes),
+    ]
+}
+
+/// 行号 / 列标菜单（Excel 365 / WPS 行头与列头菜单，条目一致，只是「行高/列宽」互换）
 fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
     let size_label = if is_col { "列宽…" } else { "行高…" };
     let fit_label = if is_col { "最适合的列宽" } else { "最适合的行高" };
@@ -2551,8 +2594,14 @@ fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
         CtxRow::item("选择性粘贴…", None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
         CtxRow::sep(),
         CtxRow::item("插入", Some(crate::ui_icons::Icon::Plus), "", ins),
-        CtxRow::item("删除", Some(crate::ui_icons::Icon::Eraser), "", del),
-        CtxRow::item("清除内容", Some(crate::ui_icons::Icon::Eraser), "Delete", CtxAct::ClearContents),
+        CtxRow::item("删除", Some(crate::ui_icons::Icon::DeleteCell), "", del),
+        CtxRow::split(
+            "清除内容",
+            Some(crate::ui_icons::Icon::Eraser),
+            "Delete",
+            CtxAct::ClearContents,
+            ctx_clear_children(),
+        ),
         CtxRow::sep(),
         CtxRow::item(size_label, None, "", size_act),
         CtxRow::item(fit_label, None, "", fit_act),
@@ -2609,14 +2658,22 @@ fn ctx_menu_rows(has_filter: bool) -> Vec<CtxRow> {
         ),
         CtxRow::parent(
             "删除",
-            Some(crate::ui_icons::Icon::Eraser),
+            Some(crate::ui_icons::Icon::DeleteCell),
             vec![
-                CtxRow::item("单元格…", None, "", CtxAct::DeleteCells),
-                CtxRow::item("工作表行", None, "", CtxAct::DeleteRows),
-                CtxRow::item("工作表列", None, "", CtxAct::DeleteCols),
+                CtxRow::item("右侧单元格左移", Some(crate::ui_icons::Icon::DeleteCell), "", CtxAct::DeleteShiftLeft),
+                CtxRow::item("下方单元格上移", Some(crate::ui_icons::Icon::DeleteCell), "", CtxAct::DeleteShiftUp),
+                CtxRow::item("整行", Some(crate::ui_icons::Icon::DeleteCell), "", CtxAct::DeleteRows),
+                CtxRow::item("整列", Some(crate::ui_icons::Icon::DeleteCell), "", CtxAct::DeleteCols),
+                CtxRow::item("删除空行", Some(crate::ui_icons::Icon::Eraser), "", CtxAct::DeleteEmptyRows),
             ],
         ),
-        CtxRow::item("清除内容", Some(crate::ui_icons::Icon::Eraser), "Delete", CtxAct::ClearContents),
+        CtxRow::split(
+            "清除内容",
+            Some(crate::ui_icons::Icon::Eraser),
+            "Delete",
+            CtxAct::ClearContents,
+            ctx_clear_children(),
+        ),
         CtxRow::sep(),
         CtxRow::parent(
             "筛选",
@@ -30889,6 +30946,9 @@ impl SheetApp {
         let merge_ok = self.can_merge_selection() && !blocked;
         let unmerge_ok = self.selection_has_merge() && !blocked;
         let del_note_ok = self.selection_has_comment() && !blocked;
+        let del_dv_ok = self.selection_has_dv() && !blocked;
+        let del_link_ok = self.selection_has_hyperlink() && !blocked;
+        let del_obj_ok = self.selection_has_pictures_or_textboxes() && !blocked;
 
         let is_native_pivot = self.pivot_at_sel().is_some();
         let is_ext_pivot = !is_native_pivot && self.external_pivot_at(self.sel).is_some();
@@ -30905,7 +30965,20 @@ impl SheetApp {
                         | CtxAct::PasteTranspose
                         | CtxAct::PasteAsPicture
                         | CtxAct::PasteSpecial
+                        | CtxAct::DeleteShiftLeft
+                        | CtxAct::DeleteShiftUp
+                        | CtxAct::DeleteEmptyRows
                         | CtxAct::ClearContents
+                        | CtxAct::ClearAll
+                        | CtxAct::ClearFormats
+                        | CtxAct::ClearDataKeepFormulas
+                        | CtxAct::ClearFormulasKeepValues
+                        | CtxAct::ClearDuplicates
+                        | CtxAct::ClearErrors
+                        | CtxAct::ClearValidation
+                        | CtxAct::ClearComments
+                        | CtxAct::ClearHyperlinks
+                        | CtxAct::DeletePicturesAndTextBoxes
                         | CtxAct::MergeCells
                         | CtxAct::UnmergeCells
                         | CtxAct::SortAsc
@@ -30928,7 +31001,10 @@ impl SheetApp {
                 | CtxAct::PasteSpecial => paste_ok,
                 CtxAct::MergeCells => merge_ok,
                 CtxAct::UnmergeCells => unmerge_ok,
-                CtxAct::DeleteComment => del_note_ok,
+                CtxAct::DeleteComment | CtxAct::ClearComments => del_note_ok,
+                CtxAct::ClearValidation => del_dv_ok,
+                CtxAct::ClearHyperlinks => del_link_ok,
+                CtxAct::DeletePicturesAndTextBoxes => del_obj_ok,
                 CtxAct::ClearFilter | CtxAct::ReapplyFilter => filter_has_criteria && !blocked,
                 _ => !blocked,
             }
@@ -31020,11 +31096,16 @@ impl SheetApp {
             }
             if !row.children.is_empty() {
                 for kid in &mut row.children {
+                    if kid.is_sep() {
+                        continue;
+                    }
                     if let Some(a) = kid.act {
                         kid.enabled = apply_act(a);
                     }
                 }
-                row.enabled = !blocked && row.children.iter().any(|k| k.enabled);
+                let kids_ok = row.children.iter().any(|k| !k.is_sep() && k.enabled);
+                let main_ok = row.act.is_some_and(apply_act);
+                row.enabled = !blocked && (main_ok || kids_ok);
             } else if let Some(a) = row.act {
                 row.enabled = apply_act(a);
             }
@@ -31036,6 +31117,10 @@ impl SheetApp {
     pub(crate) fn head_ctx_menu_rows(&self, is_col: bool) -> Vec<CtxRow> {
         let blocked = self.is_edit_blocked();
         let paste_ok = self.has_pasteable_clip() && !blocked;
+        let del_note_ok = self.selection_has_comment() && !blocked;
+        let del_dv_ok = self.selection_has_dv() && !blocked;
+        let del_link_ok = self.selection_has_hyperlink() && !blocked;
+        let del_obj_ok = self.selection_has_pictures_or_textboxes() && !blocked;
         let (r1, c1, r2, c2) = self.sel_rect();
         let sh = self.wb.sheet(self.sheet_idx);
         let can_hide = if is_col {
@@ -31057,6 +31142,20 @@ impl SheetApp {
                     || axis_has_zero_in_range(&sh.rows, lo, hi))
         };
 
+        let apply_act = |act: CtxAct| -> bool {
+            match act {
+                CtxAct::Copy => true,
+                CtxAct::Paste | CtxAct::PasteSpecial => paste_ok,
+                CtxAct::HideCols | CtxAct::HideRows => can_hide,
+                CtxAct::UnhideCols | CtxAct::UnhideRows => can_unhide,
+                CtxAct::ClearComments => del_note_ok,
+                CtxAct::ClearValidation => del_dv_ok,
+                CtxAct::ClearHyperlinks => del_link_ok,
+                CtxAct::DeletePicturesAndTextBoxes => del_obj_ok,
+                _ => !blocked,
+            }
+        };
+
         let mut rows = ctx_head_rows(is_col);
         for row in &mut rows {
             if row.is_sep() {
@@ -31066,14 +31165,20 @@ impl SheetApp {
                 row.enabled = paste_ok;
                 continue;
             }
-            if let Some(a) = row.act {
-                row.enabled = match a {
-                    CtxAct::Copy => true,
-                    CtxAct::Paste | CtxAct::PasteSpecial => paste_ok,
-                    CtxAct::HideCols | CtxAct::HideRows => can_hide,
-                    CtxAct::UnhideCols | CtxAct::UnhideRows => can_unhide,
-                    _ => !blocked,
-                };
+            if !row.children.is_empty() {
+                for kid in &mut row.children {
+                    if kid.is_sep() {
+                        continue;
+                    }
+                    if let Some(a) = kid.act {
+                        kid.enabled = apply_act(a);
+                    }
+                }
+                let kids_ok = row.children.iter().any(|k| !k.is_sep() && k.enabled);
+                let main_ok = row.act.is_some_and(apply_act);
+                row.enabled = !blocked && (main_ok || kids_ok);
+            } else if let Some(a) = row.act {
+                row.enabled = apply_act(a);
             }
         }
         rows
@@ -31156,15 +31261,25 @@ impl SheetApp {
                 at: c1,
                 n: n_cols,
             }),
-            CtxAct::DeleteCells => {
-                self.shift_cells_dlg = Some(ShiftCellsDlg { insert: false, choice: 1 });
-            }
+            CtxAct::DeleteShiftLeft => self.shift_cells(false, true),
+            CtxAct::DeleteShiftUp => self.shift_cells(false, false),
             CtxAct::DeleteRows => self.delete_rows_range(r1, r2),
             CtxAct::DeleteCols => self.structural(sheetcore::structural::Structural::DeleteCols {
                 at: c1,
                 n: n_cols,
             }),
+            CtxAct::DeleteEmptyRows => self.delete_empty_rows_in_sel(),
             CtxAct::ClearContents => self.clear_values(),
+            CtxAct::ClearAll => self.clear_all(),
+            CtxAct::ClearFormats => self.clear_formats(),
+            CtxAct::ClearDataKeepFormulas => self.clear_data_keep_formulas(),
+            CtxAct::ClearFormulasKeepValues => self.clear_formulas_keep_values(),
+            CtxAct::ClearDuplicates => self.open_dedup_dialog(),
+            CtxAct::ClearErrors => self.clear_errors_in_sel(),
+            CtxAct::ClearValidation => self.clear_dv_in_sel(),
+            CtxAct::ClearComments => self.clear_comments_in_sel(),
+            CtxAct::ClearHyperlinks => self.clear_hyperlinks_in_sel(),
+            CtxAct::DeletePicturesAndTextBoxes => self.delete_pictures_and_textboxes_in_sel(),
             CtxAct::ToggleFilter => self.start_filter(),
             CtxAct::ClearFilter => {
                 self.clear_filter_criteria();

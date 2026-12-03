@@ -4749,36 +4749,24 @@ impl UndoStack {
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
         let mut style_changes = Vec::new();
-        if let Some(p) = action.pictures.clone() {
-            if let Some(sheet) = sheets.get_mut(p.sheet) {
-                sheet.pictures = p.before;
-                for &(id, before, _) in &p.chart_depths {
-                    if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == id) {
-                        ch.picture_depth = before;
-                        sheet.charts_dirty = true;
+        if action.pictures.is_some() || action.shapes.is_some() {
+            if let Some(p) = action.pictures.clone() {
+                if let Some(sheet) = sheets.get_mut(p.sheet) {
+                    sheet.pictures = p.before;
+                    for &(id, before, _) in &p.chart_depths {
+                        if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == id) {
+                            ch.picture_depth = before;
+                            sheet.charts_dirty = true;
+                        }
                     }
+                    sheet.pictures_dirty = true;
                 }
-                sheet.pictures_dirty = true;
             }
-            let applied = Applied {
-                touched: Vec::new(),
-                label: action.label.clone(),
-                focus: action.focus,
-                skipped: 0,
-                structural: false,
-                coord_changed: false,
-                refresh_sizes: None,
-                style_changes, merge_changes,
-                merge_conflict: false,
-                total_touched: 0,
-            };
-            self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
-            return Some(applied);
-        }
-        if let Some(sh) = action.shapes.clone() {
-            if let Some(sheet) = sheets.get_mut(sh.sheet) {
-                sheet.textboxes = sh.before;
-                sheet.textboxes_dirty = true;
+            if let Some(sh) = action.shapes.clone() {
+                if let Some(sheet) = sheets.get_mut(sh.sheet) {
+                    sheet.textboxes = sh.before;
+                    sheet.textboxes_dirty = true;
+                }
             }
             let applied = Applied {
                 touched: Vec::new(),
@@ -4954,36 +4942,24 @@ impl UndoStack {
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
         let mut style_changes = Vec::new();
-        if let Some(p) = action.pictures.clone() {
-            if let Some(sheet) = sheets.get_mut(p.sheet) {
-                sheet.pictures = p.after;
-                for &(id, _, after) in &p.chart_depths {
-                    if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == id) {
-                        ch.picture_depth = after;
-                        sheet.charts_dirty = true;
+        if action.pictures.is_some() || action.shapes.is_some() {
+            if let Some(p) = action.pictures.clone() {
+                if let Some(sheet) = sheets.get_mut(p.sheet) {
+                    sheet.pictures = p.after;
+                    for &(id, _, after) in &p.chart_depths {
+                        if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == id) {
+                            ch.picture_depth = after;
+                            sheet.charts_dirty = true;
+                        }
                     }
+                    sheet.pictures_dirty = true;
                 }
-                sheet.pictures_dirty = true;
             }
-            let applied = Applied {
-                touched: Vec::new(),
-                label: action.label.clone(),
-                focus: action.focus,
-                skipped: 0,
-                structural: false,
-                coord_changed: false,
-                refresh_sizes: action.refresh_sizes.clone().map(|(_, a)| a),
-                style_changes, merge_changes,
-                merge_conflict: false,
-                total_touched: 0,
-            };
-            self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
-            return Some(applied);
-        }
-        if let Some(sh) = action.shapes.clone() {
-            if let Some(sheet) = sheets.get_mut(sh.sheet) {
-                sheet.textboxes = sh.after;
-                sheet.textboxes_dirty = true;
+            if let Some(sh) = action.shapes.clone() {
+                if let Some(sheet) = sheets.get_mut(sh.sheet) {
+                    sheet.textboxes = sh.after;
+                    sheet.textboxes_dirty = true;
+                }
             }
             let applied = Applied {
                 touched: Vec::new(),
@@ -5696,5 +5672,61 @@ mod array_edit_tests {
         assert!(undo.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
         assert_eq!(wb.sheet(0).value(0, 0), Value::Number(20.0));
         assert_eq!(wb.sheet(0).value(0, 1), Value::Number(123.0));
+    }
+
+    #[test]
+    fn undo_redo_combined_pictures_and_shapes_action_restores_both() {
+        let mut wb = Workbook::new_blank();
+        let pic = crate::pic::Picture {
+            rect: (0, 0, 2, 2),
+            part: "xl/media/image1.png".into(),
+            ext: "png".into(),
+            name: "图片 1".into(),
+            ..Default::default()
+        };
+        let tb = crate::textbox::TextBox {
+            id: 1,
+            name: "文本框 1".into(),
+            text: "说明".into(),
+            ..Default::default()
+        };
+        wb.sheets[0].pictures.push(pic.clone());
+        wb.sheets[0].textboxes.push(tb.clone());
+        let before_pics = wb.sheets[0].pictures.clone();
+        let before_tbs = wb.sheets[0].textboxes.clone();
+        wb.sheets[0].pictures.clear();
+        wb.sheets[0].textboxes.clear();
+
+        let mut undo = UndoStack::new();
+        undo.push(Action {
+            label: "删除图片及文本框".into(),
+            merges: None,
+            deltas: Vec::new(),
+            focus: (0, 0, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: Some(PictureEdit {
+                sheet: 0,
+                before: before_pics,
+                after: Vec::new(),
+                chart_depths: Vec::new(),
+            }),
+            shapes: Some(ShapeEdit {
+                sheet: 0,
+                before: before_tbs,
+                after: Vec::new(),
+            }),
+            refresh_sizes: None,
+        });
+
+        assert!(undo.undo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert_eq!(wb.sheets[0].pictures.len(), 1, "撤销必须同时恢复图片");
+        assert_eq!(wb.sheets[0].textboxes.len(), 1, "撤销必须同时恢复文本框");
+        assert!(wb.sheets[0].pictures_dirty && wb.sheets[0].textboxes_dirty);
+
+        assert!(undo.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert!(wb.sheets[0].pictures.is_empty(), "重做必须同时删除图片");
+        assert!(wb.sheets[0].textboxes.is_empty(), "重做必须同时删除文本框");
     }
 }
