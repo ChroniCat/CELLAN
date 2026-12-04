@@ -1,13 +1,965 @@
-//! 代码级防返潮护栏测试（Architecture Guardrails）。
+//! 统一代码级架构守卫与存量裸写棘轮门禁（Architecture Guardrails & Ratchet Baselines）。
 //!
-//! 防止后续迭代（或多 AI 协作）重新退回 Ad-hoc 写法：
-//! 1. 右侧侧边栏统一走 `ui_kit::side_panel_card`（禁止散装 `egui::SidePanel::right`）；
-//! 2. 所有 `egui::ScrollArea` 必须显式配置 `.auto_shrink(...)`；
-//! 3. 面向用户的 UI 展示模块禁止对单元格值裸调 `Value::display()`（统一走 `Workbook::display_cell` / `format_cell_display`）；
-//! 4. 已退场的旧 1 代 / 2 代透视表模块、字段与弹窗入口不得回流。
+//! 本模块收拢全仓静态架构守卫，全部共享同一套 Rust 词法分析 + 注释/字符串/原始字符串
+//! 隔离 + `#[cfg(test)]` / `#[test]` 剔除引擎，确保：
+//! - 跨行链式调用与跨行参数（如 `self.wb\n .sheet_mut(...)`、`sh.get_mut(\n r,\n c,\n)`）不漏检；
+//! - 行注释、嵌套块注释、普通字符串、原始字符串（`r#"..."#`）与字符字面量不误报；
+//! - `#[cfg(test)]` 模块/函数/语句/结构体字段及独立 `#[test]` 函数被准确剔除，且紧邻其后的
+//!   生产代码（含同文件后续函数与 `#[cfg(not(test))]` 分支）绝不漏检。
+//!
+//! ## 门禁覆盖范围
+//! 1. **UI / 旧透视表护栏**（0 容忍）：
+//!    - 右侧侧边栏统一走 `ui_kit::side_panel_card`（禁止散装 `SidePanel::right(`）；
+//!    - 所有 `egui::ScrollArea` 必须显式配置 `.auto_shrink(...)`；
+//!    - 面向用户的 UI 展示模块禁止对单元格值裸调 `Value::display()`；
+//!    - 已退场的旧 1 代 / 2 代透视表模块、字段与弹窗入口不得回流。
+//! 2. **核心与 App 层写入/事务收敛门禁**（全局 0 容忍 + 按文件粒度棘轮基线）：
+//!    - `Sheet::get_mut(r, c)` 双参数生产调用（扫描 `crates/core/src` 与 `crates/app/src`）；
+//!    - `crates/app/src` 中 `tx_exec.rs` 外禁止 `.undo.push_{structure,chart_edit,pivot_edit,meta}(`
+//!      以及全局禁止 `wb.names.{push,remove}(`（0 容忍，由 `tx_exec::tests` 同源委托校验）；
+//!    - `crates/app/src` 中 `tx_exec.rs` 外的裸 `.undo.push*(` 按文件设棘轮上限；
+//!    - `crates/app/src` 中 `tx_exec.rs` 外的裸 `wb.dirty = true` 按文件设棘轮上限；
+//!    - `crates/app/src` 中的 `wb.sheet_mut(` 按文件设棘轮上限，并明确豁免临时工作簿、后台快照与测试夹具。
+//!
+//! ## 棘轮收紧机制（Ratchet）
+//! - 存量**只减不增**：未登记的新文件默认上限为 `0`，任意文件超上限立即失败并打印全部
+//!   `file:line`、当前数量与基线上限。
+//! - 当某文件实际计数已低于基线上限时，默认打印 `[arch-ratchet]` 收紧提示（避免阻断并行分支清理），
+//!   设置环境变量 `CELLAN_ARCH_STRICT_RATCHET=1` 可启用严格模式强制收紧过松上限。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+// ============================================================================
+// 1. Unified Rust Lexer & Production Token Engine
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delim {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenKind<'a> {
+    Ident(&'a str),
+    StringLit,
+    CharLit,
+    NumberLit,
+    Lifetime,
+    Open(Delim),
+    Close(Delim),
+    Dot,
+    ColonColon,
+    Comma,
+    Semi,
+    Colon,
+    Hash,
+    Bang,
+    Eq,
+    EqEq,
+    Ne,
+    Le,
+    Ge,
+    FatArrow,
+    ThinArrow,
+    OtherPunct(char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Token<'a> {
+    pub(crate) kind: TokenKind<'a>,
+    /// 1-based line number in the original source file.
+    pub(crate) line: usize,
+}
+
+pub(crate) struct ParsedSource<'a> {
+    pub(crate) lines: Vec<&'a str>,
+    pub(crate) tokens: Vec<Token<'a>>,
+    allow_comments: HashMap<usize, Vec<&'a str>>,
+}
+
+impl<'a> ParsedSource<'a> {
+    pub(crate) fn snippet(&self, line: usize) -> &'a str {
+        line.checked_sub(1)
+            .and_then(|idx| self.lines.get(idx))
+            .map(|l| l.trim())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn has_allow_tag(&self, line: usize, tag: &str) -> bool {
+        let needle = format!("arch-allow: {tag}");
+        self.allow_comments
+            .get(&line)
+            .is_some_and(|comments| comments.iter().any(|c| c.contains(&needle)))
+    }
+
+    pub(crate) fn has_allow_tag_in_span(&self, start_line: usize, end_line: usize, tag: &str) -> bool {
+        let lo = start_line.min(end_line);
+        let hi = start_line.max(end_line);
+        (lo..=hi).any(|line| self.has_allow_tag(line, tag))
+    }
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn record_allow_comment<'a>(
+    allow_comments: &mut HashMap<usize, Vec<&'a str>>,
+    start_line: usize,
+    end_line: usize,
+    comment: &'a str,
+) {
+    if !comment.contains("arch-allow:") {
+        return;
+    }
+    for line in start_line..=end_line {
+        allow_comments.entry(line).or_default().push(comment);
+    }
+}
+
+fn try_scan_raw_string(bytes: &[u8], i: usize, prefix_len: usize, line: &mut usize) -> Option<usize> {
+    let mut j = i + prefix_len;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' {
+            *line += 1;
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'"' {
+            let mut k = 0usize;
+            while k < hashes && bytes.get(j + 1 + k) == Some(&b'#') {
+                k += 1;
+            }
+            if k == hashes {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+fn scan_quoted_string(src: &str, bytes: &[u8], quote_pos: usize, line: &mut usize) -> usize {
+    let mut j = quote_pos + 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' {
+            j += 1;
+            if j < bytes.len() {
+                if bytes[j] == b'\n' {
+                    *line += 1;
+                    j += 1;
+                } else {
+                    let ch = src[j..].chars().next().unwrap();
+                    j += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        if b == b'\n' {
+            *line += 1;
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            return j + 1;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn scan_escaped_char_literal(src: &str, bytes: &[u8], quote_pos: usize) -> usize {
+    // Assumes bytes[quote_pos] == b'\'' and bytes[quote_pos + 1] == b'\\'
+    let mut j = quote_pos + 2;
+    if j < bytes.len() {
+        let ch = src[j..].chars().next().unwrap();
+        j += ch.len_utf8();
+    }
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\'' {
+            return j + 1;
+        }
+        if b == b'\n' || b == b'\r' {
+            return j;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn tokenize_rust<'a>(src: &'a str) -> (Vec<Token<'a>>, HashMap<usize, Vec<&'a str>>) {
+    let bytes = src.as_bytes();
+    let mut tokens = Vec::with_capacity(src.len() / 6);
+    let mut allow_comments: HashMap<usize, Vec<&'a str>> = HashMap::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\n' => {
+                line += 1;
+                i += 1;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                record_allow_comment(&mut allow_comments, line, line, &src[start..i]);
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                let start_line = line;
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
+                    } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                record_allow_comment(&mut allow_comments, start_line, line, &src[start..i]);
+                continue;
+            }
+            b'"' => {
+                let start_line = line;
+                i = scan_quoted_string(src, bytes, i, &mut line);
+                tokens.push(Token {
+                    kind: TokenKind::StringLit,
+                    line: start_line,
+                });
+                continue;
+            }
+            b'\'' => {
+                let start_line = line;
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    i = scan_escaped_char_literal(src, bytes, i);
+                    tokens.push(Token {
+                        kind: TokenKind::CharLit,
+                        line: start_line,
+                    });
+                    continue;
+                }
+                if i + 1 < bytes.len() {
+                    let ch = src[i + 1..].chars().next().unwrap();
+                    let after = i + 1 + ch.len_utf8();
+                    if ch != '\n' && ch != '\r' && ch != '\'' && bytes.get(after) == Some(&b'\'') {
+                        i = after + 1;
+                        tokens.push(Token {
+                            kind: TokenKind::CharLit,
+                            line: start_line,
+                        });
+                        continue;
+                    }
+                }
+                // Lifetime token ('a, 'static, '_)
+                i += 1;
+                while i < bytes.len() {
+                    let ch = src[i..].chars().next().unwrap();
+                    if is_ident_continue(ch) {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Lifetime,
+                    line: start_line,
+                });
+                continue;
+            }
+            b'0'..=b'9' => {
+                let start_line = line;
+                let prev_is_dot = tokens
+                    .last()
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Dot));
+                i += 1;
+                if prev_is_dot {
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'.')
+                        && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+                    {
+                        i += 2;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                    }
+                    if i > 0
+                        && matches!(bytes[i - 1], b'e' | b'E')
+                        && matches!(bytes.get(i), Some(b'+' | b'-'))
+                    {
+                        i += 1;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokenKind::NumberLit,
+                    line: start_line,
+                });
+                continue;
+            }
+            _ => {}
+        }
+
+        // Prefixed string / raw string / byte char literals (r"...", r#"..."#, b"...", br#"..."#, c"...", cr#"..."#, b'...')
+        if b == b'r' {
+            let start_line = line;
+            if let Some(end) = try_scan_raw_string(bytes, i, 1, &mut line) {
+                i = end;
+                tokens.push(Token {
+                    kind: TokenKind::StringLit,
+                    line: start_line,
+                });
+                continue;
+            }
+            // Raw identifier: r#<ident>
+            if bytes.get(i + 1) == Some(&b'#')
+                && i + 2 < bytes.len()
+                && src[i + 2..].chars().next().is_some_and(is_ident_start)
+            {
+                let start = i;
+                i += 2;
+                while i < bytes.len() {
+                    let ch = src[i..].chars().next().unwrap();
+                    if is_ident_continue(ch) {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Ident(&src[start..i]),
+                    line: start_line,
+                });
+                continue;
+            }
+        } else if b == b'b' || b == b'c' {
+            let start_line = line;
+            if bytes.get(i + 1) == Some(&b'"') {
+                i = scan_quoted_string(src, bytes, i + 1, &mut line);
+                tokens.push(Token {
+                    kind: TokenKind::StringLit,
+                    line: start_line,
+                });
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'r') {
+                if let Some(end) = try_scan_raw_string(bytes, i, 2, &mut line) {
+                    i = end;
+                    tokens.push(Token {
+                        kind: TokenKind::StringLit,
+                        line: start_line,
+                    });
+                    continue;
+                }
+            }
+            if b == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+                if bytes.get(i + 2) == Some(&b'\\') {
+                    i = scan_escaped_char_literal(src, bytes, i + 1);
+                } else if i + 2 < bytes.len() {
+                    let ch = src[i + 2..].chars().next().unwrap();
+                    let after = i + 2 + ch.len_utf8();
+                    i = if bytes.get(after) == Some(&b'\'') {
+                        after + 1
+                    } else {
+                        after
+                    };
+                } else {
+                    i += 2;
+                }
+                tokens.push(Token {
+                    kind: TokenKind::CharLit,
+                    line: start_line,
+                });
+                continue;
+            }
+        }
+
+        // Identifiers (ASCII fast path + Unicode fallback)
+        let first_ch = if b.is_ascii() {
+            b as char
+        } else {
+            src[i..].chars().next().unwrap()
+        };
+        if is_ident_start(first_ch) {
+            let start = i;
+            let start_line = line;
+            i += first_ch.len_utf8();
+            while i < bytes.len() {
+                let b2 = bytes[i];
+                if b2.is_ascii() {
+                    if b2.is_ascii_alphanumeric() || b2 == b'_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    if is_ident_continue(ch) {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            tokens.push(Token {
+                kind: TokenKind::Ident(&src[start..i]),
+                line: start_line,
+            });
+            continue;
+        }
+
+        // Punctuation & delimiters
+        let next_b = bytes.get(i + 1).copied();
+        let (kind, step) = match (b, next_b) {
+            (b':', Some(b':')) => (TokenKind::ColonColon, 2),
+            (b'=', Some(b'=')) => (TokenKind::EqEq, 2),
+            (b'!', Some(b'=')) => (TokenKind::Ne, 2),
+            (b'<', Some(b'=')) => (TokenKind::Le, 2),
+            (b'>', Some(b'=')) => (TokenKind::Ge, 2),
+            (b'=', Some(b'>')) => (TokenKind::FatArrow, 2),
+            (b'-', Some(b'>')) => (TokenKind::ThinArrow, 2),
+            (b'(', _) => (TokenKind::Open(Delim::Paren), 1),
+            (b')', _) => (TokenKind::Close(Delim::Paren), 1),
+            (b'[', _) => (TokenKind::Open(Delim::Bracket), 1),
+            (b']', _) => (TokenKind::Close(Delim::Bracket), 1),
+            (b'{', _) => (TokenKind::Open(Delim::Brace), 1),
+            (b'}', _) => (TokenKind::Close(Delim::Brace), 1),
+            (b'.', _) => (TokenKind::Dot, 1),
+            (b',', _) => (TokenKind::Comma, 1),
+            (b';', _) => (TokenKind::Semi, 1),
+            (b':', _) => (TokenKind::Colon, 1),
+            (b'#', _) => (TokenKind::Hash, 1),
+            (b'!', _) => (TokenKind::Bang, 1),
+            (b'=', _) => (TokenKind::Eq, 1),
+            _ => (TokenKind::OtherPunct(first_ch), first_ch.len_utf8()),
+        };
+        tokens.push(Token { kind, line });
+        i += step;
+    }
+
+    (tokens, allow_comments)
+}
+
+fn find_matching_close(tokens: &[Token<'_>], open_idx: usize) -> Option<usize> {
+    let TokenKind::Open(target) = tokens.get(open_idx)?.kind else {
+        return None;
+    };
+    let mut stack = vec![target];
+    let mut i = open_idx + 1;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Open(d) => stack.push(d),
+            TokenKind::Close(d) => {
+                if stack.last() == Some(&d) {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Some(i);
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_commas<'a>(tokens: &'a [Token<'a>]) -> Vec<&'a [Token<'a>]> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokenKind::Open(_) => depth += 1,
+            TokenKind::Close(_) => depth = depth.saturating_sub(1),
+            TokenKind::Comma if depth == 0 => {
+                let seg = &tokens[start..idx];
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        let seg = &tokens[start..];
+        if !seg.is_empty() {
+            parts.push(seg);
+        }
+    }
+    parts
+}
+
+fn is_cfg_test_expr(expr: &[Token<'_>]) -> bool {
+    if expr.len() == 1 && expr[0].kind == TokenKind::Ident("test") {
+        return true;
+    }
+    if expr.len() >= 3
+        && matches!(expr[1].kind, TokenKind::Open(Delim::Paren))
+        && matches!(expr.last().map(|t| t.kind), Some(TokenKind::Close(Delim::Paren)))
+        && find_matching_close(expr, 1) == Some(expr.len() - 1)
+    {
+        let inner = &expr[2..expr.len() - 1];
+        match expr[0].kind {
+            TokenKind::Ident("not") => return false,
+            TokenKind::Ident("all") => {
+                return split_top_level_commas(inner)
+                    .into_iter()
+                    .any(is_cfg_test_expr);
+            }
+            TokenKind::Ident("any") => {
+                let subs = split_top_level_commas(inner);
+                return !subs.is_empty() && subs.into_iter().all(is_cfg_test_expr);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_test_attribute_inner(inner: &[Token<'_>]) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    // `#[test]` or `#[tokio::test]` / `#[core::prelude::v1::test]`
+    if inner.len() == 1 && inner[0].kind == TokenKind::Ident("test") {
+        return true;
+    }
+    if inner.last().map(|t| t.kind) == Some(TokenKind::Ident("test"))
+        && inner
+            .iter()
+            .all(|t| matches!(t.kind, TokenKind::Ident(_) | TokenKind::ColonColon))
+        && inner.iter().any(|t| t.kind == TokenKind::ColonColon)
+    {
+        return true;
+    }
+    // `#[cfg(test)]` / `#[cfg(all(test, ...))]`
+    if inner.len() >= 3
+        && inner[0].kind == TokenKind::Ident("cfg")
+        && inner[1].kind == TokenKind::Open(Delim::Paren)
+        && find_matching_close(inner, 1) == Some(inner.len() - 1)
+    {
+        return is_cfg_test_expr(&inner[2..inner.len() - 1]);
+    }
+    false
+}
+
+fn skip_outer_attributes(tokens: &[Token<'_>], mut i: usize) -> usize {
+    while i + 1 < tokens.len()
+        && tokens[i].kind == TokenKind::Hash
+        && tokens[i + 1].kind == TokenKind::Open(Delim::Bracket)
+    {
+        if let Some(close) = find_matching_close(tokens, i + 1) {
+            i = close + 1;
+        } else {
+            return tokens.len();
+        }
+    }
+    i
+}
+
+fn skip_visibility_and_qualifiers(tokens: &[Token<'_>], mut i: usize) -> (usize, bool) {
+    let mut saw_const = false;
+    // Optional `pub` / `pub(...)`
+    if i < tokens.len() && tokens[i].kind == TokenKind::Ident("pub") {
+        i += 1;
+        if i < tokens.len() && tokens[i].kind == TokenKind::Open(Delim::Paren) {
+            if let Some(close) = find_matching_close(tokens, i) {
+                i = close + 1;
+            }
+        }
+    }
+    // Optional item qualifiers (`default`, `unsafe`, `async`, `move`, `const`, `extern "..."`)
+    loop {
+        if i >= tokens.len() {
+            break;
+        }
+        match tokens[i].kind {
+            TokenKind::Ident("default" | "unsafe" | "async" | "move") => {
+                i += 1;
+            }
+            TokenKind::Ident("const") => {
+                saw_const = true;
+                i += 1;
+            }
+            TokenKind::Ident("extern") => {
+                if tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::Ident("crate")) {
+                    break;
+                }
+                i += 1;
+                if tokens.get(i).map(|t| t.kind) == Some(TokenKind::StringLit) {
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    (i, saw_const)
+}
+
+fn skip_until_body_or_semi(tokens: &[Token<'_>], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Open(Delim::Brace) if depth == 0 => {
+                return find_matching_close(tokens, i)
+                    .map(|c| c + 1)
+                    .unwrap_or(tokens.len());
+            }
+            TokenKind::Semi if depth == 0 => return i + 1,
+            TokenKind::Open(_) => depth += 1,
+            TokenKind::Close(_) => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn skip_until_semi(tokens: &[Token<'_>], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Semi if depth == 0 => return i + 1,
+            TokenKind::Open(_) => depth += 1,
+            TokenKind::Close(_) => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn skip_header_and_brace_body(tokens: &[Token<'_>], mut i: usize, is_for: bool) -> usize {
+    let mut depth = 0usize;
+    let mut in_let_pattern = false;
+    let mut in_for_pattern = is_for;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Ident("let") if depth == 0 => {
+                in_let_pattern = true;
+            }
+            TokenKind::Eq if depth == 0 && in_let_pattern => {
+                in_let_pattern = false;
+            }
+            TokenKind::Ident("in") if depth == 0 && in_for_pattern => {
+                in_for_pattern = false;
+            }
+            TokenKind::Open(Delim::Brace) if depth == 0 => {
+                let close = find_matching_close(tokens, i).unwrap_or(tokens.len().saturating_sub(1));
+                if in_let_pattern || in_for_pattern {
+                    i = close + 1;
+                    continue;
+                }
+                return (close + 1).min(tokens.len());
+            }
+            TokenKind::Open(_) => depth += 1,
+            TokenKind::Close(_) => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn skip_if_expr(tokens: &[Token<'_>], start: usize) -> usize {
+    let mut i = skip_header_and_brace_body(tokens, start + 1, false);
+    while i < tokens.len() && tokens[i].kind == TokenKind::Ident("else") {
+        i += 1;
+        if i >= tokens.len() {
+            break;
+        }
+        if tokens[i].kind == TokenKind::Ident("if") {
+            i = skip_header_and_brace_body(tokens, i + 1, false);
+        } else if tokens[i].kind == TokenKind::Open(Delim::Brace) {
+            i = find_matching_close(tokens, i)
+                .map(|c| c + 1)
+                .unwrap_or(tokens.len());
+            break;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn has_matching_angle_gt(tokens: &[Token<'_>], lt_idx: usize) -> bool {
+    let mut delim_depth = 0usize;
+    let mut angle_depth = 1usize;
+    let mut i = lt_idx + 1;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Open(_) => delim_depth += 1,
+            TokenKind::Close(_) => {
+                if delim_depth == 0 {
+                    return false;
+                }
+                delim_depth -= 1;
+            }
+            TokenKind::Semi if delim_depth == 0 => return false,
+            TokenKind::Colon if delim_depth == 0 => return false,
+            TokenKind::OtherPunct('<') if delim_depth == 0 => angle_depth += 1,
+            TokenKind::OtherPunct('>') if delim_depth == 0 => {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn skip_attributed_construct(tokens: &[Token<'_>], start: usize) -> usize {
+    let start = skip_outer_attributes(tokens, start);
+    if start >= tokens.len() {
+        return tokens.len();
+    }
+
+    let (kw_idx, saw_const) = skip_visibility_and_qualifiers(tokens, start);
+    if kw_idx >= tokens.len() {
+        return tokens.len();
+    }
+
+    match tokens[kw_idx].kind {
+        TokenKind::Ident("mod" | "fn" | "trait" | "impl" | "enum" | "struct" | "union") => {
+            return skip_until_body_or_semi(tokens, kw_idx + 1);
+        }
+        TokenKind::Ident("use" | "type" | "static" | "let") => {
+            return skip_until_semi(tokens, kw_idx + 1);
+        }
+        TokenKind::Ident("extern")
+            if tokens.get(kw_idx + 1).map(|t| t.kind) == Some(TokenKind::Ident("crate")) =>
+        {
+            return skip_until_semi(tokens, kw_idx + 2);
+        }
+        TokenKind::Open(Delim::Brace) => {
+            return find_matching_close(tokens, kw_idx)
+                .map(|c| c + 1)
+                .unwrap_or(tokens.len());
+        }
+        TokenKind::Ident("if") => return skip_if_expr(tokens, kw_idx),
+        TokenKind::Ident("for") => return skip_header_and_brace_body(tokens, kw_idx + 1, true),
+        TokenKind::Ident("while" | "loop" | "match") => {
+            return skip_header_and_brace_body(tokens, kw_idx + 1, false);
+        }
+        _ if saw_const => {
+            // `const X: T = ...;` (not `const fn`, which was matched above)
+            return skip_until_semi(tokens, kw_idx);
+        }
+        _ => {}
+    }
+
+    // Fallback: struct field, struct literal field, enum variant, match arm, macro call, or expr stmt.
+    let mut i = start;
+    let mut delim_depth = 0usize;
+    let mut angle_depth = 0usize;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Bang
+                if delim_depth == 0
+                    && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::Open(Delim::Brace)) =>
+            {
+                return find_matching_close(tokens, i + 1)
+                    .map(|c| c + 1)
+                    .unwrap_or(tokens.len());
+            }
+            TokenKind::FatArrow if delim_depth == 0 => {
+                // Match arm: `Pat => { ... }` or `Pat => expr,`
+                let rhs = i + 1;
+                if rhs >= tokens.len() {
+                    return tokens.len();
+                }
+                let next = match tokens[rhs].kind {
+                    TokenKind::Open(Delim::Brace) => find_matching_close(tokens, rhs)
+                        .map(|c| c + 1)
+                        .unwrap_or(tokens.len()),
+                    TokenKind::Ident("if") => skip_if_expr(tokens, rhs),
+                    TokenKind::Ident("for") => skip_header_and_brace_body(tokens, rhs + 1, true),
+                    TokenKind::Ident("while" | "loop" | "match") => {
+                        skip_header_and_brace_body(tokens, rhs + 1, false)
+                    }
+                    _ => {
+                        let mut k = rhs;
+                        let mut d = 0usize;
+                        while k < tokens.len() {
+                            match tokens[k].kind {
+                                TokenKind::Open(_) => d += 1,
+                                TokenKind::Close(_) => {
+                                    if d == 0 {
+                                        break;
+                                    }
+                                    d -= 1;
+                                }
+                                TokenKind::Comma if d == 0 => {
+                                    k += 1;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        return k;
+                    }
+                };
+                if tokens.get(next).map(|t| t.kind) == Some(TokenKind::Comma) {
+                    return next + 1;
+                }
+                return next;
+            }
+            TokenKind::Semi if delim_depth == 0 => return i + 1,
+            TokenKind::Comma if delim_depth == 0 && angle_depth == 0 => return i + 1,
+            TokenKind::OtherPunct('<')
+                if delim_depth == 0 && has_matching_angle_gt(tokens, i) =>
+            {
+                angle_depth += 1;
+            }
+            TokenKind::OtherPunct('>') if delim_depth == 0 && angle_depth > 0 => {
+                angle_depth -= 1;
+            }
+            TokenKind::Open(_) => delim_depth += 1,
+            TokenKind::Close(_) => {
+                if delim_depth == 0 {
+                    // End of enclosing struct / block / argument list without trailing comma.
+                    return i;
+                }
+                delim_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn strip_test_items<'a>(raw_tokens: Vec<Token<'a>>) -> Vec<Token<'a>> {
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        // Inner crate/module attribute `#![cfg(test)]` marks the entire file as test-only.
+        if i + 2 < raw_tokens.len()
+            && raw_tokens[i].kind == TokenKind::Hash
+            && raw_tokens[i + 1].kind == TokenKind::Bang
+            && raw_tokens[i + 2].kind == TokenKind::Open(Delim::Bracket)
+        {
+            if let Some(close) = find_matching_close(&raw_tokens, i + 2) {
+                if is_test_attribute_inner(&raw_tokens[i + 3..close]) {
+                    return Vec::new();
+                }
+                out.extend_from_slice(&raw_tokens[i..=close]);
+                i = close + 1;
+                continue;
+            }
+        }
+
+        // Outer attribute `#[...]`
+        if i + 1 < raw_tokens.len()
+            && raw_tokens[i].kind == TokenKind::Hash
+            && raw_tokens[i + 1].kind == TokenKind::Open(Delim::Bracket)
+        {
+            if let Some(close) = find_matching_close(&raw_tokens, i + 1) {
+                if is_test_attribute_inner(&raw_tokens[i + 2..close]) {
+                    i = skip_attributed_construct(&raw_tokens, close + 1);
+                    continue;
+                }
+                out.extend_from_slice(&raw_tokens[i..=close]);
+                i = close + 1;
+                continue;
+            }
+        }
+
+        out.push(raw_tokens[i]);
+        i += 1;
+    }
+    out
+}
+
+/// 统一生产代码解析入口：剥离行/嵌套块注释、隔离字符串/原始字符串/字符字面量，并剔除
+/// 所有 `#[cfg(test)]`、`#[cfg(all(test, ...))]`、`#![cfg(test)]` 与 `#[test]` 项。
+pub(crate) fn parse_production_source(src: &str) -> ParsedSource<'_> {
+    let lines = src.lines().collect();
+    let (raw_tokens, allow_comments) = tokenize_rust(src);
+    let tokens = strip_test_items(raw_tokens);
+    ParsedSource {
+        lines,
+        tokens,
+        allow_comments,
+    }
+}
+
+// ============================================================================
+// 2. Repository Discovery & Exemption Boundaries
+// ============================================================================
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -18,9 +970,8 @@ fn repo_root() -> PathBuf {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
@@ -44,123 +995,567 @@ fn rel_posix(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// 仅用于测试/基准夹具的源码文件（由 `#[cfg(test)] mod ...;` 引入或位于 `tests/` 目录）。
 fn is_test_only_file(rel: &str) -> bool {
     rel.ends_with("_tests.rs")
+        || rel.ends_with("/tests.rs")
         || rel.ends_with("/test_env.rs")
         || rel.ends_with("/perf_wave_bench.rs")
         || rel.contains("/tests/")
+        || rel == "crates/app/src/session_lock/election_state_machine.rs"
+        || rel == "crates/core/src/store/state_machine.rs"
 }
 
-/// 提取生产代码行（跳过 `#[cfg(test)]` 块以及整行注释），保留原始 1-based 行号。
-fn production_lines(src: &str) -> Vec<(usize, &str)> {
-    let mut out = Vec::new();
-    let mut pending_cfg_test = false;
-    let mut skip_brace_depth: usize = 0;
-    let mut in_block_comment = false;
+/// 明确豁免的“纯临时工作簿/导出构建器”文件清单：
+/// - 这些文件仅操作全新的临时 `Workbook::new_blank()`（如 AI 沙箱新建导出 `.xlsx`），
+///   完全不接触在线 `SheetApp` 或活跃工作簿 `self.wb`。
+/// - 守卫会自动校验这些文件在生产代码中不包含任何 `SheetApp` 或 `.wb` 引用，防止豁免漂移。
+const TEMP_WORKBOOK_ONLY_FILES: &[&str] = &[
+    "crates/app/src/ai_sandbox/io_helpers.rs",
+];
 
-    for (idx, raw_line) in src.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        let line_no = idx + 1;
-
-        if in_block_comment {
-            if trimmed.contains("*/") {
-                in_block_comment = false;
+fn assert_temp_workbook_only_files_stay_isolated(root: &Path) {
+    for &rel in TEMP_WORKBOOK_ONLY_FILES {
+        let path = root.join(rel);
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("temp-workbook exempt file `{rel}` unreadable: {e}"));
+        let parsed = parse_production_source(&content);
+        for (idx, tok) in parsed.tokens.iter().enumerate() {
+            assert!(
+                tok.kind != TokenKind::Ident("SheetApp"),
+                "临时工作簿豁免文件 `{rel}:{}` 出现 `SheetApp` 引用，不得继续整文件豁免",
+                tok.line
+            );
+            if tok.kind == TokenKind::Dot
+                && parsed
+                    .tokens
+                    .get(idx + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Ident("wb"))
+            {
+                panic!(
+                    "临时工作簿豁免文件 `{rel}:{}` 出现 `.wb` 引用，不得继续整文件豁免",
+                    tok.line
+                );
             }
-            continue;
         }
-        if trimmed.starts_with("/*") {
-            if !trimmed.contains("*/") {
-                in_block_comment = true;
-            }
-            continue;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-
-        // 跳过 #[cfg(test)] 修饰的整个 mod / fn / item 块
-        if skip_brace_depth > 0 {
-            let (opens, closes) = count_braces_outside_strings(raw_line);
-            skip_brace_depth = skip_brace_depth.saturating_add(opens).saturating_sub(closes);
-            continue;
-        }
-
-        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
-            pending_cfg_test = true;
-            continue;
-        }
-
-        if pending_cfg_test {
-            // 可能连着其它属性（如 #[allow(...)]）或紧跟 mod/use/fn
-            if trimmed.starts_with("#[") || trimmed.is_empty() {
-                continue;
-            }
-            let (opens, closes) = count_braces_outside_strings(raw_line);
-            if opens > closes {
-                skip_brace_depth = opens - closes;
-                pending_cfg_test = false;
-                continue;
-            }
-            if trimmed.ends_with(';') {
-                pending_cfg_test = false;
-                continue;
-            }
-            // 多行函数签名等：等左花括号出现再开始计数
-            continue;
-        }
-
-        out.push((line_no, raw_line));
     }
-    out
 }
 
-fn count_braces_outside_strings(line: &str) -> (usize, usize) {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut opens = 0usize;
-    let mut closes = 0usize;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
+// ============================================================================
+// 3. Unified Pattern Matchers (Token-level, Multiline-Safe)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hit {
+    pub(crate) line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) detail: String,
+}
+
+fn count_call_args(tokens: &[Token<'_>], open_paren_idx: usize) -> Option<(usize, usize)> {
+    let close_idx = find_matching_close(tokens, open_paren_idx)?;
+    let inner = &tokens[open_paren_idx + 1..close_idx];
+    if inner.is_empty() {
+        return Some((0, close_idx));
+    }
+    let parts = split_top_level_commas(inner);
+    Some((parts.len(), close_idx))
+}
+
+/// 检出生产代码中的双参数 `Sheet::get_mut(r, c)`（含跨行写法与 UFCS `Sheet::get_mut(...)`）。
+///
+/// `crates/core/src/store.rs` 内部实现以及 `crates/core/src/model.rs` 中 `self.cells.get_mut(...)`
+/// 属于 `Store::get_mut` 内部委托，按架构边界放行。
+fn find_two_arg_sheet_get_mut_hits(rel: &str, parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    if rel == "crates/core/src/store.rs" {
+        return Vec::new();
+    }
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        // Method call: `.get_mut(arg1, arg2)`
+        if i + 2 < tokens.len()
+            && tokens[i].kind == TokenKind::Dot
+            && tokens[i + 1].kind == TokenKind::Ident("get_mut")
+            && tokens[i + 2].kind == TokenKind::Open(Delim::Paren)
+        {
+            if let Some((arg_count, close_idx)) = count_call_args(tokens, i + 2) {
+                if arg_count == 2 {
+                    let is_model_store_delegate = rel == "crates/core/src/model.rs"
+                        && i > 0
+                        && tokens[i - 1].kind == TokenKind::Ident("cells");
+                    if !is_model_store_delegate {
+                        hits.push(Hit {
+                            line: tokens[i + 1].line,
+                            end_line: tokens[close_idx].line,
+                            detail: ".get_mut(r, c)".to_owned(),
+                        });
+                    }
+                }
             }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            break;
-        }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            // 简单跳过字符字面量 '{' / '}'，避免误计数
-            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
-                i += 4;
-                continue;
-            }
-        }
-        if b == b'{' {
-            opens += 1;
-        } else if b == b'}' {
-            closes += 1;
+        // UFCS call: `Sheet::get_mut(...)`
+        if i + 3 < tokens.len()
+            && tokens[i].kind == TokenKind::Ident("Sheet")
+            && tokens[i + 1].kind == TokenKind::ColonColon
+            && tokens[i + 2].kind == TokenKind::Ident("get_mut")
+            && tokens[i + 3].kind == TokenKind::Open(Delim::Paren)
+        {
+            let end_line = find_matching_close(tokens, i + 3)
+                .map(|c| tokens[c].line)
+                .unwrap_or(tokens[i + 2].line);
+            hits.push(Hit {
+                line: tokens[i].line,
+                end_line,
+                detail: "Sheet::get_mut(...)".to_owned(),
+            });
         }
         i += 1;
     }
-    (opens, closes)
+    hits
 }
+
+const FORBIDDEN_PHASE5_UNDO_METHODS: &[&str] = &[
+    "push_structure",
+    "push_chart_edit",
+    "push_pivot_edit",
+    "push_meta",
+];
+
+/// 检出所有 `.undo.push*(` 调用（含跨行 `self\n .undo\n .push_cow_batch(`）。
+fn find_raw_undo_push_hits(parsed: &ParsedSource<'_>) -> Vec<(Hit, String)> {
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    for i in 0..tokens.len().saturating_sub(4) {
+        if tokens[i].kind == TokenKind::Dot
+            && tokens[i + 1].kind == TokenKind::Ident("undo")
+            && tokens[i + 2].kind == TokenKind::Dot
+            && tokens[i + 4].kind == TokenKind::Open(Delim::Paren)
+        {
+            if let TokenKind::Ident(method) = tokens[i + 3].kind {
+                if method == "push" || method.starts_with("push_") {
+                    hits.push((
+                        Hit {
+                            line: tokens[i + 3].line,
+                            end_line: tokens[i + 4].line,
+                            detail: format!(".undo.{method}("),
+                        },
+                        method.to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// 检出全局严禁的 `wb.names.push(` / `wb.names.remove(`（含跨行写法）。
+pub(crate) fn find_forbidden_defined_name_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    for i in 0..tokens.len().saturating_sub(5) {
+        if tokens[i].kind == TokenKind::Ident("wb")
+            && tokens[i + 1].kind == TokenKind::Dot
+            && tokens[i + 2].kind == TokenKind::Ident("names")
+            && tokens[i + 3].kind == TokenKind::Dot
+            && tokens[i + 5].kind == TokenKind::Open(Delim::Paren)
+        {
+            if let TokenKind::Ident(method @ ("push" | "remove")) = tokens[i + 4].kind {
+                hits.push(Hit {
+                    line: tokens[i].line,
+                    end_line: tokens[i + 5].line,
+                    detail: format!("wb.names.{method}("),
+                });
+            }
+        }
+    }
+    hits
+}
+
+/// 检出裸 `wb.dirty = true` 赋值（含跨行写法；`==` 不误报；独立命名的临时工作簿如 `draft_wb` 不误报；
+/// 显式标注 `// arch-allow: temp-workbook` 的临时副本可豁免）。
+fn find_raw_wb_dirty_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    for i in 0..tokens.len().saturating_sub(4) {
+        if tokens[i].kind == TokenKind::Ident("wb")
+            && tokens[i + 1].kind == TokenKind::Dot
+            && tokens[i + 2].kind == TokenKind::Ident("dirty")
+            && tokens[i + 3].kind == TokenKind::Eq
+            && tokens[i + 4].kind == TokenKind::Ident("true")
+        {
+            let start_line = tokens[i].line;
+            let end_line = tokens[i + 4].line;
+            if parsed.has_allow_tag_in_span(start_line, end_line, "temp-workbook") {
+                continue;
+            }
+            hits.push(Hit {
+                line: start_line,
+                end_line,
+                detail: "wb.dirty = true".to_owned(),
+            });
+        }
+    }
+    hits
+}
+
+/// 检出 `wb.sheet_mut(` 调用（含跨行 `self.wb\n .sheet_mut(...)`）。
+///
+/// 临时工作簿 / 后台快照豁免边界：
+/// 1. 使用独立语义名称的临时/快照工作簿（`working_wb`、`preview_wb`、`draft`、`preview`、
+///    `snapshot`、`copy`、`cloned`、`book` 等）在词法层不匹配 `Ident("wb")`，天然豁免；
+/// 2. 纯临时导出模块列入 `TEMP_WORKBOOK_ONLY_FILES`（并机械校验其不引用 `SheetApp`/`.wb`）；
+/// 3. 若某个已审计的临时克隆/后台线程工作簿局部变量恰好命名为 `wb`，可在调用行添加
+///    `// arch-allow: temp-workbook` 注释豁免。
+fn find_wb_sheet_mut_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    for i in 0..tokens.len().saturating_sub(3) {
+        if tokens[i].kind == TokenKind::Ident("wb")
+            && tokens[i + 1].kind == TokenKind::Dot
+            && tokens[i + 2].kind == TokenKind::Ident("sheet_mut")
+            && tokens[i + 3].kind == TokenKind::Open(Delim::Paren)
+        {
+            let start_line = tokens[i].line;
+            let end_line = tokens[i + 3].line;
+            if parsed.has_allow_tag_in_span(start_line, end_line, "temp-workbook") {
+                continue;
+            }
+            hits.push(Hit {
+                line: start_line,
+                end_line,
+                detail: "wb.sheet_mut(".to_owned(),
+            });
+        }
+    }
+    hits
+}
+
+// ============================================================================
+// 4. Generic Ratchet Baseline Engine
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct FileHits {
+    rel: String,
+    entries: Vec<(usize, String, String)>, // (line, detail, snippet)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RatchetSlack {
+    rel: String,
+    cap: usize,
+    actual: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RatchetOutcome {
+    total_actual: usize,
+    total_cap: usize,
+    slack: Vec<RatchetSlack>,
+}
+
+fn strict_ratchet_enabled() -> bool {
+    std::env::var("CELLAN_ARCH_STRICT_RATCHET").as_deref() == Ok("1")
+}
+
+fn evaluate_ratchet(
+    rule_name: &str,
+    baseline: &[(&str, usize)],
+    observed: &[FileHits],
+    strict_tighten: bool,
+) -> Result<RatchetOutcome, String> {
+    let mut caps: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut config_errors = Vec::new();
+    for &(rel, cap) in baseline {
+        if cap == 0 {
+            config_errors.push(format!(
+                "基线表 `{rule_name}` 不应包含上限为 0 的条目 `{rel}`（未列文件默认上限即 0，请直接删除）"
+            ));
+        }
+        if caps.insert(rel, cap).is_some() {
+            config_errors.push(format!("基线表 `{rule_name}` 包含重复文件路径 `{rel}`"));
+        }
+    }
+    if !config_errors.is_empty() {
+        return Err(config_errors.join("\n"));
+    }
+
+    let mut observed_map: BTreeMap<&str, &FileHits> = BTreeMap::new();
+    for fh in observed {
+        observed_map.insert(fh.rel.as_str(), fh);
+    }
+
+    let mut regressions = Vec::new();
+    let mut total_actual = 0usize;
+
+    for fh in observed {
+        let actual = fh.entries.len();
+        if actual == 0 {
+            continue;
+        }
+        total_actual += actual;
+        let cap = caps.get(fh.rel.as_str()).copied().unwrap_or(0);
+        if actual > cap {
+            let mut block = format!(
+                "- {} : actual={} > baseline_cap={} (+{})",
+                fh.rel,
+                actual,
+                cap,
+                actual - cap
+            );
+            for (line, detail, snippet) in &fh.entries {
+                block.push_str(&format!("\n    {}:{line} [{detail}]: {snippet}", fh.rel));
+            }
+            regressions.push(block);
+        }
+    }
+
+    let mut slack = Vec::new();
+    let mut total_cap = 0usize;
+    for (&rel, &cap) in &caps {
+        total_cap += cap;
+        let actual = observed_map
+            .get(rel)
+            .map(|fh| fh.entries.len())
+            .unwrap_or(0);
+        if actual < cap {
+            slack.push(RatchetSlack {
+                rel: rel.to_owned(),
+                cap,
+                actual,
+            });
+        }
+    }
+
+    if !regressions.is_empty() {
+        return Err(format!(
+            "架构棘轮门禁 `{rule_name}` 超限（存量只减不增，新文件默认上限为 0；total actual={total_actual}, baseline_cap={total_cap}）：\n{}",
+            regressions.join("\n")
+        ));
+    }
+
+    if strict_tighten && !slack.is_empty() {
+        let lines: Vec<String> = slack
+            .iter()
+            .map(|s| {
+                format!(
+                    "- {} : actual={} < baseline_cap={} (可收紧 -{})",
+                    s.rel,
+                    s.actual,
+                    s.cap,
+                    s.cap - s.actual
+                )
+            })
+            .collect();
+        return Err(format!(
+            "严格棘轮模式（CELLAN_ARCH_STRICT_RATCHET=1）检测到 `{rule_name}` 存在可收紧余量，请下调基线上限（降为 0 则删除该条目）：\n{}",
+            lines.join("\n")
+        ));
+    }
+
+    Ok(RatchetOutcome {
+        total_actual,
+        total_cap,
+        slack,
+    })
+}
+
+fn enforce_ratchet(rule_name: &str, baseline: &[(&str, usize)], observed: &[FileHits]) {
+    let strict = strict_ratchet_enabled();
+    match evaluate_ratchet(rule_name, baseline, observed, strict) {
+        Ok(outcome) => {
+            if !outcome.slack.is_empty() {
+                eprintln!(
+                    "[arch-ratchet] `{rule_name}` 已低于基线上限（total {} / {}），可及时收紧以下文件上限：",
+                    outcome.total_actual, outcome.total_cap
+                );
+                for s in &outcome.slack {
+                    let action = if s.actual == 0 {
+                        "建议直接删除基线条目（归零）".to_owned()
+                    } else {
+                        format!("建议将上限收紧为 {}", s.actual)
+                    };
+                    eprintln!(
+                        "  [tighten] {}: {} -> {} ({action})",
+                        s.rel, s.cap, s.actual
+                    );
+                }
+            }
+        }
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
+// ============================================================================
+// 5. Shared Phase-5 Zero-Tolerance Guardrail (also called by tx_exec::tests)
+// ============================================================================
+
+/// 统一校验：`crates/app/src` 中 `tx_exec.rs` 外严禁 `.undo.push_{structure,chart_edit,pivot_edit,meta}(`，
+/// 且全 `crates/app/src` 生产代码严禁直接调用 `wb.names.push(` / `wb.names.remove(`。
+pub(crate) fn assert_no_bypassed_phase5_undo_or_defined_names() {
+    let root = repo_root();
+    let app_src = root.join("crates/app/src");
+    let mut files = Vec::new();
+    collect_rs_files(&app_src, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust sources under {}",
+        app_src.display()
+    );
+
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let parsed = parse_production_source(&content);
+
+        if rel != "crates/app/src/tx_exec.rs" {
+            for (hit, method) in find_raw_undo_push_hits(&parsed) {
+                if FORBIDDEN_PHASE5_UNDO_METHODS.contains(&method.as_str()) {
+                    violations.push(format!(
+                        "{rel}:{} [forbidden `{}` outside tx_exec.rs]: {}",
+                        hit.line,
+                        hit.detail,
+                        parsed.snippet(hit.line)
+                    ));
+                }
+            }
+        }
+        for hit in find_forbidden_defined_name_hits(&parsed) {
+            violations.push(format!(
+                "{rel}:{} [direct defined-name mutation `{}`]: {}",
+                hit.line,
+                hit.detail,
+                parsed.snippet(hit.line)
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Phase 5 transaction convergence guardrail violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// ============================================================================
+// 6. Per-File Ratchet Baseline Tables (M1-3 Locked Inventory)
+// ============================================================================
+
+/// 生产代码双参数 `Sheet::get_mut(r, c)` 存量基线（共 3 处文件装载点；待 `core-writes` 合入后清空归零）。
+const SHEET_GET_MUT_2ARG_BASELINE: &[(&str, usize)] = &[
+    ("crates/core/src/xls_read.rs", 1),
+    ("crates/core/src/xlsx_load.rs", 2),
+];
+
+/// `crates/app/src` 中 `tx_exec.rs` 外裸 `.undo.push*(` 存量基线（共 35 处，含 5 处跨行 `.undo\n .push_cow_batch(`；后续 M3b 逐步清零）。
+///
+/// 注：`push_structure`、`push_chart_edit`、`push_pivot_edit`、`push_meta` 在所有非 `tx_exec.rs` 文件中
+/// 始终保持全局 0 容忍，不受本表放行。
+const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
+    ("crates/app/src/app_dialogs/formulas.rs", 1),
+    ("crates/app/src/cell_edit.rs", 1),
+    ("crates/app/src/cell_shift.rs", 2),
+    ("crates/app/src/clipboard/office.rs", 1),
+    ("crates/app/src/clipboard/paste.rs", 2),
+    ("crates/app/src/clipboard/run_history.rs", 1),
+    ("crates/app/src/clipboard/sparse.rs", 4),
+    ("crates/app/src/column_clip.rs", 1),
+    ("crates/app/src/csv_import.rs", 2),
+    ("crates/app/src/data_reorder.rs", 2),
+    ("crates/app/src/find_navigation.rs", 1),
+    ("crates/app/src/main.rs", 12),
+    ("crates/app/src/rich_edit.rs", 1),
+    ("crates/app/src/table_growth.rs", 1),
+    ("crates/app/src/wps_menus.rs", 2),
+    ("crates/app/src/wps_tools.rs", 1),
+];
+
+/// `crates/app/src` 中 `tx_exec.rs` 外裸 `wb.dirty = true` 存量基线（共 143 处；后续 M3b 逐步清零）。
+const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
+    ("crates/app/src/app_dialogs/data.rs", 8),
+    ("crates/app/src/app_dialogs/formulas.rs", 3),
+    ("crates/app/src/cell_edit.rs", 2),
+    ("crates/app/src/chart_ui.rs", 1),
+    ("crates/app/src/clipboard/office.rs", 1),
+    ("crates/app/src/clipboard/paste.rs", 3),
+    ("crates/app/src/clipboard/sparse.rs", 4),
+    ("crates/app/src/clipboard/special.rs", 1),
+    ("crates/app/src/collaboration/events.rs", 6),
+    ("crates/app/src/collaboration/pivot_sync.rs", 1),
+    ("crates/app/src/collaboration/rejoin.rs", 2),
+    ("crates/app/src/column_clip.rs", 1),
+    ("crates/app/src/csv_import.rs", 1),
+    ("crates/app/src/data_reorder.rs", 4),
+    ("crates/app/src/document_tasks.rs", 1),
+    ("crates/app/src/find_navigation.rs", 1),
+    ("crates/app/src/grid/mod.rs", 2),
+    ("crates/app/src/main.rs", 69),
+    ("crates/app/src/page_setup.rs", 1),
+    ("crates/app/src/pivot_desktop.rs", 1),
+    ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
+    ("crates/app/src/print_studio.rs", 1),
+    ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
+    ("crates/app/src/ribbon/actions.rs", 14),
+    ("crates/app/src/table_growth.rs", 1),
+    ("crates/app/src/wps_menus.rs", 6),
+    ("crates/app/src/wps_tools.rs", 6),
+];
+
+/// `crates/app/src` 中生产 `wb.sheet_mut(` 存量基线（共 387 处，含 5 处跨行 `self.wb\n .sheet_mut(`；
+/// 已自动豁免独立命名的临时/快照工作簿如 `working_wb`/`preview_wb`/`draft`/`snapshot`/`copy` 与纯导出模块
+/// `ai_sandbox/io_helpers.rs`；后续 M3 逐步收口）。
+const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
+    ("crates/app/src/ai_agent.rs", 2),
+    ("crates/app/src/ai_agent/workbook_commands/rules.rs", 1),
+    ("crates/app/src/ai_sandbox/host_ops.rs", 2), // 仅计在线 app.wb；working_wb 沙箱工作副本已豁免
+    ("crates/app/src/app_dialogs/data.rs", 10),
+    ("crates/app/src/autofit.rs", 2),
+    ("crates/app/src/canvas_objects.rs", 17),
+    ("crates/app/src/cell_edit.rs", 12), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
+    ("crates/app/src/cell_images.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
+    ("crates/app/src/cell_shift.rs", 2),
+    ("crates/app/src/chart_ui.rs", 5),
+    ("crates/app/src/clipboard/notes.rs", 5),
+    ("crates/app/src/clipboard/office.rs", 5),
+    ("crates/app/src/clipboard/paste.rs", 12),
+    ("crates/app/src/clipboard/rules.rs", 2),
+    ("crates/app/src/clipboard/run_history.rs", 1),
+    ("crates/app/src/clipboard/sparse.rs", 27),
+    ("crates/app/src/clipboard/special.rs", 5),
+    ("crates/app/src/collaboration/events.rs", 11),
+    ("crates/app/src/collaboration/rejoin.rs", 2),
+    ("crates/app/src/column_clip.rs", 3),
+    ("crates/app/src/comments_panel.rs", 12),
+    ("crates/app/src/csv_import.rs", 1),
+    ("crates/app/src/data_reorder.rs", 3), // 仅计在线 self.wb；draft 协作草稿已豁免
+    ("crates/app/src/find_navigation.rs", 2),
+    ("crates/app/src/grid/headers.rs", 1),
+    ("crates/app/src/grid/mod.rs", 3),
+    ("crates/app/src/layout_drag.rs", 4),
+    ("crates/app/src/main.rs", 145), // 含 1 处后台单变量求解闭包参数 |wb|（其余 144 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/page_setup.rs", 1),
+    ("crates/app/src/pivot_desktop.rs", 1),
+    ("crates/app/src/pivot_ui.rs", 1),
+    ("crates/app/src/print_studio.rs", 1),
+    ("crates/app/src/ribbon/actions.rs", 11),
+    ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
+    ("crates/app/src/spark_edit.rs", 4),
+    ("crates/app/src/validation.rs", 2),
+    ("crates/app/src/workbook_views.rs", 1),
+    ("crates/app/src/wps_menus.rs", 30),
+    ("crates/app/src/wps_tools.rs", 34),
+];
+
+// ============================================================================
+// 7. Existing UI & Legacy Guardrails (Unified onto Token Engine)
+// ============================================================================
 
 #[test]
 fn right_side_panels_must_use_ui_kit_side_panel_card() {
@@ -170,10 +1565,7 @@ fn right_side_panels_must_use_ui_kit_side_panel_card() {
     collect_rs_files(&app_src, &mut files);
 
     // 仅允许唯一封装体 `ui_kit.rs` 与网格右侧滚动条轨道 `grid/mod.rs` 直接调 `SidePanel::right`
-    let allowed = [
-        "crates/app/src/ui_kit.rs",
-        "crates/app/src/grid/mod.rs",
-    ];
+    let allowed = ["crates/app/src/ui_kit.rs", "crates/app/src/grid/mod.rs"];
     let mut violations = Vec::new();
 
     for path in files {
@@ -182,9 +1574,19 @@ fn right_side_panels_must_use_ui_kit_side_panel_card() {
             continue;
         }
         let content = fs::read_to_string(&path).expect("read app rs file");
-        for (line_no, line) in production_lines(&content) {
-            if line.contains("SidePanel::right(") && !line.contains("arch-allow: side-panel-right") {
-                violations.push(format!("{rel}:{line_no}: {}", line.trim()));
+        let parsed = parse_production_source(&content);
+        let tokens = &parsed.tokens;
+        for i in 0..tokens.len().saturating_sub(3) {
+            if tokens[i].kind == TokenKind::Ident("SidePanel")
+                && tokens[i + 1].kind == TokenKind::ColonColon
+                && tokens[i + 2].kind == TokenKind::Ident("right")
+                && tokens[i + 3].kind == TokenKind::Open(Delim::Paren)
+            {
+                let start_line = tokens[i].line;
+                let end_line = tokens[i + 3].line;
+                if !parsed.has_allow_tag_in_span(start_line, end_line, "side-panel-right") {
+                    violations.push(format!("{rel}:{start_line}: {}", parsed.snippet(start_line)));
+                }
             }
         }
     }
@@ -212,30 +1614,148 @@ fn scroll_areas_must_set_auto_shrink() {
             continue;
         }
         let content = fs::read_to_string(&path).expect("read app rs file");
-        let prod = production_lines(&content);
-        for (idx, (line_no, line)) in prod.iter().enumerate() {
-            if line.contains("ScrollArea::vertical(")
-                || line.contains("ScrollArea::horizontal(")
-                || line.contains("ScrollArea::both(")
+        let parsed = parse_production_source(&content);
+        let tokens = &parsed.tokens;
+
+        for i in 0..tokens.len().saturating_sub(3) {
+            if tokens[i].kind == TokenKind::Ident("ScrollArea")
+                && tokens[i + 1].kind == TokenKind::ColonColon
+                && matches!(
+                    tokens[i + 2].kind,
+                    TokenKind::Ident("vertical" | "horizontal" | "both")
+                )
+                && tokens[i + 3].kind == TokenKind::Open(Delim::Paren)
             {
                 checked += 1;
-                let end = (idx + 14).min(prod.len());
-                let has_auto_shrink = prod[idx..end]
-                    .iter()
-                    .any(|(_, l)| l.contains(".auto_shrink(") || l.contains("arch-allow: scroll-shrink"));
+                let start_line = tokens[i].line;
+                let max_line = start_line + 14;
+                let mut has_auto_shrink = parsed.has_allow_tag_in_span(start_line, max_line, "scroll-shrink");
                 if !has_auto_shrink {
-                    violations.push(format!("{rel}:{line_no}: {}", line.trim()));
+                    let mut j = i + 3;
+                    while j + 2 < tokens.len() && tokens[j].line <= max_line {
+                        if tokens[j].kind == TokenKind::Dot
+                            && tokens[j + 1].kind == TokenKind::Ident("auto_shrink")
+                            && tokens[j + 2].kind == TokenKind::Open(Delim::Paren)
+                        {
+                            has_auto_shrink = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                if !has_auto_shrink {
+                    violations.push(format!("{rel}:{start_line}: {}", parsed.snippet(start_line)));
                 }
             }
         }
     }
 
-    assert!(checked >= 40, "预期扫描到全仓 40+ 处 ScrollArea，实际仅 {checked}");
+    assert!(
+        checked >= 40,
+        "预期扫描到全仓 40+ 处 ScrollArea，实际仅 {checked}"
+    );
     assert!(
         violations.is_empty(),
         "检测到未显式设置 `.auto_shrink(...)` 的 `ScrollArea`（全宽滚轮响应护栏）：\n{}",
         violations.join("\n")
     );
+}
+
+fn find_bare_value_display_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    let mut seen_lines = HashSet::new();
+
+    for i in 0..tokens.len() {
+        // Pattern 1: `.value.display()`
+        if i + 5 < tokens.len()
+            && tokens[i].kind == TokenKind::Dot
+            && tokens[i + 1].kind == TokenKind::Ident("value")
+            && tokens[i + 2].kind == TokenKind::Dot
+            && tokens[i + 3].kind == TokenKind::Ident("display")
+            && tokens[i + 4].kind == TokenKind::Open(Delim::Paren)
+            && tokens[i + 5].kind == TokenKind::Close(Delim::Paren)
+        {
+            let start_line = tokens[i + 1].line;
+            let end_line = tokens[i + 5].line;
+            if !parsed.has_allow_tag_in_span(start_line, end_line, "raw-value-display")
+                && seen_lines.insert(start_line)
+            {
+                hits.push(Hit {
+                    line: start_line,
+                    end_line,
+                    detail: ".value.display()".to_owned(),
+                });
+            }
+            continue;
+        }
+        // Pattern 2: `.value(...).display()`
+        if i + 2 < tokens.len()
+            && tokens[i].kind == TokenKind::Dot
+            && tokens[i + 1].kind == TokenKind::Ident("value")
+            && tokens[i + 2].kind == TokenKind::Open(Delim::Paren)
+        {
+            if let Some(close) = find_matching_close(tokens, i + 2) {
+                if close + 4 < tokens.len()
+                    && tokens[close + 1].kind == TokenKind::Dot
+                    && tokens[close + 2].kind == TokenKind::Ident("display")
+                    && tokens[close + 3].kind == TokenKind::Open(Delim::Paren)
+                    && tokens[close + 4].kind == TokenKind::Close(Delim::Paren)
+                {
+                    let start_line = tokens[i + 1].line;
+                    let end_line = tokens[close + 4].line;
+                    if !parsed.has_allow_tag_in_span(start_line, end_line, "raw-value-display")
+                        && seen_lines.insert(start_line)
+                    {
+                        hits.push(Hit {
+                            line: start_line,
+                            end_line,
+                            detail: ".value(...).display()".to_owned(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        // Pattern 3: `Value::Variant(...).display()` / `Value::Empty.display()`
+        if i + 2 < tokens.len()
+            && tokens[i].kind == TokenKind::Ident("Value")
+            && tokens[i + 1].kind == TokenKind::ColonColon
+            && matches!(tokens[i + 2].kind, TokenKind::Ident(_))
+        {
+            let mut after = i + 3;
+            if after < tokens.len()
+                && matches!(
+                    tokens[after].kind,
+                    TokenKind::Open(Delim::Paren | Delim::Brace)
+                )
+            {
+                if let Some(close) = find_matching_close(tokens, after) {
+                    after = close + 1;
+                }
+            }
+            if after + 3 < tokens.len()
+                && tokens[after].kind == TokenKind::Dot
+                && tokens[after + 1].kind == TokenKind::Ident("display")
+                && tokens[after + 2].kind == TokenKind::Open(Delim::Paren)
+                && tokens[after + 3].kind == TokenKind::Close(Delim::Paren)
+            {
+                let start_line = tokens[i].line;
+                let end_line = tokens[after + 3].line;
+                if !parsed.has_allow_tag_in_span(start_line, end_line, "raw-value-display")
+                    && seen_lines.insert(start_line)
+                {
+                    hits.push(Hit {
+                        line: start_line,
+                        end_line,
+                        detail: "Value::...display()".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    hits
 }
 
 #[test]
@@ -270,30 +1790,28 @@ fn ui_modules_must_not_call_bare_value_display() {
         if is_test_only_file(&rel) {
             continue;
         }
-        let guarded = guarded_ui_prefixes
-            .iter()
-            .any(|p| if p.ends_with('/') { rel.starts_with(p) } else { rel == *p });
+        let guarded = guarded_ui_prefixes.iter().any(|p| {
+            if p.ends_with('/') {
+                rel.starts_with(p)
+            } else {
+                rel == *p
+            }
+        });
         if !guarded {
             continue;
         }
         scanned += 1;
         let content = fs::read_to_string(&path).expect("read ui rs file");
-        for (line_no, line) in production_lines(&content) {
-            if line.contains("arch-allow: raw-value-display") {
-                continue;
-            }
-            let stripped = line.split("//").next().unwrap_or("");
-            // 仅拦截单元格 Value::display() 模式，放行 Path::display()
-            let hits_value_display = stripped.contains(".value.display()")
-                || stripped.contains(".value(") && stripped.contains(").display()")
-                || (stripped.contains("Value::") && stripped.contains(".display()"));
-            if hits_value_display {
-                violations.push(format!("{rel}:{line_no}: {}", line.trim()));
-            }
+        let parsed = parse_production_source(&content);
+        for hit in find_bare_value_display_hits(&parsed) {
+            violations.push(format!("{rel}:{}: {}", hit.line, parsed.snippet(hit.line)));
         }
     }
 
-    assert!(scanned >= 10, "预期扫描到 10+ 个 UI 展示模块，实际仅 {scanned}");
+    assert!(
+        scanned >= 10,
+        "预期扫描到 10+ 个 UI 展示模块，实际仅 {scanned}"
+    );
     assert!(
         violations.is_empty(),
         "检测到 UI 展示模块对单元格值裸调 `Value::display()`（请改用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`）：\n{}",
@@ -309,18 +1827,79 @@ fn legacy_pivot_v1_v2_must_not_reappear() {
         "已退场的旧 1 代部件文件 `crates/core/src/pivot_parts.rs` 不得重新出现"
     );
 
-    let banned_tokens = [
-        "pivots_pending",
-        "pivots_pending2",
-        "pub mod pivot_parts;",
-        "fn pivot_dialog(",
-        "fn pivot2_dialog(",
-        "fn apply_pivot2(",
-        "fn generate_pivot(",
-        "struct SlicerUI",
-        "fn slicer_open(",
-        "fn slicer_window(",
-        "pub fn attach2(",
+    let banned_patterns: &[(&str, &[TokenKind<'static>])] = &[
+        ("pivots_pending", &[TokenKind::Ident("pivots_pending")]),
+        ("pivots_pending2", &[TokenKind::Ident("pivots_pending2")]),
+        (
+            "pub mod pivot_parts;",
+            &[
+                TokenKind::Ident("pub"),
+                TokenKind::Ident("mod"),
+                TokenKind::Ident("pivot_parts"),
+                TokenKind::Semi,
+            ],
+        ),
+        (
+            "fn pivot_dialog(",
+            &[
+                TokenKind::Ident("fn"),
+                TokenKind::Ident("pivot_dialog"),
+                TokenKind::Open(Delim::Paren),
+            ],
+        ),
+        (
+            "fn pivot2_dialog(",
+            &[
+                TokenKind::Ident("fn"),
+                TokenKind::Ident("pivot2_dialog"),
+                TokenKind::Open(Delim::Paren),
+            ],
+        ),
+        (
+            "fn apply_pivot2(",
+            &[
+                TokenKind::Ident("fn"),
+                TokenKind::Ident("apply_pivot2"),
+                TokenKind::Open(Delim::Paren),
+            ],
+        ),
+        (
+            "fn generate_pivot(",
+            &[
+                TokenKind::Ident("fn"),
+                TokenKind::Ident("generate_pivot"),
+                TokenKind::Open(Delim::Paren),
+            ],
+        ),
+        (
+            "struct SlicerUI",
+            &[TokenKind::Ident("struct"), TokenKind::Ident("SlicerUI")],
+        ),
+        (
+            "fn slicer_open(",
+            &[
+                TokenKind::Ident("fn"),
+                TokenKind::Ident("slicer_open"),
+                TokenKind::Open(Delim::Paren),
+            ],
+        ),
+        (
+            "fn slicer_window(",
+            &[
+                TokenKind::Ident("fn"),
+                TokenKind::Ident("slicer_window"),
+                TokenKind::Open(Delim::Paren),
+            ],
+        ),
+        (
+            "pub fn attach2(",
+            &[
+                TokenKind::Ident("pub"),
+                TokenKind::Ident("fn"),
+                TokenKind::Ident("attach2"),
+                TokenKind::Open(Delim::Paren),
+            ],
+        ),
     ];
 
     let mut files = Vec::new();
@@ -330,15 +1909,27 @@ fn legacy_pivot_v1_v2_must_not_reappear() {
     let mut violations = Vec::new();
     for path in files {
         let rel = rel_posix(&root, &path);
-        if is_test_only_file(&rel) || rel.ends_with("/arch_guard_tests.rs") {
+        if is_test_only_file(&rel) {
             continue;
         }
         let content = fs::read_to_string(&path).expect("read rs file");
-        for (line_no, line) in production_lines(&content) {
-            let code = line.split("//").next().unwrap_or("");
-            for tok in banned_tokens {
-                if code.contains(tok) {
-                    violations.push(format!("{rel}:{line_no} [{tok}]: {}", line.trim()));
+        let parsed = parse_production_source(&content);
+        let tokens = &parsed.tokens;
+        for &(label, pat) in banned_patterns {
+            if tokens.len() < pat.len() {
+                continue;
+            }
+            for i in 0..=tokens.len() - pat.len() {
+                if pat
+                    .iter()
+                    .enumerate()
+                    .all(|(k, expected)| tokens[i + k].kind == *expected)
+                {
+                    let line_no = tokens[i].line;
+                    violations.push(format!(
+                        "{rel}:{line_no} [{label}]: {}",
+                        parsed.snippet(line_no)
+                    ));
                 }
             }
         }
@@ -349,4 +1940,497 @@ fn legacy_pivot_v1_v2_must_not_reappear() {
         "检测到已退场的旧 1 代 / 2 代透视表符号回流（透视表必须统一走 `pivot_engine + pivot_parts2 + pivot_xml + pivot_ui`）：\n{}",
         violations.join("\n")
     );
+}
+
+// ============================================================================
+// 8. M1-3 Ratchet & Transaction Convergence Guardrail Tests
+// ============================================================================
+
+#[test]
+fn sheet_get_mut_two_arg_prod_ratchet() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/core/src"), &mut files);
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut observed = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        if !content.contains("get_mut") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let hits = find_two_arg_sheet_get_mut_hits(&rel, &parsed);
+        if !hits.is_empty() {
+            observed.push(FileHits {
+                rel,
+                entries: hits
+                    .into_iter()
+                    .map(|h| {
+                        let snip = parsed.snippet(h.line).to_owned();
+                        (h.line, h.detail, snip)
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    enforce_ratchet("sheet_get_mut_2arg_prod", SHEET_GET_MUT_2ARG_BASELINE, &observed);
+}
+
+#[test]
+fn tx_guardrail_no_bypassed_forbidden_undo_or_defined_names() {
+    assert_no_bypassed_phase5_undo_or_defined_names();
+}
+
+#[test]
+fn raw_undo_push_outside_tx_exec_ratchet() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut forbidden_hits = Vec::new();
+    let mut observed = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) || rel == "crates/app/src/tx_exec.rs" {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read app rs file");
+        if !content.contains("undo") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let hits = find_raw_undo_push_hits(&parsed);
+        if !hits.is_empty() {
+            let mut entries = Vec::with_capacity(hits.len());
+            for (h, method) in hits {
+                let snip = parsed.snippet(h.line).to_owned();
+                if FORBIDDEN_PHASE5_UNDO_METHODS.contains(&method.as_str()) {
+                    forbidden_hits.push(format!("{rel}:{} [{}]: {snip}", h.line, h.detail));
+                }
+                entries.push((h.line, h.detail, snip));
+            }
+            observed.push(FileHits { rel, entries });
+        }
+    }
+
+    assert!(
+        forbidden_hits.is_empty(),
+        "严禁在 `tx_exec.rs` 外直接调用 `push_structure/push_chart_edit/push_pivot_edit/push_meta`：\n{}",
+        forbidden_hits.join("\n")
+    );
+    enforce_ratchet("raw_undo_push_outside_tx_exec", RAW_UNDO_PUSH_BASELINE, &observed);
+}
+
+#[test]
+fn raw_wb_dirty_outside_tx_exec_ratchet() {
+    let root = repo_root();
+    assert_temp_workbook_only_files_stay_isolated(&root);
+
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut observed = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel)
+            || rel == "crates/app/src/tx_exec.rs"
+            || TEMP_WORKBOOK_ONLY_FILES.contains(&rel.as_str())
+        {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read app rs file");
+        if !content.contains("dirty") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let hits = find_raw_wb_dirty_hits(&parsed);
+        if !hits.is_empty() {
+            observed.push(FileHits {
+                rel,
+                entries: hits
+                    .into_iter()
+                    .map(|h| {
+                        let snip = parsed.snippet(h.line).to_owned();
+                        (h.line, h.detail, snip)
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    enforce_ratchet("raw_wb_dirty_outside_tx_exec", RAW_WB_DIRTY_BASELINE, &observed);
+}
+
+#[test]
+fn app_wb_sheet_mut_prod_ratchet() {
+    let root = repo_root();
+    assert_temp_workbook_only_files_stay_isolated(&root);
+
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut observed = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) || TEMP_WORKBOOK_ONLY_FILES.contains(&rel.as_str()) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read app rs file");
+        if !content.contains("sheet_mut") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let hits = find_wb_sheet_mut_hits(&parsed);
+        if !hits.is_empty() {
+            observed.push(FileHits {
+                rel,
+                entries: hits
+                    .into_iter()
+                    .map(|h| {
+                        let snip = parsed.snippet(h.line).to_owned();
+                        (h.line, h.detail, snip)
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    enforce_ratchet("app_wb_sheet_mut_prod", APP_WB_SHEET_MUT_BASELINE, &observed);
+}
+
+// ============================================================================
+// 9. Parser, Matcher & Ratchet Engine Self-Tests
+// ============================================================================
+
+#[test]
+fn guard_engine_detects_multiline_calls_across_all_rules() {
+    let src = r#"
+fn sample_mutations(sh: &mut Sheet, app: &mut SheetApp, path: &std::path::Path) {
+    let _ = path.display();
+    let _ = sh.get_mut();
+    let _ = sh.get_mut(0);
+    let _ = sh.get_mut(idx,);
+    let _ = sh.get_mut(1, 2, 3);
+
+    let _ = sh
+        .get_mut(
+            compute_row(a, b),
+            col,
+        );
+    let _ = Sheet::
+        get_mut(
+            sh,
+            r,
+            c,
+        );
+
+    app
+        .undo
+        .push_cow_batch(
+            "batch",
+            0,
+        );
+    app
+        .undo
+        .push_meta(
+            meta,
+        );
+
+    if app.wb.dirty == true {
+        app.wb.dirty = false;
+    }
+    app.wb
+        .dirty
+        =
+        true;
+
+    app.wb
+        .sheet_mut(
+            0,
+        )
+        .set(0, 0, cell);
+
+    app.wb
+        .names
+        .push(
+            entry,
+        );
+    app.wb
+        .names
+        .remove(
+            0,
+        );
+
+    let _ = cell
+        .value
+        .display();
+    let _ = sh
+        .value(0, 0)
+        .display();
+    let _ = Value::Number(1.0)
+        .display();
+}
+"#;
+
+    let parsed = parse_production_source(src);
+
+    let get_mut_hits = find_two_arg_sheet_get_mut_hits("crates/core/src/sample.rs", &parsed);
+    assert_eq!(get_mut_hits.len(), 2, "expected 2 multiline Sheet::get_mut hits, got {get_mut_hits:?}");
+    assert_eq!(get_mut_hits[0].detail, ".get_mut(r, c)");
+    assert_eq!(get_mut_hits[1].detail, "Sheet::get_mut(...)");
+
+    // `self.cells.get_mut(r, c)` inside model.rs is internal Store delegation; other receivers still trigger.
+    let model_src = "fn m(&mut self, other: &mut Sheet) { let _ = self.cells.get_mut(0, 1); let _ = other.get_mut(0, 1); }";
+    let model_parsed = parse_production_source(model_src);
+    let model_hits = find_two_arg_sheet_get_mut_hits("crates/core/src/model.rs", &model_parsed);
+    assert_eq!(model_hits.len(), 1, "only non-cells receiver in model.rs should be flagged");
+
+    let undo_hits = find_raw_undo_push_hits(&parsed);
+    assert_eq!(undo_hits.len(), 2, "expected 2 multiline undo.push* hits, got {undo_hits:?}");
+    assert_eq!(undo_hits[0].1, "push_cow_batch");
+    assert_eq!(undo_hits[1].1, "push_meta");
+
+    let dirty_hits = find_raw_wb_dirty_hits(&parsed);
+    assert_eq!(dirty_hits.len(), 1, "expected 1 multiline wb.dirty = true hit (ignoring == and false), got {dirty_hits:?}");
+
+    let sheet_mut_hits = find_wb_sheet_mut_hits(&parsed);
+    assert_eq!(sheet_mut_hits.len(), 1, "expected 1 multiline wb.sheet_mut( hit, got {sheet_mut_hits:?}");
+
+    let name_hits = find_forbidden_defined_name_hits(&parsed);
+    assert_eq!(name_hits.len(), 2, "expected 2 multiline wb.names.push/remove hits, got {name_hits:?}");
+
+    let display_hits = find_bare_value_display_hits(&parsed);
+    assert_eq!(display_hits.len(), 3, "expected 3 multiline bare Value::display hits (ignoring Path::display), got {display_hits:?}");
+}
+
+#[test]
+fn guard_engine_ignores_comments_strings_and_raw_strings() {
+    let src = concat!(
+        "// self.wb.sheet_mut(0); self.wb.dirty = true; self.undo.push_meta(x); wb.names.push(x); sh.get_mut(r, c);\n",
+        "/* outer block comment\n",
+        "   /* nested comment: self.wb.sheet_mut(0); sh.get_mut(1, 2); */\n",
+        "   still in outer comment: self.wb.dirty = true; self.undo.push_structure(x); wb.names.remove(0);\n",
+        "*/\n",
+        "fn literals<'a>(r#type: &'a str) {\n",
+        "    let s1 = \"escaped \\\" self.wb.sheet_mut(0); self.wb.dirty = true; wb.names.push(x);\";\n",
+        "    let s2 = \"multiline\n",
+        "        self.undo.push_chart_edit(x);\n",
+        "        sh.get_mut(0, 1);\";\n",
+        "    let s3 = r\"wb.sheet_mut(0); wb.dirty = true;\";\n",
+        "    let s4 = r#\"self.undo.push_pivot_edit(x); wb.names.remove(0); sh.get_mut(r, c);\"#;\n",
+        "    let s5 = r##\"contains r#\"nested\"# and self.wb.sheet_mut(0)\"##;\n",
+        "    let b1 = b\"self.wb.dirty = true;\";\n",
+        "    let b2 = br#\"self.wb.sheet_mut(0);\"#;\n",
+        "    let c1 = c\"wb.names.push(x);\";\n",
+        "    let c2 = cr#\"self.undo.push_meta(x);\"#;\n",
+        "    let ch = ('{', '}', '\\'', b'{', r#type);\n",
+        "    let _ = (s1, s2, s3, s4, s5, b1, b2, c1, c2, ch);\n",
+        "    self.wb.dirty = true;\n",
+        "}\n",
+    );
+
+    let parsed = parse_production_source(src);
+    assert!(find_two_arg_sheet_get_mut_hits("crates/app/src/demo.rs", &parsed).is_empty());
+    assert!(find_raw_undo_push_hits(&parsed).is_empty());
+    assert!(find_forbidden_defined_name_hits(&parsed).is_empty());
+    assert!(find_wb_sheet_mut_hits(&parsed).is_empty());
+
+    let dirty_hits = find_raw_wb_dirty_hits(&parsed);
+    assert_eq!(dirty_hits.len(), 1, "only the single real production assignment should match");
+    assert_eq!(dirty_hits[0].line, 20, "1-based line tracking across multiline comments/strings must stay exact");
+}
+
+#[test]
+fn guard_engine_strips_cfg_test_and_preserves_adjacent_production_items() {
+    let src = r#"
+struct NetState {
+    pub live_field: usize,
+    #[cfg(test)]
+    test_map: std::collections::HashMap<String, Vec<u8>>,
+    #[cfg(test)]
+    pub(crate) border: i32,
+}
+
+fn prod_right_after_cfg_test_struct_field(app: &mut SheetApp) {
+    let _ = NetState {
+        live_field: 1,
+        #[cfg(test)]
+        test_map: Default::default(),
+        #[cfg(test)]
+        border: 0
+    };
+    app.wb.dirty = true;
+}
+
+#[cfg(test)]
+#[path = "external_tests.rs"]
+mod external_tests;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ONLY: usize = { wb.dirty = true; 0 };
+}
+
+fn prod_with_inline_cfg_test(app: &mut SheetApp) {
+    #[cfg(test)]
+    eprint!("{brace_in_string}");
+    #[cfg(test)]
+    if let Some(Wrap { inner }) = opt {
+        app.wb.sheet_mut(0);
+    } else {
+        app.wb.dirty = true;
+    }
+    #[cfg(test)]
+    {
+        app.undo.push_meta(x);
+    }
+    #[cfg(not(test))]
+    {
+        app.wb.sheet_mut(0);
+    }
+}
+
+#[cfg(all(test, windows))]
+fn windows_only_test(app: &mut SheetApp) {
+    app.wb.names.push(x);
+}
+
+#[test]
+#[ignore = "requires fixture"]
+fn ignored_unit_test(app: &mut SheetApp) {
+    app.wb.names.remove(0);
+}
+fn prod_immediately_after_test_fn(app: &mut SheetApp) {
+    app.wb.names.push(real_violation);
+}
+
+#[cfg(test)]
+mod inline_tests {
+    fn helper(app: &mut SheetApp) {
+        app.wb.dirty = true;
+        app.wb.sheet_mut(0);
+        app.undo.push_structure(x);
+    }
+}
+fn prod_immediately_after_cfg_test_mod(app: &mut SheetApp) {
+    app.undo.push_structure(real_bypass);
+}
+"#;
+
+    let parsed = parse_production_source(src);
+
+    let dirty_hits = find_raw_wb_dirty_hits(&parsed);
+    assert_eq!(dirty_hits.len(), 1, "expected only prod_right_after_cfg_test_struct_field: {dirty_hits:?}");
+    assert!(parsed.snippet(dirty_hits[0].line).contains("app.wb.dirty = true;"));
+
+    let sheet_mut_hits = find_wb_sheet_mut_hits(&parsed);
+    assert_eq!(sheet_mut_hits.len(), 1, "expected only #[cfg(not(test))] production branch: {sheet_mut_hits:?}");
+
+    let name_hits = find_forbidden_defined_name_hits(&parsed);
+    assert_eq!(name_hits.len(), 1, "expected only prod_immediately_after_test_fn: {name_hits:?}");
+    assert!(parsed.snippet(name_hits[0].line).contains("real_violation"));
+
+    let undo_hits = find_raw_undo_push_hits(&parsed);
+    assert_eq!(undo_hits.len(), 1, "expected only prod_immediately_after_cfg_test_mod: {undo_hits:?}");
+    assert_eq!(undo_hits[0].1, "push_structure");
+    assert!(parsed.snippet(undo_hits[0].0.line).contains("real_bypass"));
+
+    // Same-line production function right after closing `}` of a `#[test]` function must still be caught.
+    let same_line = "#[test] fn t() { wb.names.push(a); } fn prod() { wb.names.push(b); }";
+    let same_parsed = parse_production_source(same_line);
+    let same_hits = find_forbidden_defined_name_hits(&same_parsed);
+    assert_eq!(same_hits.len(), 1);
+
+    // Inner `#![cfg(test)]` marks the entire file as test-only.
+    let inner_test_file = "#![cfg(test)]\nfn helper() { wb.dirty = true; wb.names.push(a); }";
+    let inner_parsed = parse_production_source(inner_test_file);
+    assert!(inner_parsed.tokens.is_empty());
+}
+
+#[test]
+fn guard_engine_ratchet_enforces_caps_exemptions_and_strict_tightening() {
+    // 1. Over-cap in listed file must fail with exact file:line, actual, and cap.
+    let baseline = &[("crates/app/src/foo.rs", 2)];
+    let over_cap = vec![FileHits {
+        rel: "crates/app/src/foo.rs".to_owned(),
+        entries: vec![
+            (10, "wb.dirty = true".to_owned(), "self.wb.dirty = true;".to_owned()),
+            (20, "wb.dirty = true".to_owned(), "self.wb.dirty = true;".to_owned()),
+            (30, "wb.dirty = true".to_owned(), "self.wb.dirty = true;".to_owned()),
+        ],
+    }];
+    let err = evaluate_ratchet("demo_rule", baseline, &over_cap, false)
+        .expect_err("exceeding baseline cap must fail");
+    assert!(err.contains("crates/app/src/foo.rs : actual=3 > baseline_cap=2 (+1)"), "{err}");
+    assert!(err.contains("crates/app/src/foo.rs:30"), "{err}");
+
+    // 2. Unlisted new file defaults to cap=0 and must fail immediately.
+    let new_file = vec![FileHits {
+        rel: "crates/app/src/brand_new.rs".to_owned(),
+        entries: vec![(7, "wb.sheet_mut(".to_owned(), "self.wb.sheet_mut(0);".to_owned())],
+    }];
+    let err_new = evaluate_ratchet("demo_rule", baseline, &new_file, false)
+        .expect_err("unlisted file with hits must fail with default cap=0");
+    assert!(err_new.contains("crates/app/src/brand_new.rs : actual=1 > baseline_cap=0 (+1)"), "{err_new}");
+    assert!(err_new.contains("crates/app/src/brand_new.rs:7"), "{err_new}");
+
+    // 3. Under-cap passes in default mode with tightening slack reported, and fails in strict mode.
+    let under_cap = vec![FileHits {
+        rel: "crates/app/src/foo.rs".to_owned(),
+        entries: vec![(10, "wb.dirty = true".to_owned(), "self.wb.dirty = true;".to_owned())],
+    }];
+    let ok = evaluate_ratchet("demo_rule", baseline, &under_cap, false)
+        .expect("reduction below cap should pass default mode");
+    assert_eq!(ok.total_actual, 1);
+    assert_eq!(ok.total_cap, 2);
+    assert_eq!(
+        ok.slack,
+        vec![RatchetSlack {
+            rel: "crates/app/src/foo.rs".to_owned(),
+            cap: 2,
+            actual: 1,
+        }]
+    );
+    let strict_err = evaluate_ratchet("demo_rule", baseline, &under_cap, true)
+        .expect_err("strict ratchet mode must require tightening slack");
+    assert!(strict_err.contains("可收紧 -1"), "{strict_err}");
+
+    // 4. Config hygiene: duplicate entries or cap==0 entries must fail.
+    assert!(evaluate_ratchet("demo_rule", &[("a.rs", 0)], &[], false).is_err());
+    assert!(evaluate_ratchet("demo_rule", &[("a.rs", 1), ("a.rs", 1)], &[], false).is_err());
+
+    // 5. Temporary workbook exemptions vs real live `wb.sheet_mut(` and string-spoofed arch-allow.
+    let temp_src = r#"
+fn staging_and_exemptions(
+    working_wb: &mut Workbook,
+    preview_wb: &mut Workbook,
+    draft: &mut Workbook,
+    snapshot: &mut Workbook,
+    copy: &mut Workbook,
+    wb: &mut Workbook,
+    app: &mut SheetApp,
+) {
+    working_wb.sheet_mut(0);
+    preview_wb.sheet_mut(0);
+    draft.sheet_mut(0);
+    snapshot.sheet_mut(0);
+    copy.sheet_mut(0);
+    wb.sheet_mut(0); // arch-allow: temp-workbook
+    let _spoof = "arch-allow: temp-workbook"; app.wb.sheet_mut(0);
+}
+"#;
+    let temp_parsed = parse_production_source(temp_src);
+    let hits = find_wb_sheet_mut_hits(&temp_parsed);
+    assert_eq!(
+        hits.len(),
+        1,
+        "temp identifiers & comment arch-allow must exempt, while string-spoofed arch-allow must NOT exempt: {hits:?}"
+    );
+    assert!(temp_parsed.snippet(hits[0].line).contains("app.wb.sheet_mut(0)"));
 }
