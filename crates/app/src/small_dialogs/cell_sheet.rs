@@ -2046,17 +2046,8 @@ pub(crate) fn sheet_move_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
     host.ctx_mut().cell_sheet.sheet_move_dlg = if open { Some(d) } else { None };
 }
 
-/// UI-16：工作表列表的搜索过滤（隐藏表不参与）。
-pub(crate) fn sheet_list_matches(wb: &Workbook, query: &str) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
-    wb.sheets
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.hidden)
-        .filter(|(_, s)| q.is_empty() || s.name.to_lowercase().contains(&q))
-        .map(|(i, _)| i)
-        .collect()
-}
+/// UI-16：工作表列表的搜索过滤（隐藏表不参与，复用 `structural_ops::sheet_list_matches` 单一真源）。
+pub(crate) use crate::structural_ops::sheet_list_matches;
 
 /// UI-16：工作表列表，带搜索定位；大量工作表时不用横向找标签。
 pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
