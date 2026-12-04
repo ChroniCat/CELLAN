@@ -91,10 +91,10 @@ pub fn looks_numeric(s: &str) -> bool {
         first,
         b'0'..=b'9' | b'+' | b'-' | b'.' | b',' | b'$' | b'i' | b'I' | b'n' | b'N'
     ) || (!first.is_ascii()
-        && matches!(
-            t.chars().next(),
-            Some('¥' | '€' | '£' | '￥')
-        ));
+        && t.chars()
+            .next()
+            .is_some_and(|ch| crate::currency::unique_unicode_currency_char(ch).is_some()))
+        || (first.is_ascii_uppercase() && crate::currency::strip_currency_input_prefix(t).is_some());
     if !plausible {
         return false;
     }
@@ -108,11 +108,8 @@ pub fn looks_numeric(s: &str) -> bool {
         if (!already_tried_raw || changed_pct) && core.parse::<f64>().is_ok() {
             return true;
         }
-        let after_cur = core
-            .trim_start_matches(['¥', '$', '€', '£', '￥'])
-            .trim();
-        if after_cur.len() != core.len() {
-            core = after_cur;
+        if let Some((_, rest)) = crate::currency::strip_currency_input_prefix(core) {
+            core = rest.trim();
             return core.parse::<f64>().is_ok();
         }
         false

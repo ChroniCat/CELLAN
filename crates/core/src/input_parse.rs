@@ -134,17 +134,15 @@ fn current_local_year() -> i32 {
     (y + if m <= 2 { 1 } else { 0 }) as i32
 }
 
-/// 解析会计括号负数：`(1,000.50)`、`(¥500)`、`¥(500)`、`($1,200.00)`、`(15%)`。
+/// 解析会计括号负数：`(1,000.50)`、`(¥500)`、`¥(500)`、`($1,200.00)`、`(HK$500)`、`USD (500)`、`(15%)`。
 fn parse_paren_negative(t: &str) -> Option<ParsedInput> {
-    // 支持货币符在括号外：¥(1,000.50) / $(500)
-    let mut outer_sym: Option<&'static str> = None;
+    // 支持货币符在括号外：¥(1,000.50) / $(500) / HK$(1,000) / USD (500)
+    let mut outer_sym: Option<String> = None;
     let body = if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
         inner.trim()
     } else {
-        let mut chars = t.chars();
-        let first = chars.next()?;
-        let sym = currency_symbol(first)?;
-        let rest = chars.as_str().trim();
+        let (sym, rest) = crate::currency::strip_currency_input_prefix(t)?;
+        let rest = rest.trim();
         let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
         outer_sym = Some(sym);
         inner
@@ -165,20 +163,13 @@ fn parse_paren_negative(t: &str) -> Option<ParsedInput> {
             });
         }
     }
-    // 括号内或括号外带货币符：(¥1,000.50) / ¥(1,000.50)
+    // 括号内或括号外带货币符：(¥1,000.50) / ¥(1,000.50) / (HK$500) / (USD 500)
     let (sym, num_part) = if let Some(s) = outer_sym {
         (Some(s), body)
+    } else if let Some((s, rest)) = crate::currency::strip_currency_input_prefix(body) {
+        (Some(s), rest.trim())
     } else {
-        let mut chars = body.chars();
-        if let Some(ch) = chars.next() {
-            if let Some(s) = currency_symbol(ch) {
-                (Some(s), chars.as_str().trim())
-            } else {
-                (None, body)
-            }
-        } else {
-            return None;
-        }
+        (None, body)
     };
     if num_part.is_empty() || num_part.starts_with('-') || num_part.starts_with('+') {
         return None;
@@ -566,16 +557,6 @@ fn parse_percent(t: &str) -> Option<ParsedInput> {
     })
 }
 
-fn currency_symbol(ch: char) -> Option<&'static str> {
-    match ch {
-        '¥' | '￥' => Some("¥"),
-        '$' => Some("$"),
-        '€' => Some("€"),
-        '£' => Some("£"),
-        _ => None,
-    }
-}
-
 fn parse_currency(t: &str) -> Option<ParsedInput> {
     let (leading_neg, rest) = if let Some(r) = t.strip_prefix('-') {
         (true, r.trim_start())
@@ -584,10 +565,8 @@ fn parse_currency(t: &str) -> Option<ParsedInput> {
     } else {
         (false, t)
     };
-    let mut chars = rest.chars();
-    let first = chars.next()?;
-    let sym = currency_symbol(first)?;
-    let num_part = chars.as_str().trim();
+    let (sym, after_sym) = crate::currency::strip_currency_input_prefix(rest)?;
+    let num_part = after_sym.trim();
     if num_part.is_empty() {
         return None;
     }
@@ -1003,6 +982,40 @@ mod tests {
         let c2 = parse_cell_input("-$1,250.50", "", DateSystem::D1900);
         assert_eq!(c2.value, Value::Number(-1250.5));
         assert_eq!(c2.auto_format.as_deref(), Some("$#,##0.00"));
+
+        // 扩展全球币种输入自动识别
+        let hk = parse_cell_input("HK$1,234.50", "", DateSystem::D1900);
+        assert_eq!(hk.value, Value::Number(1234.5));
+        assert_eq!(hk.auto_format.as_deref(), Some("[$HK$-C04]#,##0.00"));
+
+        let krw = parse_cell_input("₩50,000", "", DateSystem::D1900);
+        assert_eq!(krw.value, Value::Number(50000.0));
+        assert_eq!(krw.auto_format.as_deref(), Some("[$₩-412]#,##0"));
+
+        let inr = parse_cell_input("₹999.95", "", DateSystem::D1900);
+        assert_eq!(inr.value, Value::Number(999.95));
+        assert_eq!(inr.auto_format.as_deref(), Some("[$₹-4009]#,##0.00"));
+
+        let chf = parse_cell_input("CHF 2,500.00", "", DateSystem::D1900);
+        assert_eq!(chf.value, Value::Number(2500.0));
+        assert_eq!(chf.auto_format.as_deref(), Some("[$CHF] #,##0.00"));
+
+        let aed = parse_cell_input("AED 1,200.50", "", DateSystem::D1900);
+        assert_eq!(aed.value, Value::Number(1200.5));
+        assert_eq!(aed.auto_format.as_deref(), Some("[$AED] #,##0.00"));
+
+        let neg_usd = parse_cell_input("(USD 800.25)", "", DateSystem::D1900);
+        assert_eq!(neg_usd.value, Value::Number(-800.25));
+        assert_eq!(neg_usd.auto_format.as_deref(), Some("[$USD] #,##0.00;([$USD] #,##0.00)"));
+
+        // 防止普通英文词或编号被误判为货币
+        for plain in ["TOP 10", "ALL 100", "PHP 8", "TRY 3", "CUP 2", "USD100", "RM50", "CAD2026"] {
+            assert_eq!(
+                parse_cell_input(plain, "", DateSystem::D1900).value,
+                Value::Text(plain.into()),
+                "{plain:?} 不应误判为货币数值"
+            );
+        }
     }
 
     #[test]

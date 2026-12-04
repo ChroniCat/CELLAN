@@ -98,6 +98,19 @@ pub(crate) enum GridPressMode {
     Hyperlink,
 }
 
+/// 鼠标按住拖动拾取公式引用的激活态（仅在有效网格单元格或表头按下启动拾取时置位，
+/// 松开按键/提交/取消/切表/点击输入框时立即清零，杜绝残留 `pick_anchor`/`pick_span`
+/// 把后续点击或拖选输入框文字误判成网格拖选引用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FormulaPickDrag {
+    #[default]
+    None,
+    /// 从网格单元格正文按下发起的区域引用拖拽
+    Cells,
+    /// 从行号/列标按下发起的整行/整列引用拖拽
+    Header,
+}
+
 /// 行号/列标拖选进行态（支持普通/Ctrl 追加拖选与 Ctrl 反选拖选）。
 #[derive(Clone, Debug)]
 pub(crate) struct HeaderSelDrag {
@@ -402,8 +415,12 @@ impl SheetApp {
         if !ui.input(|i| i.pointer.any_down()) {
             self.drag_cancelled_until_release = false;
         }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.pick_drag = FormulaPickDrag::None;
+        }
         if self.dialog_modal {
             self.clear_grid_press();
+            self.pick_drag = FormulaPickDrag::None;
             self.cell_move = None;
             self.cell_move_armed = None;
             self.fill_drag = None;
@@ -1735,6 +1752,22 @@ impl SheetApp {
         let sy = view.y.position(er1);
         let sw = view.x.end_position(ec2) - sx;
         let sh = view.y.end_position(er2) - sy;
+        let (editor_active, single_editor_cell) = {
+            let (ar, ac) = self
+                .edit_sel
+                .filter(|_| self.is_on_edit_origin())
+                .unwrap_or(self.sel);
+            let (mr1, mc1, mr2, mc2) = self
+                .cf_inputs
+                .merges
+                .at(ar, ac)
+                .unwrap_or((ar, ac, ar, ac));
+            let ex = view.x.position(mc1);
+            let ey = view.y.position(mr1);
+            let ew = view.x.end_position(mc2) - ex;
+            let eh = view.y.end_position(mr2) - ey;
+            ((ex, ey, ew, eh), (er1, ec1, er2, ec2) == (mr1, mc1, mr2, mc2))
+        };
         let grid_editing =
             !readonly && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid);
         let sel_clip_x = if ec1 < fx { origin.x + head_w } else { body_x };
@@ -1743,7 +1776,7 @@ impl SheetApp {
             .intersect(painter.clip_rect());
         let sel_painter = painter.with_clip_rect(sel_clip);
         if sx + sw > sel_clip_x && sy + sh > sel_clip_y {
-            if !grid_editing {
+            if !(grid_editing && self.is_on_edit_origin() && single_editor_cell) {
                 sel_painter.rect_stroke(
                     Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh)),
                     0.0,
@@ -2117,6 +2150,7 @@ impl SheetApp {
         }
 
         // 公式编辑态（格内浮层或顶部编辑栏）本表多引用彩色高亮框（对齐 Excel 多色选区框）
+        let editor_hit_rect = self.grid_editor_hit_rect(ctx, &surface, editor_active);
         let mut resizing_reference = false;
         if !readonly && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')) {
             let si = self.sheet_idx;
@@ -2195,6 +2229,9 @@ impl SheetApp {
                 let ref_painter = painter.with_clip_rect(ref_clip);
                 let vis_pad = ref_clip.expand(8.0);
                 let pointer = ctx.input(|i| i.pointer.interact_pos());
+                let pointer_on_editor = pointer.is_some_and(|p| {
+                    editor_hit_rect.is_some_and(|r| r.contains(p))
+                });
                 let mut hit = None;
                 let mut seen = std::collections::HashSet::new();
                 for &((rr1, rc1, rr2, rc2), ci, bs, be) in local_refs.iter() {
@@ -2215,7 +2252,8 @@ impl SheetApp {
                         (handles.right_top(),(rr2,rc1)),(handles.right_bottom(),(rr1,rc1))] {
                         if !ref_clip.contains(corner) { continue; }
                         ref_painter.rect_filled(Rect::from_center_size(corner,egui::vec2(5.0,5.0)),0.0,col);
-                        if pointer.is_some_and(|p| p.distance(corner) <= 6.0)
+                        if !pointer_on_editor
+                            && pointer.is_some_and(|p| p.distance(corner) <= 6.0)
                             && (hit.is_none() || (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret)) {
                             hit = Some((bs..be,fixed));
                         }
@@ -2234,16 +2272,18 @@ impl SheetApp {
                     );
                 }
                 if let Some(p) = pointer {
-                    if let Some((span,fixed)) = hit && !self.dialog_modal && !self.palette_open && !self.file_menu_open
+                    if let Some((span,fixed)) = hit && !pointer_on_editor && !self.dialog_modal && !self.palette_open && !self.file_menu_open
                         && !self.ctx_rects.iter().any(|rect| rect.contains(p)) && !ui_kit::pointer_over_floating_window(ctx,p)
                         && !pointer_over_formula_help(ctx, p)
                         && ctx.layer_id_at(p).is_none_or(|lid| lid.order <= ui.layer_id().order) {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                         if ctx.input(|i| i.pointer.primary_pressed()) {
                             ed.reference_resize = Some(formula_edit::references::ReferenceResize::new(&ed.buf,span,fixed,p));
+                            ed.text_selection = None;
                             self.pick_anchor = None;
                             self.pick_header_axis = None;
                             self.pick_span = None;
+                            self.pick_drag = FormulaPickDrag::None;
                         }
                     }
                     if let Some(drag) = ed.reference_resize.as_mut() {
@@ -2290,6 +2330,7 @@ impl SheetApp {
             &hit_zones,
             (er1, ec1, er2, ec2),
             &tb_rects,
+            editor_hit_rect,
         ) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
             secondary_in_head, (&base_cols, &base_rows), &hidden_gaps) { return; }
@@ -2302,6 +2343,7 @@ impl SheetApp {
             chart_ui_consumed,
             &tb_rects,
             (sx, sy, sw, sh),
+            editor_hit_rect,
             &hit_zones,
             (er1, ec1, er2, ec2),
         );
@@ -2315,11 +2357,13 @@ impl SheetApp {
             &mut dump,
         );
 
-        if self.draw_cell_editor(ui, ctx, &surface, (sx, sy, sw, sh)) {
-            self.apply_grid_body_cell_cursor(ui, ctx, &surface, grid_content_rect, &tb_rects, sel_box);
+        if self.draw_cell_editor(ui, ctx, &surface, editor_active) {
+            let post_editor_hit_rect = self.grid_editor_hit_rect(ctx, &surface, editor_active);
+            self.apply_grid_body_cell_cursor(ui, ctx, &surface, grid_content_rect, &tb_rects, post_editor_hit_rect);
             return;
         }
-        self.apply_grid_body_cell_cursor(ui, ctx, &surface, grid_content_rect, &tb_rects, sel_box);
+        let post_editor_hit_rect = self.grid_editor_hit_rect(ctx, &surface, editor_active);
+        self.apply_grid_body_cell_cursor(ui, ctx, &surface, grid_content_rect, &tb_rects, post_editor_hit_rect);
 
         self.draw_grid_comments(ctx, &surface, has_notes);
 
@@ -2654,7 +2698,7 @@ impl SheetApp {
         surface: &GridSurface<'_, '_>,
         grid_content_rect: Rect,
         tb_rects: &[(usize, Rect)],
-        sel_box: Rect,
+        editor_hit_rect: Option<Rect>,
     ) {
         if ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default {
             return;
@@ -2704,26 +2748,7 @@ impl SheetApp {
         if over_overlay || self.pointer_over_canvas_object(surface.view, tb_rects, p) {
             return;
         }
-        let same_edit_sheet = self.is_on_edit_origin();
-        let on_editor = same_edit_sheet
-            && self
-                .editing
-                .as_ref()
-                .filter(|ed| ed.spot == EditSpot::Grid)
-                .is_some_and(|ed| {
-                    let (ed_rect, _, _) = self.grid_editor_rect(
-                        ctx,
-                        &ed.buf,
-                        sel_box.left(),
-                        sel_box.top(),
-                        sel_box.width(),
-                        sel_box.height(),
-                        surface.view.rect.right(),
-                        false,
-                    );
-                    ed_rect.contains(p)
-                });
-        if on_editor {
+        if editor_hit_rect.is_some_and(|r| r.contains(p)) {
             return;
         }
         // Ctrl 悬停在超链接单元格上时给出手型指针提示可直接点击跳转

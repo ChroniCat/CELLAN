@@ -605,6 +605,8 @@ struct EditState {
     alt_frame: u64,
     /// 光标位置（字符下标）：点选单元格建立引用时按它插入/替换
     caret: usize,
+    /// 当前编辑框中非空文本选区（归一化字符区间 `[start, end)`，用于点选单元格时替换括号内选中内容）
+    text_selection: Option<(usize, usize)>,
     /// 下一步要把 TextEdit 的光标强制搬到这个字符位置（补全/点选引用后）
     caret_override: Option<usize>,
     /// 下一步要把 TextEdit 的选区设为 `(start, end)`（点击参数提示选中实参时）
@@ -664,6 +666,7 @@ impl EditState {
             complete_idx: 0,
             alt_frame: u64::MAX,
             caret,
+            text_selection: None,
             caret_override: None,
             selection_override: None,
             help_dismissed_at: None,
@@ -1921,6 +1924,8 @@ struct SheetApp {
     /// UI-11.5：点选/拖动列标或行号建立整列/整行引用时的锚点 `(是否列, 索引)`
     pick_header_axis: Option<(bool, u32)>,
     pick_span: Option<(usize, usize)>,
+    /// UI-11.5：鼠标按住拖动拾取公式引用的激活态（仅由网格/表头有效按下启动，松开即清零）
+    pick_drag: grid::FormulaPickDrag,
     /// UI-11：向导里点「拾取」后，下一帧起在表格里按下并松手就把区域填进该参数（允许先切工作表再拖选）
     wiz_pick: Option<usize>,
     wiz_pick_time: f64,
@@ -2211,7 +2216,9 @@ struct SheetApp {
     fmt_num_dec: u8,
     fmt_num_sep: bool,
     fmt_num_neg: u8,
-    fmt_num_sym: u8,
+    fmt_num_sym: usize,
+    fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode,
+    fmt_num_sym_search: String,
     fmt_lines: [sheetcore::style::Border; 8],
     fmt_line_edits: [bool; 8],
     fmt_border_style: u8,
@@ -3523,6 +3530,7 @@ impl SheetApp {
             pick_anchor: None,
             pick_header_axis: None,
             pick_span: None,
+            pick_drag: grid::FormulaPickDrag::None,
             wiz_pick: None,
             wiz_pick_time: 0.0,
             wiz_pick_armed: false,
@@ -3677,7 +3685,9 @@ impl SheetApp {
             fmt_num_dec: 2,
             fmt_num_sep: false,
             fmt_num_neg: 0,
-            fmt_num_sym: 0,
+            fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
+            fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
+            fmt_num_sym_search: String::new(),
             fmt_lines: [Default::default(); 8],
             fmt_line_edits: [false; 8],
             fmt_border_style: 1,
@@ -15829,32 +15839,14 @@ impl SheetApp {
             locked: st.locked,
             hidden: st.hidden,
         };
-        let fl = st.format.to_ascii_lowercase();
-        self.fmt_num_cat = if st.format.is_empty() {
-            0
-        } else if st.format == "@" {
-            9
-        } else if fl.contains("[dbnum") {
-            10
-        } else if fl.contains('%') {
-            6
-        } else if fl.contains("e+") {
-            8
-        } else if fl.contains("hh") || fl.contains("mm:ss") {
-            5
-        } else if fl.contains("yy") || fl.contains("dd") {
-            4
-        } else if fl.contains('?') {
-            7
-        } else if st.format.contains("_*") {
-            3
-        } else if st.format.contains('¥') || st.format.contains('$') || st.format.contains('€') {
-            2
-        } else if st.format.contains("#,##0") || st.format.contains('0') {
-            1
-        } else {
-            11
-        };
+        let insp = sheetcore::currency::inspect_number_format(&st.format);
+        self.fmt_num_cat = insp.category;
+        self.fmt_num_dec = insp.decimals;
+        self.fmt_num_sep = insp.thousands_sep;
+        self.fmt_num_neg = insp.neg_style;
+        self.fmt_num_sym = insp.currency_idx;
+        self.fmt_num_cur_mode = insp.currency_mode;
+        self.fmt_num_sym_search.clear();
         self.fmt_border_style = 1;
         self.fmt_border_color = [0, 0, 0];
         self.read_border_draft();
@@ -15864,6 +15856,34 @@ impl SheetApp {
         self.fmt_mixed = self.fmt_mixed_for_rect(r1, c1, r2, c2);
         self.fmt_merge_pending = None;
         self.fmt_dlg = true;
+    }
+
+    /// 打开单元格格式对话框并直接切到指定的数字分类（如 `2`=货币、`3`=会计专用）。
+    pub(crate) fn open_format_dialog_on_cat(&mut self, cat: u8) {
+        self.open_format_dialog();
+        if self.fmt_num_cat != cat {
+            self.fmt_num_cat = cat;
+            if cat == 2 || cat == 3 {
+                if self.fmt_num_sym == sheetcore::currency::CURRENCY_NONE_IDX {
+                    self.fmt_num_sym = sheetcore::currency::CURRENCY_CNY_IDX;
+                }
+                self.fmt_state.format = if cat == 2 {
+                    sheetcore::currency::build_currency_format(
+                        self.fmt_num_sym,
+                        self.fmt_num_cur_mode,
+                        self.fmt_num_dec,
+                        self.fmt_num_neg,
+                    )
+                } else {
+                    sheetcore::currency::build_accounting_format(
+                        self.fmt_num_sym,
+                        self.fmt_num_cur_mode,
+                        self.fmt_num_dec,
+                    )
+                };
+                self.fmt_touched.format = true;
+            }
+        }
     }
 
     /// 比较选中矩形内各格样式，供格式对话框显示“混合”。最多采样 20000 格，
@@ -16710,6 +16730,7 @@ impl SheetApp {
         self.pick_header_axis = None;
         self.pick_span = None;
         self.pick_rect = None;
+        self.pick_drag = grid::FormulaPickDrag::None;
         // 切离源表时将焦点平滑切到顶部编辑栏（Excel 同款），防止格内编辑框悬浮遮挡目标表 A1 等格子
         let move_to_fx = self.show_formula_bar && !self.is_on_edit_origin();
         if let Some(ed) = self.editing.as_mut() {
@@ -16782,6 +16803,15 @@ impl SheetApp {
         self.pick_anchor = None;
         self.pick_header_axis = None;
         self.pick_rect = None;
+        self.pick_drag = grid::FormulaPickDrag::None;
+    }
+
+    /// 手动在输入框内点击定位或拖选文字后，仅退出交互式拾取会话，保留公式自身的彩色引用高亮。
+    pub(crate) fn clear_formula_pick_interaction(&mut self) {
+        self.pick_span = None;
+        self.pick_anchor = None;
+        self.pick_header_axis = None;
+        self.pick_drag = grid::FormulaPickDrag::None;
     }
 
     /// 接受公式自动补全候选并同步 egui `TextEdit` 光标与焦点（同时适配键盘 `Tab`/`Enter` 与鼠标单击）。
@@ -16838,6 +16868,7 @@ impl SheetApp {
                 let len = ed.buf.chars().count();
                 let (s, e) = (s.min(len), e.min(len));
                 ed.caret = e;
+                ed.text_selection = (s < e).then_some((s, e));
                 ed.caret_override = None;
                 ed.selection_override = Some((s, e));
                 selected_span = Some((s, e));
@@ -16866,13 +16897,21 @@ impl SheetApp {
             .unwrap_or_else(|| self.qualify_pick_cell(r, c));
         let mut span = None;
         if let Some(ed) = self.editing.as_mut() {
-            let (buf, caret) = if ctrl {
+            let char_len = ed.buf.chars().count();
+            let active_sel = (!ctrl)
+                .then_some(ed.text_selection)
+                .flatten()
+                .filter(|&(s, e)| s < e && e <= char_len && (ed.caret == s || ed.caret == e));
+            let (buf, caret) = if let Some(sel_span) = active_sel {
+                replace_char_span(&ed.buf, sel_span, &label)
+            } else if ctrl {
                 insert_reference_ctrl(&ed.buf, ed.caret, &label)
             } else {
                 insert_reference(&ed.buf, ed.caret, &label)
             };
             ed.buf = buf;
             ed.caret = caret;
+            ed.text_selection = None;
             ed.caret_override = Some(caret);
             ed.focus_requested = true;
             span = Some((caret.saturating_sub(label.chars().count()), caret));
@@ -25916,49 +25955,103 @@ fn clear_selection(&mut self) {
                         .color(theme::palette().text_weak),
                 );
                 ui.add_space(4.0);
-                let cats: [(&str, &[&str]); 6] = [
+                let cats: [(&str, &[(&str, &str)]); 7] = [
                     (
                         "常用",
                         &[
-                            "×", "÷", "±", "≈", "≠", "≤", "≥", "∞", "√", "∑",
-                            "∏", "∫", "°", "′", "″", "℃", "¥", "$", "€", "£",
-                            "‰", "§", "¶", "※",
+                            ("×", "乘号"), ("÷", "除号"), ("±", "正负号"), ("≈", "约等于"),
+                            ("≠", "不等于"), ("≤", "小于等于"), ("≥", "大于等于"), ("∞", "无穷大"),
+                            ("√", "对勾 / 根号"), ("∑", "求和"), ("∏", "连乘"), ("∫", "积分"),
+                            ("°", "度"), ("′", "分"), ("″", "秒"), ("℃", "摄氏度"),
+                            ("¥", "人民币 / 日元"), ("$", "美元"), ("€", "欧元"), ("£", "英镑"),
+                            ("‰", "千分号"), ("§", "章节号"), ("¶", "段落号"), ("※", "参考标记"),
+                        ],
+                    ),
+                    (
+                        "货币",
+                        &[
+                            ("¥", "人民币 / 日元 (CNY / JPY)"),
+                            ("￥", "全角人民币符号 (CNY)"),
+                            ("$", "美元 / 通用元符号 (USD)"),
+                            ("€", "欧元 (EUR)"),
+                            ("£", "英镑 (GBP)"),
+                            ("₩", "韩元 (KRW)"),
+                            ("₹", "印度卢比 (INR)"),
+                            ("₽", "俄罗斯卢布 (RUB)"),
+                            ("฿", "泰铢 (THB)"),
+                            ("₫", "越南盾 (VND)"),
+                            ("₱", "菲律宾比索 (PHP)"),
+                            ("₺", "土耳其里拉 (TRY)"),
+                            ("₪", "以色列新谢克尔 (ILS)"),
+                            ("₴", "乌克兰格里夫纳 (UAH)"),
+                            ("₦", "尼日利亚奈拉 (NGN)"),
+                            ("৳", "孟加拉塔卡 (BDT)"),
+                            ("₵", "加纳塞地 (GHS)"),
+                            ("₡", "哥斯达黎加科朗 (CRC)"),
+                            ("₲", "巴拉圭瓜拉尼 (PYG)"),
+                            ("₸", "哈萨克斯坦坚戈 (KZT)"),
+                            ("₼", "阿塞拜疆马纳特 (AZN)"),
+                            ("₾", "格鲁吉亚拉里 (GEL)"),
+                            ("₮", "蒙古图格里克 (MNT)"),
+                            ("₭", "老挝基普 (LAK)"),
+                            ("៛", "柬埔寨瑞尔 (KHR)"),
+                            ("֏", "亚美尼亚德拉姆 (AMD)"),
+                            ("ƒ", "弗罗林 / 盾"),
+                            ("¢", "美分"),
+                            ("¤", "通用货币占位符"),
+                            ("₿", "比特币符号"),
                         ],
                     ),
                     (
                         "箭头",
                         &[
-                            "←", "↑", "→", "↓", "↔", "↕", "⇐", "⇒",
-                            "⇔", "▲", "▼", "◀", "▶", "△", "▽",
+                            ("←", "←"), ("↑", "↑"), ("→", "→"), ("↓", "↓"),
+                            ("↔", "↔"), ("↕", "↕"), ("⇐", "⇐"), ("⇒", "⇒"),
+                            ("⇔", "⇔"), ("▲", "▲"), ("▼", "▼"), ("◀", "◀"),
+                            ("▶", "▶"), ("△", "△"), ("▽", "▽"),
                         ],
                     ),
                     (
                         "数学",
                         &[
-                            "∀", "∂", "∃", "∅", "∇", "∈", "∉", "∋", "∝", "∠",
-                            "⊥", "∥", "∩", "∪", "⊂", "⊃", "⊆", "⊇", "⊕", "⊗",
+                            ("∀", "∀"), ("∂", "∂"), ("∃", "∃"), ("∅", "∅"),
+                            ("∇", "∇"), ("∈", "∈"), ("∉", "∉"), ("∋", "∋"),
+                            ("∝", "∝"), ("∠", "∠"), ("⊥", "⊥"), ("∥", "∥"),
+                            ("∩", "∩"), ("∪", "∪"), ("⊂", "⊂"), ("⊃", "⊃"),
+                            ("⊆", "⊆"), ("⊇", "⊇"), ("⊕", "⊕"), ("⊗", "⊗"),
                         ],
                     ),
                     (
                         "希腊",
                         &[
-                            "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ",
-                            "λ", "μ", "ν", "ξ", "π", "ρ", "σ", "τ", "υ", "φ",
-                            "χ", "ψ", "ω", "Δ", "Ω", "Σ", "Π", "Λ", "Θ", "Φ",
+                            ("α", "α"), ("β", "β"), ("γ", "γ"), ("δ", "δ"),
+                            ("ε", "ε"), ("ζ", "ζ"), ("η", "η"), ("θ", "θ"),
+                            ("ι", "ι"), ("κ", "κ"), ("λ", "λ"), ("μ", "μ"),
+                            ("ν", "ν"), ("ξ", "ξ"), ("π", "π"), ("ρ", "ρ"),
+                            ("σ", "σ"), ("τ", "τ"), ("υ", "υ"), ("φ", "φ"),
+                            ("χ", "χ"), ("ψ", "ψ"), ("ω", "ω"), ("Δ", "Δ"),
+                            ("Ω", "Ω"), ("Σ", "Σ"), ("Π", "Π"), ("Λ", "Λ"),
+                            ("Θ", "Θ"), ("Φ", "Φ"),
                         ],
                     ),
                     (
                         "图形",
                         &[
-                            "●", "○", "◆", "◇", "■", "□", "★", "☆", "♀", "♂",
-                            "♪", "♫", "♠", "♣", "♥", "♦", "✓", "✗",
+                            ("●", "●"), ("○", "○"), ("◆", "◆"), ("◇", "◇"),
+                            ("■", "■"), ("□", "□"), ("★", "★"), ("☆", "☆"),
+                            ("♀", "♀"), ("♂", "♂"), ("♪", "♪"), ("♫", "♫"),
+                            ("♠", "♠"), ("♣", "♣"), ("♥", "♥"), ("♦", "♦"),
+                            ("✓", "✓"), ("✗", "✗"),
                         ],
                     ),
                     (
                         "编号",
                         &[
-                            "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
-                            "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "½", "¼", "¾",
+                            ("①", "①"), ("②", "②"), ("③", "③"), ("④", "④"),
+                            ("⑤", "⑤"), ("⑥", "⑥"), ("⑦", "⑦"), ("⑧", "⑧"),
+                            ("⑨", "⑨"), ("⑩", "⑩"), ("Ⅰ", "Ⅰ"), ("Ⅱ", "Ⅱ"),
+                            ("Ⅲ", "Ⅲ"), ("Ⅳ", "Ⅳ"), ("Ⅴ", "Ⅴ"), ("½", "½"),
+                            ("¼", "¼"), ("¾", "¾"),
                         ],
                     ),
                 ];
@@ -25970,13 +26063,13 @@ fn clear_selection(&mut self) {
                         ui.label(egui::RichText::new(name).font(ui_kit::bold(ui_kit::T_BODY)));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                            for sy in list {
+                            for &(sy, tip) in list {
                                 if ui
                                     .add_sized(
                                         [26.0, 26.0],
-                                        egui::Button::new(egui::RichText::new(*sy).size(14.0)),
+                                        egui::Button::new(egui::RichText::new(sy).size(14.0)),
                                     )
-                                    .on_hover_text(*sy)
+                                    .on_hover_text(tip)
                                     .clicked()
                                 {
                                     insert = sy.chars().next();
@@ -41428,17 +41521,54 @@ impl eframe::App for SheetApp {
                 }
                 if self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid) {
                     // 严格隔离光标所有权：格内编辑时编辑栏仅作实时只读彩色预览，不渲染第二个 TextEdit，
-                    // 避免双 TextEdit 抢焦点与 IME 上下文；点击预览条立即无缝切换至编辑栏编辑。
+                    // 避免双 TextEdit 抢焦点与 IME 上下文；点击预览条立即无缝切换至编辑栏编辑并按点击位置落光标。
                     // 实际文本在下方 CentralPanel (`draw_cell_editor`) 消费完本帧键入后直接绘制到本图层，
                     // 从而消除编辑栏预览固定滞后 1 帧且缓存 Galley 避免闪烁帧重复排版。
                     let font = egui::TextStyle::Body.resolve(ui.style());
-                    fx_grid_preview = Some((ed_rect, ui.layer_id(), fx_pal.text, row_resp.id, font));
-                    if row_resp.clicked() {
+                    fx_grid_preview = Some((ed_rect, ui.layer_id(), fx_pal.text, row_resp.id, font.clone()));
+                    let fx_preview_pressed = row_resp.is_pointer_button_down_on()
+                        && ui.input(|i| i.pointer.primary_pressed());
+                    if fx_preview_pressed || row_resp.clicked() {
+                        let click_pos = ui.input(|i| {
+                            i.pointer
+                                .press_origin()
+                                .or_else(|| i.pointer.interact_pos())
+                        });
+                        self.clear_formula_pick_interaction();
                         if let Some(ed) = self.editing.as_mut() {
+                            let target_caret = click_pos
+                                .map(|p| {
+                                    let max_w = ed_rect.width().max(1.0);
+                                    let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
+                                    let mut job = formula_layout_job_with_caret(
+                                        &ed.buf,
+                                        caret_key,
+                                        font.clone(),
+                                        fx_pal.text,
+                                    );
+                                    job.wrap.max_width = max_w;
+                                    job.wrap.max_rows = 1;
+                                    job.wrap.break_anywhere = true;
+                                    job.wrap.overflow_character = Some('…');
+                                    let galley = ui.ctx().fonts(|f| f.layout_job(job));
+                                    let origin = egui::pos2(
+                                        ed_rect.left(),
+                                        ed_rect.center().y - galley.size().y * 0.5,
+                                    );
+                                    galley
+                                        .cursor_from_pos(p - origin)
+                                        .ccursor
+                                        .index
+                                        .min(ed.buf.chars().count())
+                                })
+                                .unwrap_or(ed.caret);
                             ed.spot = EditSpot::FormulaBar;
+                            ed.mode = EditMode::Edit;
                             ed.ime_composing = false;
                             ed.focus_requested = true;
-                            ed.caret_override = Some(ed.caret);
+                            ed.caret = target_caret;
+                            ed.text_selection = None;
+                            ed.caret_override = Some(target_caret);
                         }
                         ctx.request_discard("switch_grid_to_fx");
                     }
@@ -41566,6 +41696,7 @@ impl eframe::App for SheetApp {
                     }
                     EditState::strip_ime_enabled_on_first_focus(ui.ctx(), fx_id);
                     let mut clear_pick = picked;
+                    let mut clear_pick_interaction = false;
                     // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
                     let smart = if !picked && !ime_active {
                         if let Some(ed) = self.editing.as_mut() {
@@ -41683,6 +41814,14 @@ impl eframe::App for SheetApp {
                                 ed.mode = EditMode::Enter;
                             }
                         }
+                        if te.clicked()
+                            || te.drag_started()
+                            || (te.is_pointer_button_down_on()
+                                && ui.input(|i| i.pointer.primary_pressed()))
+                        {
+                            clear_pick_interaction = true;
+                            ed.mode = EditMode::Edit;
+                        }
                         if picked || ed.caret_override.is_some() {
                             let target = ed
                                 .caret_override
@@ -41691,15 +41830,22 @@ impl eframe::App for SheetApp {
                                 .min(ed.buf.chars().count());
                             sync_text_edit_cursor(ui.ctx(), fx_id, (target, target));
                             ed.caret = target;
+                            ed.text_selection = None;
                             ed.focus_requested = true;
                         } else if let Some((s, e)) = ed.selection_override.take() {
                             let len = ed.buf.chars().count();
                             let (s, e) = (s.min(len), e.min(len));
                             sync_text_edit_cursor(ui.ctx(), fx_id, (s, e));
                             ed.caret = e;
+                            ed.text_selection = (s < e).then_some((s, e));
                         } else if let Some(st) = egui::TextEdit::load_state(ui.ctx(), fx_id) {
                             if let Some(r) = st.cursor.char_range() {
                                 ed.caret = r.primary.index;
+                                let (lo, hi) = (
+                                    r.primary.index.min(r.secondary.index),
+                                    r.primary.index.max(r.secondary.index),
+                                );
+                                ed.text_selection = (lo < hi).then_some((lo, hi));
                             }
                         }
                         if ed.buf.starts_with('=')
@@ -41752,6 +41898,8 @@ impl eframe::App for SheetApp {
                     }
                     if clear_pick {
                         self.clear_formula_pick_state();
+                    } else if clear_pick_interaction {
+                        self.clear_formula_pick_interaction();
                     }
                     let mut drew_formula_help = false;
                     if !commit

@@ -1,6 +1,91 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+struct GridEditorRectCache {
+    pass: u64,
+    doc_uid: u64,
+    sheet_idx: usize,
+    cell: (u32, u32),
+    scroll_bits: (u32, u32),
+    rect: Rect,
+}
+
+fn grid_editor_rect_cache_id() -> egui::Id {
+    egui::Id::new("grid_editor_last_rect")
+}
+
+fn record_grid_editor_rect(
+    ctx: &egui::Context,
+    doc_uid: u64,
+    sheet_idx: usize,
+    cell: (u32, u32),
+    scroll: Vec2,
+    rect: Rect,
+) {
+    let entry = GridEditorRectCache {
+        pass: ctx.cumulative_pass_nr(),
+        doc_uid,
+        sheet_idx,
+        cell,
+        scroll_bits: (scroll.x.to_bits(), scroll.y.to_bits()),
+        rect,
+    };
+    ctx.data_mut(|d| d.insert_temp(grid_editor_rect_cache_id(), Some(entry)));
+}
+
+pub(super) fn clear_grid_editor_rect(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(grid_editor_rect_cache_id(), None::<GridEditorRectCache>));
+}
+
 impl SheetApp {
+    /// 返回当前格内浮层编辑器的真实命中矩形（预估几何与最近一帧实际渲染外框取并集），
+    /// 供引用手柄、公式拖选、按下拾取与悬停光标统一屏蔽输入框下方穿透。
+    pub(super) fn grid_editor_hit_rect(
+        &self,
+        ctx: &egui::Context,
+        surface: &GridSurface<'_, '_>,
+        active: (f32, f32, f32, f32),
+    ) -> Option<Rect> {
+        if surface.readonly || !(self.is_on_edit_origin() || !self.show_formula_bar) {
+            return None;
+        }
+        let ed = self.editing.as_ref().filter(|ed| ed.spot == EditSpot::Grid)?;
+        let (sx, sy, sw, sh) = active;
+        let (predicted, _, _) = self.grid_editor_rect(
+            ctx,
+            &ed.buf,
+            sx,
+            sy,
+            sw,
+            sh,
+            surface.view.rect.right(),
+            false,
+        );
+        let cell = self
+            .edit_sel
+            .filter(|_| self.is_on_edit_origin())
+            .unwrap_or(self.sel);
+        let scroll_bits = (self.scroll.x.to_bits(), self.scroll.y.to_bits());
+        let cur_pass = ctx.cumulative_pass_nr();
+        let cached = ctx
+            .data(|d| {
+                d.get_temp::<Option<GridEditorRectCache>>(grid_editor_rect_cache_id())
+                    .flatten()
+            })
+            .filter(|c| {
+                (c.pass == cur_pass || c.pass + 1 == cur_pass)
+                    && c.doc_uid == self.doc_uid
+                    && c.sheet_idx == self.sheet_idx
+                    && c.cell == cell
+                    && c.scroll_bits == scroll_bits
+            })
+            .map(|c| c.rect);
+        Some(match cached {
+            Some(r) => predicted.union(r),
+            None => predicted,
+        })
+    }
+
     pub(super) fn draw_cell_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface, active: (f32, f32, f32, f32)) -> bool {
         let origin = surface.view.rect.min;
         let avail = surface.view.rect.size();
@@ -127,6 +212,7 @@ impl SheetApp {
                 self.commit_edit(Some((dr, dc)));
                 if self.editing.is_none() {
                     clear_formula_help_rect(ctx);
+                    clear_grid_editor_rect(ctx);
                     if ctx.memory(|m| m.has_focus(gid)) {
                         ctx.memory_mut(|m| m.surrender_focus(gid));
                     }
@@ -143,10 +229,12 @@ impl SheetApp {
                     let (s, e) = (s.min(len), e.min(len));
                     sync_text_edit_cursor(ctx, gid, (s, e));
                     ed.caret = e;
+                    ed.text_selection = (s < e).then_some((s, e));
                 } else if let Some(init_pos) = ed.caret_override.take() {
                     let clamped = init_pos.min(ed.buf.chars().count());
                     sync_text_edit_cursor(ctx, gid, (clamped, clamped));
                     ed.caret = clamped;
+                    ed.text_selection = None;
                 }
                 if ed.focus_requested {
                     ensure_editor_focus_locked(ctx, gid);
@@ -156,6 +244,7 @@ impl SheetApp {
             // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
             let mut clear_ac = false;
             let mut clear_pick = picked;
+            let mut clear_pick_interaction = false;
             let smart = if !picked && !ime_active {
                 if let Some(ed) = self.editing.as_mut() {
                     if ed.buf.starts_with('=') && ctx.memory(|m| m.has_focus(gid)) {
@@ -208,6 +297,13 @@ impl SheetApp {
             let ac_enabled = self.prefs.autocomplete;
             let ac_sel = self.sel;
             let ac_sheet_idx = self.sheet_idx;
+            let editor_cell = self
+                .edit_sel
+                .filter(|_| self.is_on_edit_origin())
+                .unwrap_or(self.sel);
+            let editor_doc_uid = self.doc_uid;
+            let editor_scroll = self.scroll;
+            let mut rendered_editor_rect = rect;
             if let Some(ed) = self.editing.as_mut() {
                 // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 纯白填充 + 0px 锐角 2px 主题绿内描边
                 let pal = theme::palette();
@@ -230,6 +326,9 @@ impl SheetApp {
                     Stroke::new(2.0, border_color),
                     egui::StrokeKind::Inside,
                 );
+                // 浮层编辑框内框（不含 2px 外描边）注册在网格底板之上、TextEdit 之下：
+                // 点击编辑框内任意白底留白区都由编辑框自身吸收，绝不穿透到底层单元格，同时不阻断外边框拖动提交普通编辑。
+                let bg_resp = ui.interact(rect.shrink(2.0), gid.with("bg"), Sense::click_and_drag());
                 let text_rect = Rect::from_min_max(
                     egui::pos2(rect.left() + 5.5, rect.top() + 2.0),
                     egui::pos2(rect.right() - 4.0, rect.bottom() - 2.0),
@@ -302,12 +401,48 @@ impl SheetApp {
                         .layouter(&mut layouter)
                         .show(&mut child)
                 };
+                rendered_editor_rect = rect.union(out.response.rect.expand2(Vec2::new(4.0, 2.0)));
                 ed.selection_format_ui(ctx, &out.response);
+                let bg_pressed = bg_resp.is_pointer_button_down_on()
+                    && ctx.input(|i| i.pointer.primary_pressed());
+                let bg_interacted = bg_pressed || bg_resp.clicked();
+                let text_interacted = out.response.clicked()
+                    || out.response.drag_started()
+                    || (out.response.is_pointer_button_down_on()
+                        && ctx.input(|i| i.pointer.primary_pressed()));
+                if bg_resp.hovered() && ctx.output(|o| o.cursor_icon) == egui::CursorIcon::Default {
+                    ctx.set_cursor_icon(egui::CursorIcon::Text);
+                }
                 if ed.focus_requested || picked {
                     ensure_editor_focus_locked(ctx, gid);
                     // 若在首次获焦后立刻按 Tab 补全（egui 首帧尚未锁定 focus_lock_filter），
                     // 保留 focus_requested=true 让下一帧在 TextEdit 前夺回可能被 give_to_next 顺带带走的焦点。
                     ed.focus_requested = picked && tab_pressed_before_help;
+                }
+                if bg_interacted {
+                    clear_pick_interaction = true;
+                    ed.mode = EditMode::Edit;
+                    if let Some(p) = ctx.input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .or_else(|| i.pointer.interact_pos())
+                    }) {
+                        let idx = out
+                            .galley
+                            .cursor_from_pos(p - out.galley_pos)
+                            .ccursor
+                            .index
+                            .min(ed.buf.chars().count());
+                        sync_text_edit_cursor(ctx, gid, (idx, idx));
+                        ed.caret = idx;
+                        ed.text_selection = None;
+                        ed.caret_override = None;
+                        ed.selection_override = None;
+                    }
+                    ensure_editor_focus_locked(ctx, gid);
+                } else if text_interacted {
+                    clear_pick_interaction = true;
+                    ed.mode = EditMode::Edit;
                 }
                 // 锁定单行/多行单元格编辑器的 Tab/方向键/Esc 焦点，防止 egui 在 ↑↓ 选引用或 Tab 补全时把键盘焦点移走！
                 if out.response.has_focus() || ctx.memory(|m| m.has_focus(gid)) {
@@ -319,6 +454,7 @@ impl SheetApp {
                     let target = ed.caret_override.take().unwrap_or(ed.caret).min(ed.buf.chars().count());
                     sync_text_edit_cursor(ctx, gid, (target, target));
                     ed.caret = target;
+                    ed.text_selection = None;
                     clear_pick = true;
                     if debug_flags::formula_log() {
                         eprintln!("[formula] caret set id={:?} caret={} out_id={:?}", gid, target, out.response.id);
@@ -328,12 +464,21 @@ impl SheetApp {
                     let (s, e) = (s.min(len), e.min(len));
                     sync_text_edit_cursor(ctx, gid, (s, e));
                     ed.caret = e;
+                    ed.text_selection = (s < e).then_some((s, e));
                 } else if let Some(pos) = ed.caret_override.take() {
                     let target = pos.min(ed.buf.chars().count());
                     sync_text_edit_cursor(ctx, gid, (target, target));
                     ed.caret = target;
-                } else if let Some(r) = out.cursor_range {
-                    ed.caret = r.primary.ccursor.index;
+                    ed.text_selection = None;
+                } else if !bg_interacted {
+                    if let Some(r) = out.cursor_range {
+                        ed.caret = r.primary.ccursor.index;
+                        let (lo, hi) = (
+                            r.primary.ccursor.index.min(r.secondary.ccursor.index),
+                            r.primary.ccursor.index.max(r.secondary.ccursor.index),
+                        );
+                        ed.text_selection = (lo < hi).then_some((lo, hi));
+                    }
                 }
                 // 仅当公式括号配对高亮随光标实际发生变化时才同帧重排，避免每次打字无条件触发双帧 VSync 重绘风暴
                 if ed.buf.starts_with('=')
@@ -469,13 +614,25 @@ impl SheetApp {
             }
             if clear_pick {
                 self.clear_formula_pick_state();
+            } else if clear_pick_interaction {
+                self.clear_formula_pick_interaction();
             }
             match act {
-                EditAct::Keep => {}
+                EditAct::Keep => {
+                    record_grid_editor_rect(
+                        ctx,
+                        editor_doc_uid,
+                        ac_sheet_idx,
+                        editor_cell,
+                        editor_scroll,
+                        rendered_editor_rect,
+                    );
+                }
                 EditAct::Commit(adv) => {
                     self.commit_edit(adv);
                     if self.editing.is_none() {
                         clear_formula_help_rect(ctx);
+                        clear_grid_editor_rect(ctx);
                         if ctx.memory(|m| m.has_focus(gid)) {
                             ctx.memory_mut(|m| m.surrender_focus(gid));
                         }
@@ -488,6 +645,7 @@ impl SheetApp {
                     self.commit_edit_fill_selection();
                     if self.editing.is_none() {
                         clear_formula_help_rect(ctx);
+                        clear_grid_editor_rect(ctx);
                         if ctx.memory(|m| m.has_focus(gid)) {
                             ctx.memory_mut(|m| m.surrender_focus(gid));
                         }
@@ -499,6 +657,7 @@ impl SheetApp {
                 EditAct::Cancel => {
                     self.cancel_edit();
                     clear_formula_help_rect(ctx);
+                    clear_grid_editor_rect(ctx);
                     if ctx.memory(|m| m.has_focus(gid)) {
                         ctx.memory_mut(|m| m.surrender_focus(gid));
                     }
@@ -576,6 +735,7 @@ impl SheetApp {
                 ensure_editor_focus_locked(ctx, gid);
             }
         } else {
+            clear_grid_editor_rect(ctx);
             if self.editing.is_none() {
                 clear_formula_help_rect(ctx);
             }
@@ -835,7 +995,19 @@ impl SheetApp {
         let w = (text_w + 16.0).max(sw).min(max_avail_w);
         let lines = buf.split('\n').count().max(1) as f32;
         let h = if multiline {
-            (sh.max(edit_fs * 1.35 + 4.0) * lines).max(38.0)
+            let base_h = (sh.max(edit_fs * 1.35 + 4.0) * lines).max(38.0);
+            if text_w + 16.0 > w {
+                let wrap_w = (w - 9.5).max(16.0);
+                let wrapped_h = ctx.fonts(|f| {
+                    f.layout(buf.to_string(), font.clone(), theme::palette().text, wrap_w)
+                        .size()
+                        .y
+                        + 8.0
+                });
+                base_h.max(wrapped_h)
+            } else {
+                base_h
+            }
         } else {
             sh.max(edit_fs * 1.4 + 4.0)
         };
