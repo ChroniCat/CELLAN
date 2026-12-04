@@ -3602,6 +3602,7 @@ pub struct SidePanelCard {
     framed_card: bool,
     card_shadow: bool,
     flush_border: bool,
+    outer_margin: Option<egui::Margin>,
     inner_margin: egui::Margin,
     fill_override: Option<Color32>,
     lock_height: bool,
@@ -3619,6 +3620,7 @@ pub fn side_panel_card(
         framed_card: true,
         card_shadow: false,
         flush_border: false,
+        outer_margin: None,
         inner_margin: egui::Margin::same(10),
         fill_override: None,
         lock_height: false,
@@ -3626,7 +3628,7 @@ pub fn side_panel_card(
 }
 
 impl SidePanelCard {
-    /// 切换为贴边全高样式（不包裹外层 `page_bg` 留白与圆角卡片，如 AI 面板或紧凑工具栏）。
+    /// 切换为贴边全高样式（不包裹外层 `page_bg` 留白与圆角卡片，如紧凑工具栏）。
     pub fn flush(mut self, inner_margin: egui::Margin) -> Self {
         self.framed_card = false;
         self.inner_margin = inner_margin;
@@ -3636,6 +3638,12 @@ impl SidePanelCard {
     /// 贴边模式下是否绘制 1px 描边。
     pub fn flush_border(mut self, v: bool) -> Self {
         self.flush_border = v;
+        self
+    }
+
+    /// 卡片模式下自定义外层画布留白（默认 `left: 0, right: 8, top: 4, bottom: 4`）。
+    pub fn outer_margin(mut self, margin: egui::Margin) -> Self {
+        self.outer_margin = Some(margin);
         self
     }
 
@@ -3674,15 +3682,16 @@ impl SidePanelCard {
         let bg = self.fill_override.unwrap_or(pal.card_bg);
         let min_inner = (*self.width_range.start() - 40.0).max(120.0);
 
+        let outer_margin = self.outer_margin.unwrap_or(egui::Margin {
+            left: 0,
+            right: 8,
+            top: 4,
+            bottom: 4,
+        });
         let outer_frame = if self.framed_card {
             egui::Frame::NONE
                 .fill(pal.page_bg)
-                .inner_margin(egui::Margin {
-                    left: 0,
-                    right: 8,
-                    top: 4,
-                    bottom: 4,
-                })
+                .inner_margin(outer_margin)
         } else {
             let mut f = egui::Frame::NONE
                 .fill(bg)
@@ -3704,20 +3713,34 @@ impl SidePanelCard {
                 let panel_max_w = ui.available_width();
                 ui.set_max_width(panel_max_w);
                 if self.framed_card {
+                    let hairline = if pal.theme == crate::theme::AppTheme::HighContrast {
+                        1.0
+                    } else {
+                        (1.0 / ctx.pixels_per_point()).min(1.0)
+                    };
+                    let outer_r = ui.max_rect();
+                    let top_y = outer_r.top() - outer_margin.top as f32 + hairline * 0.5;
+                    let full_x = (outer_r.left() - outer_margin.left as f32)
+                        ..=(outer_r.right() + outer_margin.right as f32);
+                    ui.painter().hline(
+                        full_x,
+                        top_y,
+                        Stroke::new(hairline, pal.chrome_separator()),
+                    );
                     let mut card = egui::Frame::NONE
                         .fill(bg)
                         .stroke(Stroke::new(1.0, pal.card_border))
                         .corner_radius(CARD_R)
                         .inner_margin(self.inner_margin);
-                    if self.card_shadow {
+                    if self.card_shadow && pal.theme != crate::theme::AppTheme::HighContrast {
                         card = card.shadow(egui::epaint::Shadow {
                             offset: [0, 2],
-                            blur: 8,
+                            blur: 10,
                             spread: 0,
                             color: pal.shadow_color(),
                         });
                     }
-                    card.show(ui, |ui| {
+                    let card_resp = card.show(ui, |ui| {
                         // Frame::begin 已扣除 inner_margin + stroke，通过隔离 child Ui + clip_rect
                         // 彻底阻断内部任何宽控件（如 ui.horizontal 长标签）把 SidePanel min_rect 反推撑宽。
                         let avail = ui.available_rect_before_wrap();
@@ -3743,8 +3766,16 @@ impl SidePanelCard {
                             child.set_max_height(locked_h);
                         }
                         add(&mut child, inner_w)
-                    })
-                    .inner
+                    });
+                    if self.inner_margin == egui::Margin::ZERO {
+                        ui.painter().rect_stroke(
+                            card_resp.response.rect,
+                            CARD_R,
+                            Stroke::new(1.0, pal.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    card_resp.inner
                 } else {
                     let avail = ui.available_rect_before_wrap();
                     let inner_w = avail.width().max(min_inner);
