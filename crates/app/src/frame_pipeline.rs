@@ -1,0 +1,4632 @@
+//! Frame-stage orchestration pipeline (`update_phase1..6`) and pure frame scheduling helpers.
+//!
+//! Extracted from `main.rs` under M2-4c to isolate per-frame orchestration, top chrome / formula bar /
+//! status bar / central grid layout, idle repaint scheduling, and headless probe hooks behind a narrow
+//! `FramePipelineHost` trait with zero `SheetApp` coupling.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
+use sheetcore::sync::Cursor;
+use sheetcore::{Cell, Value, cell_name};
+
+use crate::ai_agent::AiState;
+use crate::app_state::{
+    AppRuntimeState, AppWorkspaceState, ChromeState, ClipboardState, DialogsState,
+    EditorSessionState, FindJobsState, GridInteractionState, ProbeState, RenderCacheState,
+};
+use crate::clipboard::current_os_clipboard_seq;
+use crate::comments_panel::CommentsPanelState;
+use crate::ctx_menu_ops::{CtxKind, CtxMenuState};
+use crate::doc_session::{DocState, TabSlot};
+use crate::document_tasks::DocumentTasks;
+use crate::find_replace::FindState;
+use crate::formula_edit::references::{insert_reference, range_label, ref_spans, replace_char_span};
+use crate::formula_edit::{
+    FormulaHelp, FormulaHelpKeyOutcome, SmartEditOutcome, analyze_formula_parens,
+    clear_formula_help_rect, draw_formula_help, formula_expects_ref_at_caret,
+    formula_help_at_with_recent, formula_help_keys_ext, formula_layout_job_with_caret,
+    intercept_formula_smart_edit, pointer_over_formula_help, sync_text_edit_cursor,
+};
+use crate::net::Net;
+use crate::pivot_ui::PivotUiState;
+use crate::selection_stats::{stats_hidden_rows, stats_mask_menu};
+use crate::ui_icons::Icon;
+use crate::{
+    A11yStep, CenterChromeKey, EditMode, EditSpot, EditState, FORMULA_EDIT_LOCK_FILTER,
+    RECALC_PROBE, RecalcProbe, SAVE_PROBE, SCROLL_PROBE, ScrollProbe, debug_flags,
+    ensure_editor_focus_locked, format_open_overlay, grid_render_cache, install_fonts,
+    is_headless_probe_env, open_display_name, open_load_stage_label, parse_key_spec, probe_stats,
+    rich_edit, save_color_image, since_start, system_fonts, theme, ui_icons, ui_kit, win_chrome,
+    zoom_bar, zoom_step_button,
+};
+
+// ============================================================================
+// 1. Public Frame Types & Pure Frame Decisions
+// ============================================================================
+
+/// 编辑栏在格内编辑模式下的延迟只读预览图层参数（跨 Phase 3 → Phase 5 传递，零新增顶层字段）。
+pub(crate) type FxGridPreview = (Rect, egui::LayerId, Color32, egui::Id, FontId);
+
+/// Phase 5 中央网格渲染前后，顶部功能区/编辑栏/浮窗同步策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChromeSyncAction {
+    /// 关键 UI 状态发生变化，立即请求 discard 同步重排并重置连击计数。
+    ImmediateDiscard(&'static str),
+    /// 常规导航引起的状态变化，在连续 2 帧内 discard 同帧同步。
+    BoundedDiscard(&'static str),
+    /// 连续 3+ 帧长按方向键导航，回退到单帧末 repaint 避免每帧双 pass。
+    DeferredRepaint,
+    /// 状态未变化。
+    None,
+}
+
+/// 判定中央网格渲染后是否需要同帧 discard 或下一帧 repaint。
+pub(crate) fn decide_chrome_sync(
+    pre: &CenterChromeKey,
+    post: &CenterChromeKey,
+    pre_editing_some: bool,
+    post_editing_some: bool,
+    nav_streak: u8,
+) -> ChromeSyncAction {
+    if post == pre {
+        return ChromeSyncAction::None;
+    }
+    let immediate_sync = pre_editing_some != post_editing_some
+        || pre.edit_spot != post.edit_spot
+        || pre.edit_mode != post.edit_mode
+        || pre.overlay_fp != post.overlay_fp
+        || pre.backstage != post.backstage
+        || pre.show_start != post.show_start
+        || pre.ribbon_collapsed != post.ribbon_collapsed
+        || pre.ribbon_tab != post.ribbon_tab;
+    if immediate_sync {
+        ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+    } else if nav_streak < 2 {
+        ChromeSyncAction::BoundedDiscard("chrome_sync_after_center")
+    } else {
+        ChromeSyncAction::DeferredRepaint
+    }
+}
+
+/// 计算 Phase 6 空闲休眠重绘周期（无后台任务、无蚂蚁线动画且未连入协作房间时返回 `None` 实现 0Hz 休眠）。
+pub(crate) fn compute_idle_repaint_interval(
+    busy_ui: bool,
+    ants_animating: bool,
+    has_net: bool,
+) -> Option<Duration> {
+    if busy_ui {
+        Some(Duration::from_millis(120))
+    } else if ants_animating {
+        Some(Duration::from_millis(166))
+    } else if has_net {
+        Some(Duration::from_millis(1500))
+    } else {
+        None
+    }
+}
+
+/// 判断本帧是否处于纯净网格 / 格内编辑 / 编辑栏打字热路径（可安全清空已消费的 Key/Text/Ime 事件）。
+pub(crate) fn is_clean_grid_typing_surface(
+    has_any_non_grid_overlay: bool,
+    ctx: &egui::Context,
+) -> bool {
+    !has_any_non_grid_overlay
+        && !ui_kit::any_overlay_or_side_panel_open(ctx)
+        && !ctx.memory(|m| m.any_popup_open())
+}
+
+/// 计算单帧模态对话框门禁布尔初值（不含随后 `ui_kit::is_dialog_blocking(ctx)` 汇总项）。
+pub(crate) fn compute_base_dialog_modal(
+    dialogs: &DialogsState,
+    editor: &EditorSessionState,
+    workspace: &AppWorkspaceState,
+    doc: &DocState,
+    pivot_ui: &PivotUiState,
+) -> bool {
+    dialogs.note.note_edit.is_some()
+        || editor.dv_alert.is_some()
+        || dialogs.data.sort_warn_dlg.is_some()
+        || dialogs.format.fmt_dlg
+        || dialogs.collab_chart_app.profile_open
+        || dialogs.collab_chart_app.about_open
+        || dialogs.collab_chart_app.help_open
+        || workspace.tab_close_confirm.is_some()
+        || doc.load.show_load_diag
+        || dialogs.formula.xlink_dlg
+        || dialogs.formula.link_dlg.is_some()
+        || dialogs.cell_sheet.shift_cells_dlg.is_some()
+        || dialogs.formula.eval_formula_dlg.is_some()
+        || doc.analysis.cross_trace_popup.is_some()
+        || dialogs.collab_chart_app.options_dlg_open
+        || dialogs.data.csv_export_dlg.is_some()
+        || dialogs.collab_chart_app.pic_crop_dlg.is_some()
+        || (dialogs.formula.fn_wizard.is_some() && editor.wiz_pick.is_none())
+        || dialogs.cell_sheet.goto_dlg.is_some()
+        || dialogs.data.ff_dlg.is_some()
+        || pivot_ui.field_settings.is_some()
+        || pivot_ui.options_pivot_id.is_some()
+        || pivot_ui.group_dialog.is_some()
+        || pivot_ui.more_sort.is_some()
+        || pivot_ui.calc_field_dialog.is_some()
+        || pivot_ui.calc_item_dialog.is_some()
+        || pivot_ui.solve_order_dialog.is_some()
+        || pivot_ui.slicer_settings_dialog.is_some()
+        || pivot_ui.report_connections_dialog.is_some()
+        || pivot_ui.slicer_picker_pivot_id.is_some()
+        || pivot_ui
+            .create_wizard
+            .as_ref()
+            .is_some_and(|w| w.pick_target.is_none())
+        || pivot_ui
+            .change_source
+            .as_ref()
+            .is_some_and(|d| !d.picking)
+}
+
+/// 窗口几何持久化计算：最大化时保留上次非最大化坐标，正常窗口且尺寸合法时记录新几何。
+pub(crate) fn next_saved_window_geom(
+    maximized: bool,
+    ox: i32,
+    oy: i32,
+    iw: i32,
+    ih: i32,
+    last_saved: Option<(i32, i32, i32, i32, bool)>,
+    prefs_geom: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
+) -> (i32, i32, i32, i32, bool) {
+    if maximized {
+        let prev = last_saved.unwrap_or((
+            prefs_geom.0.map(|v| v.round() as i32).unwrap_or(ox),
+            prefs_geom.1.map(|v| v.round() as i32).unwrap_or(oy),
+            prefs_geom.2.map(|v| v.round() as i32).unwrap_or(iw).max(760),
+            prefs_geom.3.map(|v| v.round() as i32).unwrap_or(ih).max(420),
+            false,
+        ));
+        (prev.0, prev.1, prev.2, prev.3, true)
+    } else if iw >= 760 && ih >= 420 {
+        (ox, oy, iw, ih, false)
+    } else {
+        last_saved.unwrap_or((0, 0, 1440, 900, false))
+    }
+}
+
+// ============================================================================
+// 2. Narrow State Views & FramePipelineHost Trait
+// ============================================================================
+
+/// 帧流水线短生命周期只读状态视图（零 `SheetApp` 依赖）。
+pub(crate) struct FramePipelineRef<'a> {
+    pub(crate) wb: &'a sheetcore::Workbook,
+    pub(crate) sheet_idx: usize,
+    pub(crate) sel: (u32, u32),
+    pub(crate) sel_end: (u32, u32),
+    pub(crate) doc_gen: u64,
+    pub(crate) doc_uid: u64,
+    pub(crate) tasks: &'a DocumentTasks,
+    pub(crate) net: &'a Option<Net>,
+    pub(crate) doc: &'a DocState,
+    pub(crate) status: &'a str,
+    pub(crate) editing: &'a Option<EditState>,
+    pub(crate) ai: &'a AiState,
+    pub(crate) comments_panel: &'a CommentsPanelState,
+    pub(crate) workspace: &'a AppWorkspaceState,
+    pub(crate) app: &'a AppRuntimeState,
+    pub(crate) editor: &'a EditorSessionState,
+    pub(crate) find_jobs: &'a FindJobsState,
+    pub(crate) interaction: &'a GridInteractionState,
+    pub(crate) chrome: &'a ChromeState,
+    pub(crate) caches: &'a RenderCacheState,
+    pub(crate) probes: &'a ProbeState,
+}
+
+/// 帧流水线短生命周期可变状态视图（保留 `wb` / `undo` 原字段名以服从 M1 棘轮检测）。
+pub(crate) struct FramePipelineCtx<'a> {
+    pub(crate) wb: &'a mut sheetcore::Workbook,
+    pub(crate) undo: &'a mut sheetcore::undo::UndoStack,
+    pub(crate) sheet_idx: &'a mut usize,
+    pub(crate) sel: &'a mut (u32, u32),
+    pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) doc_gen: &'a mut u64,
+    pub(crate) tasks: &'a mut DocumentTasks,
+    pub(crate) net: &'a Option<Net>,
+    pub(crate) doc: &'a mut DocState,
+    pub(crate) status: &'a mut String,
+    pub(crate) editing: &'a mut Option<EditState>,
+    pub(crate) find: &'a mut FindState,
+    pub(crate) ai: &'a mut AiState,
+    pub(crate) pivot_ui: &'a mut PivotUiState,
+    pub(crate) workspace: &'a mut AppWorkspaceState,
+    pub(crate) app: &'a mut AppRuntimeState,
+    pub(crate) editor: &'a mut EditorSessionState,
+    pub(crate) clipboard: &'a mut ClipboardState,
+    pub(crate) interaction: &'a mut GridInteractionState,
+    pub(crate) chrome: &'a mut ChromeState,
+    pub(crate) dialogs: &'a mut DialogsState,
+    pub(crate) caches: &'a mut RenderCacheState,
+    pub(crate) probes: &'a mut ProbeState,
+}
+
+/// 帧流水线窄接口宿主门面（薄适配层位于 `main.rs`，本模块零 `SheetApp` 引用）。
+pub(crate) trait FramePipelineHost {
+    fn ctx(&self) -> FramePipelineRef<'_>;
+    fn ctx_mut(&mut self) -> FramePipelineCtx<'_>;
+
+    // Phase 1 hooks
+    fn open_dropped_workbooks(&mut self, ctx: &egui::Context);
+    fn begin_edit(&mut self, initial: Option<String>);
+    fn switch_sheet_for_ref(&mut self, idx: usize);
+    fn insert_pick_reference(&mut self, r: u32, c: u32) -> String;
+    fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool;
+    fn ribbon_action(&mut self, cmd: &str, ctx: &egui::Context);
+    fn open_pivot_grid_filter(
+        &mut self,
+        pivot_id: u64,
+        target: sheetcore::pivot_engine::PivotFilterTarget,
+        pos: egui::Pos2,
+    );
+    fn view_axes(
+        &self,
+    ) -> (
+        std::sync::Arc<sheetcore::layout::Axis>,
+        std::sync::Arc<sheetcore::layout::Axis>,
+    );
+    fn run_tb_drag_step(
+        &mut self,
+        start: egui::Pos2,
+        end: egui::Pos2,
+        rects: &[(usize, (f32, f32, f32, f32))],
+        tbs: &[sheetcore::textbox::TextBox],
+    ) -> bool;
+    fn autofit_col(&mut self, ctx: &egui::Context, col: u32);
+    fn autofit_row(&mut self, ctx: &egui::Context, row: u32);
+    fn run_phase1_async_polls(&mut self, ctx: &egui::Context);
+
+    // Phase 2 grouped stage hooks
+    fn run_phase2_pre_probe_dialogs(&mut self, ctx: &egui::Context);
+    fn run_phase2_sc_probes(&mut self, ctx: &egui::Context);
+    fn run_phase2_chart_and_find_scan(&mut self, ctx: &egui::Context);
+    fn run_phase2_find_and_data_dialogs(&mut self, ctx: &egui::Context);
+    fn run_phase2_post_preview_dialogs_and_pivot_polls(&mut self, ctx: &egui::Context);
+    fn has_active_or_external_pivot_at_sel(&self) -> bool;
+    fn run_phase2_pivot_dialogs(&mut self, ctx: &egui::Context, show_slicers: bool);
+    fn run_phase2_tool_and_overlay_dialogs(&mut self, ctx: &egui::Context);
+
+    // Phase 3 hooks
+    fn set_zoom(&mut self, zoom: f32);
+    fn window_resize_edges(&mut self, ctx: &egui::Context);
+    fn draw_wps_title_bar(&mut self, ctx: &egui::Context);
+    fn draw_file_menu(&mut self, ctx: &egui::Context);
+    fn draw_ribbon_tab_file(&mut self, ui: &mut egui::Ui);
+    fn draw_ribbon_tabs(&mut self, ui: &mut egui::Ui);
+    fn draw_ribbon_body(&mut self, ui: &mut egui::Ui);
+    fn is_delegated_collab_client(&self) -> bool;
+    fn command_enabled(&self, action: &str) -> bool;
+    fn command_exec(&mut self, action: &str, ctx: &egui::Context);
+    fn toggle_comments_panel(&mut self);
+    fn toggle_ai_assistant(&mut self, force_open: Option<bool>);
+    fn open_firewall_port(&mut self);
+    fn matching_defined_name_for_sel(&self) -> Option<String>;
+    fn sel_rect(&self) -> (u32, u32, u32, u32);
+    fn goto_name(&mut self);
+    fn is_on_edit_origin(&self) -> bool;
+    fn lock_holder(&self, row: u32, col: u32) -> Option<String>;
+    fn format_cell_edit_text(&self, r: u32, c: u32) -> String;
+    fn focus_edit(&mut self, spot: EditSpot);
+    fn clear_formula_pick_interaction(&mut self);
+    fn clear_formula_pick_state(&mut self);
+    fn ensure_recent_fns(&mut self);
+    fn recent_fns_slice(&self) -> &[String];
+    fn apply_formula_help_pick_and_sync(
+        &mut self,
+        ctx: &egui::Context,
+        edit_id: egui::Id,
+        help: &FormulaHelp,
+        idx: usize,
+        before_text_edit: bool,
+    );
+    fn step_formula_point_ref(&mut self, dr: i32, dc: i32, shift: bool, ctrl: bool);
+    fn select_formula_help_arg(&mut self, ctx: &egui::Context, edit_id: egui::Id, arg_idx: usize);
+    fn commit_edit_fill_selection(&mut self);
+    fn cancel_edit(&mut self);
+    fn open_fn_wizard(&mut self);
+    fn draw_notice_banner(&mut self, ctx: &egui::Context);
+
+    // Phase 4 hooks
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
+    fn selection_stats_label(
+        &mut self,
+        ctx: &egui::Context,
+        rects: &[(u32, u32, u32, u32)],
+        area: u64,
+        mask: u8,
+    ) -> String;
+    fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context);
+    fn toggle_spotlight(&mut self);
+    fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui);
+    fn is_biff8_compat_inplace_open(&self, diag: &sheetcore::xlsx::LoadDiag) -> bool;
+    fn conflict_drafts_button_label(&self) -> String;
+    fn copy_cancelled_offline_drafts_to_clipboard(&mut self);
+    fn clear_cancelled_offline_drafts(&mut self);
+    fn recalc_all_async(&mut self);
+    fn ensure_visible(&mut self);
+    fn show_queued_paste(&mut self, ui: &mut egui::Ui);
+    fn draw_wps_bottom_bar(&mut self, ctx: &egui::Context);
+    fn poll_ai(&mut self, ctx: &egui::Context);
+    fn open_any(&mut self, path: PathBuf);
+    fn recovery_dialog(&mut self, ctx: &egui::Context);
+    fn draw_ai_panel(&mut self, ctx: &egui::Context);
+    fn draw_comments_panel(&mut self, ctx: &egui::Context);
+    fn draw_pivot_sidebar(&mut self, ctx: &egui::Context);
+    fn draw_chart_studio_sidebar(&mut self, ctx: &egui::Context);
+
+    // Phase 5 hooks
+    fn has_any_non_grid_overlay(&self) -> bool;
+    fn center_chrome_key(&self) -> CenterChromeKey;
+    fn handle_command_keys(&mut self, ctx: &egui::Context) -> bool;
+    fn home_page(&mut self, ui: &mut egui::Ui);
+    fn handle_keys(&mut self, ctx: &egui::Context);
+    fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context);
+    fn backstage_ui(&mut self, ctx: &egui::Context);
+
+    // Phase 6 hooks
+    fn commit_edit_before_close(&mut self, ctx: &egui::Context);
+    fn advance_save_and_exit(&mut self, ctx: &egui::Context);
+    fn recalc_async(&mut self, sheet: Option<usize>);
+    fn save(&mut self, force_dialog: bool);
+}
+
+// ============================================================================
+// 3. Top-Level 6-Phase Frame Entrypoint
+// ============================================================================
+
+/// 单帧主入口：维护单元格光标守卫并按既定顺序严格执行 6 个帧阶段。
+pub(crate) fn run_frame(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    cpu_usage: Option<f32>,
+) {
+    struct CellCursorFrameGuard<'a>(&'a egui::Context);
+    impl Drop for CellCursorFrameGuard<'_> {
+        fn drop(&mut self) {
+            let want_cell = self.0.output(|o| o.cursor_icon) == egui::CursorIcon::Cell;
+            let native_ppp = self
+                .0
+                .native_pixels_per_point()
+                .unwrap_or_else(|| self.0.pixels_per_point());
+            win_chrome::sync_cell_cursor(want_cell, native_ppp);
+        }
+    }
+    let _cell_cursor_guard = CellCursorFrameGuard(ctx);
+
+    // 阶段 1：帧首主题/窗口几何、撤销压缩与后台异步任务轮询
+    let frame_start = update_phase1_frame_init_and_async_polls(host, ctx);
+    // 阶段 2：浮动对话框、工具窗与模态阻塞状态登记
+    update_phase2_floating_dialogs_and_popups(host, ctx);
+    // 阶段 3：缩放手势、标题栏、功能区与编辑栏
+    let fx_grid_preview = update_phase3_top_chrome_and_formula_bar(host, ctx);
+    // 阶段 4：状态栏、工作表底栏、协作光标广播与左右侧边栏
+    update_phase4_status_bar_and_sidebars(host, ctx);
+    // 阶段 5：中央网格/开始页、快捷键分发、编辑栏零滞后预览、Chrome 同步与后台视图
+    let clean_typing_surface_before =
+        update_phase5_central_grid_and_chrome_sync(host, ctx, fx_grid_preview);
+    // 阶段 6：加载遮罩、收尾探针、空闲休眠重绘调度与纯净打字事件清理
+    update_phase6_overlays_probes_and_repaint_schedule(
+        host,
+        ctx,
+        cpu_usage,
+        frame_start,
+        clean_typing_surface_before,
+    );
+}
+
+// ============================================================================
+// 4. Phase 1 & Phase 2
+// ============================================================================
+
+/// 帧阶段 1：首帧主题/窗口几何防抖、撤销压缩、异步任务/网络/重算轮询与模态门禁初值。
+pub(crate) fn update_phase1_frame_init_and_async_polls(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+) -> Instant {
+    {
+        let st = host.ctx_mut();
+        st.app.recent_metadata.poll(st.app.recent_cache.as_mut());
+        // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比）；首次启动仅初始化视觉样式，不递增 doc_gen
+        if st.app.theme_applied != Some(st.app.prefs.theme) {
+            let switched = st.app.theme_applied.is_some();
+            let app_theme = theme::AppTheme::from_u8(st.app.prefs.theme);
+            theme::apply_app_theme(ctx, app_theme);
+            #[cfg(windows)]
+            win_chrome::apply_frame_theme(
+                app_theme.is_dark(),
+                theme::palette_for(app_theme).card_border,
+            );
+            st.app.theme_applied = Some(st.app.prefs.theme);
+            if switched {
+                st.caches.cf_inputs.grid.cells.clear();
+                *st.doc_gen = st.doc_gen.wrapping_add(1);
+            }
+        }
+        // 持久化主窗口大小、位置与最大化状态（跳过测试/无头探测/最小化；400ms 防抖避免拖窗时每帧写盘）
+        if !cfg!(test) && !is_headless_probe_env() {
+            win_chrome::sync_window_surface_if_desynced(ctx);
+            let (minimized, maximized, outer, inner) = ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.minimized.unwrap_or(false),
+                    vp.maximized.unwrap_or(false),
+                    vp.outer_rect,
+                    vp.inner_rect,
+                )
+            });
+            let os_scale =
+                ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0).max(0.5);
+            if !minimized {
+                if let (Some(o), Some(inn)) = (outer, inner) {
+                    let ox = (o.min.x * os_scale).round() as i32;
+                    let oy = (o.min.y * os_scale).round() as i32;
+                    let iw = (inn.width() * os_scale).round() as i32;
+                    let ih = (inn.height() * os_scale).round() as i32;
+                    let geom = next_saved_window_geom(
+                        maximized,
+                        ox,
+                        oy,
+                        iw,
+                        ih,
+                        st.app.last_saved_win_geom,
+                        (
+                            st.app.prefs.win_x,
+                            st.app.prefs.win_y,
+                            st.app.prefs.win_w,
+                            st.app.prefs.win_h,
+                        ),
+                    );
+                    if st.app.last_saved_win_geom != Some(geom) && geom.2 >= 760 && geom.3 >= 420 {
+                        st.app.last_saved_win_geom = Some(geom);
+                        st.app.prefs.win_x = Some(geom.0 as f32);
+                        st.app.prefs.win_y = Some(geom.1 as f32);
+                        st.app.prefs.win_w = Some(geom.2 as f32);
+                        st.app.prefs.win_h = Some(geom.3 as f32);
+                        st.app.prefs.win_maximized = geom.4;
+                        st.app.win_geom_dirty_at = Some(Instant::now());
+                    }
+                }
+            }
+            if let Some(dirty_at) = st.app.win_geom_dirty_at {
+                let debounce = Duration::from_millis(400);
+                if dirty_at.elapsed() >= debounce {
+                    st.app.win_geom_dirty_at = None;
+                    st.app.prefs.save();
+                } else {
+                    ctx.request_repaint_after(debounce.saturating_sub(dirty_at.elapsed()));
+                }
+            }
+        }
+        let mut compacting = st.undo.poll_compaction();
+        for tab in &mut st.workspace.tabs {
+            if let TabSlot::Parked(doc) = tab {
+                compacting |= doc.core.undo.poll_compaction();
+            }
+        }
+        if compacting {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+    host.open_dropped_workbooks(ctx);
+    let frame_start = Instant::now();
+    {
+        let st = host.ctx_mut();
+        let editing_now = st.editing.is_some();
+        let has_typing_input = ctx.input(|i| {
+            i.events.iter().any(|ev| match ev {
+                egui::Event::Text(t) => !t.is_empty(),
+                egui::Event::Ime(egui::ImeEvent::Preedit(t) | egui::ImeEvent::Commit(t)) => {
+                    !t.is_empty()
+                }
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => editing_now || matches!(key, Key::F2 | Key::Backspace),
+                _ => false,
+            })
+        });
+        if has_typing_input {
+            st.app.last_typing_input = Some(frame_start);
+        }
+        if let Some(hook) = &st.clipboard.grid_paste {
+            hook.begin_frame();
+        }
+        // UI-25.1 无界面验收：SC_FRAME_TIMES=<path> 逐帧记「距上一帧的毫秒数」，
+        // 用来量百万格密集选区时状态栏分帧统计有没有把一帧卡死。
+        if debug_flags::has_any_sc() {
+            if let Some(path) = debug_flags::var("SC_FRAME_TIMES") {
+                use std::sync::{Mutex, OnceLock};
+                static LAST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+                let cell = LAST.get_or_init(|| Mutex::new(None));
+                let mut g = cell.lock().unwrap();
+                let now = Instant::now();
+                if let Some(prev) = *g {
+                    let ms = now.duration_since(prev).as_secs_f64() * 1000.0;
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                    {
+                        let _ = writeln!(f, "{:.3}", ms);
+                    }
+                }
+                *g = Some(now);
+                // 没有输入时 egui 会休眠，帧间隔会把休眠算进去；压测必须连续重绘
+                ctx.request_repaint();
+            }
+            // UI-24.3 无界面验收：SC_SEL_STEP=毫秒:r,c;r,c;… 定时移动选区
+            if st.probes.a11y_step.is_none() {
+                if let Some(v) = debug_flags::var("SC_SEL_STEP") {
+                    if let Some((ms, rest)) = v.split_once(':') {
+                        if let Ok(ms) = ms.trim().parse::<u64>() {
+                            let path: Vec<(u32, u32)> = rest
+                                .split(';')
+                                .filter_map(|p| p.split_once(','))
+                                .filter_map(|(a, b)| {
+                                    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+                                })
+                                .collect();
+                            if !path.is_empty() {
+                                st.probes.a11y_step = Some(A11yStep {
+                                    t0: Instant::now(),
+                                    idx: 0,
+                                    path,
+                                    ms,
+                                });
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(step) = st.probes.a11y_step.as_mut() {
+            let want = (step.t0.elapsed().as_millis() as u64 / step.ms.max(1)) as usize;
+            if want >= step.path.len() {
+                st.probes.a11y_step = None;
+            } else if want > step.idx {
+                let (r, c) = step.path[want];
+                *st.sel = (r, c);
+                *st.sel_end = (r, c);
+                st.interaction.nav_rect = None;
+                step.idx = want;
+                ctx.request_repaint();
+            }
+        }
+
+        if debug_flags::has_any_sc() {
+            // QA-05.3：SC_PTR="x,y[,down]" 注入合成指针事件（测 hover / pressed 状态配色）
+            if let Some(v) = debug_flags::var("SC_PTR") {
+                let parts: Vec<&str> = v.split(',').collect();
+                if parts.len() >= 2 {
+                    if let (Ok(x), Ok(y)) = (
+                        parts[0].trim().parse::<f32>(),
+                        parts[1].trim().parse::<f32>(),
+                    ) {
+                        let down = parts.get(2).map(|d| d.trim() == "1").unwrap_or(false);
+                        ctx.input_mut(|i| {
+                            i.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+                            if down {
+                                i.events.push(egui::Event::PointerButton {
+                                    pos: egui::pos2(x, y),
+                                    button: egui::PointerButton::Primary,
+                                    pressed: true,
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                            }
+                        });
+                        ctx.request_repaint();
+                        if debug_flags::is_set("SC_PTR_LOG") {
+                            let hp = ctx.input(|i| i.pointer.hover_pos());
+                            let down = ctx.input(|i| i.pointer.primary_down());
+                            eprintln!("[ptr] hover={hp:?} down={down}");
+                        }
+                    }
+                }
+            }
+            // QA-05.2：SC_PPP 强制指定缩放因子（DPI 验收用；不设就走系统值）
+            if let Some(v) = debug_flags::var("SC_PPP") {
+                if let Ok(ppp) = v.parse::<f32>() {
+                    if (ctx.pixels_per_point() - ppp).abs() > 0.001 {
+                        ctx.set_pixels_per_point(ppp);
+                    }
+                }
+            }
+        }
+        system_fonts::begin_frame(ctx);
+        if std::mem::take(&mut st.clipboard.clip_seq_pending_sync) {
+            st.clipboard.clip_seq = current_os_clipboard_seq();
+        }
+        if ctx.cumulative_pass_nr() == 1 && debug_flags::is_set("SC_LOAD_PROF") {
+            eprintln!("[boot] first_frame {:.3}s", since_start());
+        }
+        // 后台重算显示进度，并支持 Esc 取消。
+        {
+            use std::sync::atomic::Ordering;
+            if let (Some(cancel), Some(done), Some(total)) = (
+                st.tasks.recalc_cancel.clone(),
+                st.tasks.recalc_done.clone(),
+                st.tasks.recalc_total.clone(),
+            ) {
+                let cancelled = cancel.load(Ordering::Relaxed);
+                if !cancelled && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                    cancel.store(true, Ordering::Relaxed);
+                    *st.status = "正在取消重算…".into();
+                } else if !cancelled {
+                    let d = done.load(Ordering::Relaxed);
+                    let t = total.load(Ordering::Relaxed);
+                    if t > 0 {
+                        *st.status = format!("正在重算 {d}/{t}（Esc 取消）");
+                    }
+                }
+                // QA-07.3 探针：按 SC_CANCEL_AFTER_MS 模拟 Esc（走同一个 cancel 分支）
+                if let Some(ms) = debug_flags::var("SC_CANCEL_AFTER_MS") {
+                    if let Ok(ms) = ms.parse::<u64>() {
+                        let g = RECALC_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rp) = g.as_ref() {
+                            if rp.start.elapsed().as_millis() as u64 >= ms
+                                && !cancel.load(Ordering::Relaxed)
+                            {
+                                eprintln!("[recalc] 探针在 {ms}ms 触发取消");
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if debug_flags::has_any_sc() {
+            // QA-07.2：滚动帧时延探针（SC_SCROLL_PROBE=1）
+            if debug_flags::is_set("SC_SCROLL_PROBE") {
+                let mut g = SCROLL_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+                let p = g.get_or_insert_with(|| ScrollProbe {
+                    active: false,
+                    pending: None,
+                    build: None,
+                    times: Vec::new(),
+                    builds: Vec::new(),
+                    frames: 0,
+                });
+                if let Some(t0) = p.pending.take() {
+                    p.times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                if !p.active && st.tasks.open_rx.is_none() && !st.wb.sheets.is_empty() {
+                    p.active = true;
+                    p.frames = 0;
+                }
+                if p.active {
+                    if p.frames < 120 {
+                        // 每帧下移 60px，模拟滚轮一次一格；并请求连续重绘，
+                        // 否则 eframe 会等事件，量出来的只是空闲等待
+                        st.doc.view.scroll.y += 60.0;
+                        p.pending = Some(Instant::now());
+                        p.build = Some(Instant::now());
+                        p.frames += 1;
+                        ctx.request_repaint();
+                    } else {
+                        let (n, p50, p95, mx) = probe_stats(&mut p.times);
+                        let (bn, b50, b95, bmx) = probe_stats(&mut p.builds);
+                        eprintln!(
+                            "[scroll] 帧间隔 n={n} p50={p50:.2}ms p95={p95:.2}ms max={mx:.2}ms；update() n={bn} p50={b50:.2}ms p95={b95:.2}ms max={bmx:.2}ms"
+                        );
+                        if debug_flags::is_set("SC_SCROLL_EXIT") {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        p.frames += 1; // 只报一次
+                    }
+                }
+            }
+        }
+    }
+    // UI-11.6 无界面探针：SC_UI116=1 时在固定帧走一遍「编辑中切表取引用 → 回车写回原格」
+    if debug_flags::has_any_sc() && debug_flags::is_set("SC_UI116") {
+        let pass = ctx.cumulative_pass_nr();
+        if pass == 4 {
+            {
+                let st = host.ctx_mut();
+                if st.wb.sheets.len() == 1 {
+                    st.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+                }
+                st.wb.sheet_mut(1).set(
+                    2,
+                    1,
+                    Cell {
+                        value: Value::Number(42.0),
+                        formula: None,
+                    },
+                );
+                *st.sheet_idx = 0;
+                *st.sel = (0, 0);
+                *st.sel_end = (0, 0);
+            }
+            host.begin_edit(Some("=1+".into()));
+            let r = host.ctx();
+            eprintln!(
+                "[ui116] pass4 sheet={} editing={} buf={:?}",
+                r.sheet_idx,
+                r.editing.is_some(),
+                r.editing.as_ref().map(|e| e.buf.clone()).unwrap_or_default()
+            );
+        } else if pass == 6 {
+            host.switch_sheet_for_ref(1);
+            let label = host.insert_pick_reference(2, 1);
+            let r = host.ctx();
+            eprintln!(
+                "[ui116] pass6 sheet={} label={} buf={:?}",
+                r.sheet_idx,
+                label,
+                r.editing.as_ref().map(|e| e.buf.clone()).unwrap_or_default()
+            );
+        } else if pass == 12 {
+            let ok = host.commit_edit(None);
+            let r = host.ctx();
+            let formula = r
+                .wb
+                .sheet(0)
+                .get(0, 0)
+                .and_then(|c| c.formula.clone())
+                .unwrap_or_default();
+            let value = r
+                .wb
+                .sheet(0)
+                .get(0, 0)
+                .map(|c| c.value.display())
+                .unwrap_or_default();
+            eprintln!(
+                "[ui116] pass12 ok={ok} sheet={} sel={:?} formula={} value={} status={}",
+                r.sheet_idx, r.sel, formula, value, r.status
+            );
+            eprintln!("[ui116] done");
+        }
+    }
+    // UI-14.1：按 `(doc_uid, styles.len())` 事件驱动立即探测工作簿自定义字体（无变化时仅两次整数比较），
+    // 避免新开工作簿或切换新字体后等待最多 30 帧才触发异步装载。
+    if system_fonts::take_ready() {
+        install_fonts(ctx);
+    }
+    {
+        let scan_key = {
+            let r = host.ctx();
+            (r.doc_uid, r.wb.styles.len())
+        };
+        let need_scan = host.ctx().caches.normal_page_breaks.last_font_scan != Some(scan_key);
+        if need_scan {
+            let st = host.ctx_mut();
+            st.caches.normal_page_breaks.last_font_scan = Some(scan_key);
+            let mut seen = std::collections::HashSet::new();
+            let names: Vec<String> = st
+                .wb
+                .styles
+                .font_names()
+                .filter(|f| seen.insert(system_fonts::norm(f)))
+                .map(|f| f.to_string())
+                .collect();
+            if debug_flags::dump() {
+                if system_fonts::ensure(&names) {
+                    install_fonts(ctx);
+                }
+            } else {
+                system_fonts::request_async(&names, ctx);
+            }
+        }
+    }
+    // 验收探针：SC_KEYSEQ="alt+down,down,enter,ctrl+s" 按帧注入按键事件。
+    // 本机是断开的 RDP 会话（前台窗口 hwnd 0x0），系统级按键投递不进去；
+    // 这个探针让事件走真实窗口循环里的同一个 handle_keys，而不是另写一条路径。
+    {
+        let st = host.ctx_mut();
+        if !st.probes.key_seq.is_empty() {
+            st.probes.key_frames += 1;
+            let seq = st.probes.key_seq.clone();
+            let mut all_done = true;
+            for (i, raw) in seq.iter().enumerate() {
+                // 支持 "120:escape" 指定帧；没写帧号就按 START + STEP*i 顺序发
+                let (at, spec) = match raw.split_once(':') {
+                    Some((n, rest)) if n.trim().parse::<u32>().is_ok() => {
+                        (n.trim().parse::<u32>().unwrap_or(0), rest.trim().to_string())
+                    }
+                    _ => (6 + 6 * i as u32, raw.trim().to_string()),
+                };
+                if st.probes.key_frames == at {
+                    match parse_key_spec(&spec) {
+                        Some((mods, key)) => {
+                            eprintln!("[keyseq] frame {} -> {spec}", st.probes.key_frames);
+                            let ev = egui::Event::Key {
+                                key,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: mods,
+                            };
+                            // 合成事件不带 RawInput.modifiers，这里一并补上，
+                            // 让用全局 modifiers 判断的快捷键（Ctrl+S 等）也走同一条路。
+                            ctx.input_mut(|inp| {
+                                inp.modifiers = mods;
+                                inp.events.push(ev);
+                            });
+                        }
+                        None => eprintln!("[keyseq] 无法解析 {spec}"),
+                    }
+                }
+                if st.probes.key_frames <= at {
+                    all_done = false;
+                }
+            }
+            if all_done {
+                st.probes.key_seq.clear();
+                eprintln!("[keyseq] 结束");
+            }
+        }
+
+        if !st.probes.type_seq.is_empty() {
+            st.probes.type_frames += 1;
+            let mut hits = Vec::new();
+            for (at, text) in &st.probes.type_seq {
+                if *at == st.probes.type_frames {
+                    hits.push(text.clone());
+                }
+            }
+            for text in hits {
+                eprintln!("[types] frame {} -> {text:?}", st.probes.type_frames);
+                ctx.input_mut(|inp| inp.events.push(egui::Event::Text(text)));
+            }
+            let last = st.probes.type_seq.iter().map(|(f, _)| *f).max().unwrap_or(0);
+            if st.probes.type_frames > last {
+                st.probes.type_seq.clear();
+                eprintln!("[types] 结束");
+            }
+        }
+    }
+
+    if !host.ctx().probes.cmd_seq.is_empty() {
+        let (cmd_frame, hits, last) = {
+            let st = host.ctx_mut();
+            st.probes.cmd_frames += 1;
+            let mut hits = Vec::new();
+            for (at, cmd) in &st.probes.cmd_seq {
+                if *at == st.probes.cmd_frames {
+                    hits.push(cmd.clone());
+                }
+            }
+            let last = st.probes.cmd_seq.iter().map(|(f, _)| *f).max().unwrap_or(0);
+            (st.probes.cmd_frames, hits, last)
+        };
+        for cmd in hits {
+            eprintln!("[cmd] frame {} -> {cmd}", cmd_frame);
+            let ctx2 = ctx.clone();
+            host.ribbon_action(&cmd, &ctx2);
+        }
+        if cmd_frame > last {
+            host.ctx_mut().probes.cmd_seq.clear();
+            eprintln!("[cmd] 结束");
+        }
+    }
+    ui_kit::reset_dialog_blocking(ctx);
+    // 模态对话框打开时网格只画不响应；查找/替换、监视窗口与协作面板为非模态悬浮窗，不锁死主网格。
+    {
+        let st = host.ctx_mut();
+        st.chrome.dialog_modal = compute_base_dialog_modal(
+            st.dialogs,
+            st.editor,
+            st.workspace,
+            st.doc,
+            st.pivot_ui,
+        );
+    }
+    if debug_flags::has_any_sc() {
+        // 无界面验收：SC_DRAG_SEL="x1,y1,x2,y2" 注入真实的按下→拖动→松开，验证「按下即落锚点」
+        if let Some(spec) = debug_flags::var("SC_DRAG_SEL") {
+            static STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let v: Vec<f32> = spec
+                .split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect();
+            let r = host.ctx();
+            let ready = r.tasks.open_rx.is_none() && v.len() == 4;
+            if ready {
+                // 只有文件装好之后才开始计数，否则步数在装载期间就耗光了
+                let n = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let p1 = egui::pos2(v[0], v[1]);
+                let p2 = egui::pos2(v[2], v[3]);
+                match n {
+                    2 => ctx.input_mut(|i| {
+                        i.events.push(egui::Event::PointerMoved(p1));
+                        i.events.push(egui::Event::PointerButton {
+                            pos: p1,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        });
+                    }),
+                    3 => ctx.input_mut(|i| i.events.push(egui::Event::PointerMoved(p2))),
+                    4 => eprintln!(
+                        "[drag] 第 4 帧 sel={:?} sel_end={:?}（按下 ({:.0},{:.0}) → 拖到 ({:.0},{:.0})）",
+                        r.sel, r.sel_end, p1.x, p1.y, p2.x, p2.y
+                    ),
+                    6 => ctx.input_mut(|i| {
+                        i.events.push(egui::Event::PointerButton {
+                            pos: p2,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        })
+                    }),
+                    8 => eprintln!("[drag] 松开后 sel={:?} sel_end={:?}", r.sel, r.sel_end),
+                    _ => {}
+                }
+            }
+        }
+        // 无界面验收：SC_PIVOT_FILTER="page:0"（或 row:0 / col:0）自动打开当前表首张透视表对应字段的筛选下拉框
+        if let Some(spec) = debug_flags::var("SC_PIVOT_FILTER") {
+            let pid_target = {
+                let r = host.ctx();
+                if r.tasks.open_rx.is_none() && !r.wb.pivots.is_empty() {
+                    static DONE: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        && let Some((kind, idx_s)) = spec.split_once(':')
+                        && let Ok(fi) = idx_s.trim().parse::<usize>()
+                        && let Some(pid) = r
+                            .wb
+                            .pivots
+                            .iter()
+                            .find(|p| p.target_sheet == r.sheet_idx)
+                            .map(|p| p.id)
+                    {
+                        let target = match kind.trim() {
+                            "page" => {
+                                Some(sheetcore::pivot_engine::PivotFilterTarget::PageFilter(fi))
+                            }
+                            "row" => Some(sheetcore::pivot_engine::PivotFilterTarget::RowField(fi)),
+                            "col" => Some(sheetcore::pivot_engine::PivotFilterTarget::ColField(fi)),
+                            _ => None,
+                        };
+                        target.map(|t| (pid, t))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((pid, t)) = pid_target {
+                host.open_pivot_grid_filter(pid, t, egui::pos2(168.0, 286.0));
+            }
+        }
+        // 无界面验收：SC_CTX_MENU="x,y" 在该屏幕位置弹出单元格右键菜单；SC_CTX_SUB=n 展开第 n 行的子菜单
+        if let Some(spec) = debug_flags::var("SC_CTX_MENU") {
+            let st = host.ctx_mut();
+            if st.tasks.open_rx.is_none() {
+                let v: Vec<f32> = spec
+                    .split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect();
+                if v.len() == 2 {
+                    let sub = debug_flags::var("SC_CTX_SUB")
+                        .and_then(|s| s.parse::<usize>().ok());
+                    let kind = match debug_flags::var("SC_CTX_KIND").as_deref() {
+                        Some("rows") => CtxKind::Rows,
+                        Some("cols") => CtxKind::Cols,
+                        Some("tab") => CtxKind::Tab,
+                        _ => CtxKind::Cell,
+                    };
+                    let idx = debug_flags::var("SC_CTX_IDX")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    st.interaction.ctx_menu = Some(CtxMenuState {
+                        pos: egui::pos2(v[0], v[1]),
+                        frame: 0,
+                        sub,
+                        kind,
+                        idx,
+                        key: 0,
+                        sub_key: 0,
+                    });
+                }
+            }
+        }
+        // 无界面验收：SC_PUT="r,c,文本" 改一格并广播（走和编辑提交同一套 Op 通路）
+        if let Some(spec) = debug_flags::var("SC_PUT") {
+            static DONE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let at = debug_flags::var("SC_PUT_AT")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let st = host.ctx_mut();
+            let ready = st.tasks.open_rx.is_none() && st.app.t0.elapsed().as_secs() >= at;
+            if ready && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let parts: Vec<&str> = spec.splitn(3, ',').collect();
+                if parts.len() == 3 {
+                    if let (Ok(r), Ok(c)) = (
+                        parts[0].trim().parse::<u32>(),
+                        parts[1].trim().parse::<u32>(),
+                    ) {
+                        let cell = Cell {
+                            value: Value::parse_input(parts[2]),
+                            formula: None,
+                        };
+                        let si = *st.sheet_idx;
+                        st.wb.sheet_mut(si).set(r, c, cell.clone());
+                        let mut sent = false;
+                        if let (Some(peer), Some(net)) = (st.doc.collab.peer.as_mut(), st.net.as_ref())
+                        {
+                            let op = peer.local_set(si, r, c, &cell);
+                            net.broadcast_op(op);
+                            sent = true;
+                        }
+                        *st.doc_gen = st.doc_gen.wrapping_add(1);
+                        st.wb.dirty = true;
+                        eprintln!(
+                            "[put] ({r},{c})={:?} 广播={} 在线={}",
+                            parts[2],
+                            sent,
+                            st.doc.collab.peers_list.len()
+                        );
+                    }
+                }
+            }
+        }
+        // 无界面验收：SC_DV_TRY="r,c,文本" 走真实的编辑提交（数据验证警告/信息框会弹出）
+        if let Some(spec) = debug_flags::var("SC_DV_TRY") {
+            static DONE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let at = debug_flags::var("SC_DV_TRY_AT")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let ready = {
+                let r = host.ctx();
+                r.tasks.open_rx.is_none() && r.app.t0.elapsed().as_secs() >= at
+            };
+            if ready && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let parts: Vec<&str> = spec.splitn(3, ',').collect();
+                if parts.len() == 3 {
+                    if let (Ok(r), Ok(c)) = (
+                        parts[0].trim().parse::<u32>(),
+                        parts[1].trim().parse::<u32>(),
+                    ) {
+                        {
+                            let st = host.ctx_mut();
+                            *st.sel = (r, c);
+                            *st.editing = Some(EditState::new(parts[2].to_string()));
+                        }
+                        let wrote = host.commit_edit(None);
+                        let rd = host.ctx();
+                        eprintln!(
+                            "[dv-try] ({r},{c})={:?} wrote={} alert={} status={:?}",
+                            parts[2],
+                            wrote,
+                            rd.editor.dv_alert.is_some(),
+                            rd.status
+                        );
+                    }
+                }
+            }
+        }
+        // 无界面验收：SC_NET_DUMP=1 周期打印在线人数
+        if debug_flags::is_set("SC_NET_DUMP") {
+            static LAST: std::sync::Mutex<Option<(usize, Instant)>> =
+                std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last
+                .as_ref()
+                .map(|(_, t): &(usize, Instant)| t.elapsed().as_secs() >= 2)
+                .unwrap_or(true);
+            if due {
+                let r = host.ctx();
+                *last = Some((r.doc.collab.peers_list.len(), Instant::now()));
+                let a1 = r
+                    .wb
+                    .sheet(0)
+                    .get(0, 0)
+                    .map(|c| c.value.display())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[netdump] online={} hosting={} peers={:?} A1={:?}",
+                    r.doc.collab.peers_list.len(),
+                    r.net.as_ref().map(|n| n.hosting).unwrap_or(false),
+                    r.doc
+                        .collab
+                        .peers_list
+                        .iter()
+                        .map(|(_, n, _)| n.clone())
+                        .collect::<Vec<_>>(),
+                    a1
+                );
+            }
+        }
+        // 无界面验收：SC_FREEZE="行,列" 设冻结（不写盘，只看渲染）
+        if let Some(spec) = debug_flags::var("SC_FREEZE") {
+            let st = host.ctx_mut();
+            // 每帧重设：装载完成后的整份替换会把冻结冲掉
+            if st.tasks.open_rx.is_none() {
+                let v: Vec<u32> = spec
+                    .split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect();
+                if v.len() == 2 {
+                    let si = *st.sheet_idx;
+                    let sh = st.wb.sheet_mut(si);
+                    let before = sh.freeze;
+                    sh.freeze = if v[0] == 0 && v[1] == 0 {
+                        None
+                    } else {
+                        Some((v[0], v[1]))
+                    };
+                    *st.doc_gen = st.doc_gen.wrapping_add(1);
+                    if debug_flags::scroll_dbg() {
+                        static ONCE2: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !ONCE2.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("[freeze] 设 {before:?} -> {:?}", st.wb.sheet(si).freeze);
+                        }
+                    }
+                }
+            }
+        }
+        // 无界面验收：SC_SCROLL_Y=n 直接把竖向滚动量设到 n 像素（冻结区验收用）
+        if let Some(v) = debug_flags::var("SC_SCROLL_Y") {
+            if let Ok(y) = v.parse::<f32>() {
+                let st = host.ctx_mut();
+                if st.tasks.open_rx.is_none() {
+                    st.doc.view.scroll.y = y;
+                    if debug_flags::scroll_dbg() {
+                        static ONCE: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("[scroll] 设定 scroll.y={y} (avail 已算)");
+                        }
+                    }
+                }
+            }
+        }
+        // 性能验收：SC_SAVE_ASYNC=path 走真实的异步保存（和 Ctrl+S 同一条路径）
+        if let Some(out) = debug_flags::var("SC_SAVE_ASYNC") {
+            let st = host.ctx_mut();
+            if !st.probes.async_save_fired && st.tasks.open_rx.is_none() && !st.wb.sheets.is_empty()
+            {
+                st.probes.async_save_fired = true;
+                let ts = Instant::now();
+                st.tasks.start_save(st.wb, PathBuf::from(&out));
+                eprintln!(
+                    "[save-async] 快照克隆完成，进入后台线程（{}ms）",
+                    ts.elapsed().as_millis()
+                );
+            }
+        }
+        // 无界面验收：SC_REF_SIM="r,c[,frame]" 单格，或 "r1,c1,r2,c2[,frame]" 区域。
+        // 走的是和鼠标点选/拖动同一套 insert_reference / replace_char_span，
+        // 真实的 egui 指针路径由 ui113/ui115 的用例覆盖，这里只为出渲染证据。
+        if let Some(spec) = debug_flags::var("SC_REF_SIM") {
+            static F: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let f = F.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nums: Vec<u32> = spec
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect();
+            let (cells, at) = match nums.len() {
+                5 => (&nums[..4], nums[4]),
+                4 => (&nums[..4], 12u32),
+                3 => (&nums[..2], nums[2]),
+                2 => (&nums[..2], 12u32),
+                _ => (&nums[..0], 12u32),
+            };
+            let st = host.ctx_mut();
+            if f == at && (cells.len() == 2 || cells.len() == 4) {
+                let (r1, c1) = (cells[0], cells[1]);
+                let (r2, c2) = if cells.len() == 4 {
+                    (cells[2], cells[3])
+                } else {
+                    (r1, c1)
+                };
+                let label = if cells.len() == 4 {
+                    range_label((r1, c1), (r2, c2))
+                } else {
+                    cell_name(r1, c1)
+                };
+                if let Some(ed) = st.editing.as_mut() {
+                    let (buf, caret) = match st.editor.pick_span {
+                        Some(span) => replace_char_span(&ed.buf, span, &label),
+                        None => insert_reference(&ed.buf, ed.caret, &label),
+                    };
+                    ed.buf = buf;
+                    ed.caret = caret;
+                    ed.caret_override = Some(caret);
+                }
+                st.editor.pick_span = Some((
+                    st.editing
+                        .as_ref()
+                        .map(|e| e.caret.saturating_sub(label.chars().count()))
+                        .unwrap_or(0),
+                    st.editing.as_ref().map(|e| e.caret).unwrap_or(0),
+                ));
+                st.editor.pick_rect = Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)));
+                st.editor.pick_anchor = Some((r1, c1));
+            }
+            if f == at + 2 {
+                let buf = st
+                    .editing
+                    .as_ref()
+                    .map(|e| e.buf.clone())
+                    .unwrap_or_default();
+                let spans: Vec<String> = ref_spans(&buf)
+                    .iter()
+                    .map(|(s, e, ci)| format!("{}..{}=#{}", s, e, ci))
+                    .collect();
+                eprintln!(
+                    "[refsim] buf={:?} pick={:?} sel={:?} spans={:?}",
+                    buf, st.editor.pick_rect, *st.sel, spans
+                );
+            }
+        }
+        // 无界面验收：SC_DBLCLICK="x,y" 在应用内注入两次点击，走真实的双击判定
+        if let Some(spec) = debug_flags::var("SC_DBLCLICK") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let at = spec.split_once(',').and_then(|(a, b)| {
+                Some(egui::pos2(a.trim().parse().ok()?, b.trim().parse().ok()?))
+            });
+            if let Some(pos) = at {
+                if n == 6 || n == 8 {
+                    let m = egui::Modifiers::default();
+                    ctx.input_mut(|i| {
+                        i.events.push(egui::Event::PointerMoved(pos));
+                        i.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: m,
+                        });
+                        i.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: m,
+                        });
+                    });
+                    eprintln!(
+                        "[dbl] 注入第 {} 次点击 ({:.0},{:.0})",
+                        if n == 6 { 1 } else { 2 },
+                        pos.x,
+                        pos.y
+                    );
+                }
+            }
+        }
+        // 无界面验收：SC_TB_DRAG="dx,dy" 对选中文本框走一遍真实的拖动三件套（只跑一次）
+        if let Some(spec) = debug_flags::var("SC_TB_DRAG") {
+            static DRAGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !DRAGGED.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(i) = host.ctx().interaction.tb_sel {
+                    let v: Vec<f32> = spec
+                        .split(',')
+                        .filter_map(|x| x.trim().parse().ok())
+                        .collect();
+                    let (cols, rows) = host.view_axes();
+                    let tbs = {
+                        let r = host.ctx();
+                        r.wb.sheet(r.sheet_idx).textboxes.clone()
+                    };
+                    if v.len() == 2 {
+                        if let Some(tb) = tbs.get(i) {
+                            let (x, y, w, h) = tb.rect_px(&cols, &rows);
+                            let rects: Vec<(usize, (f32, f32, f32, f32))> = tbs
+                                .iter()
+                                .enumerate()
+                                .map(|(k, t)| (k, t.rect_px(&cols, &rows)))
+                                .collect();
+                            let start = egui::pos2(x + w / 2.0, y + h / 2.0);
+                            let end = egui::pos2(start.x + v[0], start.y + v[1]);
+                            if host.run_tb_drag_step(start, end, &rects, &tbs) {
+                                DRAGGED.store(true, std::sync::atomic::Ordering::Relaxed);
+                                let r = host.ctx();
+                                let after = r
+                                    .wb
+                                    .sheet(r.sheet_idx)
+                                    .textboxes
+                                    .get(i)
+                                    .map(|t| t.rect_px(&cols, &rows));
+                                eprintln!("[tb] 拖动 {spec} → {:?}", after);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((is_col, idx)) = host.ctx_mut().probes.pending_autofit.take() {
+        if is_col {
+            let before = {
+                let r = host.ctx();
+                r.wb.sheet(r.sheet_idx).cols.size(idx)
+            };
+            host.autofit_col(ctx, idx);
+            let after = {
+                let r = host.ctx();
+                r.wb.sheet(r.sheet_idx).cols.size(idx)
+            };
+            eprintln!("[autofit] 列{idx} {before:.0} -> {after:.0}");
+        } else {
+            let before = {
+                let r = host.ctx();
+                r.wb.sheet(r.sheet_idx).rows.size(idx)
+            };
+            host.autofit_row(ctx, idx);
+            let after = {
+                let r = host.ctx();
+                r.wb.sheet(r.sheet_idx).rows.size(idx)
+            };
+            eprintln!("[autofit] 行{idx} {before:.0} -> {after:.0}");
+        }
+        if let Some(out) = debug_flags::var("SC_AUTOFIT_SAVE") {
+            let wb_copy = host.ctx().wb.clone();
+            match sheetcore::xlsx::save_atomic(std::path::Path::new(&out), &wb_copy) {
+                Ok(()) => eprintln!("[autofit] 已存 {out}"),
+                Err(e) => eprintln!("[autofit] 保存失败 {e:#}"),
+            }
+        }
+    }
+    {
+        let st = host.ctx_mut();
+        if st.probes.chart_auto && !st.wb.sheet(*st.sheet_idx).charts.is_empty() {
+            st.interaction.chart_sel = Some(0);
+            st.chrome.ribbon_tab = 101;
+            st.probes.chart_auto = false;
+        }
+        if let Some(net) = st.net.as_ref() {
+            net.set_wake_ctx(ctx);
+        }
+        if let Some(rx) = &st.app.recent_prune_rx {
+            match rx.try_recv() {
+                Ok(pruned) => {
+                    st.app.tree.set_recent(pruned);
+                    st.app.recent_prune_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    st.app.recent_prune_rx = None;
+                }
+            }
+        }
+    }
+    host.run_phase1_async_polls(ctx);
+    {
+        let r = host.ctx();
+        // 有 dump 待写时也要保持刷新，否则窗口静止就永远等不到那一帧
+        if debug_flags::dump() && r.probes.dump_once {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        // 网络事件主动唤醒界面；仅轮询没有完成通知的后台工作（含后台加载/保存中的标签页）。
+        let parked_busy = r.workspace.tabs.iter().any(|tab| {
+            matches!(
+                tab,
+                TabSlot::Parked(doc)
+                    if doc.core.tasks.saving.is_some()
+                        || doc.core.tasks.open_rx.is_some()
+                        || doc.core.tasks.busy
+            )
+        });
+        if r.tasks.busy || r.tasks.saving.is_some() || parked_busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+    frame_start
+}
+
+/// 帧阶段 2：浮动对话框、工具窗、透视表弹窗与周期性会话监控。
+pub(crate) fn update_phase2_floating_dialogs_and_popups(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+) {
+    host.run_phase2_pre_probe_dialogs(ctx);
+    if debug_flags::has_any_sc() {
+        host.run_phase2_sc_probes(ctx);
+    }
+    host.run_phase2_chart_and_find_scan(ctx);
+    if !host.ctx().find_jobs.replace_broadcast.is_empty() {
+        ctx.request_repaint();
+    }
+    host.run_phase2_find_and_data_dialogs(ctx);
+    if debug_flags::is_set("SC_PREVIEW") && host.ctx().tasks.open_rx.is_none() {
+        host.ctx_mut().dialogs.page_setup.print_preview = true;
+    }
+    host.run_phase2_post_preview_dialogs_and_pivot_polls(ctx);
+    let need_reset_pivot_tab = {
+        let r = host.ctx();
+        r.tasks.open_rx.is_none()
+            && (r.chrome.ribbon_tab == 103 || r.chrome.ribbon_tab == 104)
+            && !host.has_active_or_external_pivot_at_sel()
+    };
+    if need_reset_pivot_tab {
+        host.ctx_mut().chrome.ribbon_tab = 1;
+    }
+    let show_slicers = {
+        let r = host.ctx();
+        !r.workspace.show_start && !r.app.backstage
+    };
+    host.run_phase2_pivot_dialogs(ctx, show_slicers);
+    host.run_phase2_tool_and_overlay_dialogs(ctx);
+}
+
+// ============================================================================
+// 5. Phase 3: Top Chrome, Ribbon, Firewall Banner & Formula Bar
+// ============================================================================
+
+/// 帧阶段 3：Ctrl+滚轮缩放、无边框标题栏、功能区、防火墙提示与编辑栏。
+pub(crate) fn update_phase3_top_chrome_and_formula_bar(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+) -> Option<FxGridPreview> {
+    // 缩放：Ctrl+滚轮
+    let (ctrl, wheel) = ctx.input(|i| (i.modifiers.command, i.raw_scroll_delta.y));
+    // epaint keys font families by exact point size. Use the status bar's
+    // whole-percent precision while accumulating high-resolution wheel motion.
+    if ctrl && wheel.abs() > 0.5 {
+        let (doc_uid, cur_zoom) = {
+            let r = host.ctx();
+            (r.doc_uid, r.doc.view.zoom)
+        };
+        let wheel_zoom = egui::Id::new(("wheel_zoom_remainder", doc_uid));
+        let zoom = ctx.data_mut(|data| {
+            let remainder = data
+                .get_temp::<(f32, f32)>(wheel_zoom)
+                .filter(|(last, _)| *last == cur_zoom)
+                .map_or(0.0, |(_, fraction)| fraction);
+            let desired = ((cur_zoom + remainder) * (1.0 + wheel * 0.0015)).clamp(0.1, 4.0);
+            let display = (desired * 100.0).round() / 100.0;
+            data.insert_temp(wheel_zoom, (display, desired - display));
+            display
+        });
+        host.ctx_mut().caches.normal_page_breaks.wheel_zoom_until =
+            Some(Instant::now() + Duration::from_millis(90));
+        ctx.request_repaint_after(Duration::from_millis(95));
+        host.set_zoom(zoom);
+    }
+
+    // 无边框窗口：边缘缩放 + WPS 第 1 排（38px 标题栏整合文档标签）+ 轻量「文件」下拉菜单
+    host.window_resize_edges(ctx);
+    host.draw_wps_title_bar(ctx);
+    host.draw_file_menu(ctx);
+
+    // ---- WPS 第 2 排：文件▾ | 自动保存 | QAT | 功能区页签 | 右侧 批注/共享/折叠 ^/v ----
+    if !host.ctx().workspace.show_start {
+        let ribbon_pal = theme::palette();
+        let ribbon_dark = ribbon_pal.theme.is_dark();
+        let panel_h = if host.ctx().chrome.ribbon_collapsed {
+            ui_kit::TAB_H + 6.0
+        } else {
+            2.0 + ui_kit::TAB_H + 3.0 + ui_kit::RIBBON_BODY_H + 6.0
+        };
+        egui::TopBottomPanel::top("ribbon")
+            .show_separator_line(false)
+            .exact_height(panel_h)
+            .frame(egui::Frame::NONE.fill(ribbon_pal.page_bg))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let full = ui.max_rect();
+                let tab_row = Rect::from_min_max(
+                    egui::pos2(full.left() + 10.0, full.top() + 2.0),
+                    egui::pos2(full.right() - 10.0, full.top() + 2.0 + ui_kit::TAB_H),
+                );
+                let mut tab_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(tab_row)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                host.draw_ribbon_tab_file(&mut tab_ui);
+                tab_ui.add_space(6.0);
+                let (sep_f, _) = tab_ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+                tab_ui.painter().rect_filled(sep_f, 0.0, ribbon_pal.card_border);
+                tab_ui.add_space(8.0);
+                // 自动保存开关 + QAT（保存/撤销/重做）移入第 2 排
+                let delegated = host.is_delegated_collab_client();
+                let (shared_host, pill_on) = {
+                    let r = host.ctx();
+                    let sh =
+                        r.net.as_ref().is_some_and(|n| n.hosting) && r.doc.collab.peers_list.len() > 1;
+                    let on = delegated || r.tasks.shared_autosave.unwrap_or(r.app.autosave);
+                    (sh, on)
+                };
+                let (as_r, as_resp) = tab_ui.allocate_exact_size(
+                    Vec2::new(if full.width() >= 1120.0 { 78.0 } else { 34.0 }, 20.0),
+                    Sense::click(),
+                );
+                let as_pill = Rect::from_min_size(
+                    egui::pos2(as_r.left(), as_r.center().y - 8.0),
+                    Vec2::new(28.0, 16.0),
+                );
+                let on_t = ui_kit::anim_toggle(ctx, as_resp.id.with("autosave_on"), pill_on);
+                let hov_t = ui_kit::anim_hover(
+                    ctx,
+                    as_resp.id.with("autosave_hov"),
+                    as_resp.hovered() && !delegated,
+                );
+                let off_idle = if ribbon_dark {
+                    ribbon_pal.hover
+                } else {
+                    Color32::from_rgb(203, 213, 225)
+                };
+                let off_hov = if ribbon_dark {
+                    ribbon_pal.pressed
+                } else {
+                    Color32::from_rgb(180, 192, 208)
+                };
+                let off_col = ui_kit::lerp_color(off_idle, off_hov, hov_t);
+                let on_col = ui_kit::lerp_color(ribbon_pal.accent, ribbon_pal.accent_hover, hov_t);
+                let track_col = ui_kit::lerp_color(off_col, on_col, on_t);
+                tab_ui.painter().rect_filled(as_pill, 8.0, track_col);
+                if ribbon_pal.theme == theme::AppTheme::HighContrast && !pill_on {
+                    tab_ui.painter().rect_stroke(
+                        as_pill,
+                        8.0,
+                        Stroke::new(1.0_f32, ribbon_pal.card_border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let kx = egui::lerp((as_pill.left() + 8.0)..=(as_pill.right() - 8.0), on_t);
+                let knob_col = if pill_on && ribbon_pal.theme == theme::AppTheme::HighContrast {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                };
+                tab_ui
+                    .painter()
+                    .circle_filled(egui::pos2(kx, as_pill.center().y), 5.5, knob_col);
+                if full.width() >= 1120.0 {
+                    tab_ui.painter().text(
+                        egui::pos2(as_pill.right() + 5.0, as_r.center().y),
+                        Align2::LEFT_CENTER,
+                        "自动保存",
+                        FontId::proportional(11.0),
+                        ribbon_pal.text,
+                    );
+                }
+                let hover_tip = if delegated {
+                    "协作原文件由宿主管理。Ctrl+S 可立即请求保存。"
+                } else if shared_host {
+                    "切换这份共享工作簿的自动保存。关闭后仍可按 Ctrl+S 保存。"
+                } else {
+                    "开启后在后台自动写回原文件；同时自动在独立恢复区保留草稿，关闭修改后的工作簿会先询问。"
+                };
+                if as_resp.on_hover_text(hover_tip).clicked() && !delegated {
+                    let st = host.ctx_mut();
+                    if shared_host {
+                        st.tasks.shared_autosave = Some(!pill_on);
+                    } else {
+                        st.tasks.shared_autosave = None;
+                        st.app.autosave = !pill_on;
+                        st.app.prefs.autosave = st.app.autosave;
+                        st.app.prefs.save();
+                    }
+                }
+                tab_ui.add_space(6.0);
+                for (i, (icon, action, qname)) in [
+                    (Icon::Save, "FileSave", "保存"),
+                    (Icon::Undo, "Undo", "撤销"),
+                    (Icon::Redo, "Redo", "重做"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if i > 0 {
+                        tab_ui.add_space(2.0);
+                    }
+                    let on = host.command_enabled(action);
+                    let (b, resp) = tab_ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                    ui_kit::a11y_name(&resp, qname, on, None);
+                    let q_hov =
+                        ui_kit::anim_hover(ctx, resp.id.with("qat_hov"), resp.hovered() && on);
+                    let q_bg = if resp.is_pointer_button_down_on() && on {
+                        ribbon_pal.pressed
+                    } else {
+                        ui_kit::lerp_color(Color32::TRANSPARENT, ribbon_pal.hover_on_page, q_hov)
+                    };
+                    if q_bg != Color32::TRANSPARENT {
+                        tab_ui.painter().rect_filled(b, 4.0, q_bg);
+                    }
+                    let col = if on {
+                        ribbon_pal.text
+                    } else {
+                        ribbon_pal.text_muted
+                    };
+                    ui_icons::draw_excel(tab_ui.painter(), b.shrink(4.0), *icon, col, on);
+                    let tip = crate::command::by_action(action)
+                        .map(|c| c.tip())
+                        .unwrap_or_default();
+                    if resp.on_hover_text(tip).clicked() && on {
+                        host.ctx_mut().chrome.undo_history_popup = None;
+                        host.command_exec(action, ctx);
+                    }
+                    if *action == "Undo" || *action == "Redo" {
+                        let is_undo = *action == "Undo";
+                        let (db, dresp) =
+                            tab_ui.allocate_exact_size(Vec2::new(12.0, 24.0), Sense::click());
+                        let d_hov = ui_kit::anim_hover(
+                            ctx,
+                            dresp.id.with("qat_d_hov"),
+                            dresp.hovered() && on,
+                        );
+                        let d_bg = ui_kit::lerp_color(
+                            Color32::TRANSPARENT,
+                            ribbon_pal.hover_on_page,
+                            d_hov,
+                        );
+                        if d_bg != Color32::TRANSPARENT {
+                            tab_ui.painter().rect_filled(db, 3.0, d_bg);
+                        }
+                        ui_kit::caret(
+                            &mut tab_ui,
+                            db.center(),
+                            if on {
+                                ribbon_pal.text_weak
+                            } else {
+                                ribbon_pal.text_muted
+                            },
+                        );
+                        let htip = if is_undo {
+                            "撤销历史列表"
+                        } else {
+                            "重做历史列表"
+                        };
+                        if dresp.on_hover_text(htip).clicked() && on {
+                            let next = (is_undo, egui::pos2(b.left(), b.bottom() + 2.0));
+                            let st = host.ctx_mut();
+                            if st.chrome.undo_history_popup.is_some_and(|(u, _)| u == is_undo) {
+                                st.chrome.undo_history_popup = None;
+                            } else {
+                                st.chrome.undo_history_popup = Some(next);
+                            }
+                        }
+                    }
+                }
+                tab_ui.add_space(6.0);
+                let (sep_r, _) = tab_ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+                tab_ui.painter().rect_filled(sep_r, 0.0, ribbon_pal.card_border);
+                tab_ui.add_space(6.0);
+
+                let tab_start = tab_ui.cursor().min.x;
+                let actions = tab_ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("ribbon_actions")
+                        .max_rect(tab_row)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        ui.add_space(4.0);
+                        // 显式折叠 / 展开功能区按钮 (^ / v)
+                        let collapsed = host.ctx().chrome.ribbon_collapsed;
+                        let (cb, cresp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
+                        ui_kit::a11y_name(
+                            &cresp,
+                            if collapsed { "展开功能区" } else { "折叠功能区" },
+                            true,
+                            Some(!collapsed),
+                        );
+                        let c_hov = ui_kit::anim_hover(ctx, cresp.id.with("col_hov"), cresp.hovered());
+                        let c_bg = if cresp.is_pointer_button_down_on() {
+                            ribbon_pal.pressed
+                        } else {
+                            ui_kit::lerp_color(Color32::TRANSPARENT, ribbon_pal.hover_on_page, c_hov)
+                        };
+                        if c_bg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(cb, 4.0, c_bg);
+                        }
+                        let cc = cb.center();
+                        let st = Stroke::new(
+                            1.25_f32,
+                            ui_kit::lerp_color(ribbon_pal.text_weak, ribbon_pal.text, c_hov),
+                        );
+                        if collapsed {
+                            ui.painter().line_segment(
+                                [egui::pos2(cc.x - 4.0, cc.y - 2.0), egui::pos2(cc.x, cc.y + 2.5)],
+                                st,
+                            );
+                            ui.painter().line_segment(
+                                [egui::pos2(cc.x, cc.y + 2.5), egui::pos2(cc.x + 4.0, cc.y - 2.0)],
+                                st,
+                            );
+                        } else {
+                            ui.painter().line_segment(
+                                [egui::pos2(cc.x - 4.0, cc.y + 2.0), egui::pos2(cc.x, cc.y - 2.5)],
+                                st,
+                            );
+                            ui.painter().line_segment(
+                                [egui::pos2(cc.x, cc.y - 2.5), egui::pos2(cc.x + 4.0, cc.y + 2.0)],
+                                st,
+                            );
+                        }
+                        if cresp
+                            .on_hover_text(if collapsed {
+                                "展开功能区"
+                            } else {
+                                "收起功能区（双击页签也可切换）"
+                            })
+                            .clicked()
+                        {
+                            let st = host.ctx_mut();
+                            st.chrome.ribbon_collapsed = !st.chrome.ribbon_collapsed;
+                            st.chrome.ribbon_popup = None;
+                            st.chrome.ribbon_sub = None;
+                        }
+                        ui.add_space(4.0);
+                        let (sep_right, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+                        ui.painter().rect_filled(sep_right, 0.0, ribbon_pal.card_border);
+                        ui.add_space(4.0);
+                        let net_state = {
+                            let r = host.ctx();
+                            r.net.as_ref().map(|net| {
+                                (
+                                    net.is_live() && !r.doc.collab.room_lost,
+                                    net.hosting,
+                                    r.doc.collab.peers_list.len().max(1),
+                                    r.doc.collab.room_lost,
+                                )
+                            })
+                        };
+                        if let Some((live, hosting, peer_count, room_lost)) = net_state {
+                            if live {
+                                let live_label = if hosting {
+                                    format!("共享中 · {}人", peer_count)
+                                } else {
+                                    format!("协作中 · {}人", peer_count)
+                                };
+                                if ui_kit::labeled_tint(
+                                    ui,
+                                    Icon::Share,
+                                    &live_label,
+                                    100.0,
+                                    ribbon_pal.accent,
+                                    if hosting {
+                                        "正在共享当前表格（仅此文件，不共享本地文件夹）；点击复制邀请或管理成员"
+                                    } else {
+                                        "已接入实时协作；点击查看在线成员、锁定单元格与连接状态"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    let st = host.ctx_mut();
+                                    st.dialogs.collab_chart_app.members_open =
+                                        !st.dialogs.collab_chart_app.members_open;
+                                }
+                            } else if ui_kit::labeled_tint(
+                                ui,
+                                Icon::Share,
+                                if room_lost { "协作已断开" } else { "连接中断" },
+                                96.0,
+                                ribbon_pal.err_fg,
+                                "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任宿主",
+                            )
+                            .clicked()
+                            {
+                                host.ctx_mut().dialogs.collab_chart_app.members_open = true;
+                            }
+                        } else if ui_kit::labeled_tint(
+                            ui,
+                            Icon::Share,
+                            "共享",
+                            64.0,
+                            ribbon_pal.accent,
+                            "仅共享当前这一个表格到局域网（不共享文件夹，一键发邀请给其他用户实时协作）",
+                        )
+                        .clicked()
+                        {
+                            let st = host.ctx_mut();
+                            st.dialogs.collab_chart_app.members_open =
+                                !st.dialogs.collab_chart_app.members_open;
+                        }
+                        let cmt_bg = ui.painter().add(egui::Shape::Noop);
+                        let cmt_resp = ui_kit::labeled_w(
+                            ui,
+                            Icon::Comment,
+                            "批注",
+                            54.0,
+                            "打开/关闭批注管理面板（Shift+F2 直接编辑当前格批注）",
+                        );
+                        if host.ctx().comments_panel.open {
+                            ui.painter().set(
+                                cmt_bg,
+                                egui::Shape::rect_filled(
+                                    cmt_resp.rect,
+                                    4.0,
+                                    Color32::from_rgba_unmultiplied(30, 64, 175, 22),
+                                ),
+                            );
+                        }
+                        if cmt_resp.clicked() {
+                            host.toggle_comments_panel();
+                        }
+                        let ai_tint = if ribbon_dark {
+                            ribbon_pal.info_fg
+                        } else {
+                            ui_kit::BRAND_NAVY
+                        };
+                        let ai_bg = ui.painter().add(egui::Shape::Noop);
+                        let ai_resp = ui_kit::labeled_tint(
+                            ui,
+                            Icon::AiSparkle,
+                            "AI 助手",
+                            74.0,
+                            ai_tint,
+                            "打开内置 AI 表格助手（Ctrl+Shift+A）",
+                        );
+                        if host.ctx().ai.open {
+                            ui.painter().set(
+                                ai_bg,
+                                egui::Shape::rect_filled(
+                                    ai_resp.rect,
+                                    4.0,
+                                    if ribbon_dark {
+                                        ribbon_pal.info_bg
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(30, 64, 175, 22)
+                                    },
+                                ),
+                            );
+                        }
+                        if ai_resp.clicked() {
+                            host.toggle_ai_assistant(None);
+                        }
+                        if host.ctx().wb.has_vba {
+                            ui.label(
+                                egui::RichText::new("含宏（保留不执行）")
+                                    .size(11.0)
+                                    .color(ribbon_pal.warn_fg),
+                            );
+                        }
+                    },
+                );
+                let tab_end = (actions.response.rect.left() - 4.0).max(tab_start);
+                let mut tabs = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("ribbon_tabs")
+                        .max_rect(Rect::from_min_max(
+                            egui::pos2(tab_start, tab_row.top()),
+                            egui::pos2(tab_end, tab_row.bottom()),
+                        ))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                host.draw_ribbon_tabs(&mut tabs);
+                ui.allocate_rect(
+                    Rect::from_min_max(full.min, egui::pos2(full.right(), tab_row.bottom())),
+                    Sense::hover(),
+                );
+                if !host.ctx().chrome.ribbon_collapsed {
+                    let ribbon_shadow = if ribbon_pal.theme == theme::AppTheme::HighContrast {
+                        egui::epaint::Shadow::NONE
+                    } else {
+                        egui::epaint::Shadow {
+                            offset: [0, 2],
+                            blur: 8,
+                            spread: 0,
+                            color: Color32::from_black_alpha(if ribbon_dark { 42 } else { 14 }),
+                        }
+                    };
+                    egui::Frame::NONE
+                        .fill(ribbon_pal.ribbon_bg)
+                        .stroke(Stroke::new(1.0_f32, ribbon_pal.chrome_separator()))
+                        .corner_radius(8.0)
+                        .shadow(ribbon_shadow)
+                        .outer_margin(egui::Margin {
+                            left: 8,
+                            right: 8,
+                            top: 3,
+                            bottom: 6,
+                        })
+                        .show(ui, |ui| {
+                            let avail = ui.max_rect();
+                            let card = Rect::from_min_size(
+                                avail.min,
+                                Vec2::new(avail.width(), ui_kit::RIBBON_BODY_H),
+                            );
+                            let body_rect = Rect::from_min_max(
+                                egui::pos2(card.left() + 8.0, card.top()),
+                                egui::pos2(card.right() - 8.0, card.bottom()),
+                            );
+                            let mut body_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(body_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            body_ui.set_clip_rect(body_rect);
+                            egui::ScrollArea::horizontal()
+                                .id_salt("ribbon_scroll")
+                                .auto_shrink([false, false])
+                                .max_height(ui_kit::RIBBON_BODY_H)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(&mut body_ui, |ui| {
+                                    ui.set_height(ui_kit::RIBBON_BODY_H);
+                                    ui.horizontal_top(|ui| {
+                                        ui.add_space(10.0);
+                                        host.draw_ribbon_body(ui);
+                                    });
+                                });
+                            ui.allocate_rect(card, Sense::hover());
+                        });
+                }
+            });
+    }
+
+    if !host.ctx().workspace.show_start {
+        if let Some(peer_who) = host.ctx().doc.collab.fw_blocked_peer.clone() {
+            let fw_pal = theme::palette();
+            egui::TopBottomPanel::top("fw_assist_bar")
+                .show_separator_line(false)
+                .exact_height(30.0)
+                .frame(egui::Frame::NONE.fill(fw_pal.warn_bg))
+                .show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [r.left_bottom(), r.right_bottom()],
+                        Stroke::new(1.0_f32, fw_pal.warn_fg.gamma_multiply(0.55)),
+                    );
+                    ui.horizontal_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "检测到「{peer_who}」正尝试实时协同此文件，但被本机 Windows 防火墙拦截："
+                            ))
+                            .size(12.0)
+                            .color(fw_pal.warn_fg),
+                        );
+                        ui.add_space(8.0);
+                        if ui_kit::primary_button(ui, "一键放行协作端口").clicked() {
+                            host.open_firewall_port();
+                        }
+                        ui.add_space(6.0);
+                        if ui_kit::secondary_button(ui, "暂不提示").clicked() {
+                            host.ctx_mut().doc.collab.fw_blocked_peer = None;
+                        }
+                    });
+                });
+        }
+    }
+
+    // ---- 编辑栏：名称框 + ×/✓/fx + 输入行（34px 全宽通栏，与下方工作表画布无缝对齐） ----
+    let mut fx_grid_preview: Option<FxGridPreview> = None;
+    let show_fx = {
+        let r = host.ctx();
+        r.app.show_formula_bar && !r.workspace.show_start
+    };
+    if show_fx {
+        let fx_pal = theme::palette();
+        let fx_card_h = if host.ctx().editor.fx_expanded {
+            82.0
+        } else {
+            ui_kit::FX_H
+        };
+        egui::TopBottomPanel::top("formula")
+            .show_separator_line(false)
+            .exact_height(fx_card_h)
+            .frame(egui::Frame::NONE.fill(fx_pal.grid_bg))
+            .show(ctx, |ui| {
+                let avail = ui.max_rect();
+                let rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), fx_card_h));
+                let painter = ui.painter().clone();
+                let fx_hairline = if fx_pal.theme == theme::AppTheme::HighContrast {
+                    1.0
+                } else {
+                    (1.0 / ctx.pixels_per_point()).min(1.0)
+                };
+                painter.hline(
+                    rect.x_range(),
+                    rect.top() + fx_hairline * 0.5,
+                    Stroke::new(fx_hairline, fx_pal.chrome_separator()),
+                );
+                let (r, c) = host.ctx().sel;
+                if !host.ctx().editor.name_edit {
+                    let next_name = if let Some(def_name) = host.matching_defined_name_for_sel() {
+                        def_name
+                    } else {
+                        let (r1, c1, r2, c2) = host.sel_rect();
+                        if (r1, c1) == (r2, c2) {
+                            cell_name(r, c)
+                        } else {
+                            format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                        }
+                    };
+                    host.ctx_mut().editor.name_buf = next_name;
+                }
+                // Keep the name field quiet until it is being edited; the chevron remains visible at rest.
+                let nb = Rect::from_min_size(
+                    egui::pos2(rect.left() + 8.0, rect.top() + 5.0),
+                    Vec2::new(96.0, 24.0),
+                );
+                let name_hot = ui.rect_contains_pointer(nb);
+                let name_edit_now = host.ctx().editor.name_edit;
+                let name_active = name_edit_now
+                    || host.ctx().editor.name_dropdown
+                    || fx_pal.theme == theme::AppTheme::HighContrast;
+                let name_hov_t =
+                    ui_kit::anim_hover(ctx, egui::Id::new("name_box_hov"), name_hot && !name_active);
+                if name_active {
+                    let stroke = if name_edit_now {
+                        fx_pal.accent
+                    } else {
+                        fx_pal.card_border
+                    };
+                    painter.rect(nb, 4.0, fx_pal.grid_bg, Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
+                } else if name_hov_t > 0.0 {
+                    let fill = ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.hover, name_hov_t);
+                    let stroke =
+                        ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.card_border, name_hov_t);
+                    painter.rect(nb, 4.0, fill, Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
+                }
+                let inner = Rect::from_min_max(
+                    nb.min + Vec2::new(6.0, 2.0),
+                    egui::pos2(nb.right() - 20.0, nb.bottom() - 2.0),
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                let nb_resp = {
+                    let st = host.ctx_mut();
+                    child.add_sized(
+                        Vec2::new(inner.width(), 20.0),
+                        egui::TextEdit::singleline(&mut st.editor.name_buf).frame(false),
+                    )
+                };
+                // UI-24.2：名称框在 UIA 里要有名字（否则只念「编辑 A1」）
+                let _ = ui.ctx().accesskit_node_builder(nb_resp.id, |node| {
+                    node.set_label("名称框".to_string());
+                });
+                if host.ctx().editor.name_focus_request {
+                    nb_resp.request_focus();
+                    host.ctx_mut().editor.name_focus_request = false;
+                }
+                if nb_resp.gained_focus() {
+                    host.ctx_mut().editor.name_edit = true;
+                }
+                if nb_resp.lost_focus() {
+                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                    host.ctx_mut().editor.name_edit = false;
+                    if enter {
+                        // 名称框的回车已经用于定位；不能让同一个 Enter 再被
+                        // 网格 handle_keys 当成“下移一格”。
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                        });
+                        host.goto_name();
+                    }
+                }
+                let cx = nb.right() - 10.0;
+                let cy = nb.center().y;
+                let caret = Stroke::new(1.0_f32, fx_pal.text_weak);
+                painter.line_segment(
+                    [egui::pos2(cx - 3.5, cy - 1.5), egui::pos2(cx, cy + 2.0)],
+                    caret,
+                );
+                painter.line_segment(
+                    [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
+                    caret,
+                );
+                let caret_btn = Rect::from_min_max(
+                    egui::pos2(nb.right() - 20.0, nb.top()),
+                    nb.right_bottom(),
+                );
+                let cresp = ui.interact(caret_btn, egui::Id::new("name_caret"), Sense::click());
+                ui_kit::a11y_name(&cresp, "名称列表", true, Some(host.ctx().editor.name_dropdown));
+                ui_kit::focus_ring(ui, &cresp, caret_btn, 3.0);
+                if cresp.clone().on_hover_text("名称列表").clicked() {
+                    let st = host.ctx_mut();
+                    st.editor.name_dropdown = !st.editor.name_dropdown;
+                }
+                if host.ctx().editor.name_dropdown {
+                    let mut close = false;
+                    let mut pick: Option<String> = None;
+                    let pop_pos = egui::pos2(nb.left(), nb.bottom() + 2.0);
+                    let area = egui::Area::new(egui::Id::new("name_list"))
+                        .fixed_pos(pop_pos)
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(190.0);
+                                let names = &host.ctx().wb.names;
+                                if names.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("尚未定义名称")
+                                            .size(11.0)
+                                            .color(fx_pal.text_weak),
+                                    );
+                                }
+                                for (n, _, body) in names {
+                                    if ui_kit::popup_item(ui, &format!("{n}   ={body}"), true, 178.0)
+                                        .clicked()
+                                    {
+                                        pick = Some(n.clone());
+                                    }
+                                }
+                            });
+                        });
+                    let outside = !cresp.clicked()
+                        && ctx.input(|i| i.pointer.any_click())
+                        && !ctx
+                            .input(|i| i.pointer.interact_pos())
+                            .map(|p| area.response.rect.contains(p))
+                            .unwrap_or(false);
+                    if let Some(n) = pick {
+                        {
+                            let st = host.ctx_mut();
+                            st.editor.name_buf = n;
+                            st.editor.name_dropdown = false;
+                        }
+                        host.goto_name();
+                        close = true;
+                    }
+                    if outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        close = true;
+                    }
+                    if close {
+                        host.ctx_mut().editor.name_dropdown = false;
+                    }
+                }
+
+                // 名称框与 × ✓ fx 之间、按钮与输入行之间的 1px 细分隔线
+                let div_stroke = Stroke::new(1.0_f32, fx_pal.chrome_separator());
+                let fx_left = rect.left() + 118.0;
+                painter.vline(
+                    nb.right() + 7.0,
+                    (rect.top() + 8.0)..=(rect.top() + 26.0),
+                    div_stroke,
+                );
+                painter.vline(
+                    fx_left + 81.0,
+                    (rect.top() + 8.0)..=(rect.top() + 26.0),
+                    div_stroke,
+                );
+                // × ✓ fx（常驻三键，居中对齐 34px 通栏）
+                let mut commit = false;
+                let mut commit_adv: Option<(i32, i32)> = Some((1, 0));
+                let mut commit_fill_sel = false;
+                let mut cancel = false;
+                let mut fx_click = false;
+                let editing = host.ctx().editing.is_some();
+                let locked_by_other = if editing && !host.is_on_edit_origin() {
+                    None
+                } else {
+                    host.lock_holder(r, c)
+                };
+                let btn_kinds: &[&str] = &["cancel", "ok", "fx"];
+                let slot = |kind: &str| -> f32 {
+                    match kind {
+                        "cancel" => fx_left,
+                        "ok" => fx_left + 25.0,
+                        _ => fx_left + 50.0,
+                    }
+                };
+                for kind in btn_kinds.iter() {
+                    let b = Rect::from_min_size(
+                        egui::pos2(slot(kind), rect.top() + 5.0),
+                        Vec2::splat(24.0),
+                    );
+                    let active = editing || (*kind == "fx" && locked_by_other.is_none());
+                    let resp = ui.interact(
+                        b,
+                        egui::Id::new(("fxbtn", *kind)),
+                        if active { Sense::click() } else { Sense::hover() },
+                    );
+                    let hov_t =
+                        ui_kit::anim_hover(ctx, resp.id.with("hov"), active && resp.hovered());
+                    let bg = if active && resp.is_pointer_button_down_on() {
+                        fx_pal.pressed
+                    } else {
+                        ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.hover, hov_t)
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        painter.rect_filled(b, 4.0, bg);
+                    }
+                    let hot_col = if *kind == "cancel" {
+                        fx_pal.err_fg
+                    } else {
+                        fx_pal.accent
+                    };
+                    let col = if !active {
+                        fx_pal.text_muted
+                    } else {
+                        ui_kit::lerp_color(fx_pal.text_weak, hot_col, hov_t)
+                    };
+                    let cc = b.center();
+                    let st = Stroke::new(1.2_f32, col);
+                    match *kind {
+                        "cancel" => {
+                            let d = 3.5;
+                            painter.line_segment([cc - Vec2::splat(d), cc + Vec2::splat(d)], st);
+                            painter.line_segment(
+                                [cc + Vec2::new(-d, d), cc + Vec2::new(d, -d)],
+                                st,
+                            );
+                        }
+                        "ok" => {
+                            painter.add(egui::Shape::line(
+                                vec![
+                                    cc + Vec2::new(-4.5, 0.0),
+                                    cc + Vec2::new(-1.0, 3.5),
+                                    cc + Vec2::new(5.0, -3.5),
+                                ],
+                                st,
+                            ));
+                        }
+                        _ => ui_icons::draw_mono(
+                            &painter,
+                            Rect::from_center_size(cc, Vec2::splat(20.0)),
+                            Icon::Fx,
+                            col,
+                        ),
+                    }
+                    let label = match *kind {
+                        "cancel" => "取消输入",
+                        "ok" => "确认输入",
+                        _ => "插入函数",
+                    };
+                    ui_kit::a11y_name(&resp, label, active, None);
+                    ui_kit::focus_ring(ui, &resp, b, 3.0);
+                    resp.clone().on_hover_text(label);
+                    if resp.clicked() {
+                        match *kind {
+                            "cancel" => cancel = true,
+                            "ok" => commit = true,
+                            _ => fx_click = true,
+                        }
+                    }
+                }
+                // 右侧展开箭头（Excel 的编辑栏折叠/展开）
+                let chev = Rect::from_min_size(
+                    egui::pos2(rect.right() - 27.0, rect.top() + 5.0),
+                    Vec2::new(24.0, 24.0),
+                );
+                let cresp = ui.interact(chev, egui::Id::new("fx_expand"), Sense::click());
+                let exp_hov = ui_kit::anim_hover(ctx, cresp.id.with("hov"), cresp.hovered());
+                let exp_bg = if cresp.is_pointer_button_down_on() {
+                    fx_pal.pressed
+                } else {
+                    ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.hover, exp_hov)
+                };
+                if exp_bg != Color32::TRANSPARENT {
+                    painter.rect_filled(chev, 4.0, exp_bg);
+                }
+                let cc = chev.center();
+                let cst = Stroke::new(
+                    1.1_f32,
+                    ui_kit::lerp_color(fx_pal.text_weak, fx_pal.text, exp_hov),
+                );
+                let fx_expanded = host.ctx().editor.fx_expanded;
+                if fx_expanded {
+                    painter.line_segment(
+                        [egui::pos2(cc.x - 4.0, cc.y + 2.0), egui::pos2(cc.x, cc.y - 2.0)],
+                        cst,
+                    );
+                    painter.line_segment(
+                        [egui::pos2(cc.x, cc.y - 2.0), egui::pos2(cc.x + 4.0, cc.y + 2.0)],
+                        cst,
+                    );
+                } else {
+                    painter.line_segment(
+                        [egui::pos2(cc.x - 4.0, cc.y - 2.0), egui::pos2(cc.x, cc.y + 2.0)],
+                        cst,
+                    );
+                    painter.line_segment(
+                        [egui::pos2(cc.x, cc.y + 2.0), egui::pos2(cc.x + 4.0, cc.y - 2.0)],
+                        cst,
+                    );
+                }
+                let expand_tip = if fx_expanded { "折叠编辑栏" } else { "展开编辑栏" };
+                ui_kit::a11y_name(&cresp, expand_tip, true, Some(fx_expanded));
+                ui_kit::focus_ring(ui, &cresp, chev, 3.0);
+                if cresp.on_hover_text(expand_tip).clicked() {
+                    let st = host.ctx_mut();
+                    st.editor.fx_expanded = !st.editor.fx_expanded;
+                }
+
+                // 输入行（若当前格被其他用户锁定编辑，切换为醒目的只读禁用状态并显示锁定者 ID）
+                let ed_rect = Rect::from_min_max(
+                    egui::pos2(fx_left + 88.0, rect.top() + 4.0),
+                    egui::pos2(rect.right() - 28.0, rect.bottom() - 4.0),
+                );
+                if locked_by_other.is_none()
+                    && host
+                        .ctx()
+                        .editing
+                        .as_ref()
+                        .is_some_and(|ed| ed.spot == EditSpot::FormulaBar)
+                {
+                    let border = if fx_pal.theme == theme::AppTheme::HighContrast {
+                        Stroke::new(1.5_f32, fx_pal.text)
+                    } else {
+                        Stroke::NONE
+                    };
+                    painter.rect(ed_rect, 3.0, fx_pal.hover, border, egui::StrokeKind::Inside);
+                }
+                if let Some(holder) = &locked_by_other {
+                    painter.rect(
+                        ed_rect,
+                        5.0,
+                        fx_pal.warn_bg,
+                        Stroke::new(1.0_f32, fx_pal.warn_fg.gamma_multiply(0.6)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let fx_hidden = {
+                        let rd = host.ctx();
+                        let sh = rd.wb.sheet(rd.sheet_idx);
+                        sh.protection.is_some() && rd.wb.styles.get(sh.style_of(r, c)).hidden
+                    };
+                    let cur = if fx_hidden {
+                        String::new()
+                    } else {
+                        host.format_cell_edit_text(r, c)
+                    };
+                    let badge_txt = format!("{holder} 正在编辑 · 此格已锁定禁用");
+                    let bg = painter.layout_no_wrap(
+                        badge_txt.clone(),
+                        FontId::proportional(11.0),
+                        fx_pal.warn_fg,
+                    );
+                    let pill_w = bg.size().x + 28.0;
+                    let pill_rect = Rect::from_min_size(
+                        egui::pos2(
+                            (ed_rect.right() - pill_w - 6.0).max(ed_rect.left() + 6.0),
+                            ed_rect.center().y - 10.5,
+                        ),
+                        Vec2::new(pill_w, 21.0),
+                    );
+                    let val_clip = Rect::from_min_max(
+                        egui::pos2(ed_rect.left() + 8.0, ed_rect.top()),
+                        egui::pos2(
+                            (pill_rect.left() - 8.0).max(ed_rect.left() + 8.0),
+                            ed_rect.bottom(),
+                        ),
+                    );
+                    if val_clip.width() > 8.0 {
+                        painter.with_clip_rect(val_clip).text(
+                            egui::pos2(val_clip.left(), ed_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &cur,
+                            FontId::proportional(13.0),
+                            fx_pal.text_weak,
+                        );
+                    }
+                    painter.rect(
+                        pill_rect,
+                        4.5,
+                        fx_pal.warn_bg,
+                        Stroke::new(1.0_f32, fx_pal.warn_fg.gamma_multiply(0.45)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui_kit::draw_padlock(
+                        &painter,
+                        Rect::from_center_size(
+                            egui::pos2(pill_rect.left() + 11.0, pill_rect.center().y),
+                            Vec2::splat(11.5),
+                        ),
+                        fx_pal.warn_fg,
+                    );
+                    ui_kit::paint_medium(
+                        &painter,
+                        egui::pos2(pill_rect.left() + 21.0, pill_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &badge_txt,
+                        11.0,
+                        fx_pal.warn_fg,
+                    );
+                    let lresp =
+                        ui.interact(ed_rect, egui::Id::new("fx_locked_row"), Sense::click());
+                    if lresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    }
+                    if lresp.clicked() {
+                        *host.ctx_mut().status = format!(
+                            "{holder} 正在编辑 {}，当前单元格已锁定禁用",
+                            cell_name(r, c)
+                        );
+                    }
+                    let _ = ui.ctx().accesskit_node_builder(lresp.id, |node| {
+                        node.set_role(egui::accesskit::Role::TextInput);
+                        node.set_label(format!("编辑栏（已锁定：{holder} 正在编辑）"));
+                        node.set_value(cur);
+                    });
+                } else {
+                    // 整条输入行都可点：Excel 里点编辑栏空白处就进入编辑，
+                    // 点到的不是文字也要算（标签本身的命中区只有文字那么宽）。
+                    let row_resp = ui.interact(ed_rect, egui::Id::new("fx_row"), Sense::click());
+                    if row_resp.clicked() && host.ctx().editing.is_none() {
+                        host.focus_edit(EditSpot::FormulaBar);
+                        // 不要在 TextEdit 还没画出来的这一帧 request_focus("fx_edit")：
+                        // accesskit 会把「已聚焦但不在节点表里的 id」当成致命错误。
+                        // 下一帧 TextEdit 绘制时会自己 request_focus（见 ed.spot == FormulaBar 分支）。
+                    }
+                    let ed_spot = host.ctx().editing.as_ref().map(|ed| ed.spot);
+                    if ed_spot == Some(EditSpot::Grid) {
+                        // 严格隔离光标所有权：格内编辑时编辑栏仅作实时只读彩色预览，不渲染第二个 TextEdit，
+                        // 避免双 TextEdit 抢焦点与 IME 上下文；点击预览条立即无缝切换至编辑栏编辑并按点击位置落光标。
+                        // 实际文本在下方 CentralPanel (`draw_cell_editor`) 消费完本帧键入后直接绘制到本图层，
+                        // 从而消除编辑栏预览固定滞后 1 帧且缓存 Galley 避免闪烁帧重复排版。
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        fx_grid_preview =
+                            Some((ed_rect, ui.layer_id(), fx_pal.text, row_resp.id, font.clone()));
+                        let fx_preview_pressed = row_resp.is_pointer_button_down_on()
+                            && ui.input(|i| i.pointer.primary_pressed());
+                        if fx_preview_pressed || row_resp.clicked() {
+                            let click_pos = ui.input(|i| {
+                                i.pointer
+                                    .press_origin()
+                                    .or_else(|| i.pointer.interact_pos())
+                            });
+                            host.clear_formula_pick_interaction();
+                            if let Some(ed) = host.ctx_mut().editing.as_mut() {
+                                let target_caret = click_pos
+                                    .map(|p| {
+                                        let max_w = ed_rect.width().max(1.0);
+                                        let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
+                                        let mut job = formula_layout_job_with_caret(
+                                            &ed.buf,
+                                            caret_key,
+                                            font.clone(),
+                                            fx_pal.text,
+                                        );
+                                        job.wrap.max_width = max_w;
+                                        job.wrap.max_rows = 1;
+                                        job.wrap.break_anywhere = true;
+                                        job.wrap.overflow_character = Some('…');
+                                        let galley = ui.ctx().fonts(|f| f.layout_job(job));
+                                        let origin = egui::pos2(
+                                            ed_rect.left(),
+                                            ed_rect.center().y - galley.size().y * 0.5,
+                                        );
+                                        galley
+                                            .cursor_from_pos(p - origin)
+                                            .ccursor
+                                            .index
+                                            .min(ed.buf.chars().count())
+                                    })
+                                    .unwrap_or(ed.caret);
+                                ed.spot = EditSpot::FormulaBar;
+                                ed.mode = EditMode::Edit;
+                                ed.ime_composing = false;
+                                ed.focus_requested = true;
+                                ed.caret = target_caret;
+                                ed.text_selection = None;
+                                ed.caret_override = Some(target_caret);
+                            }
+                            ctx.request_discard("switch_grid_to_fx");
+                        }
+                    } else if ed_spot == Some(EditSpot::FormulaBar) {
+                        // 编辑栏获得焦点：补齐 IME 组字态、Alt+Enter 换行、Tab 提交、Esc 分级关闭与方向键点选引用
+                        host.ensure_recent_fns();
+                        let fx_id = egui::Id::new("fx_edit");
+                        let ime_active = host
+                            .ctx_mut()
+                            .editing
+                            .as_mut()
+                            .is_some_and(|ed| ed.guard_ime_keys(ui.ctx()));
+                        let (alt_enter, shift, ctrl) = ui.input(|i| {
+                            (
+                                i.modifiers.alt && i.key_pressed(Key::Enter),
+                                i.modifiers.shift,
+                                i.modifiers.command,
+                            )
+                        });
+                        if let Some(ed) = host.ctx_mut().editing.as_mut() {
+                            ed.sync_help_dismissed();
+                        }
+                        let help0_key = host
+                            .ctx()
+                            .editing
+                            .as_ref()
+                            .map(|ed| (ed.buf.clone(), ed.caret));
+                        let help0 = {
+                            let recent = host.recent_fns_slice();
+                            host.ctx()
+                                .editing
+                                .as_ref()
+                                .and_then(|ed| formula_help_at_with_recent(&ed.buf, ed.caret, recent))
+                        };
+                        let show_suggestions0 = !host
+                            .ctx()
+                            .editing
+                            .as_ref()
+                            .is_some_and(|ed| ed.is_help_dismissed())
+                            && help0.as_ref().is_some_and(|h| !h.suggestions.is_empty());
+                        let mut pick = None;
+                        let mut help_dismissed_now = false;
+                        let tab_pressed_before_help = ui.ctx().input(|i| i.key_pressed(Key::Tab));
+                        if show_suggestions0 && !ime_active {
+                            if let (Some(h), Some(ed)) = (&help0, host.ctx_mut().editing.as_mut()) {
+                                match formula_help_keys_ext(ui.ctx(), h, &mut ed.complete_idx) {
+                                    FormulaHelpKeyOutcome::Accept(idx) => {
+                                        pick = Some(idx);
+                                    }
+                                    FormulaHelpKeyOutcome::Dismissed => {
+                                        ed.dismiss_help();
+                                        help_dismissed_now = true;
+                                        ui.ctx().input_mut(|i| {
+                                            i.events.retain(|ev| {
+                                                !matches!(
+                                                    ev,
+                                                    egui::Event::Key {
+                                                        key: Key::Escape,
+                                                        pressed: true,
+                                                        ..
+                                                    }
+                                                )
+                                            });
+                                        });
+                                    }
+                                    FormulaHelpKeyOutcome::Navigated
+                                    | FormulaHelpKeyOutcome::None => {}
+                                }
+                            }
+                        }
+                        let picked = pick.is_some();
+                        if let (Some(h), Some(idx)) = (&help0, pick) {
+                            host.apply_formula_help_pick_and_sync(ui.ctx(), fx_id, h, idx, true);
+                        }
+                        // 公式编辑栏方向键点选引用（在 TextEdit 消费方向键前拦截）
+                        let mut arrow_pointed = false;
+                        if !show_suggestions0 && !ime_active {
+                            let arrow = ui.ctx().input(|i| {
+                                if i.key_pressed(Key::ArrowDown) {
+                                    Some((1i32, 0i32))
+                                } else if i.key_pressed(Key::ArrowUp) {
+                                    Some((-1, 0))
+                                } else if i.key_pressed(Key::ArrowRight) {
+                                    Some((0, 1))
+                                } else if i.key_pressed(Key::ArrowLeft) {
+                                    Some((0, -1))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((dr, dc)) = arrow {
+                                let should_point = host.ctx().editing.as_ref().is_some_and(|ed| {
+                                    ed.buf.starts_with('=')
+                                        && (ed.mode == EditMode::Point
+                                            || (ed.mode == EditMode::Enter
+                                                && formula_expects_ref_at_caret(
+                                                    &ed.buf, ed.caret,
+                                                )))
+                                });
+                                if should_point {
+                                    arrow_pointed = true;
+                                    host.step_formula_point_ref(dr, dc, shift, ctrl);
+                                    ui.ctx().input_mut(|i| {
+                                        i.events.retain(|e| {
+                                            !matches!(
+                                                e,
+                                                egui::Event::Key {
+                                                    key: Key::ArrowUp
+                                                        | Key::ArrowDown
+                                                        | Key::ArrowLeft
+                                                        | Key::ArrowRight,
+                                                    ..
+                                                }
+                                            )
+                                        });
+                                    });
+                                }
+                            }
+                        }
+                        // Alt+Enter：在光标处插入换行（经 RunBuffer 同步富文本边界）并自动展开多行编辑栏
+                        if alt_enter && !ime_active {
+                            {
+                                let st = host.ctx_mut();
+                                if let Some(ed) = st.editing.as_mut() {
+                                    let pass = ui.ctx().cumulative_pass_nr();
+                                    if ed.alt_frame != pass {
+                                        let mut rb =
+                                            rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+                                        egui::TextBuffer::insert_text(&mut rb, "\n", ed.caret);
+                                        ed.caret += 1;
+                                        ed.caret_override = Some(ed.caret);
+                                        ed.alt_frame = pass;
+                                        st.editor.fx_expanded = true;
+                                    }
+                                }
+                            }
+                            ui.ctx().input_mut(|i| {
+                                i.consume_key(egui::Modifiers::ALT, Key::Enter);
+                            });
+                        }
+                        let mut clear_pick = picked;
+                        let mut clear_pick_interaction = false;
+                        {
+                            let st = host.ctx_mut();
+                            // 在 TextEdit 绘制前始终先同步光标/选区/焦点覆盖（修复点击补全/点选引用/F4 后首键丢焦或落位错乱）
+                            if let Some(ed) = st.editing.as_mut() {
+                                if let Some((s, e)) = ed.selection_override.take() {
+                                    let len = ed.buf.chars().count();
+                                    let (s, e) = (s.min(len), e.min(len));
+                                    sync_text_edit_cursor(ui.ctx(), fx_id, (s, e));
+                                    ed.caret = e;
+                                } else if let Some(pos) = ed.caret_override.take() {
+                                    let clamped = pos.min(ed.buf.chars().count());
+                                    sync_text_edit_cursor(ui.ctx(), fx_id, (clamped, clamped));
+                                    ed.caret = clamped;
+                                }
+                                if ed.focus_requested {
+                                    ensure_editor_focus_locked(ui.ctx(), fx_id);
+                                }
+                            }
+                            EditState::strip_ime_enabled_on_first_focus(ui.ctx(), fx_id);
+                            // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
+                            let smart = if !picked && !ime_active {
+                                if let Some(ed) = st.editing.as_mut() {
+                                    if ed.buf.starts_with('=')
+                                        && ui.ctx().memory(|m| m.has_focus(fx_id))
+                                    {
+                                        intercept_formula_smart_edit(
+                                            ui.ctx(),
+                                            fx_id,
+                                            ed,
+                                            ime_active,
+                                        )
+                                    } else {
+                                        SmartEditOutcome::default()
+                                    }
+                                } else {
+                                    SmartEditOutcome::default()
+                                }
+                            } else {
+                                SmartEditOutcome::default()
+                            };
+                            if smart.handled {
+                                clear_pick = true;
+                                if let Some(ed) = st.editing.as_mut() {
+                                    if ed.mode == EditMode::Point {
+                                        ed.mode = EditMode::Enter;
+                                    }
+                                    if smart.buf_changed {
+                                        ed.help_dismissed_at = None;
+                                    }
+                                    if let Some(pos) = ed.caret_override.take() {
+                                        let clamped = pos.min(ed.buf.chars().count());
+                                        sync_text_edit_cursor(ui.ctx(), fx_id, (clamped, clamped));
+                                        ed.caret = clamped;
+                                    }
+                                }
+                            }
+                            if let Some(ed) = st.editing.as_mut() {
+                                let mut child = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(ed_rect)
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                );
+                                let layout_caret = egui::TextEdit::load_state(ui.ctx(), fx_id)
+                                    .and_then(|s| s.cursor.char_range())
+                                    .map(|r| r.primary.index)
+                                    .unwrap_or(ed.caret)
+                                    .min(ed.buf.chars().count());
+                                let ed_cache_galley = std::rc::Rc::clone(&ed.cached_galley);
+                                let normal_color = theme::palette().text;
+                                let color_key = normal_color.to_array();
+                                let mut layouter =
+                                    |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                                        let font = egui::TextStyle::Body.resolve(ui.style());
+                                        let f_bits = font.size.to_bits();
+                                        let w_bits = wrap_width.to_bits();
+                                        let caret_key =
+                                            text.starts_with('=').then_some(layout_caret);
+                                        if let Some((ref c_txt, cc, ccol, cf, cw, ref g)) =
+                                            *ed_cache_galley.borrow()
+                                        {
+                                            if cc == caret_key
+                                                && ccol == color_key
+                                                && cf == f_bits
+                                                && cw == w_bits
+                                                && c_txt == text
+                                            {
+                                                return g.clone();
+                                            }
+                                        }
+                                        let mut job = rich_edit::text_job(
+                                            &ed.rich,
+                                            text,
+                                            caret_key,
+                                            font,
+                                            normal_color,
+                                        );
+                                        job.wrap.max_width = wrap_width;
+                                        let g = ui.fonts(|f| f.layout_job(job));
+                                        *ed_cache_galley.borrow_mut() = Some((
+                                            text.to_owned(),
+                                            caret_key,
+                                            color_key,
+                                            f_bits,
+                                            w_bits,
+                                            g.clone(),
+                                        ));
+                                        g
+                                    };
+                                let use_multiline =
+                                    st.editor.fx_expanded || ed.buf.contains('\n');
+                                let mut buffer =
+                                    rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+                                let te = if use_multiline {
+                                    child.add_sized(
+                                        Vec2::new(ed_rect.width(), ed_rect.height()),
+                                        egui::TextEdit::multiline(&mut buffer)
+                                            .id(fx_id)
+                                            .frame(false)
+                                            .desired_rows(3)
+                                            .return_key(Some(egui::KeyboardShortcut::new(
+                                                egui::Modifiers::ALT,
+                                                Key::Enter,
+                                            )))
+                                            .layouter(&mut layouter),
+                                    )
+                                } else {
+                                    child.add_sized(
+                                        Vec2::new(ed_rect.width(), 24.0),
+                                        egui::TextEdit::singleline(&mut buffer)
+                                            .id(fx_id)
+                                            .frame(false)
+                                            .layouter(&mut layouter),
+                                    )
+                                };
+                                ed.selection_format_ui(ui.ctx(), &te);
+                                // UI-24.2：编辑栏在 UIA 里要有名字（值本身由 TextEdit 的 Value 给出）
+                                let _ = ui.ctx().accesskit_node_builder(te.id, |node| {
+                                    node.set_label("编辑栏".to_string());
+                                });
+                                if te.changed() {
+                                    clear_pick = true;
+                                    ed.help_dismissed_at = None;
+                                    ed.dv_error = None;
+                                    if ed.mode == EditMode::Point {
+                                        ed.mode = EditMode::Enter;
+                                    }
+                                }
+                                if te.clicked()
+                                    || te.drag_started()
+                                    || (te.is_pointer_button_down_on()
+                                        && ui.input(|i| i.pointer.primary_pressed()))
+                                {
+                                    clear_pick_interaction = true;
+                                    ed.mode = EditMode::Edit;
+                                }
+                                if picked || ed.caret_override.is_some() {
+                                    let target = ed
+                                        .caret_override
+                                        .take()
+                                        .unwrap_or(ed.caret)
+                                        .min(ed.buf.chars().count());
+                                    sync_text_edit_cursor(ui.ctx(), fx_id, (target, target));
+                                    ed.caret = target;
+                                    ed.text_selection = None;
+                                    ed.focus_requested = true;
+                                } else if let Some((s, e)) = ed.selection_override.take() {
+                                    let len = ed.buf.chars().count();
+                                    let (s, e) = (s.min(len), e.min(len));
+                                    sync_text_edit_cursor(ui.ctx(), fx_id, (s, e));
+                                    ed.caret = e;
+                                    ed.text_selection = (s < e).then_some((s, e));
+                                } else if let Some(te_st) = egui::TextEdit::load_state(ui.ctx(), fx_id)
+                                {
+                                    if let Some(r) = te_st.cursor.char_range() {
+                                        ed.caret = r.primary.index;
+                                        let (lo, hi) = (
+                                            r.primary.index.min(r.secondary.index),
+                                            r.primary.index.max(r.secondary.index),
+                                        );
+                                        ed.text_selection = (lo < hi).then_some((lo, hi));
+                                    }
+                                }
+                                if ed.buf.starts_with('=')
+                                    && ed.caret != layout_caret
+                                    && analyze_formula_parens(&ed.buf, layout_caret)
+                                        != analyze_formula_parens(&ed.buf, ed.caret)
+                                {
+                                    ui.ctx().request_discard("fx_paren_highlight");
+                                }
+                                ed.sync_help_dismissed();
+                                if ed.focus_requested || picked {
+                                    ensure_editor_focus_locked(ui.ctx(), fx_id);
+                                    ed.focus_requested = picked && tab_pressed_before_help;
+                                }
+                                // 锁定编辑栏输入框的 Tab/方向键/Esc 焦点，防止 egui 在 ↑↓ 选候选/选引用或 Tab 补全时夺走焦点！
+                                if te.has_focus() || ui.ctx().memory(|m| m.has_focus(fx_id)) {
+                                    ui.ctx().memory_mut(|m| {
+                                        m.set_focus_lock_filter(fx_id, FORMULA_EDIT_LOCK_FILTER);
+                                    });
+                                }
+                                // 编辑栏键控：仅在非 IME 组字态下响应 Enter / Tab / Escape，并立即消费按键防止同帧 handle_keys 二次触发
+                                if !alt_enter && !ime_active && (te.has_focus() || te.lost_focus())
+                                {
+                                    if !picked && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        if ctrl && shift {
+                                            st.editor.cse_pending = true;
+                                            commit = true;
+                                            commit_adv = None;
+                                        } else if ctrl {
+                                            commit_fill_sel = true;
+                                        } else {
+                                            commit = true;
+                                            commit_adv = Some((if shift { -1 } else { 1 }, 0));
+                                        }
+                                        ui.ctx().input_mut(|i| {
+                                            i.events.retain(|ev| {
+                                                !matches!(
+                                                    ev,
+                                                    egui::Event::Key {
+                                                        key: Key::Enter,
+                                                        pressed: true,
+                                                        ..
+                                                    }
+                                                )
+                                            });
+                                        });
+                                    } else if !help_dismissed_now
+                                        && ui.input(|i| i.key_pressed(Key::Escape))
+                                    {
+                                        cancel = true;
+                                        ui.ctx().input_mut(|i| {
+                                            i.events.retain(|ev| {
+                                                !matches!(
+                                                    ev,
+                                                    egui::Event::Key {
+                                                        key: Key::Escape,
+                                                        pressed: true,
+                                                        ..
+                                                    }
+                                                )
+                                            });
+                                        });
+                                    } else if !show_suggestions0
+                                        && !picked
+                                        && !ctrl
+                                        && ui.input(|i| i.key_pressed(Key::Tab))
+                                    {
+                                        commit = true;
+                                        commit_adv = Some((0, if shift { -1 } else { 1 }));
+                                        ui.ctx().input_mut(|i| {
+                                            i.events.retain(|ev| {
+                                                !matches!(
+                                                    ev,
+                                                    egui::Event::Key {
+                                                        key: Key::Tab,
+                                                        pressed: true,
+                                                        ..
+                                                    }
+                                                )
+                                            });
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if clear_pick {
+                            host.clear_formula_pick_state();
+                        } else if clear_pick_interaction {
+                            host.clear_formula_pick_interaction();
+                        }
+                        let mut drew_formula_help = false;
+                        if !commit
+                            && !commit_fill_sel
+                            && !cancel
+                            && host
+                                .ctx()
+                                .editing
+                                .as_ref()
+                                .is_some_and(|ed| ed.spot == EditSpot::FormulaBar)
+                        {
+                            let help_unchanged = host
+                                .ctx()
+                                .editing
+                                .as_ref()
+                                .zip(help0_key.as_ref())
+                                .is_some_and(|(ed, (b, c))| ed.caret == *c && ed.buf == *b);
+                            let help_now = if help_unchanged {
+                                help0
+                            } else {
+                                let recent = host.recent_fns_slice();
+                                host.ctx().editing.as_ref().and_then(|ed| {
+                                    formula_help_at_with_recent(&ed.buf, ed.caret, recent)
+                                })
+                            };
+                            if let Some(h) = help_now {
+                                let show_suggestions = !host
+                                    .ctx()
+                                    .editing
+                                    .as_ref()
+                                    .is_some_and(|ed| ed.is_help_dismissed())
+                                    && !h.suggestions.is_empty();
+                                if show_suggestions || h.signature.is_some() {
+                                    let selected = host
+                                        .ctx()
+                                        .editing
+                                        .as_ref()
+                                        .map(|ed| ed.complete_idx)
+                                        .unwrap_or(0);
+                                    let action = draw_formula_help(
+                                        ui.ctx(),
+                                        ed_rect,
+                                        &h,
+                                        selected,
+                                        show_suggestions,
+                                    );
+                                    drew_formula_help = true;
+                                    if let Some(idx) = action.picked {
+                                        host.apply_formula_help_pick_and_sync(
+                                            ui.ctx(),
+                                            fx_id,
+                                            &h,
+                                            idx,
+                                            false,
+                                        );
+                                    } else if let Some(arg_idx) = action.clicked_arg {
+                                        host.select_formula_help_arg(ui.ctx(), fx_id, arg_idx);
+                                    } else if action.interacted
+                                        && ui.ctx().input(|i| {
+                                            i.pointer.any_down()
+                                                || i.pointer.any_released()
+                                                || i.raw_scroll_delta.length_sq() > 0.0
+                                        })
+                                    {
+                                        if let Some(ed) = host.ctx_mut().editing.as_mut() {
+                                            ed.focus_requested = true;
+                                        }
+                                        ensure_editor_focus_locked(ui.ctx(), fx_id);
+                                    }
+                                }
+                            }
+                        }
+                        if !drew_formula_help {
+                            clear_formula_help_rect(ui.ctx());
+                        }
+                        // 双击推荐函数（尤其 0 参函数或下方行）时，第二次点击落入 post-pick 宽限区：
+                        // 网格已拦截穿透，这里同步保住编辑栏焦点，防止第二次点击使 fx_edit 失焦。
+                        let absorbed_pos = ui.ctx().input(|i| {
+                            (i.pointer.any_down() || i.pointer.any_released())
+                                .then(|| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                                .flatten()
+                        });
+                        let pointer_absorbed_by_help = !commit
+                            && !commit_fill_sel
+                            && !cancel
+                            && host
+                                .ctx()
+                                .editing
+                                .as_ref()
+                                .is_some_and(|ed| ed.spot == EditSpot::FormulaBar)
+                            && absorbed_pos
+                                .is_some_and(|p| pointer_over_formula_help(ui.ctx(), p));
+                        if pointer_absorbed_by_help {
+                            if let Some(ed) = host.ctx_mut().editing.as_mut() {
+                                ed.focus_requested = true;
+                            }
+                            ensure_editor_focus_locked(ui.ctx(), fx_id);
+                        }
+                        if (picked || arrow_pointed || help_dismissed_now)
+                            && host
+                                .ctx()
+                                .editing
+                                .as_ref()
+                                .is_some_and(|ed| ed.spot == EditSpot::FormulaBar)
+                        {
+                            ensure_editor_focus_locked(ui.ctx(), fx_id);
+                        }
+                    } else {
+                        let (fb_key, cached) = {
+                            let rd = host.ctx();
+                            let sh = rd.wb.sheet(rd.sheet_idx);
+                            let fb_key = grid_render_cache::FormulaBarKey {
+                                sheet_id: sh.identity,
+                                row: r,
+                                col: c,
+                                doc_gen: rd.doc_gen,
+                                wb_epoch: rd.workspace.wb_epoch,
+                                cells: sh.cell_version().clone(),
+                                style_rev: sh.display_style_revision(),
+                                protected: sh.protection.is_some(),
+                            };
+                            let hit = match &rd.caches.normal_page_breaks.formula_bar {
+                                Some((k, text)) if *k == fb_key => Some(text.clone()),
+                                _ => None,
+                            };
+                            (fb_key, hit)
+                        };
+                        let cur: std::sync::Arc<str> = match cached {
+                            Some(text) => text,
+                            None => {
+                                let fx_hidden = {
+                                    let rd = host.ctx();
+                                    let sh = rd.wb.sheet(rd.sheet_idx);
+                                    // 受保护表上「隐藏公式」的格子：公式栏与编辑框都不给看
+                                    sh.protection.is_some()
+                                        && rd.wb.styles.get(sh.style_of(r, c)).hidden
+                                };
+                                let s = if fx_hidden {
+                                    String::new()
+                                } else {
+                                    host.format_cell_edit_text(r, c)
+                                };
+                                let arc: std::sync::Arc<str> = s.into();
+                                host.ctx_mut().caches.normal_page_breaks.formula_bar =
+                                    Some((fb_key, arc.clone()));
+                                arc
+                            }
+                        };
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(ed_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        let fx_a11y = cur.clone();
+                        let resp = child
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(cur.as_ref())
+                                        .family(egui::FontFamily::Proportional)
+                                        .size(13.0),
+                                )
+                                .truncate()
+                                .sense(Sense::click()),
+                            )
+                            .interact(Sense::click());
+                        // UI-24.2/QA-05.1：编辑栏空闲时也要在 UIA 里是 Edit（Excel 就是这样），
+                        // 只读实现是 Label，所以显式给 TextInput 角色 + 值（惰性闭包，无读屏器零分配）。
+                        let _ = ui.ctx().accesskit_node_builder(resp.id, move |node| {
+                            node.set_role(egui::accesskit::Role::TextInput);
+                            node.set_label("编辑栏".to_string());
+                            node.set_value(fx_a11y.as_ref().to_string());
+                        });
+                        if resp.clicked() {
+                            host.focus_edit(EditSpot::FormulaBar);
+                            ctx.request_discard("fx_label_click_focus");
+                        }
+                    }
+                }
+                if commit_fill_sel {
+                    host.commit_edit_fill_selection();
+                    if host.ctx().editing.is_none() {
+                        clear_formula_help_rect(ctx);
+                        for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+                            if ctx.memory(|m| m.has_focus(id)) {
+                                ctx.memory_mut(|m| m.surrender_focus(id));
+                            }
+                        }
+                        ctx.request_discard("fx_edit_commit_fill");
+                    } else {
+                        ctx.request_discard("fx_edit_dv_error");
+                    }
+                } else if commit {
+                    host.commit_edit(commit_adv);
+                    if host.ctx().editing.is_none() {
+                        clear_formula_help_rect(ctx);
+                        for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+                            if ctx.memory(|m| m.has_focus(id)) {
+                                ctx.memory_mut(|m| m.surrender_focus(id));
+                            }
+                        }
+                        ctx.request_discard("fx_edit_commit");
+                    } else {
+                        ctx.request_discard("fx_edit_dv_error");
+                    }
+                } else if cancel {
+                    host.cancel_edit();
+                    clear_formula_help_rect(ctx);
+                    for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
+                        if ctx.memory(|m| m.has_focus(id)) {
+                            ctx.memory_mut(|m| m.surrender_focus(id));
+                        }
+                    }
+                    ctx.request_discard("fx_edit_cancel");
+                } else if fx_click {
+                    // Excel 的 fx 打开插入函数向导；不在这里直接抢编辑栏焦点。
+                    host.open_fn_wizard();
+                }
+                ui.allocate_rect(rect, Sense::hover());
+            });
+    }
+    host.draw_notice_banner(ctx);
+
+    fx_grid_preview
+}
+
+// ============================================================================
+// 6. Phase 4, Phase 5 & Phase 6
+// ============================================================================
+
+/// 帧阶段 4：底部状态栏、工作表底栏、协作光标广播与左右侧边栏（文件树/AI/批注/透视/图表）。
+pub(crate) fn update_phase4_status_bar_and_sidebars(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+) {
+    // ---- 状态栏（22px，最底部） ----
+    // 悬浮卡片外壳：状态栏不再是一条带上边线的灰带，直接坐在页面底色上。
+    let status_pal = theme::palette();
+    let show_start = host.ctx().workspace.show_start;
+    egui::TopBottomPanel::bottom("statusbar")
+        .show_separator_line(false)
+        .exact_height(if show_start {
+            0.0
+        } else {
+            crate::tokens::size::STATUS_H
+        })
+        .frame(egui::Frame::NONE.fill(status_pal.status_bg))
+        .show(ctx, |ui| {
+            if host.ctx().workspace.show_start {
+                return;
+            }
+            let bar = ui.max_rect();
+            let sb_hairline = if status_pal.theme == theme::AppTheme::HighContrast {
+                1.0
+            } else {
+                (1.0 / ctx.pixels_per_point()).min(1.0)
+            };
+            ui.painter().hline(
+                bar.x_range(),
+                bar.top() + sb_hairline * 0.5,
+                Stroke::new(sb_hairline, status_pal.chrome_separator()),
+            );
+            let rects = host.sel_rects();
+            let area: u64 = rects
+                .iter()
+                .map(|&(r1, c1, r2, c2)| {
+                    (r2.saturating_sub(r1) + 1) as u64 * (c2.saturating_sub(c1) + 1) as u64
+                })
+                .sum();
+            let mut stat_mask = host.ctx().app.prefs.stat_mask;
+            let stat = host.selection_stats_label(ui.ctx(), &rects, area, stat_mask);
+            // UI-25 证据：无界面验收时把状态栏这一帧的统计文本、选区与隐藏标记落盘，
+            // 用于对照 Excel UIA 实测口径（截图在 RDP 下不可用）。
+            if let Some(path) = debug_flags::var("SC_STAT_DUMP") {
+                let rd = host.ctx();
+                let sh = rd.wb.sheet(rd.sheet_idx);
+                let hidden = stats_hidden_rows(sh);
+                let mut hr: Vec<u32> = sh.hidden_rows_user.iter().copied().collect();
+                let mut hf: Vec<u32> = sh.hidden_rows.iter().copied().collect();
+                let mut hc: Vec<u32> = sh.hidden_cols.iter().copied().collect();
+                let mut hs: Vec<u32> = hidden.iter().copied().collect();
+                for v in [&mut hr, &mut hf, &mut hc, &mut hs] {
+                    v.sort_unstable();
+                }
+                let body = format!(
+                    "sheet={}\nrects={:?}\nmask={}\nhidden_rows_user={:?}\nhidden_rows={:?}\nhidden_cols={:?}\nhidden_for_stats={:?}\nstat={}\n",
+                    sh.name, rects, stat_mask, hr, hf, hc, hs, stat
+                );
+                let _ = std::fs::write(path, body);
+            }
+            let mut tools_rect = bar;
+            let has_alert_actions = {
+                let rd = host.ctx();
+                rd.doc.calc.manual_calc
+                    || !rd.caches.cycles.is_empty()
+                    || !rd.doc.collab.cancelled_offline_drafts.is_empty()
+                    || rd.doc.collab.cancelled_offline_drafts_dropped > 0
+            };
+            tools_rect.min.x += if has_alert_actions { 172.0 } else { 132.0 };
+            let tools = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt("status_tools")
+                    .max_rect(tools_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.shrink_clip_rect(tools_rect);
+                    if bar.width() < 900.0 {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                    }
+                    ui.add_space(8.0);
+                    // 状态栏只有 22px 高：控件一律压到 18px，否则按钮会顶出面板底边
+                    ui.spacing_mut().interact_size.y = 18.0;
+                    // 缩放百分比
+                    let cur_zoom = host.ctx().doc.view.zoom;
+                    let ztext = format!("{:.0}%", cur_zoom * 100.0);
+                    let (zr, zresp) = ui.allocate_exact_size(Vec2::new(44.0, 18.0), Sense::click());
+                    let z_hov = ui_kit::anim_hover(ui.ctx(), zresp.id.with("hov"), zresp.hovered());
+                    let z_bg = if zresp.is_pointer_button_down_on() {
+                        status_pal.pressed
+                    } else {
+                        ui_kit::lerp_color(Color32::TRANSPARENT, status_pal.hover_on_page, z_hov)
+                    };
+                    if z_bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(zr, 3.0, z_bg);
+                    }
+                    ui.painter().text(
+                        zr.center(),
+                        Align2::CENTER_CENTER,
+                        ztext,
+                        FontId::proportional(11.0),
+                        status_pal.text,
+                    );
+                    ui_kit::focus_ring(ui, &zresp, zr, 3.0);
+                    if zresp.on_hover_text("点击回到 100%").clicked() {
+                        host.set_zoom(1.0);
+                    }
+                    // 从右往左布局，让百分比紧邻缩放控件。
+                    let z_now = host.ctx().doc.view.zoom;
+                    if zoom_step_button(ui, true, z_now < 4.0).clicked() {
+                        host.set_zoom(z_now + 0.1);
+                    }
+                    let mut zoom = host.ctx().doc.view.zoom;
+                    if zoom_bar(ui, &mut zoom) {
+                        host.set_zoom_interactive(zoom, ui.ctx());
+                    }
+                    let z_now = host.ctx().doc.view.zoom;
+                    if zoom_step_button(ui, false, z_now > 0.1).clicked() {
+                        host.set_zoom(z_now - 0.1);
+                    }
+                    // 一键切换主题（浅色 / 护眼 / 深色 / 高对比）
+                    let cur_theme = theme::AppTheme::from_u8(host.ctx().app.prefs.theme);
+                    let theme_short = match cur_theme {
+                        theme::AppTheme::Light => "浅色",
+                        theme::AppTheme::EyeCare => "护眼",
+                        theme::AppTheme::Dark => "深色",
+                        theme::AppTheme::HighContrast => "高对比",
+                    };
+                    let (tr_rect, theme_response) =
+                        ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::click());
+                    let th_hov = ui_kit::anim_hover(
+                        ui.ctx(),
+                        theme_response.id.with("hov"),
+                        theme_response.hovered(),
+                    );
+                    let th_bg = if theme_response.is_pointer_button_down_on() {
+                        status_pal.pressed
+                    } else {
+                        ui_kit::lerp_color(Color32::TRANSPARENT, status_pal.hover_on_page, th_hov)
+                    };
+                    if th_bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(tr_rect, 3.0, th_bg);
+                    }
+                    ui.painter().text(
+                        tr_rect.center(),
+                        Align2::CENTER_CENTER,
+                        theme_short,
+                        FontId::proportional(11.0),
+                        ui_kit::lerp_color(status_pal.text_weak, status_pal.text, th_hov),
+                    );
+                    ui_kit::a11y_name(&theme_response, "切换主题", true, None);
+                    ui_kit::focus_ring(ui, &theme_response, theme_response.rect, 3.0);
+                    if theme_response
+                        .on_hover_text(format!(
+                            "当前主题：{}（点击切换下一主题，或在「文件 → 选项」中设置）",
+                            cur_theme.label()
+                        ))
+                        .clicked()
+                    {
+                        let st = host.ctx_mut();
+                        st.app.prefs.theme = (st.app.prefs.theme + 1) % 4;
+                        st.app.prefs.save();
+                    }
+                    ui.add_space(6.0);
+                    // 三个视图按钮（紧凑 28×20，选中态采用柔和主题绿胶囊）
+                    let (vr, _) = ui.allocate_exact_size(Vec2::new(78.0, 20.0), Sense::hover());
+                    for (i, tip) in ["普通", "页面布局", "分页预览"].iter().enumerate() {
+                        let b = Rect::from_min_size(
+                            egui::pos2(vr.left() + i as f32 * 26.0, vr.top()),
+                            Vec2::new(26.0, 20.0),
+                        );
+                        let resp = ui.interact(b, egui::Id::new(("viewbtn", i)), Sense::click());
+                        let on = host.ctx().doc.view.view_mode == i as u8;
+                        let v_hov = ui_kit::anim_hover(
+                            ui.ctx(),
+                            resp.id.with("hov"),
+                            !on && resp.hovered(),
+                        );
+                        let v_on = ui_kit::anim_toggle(ui.ctx(), resp.id.with("on"), on);
+                        let hov_bg = ui_kit::lerp_color(
+                            Color32::TRANSPARENT,
+                            status_pal.hover_on_page,
+                            v_hov,
+                        );
+                        let fill = ui_kit::lerp_color(hov_bg, status_pal.accent_tint, v_on);
+                        if fill != Color32::TRANSPARENT {
+                            ui.painter()
+                                .rect_filled(b.shrink2(Vec2::new(1.0, 2.0)), 3.0, fill);
+                        }
+                        let col = ui_kit::lerp_color(
+                            ui_kit::lerp_color(status_pal.text_weak, status_pal.text, v_hov),
+                            status_pal.accent,
+                            v_on,
+                        );
+                        let st = Stroke::new(1.2_f32, col);
+                        // Excel 的三个视图图标：普通（行头竖条）、页面布局（页边距）、
+                        // 分页预览（右三分之一填色）
+                        let inner = Rect::from_center_size(b.center(), Vec2::new(13.0, 11.0));
+                        ui.painter()
+                            .rect_stroke(inner, 0.5, st, egui::StrokeKind::Inside);
+                        match i {
+                            0 => {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(
+                                        inner.min + Vec2::new(0.6, 0.6),
+                                        Vec2::new(2.6, inner.height() - 1.2),
+                                    ),
+                                    0.0,
+                                    col.gamma_multiply(0.45),
+                                );
+                            }
+                            1 => {
+                                ui.painter().rect_stroke(
+                                    inner.shrink(2.2),
+                                    0.0,
+                                    Stroke::new(1.0_f32, col.gamma_multiply(0.55)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            _ => {
+                                let x = inner.left() + inner.width() * 0.62;
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(
+                                        egui::pos2(x, inner.top() + 0.6),
+                                        egui::pos2(inner.right() - 0.6, inner.bottom() - 0.6),
+                                    ),
+                                    0.0,
+                                    col.gamma_multiply(0.3),
+                                );
+                                ui.painter().line_segment(
+                                    [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
+                                    st,
+                                );
+                            }
+                        }
+                        ui_kit::a11y_name(&resp, tip, true, Some(on));
+                        ui_kit::focus_ring(ui, &resp, b, 3.0);
+                        let resp = resp.on_hover_text(*tip);
+                        if resp.clicked() {
+                            let st = host.ctx_mut();
+                            match i {
+                                0 => {
+                                    st.doc.view.view_mode = 0;
+                                    st.doc.view.show_pages = false;
+                                    st.doc.view.scroll = Vec2::ZERO;
+                                }
+                                1 => {
+                                    st.doc.view.view_mode = 1;
+                                    st.doc.view.show_pages = false;
+                                    st.doc.view.scroll = Vec2::ZERO;
+                                }
+                                _ => {
+                                    st.doc.view.view_mode = 2;
+                                    st.doc.view.show_pages = true;
+                                    st.doc.view.scroll = Vec2::ZERO;
+                                }
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let (sep_v, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(sep_v, 0.0, status_pal.card_border);
+                    ui.add_space(6.0);
+                    let spot_on = host.ctx().app.prefs.spotlight;
+                    let compact = bar.width() < 760.0;
+                    let (sb_r, sb_resp) = ui.allocate_exact_size(
+                        Vec2::new(if compact { 22.0 } else { 58.0 }, 18.0),
+                        Sense::click(),
+                    );
+                    let spot_hov = ui_kit::anim_hover(
+                        ui.ctx(),
+                        sb_resp.id.with("hov"),
+                        !spot_on && sb_resp.hovered(),
+                    );
+                    let spot_t = ui_kit::anim_toggle(ui.ctx(), sb_resp.id.with("on"), spot_on);
+                    let spot_bg = ui_kit::lerp_color(
+                        ui_kit::lerp_color(
+                            Color32::TRANSPARENT,
+                            status_pal.hover_on_page,
+                            spot_hov,
+                        ),
+                        status_pal.accent_tint,
+                        spot_t,
+                    );
+                    if spot_bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(sb_r, 4.0, spot_bg);
+                    }
+                    let spot_col = ui_kit::lerp_color(
+                        ui_kit::lerp_color(status_pal.text_weak, status_pal.text, spot_hov),
+                        status_pal.accent,
+                        spot_t,
+                    );
+                    ui_icons::draw(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            egui::pos2(
+                                if compact {
+                                    sb_r.center().x
+                                } else {
+                                    sb_r.left() + 10.0
+                                },
+                                sb_r.center().y,
+                            ),
+                            Vec2::splat(12.0),
+                        ),
+                        Icon::Spotlight,
+                        spot_col,
+                    );
+                    ui_kit::a11y_name(&sb_resp, "聚光灯", true, Some(spot_on));
+                    if !compact {
+                        ui.painter().text(
+                            egui::pos2(sb_r.left() + 20.0, sb_r.center().y),
+                            Align2::LEFT_CENTER,
+                            "聚光灯",
+                            FontId::proportional(11.0),
+                            spot_col,
+                        );
+                    }
+                    if sb_resp
+                        .on_hover_text("WPS 阅读聚光灯：高亮当前行与当前列")
+                        .clicked()
+                    {
+                        host.toggle_spotlight();
+                    }
+                    host.draw_audit_status_pill(ui);
+                    let links_len = host.ctx().wb.links.len();
+                    if links_len > 0 {
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("外部链接 {}", links_len))
+                                        .size(11.0)
+                                        .color(status_pal.text),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("点击管理外部工作簿链接（更新 / 更改源 / 断开）")
+                            .clicked()
+                        {
+                            host.ctx_mut().dialogs.formula.xlink_dlg = true;
+                        }
+                    }
+                    let load_tag: Option<(String, Color32)> = {
+                        let rd = host.ctx();
+                        rd.doc
+                            .load
+                            .load_diag
+                            .as_ref()
+                            .filter(|d| !d.is_complete())
+                            .map(|d| {
+                                if sheetcore::xlsx::is_preserved_biff_reference_warning(rd.wb, d) {
+                                    let label = if rd.wb.calc_pending {
+                                        "公式待重算 · 原格式保存限制"
+                                    } else {
+                                        "原格式保存限制"
+                                    };
+                                    (label.into(), status_pal.text)
+                                } else if host.is_biff8_compat_inplace_open(d) {
+                                    (
+                                        format!("原格式受限兼容 {}", d.problems.len()),
+                                        status_pal.warn_fg,
+                                    )
+                                } else if d.has_fatal() {
+                                    (format!("加载问题 {}", d.problems.len()), status_pal.err_fg)
+                                } else {
+                                    (format!("加载提示 {}", d.problems.len()), status_pal.warn_fg)
+                                }
+                            })
+                    };
+                    if let Some((tag, col)) = load_tag {
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(tag).size(11.0).color(col))
+                                    .sense(Sense::click()),
+                            )
+                            .on_hover_text("点击重新查看工作簿加载诊断详情")
+                            .clicked()
+                        {
+                            host.ctx_mut().doc.load.show_load_diag = true;
+                        }
+                    }
+                    // 选区统计放在视图按钮左侧（与 Excel 一致），彻底杜绝与视图图标叠字
+                    if !stat.is_empty() {
+                        ui.add_space(8.0);
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(sep_r, 0.0, status_pal.card_border);
+                        ui.add_space(8.0);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&stat)
+                                    .size(11.0)
+                                    .color(status_pal.text_weak),
+                            )
+                            .truncate(),
+                        );
+                        resp.clone()
+                            .on_hover_text(format!("{stat}\n右键选择统计项或复制结果"));
+                        resp.context_menu(|ui| {
+                            stats_mask_menu(ui, &mut stat_mask, &stat);
+                        });
+                    }
+                },
+            );
+            let mut left_rect = bar;
+            left_rect.max.x = (tools.response.rect.left() - 4.0).max(tools_rect.left());
+            let mut messages = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("status_messages")
+                    .max_rect(left_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            messages.shrink_clip_rect(left_rect);
+            egui::ScrollArea::horizontal()
+                .id_salt("status_alerts")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false, false])
+                .show(&mut messages, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.add_space(8.0);
+                        // Excel 的状态栏左边只写「就绪 / 输入 / 编辑」，不写「单元格模式」这种
+                        // UIA 名称；模式文字本身也是统计菜单的右键入口。
+                        let (mode, status_hover) = {
+                            let rd = host.ctx();
+                            let mode = if rd.editing.is_some() { "输入" } else { "就绪" };
+                            let hov = if rd.status.is_empty() {
+                                "就绪".to_string()
+                            } else {
+                                rd.status.to_string()
+                            };
+                            (mode, hov)
+                        };
+                        ui.label(
+                            egui::RichText::new(mode)
+                                .size(11.0)
+                                .color(status_pal.text_weak),
+                        )
+                        .on_hover_text(status_hover)
+                        .context_menu(|ui| stats_mask_menu(ui, &mut stat_mask, &stat));
+                        let show_updating = {
+                            let rd = host.ctx();
+                            !rd.doc.calc.manual_calc && rd.tasks.recalc_pending()
+                        };
+                        if show_updating {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("正在更新公式")
+                                    .size(11.0)
+                                    .color(status_pal.text),
+                            );
+                        }
+                        let (drafts_len, drafts_dropped) = {
+                            let rd = host.ctx();
+                            (
+                                rd.doc.collab.cancelled_offline_drafts.len(),
+                                rd.doc.collab.cancelled_offline_drafts_dropped,
+                            )
+                        };
+                        if drafts_len > 0 || drafts_dropped > 0 {
+                            ui.add_space(8.0);
+                            let label = host.conflict_drafts_button_label();
+                            let hover = if drafts_dropped > 0 {
+                                format!(
+                                    "本地冲突草稿已达上限：已保留 {} 条，超出上限已丢弃 {} 条；点击导出为 TSV 并复制到剪贴板，右键可清空",
+                                    drafts_len, drafts_dropped,
+                                )
+                            } else {
+                                "将断线取消的未确认编辑导出为 TSV 并复制到剪贴板；右键可清空"
+                                    .into()
+                            };
+                            let mut copy_drafts = false;
+                            let mut clear_drafts = false;
+                            let btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(11.0)
+                                            .color(status_pal.warn_fg),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(hover);
+                            if btn.clicked() {
+                                copy_drafts = true;
+                            }
+                            btn.context_menu(|ui| {
+                                if ui.button("复制冲突草稿 (TSV)").clicked() {
+                                    copy_drafts = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("清空冲突草稿").clicked() {
+                                    clear_drafts = true;
+                                    ui.close_menu();
+                                }
+                            });
+                            if copy_drafts {
+                                host.copy_cancelled_offline_drafts_to_clipboard();
+                            } else if clear_drafts {
+                                host.clear_cancelled_offline_drafts();
+                            }
+                        }
+                        if host.ctx().doc.calc.manual_calc {
+                            ui.add_space(10.0);
+                            let pending = host.ctx().wb.calc_pending;
+                            let txt = if pending {
+                                "手动计算 · 待计算（F9 重算）"
+                            } else {
+                                "手动计算"
+                            };
+                            let color = if pending {
+                                status_pal.warn_fg
+                            } else {
+                                status_pal.text
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(txt).size(11.0).color(color),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("点击按 F9 重算全部公式")
+                                .clicked()
+                            {
+                                host.recalc_all_async();
+                            }
+                        }
+                        // 循环引用：Excel 在状态栏用红字提示「循环引用: C3」，点一下可以跳过去
+                        let cycle_info = {
+                            let rd = host.ctx();
+                            (!rd.caches.cycles.is_empty())
+                                .then(|| (rd.caches.cycles[0], rd.caches.cycles.len()))
+                        };
+                        if let Some((c0, count)) = cycle_info {
+                            let txt = if count > 1 {
+                                format!("循环引用: {} 等 {} 格", cell_name(c0.0, c0.1), count)
+                            } else {
+                                format!("循环引用: {}", cell_name(c0.0, c0.1))
+                            };
+                            ui.add_space(10.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(txt)
+                                            .size(11.0)
+                                            .color(status_pal.err_fg),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("点击跳到参与循环的单元格")
+                                .clicked()
+                            {
+                                {
+                                    let st = host.ctx_mut();
+                                    *st.sel = c0;
+                                    *st.sel_end = c0;
+                                }
+                                host.ensure_visible();
+                            }
+                        }
+                        // 消息区：Excel 只在刚操作完显示提示，几秒后淡出；
+                        // 常驻一行「已打开并重算完成…」会像调试日志。
+                        let now_t = ui.input(|i| i.time);
+                        let (show_msg, status_text) = {
+                            let st = host.ctx_mut();
+                            if *st.status != st.app.status_seen {
+                                st.app.status_seen = st.status.clone();
+                                st.app.status_at = now_t;
+                            }
+                            let sticky = st.status.contains("失败")
+                                || st.status.contains("错误")
+                                || st.status.contains("无法")
+                                || st.status.contains("冲突");
+                            let show = !st.status.is_empty()
+                                && *st.status != "就绪"
+                                && (sticky || now_t - st.app.status_at < 8.0);
+                            (show, show.then(|| st.status.clone()))
+                        };
+                        if show_msg && ui.cursor().left() + 18.0 < left_rect.right() {
+                            ui.add_space(6.0);
+                            let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
+                            host.show_queued_paste(ui);
+                            if let Some(txt) = status_text {
+                                ui.add_sized(
+                                    [max_width, 18.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(&txt)
+                                            .size(11.0)
+                                            .color(status_pal.text_weak),
+                                    )
+                                    .truncate()
+                                    .halign(egui::Align::Min),
+                                )
+                                .on_hover_text(&txt);
+                            }
+                        }
+                    })
+                });
+            if stat_mask != host.ctx().app.prefs.stat_mask {
+                let st = host.ctx_mut();
+                st.app.prefs.stat_mask = stat_mask;
+                st.app.prefs.save();
+            }
+        });
+
+    // ---- WPS 32px 单行合体底栏（工作表标签 + 分割条 + 横向滚动条） ----
+    host.draw_wps_bottom_bar(ctx);
+    host.ctx_mut().app.tree.pump();
+    host.poll_ai(ctx);
+    // 选区或工作表变化时把光标及多格选区范围广播出去（支持多表跨页实时追踪）
+    {
+        let st = host.ctx_mut();
+        if let (Some(net), Some(peer)) = (st.net.as_ref(), st.doc.collab.peer.as_ref()) {
+            let cur_pos = (
+                *st.sheet_idx,
+                st.sel.0,
+                st.sel.1,
+                st.sel_end.0,
+                st.sel_end.1,
+            );
+            if st.doc.collab.last_cursor != Some(cur_pos) {
+                st.doc.collab.last_cursor = Some(cur_pos);
+                net.broadcast_cursor(Cursor {
+                    sheet: *st.sheet_idx,
+                    site: peer.site,
+                    name: st.app.my_name.clone(),
+                    color: (peer.site % 7) as u8,
+                    row: st.sel.0,
+                    col: st.sel.1,
+                    end_row: Some(st.sel_end.0),
+                    end_col: Some(st.sel_end.1),
+                });
+            }
+        }
+    }
+    let mut to_open: Option<PathBuf> = None;
+    let mut close_tree = false;
+    let show_tree = {
+        let r = host.ctx();
+        r.app.tree_open && !r.workspace.show_start && !r.app.backstage
+    };
+    if show_tree {
+        let tree_pal = theme::palette();
+        ui_kit::left_side_panel_card("files", 252.0, 200.0..=420.0)
+            .fill(tree_pal.surface_subtle())
+            .show(ctx, |ui, _inner_w| {
+                let (picked, closed) = host.ctx_mut().app.tree.ui_in_card(ui, true);
+                to_open = picked;
+                close_tree = closed;
+            });
+    }
+    if close_tree {
+        host.ctx_mut().app.tree_open = false;
+    }
+    if let Some(p) = to_open {
+        host.open_any(p);
+    }
+    if !host.ctx().app.backstage {
+        host.recovery_dialog(ctx);
+        host.ctx_mut().app.version_history.show(ctx);
+    }
+    let show_ai = {
+        let r = host.ctx();
+        !r.workspace.show_start && !r.app.backstage && r.ai.open
+    };
+    if show_ai {
+        host.draw_ai_panel(ctx);
+    } else {
+        host.ctx_mut().ai.ai_panel_rect = None;
+    }
+    let show_comments = {
+        let r = host.ctx();
+        !r.workspace.show_start && !r.app.backstage && r.comments_panel.open
+    };
+    if show_comments {
+        host.draw_comments_panel(ctx);
+    }
+    let show_sidebars = {
+        let r = host.ctx();
+        !r.workspace.show_start && !r.app.backstage
+    };
+    if show_sidebars {
+        host.draw_pivot_sidebar(ctx);
+        host.draw_chart_studio_sidebar(ctx);
+    }
+}
+
+/// 帧阶段 5：中央网格与开始页渲染、键盘命令分发、编辑栏零滞后预览、Chrome 多 pass 同步与后台视图。
+pub(crate) fn update_phase5_central_grid_and_chrome_sync(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    fx_grid_preview: Option<FxGridPreview>,
+) -> bool {
+    // 先汇总本帧所有已渲染的 ui_kit 模态对话框标记，避免 `pre_center_chrome.dialog_modal` 与
+    // `CentralPanel` 内更新后的 `self.dialog_modal` 不一致导致非表内对话框打开时反复 discard。
+    host.ctx_mut().chrome.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
+    let clean_typing_surface_before =
+        is_clean_grid_typing_surface(host.has_any_non_grid_overlay(), ctx);
+    let pre_center_chrome = host.center_chrome_key();
+    let pre_editing_some = host.ctx().editing.is_some();
+
+    let center_pal = theme::palette();
+    let show_start_panel = host.ctx().workspace.show_start;
+    egui::CentralPanel::default()
+        .frame(if show_start_panel {
+            egui::Frame::NONE
+        } else {
+            egui::Frame::NONE.fill(center_pal.grid_bg)
+        })
+        .show(ctx, |ui| {
+            let cmd_consumed = if !host.ctx().app.backstage {
+                // 应用级命令（保存/打开/新建/打印/撤销）先过命令表：
+                // 开始页也要能用 Ctrl+N / Ctrl+O，模态对话框与编辑态则让路。
+                host.handle_command_keys(ctx)
+            } else {
+                false
+            };
+            if host.ctx().workspace.show_start {
+                host.home_page(ui);
+            } else {
+                // 汇总所有本帧已渲染的 ui_kit 模态对话框，彻底防止未手写进布尔表的弹窗键盘/点击穿透到网格
+                host.ctx_mut().chrome.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
+                let run_grid_keys = {
+                    let r = host.ctx();
+                    !r.app.backstage && !r.chrome.dialog_modal && !cmd_consumed
+                };
+                if run_grid_keys {
+                    // 对话框打开/本帧刚由 Enter 关闭、或应用级快捷键已在本帧执行时，键盘不能落到网格；
+                    // 否则 Ctrl+Z/Y/S 会二次触发，或焦点在关闭按钮上按 Enter 推进选区。
+                    host.handle_keys(ctx);
+                }
+                // 网格画布采用全宽通栏布局，与上方编辑栏及下方工作表标签条严丝合缝，
+                // 仅在顶边绘制 1 物理像素细分隔线，去除旧版左右 8px 夹缝与四角遮罩。
+                let avail = ui.available_rect_before_wrap();
+                let hairline = if center_pal.theme == theme::AppTheme::HighContrast {
+                    1.0
+                } else {
+                    (1.0 / ctx.pixels_per_point()).min(1.0)
+                };
+                let inner = Rect::from_min_max(
+                    egui::pos2(avail.left(), avail.top() + hairline),
+                    avail.max,
+                );
+                let mut grid_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                grid_ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                host.draw_grid(&mut grid_ui, ctx);
+                ui.painter().hline(
+                    avail.x_range(),
+                    avail.top() + hairline * 0.5,
+                    Stroke::new(hairline, center_pal.chrome_separator()),
+                );
+                // 父 ui 只占位、不注册控件：Sense::hover 的整块矩形会盖在网格上面抢 hover
+                ui.advance_cursor_after_rect(avail);
+                if host.ctx().interaction.clear_grid_focus {
+                    if let Some(id) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
+                    }
+                    ctx.memory_mut(|m| m.stop_text_input());
+                    host.ctx_mut().interaction.clear_grid_focus = false;
+                }
+            }
+        });
+
+    // 格内编辑时在 draw_cell_editor 消费完本帧键入之后再绘制编辑栏只读彩色预览：
+    // 连续打字零 1 帧滞后、零额外 pass、且 Galley 缓存命中率在闪烁/松键帧接近 100%。
+    if let Some((ed_rect, layer_id, text_color, row_id, font)) = fx_grid_preview
+        && let Some(ed) = host
+            .ctx()
+            .editing
+            .as_ref()
+            .filter(|ed| ed.spot == EditSpot::Grid)
+    {
+        let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
+        let color_key = text_color.to_array();
+        let f_bits = font.size.to_bits();
+        let max_w = ed_rect.width().max(1.0);
+        let w_bits = max_w.to_bits();
+        let galley = {
+            let hit = ed
+                .cached_fx_preview_galley
+                .borrow()
+                .as_ref()
+                .filter(|(t, cc, ccol, cf, cw, _)| {
+                    *cc == caret_key
+                        && *ccol == color_key
+                        && *cf == f_bits
+                        && *cw == w_bits
+                        && t == &ed.buf
+                })
+                .map(|(_, _, _, _, _, g)| g.clone());
+            hit.unwrap_or_else(|| {
+                let mut job =
+                    formula_layout_job_with_caret(&ed.buf, caret_key, font, text_color);
+                job.wrap.max_width = max_w;
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                job.wrap.overflow_character = Some('…');
+                let g = ctx.fonts(|f| f.layout_job(job));
+                *ed.cached_fx_preview_galley.borrow_mut() =
+                    Some((ed.buf.clone(), caret_key, color_key, f_bits, w_bits, g.clone()));
+                g
+            })
+        };
+        let pos = egui::pos2(ed_rect.left(), ed_rect.center().y - galley.size().y * 0.5);
+        ctx.layer_painter(layer_id)
+            .with_clip_rect(ed_rect)
+            .galley(pos, galley, text_color);
+        let a11y_val = ed.buf.clone();
+        let _ = ctx.accesskit_node_builder(row_id, move |node| {
+            node.set_role(egui::accesskit::Role::TextInput);
+            node.set_label("编辑栏".to_string());
+            node.set_value(a11y_val);
+        });
+    }
+
+    let post_center_chrome = host.center_chrome_key();
+    let (post_editing_some, nav_streak) = {
+        let r = host.ctx();
+        (r.editing.is_some(), r.app.multipass_nav_streak)
+    };
+    match decide_chrome_sync(
+        &pre_center_chrome,
+        &post_center_chrome,
+        pre_editing_some,
+        post_editing_some,
+        nav_streak,
+    ) {
+        ChromeSyncAction::ImmediateDiscard(reason) => {
+            host.ctx_mut().app.multipass_nav_streak = 0;
+            ctx.request_discard(reason);
+        }
+        ChromeSyncAction::BoundedDiscard(reason) => {
+            let st = host.ctx_mut();
+            st.app.multipass_nav_streak = st.app.multipass_nav_streak.saturating_add(1);
+            ctx.request_discard(reason);
+        }
+        ChromeSyncAction::DeferredRepaint => {
+            ctx.request_repaint();
+        }
+        ChromeSyncAction::None => {
+            if ctx.output(|o| o.num_completed_passes) == 0 && !ctx.will_discard() {
+                host.ctx_mut().app.multipass_nav_streak = 0;
+            }
+        }
+    }
+
+    host.backstage_ui(ctx);
+
+    clean_typing_surface_before
+}
+
+/// 帧阶段 6：自截图、空闲休眠重绘调度、诊断/加载遮罩、退出推进、收尾探针与纯净打字事件清理。
+pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    cpu_usage: Option<f32>,
+    frame_start: Instant,
+    clean_typing_surface_before: bool,
+) {
+    // 自截图：等界面稳定两帧再抓，避免抓到第一帧的半成品
+    {
+        let st = host.ctx_mut();
+        if let Some(path) = st.probes.shot_path.clone() {
+            st.probes.shot_frames += 1;
+            let at = debug_flags::var("SC_SHOT_FRAMES")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(8);
+            let delay_ms = debug_flags::var("SC_SHOT_DELAY_MS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            if st.probes.shot_frames >= at
+                && !st.probes.shot_sent
+                && st.app.t0.elapsed().as_millis() as u64 >= delay_ms
+            {
+                st.probes.shot_sent = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            } else if st.probes.shot_frames >= at + 40
+                && (st.probes.shot_frames - at) % 40 == 0
+            {
+                st.probes.shot_sent = false;
+            }
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = shot {
+                match save_color_image(&path, &img) {
+                    Ok(()) => eprintln!(
+                        "[shot] 已保存 {} ({}×{})",
+                        path.display(),
+                        img.size[0],
+                        img.size[1]
+                    ),
+                    Err(e) => eprintln!("[shot] 保存失败: {e:#}"),
+                }
+                st.probes.shot_path = None;
+                if debug_flags::is_set("SC_SHOT_EXIT") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // 真正空闲休眠：无后台任务且未连入协作房间时不再无条件定时唤醒；
+        // 后台任务/网络事件/SessionMonitor/字体与图片解码会在状态变化时主动 wake.request_repaint()。
+        let busy_ui = st.tasks.reorder.is_some()
+            || st.tasks.busy
+            || st.tasks.saving.is_some()
+            || st.tasks.open_rx.is_some()
+            || st.tasks.recalc_cancel.is_some()
+            || st.doc.calc.bg_deps_rx.is_some()
+            || st.doc.calc.bg_recalc_rx.is_some()
+            || st.app.bg_print_rx.is_some()
+            || st.app.bg_printers_rx.is_some()
+            || st.pivot_ui.bg_rx.is_some()
+            || st.tasks.audit_verify_rx.is_some()
+            || st.tasks.audit_sync_rx.is_some()
+            || st.tasks.open_aux_rx.is_some()
+            || st.workspace.tabs.iter().any(|t| {
+                matches!(
+                    t,
+                    TabSlot::Parked(d)
+                        if d.core.tasks.audit_verify_rx.is_some()
+                            || d.core.tasks.audit_sync_rx.is_some()
+                            || d.core.tasks.open_aux_rx.is_some()
+                )
+            })
+            || st.ai.busy;
+        let ants_animating = !st.workspace.show_start
+            && !st.app.backstage
+            && st
+                .clipboard
+                .clip
+                .as_ref()
+                .is_some_and(|c| c.sheet == *st.sheet_idx)
+            && ctx.input(|i| i.focused)
+            && st
+                .clipboard
+                .clip_copied_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        if let Some(delay) =
+            compute_idle_repaint_interval(busy_ui, ants_animating, st.net.is_some())
+        {
+            ctx.request_repaint_after(delay);
+        }
+    }
+
+    if debug_flags::has_any_sc() {
+        // 图标状态条：SC_STATE_STRIP=1 画「常态 / 悬停 / 按下 / 选中 / 禁用」五列，核对背景与灰阶
+        if debug_flags::is_set("SC_STATE_STRIP") {
+            let p = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("state_strip"),
+            ));
+            p.rect_filled(ctx.screen_rect(), 0.0, Color32::WHITE);
+            let icons = [
+                Icon::Paste,
+                Icon::Cut,
+                Icon::Filter,
+                Icon::Chart,
+                Icon::Fill,
+                Icon::Sum,
+            ];
+            let states = ["常态", "悬停", "按下", "选中", "禁用"];
+            for (si, name) in states.iter().enumerate() {
+                let x = 120.0 + si as f32 * 90.0;
+                p.text(
+                    egui::pos2(x, 18.0),
+                    Align2::CENTER_CENTER,
+                    *name,
+                    FontId::proportional(12.0),
+                    Color32::from_gray(90),
+                );
+            }
+            for (ii, icon) in icons.iter().enumerate() {
+                let y = 48.0 + ii as f32 * 72.0;
+                p.text(
+                    egui::pos2(10.0, y + 22.0),
+                    Align2::LEFT_CENTER,
+                    format!("{icon:?}"),
+                    FontId::proportional(11.0),
+                    Color32::from_gray(110),
+                );
+                for si in 0..5 {
+                    let st_pal = theme::palette();
+                    let x = 80.0 + si as f32 * 90.0;
+                    let bg = match si {
+                        1 => st_pal.hover,
+                        2 | 3 => st_pal.pressed,
+                        _ => Color32::TRANSPARENT,
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        p.rect_filled(
+                            Rect::from_min_size(egui::pos2(x, y), egui::vec2(72.0, 44.0)),
+                            3.0,
+                            bg,
+                        );
+                    }
+                    let enabled = si != 4;
+                    let col = if enabled {
+                        st_pal.text
+                    } else {
+                        st_pal.text_muted
+                    };
+                    ui_icons::draw_excel(
+                        &p,
+                        Rect::from_center_size(egui::pos2(x + 36.0, y + 22.0), Vec2::splat(32.0)),
+                        *icon,
+                        col,
+                        enabled,
+                    );
+                }
+            }
+        }
+        // 图标对照表：SC_ICON_SHEET=16|20|24|32 时按该尺寸铺满全部图标，
+        // 每格带边框和名字，配合 SC_SHOT 截图做清晰度评审；=1 走旧的位图/矢量并排。
+        if let Some(sheet) = debug_flags::var("SC_ICON_SHEET") {
+            if let Ok(sz) = sheet.parse::<f32>() {
+                let screen = ctx.screen_rect();
+                let p = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("icon_sheet_size"),
+                ));
+                p.rect_filled(screen, 0.0, Color32::WHITE);
+                let cols = 12usize;
+                let cell_w = (screen.width() / cols as f32).floor();
+                let rows = ui_icons::ALL_ICONS.len().div_ceil(cols);
+                let cell_h = ((screen.height() - 34.0) / rows.max(1) as f32).floor();
+                p.text(
+                    egui::pos2(8.0, 6.0),
+                    Align2::LEFT_TOP,
+                    format!("图标 {}px × {} 个", sz as i32, ui_icons::ALL_ICONS.len()),
+                    FontId::proportional(12.0),
+                    Color32::from_gray(60),
+                );
+                for (i, icon) in ui_icons::ALL_ICONS.iter().enumerate() {
+                    let cx = (i % cols) as f32 * cell_w;
+                    let cy = 26.0 + (i / cols) as f32 * cell_h;
+                    p.rect_stroke(
+                        Rect::from_min_size(
+                            egui::pos2(cx, cy),
+                            egui::vec2(cell_w - 1.0, cell_h - 1.0),
+                        ),
+                        0.0,
+                        Stroke::new(1.0_f32, Color32::from_gray(224)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let icon_rect =
+                        Rect::from_min_size(egui::pos2(cx + 8.0, cy + 8.0), Vec2::splat(sz));
+                    ui_icons::draw_excel(&p, icon_rect, *icon, Color32::from_gray(70), true);
+                    p.text(
+                        egui::pos2(cx + 8.0 + sz + 6.0, cy + 8.0),
+                        Align2::LEFT_TOP,
+                        format!("{icon:?}"),
+                        FontId::proportional(9.0),
+                        Color32::from_gray(110),
+                    );
+                }
+                host.commit_edit_before_close(ctx);
+                return;
+            }
+        }
+        if debug_flags::is_set("SC_ICON_SHEET") {
+            let screen = ctx.screen_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("icon_sheet"),
+            ));
+            p.rect_filled(screen, 0.0, Color32::WHITE);
+            let col_w = 74.0;
+            let row_h = 84.0;
+            for (i, icon) in ui_icons::SHEET_ICONS.iter().enumerate() {
+                let cx = 18.0 + (i % 15) as f32 * col_w;
+                let cy = 24.0 + (i / 15) as f32 * row_h;
+                crate::ui_png::draw(
+                    &p,
+                    Rect::from_min_size(egui::pos2(cx, cy), Vec2::splat(32.0)),
+                    *icon,
+                    true,
+                );
+                ui_icons::draw_vec_color(
+                    &p,
+                    Rect::from_min_size(egui::pos2(cx, cy + 34.0), Vec2::splat(32.0)),
+                    *icon,
+                );
+                p.text(
+                    egui::pos2(cx, cy + 70.0),
+                    Align2::LEFT_TOP,
+                    format!("{icon:?}"),
+                    FontId::proportional(9.0),
+                    Color32::from_gray(110),
+                );
+            }
+        }
+        // 探针：SC_DEMO_OVERLAY=1 时注入一次「正在打开」状态，用来截遮罩的图；
+        // 只在无界面取证时用，不影响正常路径。
+        if debug_flags::is_set("SC_DEMO_OVERLAY") && host.ctx().tasks.open_label.is_none() {
+            static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if ONCE.set(()).is_ok() {
+                let (_tx, rx) = std::sync::mpsc::channel();
+                let st = host.ctx_mut();
+                st.tasks.open_rx = Some(rx);
+                st.tasks.busy = true;
+                st.tasks.open_label = Some("demo.xlsx".to_string());
+                st.tasks.open_started = Some(Instant::now());
+            }
+        }
+        if debug_flags::is_set("SC_FIND_ALL_EMPTY") && !host.ctx_mut().find.find_all_open {
+            static ONCE2: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if ONCE2.set(()).is_ok() {
+                let st = host.ctx_mut();
+                st.find.find_all_open = true;
+                st.find.find_all = Default::default();
+            }
+        }
+    }
+    // UI-29.3：加载/重算遮罩（保留顶部标题栏可切标签/关窗，显示真实字节百分比、转换阶段，并支持点击取消或按 Esc 取消）。
+    {
+        let st = host.ctx_mut();
+        if st.tasks.busy && st.tasks.open_rx.is_some() {
+            if let Some(label) = st.tasks.open_label.clone() {
+                let secs = st
+                    .tasks
+                    .open_started
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                let prog = st.tasks.open_ctrl.as_ref().and_then(|c| c.progress());
+                let stage = st.tasks.open_ctrl.as_deref().and_then(open_load_stage_label);
+                let (title, detail) = format_open_overlay(&label, stage, prog, secs);
+                if let Some(st_lbl) = stage {
+                    let short = open_display_name(&label);
+                    let next_status = format!("{st_lbl}：{short}…");
+                    if *st.status != next_status {
+                        *st.status = next_status;
+                    }
+                }
+                if ui_kit::loading_overlay_cancellable(ctx, title, &detail, prog, true) {
+                    if let Some(ctrl) = st.tasks.open_ctrl.take() {
+                        ctrl.cancel();
+                    }
+                    st.tasks.busy = false;
+                    st.tasks.open_rx = None;
+                    st.tasks.open_aux_rx = None;
+                    st.tasks.open_aux_pending = false;
+                    st.tasks.base_hash_rx = None;
+                    st.tasks.open_baseline_fp = None;
+                    st.tasks.open_tracked_revs.clear();
+                    st.tasks.open_label = None;
+                    st.tasks.open_started = None;
+                    st.tasks.open_path = None;
+                    st.doc.calc.open_edited_keys.clear();
+                    st.doc.calc.open_edited_keys_overflow = false;
+                    *st.status = "已取消打开".into();
+                }
+            } else {
+                let done = st
+                    .tasks
+                    .recalc_done
+                    .as_ref()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or(0);
+                let total = st
+                    .tasks
+                    .recalc_total
+                    .as_ref()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or(0);
+                let p = if total > 0 {
+                    Some(done as f32 / total as f32)
+                } else {
+                    None
+                };
+                if ui_kit::loading_overlay_cancellable(
+                    ctx,
+                    "正在重算",
+                    &format!("{done} / {total} 个公式，Esc 或点击取消"),
+                    p,
+                    true,
+                ) {
+                    if let Some(cancel) = &st.tasks.recalc_cancel {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    host.commit_edit_before_close(ctx);
+    host.advance_save_and_exit(ctx);
+    if debug_flags::has_any_sc() {
+        // QA-07.3 重算探针：装载完成后自动发起一次后台全量重算
+        if debug_flags::is_set("SC_RECALC_PROBE")
+            && host.ctx().tasks.open_rx.is_none()
+            && !host.ctx().wb.sheets.is_empty()
+        {
+            let mut g = RECALC_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                let now = Instant::now();
+                *g = Some(RecalcProbe {
+                    start: now,
+                    last_frame: now,
+                    frames: 0,
+                    gaps: Vec::new(),
+                });
+                drop(g);
+                eprintln!("[recalc] 探针发起后台全量重算");
+                host.recalc_async(None);
+            } else if !host.ctx().tasks.busy {
+                let rp = g.take().unwrap();
+                let rd = host.ctx();
+                let b1 = rd.wb.sheets[0]
+                    .get(0, 1)
+                    .map(|c| format!("{:?}", c.value))
+                    .unwrap_or_else(|| "空".into());
+                let (_n, p50, p95, mx) = probe_stats(&mut rp.gaps.clone());
+                eprintln!(
+                    "[recalc] 收尾 用时 {:.2}s 帧数={} 帧间隔 p50={p50:.2}ms p95={p95:.2}ms max={mx:.2}ms 状态={} B1={}",
+                    rp.start.elapsed().as_secs_f32(),
+                    rp.frames,
+                    rd.status,
+                    b1
+                );
+                if debug_flags::is_set("SC_RECALC_EXIT") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        // 重算进行中：记帧间隔，证明窗口还在画
+        if debug_flags::is_set("SC_RECALC_PROBE") {
+            let mut g = RECALC_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rp) = g.as_mut() {
+                if rp.frames > 0 {
+                    rp.gaps.push(rp.last_frame.elapsed().as_secs_f64() * 1000.0);
+                }
+                rp.last_frame = Instant::now();
+                rp.frames += 1;
+                // 不请求重绘的话 eframe 只在有输入时画，量出来的是空闲间隔
+                ctx.request_repaint();
+            }
+        }
+        // QA-07.3 保存探针：装载完成后发起一次保存，量保存期间帧时延
+        if debug_flags::is_set("SC_SAVE_PROBE")
+            && host.ctx().tasks.open_rx.is_none()
+            && !host.ctx().wb.sheets.is_empty()
+        {
+            let mut g = SAVE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(Instant::now());
+                drop(g);
+                eprintln!("[save] 探针发起保存");
+                host.save(false);
+            } else if host.ctx().tasks.saving.is_none() {
+                let t = g.take().unwrap();
+                eprintln!(
+                    "[save] 收尾 用时 {:.2}s 状态={}",
+                    t.elapsed().as_secs_f32(),
+                    host.ctx().status
+                );
+                if debug_flags::is_set("SC_SAVE_EXIT") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        // QA-07.2：本帧 update() 构建耗时（滚动探针）
+        if debug_flags::is_set("SC_SCROLL_PROBE") {
+            let mut g = SCROLL_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = g.as_mut() {
+                if let Some(t0) = p.build.take() {
+                    p.builds.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+    }
+    {
+        let st = host.ctx_mut();
+        if let Some(hook) = &st.clipboard.grid_paste {
+            hook.end_frame(
+                !st.workspace.show_start
+                    && !st.app.backstage
+                    && !st.chrome.dialog_modal
+                    && st.editing.is_none()
+                    && st.interaction.ctx_menu.is_none()
+                    && st.interaction.dv_open.is_none()
+                    && !st.dialogs.format.fmt_dlg
+                    && !st.dialogs.collab_chart_app.profile_open
+                    && !st.dialogs.collab_chart_app.about_open
+                    && !st.dialogs.collab_chart_app.help_open
+                    && !st.chrome.keytips
+                    && !ctx.wants_keyboard_input(),
+            );
+        }
+        if let Some(probe) = st.probes.frame_probe.as_mut() {
+            if st.tasks.open_rx.is_some() && !debug_flags::is_set("SC_FRAME_ALL") {
+                probe.previous_start = None;
+            } else if probe.sample(frame_start, cpu_usage) {
+                st.probes.frame_probe = None;
+                if debug_flags::is_set("SC_FRAME_EXIT") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        if !st.probes.key_seq.is_empty()
+            || !st.probes.type_seq.is_empty()
+            || !st.probes.cmd_seq.is_empty()
+        {
+            ctx.request_repaint();
+        }
+    }
+    // 仅在纯净网格 / 格内编辑 / 编辑栏打字热路径上清空已消费的 Key/Text/Ime 事件：
+    // 1. 消除 egui 0.31 `wants_repaint_after()` 因事件非空引发的 3 帧/KeyDown + 3 帧/KeyUp = 6 帧 VSync 级联重绘风暴；
+    // 2. 避免 egui-winit 在 `ime_rect_px` 未变化时每键重复触发 Win32 `ImmSetCompositionWindow`/`ImmSetCandidateWindow`；
+    // 3. 若本帧存在任意对话框/浮窗/侧边栏/菜单/KeyTips，或刚被快捷键切开，或焦点位于名称框/功能区/对话框控件，
+    //    则保留键盘事件，确保 `Memory::end_pass` 的 Tab/Shift+Tab/方向键焦点遍历与浮窗交互完全正常。
+    let focused_grid_or_editor = ctx.memory(|m| {
+        m.focused().is_none_or(|id| {
+            id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit")
+        })
+    });
+    if clean_typing_surface_before
+        && is_clean_grid_typing_surface(host.has_any_non_grid_overlay(), ctx)
+        && focused_grid_or_editor
+    {
+        ctx.input_mut(|i| {
+            i.events.retain(|ev| {
+                !matches!(
+                    ev,
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)
+                )
+            });
+        });
+    }
+}
+
+// ============================================================================
+// 7. Standalone Zero-SheetApp Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_chrome_key() -> CenterChromeKey {
+        CenterChromeKey {
+            doc_uid: 1,
+            sheet_idx: 0,
+            sel: (0, 0),
+            sel_end: (0, 0),
+            extra_sel_len: 0,
+            doc_gen: 1,
+            edit_spot: None,
+            edit_mode: None,
+            ribbon_tab: 1,
+            ribbon_collapsed: false,
+            show_start: false,
+            show_formulas: false,
+            backstage: false,
+            dialog_modal: false,
+            overlay_fp: 0,
+        }
+    }
+
+    #[test]
+    fn chrome_sync_decisions_distinguish_immediate_bounded_and_deferred() {
+        let pre = sample_chrome_key();
+        assert_eq!(
+            decide_chrome_sync(&pre, &pre, false, false, 0),
+            ChromeSyncAction::None
+        );
+
+        let mut nav = pre;
+        nav.sel = (1, 0);
+        nav.sel_end = (1, 0);
+        assert_eq!(
+            decide_chrome_sync(&pre, &nav, false, false, 0),
+            ChromeSyncAction::BoundedDiscard("chrome_sync_after_center")
+        );
+        assert_eq!(
+            decide_chrome_sync(&pre, &nav, false, false, 1),
+            ChromeSyncAction::BoundedDiscard("chrome_sync_after_center")
+        );
+        assert_eq!(
+            decide_chrome_sync(&pre, &nav, false, false, 2),
+            ChromeSyncAction::DeferredRepaint
+        );
+
+        let mut edit_start = pre;
+        edit_start.edit_spot = Some(EditSpot::Grid);
+        assert_eq!(
+            decide_chrome_sync(&pre, &edit_start, false, true, 5),
+            ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+        );
+
+        let mut tab_flip = pre;
+        tab_flip.ribbon_tab = 2;
+        assert_eq!(
+            decide_chrome_sync(&pre, &tab_flip, false, false, 3),
+            ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+        );
+
+        for mut changed in [pre, pre, pre, pre, pre] {
+            changed.overlay_fp = 42;
+            assert_eq!(
+                decide_chrome_sync(&pre, &changed, false, false, 4),
+                ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+            );
+        }
+        let mut backstage = pre;
+        backstage.backstage = true;
+        assert_eq!(
+            decide_chrome_sync(&pre, &backstage, false, false, 4),
+            ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+        );
+        let mut start_page = pre;
+        start_page.show_start = true;
+        assert_eq!(
+            decide_chrome_sync(&pre, &start_page, false, false, 4),
+            ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+        );
+        let mut collapsed = pre;
+        collapsed.ribbon_collapsed = true;
+        assert_eq!(
+            decide_chrome_sync(&pre, &collapsed, false, false, 4),
+            ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+        );
+    }
+
+    #[test]
+    fn idle_repaint_schedule_prioritizes_busy_then_ants_then_net_then_sleep() {
+        assert_eq!(
+            compute_idle_repaint_interval(true, true, true),
+            Some(Duration::from_millis(120))
+        );
+        assert_eq!(
+            compute_idle_repaint_interval(false, true, true),
+            Some(Duration::from_millis(166))
+        );
+        assert_eq!(
+            compute_idle_repaint_interval(false, false, true),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(compute_idle_repaint_interval(false, false, false), None);
+    }
+
+    #[test]
+    fn window_geom_preserves_unmaximized_bounds_and_rejects_tiny_windows() {
+        let normal = next_saved_window_geom(
+            false,
+            100,
+            50,
+            1280,
+            800,
+            None,
+            (None, None, None, None),
+        );
+        assert_eq!(normal, (100, 50, 1280, 800, false));
+
+        // Maximizing must keep the prior unmaximized rectangle while setting maximized=true.
+        let max_geom = next_saved_window_geom(
+            true,
+            -8,
+            -8,
+            1920,
+            1080,
+            Some(normal),
+            (None, None, None, None),
+        );
+        assert_eq!(max_geom, (100, 50, 1280, 800, true));
+
+        // Tiny transient resize (<760x420) must preserve previous saved bounds.
+        let tiny = next_saved_window_geom(
+            false,
+            10,
+            10,
+            300,
+            200,
+            Some(normal),
+            (None, None, None, None),
+        );
+        assert_eq!(tiny, normal);
+    }
+
+    #[test]
+    fn clean_typing_surface_respects_overlay_flag() {
+        let ctx = egui::Context::default();
+        assert!(is_clean_grid_typing_surface(false, &ctx));
+        assert!(!is_clean_grid_typing_surface(true, &ctx));
+    }
+}

@@ -1738,14 +1738,16 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/collaboration/rejoin.rs", 2),
     ("crates/app/src/column_clip.rs", 1),
     ("crates/app/src/csv_import.rs", 1),
+    ("crates/app/src/ctx_menu_ops.rs", 1),
     ("crates/app/src/data_reorder.rs", 4),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/fill_ops.rs", 7),
     ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/find_replace.rs", 1),
+    ("crates/app/src/frame_pipeline.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 29),
+    ("crates/app/src/main.rs", 27),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
@@ -1792,11 +1794,12 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/fill_ops.rs", 26),
     ("crates/app/src/find_navigation.rs", 2),
     ("crates/app/src/find_replace.rs", 3),
+    ("crates/app/src/frame_pipeline.rs", 3),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 44), // 仅在线 self.wb；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 41), // 仅在线 self.wb；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
@@ -2046,6 +2049,7 @@ fn ui_modules_must_not_call_bare_value_display() {
         "crates/app/src/backstage_ui.rs",
         "crates/app/src/small_dialogs/",
         "crates/app/src/doc_io/dialogs.rs",
+        "crates/app/src/ctx_menu_ops.rs",
     ];
 
     let app_src = root.join("crates/app/src");
@@ -2457,6 +2461,8 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/doc_io/dialogs.rs",
     "crates/app/src/doc_io/xlinks.rs",
     "crates/app/src/doc_io/tabs.rs",
+    "crates/app/src/frame_pipeline.rs",
+    "crates/app/src/ctx_menu_ops.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
