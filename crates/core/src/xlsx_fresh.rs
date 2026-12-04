@@ -303,23 +303,6 @@ fn build_merge_cells_xml(merges: &[(u32, u32, u32, u32)], prefix: &str) -> Strin
     out
 }
 
-fn filter_xml_for_sheet(sheet: &Sheet) -> String {
-    match sheet.filter.as_ref() {
-        Some(f)
-            if !sheet.tables.iter().any(|t| {
-                t.header_row
-                    && t.range.0 <= f.range.0
-                    && t.range.1 <= f.range.1
-                    && t.range.2 >= f.range.2
-                    && t.range.3 >= f.range.3
-            }) =>
-        {
-            crate::patch::auto_filter_xml(f)
-        }
-        _ => String::new(),
-    }
-}
-
 pub(super) fn patch_auto_filter(
     root_open_tag: &str,
     footer: &str,
@@ -585,7 +568,7 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
             (!sheet.protected_ranges.is_empty()).then_some(sheet.protected_ranges.as_slice()),
         );
     }
-    if let Some(f) = &sheet.filter
+    if let Some(f) = super::worksheet_filter(sheet)
         && !f.has_any_color_filter()
     {
         shell = crate::patch::insert_auto_filter(&shell, &crate::patch::auto_filter_xml(f));
@@ -6664,13 +6647,10 @@ fn try_parallel_rebuild_from_clean_shell(
         footer = patch_merge_cells(root_open_tag, &footer, &sheet.merges, prefix);
     }
 
-    let has_color_filter = sheet
-        .filter
-        .as_ref()
-        .is_some_and(|f| f.has_any_color_filter());
+    let has_color_filter = super::worksheet_filter(sheet).is_some_and(|f| f.has_any_color_filter());
     let handled_filter = sheet.filter_dirty && !has_color_filter;
     if handled_filter {
-        let af_xml = filter_xml_for_sheet(sheet);
+        let af_xml = super::filter_xml_for_sheet(sheet);
         footer = patch_auto_filter(root_open_tag, &footer, &af_xml, prefix);
     }
 
@@ -6801,10 +6781,7 @@ fn write_rebuilt_sheet(
             crate::patch::layout_xml::styled_columns_root(&header, &scanned.root_qname, &col_updates)?;
     }
 
-    let has_color_filter = sheet
-        .filter
-        .as_ref()
-        .is_some_and(|f| f.has_any_color_filter());
+    let has_color_filter = super::worksheet_filter(sheet).is_some_and(|f| f.has_any_color_filter());
     let handled_filter = sheet.filter_dirty && !has_color_filter;
     let handled_layout = sheet.layout_dirty;
     let layout_changes = if handled_layout || handled_filter {
@@ -6831,7 +6808,7 @@ fn write_rebuilt_sheet(
         footer = patch_merge_cells(&scanned.root_open_tag, &footer, &sheet.merges, prefix);
     }
     if handled_filter {
-        let af_xml = filter_xml_for_sheet(sheet);
+        let af_xml = super::filter_xml_for_sheet(sheet);
         footer = patch_auto_filter(&scanned.root_open_tag, &footer, &af_xml, prefix);
     }
 

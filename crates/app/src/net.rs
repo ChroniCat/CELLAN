@@ -143,6 +143,16 @@ pub enum NetEvent {
         kind: sheetcore::sync::SheetMetaKind,
         snapshot: bool,
     },
+    /// Table filters are validated by the host UI against its live workbook,
+    /// in the same event order as other members' operations.
+    TableFilterRequest {
+        site: u32,
+        conn: u64,
+        revision: usize,
+        sheet: usize,
+        kind: sheetcore::sync::SheetMetaKind,
+        done: Sender<()>,
+    },
     /// 自己申请编辑被拒绝
     LockDeny { holder: u32, holder_name: String, sheet: usize, row: u32, col: u32 },
     /// 自己发起的写入/格式/合并因他人持有活跃租约被宿主驳回
@@ -639,6 +649,7 @@ struct RoomRoster {
     table_image_sync_members: HashMap<u32, u64>,
     pivot_sync_members: HashMap<u32, u64>,
     validation_sync_members: HashMap<u32, u64>,
+    table_filter_members: HashMap<u32, u64>,
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -686,6 +697,7 @@ impl RoomRoster {
             table_image_sync_members: HashMap::new(),
             pivot_sync_members: HashMap::new(),
             validation_sync_members: HashMap::new(),
+            table_filter_members: HashMap::new(),
         }
     }
 
@@ -816,6 +828,7 @@ impl RoomRoster {
                 self.table_image_sync_members.remove(&site);
                 self.pivot_sync_members.remove(&site);
                 self.validation_sync_members.remove(&site);
+                self.table_filter_members.remove(&site);
             }
             self.names.remove(&site);
         }
@@ -2327,6 +2340,7 @@ pub struct Net {
     table_image_sync_cap: Arc<AtomicBool>,
     pivot_sync_cap: Arc<AtomicBool>,
     validation_sync_cap: Arc<AtomicBool>,
+    table_filter_cap: Arc<AtomicBool>,
     shift_host: Option<Arc<CellShiftHost>>,
     shift_pending: ShiftPending,
     room_tx_pending: RoomTxPending,
@@ -4886,6 +4900,9 @@ impl Net {
     pub(crate) fn supports_pivot_sync(&self) -> bool {
         self.pivot_sync_cap.load(Ordering::Acquire)
     }
+    pub(crate) fn supports_table_filters(&self) -> bool {
+        self.table_filter_cap.load(Ordering::Acquire)
+    }
     pub(crate) fn supports_validation_sync(&self) -> bool {
         self.supports_conditional_paste() && self.validation_sync_cap.load(Ordering::Acquire)
     }
@@ -5766,9 +5783,69 @@ impl Net {
         }
     }
 
+    /// Full and delta introductions both carry the current table state in the
+    /// overlay. Keeping filter events out of the generic metadata log also keeps
+    /// clients predating this message variant able to decode the whole snapshot.
+    pub(crate) fn publish_table_filter(
+        &self,
+        sheet: usize,
+        author: Option<(u32, u64, usize)>,
+        kind: Option<sheetcore::sync::SheetMetaKind>,
+        accepted: bool,
+    ) -> bool {
+        let Some(host) = self.shift_host.as_ref() else { return false };
+        let _order = lock_unpoison(&host.order);
+        let revision = lock_unpoison(&host.structs).len();
+        let roster = lock_unpoison(&host.roster);
+        if let Some((site, conn, expected_rev)) = author {
+            if roster.table_filter_members.get(&site) != Some(&conn) {
+                return false;
+            }
+            let Some(peer) = roster.sender_of(site) else { return false };
+            if revision != expected_rev || host.needs_ack(site, conn) || kind.is_none() {
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
+                return false;
+            }
+            if !accepted {
+                // The author reserved a save watermark for this edit. A correction
+                // settles that reservation even though the table itself did not change.
+                drop(roster);
+                let Some(kind) = kind else { return false };
+                let seq = lock_unpoison(&host.wm).bump();
+                let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind };
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
+                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                return false;
+            }
+        }
+        let Some(kind) = kind else { return false };
+        let site = author.map_or(self.site, |(site, ..)| site);
+        let peers: Vec<_> = roster.peers.iter().filter_map(|(&id, (conn, tx, _))| {
+            (id != site && roster.table_filter_members.get(&id) == Some(conn)).then(|| tx.clone())
+        }).collect();
+        drop(roster);
+        let seq = lock_unpoison(&host.wm).bump();
+        if !peers.is_empty() {
+            let msg = Msg::SheetMetaOp { site, sheet, ts: 0, kind };
+            let _ = self.cmd.send(Cmd::Deliver(peers, RoomChange::Message(msg)));
+        }
+        emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+        true
+    }
+
     /// 广播工作表高频非单元格元数据变更（列宽/行高/隐藏/冻结/批注/超链接/筛选/工作表标签）。
     /// 返回 `true` 表示载荷合法并已提交发送队列；超限或非法载荷返回 `false`（调用方不得误标为已同步）。
     pub fn broadcast_sheet_meta(&self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) -> bool {
+        if matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
+            if !self.supports_table_filters() || !self.is_live() || !kind.valid(sheet)
+                || !serde_json::to_vec(&kind).is_ok_and(|bytes| bytes.len() < MAX_PLAIN_LINE - 1024)
+            {
+                return false;
+            }
+            if self.hosting {
+                return self.publish_table_filter(sheet, None, Some(kind), true);
+            }
+        }
         if matches!(kind, sheetcore::sync::SheetMetaKind::ThreadChange { .. }) && !self.supports_thread_changes() {
             let _ = self.evt_tx.send(NetEvent::Error("请先升级协作宿主，当前操作包含需保护的批注会话更改".into()));
             return false;
@@ -6966,6 +7043,7 @@ fn host_initialized(
                                 overlay_unicode_labels,
                                 pivot_sync,
                                 validation_sync,
+                                table_filter_sync,
                             } => {
                                 can_sort.store(sort_permutation, Ordering::Release);
                                 let use_compact_v3 = binary_v3 && compact_v3;
@@ -7057,6 +7135,11 @@ fn host_initialized(
                                         r.pivot_sync_members.insert(site, conn_id);
                                     } else {
                                         r.pivot_sync_members.remove(&site);
+                                    }
+                                    if table_filter_sync && cell_shifts && full_tx_overlay {
+                                        r.table_filter_members.insert(site, conn_id);
+                                    } else {
+                                        r.table_filter_members.remove(&site);
                                     }
                                     if validation_sync && conditional_paste && full_tx_overlay && cell_shifts && room_tx {
                                         r.validation_sync_members.insert(site, conn_id);
@@ -7193,6 +7276,7 @@ fn host_initialized(
                                         table_image_sync: true,
                                         pivot_sync: true,
                                         validation_sync: true,
+                                        table_filter_sync: true,
                                         sort_permutation: true,
                                         structural_ack: true,
                                         thread_changes: true,
@@ -7633,6 +7717,7 @@ fn host_initialized(
                                     overlay_unicode_labels: false,
                                     pivot_sync,
                                     validation_sync,
+                                    table_filter_sync,
                                 })
                                 .unwrap();
                                 broadcast_line_to(&other_peers, hello);
@@ -8349,6 +8434,25 @@ fn host_initialized(
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));
                                     continue;
                                 }
+                                if matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
+                                    if lock_unpoison(&roster).table_filter_members.get(&conn_site) != Some(&hello_conn_id) {
+                                        continue;
+                                    }
+                                    let revision = lock_unpoison(&structs).len();
+                                    let (done, wait) = channel();
+                                    if evt_tx.send(NetEvent::TableFilterRequest {
+                                        site: conn_site, conn: hello_conn_id, revision, sheet, kind, done,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                    drop(_order);
+                                    // A subsequent delegated save from this sender must see
+                                    // the decision, but the host UI needs room_order to publish it.
+                                    if wait.recv_timeout(Duration::from_secs(12)).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let (kind, include_sender) =
                                     match apply_host_thread_meta(&host_threads, sheet, kind, true) {
                                         Ok(pair) => pair,
@@ -8843,6 +8947,7 @@ fn host_initialized(
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
         validation_sync_cap: Arc::new(AtomicBool::new(true)),
+        table_filter_cap: Arc::new(AtomicBool::new(true)),
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
         sheet_names,
@@ -9271,6 +9376,8 @@ fn join_session(
     let pivot_sync_cap_reader = pivot_sync_cap.clone();
     let validation_sync_cap = Arc::new(AtomicBool::new(false));
     let validation_sync_cap_reader = validation_sync_cap.clone();
+    let table_filter_cap = Arc::new(AtomicBool::new(false));
+    let table_filter_cap_reader = table_filter_cap.clone();
     let shift_pending: ShiftPending = Default::default();
     let shift_pending_reader = shift_pending.clone();
     let room_tx_pending: RoomTxPending = Default::default();
@@ -9703,6 +9810,7 @@ fn join_session(
                                 overlay_unicode_labels: true,
                                 pivot_sync: true,
                                 validation_sync: true,
+                                table_filter_sync: true,
                                 base_hash: if synced_once || force_snapshot {
                                     String::new()
                                 } else {
@@ -9734,6 +9842,7 @@ fn join_session(
                             table_image_sync,
                             pivot_sync,
                             validation_sync,
+                            table_filter_sync,
                             sort_permutation,
                             structural_ack,
                             thread_changes,
@@ -9838,6 +9947,7 @@ fn join_session(
                             table_image_sync_cap_reader.store(table_image_sync, Ordering::Release);
                             pivot_sync_cap_reader.store(pivot_sync, Ordering::Release);
                             validation_sync_cap_reader.store(validation_sync, Ordering::Release);
+                            table_filter_cap_reader.store(table_filter_sync && cell_shifts && full_tx_overlay, Ordering::Release);
                             thread_changes_for_reader.store(thread_changes, Ordering::Release);
                             palette_for_reader.store(palette_styles, Ordering::Release);
                             got_welcome = true;
@@ -10247,7 +10357,8 @@ fn join_session(
                             }
                         }
                         Msg::SheetMetaOp { site: msite, sheet, ts: _, kind } => {
-                            if !in_initial_snapshot
+                            let correction = msite == 0 && matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. });
+                            if !in_initial_snapshot && !correction
                                 && msite != site
                                 && min_saved_wm_for_reader.load(Ordering::Acquire)
                                     > last_wm_for_reader.load(Ordering::Acquire)
@@ -10534,7 +10645,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, table_filter_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
@@ -11063,6 +11174,7 @@ mod integrity_tests {
             overlay_unicode_labels: false,
             pivot_sync: false,
             validation_sync: false,
+            table_filter_sync: false,
         };
         let mut w = write_half;
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
@@ -12211,6 +12323,7 @@ mod integrity_tests {
             overlay_unicode_labels: false,
             pivot_sync: false,
             validation_sync: false,
+            table_filter_sync: false,
         };
         let frame = sess.seal(&serde_json::to_string(&hello).unwrap());
         write_line(&mut w, &frame).unwrap();

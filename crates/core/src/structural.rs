@@ -609,6 +609,7 @@ impl Sheet {
         if n == 0 || from == at {
             return;
         }
+        self.separate_table_filter();
         let rows = axis == crate::refs::Axis::Row;
         let lo = from.min(at);
         let hi = (from + n).max(at + n);
@@ -1204,16 +1205,19 @@ impl Sheet {
             if !straddling.is_empty() {
                 self.tables = straddling;
                 self.shift_tables(&del_ms);
+                self.separate_table_filter();
                 if rows {
                     self.adjust_tables_for_row_insert(at, n);
                 } else {
                     self.shift_tables(&ins_ms);
                 }
+                self.separate_table_filter();
                 kept.extend(std::mem::take(&mut self.tables));
                 changed = true;
             }
             self.tables = kept;
             self.tables_dirty |= changed;
+            self.sync_table_filter_bounds();
         }
 
         // 13. Drawing anchors (pictures, textboxes, chart anchors) & PageSetup.
@@ -1583,6 +1587,7 @@ impl Sheet {
                 changed = true;
             }
         }
+        self.sync_table_filter_bounds();
         if changed {
             self.tables_dirty = true;
         }
@@ -1793,7 +1798,23 @@ impl Sheet {
         self.freeze_dirty = true;
     }
 
+    fn sync_table_filter_bounds(&mut self) {
+        for table in &mut self.tables {
+            self.filter_dirty |= table.sync_filter_bounds();
+        }
+        // Preserve the historical single-table representation after remapping.
+        // A worksheet filter, when present, always retains its own slot.
+        if self.filter.is_none() && let [table] = self.tables.as_mut_slice() {
+            self.filter = table.filter.take().map(|f| *f);
+        }
+    }
+
     fn shift_filter(&mut self, shift: &MappedShift) {
+        // A table can expand at its trailing edge, unlike an ordinary AutoFilter.
+        // Shift it with its own column metadata, including the single-table legacy slot.
+        if shift.n != 0 {
+            self.separate_table_filter();
+        }
         let Some(f) = &mut self.filter else { return };
         if shift.n == 0 {
             return;
@@ -1898,6 +1919,7 @@ impl Sheet {
                     }
                     true
                 } else {
+                    self.filter_dirty |= t.filter.is_some();
                     changed = true;
                     false
                 }
@@ -1939,10 +1961,12 @@ impl Sheet {
                 }
                 true
             } else {
+                self.filter_dirty |= t.filter.is_some();
                 changed = true;
                 false
             }
         });
+        self.sync_table_filter_bounds();
         if changed {
             self.tables_dirty = true;
         }
@@ -2769,6 +2793,7 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
             sheet.tables_dirty |= (first, end) != (r1, r2);
             (table.range.0, table.range.2) = (first, end);
         }
+        sheet.sync_table_filter_bounds();
         crate::transform::CoordTransform::from_multi_insert(
             sheet_idx,
             crate::refs::Axis::Row,
@@ -2776,6 +2801,7 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
         )
         .apply_workbook_references(wb);
         wb.sheets[sheet_idx].apply_table_row_fills(fills);
+        wb.refresh_table_filter_rows(sheet_idx);
     }
     if inherits {
         let total = last + grouped.len() as u32;
@@ -3017,6 +3043,7 @@ impl Sheet {
         let Some(del_map) = RowDeleteMap::from_intervals(intervals) else {
             return;
         };
+        self.separate_table_filter();
         if del_map.intervals.len() == 1 {
             let (lo, hi) = del_map.intervals[0];
             self.delete_rows(lo, hi - lo + 1);
@@ -3309,11 +3336,13 @@ impl Sheet {
                     }
                     true
                 } else {
+                    self.filter_dirty |= t.filter.is_some();
                     changed = true;
                     false
                 }
             });
             self.tables_dirty |= changed;
+            self.sync_table_filter_bounds();
         }
         let max_row = crate::sync::MAX_ROWS - 1;
         let map_anchor_point = |v: u32| del_map.map_freeze_or_clamp(v).min(max_row);
@@ -3498,6 +3527,7 @@ pub fn delete_row_intervals_wb(
         return;
     };
     wb.sheets[sheet_idx].delete_row_intervals(&del_map.intervals);
+    wb.refresh_table_filter_rows(sheet_idx);
 
     for sheet in &mut wb.sheets {
         let own_name = sheet.name.clone();

@@ -1130,6 +1130,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
             style_name: "TableStyleMedium2".into(),
             totals_fns: vec!["none".into(), "sum".into(), "none".into()],
             calculated_columns: Default::default(),
+            filter: None,
         });
 
         // AutoFilter at rows 17..=20, cols 0..=2

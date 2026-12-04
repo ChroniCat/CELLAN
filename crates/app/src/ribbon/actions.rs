@@ -226,11 +226,14 @@ impl SheetApp {
                     st.tip = Some("当前工作簿没有批注可导出".into());
                 }
             }
-            "DataFilter" => {
-                st.checked = self.wb.sheet(self.sheet_idx).filter.is_some();
+            "DataFilter" | "SortFilterToggle" => {
+                st.checked = self.selected_filter().is_some();
                 if st.checked {
                     st.tip = Some("筛选已启用：再点一次取消".into());
                 }
+            }
+            "FilterClear" | "SortFilterClear" | "FilterReapply" | "SortFilterReapply" => {
+                st.enabled = self.selected_filter().is_some_and(|f| f.has_any_active());
             }
             "FreezeTopRow" => st.checked = self.wb.sheet(self.sheet_idx).freeze == Some((1, 0)),
             "FreezeFirstColumn" => {

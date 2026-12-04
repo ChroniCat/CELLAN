@@ -3812,6 +3812,87 @@ fn conditional_paste_room_host_enforces_rich_format_permission_on_unlocked_cell(
 }
 
 #[test]
+fn room_table_filters_growth_hides_new_nonmatch_and_replays_visibility_on_both_peers() {
+    use sheetcore::{Cell, Value, sort_filter::Filter, table::Table};
+    let env = crate::test_env::TestEnv::new("room-filtered-growth");
+    for single in [true, false] {
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let sh = wb.sheet_mut(0);
+            let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+            let mut left = Filter::new(3, 0, 4, 1);
+            left.allows.insert(0, ["keep".into()].into_iter().collect());
+            sh.set(3, 0, text("Kind"));
+            sh.set(3, 1, text("Region"));
+            sh.set(4, 0, text("keep"));
+            sh.tables.push(Table {
+                name: "Orders".into(),
+                display: "Orders".into(),
+                range: left.range,
+                columns: vec!["Kind".into(), "Region".into()],
+                column_ids: vec![1, 2],
+                ..Default::default()
+            });
+            if single {
+                // A lone imported ListObject can use the legacy worksheet slot.
+                // Its first non-matching row must be hidden even with an empty old mask.
+                sh.filter = Some(left);
+            } else {
+                sh.tables[0].filter = Some(Box::new(left));
+                let mut other = Filter::new(3, 3, 6, 3);
+                other.allows.insert(3, ["yes".into()].into_iter().collect());
+                sh.set(3, 3, text("Active"));
+                sh.set(4, 3, text("yes"));
+                sh.set(5, 3, text("yes"));
+                sh.set(6, 3, text("no"));
+                sh.tables.push(Table {
+                    name: "Accounts".into(),
+                    display: "Accounts".into(),
+                    range: other.range,
+                    columns: vec!["Active".into()],
+                    column_ids: vec![1],
+                    filter: Some(Box::new(other)),
+                    ..Default::default()
+                });
+                sh.hidden_rows.insert(6);
+            }
+            sh.hidden_rows_user.insert(8);
+        });
+        let check = |app: &SheetApp, grown: bool| {
+            let sh = app.wb.sheet(0);
+            let left = sh.filter_for_range((3, 0, if grown { 5 } else { 4 }, 1)).unwrap();
+            assert!(left.allows[&0].contains("keep"));
+            assert!(!sh.hidden_rows.contains(&4));
+            assert_eq!(sh.hidden_rows.contains(&5), grown, "single={single}, grown={grown}");
+            assert_eq!(sh.hidden_rows.contains(&6), !single);
+            assert!(sh.hidden_rows_user.contains(&8));
+            if !single {
+                assert!(sh.filter_for_range((3, 3, 6, 3)).unwrap().allows[&3].contains("yes"));
+            }
+        };
+        check(&host, false);
+        check(&guest, false);
+        guest.sel = (5, 0);
+        guest.sel_end = guest.sel;
+        guest.begin_edit(Some("drop".into()));
+        assert!(guest.commit_edit(None), "{}", guest.status);
+        for (step, grown) in [true, false, true].into_iter().enumerate() {
+            if step > 0 {
+                assert!(guest.apply_undo(grown), "{}", guest.status);
+            }
+            until(&mut host, &mut guest, |h, g| {
+                [h, g].iter().all(|app| {
+                    let sh = app.wb.sheet(0);
+                    sh.tables[0].range.2 == if grown { 5 } else { 4 }
+                        && sh.value(5, 0) == if grown { Value::Text("drop".into()) } else { Value::Empty }
+                })
+            });
+            check(&host, grown);
+            check(&guest, grown);
+        }
+    }
+}
+
+#[test]
 fn room_table_growth_and_cell_images_converge_on_live_peers_undo_and_late_join() {
     use sheetcore::{Cell, Value, cell_images::CellImage, table::Table};
     let env = crate::test_env::TestEnv::new("room-table-cell-image");

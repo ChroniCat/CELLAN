@@ -85,7 +85,12 @@ fn strings(args: &JsonValue, key: &str) -> Result<Vec<String>, String> {
 
 fn filter_plan(sh: &Sheet, rect: Region, args: &JsonValue) -> Result<RulePlan, String> {
     let op = text(args, "operation")?;
-    if sh.filter.as_ref().is_some_and(|f| f.range != rect) {
+    let target_table = sh.tables.iter().any(|t| t.filter_range() == Some(rect));
+    if !target_table && sh.tables.iter().any(|t| intersects(t.range, rect)) {
+        return Err("表格筛选范围必须与表头和数据行完全一致，不含汇总行".into());
+    }
+    if !target_table && sh.filter.as_ref().is_some_and(|f| f.range != rect &&
+        !sh.tables.iter().any(|t| t.filter_range() == Some(f.range))) {
         return Err("已有筛选器使用另一范围；请明确移除原范围的筛选后再创建".into());
     }
     if op == "remove" {
@@ -102,12 +107,12 @@ fn filter_plan(sh: &Sheet, rect: Region, args: &JsonValue) -> Result<RulePlan, S
     if !(rect.1..=rect.3).contains(&c) {
         return Err("筛选列不在指定范围内".into());
     }
-    if op == "clear_column" && sh.filter.is_none() {
+    if op == "clear_column" && sh.filter_for_range(rect).is_none() {
         return Ok(RulePlan::Filter(None));
     }
     let mut f = sh
-        .filter
-        .clone()
+        .filter_for_range(rect)
+        .cloned()
         .unwrap_or_else(|| Filter::new(rect.0, rect.1, rect.2, rect.3));
     f.clear_col_all(c);
     match op {
@@ -281,7 +286,7 @@ impl RulePlan {
     pub(super) fn summary(&self, sh: &Sheet, rect: Region) -> (String, String) {
         match self {
             Self::Filter(f) => (
-                filter_description(sh.filter.as_ref()),
+                filter_description(sh.filter_for_range(rect)),
                 filter_description(f.as_ref()),
             ),
             Self::Conditional(kind) => {
@@ -347,16 +352,26 @@ impl RulePlan {
         match self {
             Self::Filter(next) => {
                 let si = app.sheet_idx;
-                let old = app.wb.sheet(si).filter.clone();
+                let old = app.wb.sheet(si).filter_for_range(rect).cloned();
                 if old == next {
                     return Ok(());
                 }
+                if app.block_unsynced_filter_edit(rect, "AI 筛选") {
+                    return Err(app.status.clone());
+                }
                 let hidden = app.wb.sheet(si).hidden_rows.clone();
                 let sh = app.wb.sheet_mut(si);
-                sh.filter = next;
-                sh.filter_dirty = true;
+                if let Some(name) = sh.tables.iter().find(|t| t.filter_range() == Some(rect)).map(|t| t.name.clone()) {
+                    sh.set_table_filter(&name, rect, next);
+                } else {
+                    sh.separate_table_filter();
+                    sh.filter = next;
+                    sh.filter_dirty = true;
+                }
                 app.recalc_filter_hidden_on(si);
-                app.record_filter_undo("AI 筛选", old, hidden);
+                if !app.record_filter_undo_for_range("AI 筛选", old, hidden, rect) {
+                    return Err(app.status.clone());
+                }
             }
             Self::Conditional(Some(kind)) => app.add_cf_with_opts(vec![rect], kind, false),
             Self::Conditional(None) => app.clear_cf(),
@@ -366,4 +381,34 @@ impl RulePlan {
         }
         Ok(())
     }
+}
+
+#[test]
+fn table_filter_ai_targets_one_range_and_keeps_ordinary_filter_and_other_table() {
+    let _env = crate::test_env::TestEnv::new("table-ai-filter");
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    let sh = app.wb.sheet_mut(0);
+    let ordinary = Filter::new(9, 0, 12, 0);
+    sh.filter = Some(ordinary.clone());
+    for (name, c) in [("Left", 0), ("Right", 2)] {
+        let f = Filter::new(0, c, 3, c + 1);
+        sh.tables.push(sheetcore::table::Table {
+            name: name.into(), display: name.into(), range: f.range,
+            columns: vec!["Key".into(), "Note".into()], filter: Some(Box::new(f)),
+            ..Default::default()
+        });
+    }
+    let args = json!({"operation":"values","column":"C","values":["east"]});
+    let rect = (0,2,3,3);
+    assert!(filter_plan(sh, (0,1,3,2), &args).is_err());
+    filter_plan(sh, rect, &args).unwrap().apply(&mut app, rect).unwrap();
+    assert!(app.wb.sheet(0).filter_at(1,2).unwrap().allows[&2].contains("east"));
+    filter_plan(app.wb.sheet(0), rect, &json!({"operation":"remove"})).unwrap()
+        .apply(&mut app, rect).unwrap();
+    assert!(app.wb.sheet(0).filter_at(1,2).is_none());
+    assert!(app.apply_undo(false));
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.filter.as_ref(), Some(&ordinary));
+    assert!(!sh.filter_at(1,0).unwrap().has_any_active());
+    assert!(sh.filter_at(1,2).unwrap().allows[&2].contains("east"));
 }

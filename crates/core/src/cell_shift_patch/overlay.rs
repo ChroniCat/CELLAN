@@ -185,6 +185,9 @@ pub(super) fn valid_table(t: &Table) -> bool {
         && t.totals_fns.len() <= max_cols
         && t.columns.iter().all(|c| valid_excel_label(c))
         && t.totals_fns.iter().all(|f| f.len() <= max_short)
+        && t.filter.as_deref().is_none_or(|f| {
+            t.filter_range().is_some_and(|range| OverlayFilter::capture(f).valid_for_table(range))
+        })
 }
 
 fn valid_sheet_protection(p: &SheetProtection) -> bool {
@@ -637,6 +640,18 @@ impl OverlayFilter {
                 .dynamic_filters
                 .iter()
                 .all(|(c, _)| *c < crate::sync::MAX_COLS)
+    }
+
+    pub(crate) fn valid_for_table(&self, range: Rect) -> bool {
+        let in_table = |c: u32| (range.1..=range.3).contains(&c);
+        self.range == range && self.valid()
+            && self.allows.iter().all(|(c, _)| in_table(*c))
+            && self.criteria.iter().all(|(c, _)| in_table(*c))
+            && self.date_groups.iter().all(|(c, _)| in_table(*c))
+            && self.color_filters.iter().all(|(c, _)| in_table(*c))
+            && self.multi_color_filters.iter().all(|(c, _)| in_table(*c))
+            && self.top_filters.iter().all(|(c, _)| in_table(*c))
+            && self.dynamic_filters.iter().all(|(c, _)| in_table(*c))
     }
 
     pub fn to_filter(&self) -> Filter {
@@ -1299,6 +1314,9 @@ impl CellShiftOverlay {
                                 .saturating_add(t.columns.len())
                                 .saturating_add(t.column_ids.len())
                                 .saturating_add(t.totals_fns.len())
+                                .saturating_add(t.filter.as_deref().map_or(0, |f| {
+                                    OverlayFilter::capture(f).item_count()
+                                }))
                         })
                         .fold(0usize, usize::saturating_add),
                 )

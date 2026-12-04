@@ -156,6 +156,7 @@ impl TableGrowth {
         }) {
             return None;
         }
+        after.sync_filter_bounds();
         let filter = sheet
             .filter
             .as_ref()
@@ -240,6 +241,7 @@ impl TableGrowth {
         }
         sh.tables[self.index].clone_from(&self.after);
         sh.tables_dirty = true;
+        sh.filter_dirty |= self.after.filter != self.before.filter;
         if self.filter
             && let Some(f) = &mut sh.filter
         {
@@ -355,6 +357,9 @@ impl SheetApp {
         deltas: Vec<sheetcore::undo::CellDelta>,
         rich: Vec<sheetcore::tx::CellRichDelta>,
     ) {
+        if growth.before.range != growth.after.range && (growth.filter || growth.after.filter.is_some()) {
+            self.recalc_filter_hidden();
+        }
         self.record_table_edit_with_dv(
             if growth.before.range == growth.after.range {
                 "设置表格计算列"

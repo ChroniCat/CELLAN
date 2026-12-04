@@ -517,6 +517,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn table_filter_arrow_opens_exact_header_in_body_and_frozen_panes() {
+        let _env = crate::test_env::TestEnv::new("multi-table-header-hit");
+        for freeze in [None, Some((1, 1))] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let sh = app.wb.sheet_mut(0);
+            sh.freeze = freeze;
+            // The four buttons share rows or columns in different quadrants.
+            let ranges = [(0, 0, 2, 0), (0, 2, 2, 2), (4, 0, 6, 0), (4, 2, 6, 2)];
+            for (idx, &(r, c, end, last)) in ranges.iter().enumerate() {
+                sh.tables.push(sheetcore::table::Table {
+                    name: format!("Table{idx}"),
+                    range: (r, c, end, last),
+                    columns: vec!["Key".into()],
+                    filter: Some(Box::new(sheetcore::sort_filter::Filter::new(r, c, end, last))),
+                    ..Default::default()
+                });
+                sh.set(r, c, Cell { value: Value::Text("Key".into()), formula: None });
+                sh.set(r + 1, c, Cell { value: Value::Text(format!("value{idx}").into()), formula: None });
+            }
+            let frame = |app: &mut SheetApp, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE)
+                        .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+                });
+            };
+            frame(&mut app, vec![]);
+            let (cols, rows) = app.view_axes();
+            for (idx, &range) in ranges.iter().enumerate() {
+                let (r, c, _, _) = range;
+                let pos = egui::pos2(HEAD_W + cols.pos(c + 1) - 8., HEAD_H + rows.pos(r) + rows.size(r) / 2.);
+                for pressed in [true, false] {
+                    frame(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                    }]);
+                }
+                let popup = app.filter_popup.take().expect("clicked filter arrow");
+                assert_eq!(popup.source.3, range, "{freeze:?}");
+                assert!(popup.list.items.contains(&(format!("value{idx}"), true)));
+            }
+        }
+    }
+
+    #[test]
     fn outline_group_and_level_share_undo_protection_and_manual_visibility() {
         let _env = crate::test_env::TestEnv::new("outline_history");
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
@@ -954,8 +1003,8 @@ impl SheetApp {
     }
 
     pub(super) fn handle_filter_arrow(&mut self, ctx: &egui::Context, surface: &GridSurface,
-        range: Option<(u32,u32,u32,u32)>) {
-        let Some((header, first, _, last)) = range else { return };
+        headers: &FilterHeaders) {
+        if headers.ranges.is_empty() { return; }
         if surface.readonly || self.dialog_modal { return; }
         let clicked = surface.response.clicked();
         let pos = if clicked {
@@ -970,9 +1019,10 @@ impl SheetApp {
         if pos.x < view.x.header_end || pos.y < view.y.header_end { return; }
         let (r, c) = (view.y.index_at(pos.y), view.x.index_at(pos.x));
         let (r1, c1, r2, c2) = self.cf_inputs.merges.at(r, c).unwrap_or((r, c, r, c));
-        let split_horiz = Self::filter_splits_horiz_merge(c1, c2, range);
+        let Some(range) = headers.in_merge(r1, c, r2) else { return };
+        let header = range.0;
+        let split_horiz = Self::filter_splits_horiz_merge(c1, c2, Some(range));
         let target_col = if split_horiz { c } else { c1 };
-        if !(r1..=r2).contains(&header) || !(first..=last).contains(&target_col) { return; }
         // Use the anchor visible in the hit pane. Split panes can display the
         // same column twice at different scroll offsets.
         let start = |axis:&geometry::PaneAxis<'_>, index, pixel| {
@@ -996,9 +1046,10 @@ impl SheetApp {
         if button.contains(pos) {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             if clicked {
-                self.filter_popup = FilterPopup::open_with_styles(
+                self.filter_popup = FilterPopup::open_for_range(
                     self.wb.sheet(self.sheet_idx), &self.wb.styles, self.wb.date_system,self.doc_gen,
-                    target_col,egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
+                    range, target_col,
+                    egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
                 );
             }
         }
@@ -1349,17 +1400,15 @@ impl SheetApp {
             }
         }
         // 筛选启用后，区域内的行号是蓝色（Excel 实测 #0066B6 一类的蓝）
-        let filter_rows = self
+        let filter_rows: Vec<_> = self
             .wb
             .sheet(self.sheet_idx)
-            .filter
-            .as_ref()
-            .map(|f| (f.range.0, f.range.2));
+            .filters()
+            .map(|f| (f.range.0, f.range.2))
+            .collect();
         let row_num_fg = |r: u32, selected: bool| -> Color32 {
-            if let Some((r1, r2)) = filter_rows {
-                if r >= r1 && r <= r2 {
-                    return grid_pal.info_fg;
-                }
+            if filter_rows.iter().any(|&(r1, r2)| (r1..=r2).contains(&r)) {
+                return grid_pal.info_fg;
             }
             if selected { selected_head_fg } else { head_fg }
         };

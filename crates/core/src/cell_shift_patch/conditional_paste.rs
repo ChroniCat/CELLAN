@@ -804,7 +804,12 @@ impl ConditionalPastePatch {
             let sh = wb.sheet_mut(s.sheet);
             if let Some(edit) = &s.table_edit {
                 edit.apply(sh, forward);
+                if edit.before.filter != edit.after.filter || edit.filter {
+                    sh.filter_dirty = true;
+                    wb.refresh_table_filter_rows(s.sheet);
+                }
             }
+            let sh = wb.sheet_mut(s.sheet);
             if let Some((a, b)) = &s.rules {
                 sh.cf.clone_from(pick(a, b, forward));
                 sh.cf_dirty = true;

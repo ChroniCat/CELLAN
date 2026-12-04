@@ -1959,23 +1959,6 @@ fn stream_supported(result: Result<bool>) -> Result<bool> {
     }
 }
 
-fn filter_xml_for_sheet(sheet: &Sheet) -> String {
-    match sheet.filter.as_ref() {
-        Some(f)
-            if !sheet.tables.iter().any(|t| {
-                t.header_row
-                    && t.range.0 <= f.range.0
-                    && t.range.1 <= f.range.1
-                    && t.range.2 >= f.range.2
-                    && t.range.3 >= f.range.3
-            }) =>
-        {
-            crate::patch::auto_filter_xml(f)
-        }
-        _ => String::new(),
-    }
-}
-
 fn plain_new_sheet_supported(sheet: &Sheet) -> bool {
     sheet.declared_dynamic_formulas.is_empty()
         && sheet.styles.is_empty()
@@ -2605,15 +2588,9 @@ pub(super) fn write_with_style_receipt(
             changes.freeze_edit = true;
             any_freeze = true;
         }
-        if sheet.filter_dirty {
-            if sheet
-                .filter
-                .as_ref()
-                .is_none_or(|f| !f.has_any_color_filter())
-            {
-                changes.filter_xml = Some(filter_xml_for_sheet(sheet));
-                any_filter = true;
-            }
+        if sheet.filter_dirty && super::worksheet_filter(sheet).is_none_or(|f| !f.has_any_color_filter()) {
+            changes.filter_xml = Some(super::filter_xml_for_sheet(sheet));
+            any_filter = true;
         }
         if sheet.page_dirty {
             changes.page_edit = true;
@@ -3093,10 +3070,7 @@ pub(super) fn write_with_style_receipt(
     }
     tmp.persist(target)?;
     let any_color_filter_dirty = wb.sheets.iter().any(|s| {
-        s.filter_dirty
-            && s.filter
-                .as_ref()
-                .is_some_and(|f| f.has_any_color_filter())
+        s.filter_dirty && super::worksheet_filter(s).is_some_and(|f| f.has_any_color_filter())
     });
     Ok(DeltaSummary {
         patched: true,

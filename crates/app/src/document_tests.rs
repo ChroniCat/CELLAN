@@ -3351,6 +3351,7 @@ fn single_file_guest_save_as_preserves_long_chinese_table_columns_and_pictures()
         style_name: "TableStyleMedium2".into(),
         totals_fns: Vec::new(),
         calculated_columns: Default::default(),
+        filter: None,
     });
     wb.sheets[0].tables_dirty = true;
     wb.sheets[0].pictures.push(sheetcore::pic::Picture {

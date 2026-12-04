@@ -94,8 +94,8 @@ impl StatsAcc {
 pub(super) fn stats_hidden_rows(sheet: &sheetcore::model::Sheet) -> std::collections::HashSet<u32> {
     let mut skip = (*sheet.hidden_rows).clone();
     skip.extend(sheet.hidden_rows_user.iter().copied());
-    if skip.is_empty() {
-        if let Some(f) = &sheet.filter {
+    if sheet.hidden_rows.is_empty() {
+        for f in sheet.filters().filter(|f| f.has_any_active()) {
             skip.extend(f.hidden_rows(sheet));
         }
     }
@@ -114,23 +114,12 @@ fn visit_stats_values(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut visit: impl FnMut(Option<f64>),
 ) {
-    let filter_check_needed = sheet.hidden_rows.is_empty()
-        && sheet
-            .filter
-            .as_ref()
-            .is_some_and(|f| !f.allows.is_empty() || !f.criteria.is_empty());
-    let compiled_filter = filter_check_needed
-        .then(|| {
-            sheet
-                .filter
-                .as_ref()
-                .map(|f| filter_choices::CompiledFilter::new(sheet, f))
-        })
-        .flatten();
+    let compiled_filters: Vec<_> = stats_filters(sheet, rects)
+        .map(|f| filter_choices::CompiledFilter::new(sheet, f)).collect();
     let has_any_hidden = sheet_has_zero_height_rows(sheet)
         || !sheet.hidden_rows.is_empty()
         || !sheet.hidden_rows_user.is_empty()
-        || compiled_filter.is_some();
+        || !compiled_filters.is_empty();
     let row_hidden = |r: u32| -> bool {
         if !has_any_hidden {
             return false;
@@ -141,9 +130,7 @@ fn visit_stats_values(
         {
             return true;
         }
-        compiled_filter
-            .as_ref()
-            .is_some_and(|cf| cf.row_hidden(sheet, r))
+        compiled_filters.iter().any(|cf| cf.row_hidden(sheet, r))
     };
 
     for (i, &rect) in rects.iter().enumerate() {
@@ -378,11 +365,13 @@ pub(super) struct StatsKey {
     visibility: (u64, u64),
     rects: Vec<(u32, u32, u32, u32)>,
     mask: u8,
-    filter: Option<sheetcore::sort_filter::Filter>,
+    filters: Vec<sheetcore::sort_filter::Filter>,
 }
 
-fn stats_filter<'a>(sheet: &'a sheetcore::Sheet, rects: &[(u32,u32,u32,u32)]) -> Option<&'a sheetcore::sort_filter::Filter> {
-    sheet.filter.as_ref().filter(|f| sheet.hidden_rows.is_empty() &&
+fn stats_filters<'a>(
+    sheet: &'a sheetcore::Sheet, rects: &'a [(u32, u32, u32, u32)],
+) -> impl Iterator<Item = &'a sheetcore::sort_filter::Filter> {
+    sheet.filters().filter(move |f| sheet.hidden_rows.is_empty() &&
         (!f.allows.is_empty() || !f.criteria.is_empty()) &&
         rects.iter().any(|&(r1,_,r2,_)| r2 > f.range.0 && r1 <= f.range.2))
 }
@@ -390,9 +379,12 @@ fn stats_filter<'a>(sheet: &'a sheetcore::Sheet, rects: &[(u32,u32,u32,u32)]) ->
 impl StatsKey {
     fn current(&mut self, doc: u64, live: &sheetcore::Sheet, rects: &[(u32,u32,u32,u32)],
         mask: u8, source: Option<&sheetcore::Sheet>) -> bool {
-        let filter = source.and_then(|s| s.filter.as_ref()).or(self.filter.as_ref());
+        let same_filters = match source {
+            Some(old) => stats_filters(old, rects).eq(stats_filters(live, rects)),
+            None => self.filters.iter().eq(stats_filters(live, rects)),
+        };
         if self.document != doc || self.sheet != live.identity || self.mask != mask || self.rects != rects
-            || filter != stats_filter(live, rects) { return false; }
+            || !same_filters { return false; }
         let rows = live.rows.revision();
         let visibility = (live.hidden_rows.revision(), live.hidden_rows_user.revision());
         if self.rows != rows || self.visibility != visibility {
@@ -421,7 +413,7 @@ impl StatsKey {
             let Some(old) = source else { return false; };
             if !live.same_cells_in(old, rects, false) { return false; }
             // A filter column can be outside the selection and still hide one of its rows.
-            if let Some(f) = filter {
+            for f in stats_filters(live, rects) {
                 let mut columns = Vec::new();
                 for &(r1,_,r2,_) in rects {
                     let start = r1.max(f.range.0.saturating_add(1));
@@ -592,7 +584,7 @@ impl SheetApp {
         let key = StatsKey {
             document: self.doc_uid, sheet: sheet.identity, cells: sheet.cell_version().clone(),
             rows: sheet.rows.revision(), visibility: (sheet.hidden_rows.revision(), sheet.hidden_rows_user.revision()),
-            rects: rects.to_vec(), mask, filter: (area <= 4096).then(|| stats_filter(sheet, rects).cloned()).flatten(),
+            rects: rects.to_vec(), mask, filters: if area <= 4096 { stats_filters(sheet, rects).cloned().collect() } else { Vec::new() },
         };
         if area <= 4096 {
             let result = status_stats_rects(sheet, rects, mask);
@@ -600,7 +592,7 @@ impl SheetApp {
             return result;
         }
         if self.stats_job.is_none() {
-            let snapshot = std::sync::Arc::new(sheet.selection_stats_snapshot_with_filter(stats_filter(sheet, rects).is_some()));
+            let snapshot = std::sync::Arc::new(sheet.selection_stats_snapshot_with_filter(stats_filters(sheet, rects).next().is_some()));
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let worker = self.stats_worker.get_or_insert_with(StatsWorker::new);
             let id = worker.submit(

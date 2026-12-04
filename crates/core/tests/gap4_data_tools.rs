@@ -231,6 +231,7 @@ fn table_style_and_totals_fns_roundtrip_and_palette() {
             style_name: "TableStyleMedium7".into(),
             totals_fns: vec!["none".into(), "average".into()],
             calculated_columns: Default::default(),
+            filter: None,
         });
         sh.tables_dirty = true;
     }

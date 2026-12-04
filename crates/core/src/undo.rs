@@ -828,6 +828,8 @@ pub struct MetaEdit {
         crate::layout::HiddenIndices,
         crate::layout::HiddenIndices,
     )>,
+    /// When present, the filter delta addresses this ListObject only.
+    pub filter_table: Option<(String, (u32, u32, u32, u32))>,
     pub tables: Option<(Vec<crate::table::Table>, Vec<crate::table::Table>)>,
     pub outline: Option<(
         std::collections::HashMap<u32, u8>,
@@ -856,6 +858,28 @@ pub struct MetaEdit {
 }
 
 impl MetaEdit {
+    fn filter_matches(&self, sheets: &[Sheet], redo: bool) -> bool {
+        if let Some((before, after)) = &self.tables {
+            let Some(sh) = sheets.get(self.sheet) else { return false };
+            let (old, new) = if redo { (before, after) } else { (after, before) };
+            // Removing a newly created table must not discard a later peer's filter.
+            for table in old.iter().filter(|t| !new.iter().any(|n| n.name == t.name)) {
+                if let Some(range) = table.filter_range() {
+                    let primary = self.filter.as_ref().and_then(|(a,b,..)| if redo { a.as_ref() } else { b.as_ref() });
+                    let expected = primary.filter(|f| f.range == range).or(table.filter.as_deref());
+                    if sh.filter_for_range(range) != expected { return false; }
+                }
+            }
+        }
+        let Some((name, range)) = &self.filter_table else { return true };
+        let Some((before, after, ..)) = &self.filter else { return false };
+        let expected = if redo { before } else { after };
+        sheets.get(self.sheet).is_some_and(|sh| {
+            sh.tables.iter().any(|t| t.name == *name && t.filter_range() == Some(*range))
+                && sh.filter_for_range(*range) == expected.as_ref()
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.page_breaks.is_none() && self.col_widths.is_empty()
             && self.row_heights.is_empty()
@@ -1036,21 +1060,42 @@ impl MetaEdit {
             sh.cf_dirty = true;
             sh.bump_display_style_revision();
         }
+        // A table-style edit or creating a second table records the table list.
+        // Keep live criteria for surviving tables, even when the legacy slot moved.
+        let surviving = self.tables.as_ref().map(|(a, b)| {
+            let target = if redo { b } else { a };
+            target.iter().filter_map(|t| {
+                let range = t.filter_range()?;
+                let old = sh.tables.iter().find(|old| old.name == t.name && old.filter_range() == Some(range))?;
+                Some((old.name.clone(), range, sh.filter_for_range(range).cloned()))
+            }).collect::<Vec<_>>()
+        });
         if let Some((fb, fa, hb, ha)) = &self.filter {
-            sh.filter = if redo { fa.clone() } else { fb.clone() };
+            let (old, new) = if redo { (fb, fa) } else { (fa, fb) };
+            if let Some((name, range)) = &self.filter_table {
+                if sh.set_table_filter(name, *range, new.clone()) {
+                    syncs.push((self.sheet, SheetMetaKind::table_filter(
+                        name, *range, old.as_ref(), new.as_ref(),
+                    )));
+                }
+            } else {
+                sh.filter = new.clone();
+                syncs.push((self.sheet, SheetMetaKind::AutoFilter {
+                    range: sh.filter.as_ref().map(|f| f.range),
+                }));
+            }
             sh.hidden_rows = if redo { ha.clone() } else { hb.clone() };
             sh.filter_dirty = true;
-            sh.layout_dirty = true;
+            sh.layout_dirty |= self.filter_table.is_none();
             sh.bump_display_style_revision();
-            syncs.push((
-                self.sheet,
-                SheetMetaKind::AutoFilter {
-                    range: sh.filter.as_ref().map(|f| f.range),
-                },
-            ));
         }
         if let Some((tb, ta)) = &self.tables {
             sh.tables = if redo { ta.clone() } else { tb.clone() };
+            for (name, range, filter) in surviving.unwrap_or_default() {
+                if sh.filter_for_range(range) != filter.as_ref() {
+                    sh.set_table_filter(&name, range, filter);
+                }
+            }
             sh.tables_dirty = true;
             sh.bump_display_style_revision();
         }
@@ -5195,6 +5240,12 @@ impl UndoStack {
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
+    pub fn next_changes_table_filter(&self, redo: bool) -> bool {
+        let next = if redo { self.undone.last() } else { self.done.last() };
+        matches!(next, Some(Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::Meta(edit), .. }))
+            if edit.filter_table.is_some())
+    }
+
     pub fn next_changes_conditional_formats(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
         match next {
@@ -5215,6 +5266,20 @@ impl UndoStack {
             Some(Entry::CowBatch(_, batch)) => batch.dv.is_some(),
             Some(entry) => entry.stamp().move_refs.as_ref().is_some_and(|r| r.changes_pasted_validation()),
             None => false,
+        }
+    }
+
+    fn rebuild_filter_visibility(&self, wb: &mut Workbook) {
+        // Whole-sheet hidden snapshots predate independent edits to other tables.
+        // Re-evaluate against the current cells and styles, including overlapping rows.
+        for (si, change) in &self.last_meta_sync {
+            if let Some(sh) = wb.sheets.get_mut(*si)
+                && (matches!(change, crate::sync::SheetMetaKind::TableFilter { .. })
+                    || (matches!(change, crate::sync::SheetMetaKind::AutoFilter { .. })
+                        && !sh.tables.is_empty()))
+            {
+                sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+            }
         }
     }
 
@@ -5252,6 +5317,7 @@ impl UndoStack {
             if !entry.can_replay_move(wb, false, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.undo(&mut wb.sheets, guard)?;
+            self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
                 wb.bump_coord_epoch();
             }
@@ -5312,6 +5378,7 @@ impl UndoStack {
             if !entry.can_replay_move(wb, true, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.redo(&mut wb.sheets, guard)?;
+            self.rebuild_filter_visibility(wb);
             if result.coord_changed && (result.skipped == 0 || !result.touched.is_empty()) {
                 wb.bump_coord_epoch();
             }
@@ -5388,7 +5455,10 @@ impl UndoStack {
                     }
                     return Some(applied);
                 }
-                crate::tx::TxDelta::Meta(_) => {
+                crate::tx::TxDelta::Meta(edit) => {
+                    // A peer may have changed this table since our action. Leave the
+                    // history in place if its precondition no longer holds.
+                    if !edit.filter_matches(sheets, false) { return None; }
                     let mut entry = self.done.pop()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, syncs, needs_recalc) =
@@ -5581,7 +5651,10 @@ impl UndoStack {
                     }
                     return Some(applied);
                 }
-                crate::tx::TxDelta::Meta(_) => {
+                crate::tx::TxDelta::Meta(edit) => {
+                    // A peer may have changed this table since our action. Leave the
+                    // history in place if its precondition no longer holds.
+                    if !edit.filter_matches(sheets, true) { return None; }
                     let mut entry = self.undone.pop()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
                     let (applied, keep, syncs, needs_recalc) =

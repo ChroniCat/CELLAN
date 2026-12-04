@@ -915,6 +915,7 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
                 table_image_sync: true,
                 pivot_sync: false, // Legacy host without PivotSync!
                 validation_sync: true,
+                table_filter_sync: true,
                 sort_permutation: true,
                 structural_ack: true,
                 thread_changes: true,

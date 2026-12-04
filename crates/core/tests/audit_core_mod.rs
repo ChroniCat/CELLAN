@@ -313,6 +313,7 @@ fn track2_refs_indirect_address_areas_xlookup_tables_and_3d_rejection() {
         style_name: "TableStyleMedium2".into(),
         totals_fns: vec![],
         calculated_columns: Default::default(),
+        filter: None,
     });
     wb.names.push(("MyCell".into(), None, "=Sheet1!$B$2".into()));
 
@@ -742,6 +743,7 @@ fn track4_write_back_empty_zero_lambda_calc_merges_tables_and_legacy_cse() {
         style_name: "TableStyleMedium2".into(),
         totals_fns: vec![],
         calculated_columns: Default::default(),
+        filter: None,
     });
     wb_blk.sheets[0].set(1, 4, f("=SEQUENCE(2)")); // inside Excel Table -> #SPILL!
     recalc_all_force(&mut wb_blk);
