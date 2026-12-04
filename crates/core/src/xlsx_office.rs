@@ -729,7 +729,15 @@ fn normalized_dv_groups(
             .copied()
             .map(|rect| normalize_dv_range(rect, biff8))
             .collect();
-        items.push((meta, f1, f2, shift_invariant, anchor, ranges));
+        if shift_invariant || ranges.len() == 1 {
+            items.push((meta, f1, f2, shift_invariant, anchor, ranges));
+        } else {
+            // Each disjoint area restarts the formula at its own top-left cell.
+            // Only splitting a single area requires translating the formula.
+            for rect in ranges {
+                items.push((meta.clone(), f1.clone(), f2.clone(), false, (rect.0, rect.1), vec![rect]));
+            }
+        }
     }
     items.sort_by_key(|item| item.4);
     let mut groups: Vec<NormalizedDvGroup> = Vec::new();
@@ -764,6 +772,22 @@ fn equivalent_dv_lists(
     biff8: bool,
 ) -> bool {
     if a == b {
+        return true;
+    }
+    // Native BIFF8 splitting preserves area order and formulas. Avoid comparing
+    // every pair of relative anchors for a fragmented rule in that common case.
+    let mut actual = b.iter().flat_map(|rule| rule.ranges.iter().map(move |&r| (rule, r)));
+    if b.iter().all(|rule| !rule.ranges.is_empty())
+        && a.iter().all(|left| {
+            !left.ranges.is_empty() && left.ranges.iter().all(|&r| {
+                actual.next().is_some_and(|(right, other)| {
+                    left.same_rule(right)
+                        && normalize_dv_range(r, biff8) == normalize_dv_range(other, biff8)
+                })
+            })
+        })
+        && actual.next().is_none()
+    {
         return true;
     }
     let (Some(ga), Some(gb)) = (normalized_dv_groups(a, biff8), normalized_dv_groups(b, biff8))
@@ -1391,7 +1415,7 @@ mod tests {
         }];
         assert!(!equivalent_dv_lists(&col_trunc_expected, &col_trunc_actual, true));
 
-        // 3. Relative custom formula split into two BIFF8 DV records stays equivalent.
+        // 3. Separate areas restart the same A1 formula even across BIFF8 records.
         let rel_one = vec![DataValidation {
             ranges: vec![(4, 2, 6, 2), (10, 2, 12, 2)],
             kind: DvKind::Custom,
@@ -1408,15 +1432,21 @@ mod tests {
             DataValidation {
                 ranges: vec![(10, 2, 12, 2)],
                 kind: DvKind::Custom,
-                f1: "MOD(B11,2)=0".into(),
+                f1: "MOD(B5,2)=0".into(),
                 ..Default::default()
             },
         ];
         assert!(equivalent_dv_lists(&rel_one, &rel_split, true));
-        // Wrong shifted formula in split chunk must fail.
+        // A shift is only valid when an originally continuous area is split.
         let mut rel_wrong = rel_split.clone();
-        rel_wrong[1].f1 = "MOD(B5,2)=0".into();
+        rel_wrong[1].f1 = "MOD(B11,2)=0".into();
         assert!(!equivalent_dv_lists(&rel_one, &rel_wrong, true));
+        let mut continuous = rel_one.clone();
+        continuous[0].ranges = vec![(4, 2, 12, 2)];
+        rel_wrong[0].ranges[0].2 = 9;
+        assert!(equivalent_dv_lists(&continuous, &rel_wrong, true));
+        rel_wrong[1].f1 = "MOD(B5,2)=0".into();
+        assert!(!equivalent_dv_lists(&continuous, &rel_wrong, true));
 
         // 4. L-shape horizontal vs vertical decomposition is equivalent; missing cell fails.
         let l_vert = vec![DataValidation {

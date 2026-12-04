@@ -1134,6 +1134,7 @@ pub struct FilteredXlsxExportReceipt {
     pub sheet_name: String,
     pub rows_written: usize,
     pub images_copied: usize,
+    pub formulas_as_values: usize,
 }
 
 fn fvalue_to_value(fv: sheetcore::formula::FValue) -> Value {
@@ -1270,6 +1271,10 @@ pub fn export_filtered_xlsx_file(
 
     // Copy cells, styles, rich text, and referenced embedded DISPIMG cell images.
     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
+    let formula_rows = (!values_only).then(|| {
+        super::filtered_formulas::ExportRows::new(&sheet_name, &kept_rows, &src_to_dst)
+    });
+    let mut formulas_as_values = 0usize;
     let mut copied_cells = 0usize;
     let mut any_explicit_style = false;
 
@@ -1319,8 +1324,14 @@ pub fn export_filtered_xlsx_file(
                         formula: None,
                     }
                 }
-            } else if values_only {
-                let val = if cell.formula.is_some() && cell.value.is_empty() {
+            } else if let Some(src) = cell.formula.as_deref()
+                && let Some(mapped) = formula_rows.as_ref().and_then(|rows| rows.rewrite(src))
+            {
+                Cell { value: cell.value.clone(), formula: Some(mapped.into()) }
+            } else if cell.formula.is_some() {
+                // An omitted dependency must never silently bind to a different row in the export.
+                formulas_as_values += usize::from(!values_only);
+                let val = if cell.value.is_empty() {
                     let evaluator =
                         calc.get_or_insert_with(|| sheetcore::formula::Calc::new(src_wb));
                     fvalue_to_value(evaluator.cell_value(sheet_idx, pos.row, c))
@@ -1495,6 +1506,7 @@ pub fn export_filtered_xlsx_file(
         created,
         sheet_name,
         rows_written: kept_rows.len(),
+        formulas_as_values,
         images_copied,
     })
 }

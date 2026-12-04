@@ -22,6 +22,40 @@ pub(crate) use geometry::{
 };
 use super::*;
 
+/// 表头按行、起始列排序，绘制可见单元格时无需逐个遍历工作表中的所有表格。
+struct FilterHeaders {
+    ranges: Vec<CellRect>,
+    fingerprint: Option<(CellRect, u64)>,
+}
+
+impl FilterHeaders {
+    fn new(sheet: &sheetcore::Sheet) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut ranges = Vec::new();
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for filter in sheet.filters() {
+            ranges.push(filter.range);
+            grid_render_cache::filter_fingerprint(Some(filter)).hash(&mut hash);
+        }
+        ranges.sort_unstable();
+        let fingerprint = ranges.first().map(|&range| (range, hash.finish()));
+        Self { ranges, fingerprint }
+    }
+
+    fn at(&self, row: u32, col: u32) -> Option<CellRect> {
+        let end = self.ranges.partition_point(|r| (r.0, r.1) <= (row, col));
+        let range = *self.ranges.get(end.checked_sub(1)?)?;
+        (range.0 == row && col <= range.3).then_some(range)
+    }
+
+    fn in_merge(&self, r1: u32, col: u32, r2: u32) -> Option<CellRect> {
+        if r1 == r2 { return self.at(r1, col); }
+        self.ranges.iter().copied().find(|&(header, first, _, last)| {
+            (r1..=r2).contains(&header) && (first..=last).contains(&col)
+        })
+    }
+}
+
 /// 按下表格单元格时的选择手势模式（与 `grid_press` 同步置位与清空）。
 #[derive(Clone, Debug, Default)]
 pub(crate) enum GridPressMode {
@@ -36,6 +70,7 @@ pub(crate) enum GridPressMode {
         anchor: (u32, u32),
         before_sel: (u32, u32),
         before_sel_end: (u32, u32),
+        before_nav_rect: Option<CellRect>,
         before_extra: Vec<(u32, u32, u32, u32)>,
         before_rects: Vec<(u32, u32, u32, u32)>,
     },
@@ -59,6 +94,7 @@ pub(crate) struct HeaderSelDrag {
 pub(crate) struct HeaderDeselectSnapshot {
     pub(crate) before_sel: (u32, u32),
     pub(crate) before_sel_end: (u32, u32),
+    pub(crate) before_nav_rect: Option<CellRect>,
     pub(crate) before_extra: Vec<(u32, u32, u32, u32)>,
     pub(crate) before_rects: Vec<(u32, u32, u32, u32)>,
 }
@@ -1057,7 +1093,7 @@ impl SheetApp {
                 }
             }
         }
-        let filter_range = self.wb.sheet(self.sheet_idx).filter.as_ref().map(|f| f.range);
+        let filter_headers = FilterHeaders::new(self.wb.sheet(self.sheet_idx));
         // 正文区 painter：滚到冻结带下面的半行必须裁掉，否则它的文字会压到冻结行上
         let body_area = Rect::from_min_max(
             egui::pos2(origin.x + head_w + frozen_w, origin.y + hh + frozen_h),
@@ -1161,7 +1197,7 @@ impl SheetApp {
                 },
                 locks_fp: (net_site.map(u64::from), 0, 0),
                 notes_len: sh.notes.len(),
-                filter_fp: grid_render_cache::filter_fingerprint(sh.filter.as_ref()),
+                filter_fp: filter_headers.fingerprint,
                 page_geo_fp,
             }
         };
@@ -1193,6 +1229,7 @@ impl SheetApp {
                             .then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(mr1, mc1)))
                             .flatten();
                         self.paint_cell(&body_painter, rect, mr1, mc1, cell_note, cf_map.get(&(mr1, mc1)), true, &mut dump);
+                        let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                         if (mc1 < first_col || cols.size(mc1) == 0.0)
                             && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
                             && let Some((fr1, fc1, _, fc2)) = filter_range
@@ -1224,6 +1261,7 @@ impl SheetApp {
                     }
                     let cell_rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
                     let mut rect = cell_rect;
+                    let filter_range = filter_headers.at(r, c);
                     let mut split_horiz = false;
                     if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
@@ -1330,6 +1368,7 @@ impl SheetApp {
                                 &mut extra_sparks,
                                 &mut extra_icons,
                             );
+                            let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                             if (mc1 < first_col || cols.size(mc1) == 0.0)
                                 && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
                                 && let Some((fr1, fc1, _, fc2)) = filter_range
@@ -1360,6 +1399,7 @@ impl SheetApp {
                         }
                         let cell_rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
                         let mut rect = cell_rect;
+                        let filter_range = filter_headers.at(r, c);
                         let mut split_horiz = false;
                         if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
                             split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
@@ -1452,11 +1492,11 @@ impl SheetApp {
             self.cf_inputs.grid.viewport.frozen_batches.clear();
         }
         let tb_rects = self.draw_grid_textboxes(&surface, dumping, &mut dump);
-        self.handle_filter_arrow(ctx, &surface, filter_range);
+        self.handle_filter_arrow(ctx, &surface, &filter_headers);
 
         let frozen = frozen::FrozenLayer {
             visible, first_body: (first_row, first_col), first_split: (first_split_row, first_split_col),
-            merges: &vis_merges, conditional: &cf_map, has_notes, filter_range, font_zoom, viewport_hit,
+            merges: &vis_merges, conditional: &cf_map, has_notes, filter_headers: &filter_headers, font_zoom, viewport_hit,
             grid_line, grid_stroke,
         };
         self.draw_frozen_cells(ui, ctx, &surface, &lines, frozen, dumping, &mut dump);

@@ -269,6 +269,39 @@ fn clipboard_dynamic_formula_survives_sparse_and_full_column_paste() {
 }
 
 #[test]
+fn large_filtered_selection_tiles_only_visible_rows_for_normal_and_special_paste() {
+    let _env = TestEnv::new("large-filtered-selection-tiling");
+    let ctx = egui::Context::default();
+    let last = sheetcore::undo::MAX_DENSE_RECT_KEYS as u32;
+    for special in [false, true] {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(19.0));
+        sh.set(10, 1, number(42.0));
+        sh.hidden_rows.insert_range(2, last - 1);
+        sh.hidden_rows_user.insert(1);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 1);
+        app.sel_end = (last, 1);
+        if special {
+            app.ps_kind = 2;
+            app.paste_special_apply_text(&ctx, app.clip_stamp.clone());
+        } else {
+            app.clip_paste(false, app.clip_stamp.clone());
+        }
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(0, 1), Value::Number(19.0), "{}", app.status);
+        assert_eq!(sh.value(1, 1), Value::Empty);
+        assert_eq!(sh.value(10, 1), Value::Number(42.0));
+        assert_eq!(sh.value(last, 1), Value::Number(19.0), "{}", app.status);
+        assert_eq!(sh.value(last + 1, 1), Value::Empty);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(last, 1), Value::Empty);
+    }
+}
+
+#[test]
 fn sparse_and_dense_pastes_preserve_filtered_values_and_styles_with_one_undo() {
     let _env = TestEnv::new("sparse-paste-filtered-dest");
     for height in [4096, 4097, 16_385] {

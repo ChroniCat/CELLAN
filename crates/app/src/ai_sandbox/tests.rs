@@ -2093,7 +2093,11 @@ err_dup = must_exist_err("by_dept/研发部.xlsx", groups["研发部"])
 
     // 2. Reload 市场部.xlsx
     let mk_path = out_dir.join("by_dept").join("市场部.xlsx");
-    let mk_wb = sheetcore::xlsx::load(&mk_path).unwrap();
+    let mut mk_wb = sheetcore::xlsx::load(&mk_path).unwrap();
+    // The original fifth row is now the third. Check the result after F9, not just the cache.
+    assert_eq!(mk_wb.sheets[0].formula_of(2, 3), Some("=C3*2"));
+    sheetcore::formula::recalc_all_force(&mut mk_wb);
+    assert_eq!(mk_wb.sheets[0].value(2, 3), Value::Number(700.0));
     let mk_sh = &mk_wb.sheets[0];
     assert_eq!(mk_sh.value(2, 0), Value::Text("市场部".into()));
     assert_eq!(mk_sh.value(2, 1), Value::Text("展会物料".into()));

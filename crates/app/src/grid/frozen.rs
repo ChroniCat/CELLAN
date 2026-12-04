@@ -7,7 +7,7 @@ pub(super) struct FrozenLayer<'a> {
     pub(super) merges: &'a [(u32,u32,u32,u32)],
     pub(super) conditional: &'a std::collections::HashMap<(u32,u32),sheetcore::cf::Overlay>,
     pub(super) has_notes: bool,
-    pub(super) filter_range: Option<(u32,u32,u32,u32)>,
+    pub(super) filter_headers: &'a FilterHeaders,
     pub(super) font_zoom: f32,
     pub(super) viewport_hit: bool,
     pub(super) grid_line: Color32,
@@ -18,7 +18,7 @@ impl SheetApp {
     pub(super) fn draw_frozen_cells(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         lines: &GridLines, layer: FrozenLayer, dumping:bool, dump: &mut Vec<String>) {
         let FrozenLayer { visible, first_body:(first_row,first_col), first_split:(first_split_row,first_split_col),
-            merges:vis_merges, conditional:cf_map, has_notes,filter_range,font_zoom,viewport_hit,grid_line,grid_stroke } = layer;
+            merges:vis_merges, conditional:cf_map, has_notes,filter_headers,font_zoom,viewport_hit,grid_line,grid_stroke } = layer;
         let VisibleCells {body_rows,body_cols,frozen_rows,frozen_cols} = visible;
         let (view,painter,readonly) = (surface.view,surface.painter,surface.readonly);
         let (avail,origin) = (view.rect.size(),view.rect.min);
@@ -207,6 +207,34 @@ impl SheetApp {
                         }
                     }
                 }
+                // The diagnostic paint path bypasses the retained batches below.
+                let mut draw_headers = |clip: Rect, visible_rows: &[u32], visible_cols: &[u32],
+                                        frozen_y: bool, frozen_x: bool| {
+                    if clip.width() <= 0.0 || clip.height() <= 0.0 { return; }
+                    let pane = painter.with_clip_rect(clip);
+                    for &range in &filter_headers.ranges {
+                        let r = range.0;
+                        if !visible_rows.contains(&r) { continue; }
+                        let y = if frozen_y { view.y.frozen(r) } else { view.y.body(r) };
+                        for &c in visible_cols {
+                            if !(range.1..=range.3).contains(&c) { continue; }
+                            let x = if frozen_x { view.x.frozen(c) } else { view.x.body(c) };
+                            let mut rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cols.size(c), rows.size(r)));
+                            if let Some((r1, c1, r2, c2)) = self.cf_inputs.merges.at(r, c)
+                                && !Self::filter_splits_horiz_merge(c1, c2, Some(range))
+                            {
+                                if c != c1 { continue; }
+                                rect.set_width(cols.pos(c2 + 1) - cols.pos(c1));
+                                if r == r1 { rect.set_height(rows.pos(r2 + 1) - rows.pos(r1)); }
+                            }
+                            Self::draw_filter_funnel(&pane, rect);
+                            dump.push(format!("filter-arrow ({},{})", r, c));
+                        }
+                    }
+                };
+                draw_headers(clip_left, body_rows, frozen_cols, false, true);
+                draw_headers(clip_top, frozen_rows, body_cols, true, false);
+                draw_headers(clip_corner, frozen_rows, frozen_cols, true, true);
             } else {
                 // 冻结区 / 独立滚动拆分窗格（左、上、左上角）使用同一个保留式缓存与象限边框去重网格构建
                 let base_clip = painter.clip_rect();
@@ -282,6 +310,7 @@ impl SheetApp {
                                 if mw >= 1.0 && mh >= 1.0 && my + mh > body_y {
                                     let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
                                     Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_left, clip_left, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                                     if ((is_split && mc1 < first_split_col) || cols.size(mc1) == 0.0)
                                         && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
                                         && let Some((fr1, fc1, _, fc2)) = filter_range
@@ -305,6 +334,7 @@ impl SheetApp {
                                 for &cc in frozen_cols {
                                     let cell_rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(cols.size(cc), h));
                                     let mut rect = cell_rect;
+                                    let filter_range = filter_headers.at(rr, cc);
                                     let mut split_horiz = false;
                                     if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
                                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
@@ -381,6 +411,7 @@ impl SheetApp {
                                 if mw >= 1.0 && mh >= 1.0 && mx + mw > body_x {
                                     let rect = Rect::from_min_size(egui::pos2(mx, my), Vec2::new(mw, mh));
                                     Self::record_quadrant_cell(&rc, &mut self.cf_inputs, clip_top, clip_top, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                    let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                                     if (mc1 < first_col || cols.size(mc1) == 0.0)
                                         && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
                                         && let Some((fr1, fc1, _, fc2)) = filter_range
@@ -404,6 +435,7 @@ impl SheetApp {
                                 for &rr in frozen_rows {
                                     let cell_rect = Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(w, rows.size(rr)));
                                     let mut rect = cell_rect;
+                                    let filter_range = filter_headers.at(rr, cc);
                                     let mut split_horiz = false;
                                     if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
                                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
@@ -468,6 +500,7 @@ impl SheetApp {
                                     if (is_split && (mr1 < first_split_row || mc1 < first_split_col)) || rows.size(mr1) == 0.0 || cols.size(mc1) == 0.0 {
                                         let qclip = if is_split || mc2 >= fx { clip_corner } else { clip_corner_spill };
                                         Self::record_quadrant_cell(&rc, &mut self.cf_inputs, qclip, qclip, rect, mr1, mc1, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
+                                        let filter_range = filter_headers.in_merge(mr1, mc1, mr2);
                                         if ((is_split && mc1 < first_split_col) || cols.size(mc1) == 0.0)
                                             && !Self::filter_splits_horiz_merge(mc1, mc2, filter_range)
                                             && let Some((fr1, fc1, _, fc2)) = filter_range
@@ -490,6 +523,7 @@ impl SheetApp {
                                 let cell_rect = Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(cols.size(cc), rows.size(rr)));
                                 let mut rect = cell_rect;
                                 let mut spans_right_freeze = is_split;
+                                let filter_range = filter_headers.at(rr, cc);
                                 let mut split_horiz = false;
                                 if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(rr, cc) {
                                     split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);

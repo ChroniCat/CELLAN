@@ -1151,7 +1151,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
             }
             let out = (
                 if zip_has_drawing || zip_has_sheet_rels { crate::pic::load(&p) } else { Default::default() },
-                if zip_has_table || zip_has_sheet_rels { crate::table::load(&p) } else { Default::default() },
+                if zip_has_table || zip_has_sheet_rels { crate::table::load_with_filter_xml(&p) } else { Default::default() },
                 if zip_has_comments || zip_has_sheet_rels {
                     crate::notes::load_notes(&p).unwrap_or_default()
                 } else {
@@ -1369,7 +1369,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     }
 
     let t_side = std::time::Instant::now();
-    let (pics, tables, side_notes) = if need_side {
+    let (pics, mut tables, side_notes) = if need_side {
         side_rx.recv().unwrap_or_else(|_| {
             diag.push(None, "xl/worksheets（版面扫描）", "图片/表格",
                 "旁路扫描线程异常退出，这些结构没有加载".into(), true);
@@ -1394,19 +1394,20 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
     // 表格对象（ListObject）：独立的 tableN.xml 部件
     {
         for sheet in wb.sheets.iter_mut() {
-            if let Some(list) = tables.get(&sheet.name) {
-                sheet.tables = list.clone();
-                // Excel 表格对象自带筛选；表格 XML 里的 autoFilter 不落到工作表节点，
-                // 这里补成区域筛选，否则打开文件看不到漏斗按钮。
-                if sheet.filter.is_none() {
-                    if let Some(tb) = list.iter().find(|tb| tb.header_row) {
-                        let (r1, c1, r2, c2) = tb.range;
-                        let last = if tb.totals_row { r2.saturating_sub(1) } else { r2 };
-                        if last > r1 {
-                            sheet.filter =
-                                Some(crate::sort_filter::Filter::new(r1, c1, last, c2));
-                        }
+            if let Some(list) = tables.remove(&sheet.name) {
+                let dxfs = header.as_ref().map_or(&fallback_dxfs[..], |h| &h.parsed_styles.dxfs[..]);
+                let layout = layouts.entry(sheet.name.clone()).or_default();
+                let single = list.len() == 1;
+                for (mut table, xml) in list {
+                    table.filter = crate::table::parse_filter(&table, xml.as_deref(), dxfs);
+                    // Older clients use the worksheet slot for a lone table. Keep that
+                    // representation only when there is no worksheet filter to displace.
+                    if single && layout.filter.is_none() {
+                        layout.filter = table.filter.take().map(|f| *f);
+                    } else if layout.filter.as_ref().is_some_and(|f| Some(f.range) == table.filter_range()) {
+                        table.filter = None;
                     }
+                    sheet.tables.push(table);
                 }
             }
         }
@@ -1537,62 +1538,11 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                 sheet.cf.dxf_unsupported = lay.dxf_ext;
                 sheet.dv = lay.dv.clone();
                 sheet.freeze = lay.freeze;
-                // 表格对象已经在上面补过筛选；工作表的 autoFilter 只在存在时覆盖，
-                // 否则会把表格自带的筛选清成 None（打开后没有漏斗）。
+                // 布局同时包含工作表筛选或上面从表格部件补入的筛选。
                 if lay.filter.is_some() {
                     sheet.filter = lay.filter.clone();
                 }
-                if let Some(f) = &sheet.filter {
-                    if !f.allows.is_empty()
-                        || !f.criteria.is_empty()
-                        || !f.date_groups.is_empty()
-                        || f.has_any_color_filter()
-                    {
-                        if let Some(map) = &manual_hidden {
-                            let user_ivs = map.get(&sheet.name).cloned().unwrap_or_default();
-                            if user_ivs.is_empty() && !sheet.hidden_rows_user.is_empty() {
-                                let (r1, _, r2, _) = f.range;
-                                sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(
-                                    clip_intervals(sheet.hidden_rows_user.intervals(), r1.saturating_add(1), r2),
-                                );
-                                sheet.hidden_rows_user.clear();
-                            } else {
-                                sheet.hidden_rows = f.hidden_row_intervals_with_styles(
-                                    sheet,
-                                    wb_styles,
-                                    wb.date_system,
-                                );
-                                sheet.hidden_rows_user =
-                                    crate::layout::HiddenIndices::from_intervals(user_ivs);
-                            }
-                        } else {
-                            let fh = f.hidden_row_intervals_with_styles(
-                                sheet,
-                                wb_styles,
-                                wb.date_system,
-                            );
-                            if !sheet.hidden_rows_user.is_empty() && !fh.is_empty() {
-                                sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(
-                                    subtract_intervals(
-                                        sheet.hidden_rows_user.intervals(),
-                                        fh.intervals(),
-                                    ),
-                                );
-                            }
-                            sheet.hidden_rows = fh;
-                        }
-                    } else if let Some(map) = &manual_hidden {
-                        sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(
-                            map.get(&sheet.name).cloned().unwrap_or_default(),
-                        );
-                    }
-                } else if let Some(map) = &manual_hidden {
-                    // 本应用保存的手动隐藏行来源：它明确区分了
-                    // 筛选隐藏与手动隐藏，包括两者重叠的行，不再靠猜 hidden 。
-                    sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(
-                        map.get(&sheet.name).cloned().unwrap_or_default(),
-                    );
-                }
+                restore_hidden_rows(sheet, wb_styles, wb.date_system, manual_hidden.as_ref());
             }
         }
     }
@@ -1775,6 +1725,40 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         anyhow::ensure!(sheets::package_stamp(path)? == stamp, "读取期间工作簿已被替换，请重新打开");
     }
     Ok((wb, diag))
+}
+
+/// Excel stores a single hidden bit per row, shared by all ListObjects and
+/// manual hiding. Our own marker also remembers manually hidden rows that
+/// overlap filtered rows. Without it, subtract the union of all criteria.
+fn restore_hidden_rows(
+    sheet: &mut Sheet,
+    styles: &crate::style::StyleTable,
+    sys: DateSystem,
+    manual: Option<&std::collections::HashMap<String, Vec<(u32, u32)>>>,
+) {
+    use crate::layout::HiddenIndices;
+    let saved = manual.and_then(|m| m.get(&sheet.name)).cloned().unwrap_or_default();
+    if sheet.filters().any(|f| f.has_any_active()) {
+        if manual.is_some() && saved.is_empty() && !sheet.hidden_rows_user.is_empty()
+            && sheet.tables.is_empty() && let Some(f) = &sheet.filter
+        {
+            // The plain worksheet fast path can reuse the saved row mask.
+            let (top, _, bottom, _) = f.range;
+            sheet.hidden_rows = HiddenIndices::from_intervals(clip_intervals(
+                sheet.hidden_rows_user.intervals(), top.saturating_add(1), bottom,
+            ));
+        } else {
+            sheet.hidden_rows = sheet.filtered_rows(styles, sys);
+        }
+        if manual.is_none() && !sheet.hidden_rows_user.is_empty() && !sheet.hidden_rows.is_empty() {
+            sheet.hidden_rows_user = HiddenIndices::from_intervals(subtract_intervals(
+                sheet.hidden_rows_user.intervals(), sheet.hidden_rows.intervals(),
+            ));
+        }
+    }
+    if manual.is_some() {
+        sheet.hidden_rows_user = HiddenIndices::from_intervals(saved);
+    }
 }
 
 fn clip_intervals(a: &[(u32, u32)], lo: u32, hi: u32) -> Vec<(u32, u32)> {
@@ -4416,55 +4400,7 @@ fn try_load_ooxml_from_memory(
                 if lay.filter.is_some() {
                     sheet.filter = lay.filter.clone();
                 }
-                if let Some(f) = &sheet.filter {
-                    if !f.allows.is_empty()
-                        || !f.criteria.is_empty()
-                        || !f.date_groups.is_empty()
-                        || f.has_any_color_filter()
-                    {
-                        if let Some(map) = &manual_hidden {
-                            let user_ivs = map.get(&sheet.name).cloned().unwrap_or_default();
-                            if user_ivs.is_empty() && !sheet.hidden_rows_user.is_empty() {
-                                let (r1, _, r2, _) = f.range;
-                                sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(
-                                    clip_intervals(sheet.hidden_rows_user.intervals(), r1.saturating_add(1), r2),
-                                );
-                                sheet.hidden_rows_user.clear();
-                            } else {
-                                sheet.hidden_rows = f.hidden_row_intervals_with_styles(
-                                    sheet,
-                                    wb_styles,
-                                    wb.date_system,
-                                );
-                                sheet.hidden_rows_user =
-                                    crate::layout::HiddenIndices::from_intervals(user_ivs);
-                            }
-                        } else {
-                            let fh = f.hidden_row_intervals_with_styles(
-                                sheet,
-                                wb_styles,
-                                wb.date_system,
-                            );
-                            if !sheet.hidden_rows_user.is_empty() && !fh.is_empty() {
-                                sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(
-                                    subtract_intervals(
-                                        sheet.hidden_rows_user.intervals(),
-                                        fh.intervals(),
-                                    ),
-                                );
-                            }
-                            sheet.hidden_rows = fh;
-                        }
-                    } else if let Some(map) = &manual_hidden {
-                        sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(
-                            map.get(&sheet.name).cloned().unwrap_or_default(),
-                        );
-                    }
-                } else if let Some(map) = &manual_hidden {
-                    sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(
-                        map.get(&sheet.name).cloned().unwrap_or_default(),
-                    );
-                }
+                restore_hidden_rows(sheet, wb_styles, wb.date_system, manual_hidden.as_ref());
             }
         }
     }
@@ -4925,7 +4861,7 @@ fresh_sheet_flags!(s, streamed;
         || !s.row_levels.is_empty() || !s.col_levels.is_empty(),
     scenarios_dirty = s.scenario_settings.has_source() || !s.scenarios.is_empty(),
     ignored_errors_dirty = !s.ignored_errors.is_empty(),
-    filter_dirty = s.filter.is_some() || !s.hidden_rows.is_empty(),
+    filter_dirty = s.filter.is_some() || s.tables.iter().any(|t| t.filter.is_some()) || !s.hidden_rows.is_empty(),
     tab_color_dirty = s.tab_color.is_some(),
     tables_dirty = !s.tables.is_empty(),
     protect_dirty = s.protection.is_some(),
@@ -5383,18 +5319,46 @@ fn save_plain_at(
             .sheets
             .iter()
             .any(|s| s.freeze_dirty && !handled_freeze_sheets.contains(&s.identity));
+    // A ListObject owns its filter in the table part, even when the worksheet
+    // delta has already handled the row visibility and worksheet-level filters.
+    let mut table_filters = TableFilters::new();
+    let mut table_colors = false;
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        if !(fresh_base || sh.source_part.is_none() || sh.tables_dirty || sh.filter_dirty) {
+            continue;
+        }
+        let default_arrows = sh.source_part.is_none()
+            && !flags.get(si).map_or(sh.filter_dirty, |original| original.filter_dirty);
+        for table in &sh.tables {
+            let mut xml = String::new();
+            if let Some(range) = table.filter_range() {
+                if let Some(f) = sh.filter_for_range(range) {
+                    if f.has_any_color_filter() {
+                        // Resolve every table's colors against the workbook's shared DXFs below.
+                        table_colors = true;
+                    } else {
+                        xml = crate::patch::auto_filter_xml(f);
+                    }
+                } else if default_arrows {
+                    xml = crate::patch::auto_filter_xml(&crate::sort_filter::Filter::new(
+                        range.0, range.1, range.2, range.3,
+                    ));
+                }
+            }
+            table_filters.entry(sh.name.clone()).or_default().insert(table.range, xml);
+        }
+    }
     let any_filter = !delta_summary.handled_filter
         && wb.sheets.iter().any(|s| {
             !handled_filter_sheets.contains(&s.identity)
                 && (s.filter_dirty
                     || ((fresh_base || s.source_part.is_none())
-                        && s.filter
-                            .as_ref()
+                        && worksheet_filter(s)
                             .is_some_and(|f| f.has_any_color_filter())))
         });
     let any_page = !delta_summary.handled_page && wb.sheets.iter().any(|s| s.page_dirty);
     let any_arr = fail_step_active && !can_bypass && wb.sheets.iter().any(|s| !s.arrays.is_empty());
-    if any_cf || any_dv || any_freeze || any_filter || any_page || any_arr {
+    if any_cf || any_dv || any_freeze || any_filter || any_page || any_arr || table_colors {
         must_save!(
             "cf-patch",
             apply_cf_patch(
@@ -5408,6 +5372,7 @@ fn save_plain_at(
                 fresh_base || fail_step_active,
                 &handled_filter_sheets,
                 &handled_freeze_sheets,
+                &mut table_filters,
             )
         );
     }
@@ -5502,7 +5467,7 @@ fn save_plain_at(
     must_save!("filter-range", crate::patch::update_filter_database_ranges(path, wb));
     // 关闭筛选后清掉 workbook.xml 的 _FilterDatabase
     for sheet in &wb.sheets {
-        if sheet.filter_dirty && sheet.filter.is_none() && sheet.tables.is_empty() {
+        if sheet.filter_dirty && worksheet_filter(sheet).is_none() {
             must_save!(
                 "filter-database",
                 crate::patch::remove_filter_database(path, &sheet.name)
@@ -5637,6 +5602,9 @@ fn save_plain_at(
         }
     }
     crate::patch::begin_stage_for(path);
+    if !table_filters.is_empty() {
+        must_save!("table-filters", write_table_filters(path, &table_filters));
+    }
     must_save!("prune-content-types-final", crate::fixups::prune_content_types(path));
     if target_is_xlsx
         && crate::patch::stage_entries(path)
@@ -5772,6 +5740,71 @@ fn save_plain_at(
     })
 }
 
+/// A legacy table filter can occupy the worksheet slot. Only an exact
+/// ListObject range belongs in a table part.
+fn worksheet_filter(sheet: &Sheet) -> Option<&crate::sort_filter::Filter> {
+    sheet.filter.as_ref().filter(|f| {
+        !sheet.tables.iter().any(|t| t.filter_range() == Some(f.range))
+    })
+}
+
+fn filter_xml_for_sheet(sheet: &Sheet) -> String {
+    worksheet_filter(sheet).map(crate::patch::auto_filter_xml).unwrap_or_default()
+}
+
+// Table names need not be unique in imported or copied sheets. A ListObject
+// occupies a unique rectangle within its owner, including any totals row.
+type TableFilters = std::collections::HashMap<
+    String, std::collections::HashMap<(u32, u32, u32, u32), String>,
+>;
+
+/// Update only the filter node, preserving the table's other OOXML metadata.
+/// Table parts can be regenerated by table sync, so patch them after that step.
+fn write_table_filters(path: &Path, filters: &TableFilters) -> Result<()> {
+    let targets = crate::patch::sheet_targets(path)?;
+    let mut by_part = std::collections::HashMap::new();
+    for (sheet, by_range) in filters {
+        let Some(part) = targets.get(sheet) else { continue };
+        let rels = crate::hyperlinks::rels_part(part);
+        let Some(bytes) = crate::patch::stage_read_part(path, &rels) else { continue };
+        let xml = patch_xml_text(&bytes, &rels)?;
+        for target in crate::table::related_parts(&rels, &xml)? {
+            by_part.insert(target, by_range);
+        }
+    }
+    crate::patch::rewrite_zip_borrowed(
+        path,
+        |part| by_part.contains_key(part),
+        |part, bytes| {
+            let xml = std::str::from_utf8(bytes)?;
+            let doc = roxmltree::Document::parse(xml)?;
+            let table = doc.root_element();
+            let Some(filter) = table.attribute("ref").and_then(crate::table::parse_a1)
+                .and_then(|range| by_part[part].get(&range)) else {
+                return Ok(None);
+            };
+            let range = if let Some(old) = table.children().find(|n| n.has_tag_name("autoFilter")) {
+                old.range()
+            } else if filter.is_empty() {
+                return Ok(None);
+            } else if let Some(first) = table.children().find(|n| n.is_element()) {
+                let pos = first.range().start;
+                pos..pos
+            } else {
+                return Ok(None);
+            };
+            // Imported tables can use a namespace prefix instead of a default namespace.
+            let filter = filter.replacen("<autoFilter ", r#"<autoFilter xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#, 1);
+            if xml[range.clone()] == filter {
+                return Ok(None);
+            }
+            let mut updated = xml.to_owned();
+            updated.replace_range(range, &filter);
+            Ok(Some(updated.into_bytes()))
+        },
+    )
+}
+
 /// 把条件格式写进 xlsx（重写 sheet XML 与 styles.xml 的 dxfs）
 fn apply_cf_patch(
     path: &Path,
@@ -5784,6 +5817,7 @@ fn apply_cf_patch(
     force_all_sheets: bool,
     handled_filter_sheets: &std::collections::HashSet<u64>,
     handled_freeze_sheets: &std::collections::HashSet<u64>,
+    table_filters: &mut TableFilters,
 ) -> Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     // 数组公式：给锚点补 t="array" ref
@@ -5821,8 +5855,22 @@ fn apply_cf_patch(
             Vec<crate::arr::ArrayFml>,
         ),
     > = std::collections::HashMap::new();
-    // dxfs 全局唯一表：合并所有工作表的 dxfs 并按表建立 dxfId 重映射，防止跨表各自添加 dxf 后越界或串色
-    let mut dxfs: Vec<crate::cf::Dxf> = Vec::new();
+    // An unchanged filter in another part still references the saved DXF index.
+    // After a save without reopening, colors allocated by the previous writer
+    // may only exist in styles.xml, not in the sheet's conditional formats.
+    let keep_color_ids = !force_all_sheets && wb.sheets.iter().any(|s| {
+        !s.filter_dirty && s.filters().any(|f| f.has_any_color_filter())
+    });
+    let mut dxfs = if keep_color_ids {
+        crate::patch::stage_read_part(path, "xl/styles.xml")
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|xml| crate::cf::parse_dxfs_with_theme(&xml, &crate::style_theme::load(path, &[])))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let saved_dxfs = dxfs.len();
+    // 合并所有工作表的 dxfs 并按表建立 dxfId 重映射，防止跨表各自添加 dxf 后越界或串色
     let mut sheet_dxf_maps: Vec<Vec<usize>> = Vec::with_capacity(wb.sheets.len());
     for sheet in wb.sheets.iter() {
         let mut map = Vec::with_capacity(sheet.cf.dxfs.len());
@@ -5836,6 +5884,16 @@ fn apply_cf_patch(
             }
         }
         sheet_dxf_maps.push(map);
+    }
+    for sheet in &wb.sheets {
+        for table in &sheet.tables {
+            if let Some(filter) = table.filter_range().and_then(|range| sheet.filter_for_range(range))
+                && filter.has_any_color_filter()
+                && let Some(xml) = table_filters.get_mut(&sheet.name).and_then(|m| m.get_mut(&table.range))
+            {
+                *xml = crate::patch::auto_filter_xml_with_dxfs(filter, &mut dxfs);
+            }
+        }
     }
     let formula_names = crate::collect_formula_names(wb);
     for (si, sheet) in wb.sheets.iter().enumerate() {
@@ -5870,32 +5928,13 @@ fn apply_cf_patch(
             } else {
                 None
             };
-            let has_color_filter = sheet
-                .filter
-                .as_ref()
-                .is_some_and(|f| f.has_any_color_filter());
+            let filter = worksheet_filter(sheet);
+            let has_color_filter = filter.is_some_and(|f| f.has_any_color_filter());
             let filter_needed = !handled_filter_sheets.contains(&sheet.identity)
                 && (sheet.filter_dirty || (do_filter && has_color_filter));
             let af = if do_filter && filter_needed {
-                // 表格对象的 autoFilter 写在 tableN.xml 里；工作表上再写一份会重复，
-                // 打开时 Excel 会看到两个筛选源。
-                match sheet.filter.as_ref() {
-                    Some(f)
-                        if !sheet
-                            .tables
-                            .iter()
-                            .any(|t| {
-                                t.header_row
-                                    && t.range.0 <= f.range.0
-                                    && t.range.1 <= f.range.1
-                                    && t.range.2 >= f.range.2
-                                    && t.range.3 >= f.range.3
-                            }) =>
-                    {
-                        crate::patch::auto_filter_xml_with_dxfs(f, &mut dxfs)
-                    }
-                    _ => String::new(),
-                }
+                filter.map(|f| crate::patch::auto_filter_xml_with_dxfs(f, &mut dxfs))
+                    .unwrap_or_default()
             } else {
                 String::new()
             };
@@ -5934,7 +5973,7 @@ fn apply_cf_patch(
             }
         }
     }
-    let has_dxfs = !dxfs.is_empty();
+    let has_dxfs = dxfs.len() > saved_dxfs;
     crate::patch::rewrite_zip_borrowed(
         path,
         |name| {
@@ -6420,6 +6459,51 @@ mod tests {
         let back = load(&path).expect("load");
         assert_eq!(back.sheets[0].page.row_breaks, vec![4, 12]);
         assert_eq!(back.sheets[0].page.col_breaks, vec![2]);
+    }
+
+    #[test]
+    fn table_filter_conditions_survive_fresh_delta_and_rebuilt_table_parts() {
+        use crate::sort_filter::{ColorFilter::Fill, Filter};
+        let path = std::env::temp_dir().join(format!("table_conditions_{}.xlsx", std::process::id()));
+        let mut wb = Workbook::new_blank();
+        let colors = vec![Fill(Some([255, 0, 0])), Fill(Some([0, 0, 255]))];
+        let sh = wb.sheet_mut(0);
+        for (i, text) in ["Region", "华东", "华北", "华东"].into_iter().enumerate() {
+            sh.set(i as u32, 1, Cell { value: Value::Text(text.into()), formula: None });
+        }
+        sh.tables.push(crate::table::Table {
+            name: "Regions".into(), display: "Regions".into(), range: (0, 1, 3, 1),
+            columns: vec!["Region".into()], header_row: true, ..Default::default()
+        });
+        sh.tables_dirty = true;
+        let mut f = Filter::new(0, 1, 3, 1);
+        f.allows.insert(1, ["华东".to_owned()].into_iter().collect());
+        sh.filter = Some(f.clone());
+        sh.filter_dirty = true;
+        for step in 0..4 {
+            if step == 1 {
+                f.allows.clear();
+                f.set_col_colors(1, colors.clone());
+            } else if step == 3 {
+                f.clear_col_all(1);
+            }
+            let sh = wb.sheet_mut(0);
+            sh.filter = Some(f.clone());
+            sh.filter_dirty = step != 2;
+            sh.tables_dirty = step == 0 || step == 2;
+            sh.hidden_rows = if step == 0 { [2].into_iter().collect() } else { Default::default() };
+            save_atomic_with_receipt(&path, &wb).unwrap().adopt_document(&mut wb, &path, true);
+            let back = load(&path).unwrap();
+            let actual = back.sheet(0).filter.as_ref().unwrap();
+            assert_eq!(actual, &f, "step {step}");
+            if step == 0 {
+                assert!(back.sheet(0).hidden_rows.contains(&2));
+                assert!(!back.sheet(0).hidden_rows_user.contains(&2));
+            }
+            let xml = crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap();
+            assert!(!String::from_utf8(xml).unwrap().contains("autoFilter"));
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -7171,6 +7255,41 @@ mod tests {
         assert_eq!(s.value(1, 0), Value::Number(42.0));
         assert_eq!(s.value(2, 1), Value::Number(3.5));
         assert_eq!(s.value(9, 9), Value::Empty);
+    }
+
+    #[test]
+    fn multi_color_filter_retains_all_matches_across_fresh_and_delta_saves() {
+        use crate::sort_filter::{ColorFilter::{Fill, Font}, Filter};
+        let path = std::env::temp_dir().join("cellan_multi_color_filter_rt.xlsx");
+        let mut wb = Workbook::new_blank();
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        let green = [0, 128, 0];
+        for (row, fill) in [None, Some(red), Some(blue), Some(green), None].into_iter().enumerate() {
+            let sid = wb.styles.intern(crate::style::CellStyle {
+                fill, color: if row == 2 { blue } else { [0, 0, 0] }, ..Default::default()
+            });
+            wb.sheet_mut(0).set(row as u32, 1, Cell { value: Value::Number(row as f64), formula: None });
+            wb.sheet_mut(0).set_style(row as u32, 1, sid);
+        }
+        wb.sheet_mut(0).filter = Some(Filter::new(0, 1, 4, 1));
+        for (colors, hidden_rows) in [
+            (vec![Fill(Some(red)), Fill(Some(blue))], vec![3, 4]),
+            (vec![Font(blue), Fill(None)], vec![1, 3]),
+            (vec![Fill(None), Fill(Some(green))], vec![1, 2]),
+        ] {
+            let sh = wb.sheet_mut(0);
+            sh.filter.as_mut().unwrap().set_col_colors(1, colors.clone());
+            sh.filter_dirty = true;
+            save_atomic_with_receipt(&path, &wb).unwrap().adopt_document(&mut wb, &path, true);
+            let back = load(&path).unwrap();
+            let sh = back.sheet(0);
+            let filter = sh.filter.as_ref().unwrap();
+            assert_eq!(filter.col_colors(1), colors);
+            let hidden = filter.hidden_row_intervals_with_styles(sh, &back.styles, back.date_system);
+            assert_eq!((1..=4).filter(|r| hidden.contains(r)).collect::<Vec<_>>(), hidden_rows);
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

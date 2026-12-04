@@ -434,6 +434,117 @@ mod tests {
     }
 
     #[test]
+    fn table_growth_only_fills_gaps_in_existing_validation() {
+        let _env = crate::test_env::TestEnv::new("table-preserve-validation");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let sh = app.wb.sheet_mut(0);
+        sh.tables.push(sheetcore::table::Table {
+            name: "Orders".into(),
+            display: "Orders".into(),
+            range: (0, 0, 2, 3),
+            columns: vec!["订单".into(), "类别".into(), "金额".into(), "备注".into()],
+            header_row: true,
+            totals_row: false,
+            ..Default::default()
+        });
+        sh.dv.push(dv::DataValidation {
+            ranges: vec![(1, 1, 2, 2)],
+            kind: dv::DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ..Default::default()
+        });
+        let existing = dv::DataValidation {
+            ranges: vec![(3, 2, 5, 3)],
+            kind: dv::DvKind::Whole,
+            f1: "0".into(),
+            f2: "999".into(),
+            ..Default::default()
+        };
+        sh.dv.push(existing.clone());
+        sh.set(3, 3, Cell { value: Value::Number(250.), formula: None });
+        let before = sh.dv.clone();
+        app.sel = (3, 0);
+        app.sel_end = app.sel;
+        app.begin_edit(Some("新订单".into()));
+        assert!(app.commit_edit(None));
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.tables[0].range, (0, 0, 3, 3));
+        assert_eq!(dv::find(&sh.dv, 3, 1).unwrap().kind, dv::DvKind::List);
+        // C4 has a source rule and D4 has none. Both already have a destination rule.
+        for col in [2, 3] {
+            assert_eq!(dv::find(&sh.dv, 3, col), Some(&existing));
+        }
+        let after = sh.dv.clone();
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).dv, before);
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).dv, after);
+    }
+
+    #[test]
+    fn dynamic_list_survives_dialog_and_fresh_and_patched_xlsx_saves() {
+        let env = crate::test_env::TestEnv::new("dynamic-list-roundtrip");
+        let path = env.path("choices.xlsx");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let source = "OFFSET($A$1,0,0,2,1)";
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text("甲"));
+        sh.set(1, 0, text("乙"));
+        sh.dv.push(dv::DataValidation {
+            ranges: vec![(0, 1, 0, 1)],
+            kind: dv::DvKind::List,
+            f1: source.into(),
+            ..Default::default()
+        });
+        let check = |wb: &Workbook| {
+            let rule = &wb.sheet(0).dv[0];
+            assert_eq!(rule.f1, source);
+            assert_eq!(dv::list_items_wb(wb, 0, rule, 0, 1).unwrap(), ["甲", "乙"]);
+        };
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&path).unwrap();
+        check(&app.wb);
+        app.sel = (0, 1);
+        app.sel_end = app.sel;
+        app.open_dv_dialog();
+        let mut draft = app.dv_edit.take().unwrap();
+        draft.f1 = app.normalize_dv_list_source(&draft.f1);
+        draft.prompt_msg = "选择类别".into();
+        assert!(app.replace_validation_rule((0, 1, 0, 1), Some(draft)));
+        check(&app.wb);
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let saved = sheetcore::xlsx::load(&path).unwrap();
+        check(&saved);
+        assert_eq!(saved.sheet(0).dv[0].prompt_msg, "选择类别");
+    }
+
+    #[test]
+    fn split_biff8_rules_keep_the_same_validation_result() {
+        let env = crate::test_env::TestEnv::new("split-biff8-validation");
+        let path = env.path("many-areas.xls");
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        for (r, c, n) in [(0, 1, 2.), (864, 1, 3.), (864, 2, 9.)] {
+            sh.set(r, c, Cell { value: Value::Number(n), formula: None });
+        }
+        sh.dv.push(dv::DataValidation {
+            ranges: (0..433).map(|i| (2 * i, 2, 2 * i, 2)).collect(),
+            kind: dv::DvKind::Custom,
+            f1: "MOD(B1,2)=0".into(),
+            ..Default::default()
+        });
+        let cancel = AtomicBool::new(false);
+        let before = find_invalid(&wb, 0, &cancel).unwrap();
+        assert!(before.cells.is_empty() && before.config_error.is_none());
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let restored = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(restored.sheet(0).dv.len(), 2);
+        let after = find_invalid(&restored, 0, &cancel).unwrap();
+        assert_eq!(after.cells, before.cells);
+        assert!(after.config_error.is_none());
+    }
+
+    #[test]
     fn open_dv_dialog_closes_dropdown_and_preserves_quotes_for_ref_like_literals() {
         let _env = crate::test_env::TestEnv::new("dv-open-ref-like-literal");
         let ctx = egui::Context::default();

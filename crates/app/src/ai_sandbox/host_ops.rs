@@ -1995,6 +1995,7 @@ impl WorkbookBridge {
                     "sheet": receipt.sheet_name,
                     "rows": receipt.rows_written,
                     "images": receipt.images_copied,
+                    "formulas_as_values": receipt.formulas_as_values,
                     "bytes": receipt.created.bytes_written,
                 }))
             }
@@ -2856,6 +2857,8 @@ export_sheet_image("exported_a.png", "B2")
             sh.set(r, 3, Cell { value: Value::Number(val), formula: Some(fml.trim_start_matches('=').into()) });
             sh.set_style(r, 3, money_sid);
         }
+        // A reference to a sales row would bind to a different department after compaction.
+        sh.set(5, 5, Cell { value: Value::Empty, formula: Some("=C5*2".into()) });
         // Custom column widths & row heights
         sh.cols.set(0, 110.0);
         sh.cols.set(3, 140.0);
@@ -2943,6 +2946,7 @@ export_sheet_image("exported_a.png", "B2")
         )));
         assert_eq!(exp1["path"], "/output/split/研发_公式.xlsx");
         assert_eq!(exp1["sheet"], "费用明细");
+        assert_eq!(exp1["formulas_as_values"], 1);
         assert_eq!(exp1["rows"], 5); // 2 header rows + 3 unique data rows (3, 4, 6)
         assert_eq!(exp1["images"], 2); // 1 floating pic + 1 DISPIMG cell image
 
@@ -2967,6 +2971,9 @@ export_sheet_image("exported_a.png", "B2")
         // Formula preserved when values_only=False
         assert!(sh1.get(2, 3).unwrap().formula.is_some());
         assert_eq!(sh1.get(4, 3).unwrap().value, Value::Number(88.25));
+        assert_eq!(sh1.formula_of(4, 3), Some("=B5*C5"));
+        assert_eq!(sh1.formula_of(4, 5), None);
+        assert_eq!(sh1.value(4, 5), Value::Number(40.0));
         // Floating picture copied from lazy disk source & remapped; excluded 销售 pic omitted
         assert_eq!(sh1.pictures.len(), 1);
         assert_eq!(sh1.pictures[0].rect, (2, 4, 2, 4));

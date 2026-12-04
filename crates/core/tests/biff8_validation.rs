@@ -656,5 +656,6 @@ fn whole_column_tail_many_bands_and_single_quoted_list_roundtrip_in_biff8_xls() 
     combined_bands.extend_from_slice(&rules[4].ranges);
     assert_eq!(combined_bands, many_bands);
     assert_eq!(rules[3].f1, "MOD(B1,2)=0");
-    assert_eq!(rules[4].f1, "MOD(B865,2)=0");
+    // Each disjoint area uses its own anchor, including the first of a new record.
+    assert_eq!(rules[4].f1, "MOD(B1,2)=0");
 }

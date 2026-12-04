@@ -9,6 +9,22 @@ use sheetcore::{Workbook, xlsx::LoadDiag};
 
 use super::{OpenAuxData, OpenMsg};
 
+/// The calling thread participates in formula evaluation alongside the pool.
+/// Large nested formulas can exhaust the default Windows worker stack in debug
+/// builds. Use the same headroom as the native workbook acceptance probe.
+pub(super) fn spawn_calculation(
+    on_error: Sender<OpenMsg>,
+    job: impl FnOnce() + Send + 'static,
+) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("workbook-calculation".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(job)
+    {
+        let _ = on_error.send(OpenMsg::Failed(format!("无法启动工作簿计算线程：{err}")));
+    }
+}
+
 fn calculate_with_open_inputs(
     wb: &mut Workbook,
     inputs: Vec<sheetcore::xlinks::ExternalBook>,

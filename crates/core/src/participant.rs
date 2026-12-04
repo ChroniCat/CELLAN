@@ -350,10 +350,7 @@ impl CoordParticipant {
                 }
             }
             Self::AutoFilter => {
-                if sheet
-                    .filter
-                    .as_ref()
-                    .is_some_and(|f| rects_intersect(norm_rect(f.range), ray))
+                if sheet.filters().any(|f| rects_intersect(norm_rect(f.range), ray))
                 {
                     Err(CellShiftConflict::AutoFilter)
                 } else {
@@ -604,7 +601,7 @@ impl CoordParticipant {
                         overflows(end)
                     })
             }
-            Self::AutoFilter => sheet.filter.as_ref().is_some_and(|f| {
+            Self::AutoFilter => sheet.filters().any(|f| {
                 rect_overflows(f.range)
                     || (!rows
                         && (f.allows.keys().any(|&c| overflows(c))

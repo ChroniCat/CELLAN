@@ -101,6 +101,7 @@ fn chinese_structured_table_names_and_bare_table_interior_refs() {
         style_name: "TableStyleMedium2".into(),
         totals_fns: vec!["".into(), "".into(), "sum".into()],
         calculated_columns: Default::default(),
+        filter: None,
     });
 
     formula::recalc_all(&mut wb);

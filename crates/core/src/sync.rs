@@ -224,6 +224,14 @@ pub enum SheetMetaKind {
     AutoFilter {
         range: Option<(u32, u32, u32, u32)>,
     },
+    /// Compare-and-set one table's criteria. Never ship the sheet-wide hidden-row
+    /// cache: it depends on every other active filter on the receiving sheet.
+    TableFilter {
+        name: String,
+        range: (u32, u32, u32, u32),
+        before: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
+        after: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
+    },
     SheetTab(SheetTabSync),
     /// Conditional edit, including the traditional note restored on demotion.
     ThreadChange {
@@ -262,6 +270,21 @@ pub fn thread_snapshots_fit<'a>(threads: impl Iterator<Item = &'a crate::notes::
 }
 
 impl SheetMetaKind {
+    pub fn table_filter(
+        name: &str,
+        range: (u32, u32, u32, u32),
+        before: Option<&crate::sort_filter::Filter>,
+        after: Option<&crate::sort_filter::Filter>,
+    ) -> Self {
+        use crate::cell_shift_patch::OverlayFilter;
+        Self::TableFilter {
+            name: name.to_owned(),
+            range,
+            before: before.map(OverlayFilter::capture).map(Box::new),
+            after: after.map(OverlayFilter::capture).map(Box::new),
+        }
+    }
+
     pub fn valid(&self, sheet: usize) -> bool {
         if sheet >= MAX_SHEET_INDEX {
             return false;
@@ -326,6 +349,14 @@ impl SheetMetaKind {
                     && r1 <= r2
                     && c1 <= c2
             }),
+            SheetMetaKind::TableFilter { name, range, before, after } => {
+                !name.is_empty() && name.chars().count() <= 255
+                    && cell_in_bounds(sheet, range.0, range.1)
+                    && cell_in_bounds(sheet, range.2, range.3)
+                    && range.0 <= range.2 && range.1 <= range.3
+                    && before.iter().chain(after).all(|f| f.valid_for_table(*range))
+                    && before.iter().chain(after).map(|f| f.item_count()).sum::<usize>() <= MAX_BATCH_ITEMS
+            }
             SheetMetaKind::SheetTab(tab) => match tab {
                 SheetTabSync::Add { name } => !name.is_empty() && name.len() <= MAX_SHORT_TEXT,
                 SheetTabSync::Rename { index, name } => {
@@ -942,6 +973,8 @@ pub enum Msg {
         /// 客户端是否支持协作事务同步数据验证（`PasteSheet::validations`）
         #[serde(default)]
         validation_sync: bool,
+        #[serde(default)]
+        table_filter_sync: bool,
     },
     /// 本机显示名变更（不改变 site；宿主转发给其他参与者）
     Rename { site: u32, name: String },
@@ -993,6 +1026,8 @@ pub enum Msg {
         pivot_sync: bool,
         #[serde(default)]
         validation_sync: bool,
+        #[serde(default)]
+        table_filter_sync: bool,
     },
     Snapshot { ops: Vec<Op> },
     /// 大文件分片下发（last=1 表示这是最后一片）

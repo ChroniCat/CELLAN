@@ -338,21 +338,7 @@ impl SheetApp {
                 return;
             }
         }
-        let sh_ref = self.wb.sheet(si_cur);
-        let sel_has_filter_hidden = !sh_ref.hidden_rows.is_empty()
-            && sel_h <= sheetcore::undo::MAX_DENSE_RECT_KEYS as u32
-            && (sel_r1..=sel_r2).any(|rr| sh_ref.hidden_rows.contains(&rr));
-        let vis_sel_rows: Option<Vec<u32>> = if sel_has_filter_hidden {
-            Some(
-                (sel_r1..=sel_r2)
-                    .filter(|rr| {
-                        !sh_ref.hidden_rows.contains(rr) && !sh_ref.hidden_rows_user.contains(rr)
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        let vis_sel_rows = super::paste::dense_visible_paste_rows(self.wb.sheet(si_cur), sel_r1, sel_r2);
         if vis_sel_rows.as_ref().is_some_and(|v| v.is_empty()) {
             self.status = "所选区域内没有可粘贴的可见单元格".into();
             return;

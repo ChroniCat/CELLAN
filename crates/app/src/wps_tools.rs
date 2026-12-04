@@ -141,6 +141,80 @@ impl SheetApp {
         self.status = if is_time { "已插入当前时间" } else { "已插入当前日期" }.into();
     }
 
+    /// 右键筛选以当前单元格所属表格为准。下拉已关闭时，一次撤销也应恢复关闭状态。
+    fn apply_cell_filter(
+        &mut self,
+        label: &str,
+        apply: impl FnOnce(&mut sheetcore::sort_filter::Filter, u32),
+    ) -> Option<crate::grid::CellRect> {
+        let si = self.sheet_idx;
+        let (r, c) = self.sel;
+        let sh = self.wb.sheet(si);
+        let table = sh.tables.iter().find(|t| crate::grid::rect_contains_cell(t.range, (r, c)));
+        let range = if let Some(table) = table {
+            let Some(range) = table.filter_range() else {
+                self.status = "表格需要标题行和数据行才能筛选".into();
+                return None;
+            };
+            if r > range.2 {
+                self.status = "请在表格的数据区域内选择要筛选的单元格".into();
+                return None;
+            }
+            range
+        } else if let Some(filter) = sh.filter_at(r, c) {
+            filter.range
+        } else {
+            if sh.filter.as_ref().is_some_and(|f| !sh.tables.iter().any(|t| t.filter_range() == Some(f.range))) {
+                self.status = "当前单元格不在筛选区域内".into();
+                return None;
+            }
+            let Some(range) = sheetcore::sort_filter::infer_autofilter_range(sh, (r, c), (r, c)) else {
+                self.status = format!("数据区域太小，无法{label}");
+                return None;
+            };
+            if !crate::grid::rect_contains_cell(range, (r, c)) {
+                self.status = "当前单元格不在筛选区域内".into();
+                return None;
+            }
+            if sh.tables.iter().any(|t| {
+                let (top, left, bottom, right) = t.range;
+                top <= range.2 && bottom >= range.0 && left <= range.3 && right >= range.1
+            }) {
+                self.status = "普通筛选区域不能与已有表格重叠".into();
+                return None;
+            }
+            if self.rect_overlaps_any_pivot(si, range) {
+                self.status = "数据透视表自带表内筛选箭头".into();
+                return None;
+            }
+            range
+        };
+        let table_name = table.map(|t| t.name.clone());
+        if self.block_unsynced_filter_edit(range, label) { return None; }
+        let sh = self.wb.sheet_mut(si);
+        if table_name.is_none() {
+            sh.separate_table_filter();
+        }
+        let before_filter = sh.filter_for_range(range).cloned();
+        let before_hidden = sh.hidden_rows.clone();
+        if before_filter.is_none() {
+            let filter = sheetcore::sort_filter::Filter::new(range.0, range.1, range.2, range.3);
+            if let Some(name) = table_name {
+                if !sh.set_table_filter(&name, range, Some(filter)) { return None; }
+            } else {
+                sh.filter = Some(filter);
+            }
+        }
+        let filter = sh.filter_for_range_mut(range)?;
+        filter.clear_col_all(c);
+        apply(filter, c);
+        sh.filter_dirty = true;
+        self.clear_notice_tag("filter_err");
+        self.recalc_filter_hidden();
+        if !self.record_filter_undo_for_range(label, before_filter, before_hidden, range) { return None; }
+        Some(range)
+    }
+
     /// WPS：按所选单元格的值筛选
     pub(crate) fn filter_by_cell_value(&mut self) {
         if self.edit_blocked() {
@@ -182,36 +256,11 @@ impl SheetApp {
                 None => (String::new(), String::new()),
             }
         };
-        let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
-        let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        if sh.filter.is_none() {
-            let Some(reg) = sheetcore::sort_filter::infer_autofilter_range(sh, (r, c), (r, c)) else {
-                self.status = "数据区域太小，无法按值筛选".into();
-                return;
-            };
-            sh.filter = Some(sheetcore::sort_filter::Filter::new(reg.0, reg.1, reg.2, reg.3));
-        }
-        let mut applied = false;
-        if let Some(f) = sh.filter.as_mut() {
-            if c >= f.range.1 && c <= f.range.3 {
-                f.clear_col_all(c);
-                let mut set = std::collections::HashSet::new();
-                set.insert(val_text.clone());
-                f.allows.insert(c, set);
-                sh.filter_dirty = true;
-                applied = true;
-            }
-        }
-        if !applied {
-            self.status = "当前单元格不在筛选区域内".into();
+        if self.apply_cell_filter("按单元格值筛选", |f, col| {
+            f.allows.insert(col, [val_text].into_iter().collect());
+        }).is_none() {
             return;
         }
-        self.clear_notice_tag("filter_err");
-        self.recalc_filter_hidden();
-        self.record_filter_undo("按单元格值筛选", before_filter, before_hidden);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
         let disp = if disp_text.is_empty() {
             "(空白)"
         } else {
@@ -275,39 +324,11 @@ impl SheetApp {
                 (sheetcore::sort_filter::ColorFilter::Fill(st.fill), desc)
             }
         };
-        let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
-        let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        if sh.filter.is_none() {
-            let Some(reg) = sheetcore::sort_filter::infer_autofilter_range(sh, (r, c), (r, c)) else {
-                self.status = "数据区域太小，无法按颜色筛选".into();
-                return;
-            };
-            sh.filter = Some(sheetcore::sort_filter::Filter::new(reg.0, reg.1, reg.2, reg.3));
-        }
-        let mut applied = false;
-        if let Some(f) = sh.filter.as_mut() {
-            if c >= f.range.1 && c <= f.range.3 {
-                f.clear_col_all(c);
-                f.set_col_colors(c, vec![cf]);
-                sh.filter_dirty = true;
-                applied = true;
-            }
-        }
-        if !applied {
-            self.status = "当前单元格不在筛选区域内".into();
+        let label = if by_font { "按字体色筛选" } else { "按填充色筛选" };
+        let Some(range) = self.apply_cell_filter(label, |f, col| f.set_col_colors(col, vec![cf])) else {
             return;
-        }
-        self.clear_notice_tag("filter_err");
-        self.recalc_filter_hidden();
-        self.record_filter_undo(
-            if by_font { "按字体色筛选" } else { "按填充色筛选" },
-            before_filter,
-            before_hidden,
-        );
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = match self.filter_match_summary() {
+        };
+        self.status = match self.filter_match_summary_for_range(range) {
             Some(summary) => format!("已按所选{color_desc}筛选（{summary}）"),
             None => format!("已按所选{color_desc}筛选"),
         };

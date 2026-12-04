@@ -194,7 +194,7 @@ fn tool_definitions() -> Vec<JsonValue> {
                 "wb_set_row_height(row, px, sheet=None)、wb_set_col_width(col, px, sheet=None)、wb_manage_sheet(op, name, new_name=None)。",
                 "3) 插图：wb_insert_image(row, col, virtual_path, sheet=None, fit=\"contain\", max_dim_px=1200)——fit=\"contain\"（默认，保持图片原始纵横比居中贴合单元格且不变形）、fit=\"embed\"（WPS/Excel 单元格内嵌 DISPIMG 图片，随行排序筛选）、fit=\"stretch\"（拉伸填满单元格）。",
                 "4) 仅新建导出（写入 /output，不覆盖已有文件）：export_new_xlsx(rel_path, sheets_data)（示例：sheets_data={\"Sheet1\": [[\"列1\",\"列2\"], [\"A\", 100]]}）；",
-                "export_filtered_xlsx(rel_path, row_indices, sheet=None, header_rows=1, include_images=True, values_only=False)（按 1-based row_indices 筛选行新建 .xlsx，完整保留源表样式、列宽、行高、合并单元格与图片）；",
+                "export_filtered_xlsx(rel_path, row_indices, sheet=None, header_rows=1, include_images=True, values_only=False)（按 1-based row_indices 筛选行新建 .xlsx，保留源表样式、列宽、行高、合并单元格与图片。无法随导出行可靠迁移的公式保留源值，返回的 formulas_as_values 非零时须告知用户转换数量）；",
                 "export_sheet_image(rel_path, index_or_cell, sheet=None)。"
             ),
             json!({

@@ -442,6 +442,7 @@ impl SheetApp {
                             anchor,
                             before_sel,
                             before_sel_end,
+                            before_nav_rect,
                             before_extra,
                             before_rects,
                         } => {
@@ -457,6 +458,7 @@ impl SheetApp {
                                 cut,
                                 before_sel,
                                 before_sel_end,
+                                before_nav_rect,
                                 &before_extra,
                             );
                             ctx.request_repaint();
@@ -682,6 +684,7 @@ impl SheetApp {
                                             HeaderDeselectSnapshot {
                                                 before_sel: self.sel,
                                                 before_sel_end: self.sel_end,
+                                                before_nav_rect: self.nav_rect,
                                                 before_extra: self.extra_sel.clone(),
                                                 before_rects,
                                             }
@@ -768,6 +771,7 @@ impl SheetApp {
                                             HeaderDeselectSnapshot {
                                                 before_sel: self.sel,
                                                 before_sel_end: self.sel_end,
+                                                before_nav_rect: self.nav_rect,
                                                 before_extra: self.extra_sel.clone(),
                                                 before_rects,
                                             }
@@ -816,6 +820,7 @@ impl SheetApp {
                                     (r1, 0, r2, sheetcore::sync::MAX_COLS - 1),
                                     snap.before_sel,
                                     snap.before_sel_end,
+                                    snap.before_nav_rect,
                                     &snap.before_extra,
                                 );
                                 ctx.request_repaint();
@@ -850,6 +855,7 @@ impl SheetApp {
                                     (0, c1, sheetcore::sync::MAX_ROWS - 1, c2),
                                     snap.before_sel,
                                     snap.before_sel_end,
+                                    snap.before_nav_rect,
                                     &snap.before_extra,
                                 );
                                 ctx.request_repaint();
@@ -1455,6 +1461,7 @@ impl SheetApp {
             if already_selected {
                 let before_sel = self.sel;
                 let before_sel_end = self.sel_end;
+                let before_nav_rect = self.nav_rect;
                 let before_extra = self.extra_sel.clone();
                 let hit_rect = self.expand_single_merge_rect((hit.0, hit.1, hit.0, hit.1));
                 self.apply_deselect_from_snapshot(
@@ -1462,12 +1469,14 @@ impl SheetApp {
                     hit_rect,
                     before_sel,
                     before_sel_end,
+                    before_nav_rect,
                     &before_extra,
                 );
                 return Some(GridPressMode::CtrlDeselect {
                     anchor: hit,
                     before_sel,
                     before_sel_end,
+                    before_nav_rect,
                     before_extra,
                     before_rects,
                 });

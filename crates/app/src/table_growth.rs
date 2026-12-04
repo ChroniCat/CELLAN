@@ -156,6 +156,7 @@ impl TableGrowth {
         }) {
             return None;
         }
+        after.sync_filter_bounds();
         let filter = sheet
             .filter
             .as_ref()
@@ -240,6 +241,7 @@ impl TableGrowth {
         }
         sh.tables[self.index].clone_from(&self.after);
         sh.tables_dirty = true;
+        sh.filter_dirty |= self.after.filter != self.before.filter;
         if self.filter
             && let Some(f) = &mut sh.filter
         {
@@ -262,6 +264,27 @@ impl TableGrowth {
         if let Some(dv) = &self.dv
             && sh.protection.is_none()
         {
+            // Automatic growth only supplies missing rules. An ordinary paste would
+            // erase independently validated cells across the entire new row.
+            let right = dv.col + dv.width - 1;
+            let mut covered: Vec<_> = sh.dv.iter().flat_map(|rule| &rule.ranges)
+                .filter(|&&(r1, c1, r2, c2)| {
+                    r1 <= dv.row && dv.row <= r2 && c1 <= right && c2 >= dv.col
+                })
+                .map(|&(_, c1, _, c2)| (c1, c2.min(right)))
+                .collect();
+            covered.sort_unstable();
+            let mut mask = Vec::new();
+            let mut left = dv.col;
+            for (start, end) in covered {
+                if left < start {
+                    mask.push((dv.row, left, dv.row, start - 1));
+                }
+                left = left.max(end + 1);
+            }
+            if left <= right {
+                mask.push((dv.row, left, dv.row, right));
+            }
             dv.copied.paste(
                 sh,
                 dv.col,
@@ -269,7 +292,7 @@ impl TableGrowth {
                 (1, dv.width),
                 |_| dv.row,
                 false,
-                None,
+                Some(&mask),
             );
         }
     }
@@ -334,6 +357,9 @@ impl SheetApp {
         deltas: Vec<sheetcore::undo::CellDelta>,
         rich: Vec<sheetcore::tx::CellRichDelta>,
     ) {
+        if growth.before.range != growth.after.range && (growth.filter || growth.after.filter.is_some()) {
+            self.recalc_filter_hidden();
+        }
         self.record_table_edit_with_dv(
             if growth.before.range == growth.after.range {
                 "设置表格计算列"

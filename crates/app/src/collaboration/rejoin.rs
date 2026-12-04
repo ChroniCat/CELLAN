@@ -666,16 +666,30 @@ impl SheetApp {
                     changed = true;
                 }
             }
+            SheetMetaKind::TableFilter { name, range, after, .. } => {
+                if let Some(sh) = self.wb.sheets.get_mut(sheet)
+                    && sh.set_table_filter(&name, range, after.as_deref().map(|f| f.to_filter()))
+                {
+                    sh.bump_display_style_revision();
+                    self.recalc_filter_hidden_on(sheet);
+                    self.mark_table_filter_synced(sheet, &name, range);
+                    layout_synced = true;
+                    changed = true;
+                }
+            }
             SheetMetaKind::AutoFilter { range } => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
-                    sh.filter = range.map(|(r1, c1, r2, c2)| {
-                        sheetcore::sort_filter::Filter::new(r1, c1, r2, c2)
-                    });
-                    if sh.filter.is_none() {
-                        sh.hidden_rows.clear();
+                    // A legacy worksheet filter frame has no criteria or table name.
+                    // Keep the criteria belonging to any table using the primary slot.
+                    sh.separate_table_filter();
+                    if !sh.tables.iter().any(|t| range.is_some() && t.filter_range() == range) {
+                        sh.filter = range.map(|(r1, c1, r2, c2)| {
+                            sheetcore::sort_filter::Filter::new(r1, c1, r2, c2)
+                        });
                     }
                     sh.filter_dirty = true;
                     sh.layout_dirty = true;
+                    self.recalc_filter_hidden_on(sheet);
                     changed = true;
                 }
             }

@@ -64,6 +64,23 @@ pub(super) fn visible_paste_row_intervals(sh: &sheetcore::Sheet, r1: u32, r2: u3
     out
 }
 
+/// 筛选后的可见行数决定能否平铺。选区本身可能跨越整列，但可见行只有几行。
+pub(super) fn dense_visible_paste_rows(sh: &sheetcore::Sheet, r1: u32, r2: u32) -> Option<Vec<u32>> {
+    if !sh.hidden_rows.intersects_range(r1, r2) {
+        return None;
+    }
+    let intervals = visible_paste_row_intervals(sh, r1, r2);
+    let count: usize = intervals.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+    if count > sheetcore::undo::MAX_DENSE_RECT_KEYS {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(count);
+    for (a, b) in intervals {
+        rows.extend(a..=b);
+    }
+    Some(rows)
+}
+
 impl SheetApp {
     fn can_paste_validations_impl(&mut self, carry: bool, paste_hint: bool) -> bool {
         if !carry {
@@ -744,21 +761,7 @@ impl SheetApp {
             let (sel_r1, sel_c1, sel_r2, sel_c2) = self.sel_rect();
             let sel_h = sel_r2 - sel_r1 + 1;
             let sel_w = sel_c2 - sel_c1 + 1;
-            let sh_ref = self.wb.sheet(si);
-            let sel_has_filter_hidden = !sh_ref.hidden_rows.is_empty()
-                && sel_h <= sheetcore::undo::MAX_DENSE_RECT_KEYS as u32
-                && (sel_r1..=sel_r2).any(|rr| sh_ref.hidden_rows.contains(&rr));
-            let vis_sel_rows: Option<Vec<u32>> = if sel_has_filter_hidden {
-                Some(
-                    (sel_r1..=sel_r2)
-                        .filter(|rr| {
-                            !sh_ref.hidden_rows.contains(rr) && !sh_ref.hidden_rows_user.contains(rr)
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            let vis_sel_rows = dense_visible_paste_rows(self.wb.sheet(si), sel_r1, sel_r2);
             let eff_h = vis_sel_rows.as_ref().map_or(sel_h, |v| v.len() as u32);
             if !tsv_paste
                 && cut_src.is_none()

@@ -1537,6 +1537,31 @@ mod tests {
     }
 
     #[test]
+    fn replace_current_outside_locked_selection_only_navigates_to_a_match() {
+        let _env = crate::test_env::TestEnv::new("find-replace-locked-selection");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for c in [1, 2] {
+            app.wb.sheet_mut(0).set(1, c, text("旧值"));
+        }
+        app.find.find = "旧值".into();
+        app.find.replace = "新值".into();
+        assert!(app.select_axis_header(1, true, false, false));
+        app.find_open_new_session();
+        app.jump_to_find_hit(app.find_hits()[0], Some((0, 1)));
+        app.sel = (1, 2);
+        app.sel_end = app.sel;
+        app.sync_find_scope_with_grid_selection();
+
+        app.replace_current();
+        assert_eq!(app.sel, (1, 1));
+        assert_eq!(app.wb.sheet(0).value(1, 2), text("旧值").value);
+        assert_eq!(app.wb.sheet(0).value(1, 1), text("旧值").value);
+        app.replace_current();
+        assert_eq!(app.wb.sheet(0).value(1, 1), text("新值").value);
+        assert_eq!(app.wb.sheet(0).value(1, 2), text("旧值").value);
+    }
+
+    #[test]
     fn find_switching_grid_selection_while_dialog_open_updates_scope_and_preserves_lock() {
         let _env = crate::test_env::TestEnv::new("find-live-grid-selection");
         let ctx = egui::Context::default();
@@ -1775,6 +1800,76 @@ mod tests {
         assert!(restored.dynamic_filters.contains_key(&1), "Ctrl+Z 必须恢复 dynamic_filters");
         assert_eq!(restored.col_colors(0).len(), 2, "Ctrl+Z 必须恢复 multi_color_filters");
         assert_eq!(app.wb.sheets[0].hidden_rows, hidden_before);
+    }
+
+    #[test]
+    fn replace_comment_does_not_change_authors_in_generated_summaries() {
+        use sheetcore::{model::CellRef, notes::{ThreadEntry, ThreadedComment}};
+        let _env = crate::test_env::TestEnv::new("find-comment-author");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let key = CellRef::new(0, 0);
+        let thread = ThreadedComment {
+            r: 0, c: 0, resolved: false,
+            entries: [("甲", "请核对"), ("张三", "收到")].into_iter()
+                .map(|(author, text)| ThreadEntry {
+                    id: sheetcore::notes::new_ooxml_guid(), author: author.into(),
+                    text: text.into(), timestamp: String::new(),
+                })
+                .collect(),
+        };
+        app.wb.sheet_mut(0).notes.insert(key, thread.summary_note());
+        app.wb.sheet_mut(0).threads.insert(key, thread.clone());
+        let opts = app.search_opts();
+        assert!(!app.replace_comment_text_at_opts(0, 0, 0, "张三", "李四", &opts).unwrap());
+        assert!(!app.replace_comment_text_at(0, 0, 0, "张三", "李四", false, false).unwrap());
+        assert_eq!(app.wb.sheet(0).notes[&key], thread.summary_note());
+        assert_eq!(app.wb.sheet(0).threads[&key], thread);
+    }
+
+    #[test]
+    fn replace_all_comments_preflights_the_entire_batch_for_plain_and_wildcard_queries() {
+        use sheetcore::{model::CellRef, notes::Note};
+        let _env = crate::test_env::TestEnv::new("find-replace-comment-limit");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for (r, count) in [(0, 1), (1, 8_000)] {
+            app.wb.sheet_mut(0).notes.insert(
+                CellRef::new(r, 0),
+                Note { r, c: 0, text: "A".repeat(count), author: "张".into() },
+            );
+        }
+        app.find.in_comments = true;
+        app.find.replace = "已完成".into();
+        for (wildcards, needle) in [(false, "A"), (true, "?")] {
+            app.find.use_wildcards = wildcards;
+            app.find.find = needle.into();
+            app.replace_all();
+            assert!(app.status.contains("64 KB"), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).notes[&CellRef::new(0, 0)].text, "A");
+            assert_eq!(app.wb.sheet(0).notes[&CellRef::new(1, 0)].text, "A".repeat(8_000));
+            assert_eq!(app.undo.depth(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn replace_all_comments_keeps_the_original_when_the_broadcast_fails() {
+        use sheetcore::{model::CellRef, notes::Note};
+        let env = crate::test_env::TestEnv::new("find-replace-comment-disconnected");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let key = CellRef::new(0, 0);
+        app.wb.sheet_mut(0).notes.insert(
+            key, Note { r: 0, c: 0, text: "原文".into(), author: "张".into() },
+        );
+        let net = crate::net::host(1, "甲".into(), "批注".into(), 0, "t".into()).unwrap();
+        net.shutdown();
+        app.net = Some(net);
+        app.find.in_comments = true;
+        app.find.find = "原文".into();
+        app.find.replace = "新文".into();
+        assert_eq!(app.replace_all_comments_with_opts(), 0);
+        assert!(app.status.contains("未能同步"), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).notes[&key].text, "原文");
+        assert_eq!(app.undo.depth(), (0, 0));
     }
 
     #[test]
