@@ -1,0 +1,702 @@
+//! 文档 I/O、多标签会话、外部链接同步与重启恢复窄接口模块族（M2-4b）。
+//!
+//! 本模块族按职责拆分为 6 个高内聚子模块，生产代码对顶层应用结构体严格保持 0 标识符、0 编译警告：
+//! - [`open`]：文件打开、拖放工作簿/图片队列、加载诊断判定、后台打开/挂起标签轮询；
+//! - [`save`]：原位保存、另存为、后台保存轮询、自动保存、关闭前保存队列与宿主保存回执；
+//! - [`export_import`]：PDF/CSV/工作簿导入导出与打印页码范围；
+//! - [`dialogs`]：加载诊断、打开/修改密码、加密设置、未保存关闭确认、CSV 导入导出与软件更新对话框；
+//! - [`xlinks`]：外部链接内存标签同步、后台磁盘监控与不受信任链接横幅；
+//! - [`tabs`]：工作簿多标签停放/激活/切换/重排/关闭、重启会话恢复、窗口标题与单实例状态同步。
+
+pub(crate) mod dialogs;
+pub(crate) mod export_import;
+pub(crate) mod open;
+pub(crate) mod save;
+pub(crate) mod tabs;
+pub(crate) mod xlinks;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use eframe::egui;
+use sheetcore::Workbook;
+
+use crate::app_state::AppWorkspaceState;
+use crate::audit_ui::DocAuditState;
+use crate::csv_import::CsvDlg;
+use crate::doc_session::{DocSession, DocState};
+use crate::document_tasks::DocumentTasks;
+use crate::document_sign_ui;
+use crate::net;
+use crate::recovery;
+use crate::single_instance;
+use crate::ui_prefs;
+use crate::{CsvExportDlg, HomeRecentEntry, NoticeBanner, UpdateUiState, XlinkWatchResult};
+
+/// 核心单文档与工作区可变投影（保留原始 `wb` 与 `undo` 字段名，确保 M1 棘轮 1:1 透明可见）。
+pub(crate) struct DocIoCore<'a> {
+    pub(crate) wb: &'a mut Workbook,
+    pub(crate) undo: &'a mut sheetcore::undo::UndoStack,
+    pub(crate) sheet_idx: &'a mut usize,
+    pub(crate) sel: &'a mut (u32, u32),
+    pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) doc_gen: &'a mut u64,
+    pub(crate) doc_uid: &'a mut u64,
+    pub(crate) tasks: &'a mut DocumentTasks,
+    pub(crate) net: &'a mut Option<net::Net>,
+    pub(crate) doc: &'a mut DocState,
+    pub(crate) status: &'a mut String,
+    pub(crate) workspace: &'a mut AppWorkspaceState,
+}
+
+/// 应用运行态窄引用（仅暴露文件 I/O、最近文件、恢复、外链与更新所需字段，不暴露重型 UI/树组件）。
+pub(crate) struct DocIoAppRefs<'a> {
+    pub(crate) t0: Instant,
+    pub(crate) prefs: &'a mut ui_prefs::UiPrefs,
+    pub(crate) my_name: &'a str,
+    pub(crate) autosave: bool,
+    pub(crate) show_formula_bar: bool,
+    pub(crate) last_title: &'a mut String,
+    pub(crate) win_geom_dirty_at: &'a mut Option<Instant>,
+    pub(crate) last_typing_input: Option<Instant>,
+    pub(crate) open_requests: &'a Option<Receiver<PathBuf>>,
+    pub(crate) shared_instance_state: &'a Option<Arc<Mutex<single_instance::InstanceState>>>,
+    pub(crate) allow_instance_handoff: bool,
+    pub(crate) last_instance_fp: &'a mut Option<u64>,
+    pub(crate) update_done: &'a mut bool,
+    pub(crate) update_ui: &'a mut UpdateUiState,
+    pub(crate) update_ready_restart: &'a mut bool,
+    pub(crate) audit_keypair: &'a mut Option<sheetcore::audit::AuditKeyPair>,
+    pub(crate) backstage: &'a mut bool,
+    pub(crate) recent_cache: &'a mut Option<Vec<HomeRecentEntry>>,
+    pub(crate) recovery_worker: Option<&'a recovery::RecoveryWorker>,
+    pub(crate) recovery_saved_gen: &'a mut HashMap<u64, u64>,
+    pub(crate) recovery_inflight_gen: &'a mut HashMap<u64, u64>,
+    pub(crate) xlink_last_check: &'a mut Option<Instant>,
+    pub(crate) xlink_stamps: &'a mut HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
+    pub(crate) xlink_resolved: &'a mut HashMap<(u64, usize), Option<PathBuf>>,
+    pub(crate) xlink_tab_gens: &'a mut HashMap<(u64, usize), (u64, u64, u64)>,
+    pub(crate) xlink_tab_uids: &'a mut HashMap<(u64, usize), u64>,
+    pub(crate) xlink_bg_rx: &'a mut Option<Receiver<XlinkWatchResult>>,
+    pub(crate) xlinks_trusted_docs: &'a mut HashSet<u64>,
+    pub(crate) macro_run_rx: &'a mut Option<Receiver<String>>,
+    pub(crate) import_wb_rx: &'a mut Option<Receiver<Result<Workbook, String>>>,
+    pub(crate) has_csv_job: bool,
+}
+
+/// 核心单文档与工作区只读投影（用于 `&self` 查询方法如 `tab_title`/`has_pending_save`/`xlink_hint_paths`）。
+pub(crate) struct DocIoCoreRef<'a> {
+    pub(crate) wb: &'a Workbook,
+    pub(crate) doc_uid: u64,
+    pub(crate) tasks: &'a DocumentTasks,
+    pub(crate) net: &'a Option<net::Net>,
+    pub(crate) doc: &'a DocState,
+    pub(crate) workspace: &'a AppWorkspaceState,
+}
+
+/// 应用运行态只读投影。
+pub(crate) struct DocIoAppRead<'a> {
+    pub(crate) recent_cache: &'a Option<Vec<HomeRecentEntry>>,
+    pub(crate) xlink_resolved: &'a HashMap<(u64, usize), Option<PathBuf>>,
+    pub(crate) xlink_tab_uids: &'a HashMap<(u64, usize), u64>,
+}
+
+/// 文档 I/O 与多标签工作簿宿主窄接口。
+pub(crate) trait DocIoHost {
+    fn io_mut(&mut self) -> (DocIoCore<'_>, DocIoAppRefs<'_>);
+    fn io_ref(&self) -> (DocIoCoreRef<'_>, DocIoAppRead<'_>);
+
+    // Lightweight state queries
+    fn is_editing(&self) -> bool;
+    fn editing_is_formula(&self) -> bool;
+    fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool);
+    fn ai_is_busy(&self) -> bool;
+    fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64);
+    fn try_drop_on_ai_panel(
+        &mut self,
+        drop_pos: Option<egui::Pos2>,
+        dirs: &[PathBuf],
+        images: &[PathBuf],
+        files: &[PathBuf],
+    ) -> bool;
+    fn try_drop_dirs_to_ai(&mut self, dirs: Vec<PathBuf>, only_dirs: bool) -> bool;
+    fn pivot_bg_running(&self) -> bool;
+    fn pivot_has_save_after_refresh(&self) -> bool;
+    fn set_pivot_save_after_refresh(
+        &mut self,
+        doc_uid: u64,
+        force_dialog: bool,
+        cert: Option<document_sign_ui::SignatureChoice>,
+    );
+    fn finish_pivot_refreshes_before_park(&mut self);
+    fn poll_pivot_model_bg(&mut self);
+
+    fn editor_has_dv_alert(&self) -> bool;
+    fn edit_doc_uid(&self) -> Option<u64>;
+    fn set_edit_origin(&mut self, uid: u64, sheet: usize, sel: (u32, u32));
+    fn get_or_insert_edit_origin(&mut self, uid: u64, sheet: usize, sel: (u32, u32));
+    fn save_edit_origin_locks(
+        &mut self,
+        my_lock: Option<(usize, u32, u32)>,
+        req_lock: Option<(usize, u32, u32)>,
+    );
+    fn take_edit_origin_locks(
+        &mut self,
+    ) -> Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)>;
+    fn edit_picked_book_uid(&self, name_lower: &str) -> Option<u64>;
+    fn wiz_pick_active(&self) -> bool;
+    fn fn_wizard_orig_doc_uid(&self) -> Option<u64>;
+    fn clear_fn_wizard(&mut self);
+
+    fn is_modal_blocking_open(&self) -> bool;
+    fn has_sort_warn_dlg(&self) -> bool;
+    fn has_resign_dialog(&self) -> bool;
+    fn clear_print_preview(&mut self);
+    #[cfg(test)]
+    fn print_range_config(&self) -> (u8, usize, u32, u32);
+    fn set_join_addr(&mut self, addr: String);
+    fn clear_audit_archive_msg(&mut self);
+    fn security_dialogs_mut(
+        &mut self,
+    ) -> (
+        &mut Option<(u64, String, bool)>,
+        &mut Option<(PathBuf, String, String)>,
+        &mut Option<(String, String, String)>,
+    );
+    fn take_csv_export_dlg(&mut self) -> Option<CsvExportDlg>;
+    fn put_csv_export_dlg(&mut self, dlg: CsvExportDlg);
+    fn take_csv_dlg(&mut self) -> Option<CsvDlg>;
+    fn put_csv_dlg(&mut self, dlg: CsvDlg);
+    fn csv_dlg_is_valid(&self, dlg: &CsvDlg) -> bool;
+    fn invalidate_cf_stats(&mut self);
+    fn forget_image_links(&mut self, doc_uid: u64);
+    fn set_reveal_probe_selection(&mut self, reveal: bool);
+
+    // AppRuntime non-plain helper hooks
+    fn flush_revision_writer(&mut self);
+    fn tree_set_recent(&mut self, paths: Vec<PathBuf>);
+    fn tree_locate_current(&mut self, abs: PathBuf);
+    fn request_recent_metadata(&mut self, path: &Path);
+
+    // Delegate actions onto existing sibling subsystems
+    fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String>;
+    fn prepare_audit_save_ctx(
+        wb: &Workbook,
+        audit_state: &DocAuditState,
+        tasks: &mut DocumentTasks,
+        net: Option<&net::Net>,
+        my_name: &str,
+        keypair_cache: &mut Option<sheetcore::audit::AuditKeyPair>,
+        rev_len: usize,
+    );
+    fn on_audit_save_completed(
+        wb: &Workbook,
+        audit_state: &mut DocAuditState,
+        tasks: &mut DocumentTasks,
+        net: Option<&net::Net>,
+        saved_path: &Path,
+        my_pubkey: Option<&str>,
+    ) -> (Option<String>, bool);
+    fn stop_parked_doc_session(doc: &mut DocSession);
+    fn stop_parked_doc_session_at(doc: &mut DocSession, source: Option<&Path>);
+    fn apply_recalculated_workbook(wb: &mut Workbook, calculated: Workbook);
+
+    fn reload_revisions(&mut self);
+    fn on_workbook_loaded_audit(&mut self);
+    fn views_key(&self) -> String;
+    fn set_notice(&mut self, banner: NoticeBanner);
+    fn clear_notice_tag(&mut self, tag: &str);
+    fn run_post_load_probes(&mut self);
+    fn start_host(&mut self);
+    fn join_shared_in_place(&mut self);
+    fn try_auto_join(&mut self);
+    fn start_filter(&mut self);
+
+    fn set_deps(&mut self, deps: Arc<sheetcore::formula::deps::Deps>);
+    fn fresh_deps_for_worker(&mut self) -> Option<Arc<sheetcore::formula::deps::Deps>>;
+    fn request_silent_bg_recalc(&mut self);
+    fn cancel_silent_recalc(&mut self);
+    fn cancel_bg_recalc_on_switch(&mut self);
+    fn flush_pending_dep_updates(&mut self) -> bool;
+
+    fn is_delegated_collab_client(&self) -> bool;
+    fn host_receipt_covers_workbook(&self) -> bool;
+    fn shared_source_requires_host(&self) -> bool;
+    fn guest_send_audit_attest_before_save(&mut self);
+    fn leave_session_at(&mut self, source: Option<&Path>);
+    fn detach_session_for_navigation(&mut self);
+    fn release_lock(&mut self);
+    fn open_resign_dialog(&mut self);
+    fn poll_history_warnings(&mut self);
+    fn poll_reorder(&mut self);
+    fn set_workbook_open_password(&mut self, password: String);
+
+    fn finish_pending_edit(&mut self) -> bool;
+    fn cancel_edit(&mut self);
+    fn reset_editor_state(&mut self);
+    fn clear_formula_pick_state(&mut self);
+    fn is_on_edit_origin(&self) -> bool;
+    fn is_on_edit_origin_doc(&self) -> bool;
+    fn edit_origin_label(&self) -> String;
+    fn return_to_edit_origin(&mut self);
+    fn clear_cancelled_offline_drafts(&mut self);
+    fn drop_merge_confirmation(&mut self);
+    fn clear_transient_on_doc_switch(&mut self, preserve_edit: bool);
+    fn invalidate_caches_on_doc_switch(&mut self);
+
+    fn workbook_draft_window(&self, doc: Option<u64>) -> Option<egui::ViewportId>;
+    fn tab_has_queued_edits(&self, idx: usize) -> bool;
+    fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)>;
+    fn insert_cell_image_files_at(&mut self, paths: &[PathBuf], anchor: (u32, u32));
+    fn insert_picture_files_at(&mut self, paths: &[PathBuf], anchor: (u32, u32));
+
+    fn draw_print_preview_wps(&mut self, ctx: &egui::Context);
+    fn print_to_printer_native(&mut self);
+    fn switch_sheet_view(&mut self, idx: usize) -> bool;
+    fn finish_sheet_change(&mut self);
+    fn open_csv_dialog(&mut self, path: &Path);
+    fn confirm_csv(&mut self, dlg: CsvDlg);
+    fn import_csv_choice(
+        &mut self,
+        path: &Path,
+        delim: char,
+        header: bool,
+        enc: Option<sheetcore::csv::Encoding>,
+        quote: char,
+        text_cols: &[u32],
+    );
+}
+
+pub(crate) fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64) {
+    (
+        sh.cols.revision(),
+        sh.rows.revision(),
+        sh.hidden_rows_user.revision(),
+        sh.hidden_cols.revision(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc_session::TabSlot;
+    use crate::test_env::TestEnv;
+
+    struct MockDocIoHost {
+        wb: Workbook,
+        undo: sheetcore::undo::UndoStack,
+        sheet_idx: usize,
+        sel: (u32, u32),
+        sel_end: (u32, u32),
+        doc_gen: u64,
+        doc_uid: u64,
+        tasks: DocumentTasks,
+        net: Option<net::Net>,
+        doc: DocState,
+        status: String,
+        workspace: AppWorkspaceState,
+        t0: Instant,
+        prefs: ui_prefs::UiPrefs,
+        my_name: String,
+        autosave: bool,
+        show_formula_bar: bool,
+        last_title: String,
+        win_geom_dirty_at: Option<Instant>,
+        last_typing_input: Option<Instant>,
+        open_requests: Option<Receiver<PathBuf>>,
+        shared_instance_state: Option<Arc<Mutex<single_instance::InstanceState>>>,
+        last_instance_fp: Option<u64>,
+        update_done: bool,
+        update_ui: UpdateUiState,
+        update_ready_restart: bool,
+        audit_keypair: Option<sheetcore::audit::AuditKeyPair>,
+        backstage: bool,
+        recent_cache: Option<Vec<HomeRecentEntry>>,
+        recovery_saved_gen: HashMap<u64, u64>,
+        recovery_inflight_gen: HashMap<u64, u64>,
+        xlink_last_check: Option<Instant>,
+        xlink_stamps: HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
+        xlink_resolved: HashMap<(u64, usize), Option<PathBuf>>,
+        xlink_tab_gens: HashMap<(u64, usize), (u64, u64, u64)>,
+        xlink_tab_uids: HashMap<(u64, usize), u64>,
+        xlink_bg_rx: Option<Receiver<XlinkWatchResult>>,
+        xlinks_trusted_docs: HashSet<u64>,
+        macro_run_rx: Option<Receiver<String>>,
+        import_wb_rx: Option<Receiver<Result<Workbook, String>>>,
+        modify_password_prompt: Option<(u64, String, bool)>,
+        pw_prompt: Option<(PathBuf, String, String)>,
+        enc_dlg: Option<(String, String, String)>,
+        csv_export_dlg: Option<CsvExportDlg>,
+        csv_dlg: Option<CsvDlg>,
+        last_password_set: Option<String>,
+        opened_csv_paths: Vec<PathBuf>,
+        transient_resets: usize,
+        cache_invalidations: usize,
+    }
+
+    impl MockDocIoHost {
+        fn new() -> Self {
+            let wb = Workbook::new_blank();
+            let doc = DocState::new_for_blank(&wb);
+            Self {
+                wb,
+                undo: sheetcore::undo::UndoStack::new(),
+                sheet_idx: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                doc_gen: 0,
+                doc_uid: 1,
+                tasks: DocumentTasks::default(),
+                net: None,
+                doc,
+                status: String::new(),
+                workspace: AppWorkspaceState {
+                    tabs: vec![TabSlot::Active],
+                    active_tab: 0,
+                    has_open_workbook: true,
+                    show_start: false,
+                    wb_epoch: 1,
+                    confirm_close_target: None,
+                    resume_exit_after_close_choice: false,
+                    tab_close_confirm: None,
+                    pending_tab_closes: Vec::new(),
+                    close_save_error: None,
+                    save_all_before_exit: false,
+                    close_confirmed_uids: HashSet::new(),
+                    prompt_next_dirty_on_exit: false,
+                    pending_tab_switch: None,
+                    pending_home_join_doc: None,
+                    dropped_workbooks: std::collections::VecDeque::new(),
+                    dropped_images: std::collections::VecDeque::new(),
+                    drop_waits_for_edit: false,
+                    detached_canvas: false,
+                    detached_pick: None,
+                    workbook_windows: Vec::new(),
+                    split_grids: HashMap::new(),
+                },
+                t0: Instant::now(),
+                prefs: ui_prefs::UiPrefs::default(),
+                my_name: "Tester".into(),
+                autosave: false,
+                show_formula_bar: true,
+                last_title: String::new(),
+                win_geom_dirty_at: None,
+                last_typing_input: None,
+                open_requests: None,
+                shared_instance_state: None,
+                last_instance_fp: None,
+                update_done: true,
+                update_ui: UpdateUiState::default(),
+                update_ready_restart: false,
+                audit_keypair: None,
+                backstage: false,
+                recent_cache: None,
+                recovery_saved_gen: HashMap::new(),
+                recovery_inflight_gen: HashMap::new(),
+                xlink_last_check: None,
+                xlink_stamps: HashMap::new(),
+                xlink_resolved: HashMap::new(),
+                xlink_tab_gens: HashMap::new(),
+                xlink_tab_uids: HashMap::new(),
+                xlink_bg_rx: None,
+                xlinks_trusted_docs: HashSet::new(),
+                macro_run_rx: None,
+                import_wb_rx: None,
+                modify_password_prompt: None,
+                pw_prompt: None,
+                enc_dlg: None,
+                csv_export_dlg: None,
+                csv_dlg: None,
+                last_password_set: None,
+                opened_csv_paths: Vec::new(),
+                transient_resets: 0,
+                cache_invalidations: 0,
+            }
+        }
+    }
+
+    impl DocIoHost for MockDocIoHost {
+        fn io_mut(&mut self) -> (DocIoCore<'_>, DocIoAppRefs<'_>) {
+            (
+                DocIoCore {
+                    wb: &mut self.wb,
+                    undo: &mut self.undo,
+                    sheet_idx: &mut self.sheet_idx,
+                    sel: &mut self.sel,
+                    sel_end: &mut self.sel_end,
+                    doc_gen: &mut self.doc_gen,
+                    doc_uid: &mut self.doc_uid,
+                    tasks: &mut self.tasks,
+                    net: &mut self.net,
+                    doc: &mut self.doc,
+                    status: &mut self.status,
+                    workspace: &mut self.workspace,
+                },
+                DocIoAppRefs {
+                    t0: self.t0,
+                    prefs: &mut self.prefs,
+                    my_name: &self.my_name,
+                    autosave: self.autosave,
+                    show_formula_bar: self.show_formula_bar,
+                    last_title: &mut self.last_title,
+                    win_geom_dirty_at: &mut self.win_geom_dirty_at,
+                    last_typing_input: self.last_typing_input,
+                    open_requests: &self.open_requests,
+                    shared_instance_state: &self.shared_instance_state,
+                    allow_instance_handoff: false,
+                    last_instance_fp: &mut self.last_instance_fp,
+                    update_done: &mut self.update_done,
+                    update_ui: &mut self.update_ui,
+                    update_ready_restart: &mut self.update_ready_restart,
+                    audit_keypair: &mut self.audit_keypair,
+                    backstage: &mut self.backstage,
+                    recent_cache: &mut self.recent_cache,
+                    recovery_worker: None,
+                    recovery_saved_gen: &mut self.recovery_saved_gen,
+                    recovery_inflight_gen: &mut self.recovery_inflight_gen,
+                    xlink_last_check: &mut self.xlink_last_check,
+                    xlink_stamps: &mut self.xlink_stamps,
+                    xlink_resolved: &mut self.xlink_resolved,
+                    xlink_tab_gens: &mut self.xlink_tab_gens,
+                    xlink_tab_uids: &mut self.xlink_tab_uids,
+                    xlink_bg_rx: &mut self.xlink_bg_rx,
+                    xlinks_trusted_docs: &mut self.xlinks_trusted_docs,
+                    macro_run_rx: &mut self.macro_run_rx,
+                    import_wb_rx: &mut self.import_wb_rx,
+                    has_csv_job: false,
+                },
+            )
+        }
+
+        fn io_ref(&self) -> (DocIoCoreRef<'_>, DocIoAppRead<'_>) {
+            (
+                DocIoCoreRef {
+                    wb: &self.wb,
+                    doc_uid: self.doc_uid,
+                    tasks: &self.tasks,
+                    net: &self.net,
+                    doc: &self.doc,
+                    workspace: &self.workspace,
+                },
+                DocIoAppRead {
+                    recent_cache: &self.recent_cache,
+                    xlink_resolved: &self.xlink_resolved,
+                    xlink_tab_uids: &self.xlink_tab_uids,
+                },
+            )
+        }
+
+        fn is_editing(&self) -> bool { false }
+        fn editing_is_formula(&self) -> bool { false }
+        fn focus_editing_for_cross_book_ref(&mut self, _move_to_fx: bool) {}
+        fn ai_is_busy(&self) -> bool { false }
+        fn ai_sync_sandbox_mounts(&mut self, _doc_uid: u64) {}
+        fn try_drop_on_ai_panel(&mut self, _: Option<egui::Pos2>, _: &[PathBuf], _: &[PathBuf], _: &[PathBuf]) -> bool { false }
+        fn try_drop_dirs_to_ai(&mut self, _: Vec<PathBuf>, _: bool) -> bool { false }
+        fn pivot_bg_running(&self) -> bool { false }
+        fn pivot_has_save_after_refresh(&self) -> bool { false }
+        fn set_pivot_save_after_refresh(&mut self, _: u64, _: bool, _: Option<document_sign_ui::SignatureChoice>) {}
+        fn finish_pivot_refreshes_before_park(&mut self) {}
+        fn poll_pivot_model_bg(&mut self) {}
+        fn editor_has_dv_alert(&self) -> bool { false }
+        fn edit_doc_uid(&self) -> Option<u64> { None }
+        fn set_edit_origin(&mut self, _: u64, _: usize, _: (u32, u32)) {}
+        fn get_or_insert_edit_origin(&mut self, _: u64, _: usize, _: (u32, u32)) {}
+        fn save_edit_origin_locks(&mut self, _: Option<(usize, u32, u32)>, _: Option<(usize, u32, u32)>) {}
+        fn take_edit_origin_locks(&mut self) -> Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)> { None }
+        fn edit_picked_book_uid(&self, _: &str) -> Option<u64> { None }
+        fn wiz_pick_active(&self) -> bool { false }
+        fn fn_wizard_orig_doc_uid(&self) -> Option<u64> { None }
+        fn clear_fn_wizard(&mut self) {}
+        fn is_modal_blocking_open(&self) -> bool { false }
+        fn has_sort_warn_dlg(&self) -> bool { false }
+        fn has_resign_dialog(&self) -> bool { false }
+        fn clear_print_preview(&mut self) {}
+        #[cfg(test)]
+        fn print_range_config(&self) -> (u8, usize, u32, u32) { (0, 0, 1, 1) }
+        fn set_join_addr(&mut self, _: String) {}
+        fn clear_audit_archive_msg(&mut self) {}
+        fn security_dialogs_mut(&mut self) -> (
+            &mut Option<(u64, String, bool)>,
+            &mut Option<(PathBuf, String, String)>,
+            &mut Option<(String, String, String)>,
+        ) {
+            (&mut self.modify_password_prompt, &mut self.pw_prompt, &mut self.enc_dlg)
+        }
+        fn take_csv_export_dlg(&mut self) -> Option<CsvExportDlg> { self.csv_export_dlg.take() }
+        fn put_csv_export_dlg(&mut self, dlg: CsvExportDlg) { self.csv_export_dlg = Some(dlg); }
+        fn take_csv_dlg(&mut self) -> Option<CsvDlg> { self.csv_dlg.take() }
+        fn put_csv_dlg(&mut self, dlg: CsvDlg) { self.csv_dlg = Some(dlg); }
+        fn csv_dlg_is_valid(&self, _: &CsvDlg) -> bool { true }
+        fn invalidate_cf_stats(&mut self) {}
+        fn forget_image_links(&mut self, _: u64) {}
+        fn set_reveal_probe_selection(&mut self, _: bool) {}
+        fn flush_revision_writer(&mut self) {}
+        fn tree_set_recent(&mut self, _: Vec<PathBuf>) {}
+        fn tree_locate_current(&mut self, _: PathBuf) {}
+        fn request_recent_metadata(&mut self, _: &Path) {}
+        fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String> { Err("mock".into()) }
+        fn prepare_audit_save_ctx(_: &Workbook, _: &DocAuditState, _: &mut DocumentTasks, _: Option<&net::Net>, _: &str, _: &mut Option<sheetcore::audit::AuditKeyPair>, _: usize) {}
+        fn on_audit_save_completed(_: &Workbook, _: &mut DocAuditState, _: &mut DocumentTasks, _: Option<&net::Net>, _: &Path, _: Option<&str>) -> (Option<String>, bool) { (None, false) }
+        fn stop_parked_doc_session(_: &mut DocSession) {}
+        fn stop_parked_doc_session_at(_: &mut DocSession, _: Option<&Path>) {}
+        fn apply_recalculated_workbook(wb: &mut Workbook, calculated: Workbook) { *wb = calculated; }
+        fn reload_revisions(&mut self) {}
+        fn on_workbook_loaded_audit(&mut self) {}
+        fn views_key(&self) -> String { "mock".into() }
+        fn set_notice(&mut self, banner: NoticeBanner) { self.doc.load.notice = Some(banner); }
+        fn clear_notice_tag(&mut self, tag: &str) {
+            if self.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some(tag)) {
+                self.doc.load.notice = None;
+            }
+        }
+        fn run_post_load_probes(&mut self) {}
+        fn start_host(&mut self) {}
+        fn join_shared_in_place(&mut self) {}
+        fn try_auto_join(&mut self) {}
+        fn start_filter(&mut self) {}
+        fn set_deps(&mut self, deps: Arc<sheetcore::formula::deps::Deps>) { self.doc.calc.deps = deps; }
+        fn fresh_deps_for_worker(&mut self) -> Option<Arc<sheetcore::formula::deps::Deps>> { None }
+        fn request_silent_bg_recalc(&mut self) {}
+        fn cancel_silent_recalc(&mut self) {}
+        fn cancel_bg_recalc_on_switch(&mut self) {}
+        fn flush_pending_dep_updates(&mut self) -> bool { true }
+        fn is_delegated_collab_client(&self) -> bool { false }
+        fn host_receipt_covers_workbook(&self) -> bool { false }
+        fn shared_source_requires_host(&self) -> bool { false }
+        fn guest_send_audit_attest_before_save(&mut self) {}
+        fn leave_session_at(&mut self, _: Option<&Path>) {}
+        fn detach_session_for_navigation(&mut self) {}
+        fn release_lock(&mut self) {}
+        fn open_resign_dialog(&mut self) {}
+        fn poll_history_warnings(&mut self) {}
+        fn poll_reorder(&mut self) {}
+        fn set_workbook_open_password(&mut self, password: String) { self.last_password_set = Some(password); }
+        fn finish_pending_edit(&mut self) -> bool { true }
+        fn cancel_edit(&mut self) {}
+        fn reset_editor_state(&mut self) {}
+        fn clear_formula_pick_state(&mut self) {}
+        fn is_on_edit_origin(&self) -> bool { true }
+        fn is_on_edit_origin_doc(&self) -> bool { true }
+        fn edit_origin_label(&self) -> String { String::new() }
+        fn return_to_edit_origin(&mut self) {}
+        fn clear_cancelled_offline_drafts(&mut self) {}
+        fn drop_merge_confirmation(&mut self) {}
+        fn clear_transient_on_doc_switch(&mut self, _preserve_edit: bool) { self.transient_resets += 1; }
+        fn invalidate_caches_on_doc_switch(&mut self) { self.cache_invalidations += 1; }
+        fn workbook_draft_window(&self, _: Option<u64>) -> Option<egui::ViewportId> { None }
+        fn tab_has_queued_edits(&self, _: usize) -> bool { false }
+        fn grid_cell_at_pos(&self, _: egui::Pos2) -> Option<(u32, u32)> { None }
+        fn insert_cell_image_files_at(&mut self, _: &[PathBuf], _: (u32, u32)) {}
+        fn insert_picture_files_at(&mut self, _: &[PathBuf], _: (u32, u32)) {}
+        fn draw_print_preview_wps(&mut self, _: &egui::Context) {}
+        fn print_to_printer_native(&mut self) {}
+        fn switch_sheet_view(&mut self, idx: usize) -> bool {
+            if idx < self.wb.sheets.len() { self.sheet_idx = idx; true } else { false }
+        }
+        fn finish_sheet_change(&mut self) {}
+        fn open_csv_dialog(&mut self, path: &Path) { self.opened_csv_paths.push(path.to_path_buf()); }
+        fn confirm_csv(&mut self, _: CsvDlg) {}
+        fn import_csv_choice(&mut self, _: &Path, _: char, _: bool, _: Option<sheetcore::csv::Encoding>, _: char, _: &[u32]) {}
+    }
+
+    #[test]
+    fn tabs_park_switch_move_and_title_via_narrow_host() {
+        let mut host = MockDocIoHost::new();
+        host.wb.path = Some(PathBuf::from("alpha.xlsx"));
+        host.sel = (3, 4);
+        assert_eq!(tabs::tab_title(&host, 0), "alpha.xlsx");
+
+        tabs::open_in_new_tab(&mut host, PathBuf::new());
+        assert_eq!(host.workspace.tabs.len(), 2);
+        assert_eq!(host.workspace.active_tab, 1);
+        assert_eq!(tabs::tab_title(&host, 0), "alpha.xlsx");
+        assert_eq!(tabs::tab_title(&host, 1), "未命名");
+        assert!(host.transient_resets >= 1);
+        assert!(host.cache_invalidations >= 1);
+
+        assert!(tabs::move_tab(&mut host, 0, 1));
+        assert_eq!(host.workspace.active_tab, 0);
+        assert_eq!(tabs::tab_title(&host, 1), "alpha.xlsx");
+
+        tabs::switch_tab(&mut host, 1);
+        assert_eq!(host.workspace.active_tab, 1);
+        assert_eq!(host.sel, (3, 4));
+        assert_eq!(host.wb.path.as_deref(), Some(Path::new("alpha.xlsx")));
+    }
+
+    #[test]
+    fn save_restart_session_roundtrips_paths_and_active_tab() {
+        let env = TestEnv::new("doc_io_restart_session");
+        let f1 = env.root().join("book1.xlsx");
+        let f2 = env.root().join("book2.xlsx");
+        std::fs::write(&f1, b"stub1").unwrap();
+        std::fs::write(&f2, b"stub2").unwrap();
+
+        let mut host = MockDocIoHost::new();
+        host.wb.path = Some(f1.clone());
+        let mut parked_wb = Workbook::new_blank();
+        parked_wb.path = Some(f2.clone());
+        let parked_state = DocState::new_for_blank(&parked_wb);
+        host.workspace.tabs.push(TabSlot::Parked(Box::new(DocSession {
+            title: "book2.xlsx".into(),
+            core: crate::doc_session::DocCore {
+                wb: parked_wb,
+                undo: sheetcore::undo::UndoStack::new(),
+                sheet_idx: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                doc_gen: 0,
+                doc_uid: 2,
+                tasks: DocumentTasks::default(),
+                net: None,
+            },
+            state: parked_state,
+        })));
+        host.workspace.active_tab = 0;
+
+        assert!(tabs::save_restart_session(&host));
+        let sess_path = crate::debug_flags::app_dir().join("restart-session.txt");
+        let raw = std::fs::read_to_string(&sess_path).unwrap();
+        assert!(raw.contains("active=0"));
+        assert!(raw.contains("book1.xlsx"));
+        assert!(raw.contains("book2.xlsx"));
+    }
+
+    #[test]
+    fn open_csv_routes_delimited_text_and_renames_sheet() {
+        let env = TestEnv::new("doc_io_open_csv");
+        let csv = env.root().join("sales_report.csv");
+        std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+
+        let mut host = MockDocIoHost::new();
+        open::open_path_plain(&mut host, csv.clone());
+        assert_eq!(host.wb.sheet(0).name, "sales_report");
+        assert_eq!(host.opened_csv_paths, vec![csv]);
+    }
+
+    #[test]
+    fn xlinks_path_matching_and_save_error_detail_helpers() {
+        assert!(xlinks::paths_match_for_xlink(
+            Path::new("C:/Work/Ref.xlsx"),
+            Path::new("c:\\work\\ref.xlsx")
+        ));
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].dv_dirty = true;
+        let msg = save::format_save_error_detail(
+            &wb,
+            "原包写回只接受已有单元格的数值、布尔值或文本".into(),
+        );
+        assert!(msg.contains("无法原位写回旧版 .xls"));
+    }
+
+    #[test]
+    fn export_print_page_span_clamps_ranges() {
+        assert_eq!(export_import::print_page_span_for(0, 0, 1, 1, 5), None);
+        assert_eq!(export_import::print_page_span_for(1, 2, 1, 1, 5), Some((2, 2)));
+        assert_eq!(export_import::print_page_span_for(2, 0, 4, 2, 5), Some((1, 3)));
+    }
+}

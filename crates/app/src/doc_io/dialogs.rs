@@ -1,0 +1,848 @@
+//! 文档 I/O 与更新相关弹窗（加载诊断、打开/修改密码、加密设置、未保存关闭确认、CSV 导入导出、软件更新）（M2-4b）。
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, Stroke, Vec2};
+
+use crate::doc_session::TabSlot;
+use crate::recovery;
+use crate::theme;
+use crate::ui_kit;
+use crate::update;
+
+use super::{DocIoHost, open, save, tabs};
+
+/// 工作簿读取问题及原格式保存限制。
+pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
+    let (diag, preserved_refs, compat_inplace, was_open) = {
+        let (c, _) = host.io_mut();
+        let Some(diag) = c.doc.load.load_diag.clone() else {
+            c.doc.load.show_load_diag = false;
+            return;
+        };
+        if diag.is_complete() {
+            c.doc.load.show_load_diag = false;
+            return;
+        }
+        if !c.doc.load.show_load_diag {
+            return;
+        }
+        let preserved_refs = sheetcore::xlsx::is_preserved_biff_reference_warning(c.wb, &diag);
+        let compat_inplace = open::is_compat_inplace_load(c.wb, &diag);
+        (diag, preserved_refs, compat_inplace, c.doc.load.show_load_diag)
+    };
+    let mut open_win = was_open;
+    let mut close = false;
+    let mut do_save_as = false;
+    let fatal = diag.problems.iter().filter(|p| p.fatal).count();
+    ui_kit::window(ctx, "工作簿加载诊断", 560.0)
+        .open(&mut open_win)
+        .resizable(true)
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            // UI-29.3：统一状态条（错误红 / 警告琥珀），不再各写一个 colored_label
+            if preserved_refs {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Info,
+                    "原文件已保留，部分编辑需另存为",
+                    "打开时保持外部引用和加载项离线。如果缺少计算所需的来源值，公式显示上次保存的结果。部分对象或定义名称仅保留在原文件中。符合原记录布局的数值、布尔值和文本可直接保存，其他改动请另存为副本。",
+                );
+            } else if fatal > 0 && compat_inplace {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    "工作簿以原格式受限兼容模式打开",
+                    &format!(
+                        "{} 处诊断（其中 {fatal} 处原生写入受限）；已保留原文件并支持受限原位保存，复杂编辑或结构修改请用「另存为」导出 XLSX 副本",
+                        diag.problems.len()
+                    ),
+                );
+            } else if fatal > 0 {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Error,
+                    "这个工作簿没有完整读入",
+                    &format!(
+                        "{} 处问题，其中 {fatal} 处会丢数据；已禁止覆盖保存，需要保留当前内容请用「另存抢救副本」",
+                        diag.problems.len()
+                    ),
+                );
+            } else {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    "打开时有读取问题（不影响保存）",
+                    &format!("{} 处", diag.problems.len()),
+                );
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for p in &diag.problems {
+                        let qualifier = match (p.fatal, preserved_refs || compat_inplace) {
+                            (true, true) => "（原格式保存限制）",
+                            (true, false) => "（致命）",
+                            _ => "",
+                        };
+                        let head = format!(
+                            "{}{}{}",
+                            p.sheet.as_deref().map(|s| format!("[{s}] ")).unwrap_or_default(),
+                            p.what,
+                            qualifier
+                        );
+                        ui.label(egui::RichText::new(head).strong());
+                        ui.label(format!("部件：{}", p.part));
+                        ui.label(format!("详情：{}", p.detail));
+                        ui.add_space(6.0);
+                    }
+                });
+            ui.separator();
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::primary_button(ui, "关闭").clicked() {
+                    close = true;
+                }
+                let save_label = if preserved_refs || compat_inplace {
+                    "另存为副本…"
+                } else {
+                    "另存抢救副本…"
+                };
+                if ui_kit::secondary_button(ui, save_label).clicked() {
+                    do_save_as = true;
+                    close = true;
+                }
+            });
+        });
+    if do_save_as {
+        host.io_mut().0.doc.load.show_load_diag = false;
+        save::save(host, true);
+    }
+    let now_open = {
+        let (c, _) = host.io_mut();
+        c.doc.load.show_load_diag = open_win && !close;
+        c.doc.load.show_load_diag
+    };
+    if was_open && !now_open {
+        ctx.memory_mut(|m| m.set_modal_layer(egui::LayerId::background()));
+    }
+}
+
+/// 打开密码框 / 修改密码框：验证后走解密加载或授权保存。
+pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
+    let cur_uid = host.io_ref().0.doc_uid;
+    if host
+        .security_dialogs_mut()
+        .0
+        .as_ref()
+        .is_some_and(|p| p.0 != cur_uid)
+    {
+        *host.security_dialogs_mut().0 = None;
+    }
+    if host.security_dialogs_mut().0.is_some() {
+        let mut submit = false;
+        let mut copy = false;
+        let mut open_win = true;
+        if let Some((_, password, wrong)) = host.security_dialogs_mut().0 {
+            ui_kit::window(ctx, "输入工作簿修改密码", 360.0)
+                .open(&mut open_win)
+                .show(ctx, |ui| {
+                    ui.label("原文件设置了修改密码。也可以将改动另存为副本。");
+                    let field = ui.add(egui::TextEdit::singleline(password).password(true));
+                    if *wrong {
+                        ui.label("修改密码不正确");
+                    }
+                    submit = ui.button("验证并保存").clicked()
+                        || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    copy = ui.button("另存为副本").clicked();
+                });
+        }
+        if submit {
+            let pw = host
+                .security_dialogs_mut()
+                .0
+                .as_ref()
+                .map(|p| p.1.clone())
+                .unwrap_or_default();
+            let authorized = host
+                .io_mut()
+                .0
+                .wb
+                .file_sharing
+                .as_mut()
+                .is_some_and(|f| f.authorize(&pw));
+            if authorized {
+                *host.security_dialogs_mut().0 = None;
+                save::save(host, false);
+            } else if let Some((_, _, wrong)) = host.security_dialogs_mut().0 {
+                *wrong = true;
+            }
+        } else if !open_win || copy {
+            *host.security_dialogs_mut().0 = None;
+            if copy {
+                save::save(host, true);
+            }
+        }
+        return;
+    }
+
+    if host.security_dialogs_mut().1.is_none() {
+        return;
+    }
+    let mut open_win = true;
+    let mut go = false;
+    let mut close = false;
+    let (path_name, err) = {
+        let pw_prompt = host.security_dialogs_mut().1;
+        let path_name = pw_prompt
+            .as_ref()
+            .and_then(|(p, _, _)| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let err = pw_prompt
+            .as_ref()
+            .map(|v| v.2.clone())
+            .unwrap_or_default();
+        (path_name, err)
+    };
+    if let Some((_, pw_buf, _)) = host.security_dialogs_mut().1 {
+        ui_kit::window(ctx, "需要打开密码", 360.0)
+            .open(&mut open_win)
+            .show(ctx, |ui| {
+                ui.label(format!("{path_name} 设置了打开密码。"));
+                ui.add_space(4.0);
+                let r = ui.add(egui::TextEdit::singleline(pw_buf).password(true));
+                if !err.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&err)
+                            .color(Color32::from_rgb(196, 43, 28))
+                            .size(12.0),
+                    );
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        go = true;
+                    }
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        close = true;
+                    }
+                });
+            });
+    }
+    if go {
+        if let Some((path, pw, _)) = host.security_dialogs_mut().1.take() {
+            open::open_path_with_password_inner(host, path, pw, true);
+        }
+        return;
+    }
+    if close {
+        open_win = false;
+    }
+    if !open_win {
+        *host.security_dialogs_mut().1 = None;
+    }
+}
+
+/// 文件→信息：设置打开密码。
+pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    if host.security_dialogs_mut().2.is_none() {
+        return;
+    }
+    let mut open_win = true;
+    let mut apply = false;
+    let mut close = false;
+    let err = host
+        .security_dialogs_mut()
+        .2
+        .as_ref()
+        .map(|v| v.2.clone())
+        .unwrap_or_default();
+    if let Some((pw_buf, confirm_buf, _)) = host.security_dialogs_mut().2 {
+        ui_kit::window(ctx, "用密码加密", 380.0)
+            .open(&mut open_win)
+            .show(ctx, |ui| {
+                ui.label("打开这个工作簿时需要输入密码；保存时写成 Office 加密文件。");
+                ui.add_space(6.0);
+                ui.label("密码");
+                ui.add(egui::TextEdit::singleline(pw_buf).password(true));
+                ui.label("确认密码");
+                let r = ui.add(egui::TextEdit::singleline(confirm_buf).password(true));
+                if !err.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&err)
+                            .color(Color32::from_rgb(196, 43, 28))
+                            .size(12.0),
+                    );
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    apply = true;
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        apply = true;
+                    }
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        close = true;
+                    }
+                });
+            });
+    }
+    if apply {
+        let (pw, confirm, _) = host.security_dialogs_mut().2.clone().unwrap();
+        if pw.is_empty() {
+            if let Some(v) = host.security_dialogs_mut().2.as_mut() {
+                v.2 = "密码不能为空".into();
+            }
+        } else if pw != confirm {
+            if let Some(v) = host.security_dialogs_mut().2.as_mut() {
+                v.2 = "两次输入的密码不一致".into();
+            }
+        } else {
+            host.set_workbook_open_password(pw);
+            *host.security_dialogs_mut().2 = None;
+            *host.io_mut().1.backstage = false;
+            return;
+        }
+    }
+    if close {
+        open_win = false;
+    }
+    if !open_win {
+        *host.security_dialogs_mut().2 = None;
+    }
+}
+
+/// 关闭含未保存改动工作簿时的「保存 / 另存为 / 不保存 / 取消」确认对话框。
+pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
+    let Some(uid) = host.io_ref().0.workspace.tab_close_confirm else {
+        return;
+    };
+    let Some(idx) = tabs::find_tab_by_uid(host, uid) else {
+        let (c, _) = host.io_mut();
+        c.workspace.tab_close_confirm = None;
+        c.workspace.save_all_before_exit =
+            std::mem::take(&mut c.workspace.resume_exit_after_close_choice);
+        c.workspace.close_save_error = None;
+        return;
+    };
+    let mut open_win = true;
+    let mut action = 0;
+    let title = tabs::tab_title(host, idx);
+    let (retry, has_saveable_path, close_save_error) = {
+        let (c, _) = host.io_mut();
+        let retry = c.workspace.close_save_error.is_some();
+        let has_saveable_path = match &mut c.workspace.tabs[idx] {
+            TabSlot::Active => c.tasks.can_save_original(c.wb),
+            TabSlot::Parked(doc) => doc.core.tasks.can_save_original(&doc.core.wb),
+        };
+        (retry, has_saveable_path, c.workspace.close_save_error.clone())
+    };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = 3;
+    } else if ctx
+        .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift && !i.modifiers.alt)
+    {
+        action = 1;
+    }
+    let default_detail = if has_saveable_path {
+        "点击「保存」将写回原文件；点击「不保存」将放弃未保存修改并关闭。"
+    } else {
+        "请选择此工作簿的保存位置，或点击「不保存」直接关闭。"
+    };
+    ui_kit::window(ctx, "保存更改", 460.0)
+        .open(&mut open_win)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Warn,
+                &format!("是否保存对「{title}」的更改？"),
+                close_save_error.as_deref().unwrap_or(default_detail),
+            );
+            ui.add_space(12.0);
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    action = 3;
+                }
+                if ui_kit::secondary_button(ui, "不保存").clicked() {
+                    action = 2;
+                }
+                if (retry || has_saveable_path) && ui_kit::secondary_button(ui, "另存为").clicked() {
+                    action = 4;
+                }
+                if ui_kit::primary_button(ui, if retry { "重试" } else { "保存" }).clicked() {
+                    action = 1;
+                }
+            });
+        });
+    if !open_win {
+        action = 3;
+    }
+    if action == 0 {
+        return;
+    }
+    let exiting = {
+        let (c, _) = host.io_mut();
+        let exiting = std::mem::take(&mut c.workspace.resume_exit_after_close_choice);
+        c.workspace.tab_close_confirm = None;
+        c.workspace.close_save_error = None;
+        if action == 3 {
+            c.workspace.prompt_next_dirty_on_exit = false;
+            c.workspace.close_confirmed_uids.remove(&uid);
+            return;
+        }
+        c.workspace.save_all_before_exit = exiting;
+        exiting
+    };
+    if action == 2 {
+        {
+            let (c, a) = host.io_mut();
+            c.workspace.close_confirmed_uids.remove(&uid);
+            recovery::retire(a.recovery_worker, uid);
+            a.recovery_inflight_gen.remove(&uid);
+            a.recovery_saved_gen.remove(&uid);
+        }
+        tabs::force_close_tab(host, idx);
+    } else {
+        {
+            let (c, _) = host.io_mut();
+            c.workspace.close_confirmed_uids.insert(uid);
+            if !exiting && !c.workspace.pending_tab_closes.contains(&uid) {
+                c.workspace.pending_tab_closes.push(uid);
+            }
+        }
+        let choose_path = action == 4 || (!retry && !has_saveable_path);
+        save::save_closing_document(host, idx, choose_path);
+    }
+    ctx.request_repaint();
+}
+
+/// 导出 CSV / TSV（支持 UTF-8 BOM / UTF-8 / GB18030(GBK) / UTF-16LE 与自定义分隔符）。
+pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    let Some(mut d) = host.take_csv_export_dlg() else {
+        return;
+    };
+    let mut open_win = true;
+    let mut do_export = false;
+    ui_kit::window(ctx, "导出 CSV / 文本", 380.0)
+        .open(&mut open_win)
+        .resizable(false)
+        .show(ctx, |ui| {
+            crate::dlg_section(ui, "文件编码");
+            ui.horizontal_wrapped(|ui| {
+                for (code, label) in [
+                    (0u8, "UTF-8 (带 BOM，Excel 默认)"),
+                    (1, "UTF-8 (无 BOM)"),
+                    (2, "GB18030 / GBK"),
+                    (3, "UTF-16 LE"),
+                ] {
+                    ui.radio_value(&mut d.encoding, code, label);
+                }
+            });
+            crate::dlg_section(ui, "字段分隔符");
+            ui.horizontal_wrapped(|ui| {
+                for (code, label) in [
+                    (0u8, "逗号 (,)"),
+                    (1, "分号 (;)"),
+                    (2, "制表符 (Tab)"),
+                    (3, "竖线 (|)"),
+                    (4, "自定义"),
+                ] {
+                    ui.radio_value(&mut d.delim, code, label);
+                }
+            });
+            if d.delim == 4 {
+                ui_kit::field(ui, "分隔字符", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut d.custom_delim).desired_width(60.0));
+                });
+            }
+            if !d.msg.is_empty() {
+                ui.colored_label(Color32::from_rgb(190, 40, 40), &d.msg);
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::primary_button(ui, "导出…").clicked() {
+                    do_export = true;
+                }
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    open_win = false;
+                }
+            });
+        });
+    if do_export {
+        let delim = match d.delim {
+            0 => ',',
+            1 => ';',
+            2 => '\t',
+            3 => '|',
+            _ => d.custom_delim.chars().next().unwrap_or(','),
+        };
+        let (enc, bom) = match d.encoding {
+            0 => (sheetcore::csv::Encoding::Utf8, true),
+            1 => (sheetcore::csv::Encoding::Utf8, false),
+            2 => (sheetcore::csv::Encoding::Gb18030, false),
+            _ => (sheetcore::csv::Encoding::Utf16Le, false),
+        };
+        let default_ext = if delim == '\t' { "tsv" } else { "csv" };
+        let sheet_name = {
+            let (c, _) = host.io_mut();
+            c.wb.sheet(*c.sheet_idx).name.clone()
+        };
+        let target = match std::env::var("SC_EXPORT_CSV") {
+            Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
+            _ => rfd::FileDialog::new()
+                .add_filter("CSV 逗号分隔值", &["csv"])
+                .add_filter("TSV 制表符分隔值", &["tsv", "txt"])
+                .set_file_name(format!("{sheet_name}.{default_ext}"))
+                .save_file(),
+        };
+        if let Some(path) = target {
+            let approval = if std::env::var("SC_EXPORT_CSV").is_ok_and(|p| !p.is_empty()) {
+                sheetcore::xlsx::SaveTarget::capture(&path).map(Some)
+            } else {
+                save::confirm_export_path(&path)
+            };
+            let target = match approval {
+                Ok(Some(target)) => target,
+                Ok(None) => {
+                    host.put_csv_export_dlg(d);
+                    return;
+                }
+                Err(e) => {
+                    d.msg = format!("无法核验导出目标：{e:#}");
+                    host.put_csv_export_dlg(d);
+                    return;
+                }
+            };
+            let (c, _) = host.io_mut();
+            let mut pending_snapshot;
+            let snapshot = if !c.doc.calc.manual_calc
+                && (c.tasks.recalc_pending() || c.doc.calc.deps_pending)
+            {
+                pending_snapshot = c.wb.clone();
+                sheetcore::formula::recalc_all(&mut pending_snapshot);
+                &pending_snapshot
+            } else {
+                &*c.wb
+            };
+            let sh = snapshot.sheet(*c.sheet_idx);
+            match sheetcore::csv::export_sheet_csv_to_target(
+                sh,
+                &snapshot.styles,
+                snapshot.date_system,
+                &target,
+                delim,
+                enc,
+                bom,
+            ) {
+                Ok(()) => {
+                    *c.status = format!("已导出 CSV：{}", path.display());
+                    open_win = false;
+                }
+                Err(e) => {
+                    d.msg = format!("导出失败：{e}");
+                }
+            }
+        }
+    }
+    if open_win {
+        host.put_csv_export_dlg(d);
+    }
+}
+
+/// C09：CSV 导入文本向导窗口。
+pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    let Some(mut dlg) = host.take_csv_dlg() else {
+        return;
+    };
+    if !host.csv_dlg_is_valid(&dlg) {
+        *host.io_mut().0.status = "目标表已改变，已关闭 CSV 导入向导".into();
+        return;
+    }
+    let loading = dlg.poll_loading();
+    if loading {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let mut win_open = true;
+    let mut close = false;
+    let mut import = false;
+    let mut changed = false;
+    ui_kit::window(ctx, "导入 CSV 文本向导", 600.0)
+        .open(&mut win_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(600.0)
+        .show(ctx, |ui| {
+            ui.label(format!("文件：{}", dlg.path.display()));
+            if loading {
+                ui.label("正在读取 CSV…");
+            }
+            ui.add_enabled_ui(!loading, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("编码");
+                    let label = match dlg.enc {
+                        None => "自动".to_string(),
+                        Some(e) => e.id().to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("csv_enc")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(dlg.enc.is_none(), "自动（BOM/UTF-8/GB18030）")
+                                .clicked()
+                            {
+                                dlg.enc = None;
+                                changed = true;
+                            }
+                            for e in [
+                                sheetcore::csv::Encoding::Utf8,
+                                sheetcore::csv::Encoding::Utf16Le,
+                                sheetcore::csv::Encoding::Gb18030,
+                            ] {
+                                if ui.selectable_label(dlg.enc == Some(e), e.id()).clicked() {
+                                    dlg.enc = Some(e);
+                                    changed = true;
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.label("引号");
+                    let mut q = dlg.quote.to_string();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut q).desired_width(28.0))
+                        .changed()
+                    {
+                        if let Some(c) = q.chars().next() {
+                            dlg.quote = c;
+                            changed = true;
+                        }
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut dlg.header, "首行是表头");
+                })
+            });
+            ui.label("勾选下面的列按文本导入（保留 00123、18 位账号这类前导零）：");
+            egui::ScrollArea::both()
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("csv_preview").striped(true).show(ui, |ui| {
+                        let cols = dlg.cols;
+                        for c in 0..cols {
+                            let mut on = dlg.text_cols.contains(&(c as u32));
+                            if ui.checkbox(&mut on, format!("第 {} 列", c + 1)).changed() {
+                                if on {
+                                    dlg.text_cols.insert(c as u32);
+                                } else {
+                                    dlg.text_cols.remove(&(c as u32));
+                                }
+                            }
+                        }
+                        ui.end_row();
+                        for row in dlg.preview() {
+                            for c in 0..cols {
+                                ui.label(row.get(c).map_or("", String::as_str));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            if let Some(e) = &dlg.err {
+                ui.colored_label(Color32::RED, e);
+            }
+            ui_kit::footer(ui, |ui| {
+                if !loading && !changed && dlg.err.is_none() {
+                    if ui_kit::primary_button(ui, "导入").clicked() {
+                        import = true;
+                    }
+                } else {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("导入").min_size(Vec2::new(84.0, 32.0)),
+                    );
+                }
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    close = true;
+                }
+            });
+        });
+    if close || !win_open {
+        return;
+    }
+    if import {
+        host.confirm_csv(dlg);
+    } else {
+        if changed {
+            dlg.reload();
+        }
+        host.put_csv_dlg(dlg);
+    }
+}
+
+/// 软件更新弹窗。
+pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
+    let can_restart = tabs::can_manual_restart_after_update(host);
+    let (dialog_open, downloading, ready_version, available, progress, error) = {
+        let (_, a) = host.io_mut();
+        (
+            a.update_ui.dialog_open,
+            a.update_ui.downloading,
+            a.update_ui.installed_ready_version.clone(),
+            a.update_ui.available.clone(),
+            a.update_ui.progress,
+            a.update_ui.error.clone(),
+        )
+    };
+    if !dialog_open {
+        return;
+    }
+    let mut open_win = true;
+    let mut do_install = false;
+    let mut do_restart = false;
+    let mut do_dismiss = false;
+    let mut do_snooze: Option<String> = None;
+
+    ui_kit::window(ctx, "软件更新", 456.0)
+        .open(&mut open_win)
+        .block_background(!downloading)
+        .resizable(false)
+        .show(ctx, |ui| {
+            if let Some(ready_ver) = ready_version.as_deref() {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Info,
+                    &format!("{} v{ready_ver} 已安装就绪", update::APP_NAME),
+                    "完成编辑并保存所有工作簿后，即可点击「立即重启生效」（重启后自动恢复所有已打开的标签页）。",
+                );
+                if let Some(err) = error.as_deref() {
+                    ui.add_space(8.0);
+                    ui_kit::state_banner(ui, ui_kit::StateKind::Error, "重启提示", err);
+                }
+                ui.add_space(12.0);
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "稍后手动重启").clicked() {
+                        do_dismiss = true;
+                    }
+                    ui.add_enabled_ui(can_restart, |ui| {
+                        if ui_kit::primary_button(ui, "立即重启生效").clicked() {
+                            do_restart = true;
+                        }
+                    });
+                });
+                return;
+            }
+
+            let Some(avail) = available.as_ref() else {
+                do_dismiss = true;
+                return;
+            };
+
+            let detail = format!(
+                "当前版本：v{}   →   最新版本：v{}\n更新来源：{}\n安全状态：已通过官方公钥数字签名校验",
+                update::VERSION,
+                avail.manifest.version,
+                avail.source_label()
+            );
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Info,
+                &format!("发现新版本 v{}", avail.manifest.version),
+                &detail,
+            );
+
+            if !avail.manifest.notes.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("更新内容")
+                        .font(ui_kit::medium_in(ctx, 13.0))
+                        .color(theme::palette().text),
+                );
+                ui.add_space(3.0);
+                egui::Frame::NONE
+                    .fill(theme::palette().card_bg)
+                    .stroke(Stroke::new(1.0_f32, theme::palette().card_border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&avail.manifest.notes)
+                                    .size(12.0)
+                                    .color(theme::palette().text),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+
+            if downloading {
+                ui.add_space(10.0);
+                let (done, total) = progress.unwrap_or((0, avail.manifest.size.max(1)));
+                let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                let mb_done = done as f64 / (1024.0 * 1024.0);
+                let mb_total = total as f64 / (1024.0 * 1024.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!(
+                            "正在下载并校验… {:.0}%（{:.1} / {:.1} MB）",
+                            frac * 100.0,
+                            mb_done,
+                            mb_total
+                        ))
+                        .animate(true),
+                );
+            }
+
+            if let Some(err) = error.as_deref() {
+                ui.add_space(8.0);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, "更新遇到问题", err);
+            }
+
+            ui.add_space(12.0);
+            ui_kit::footer(ui, |ui| {
+                if !downloading {
+                    if ui_kit::secondary_button(ui, "稍后提醒").clicked() {
+                        do_snooze = Some(avail.manifest.version.clone());
+                        do_dismiss = true;
+                    }
+                    if ui_kit::primary_button(ui, "立即更新").clicked() {
+                        do_install = true;
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("更新过程中仍可继续编辑当前表格，完成后将提醒应用")
+                            .size(11.0)
+                            .color(theme::palette().text_weak),
+                    );
+                }
+            });
+        });
+
+    if let Some(ver) = do_snooze {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (_, a) = host.io_mut();
+        a.update_ui.dismissed_version = Some(ver.clone());
+        a.prefs.update_snoozed_version = ver;
+        a.prefs.update_snoozed_until = now_secs + 24 * 3600;
+        a.prefs.save();
+    }
+
+    if do_install {
+        tabs::start_update_install(host, ctx);
+    } else if do_restart {
+        host.io_mut().1.update_ui.dialog_open = false;
+        tabs::restart_for_update_now(host, ctx);
+    } else if do_dismiss || !open_win {
+        let (_, a) = host.io_mut();
+        if !a.update_ui.downloading {
+            a.update_ui.dialog_open = false;
+        }
+    }
+}

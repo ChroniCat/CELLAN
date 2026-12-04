@@ -1,0 +1,1428 @@
+//! 文档保存、后台保存轮询、自动保存、退出保存队列与宿主保存回执（M2-4b）。
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui;
+use sheetcore::Workbook;
+
+use crate::audit_ui;
+use crate::doc_session::TabSlot;
+use crate::document_sign_ui;
+use crate::document_tasks::DocumentTasks;
+use crate::recovery;
+use crate::session_lock;
+use crate::single_instance;
+use crate::version_history;
+use crate::{NoticeAction, NoticeBanner, NoticeLevel};
+
+use super::{DocIoHost, sheet_layout_revs, tabs};
+
+#[cfg(test)]
+pub(crate) fn receive_host_save(host: &mut impl DocIoHost, clock: u64) {
+    receive_host_save_with_watermark(host, clock, None);
+}
+
+pub(crate) fn receive_host_save_with_watermark(
+    host: &mut impl DocIoHost,
+    clock: u64,
+    watermark_seq: Option<u64>,
+) {
+    let delegated = host.is_delegated_collab_client();
+    let covers = host.host_receipt_covers_workbook();
+    let (c, _) = host.io_mut();
+    let was_waiting = c
+        .doc
+        .collab
+        .delegated_save_pending
+        .is_some_and(|(uid, _)| uid == *c.doc_uid);
+    let wm_ok = c
+        .net
+        .as_ref()
+        .is_none_or(|n| n.save_watermark_satisfied(watermark_seq));
+    if delegated
+        && covers
+        && wm_ok
+        && c.tasks.saving.is_none()
+        && c.doc.collab.peer.as_ref().is_some_and(|p| p.clock <= clock)
+        && (c.wb.dirty || was_waiting)
+    {
+        if let Some(net) = c.net.as_ref() {
+            net.clear_saved_watermark(watermark_seq);
+        }
+        let doc_uid = *c.doc_uid;
+        for sh in &mut c.wb.sheets {
+            if sh.layout_dirty
+                && c.doc
+                    .collab
+                    .synced_layout_revs
+                    .get(&(doc_uid, sh.identity))
+                    .is_some_and(|&rev| rev == sheet_layout_revs(sh))
+            {
+                sh.layout_dirty = false;
+            }
+            if sh.dv_dirty
+                && c.doc
+                    .collab
+                    .synced_validations
+                    .get(&(doc_uid, sh.identity))
+                    .is_some_and(|dv| *dv == sh.dv)
+            {
+                sh.dv_dirty = false;
+            }
+        }
+        c.doc
+            .collab
+            .synced_layout_revs
+            .retain(|&(uid, _), _| uid != doc_uid);
+        c.doc
+            .collab
+            .synced_validations
+            .retain(|&(uid, _), _| uid != doc_uid);
+        c.wb.dirty = false;
+        c.doc.collab.shared_cell_generation = Some((*c.doc_uid, *c.doc_gen));
+        if was_waiting {
+            c.doc.collab.delegated_save_pending = None;
+            *c.status = "原文件已同步保存".into();
+        }
+    }
+}
+
+pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
+    if error.contains("原包写回只接受已有单元格的数值、布尔值或文本")
+        && wb.sheets.iter().any(|sh| sh.dv_dirty)
+    {
+        format!(
+            "{error}\n当前 .xls 兼容模式下修改了数据验证/格式/结构，无法原位写回旧版 .xls；请点击「另存为」保存为 .xlsx 副本。"
+        )
+    } else {
+        error
+    }
+}
+
+pub(crate) fn save<H: DocIoHost>(host: &mut H, force_dialog: bool) {
+    save_with_certificate(host, force_dialog, None);
+}
+
+pub(crate) fn save_with_certificate<H: DocIoHost>(
+    host: &mut H,
+    force_dialog: bool,
+    certificate: Option<document_sign_ui::SignatureChoice>,
+) {
+    if !host.finish_pending_edit() {
+        return;
+    }
+    if host.pivot_bg_running() {
+        let uid = *host.io_mut().0.doc_uid;
+        host.set_pivot_save_after_refresh(uid, force_dialog, certificate);
+        *host.io_mut().0.status = "正在刷新透视表，完成后将自动保存".into();
+        return;
+    }
+    let delegated = host.is_delegated_collab_client();
+    let covers = host.host_receipt_covers_workbook();
+    let shared_requires_host = host.shared_source_requires_host();
+    let (force_dialog, needs_modify_pw, early_return, delegated_send_audit) = {
+        let (c, _) = host.io_mut();
+        if !force_dialog && c.tasks.saving.is_some() {
+            if c.wb.document_signature_source.is_some() {
+                *c.status = "正在保存签名工作簿，新改动可在完成后再次签署".into();
+            } else {
+                c.tasks.manual_save_queued |= c.wb.dirty;
+            }
+            return;
+        }
+        let force_dialog = force_dialog
+            || c.wb
+                .path
+                .as_deref()
+                .is_some_and(|p| !sheetcore::xlsx::can_save_document_to(c.wb, p));
+        if !force_dialog
+            && c.wb
+                .file_sharing
+                .as_ref()
+                .is_some_and(|f| f.requires_password())
+            && !delegated
+        {
+            (force_dialog, Some(*c.doc_uid), true, false)
+        } else if !force_dialog && delegated {
+            if !covers {
+                *c.status =
+                    "当前工作簿含有宿主无法确认的本地改动，请使用「另存为」保留副本。".into();
+                (force_dialog, None, true, false)
+            } else {
+                (force_dialog, None, false, c.net.is_some())
+            }
+        } else {
+            (force_dialog, None, false, false)
+        }
+    };
+    if let Some(uid) = needs_modify_pw {
+        *host.security_dialogs_mut().0 = Some((uid, String::new(), false));
+        return;
+    }
+    if early_return {
+        return;
+    }
+    if !force_dialog && delegated {
+        if delegated_send_audit {
+            host.guest_send_audit_attest_before_save();
+        }
+        let (c, _) = host.io_mut();
+        if let Some(net) = c.net.as_ref() {
+            net.request_save();
+            c.tasks.autosave_after_detach = Some(false);
+            c.doc.collab.delegated_save_pending = Some((*c.doc_uid, std::time::Instant::now()));
+            *c.status = "正在保存…".into();
+            return;
+        }
+    }
+    let active_tab = host.io_mut().0.workspace.active_tab;
+    let mut other_paths = other_document_paths(host, active_tab);
+    if shared_requires_host {
+        if !force_dialog {
+            *host.io_mut().0.status = "请重新连接协作宿主后保存，或另存为副本。".into();
+            return;
+        }
+        let wb_path = host.io_mut().0.wb.path.clone();
+        other_paths.extend(wb_path);
+    }
+    if !force_dialog
+        && host.io_mut().0.wb.document_signature_source.is_some()
+        && certificate.is_none()
+    {
+        host.open_resign_dialog();
+        return;
+    }
+    let chosen = {
+        let (c, _) = host.io_mut();
+        if force_dialog || c.wb.path.is_none() {
+            let selection = match pick_save_path(c.wb, true) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => {
+                    *c.status = "已取消保存".into();
+                    return;
+                }
+                Err(message) => {
+                    *c.status = message;
+                    return;
+                }
+            };
+            let path = selection.path();
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
+                if other_paths
+                    .iter()
+                    .any(|p| single_instance::same_file_path(p, &path))
+                {
+                    *c.status = "目标文件正在另一个标签中使用，请选择其他路径".into();
+                    return;
+                }
+                if let Some(message) =
+                    check_save_host(&path, c.net.as_ref().map(|n| n.session_id.as_str()))
+                {
+                    *c.status = message;
+                    return;
+                }
+                let mut pending_snapshot;
+                let snapshot = if c.tasks.recalc_pending() || c.doc.calc.deps_pending {
+                    pending_snapshot = c.wb.clone();
+                    sheetcore::formula::recalc_all(&mut pending_snapshot);
+                    &pending_snapshot
+                } else {
+                    &*c.wb
+                };
+                let sheet = snapshot.sheet(*c.sheet_idx);
+                let delim = if ext.eq_ignore_ascii_case("tsv") { '\t' } else { ',' };
+                *c.status = match sheetcore::csv::export_sheet_csv_to_target(
+                    sheet,
+                    &snapshot.styles,
+                    snapshot.date_system,
+                    &selection,
+                    delim,
+                    sheetcore::csv::Encoding::Utf8,
+                    true,
+                ) {
+                    Ok(()) => format!("已将工作表「{}」另存为 {}", sheet.name, path.display()),
+                    Err(e) => format!("另存为文本失败：{e}"),
+                };
+                return;
+            }
+            Some(selection)
+        } else {
+            None
+        }
+    };
+    let save_host_info = save_host(host);
+    let deps_for_save = host.fresh_deps_for_worker();
+    host.flush_revision_writer();
+    let (c, a) = host.io_mut();
+    H::prepare_audit_save_ctx(
+        c.wb,
+        &c.doc.audit.audit_state,
+        c.tasks,
+        c.net.as_ref(),
+        a.my_name,
+        a.audit_keypair,
+        c.doc.audit.rev.len(),
+    );
+    *c.status = start_document_save_to(
+        c.wb,
+        c.tasks,
+        c.doc.load.load_diag.as_ref(),
+        force_dialog,
+        &other_paths,
+        save_host_info,
+        *c.doc_gen,
+        deps_for_save,
+        chosen,
+        certificate,
+    )
+    .unwrap_or_else(|message| message);
+}
+
+pub(crate) fn save_host(host: &impl DocIoHost) -> Option<(String, u64, Option<(u64, usize)>)> {
+    let (c, _) = host.io_ref();
+    c.net.as_ref().filter(|n| n.hosting).map(|n| {
+        let clock = c.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+        let cursor = n.note_save_snapshot(clock);
+        (n.session_id.clone(), clock, cursor)
+    })
+}
+
+pub(crate) fn check_save_host(path: &Path, my_session: Option<&str>) -> Option<String> {
+    let info = session_lock::read(path)?;
+    if session_lock::is_owned_by_session(&info, my_session) {
+        return None;
+    }
+    match session_lock::probe_host_for_file(path, &info) {
+        session_lock::HostLiveness::Dead => None,
+        session_lock::HostLiveness::Reachable
+        | session_lock::HostLiveness::UnreachableButFresh => {
+            let who = if info.user.is_empty() {
+                info.machine.as_str()
+            } else {
+                info.user.as_str()
+            };
+            Some(format!(
+                "检测到 {who}（{}）正在主持此文件的实时协作，已阻止直接覆盖原文件；请先加入会话或使用「另存为」保存副本",
+                info.host
+            ))
+        }
+    }
+}
+
+pub(crate) fn other_document_paths(host: &impl DocIoHost, owner: usize) -> Vec<PathBuf> {
+    let (c, _) = host.io_ref();
+    let mut paths = Vec::new();
+    for (index, tab) in c.workspace.tabs.iter().enumerate() {
+        if index == owner {
+            continue;
+        }
+        let (wb, tasks) = match tab {
+            TabSlot::Active => (c.wb, c.tasks),
+            TabSlot::Parked(doc) => (&doc.core.wb, &doc.core.tasks),
+        };
+        paths.extend(wb.path.iter().chain(tasks.open_path.iter()).cloned());
+        paths.extend(tasks.saving.iter().map(|save| save.target.clone()));
+    }
+    paths
+}
+
+/// Bind the current version before asking to replace it. A file picker may
+/// return after another process has created or changed the displayed path.
+pub(crate) fn confirm_export_path(
+    path: &Path,
+) -> anyhow::Result<Option<sheetcore::xlsx::SaveTarget>> {
+    let target = sheetcore::xlsx::SaveTarget::capture(path)?;
+    Ok(confirm_bound_export(target))
+}
+
+pub(crate) fn confirm_bound_export(
+    target: sheetcore::xlsx::SaveTarget,
+) -> Option<sheetcore::xlsx::SaveTarget> {
+    if !cfg!(test) && target.exists_at_selection() {
+        let answer = rfd::MessageDialog::new()
+            .set_title("确认替换文件")
+            .set_description(format!(
+                "替换以下文件的当前版本？\n{}",
+                target.path().display()
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return None;
+        }
+    }
+    Some(target)
+}
+
+pub(crate) fn pick_save_path(
+    wb: &Workbook,
+    offer_text: bool,
+) -> Result<Option<sheetcore::xlsx::SaveTarget>, String> {
+    let bind = |path: PathBuf| {
+        if wb.has_vba && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
+            return Err("此工作簿含宏，请在另存为窗口选择 .xlsm 文件名以保留宏。".into());
+        }
+        sheetcore::xlsx::SaveTarget::for_workbook(wb, &path).map_err(|e| format!("{e:#}"))
+    };
+    if let Ok(path) = std::env::var("SC_SAVE_AS")
+        && !path.trim().is_empty()
+    {
+        return bind(PathBuf::from(path)).map(Some);
+    }
+    let dialog = rfd::FileDialog::new();
+    let dialog = if wb.has_vba {
+        dialog
+            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+            .add_filter("Excel 工作簿", &["xlsx"])
+    } else {
+        dialog
+            .add_filter("Excel 工作簿", &["xlsx"])
+            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+    };
+    let mut dialog = dialog
+        .add_filter("Excel 97-2003 工作簿", &["xls"])
+        .add_filter("Excel 二进制工作簿", &["xlsb"])
+        .add_filter("WPS 表格", &["et"])
+        .add_filter("WPS 表格模板", &["ett"]);
+    if offer_text {
+        dialog = dialog
+            .add_filter("CSV（当前工作表，UTF-8）", &["csv"])
+            .add_filter("TSV（当前工作表，UTF-8）", &["tsv"]);
+    }
+    let stem = wb
+        .path
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("未命名");
+    let suffix = if wb.document_signature_source.is_some() {
+        dialog = dialog.set_title("另存未签名副本，请使用新文件名");
+        "-未签名副本"
+    } else {
+        ""
+    };
+    let extension = wb
+        .document_signature_source
+        .and_then(|_| wb.path.as_ref()?.extension()?.to_str())
+        .unwrap_or(if wb.has_vba { "xlsm" } else { "xlsx" });
+    let Some(path) = dialog
+        .set_file_name(format!("{stem}{suffix}.{extension}"))
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    let target = bind(path)?;
+    if wb
+        .path
+        .as_deref()
+        .is_some_and(|source| sheetcore::xlsx::same_file(source, target.path()))
+    {
+        Ok(Some(target))
+    } else {
+        Ok(confirm_bound_export(target))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_document_save(
+    wb: &mut Workbook,
+    tasks: &mut DocumentTasks,
+    diagnostic: Option<&sheetcore::xlsx::LoadDiag>,
+    force_dialog: bool,
+    other_paths: &[PathBuf],
+    host: Option<(String, u64, Option<(u64, usize)>)>,
+    generation: u64,
+    deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
+) -> Result<String, String> {
+    start_document_save_to(
+        wb,
+        tasks,
+        diagnostic,
+        force_dialog,
+        other_paths,
+        host,
+        generation,
+        deps,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_document_save_to(
+    wb: &mut Workbook,
+    tasks: &mut DocumentTasks,
+    diagnostic: Option<&sheetcore::xlsx::LoadDiag>,
+    force_dialog: bool,
+    other_paths: &[PathBuf],
+    host: Option<(String, u64, Option<(u64, usize)>)>,
+    generation: u64,
+    deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
+    chosen: Option<sheetcore::xlsx::SaveTarget>,
+    certificate: Option<document_sign_ui::SignatureChoice>,
+) -> Result<String, String> {
+    if !force_dialog && wb.path.is_some() {
+        if let Some(d) = diagnostic
+            .filter(|d| d.has_fatal() && !sheetcore::xlsx::can_save_compat_diagnostics(wb, d))
+        {
+            return Err(format!(
+                "打开不完整，已禁止覆盖保存：{}。请用「另存为」保存抢救副本",
+                d.summary()
+            ));
+        }
+    }
+    if tasks.saving.is_some() {
+        return Err("上一次保存还没完成…".into());
+    }
+    if tasks.open_rx.is_some() {
+        return Err("正在加载或重算，完成后再保存".into());
+    }
+    let selection = match (chosen, &wb.path, force_dialog) {
+        (Some(selection), _, _) => selection,
+        (_, Some(path), false) => {
+            sheetcore::xlsx::SaveTarget::for_workbook(wb, path).map_err(|e| format!("{e:#}"))?
+        }
+        _ => pick_save_path(wb, false)?.ok_or_else(|| "已取消保存".to_string())?,
+    };
+    let path = selection.path().to_owned();
+    if !sheetcore::xlsx::can_save_document_to(wb, &path) {
+        return Err("此格式仅支持导入，请另存为 .xlsx、.xlsm 或 .xls 工作簿".into());
+    }
+
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if wb.has_vba && ext == "xlsx" {
+        return Err("此工作簿含宏，请另存为 .xlsm 文件以保留宏。".into());
+    }
+    if other_paths.contains(&path) {
+        return Err(format!(
+            "{} 已由其他标签页打开或正在保存，请选择其他目标",
+            path.display()
+        ));
+    }
+    let original = !force_dialog && wb.path.as_ref() == Some(&path);
+    let preserving_biff = wb.biff8_source.is_some()
+        && wb
+            .path
+            .as_deref()
+            .is_some_and(|source| source == path || sheetcore::xlsx::same_file(source, &path));
+    let xls_warns = if ext == "xls" && !preserving_biff && !tasks.automatic_history_save {
+        sheetcore::xls_write::compatibility_warnings(wb)
+    } else {
+        Vec::new()
+    };
+    let session = host.as_ref().map(|(session, _, _)| session.clone());
+    let others = other_paths.to_vec();
+    let resigning = certificate.is_some();
+    if resigning && (!original || wb.document_signature_source.is_none()) {
+        return Err("工作簿来源已变化，请重新选择要签署的文件".into());
+    }
+    tasks.history_root = version_history::storage_root();
+    tasks.start_save_bound(
+        wb,
+        path,
+        Ok(selection),
+        deps,
+        Some(generation),
+        certificate,
+        move |target| {
+            if others
+                .iter()
+                .any(|p| single_instance::same_file_path(p, target))
+            {
+                return Some(format!(
+                    "{} 已由其他标签页打开或正在保存，请选择其他目标",
+                    target.display()
+                ));
+            }
+            check_save_host(target, session.as_deref())
+        },
+    );
+    if original {
+        if let Some(pending) = &mut tasks.saving {
+            pending.host = host;
+        }
+    }
+    if resigning {
+        Ok("正在保存，并使用所选证书重新签署工作簿…".into())
+    } else if preserving_biff {
+        Ok("正在核验并保存原格式工作簿…".into())
+    } else if !xls_warns.is_empty() {
+        Ok(format!(
+            "正在保存 .xls（兼容提示：{}）…",
+            xls_warns.join("；")
+        ))
+    } else {
+        Ok("正在保存…".into())
+    }
+}
+
+/// Poll each save against the workbook that owns its channel, even off-screen.
+pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
+    host.poll_history_warnings();
+    let mut close_failure: Option<(u64, String)> = None;
+    let mut leave_source: Option<PathBuf> = None;
+    let mut active_applied = false;
+    let mut clear_load_incomplete = false;
+    let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
+    {
+        let (c, a) = host.io_mut();
+        let quiet =
+            c.tasks.saving.as_ref().is_some_and(|s| s.quiet) && c.tasks.autosave_retry_at.is_none();
+        let saved_host = c
+            .tasks
+            .saving
+            .as_ref()
+            .and_then(|s| s.host.as_ref())
+            .filter(|(id, _, _)| c.net.as_ref().is_some_and(|n| n.hosting && n.session_id == *id))
+            .map(|(_, clock, cursor)| (*clock, *cursor));
+        let new_path = c
+            .tasks
+            .saving
+            .as_ref()
+            .is_some_and(|s| Some(&s.target) != c.wb.path.as_ref());
+        let previous_host_path = if new_path && c.net.as_ref().is_some_and(|n| n.hosting) {
+            c.wb.path.clone()
+        } else {
+            None
+        };
+        let used_dirty_graph = c.tasks.saving.as_ref().is_some_and(|s| s.used_dirty_graph);
+        if let Some(result) = c.tasks.poll_save(c.wb) {
+            match result {
+                Ok((path, applied)) => {
+                    if applied {
+                        active_applied = true;
+                        c.doc.calc.deps_built &= used_dirty_graph;
+                        *c.doc_gen = c.doc_gen.wrapping_add(1);
+                    }
+                    if new_path {
+                        // A room hosts a particular file. Future saves of this
+                        // copy must never acknowledge a write to the old path.
+                        leave_source = previous_host_path;
+                        *a.recent_cache = None;
+                    }
+                    // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
+                    // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。
+                    if c.wb.path.as_deref() == Some(path.as_path()) {
+                        if c.wb.xlsb_source.is_none() && c.wb.biff8_source.is_none() {
+                            c.doc.load.load_diag = None;
+                            c.doc.load.show_load_diag = false;
+                            c.wb.load_incomplete = false;
+                            clear_load_incomplete = true;
+                        }
+                        if let (Some(net), Some((clock, cursor))) = (&*c.net, saved_host) {
+                            if cursor.is_some() {
+                                net.broadcast_saved_with_cursor(clock, cursor);
+                            } else {
+                                net.broadcast_saved(clock);
+                            }
+                        }
+                    }
+                    if !c.wb.dirty {
+                        recovery::retire(a.recovery_worker, *c.doc_uid);
+                        a.recovery_inflight_gen.remove(c.doc_uid);
+                        a.recovery_saved_gen.remove(c.doc_uid);
+                        c.workspace.close_confirmed_uids.remove(c.doc_uid);
+                    }
+                    let my_pk = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+                    let (audit_note, xls_dropped_audit) = H::on_audit_save_completed(
+                        c.wb,
+                        &mut c.doc.audit.audit_state,
+                        c.tasks,
+                        c.net.as_ref(),
+                        &path,
+                        my_pk.as_deref(),
+                    );
+                    if xls_dropped_audit {
+                        notices_to_set.push(NoticeBanner {
+                            level: NoticeLevel::Warn,
+                            title: "另存为 .xls 已停止防篡改审计".into(),
+                            detail: "旧版 .xls 格式不支持内嵌防篡改审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
+                            actions: Vec::new(),
+                            tag: Some("audit_xls_loss"),
+                            target_doc_uid: Some(*c.doc_uid),
+                        });
+                    } else {
+                        audit_ui::sync_audit_notice_for(
+                            &mut c.doc.load.notice,
+                            c.doc.audit.audit_state.verification.as_ref(),
+                            *c.doc_uid,
+                        );
+                    }
+                    if !quiet {
+                        *c.status = if let Some(note) = audit_note {
+                            note
+                        } else if c.wb.dirty {
+                            "仍有新改动待保存".into()
+                        } else if c.wb.document_signature_source.is_some() {
+                            "已保存并重新签名".into()
+                        } else {
+                            "已保存".into()
+                        };
+                    }
+                }
+                Err(error) => {
+                    let detail = format_save_error_detail(c.wb, error);
+                    if c.workspace.save_all_before_exit
+                        || c.workspace.pending_tab_closes.contains(c.doc_uid)
+                    {
+                        close_failure = Some((*c.doc_uid, detail.clone()));
+                    }
+                    notices_to_set.push(NoticeBanner {
+                        level: NoticeLevel::Error,
+                        title: "保存失败".into(),
+                        detail,
+                        actions: vec![
+                            ("重试".into(), NoticeAction::RetrySave),
+                            ("另存为".into(), NoticeAction::SaveAs),
+                        ],
+                        tag: Some("save_err"),
+                        target_doc_uid: Some(*c.doc_uid),
+                    });
+                }
+            };
+        }
+        let mut parked_save_err: Option<(u64, String, String)> = None;
+        for tab in &mut c.workspace.tabs {
+            let TabSlot::Parked(doc) = tab else { continue };
+            let new_path = doc
+                .core
+                .tasks
+                .saving
+                .as_ref()
+                .is_some_and(|s| Some(&s.target) != doc.core.wb.path.as_ref());
+            let previous_host_path = if new_path && doc.core.net.as_ref().is_some_and(|n| n.hosting)
+            {
+                doc.core.wb.path.clone()
+            } else {
+                None
+            };
+            let used_dirty_graph = doc
+                .core
+                .tasks
+                .saving
+                .as_ref()
+                .is_some_and(|s| s.used_dirty_graph);
+            if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
+                match result {
+                    Ok((path, applied)) => {
+                        if new_path {
+                            if let Some(source) = previous_host_path.as_deref() {
+                                H::stop_parked_doc_session_at(doc, Some(source));
+                            }
+                            *a.recent_cache = None;
+                        }
+                        if applied {
+                            doc.state.calc.deps_built &= used_dirty_graph;
+                            doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
+                        }
+                        doc.title = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        // 挂起的文档保存成功同样要解除旧诊断：否则切回来还会拿
+                        // 已经修好的旧缺口挡住保存。
+                        if doc.core.wb.path.as_deref() == Some(path.as_path()) {
+                            if doc.core.wb.xlsb_source.is_none()
+                                && doc.core.wb.biff8_source.is_none()
+                            {
+                                doc.state.load.load_diag = None;
+                                doc.state.load.show_load_diag = false;
+                                doc.core.wb.load_incomplete = false;
+                                if doc
+                                    .state
+                                    .load
+                                    .notice
+                                    .as_ref()
+                                    .is_some_and(|n| n.tag == Some("load_incomplete"))
+                                {
+                                    doc.state.load.notice = None;
+                                }
+                            }
+                        }
+                        if !doc.core.wb.dirty {
+                            recovery::retire(a.recovery_worker, doc.core.doc_uid);
+                            a.recovery_inflight_gen.remove(&doc.core.doc_uid);
+                            a.recovery_saved_gen.remove(&doc.core.doc_uid);
+                            c.workspace.close_confirmed_uids.remove(&doc.core.doc_uid);
+                        }
+                        let my_pk = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+                        let (_note, xls_dropped_audit) = H::on_audit_save_completed(
+                            &doc.core.wb,
+                            &mut doc.state.audit.audit_state,
+                            &mut doc.core.tasks,
+                            doc.core.net.as_ref(),
+                            &path,
+                            my_pk.as_deref(),
+                        );
+                        if xls_dropped_audit {
+                            doc.state.load.notice = Some(NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: "另存为 .xls 已停止防篡改审计".into(),
+                                detail: "旧版 .xls 格式不支持内嵌防篡改审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
+                                actions: Vec::new(),
+                                tag: Some("audit_xls_loss"),
+                                target_doc_uid: Some(doc.core.doc_uid),
+                            });
+                        } else {
+                            audit_ui::sync_audit_notice_for(
+                                &mut doc.state.load.notice,
+                                doc.state.audit.audit_state.verification.as_ref(),
+                                doc.core.doc_uid,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let detail = format_save_error_detail(&doc.core.wb, error);
+                        if c.workspace.save_all_before_exit
+                            || c.workspace.pending_tab_closes.contains(&doc.core.doc_uid)
+                        {
+                            close_failure.get_or_insert((doc.core.doc_uid, detail.clone()));
+                        }
+                        let banner = NoticeBanner {
+                            level: NoticeLevel::Error,
+                            title: format!("{} 保存失败", doc.title),
+                            detail: detail.clone(),
+                            actions: vec![
+                                ("重试".into(), NoticeAction::RetrySave),
+                                ("另存为".into(), NoticeAction::SaveAs),
+                            ],
+                            tag: Some("save_err"),
+                            target_doc_uid: Some(doc.core.doc_uid),
+                        };
+                        doc.state.load.notice = Some(banner);
+                        parked_save_err = Some((doc.core.doc_uid, doc.title.clone(), detail));
+                    }
+                }
+            }
+        }
+        if let Some((uid, title, error)) = parked_save_err {
+            notices_to_set.push(NoticeBanner {
+                level: NoticeLevel::Error,
+                title: format!("{title} 保存失败"),
+                detail: error,
+                actions: vec![
+                    ("重试".into(), NoticeAction::RetrySave),
+                    ("另存为".into(), NoticeAction::SaveAs),
+                ],
+                tag: Some("save_err"),
+                target_doc_uid: Some(uid),
+            });
+        }
+    }
+    if active_applied {
+        host.cancel_silent_recalc();
+        host.invalidate_cf_stats();
+    }
+    if let Some(source) = leave_source.as_deref() {
+        host.leave_session_at(Some(source));
+    }
+    if clear_load_incomplete {
+        host.clear_notice_tag("load_incomplete");
+    }
+    for notice in notices_to_set {
+        host.set_notice(notice);
+    }
+    let no_confirm = host.io_mut().0.workspace.tab_close_confirm.is_none();
+    if let Some((uid, error)) = close_failure.filter(|_| no_confirm) {
+        pause_close(host, uid, Some(error));
+    }
+}
+
+pub(crate) fn has_pending_save(host: &impl DocIoHost) -> bool {
+    if host.pivot_has_save_after_refresh() {
+        return true;
+    }
+    let (c, _) = host.io_ref();
+    c.tasks.saving.is_some()
+        || c.workspace
+            .tabs
+            .iter()
+            .any(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.saving.is_some()))
+}
+
+pub(crate) fn guest_can_save_local_copy(host: &impl DocIoHost) -> bool {
+    let delegated = host.is_delegated_collab_client();
+    let (c, _) = host.io_ref();
+    c.doc.collab.joined_doc
+        && !c.doc.collab.room_lost
+        && c.tasks.autosave_after_detach != Some(false)
+        && !delegated
+}
+
+pub(crate) fn closing_document(host: &impl DocIoHost, uid: u64) -> bool {
+    let (c, _) = host.io_ref();
+    c.workspace.save_all_before_exit
+        || c.workspace.tab_close_confirm == Some(uid)
+        || c.workspace.pending_tab_closes.contains(&uid)
+}
+
+/// Write committed edits from every eligible workbook. An in-cell draft remains
+/// in the editor until committed, including while its workbook is saving.
+pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Context>) {
+    {
+        let (c, _) = host.io_mut();
+        if c.net.as_ref().is_some_and(|n| n.hosting) {
+            c.tasks.autosave_after_detach = None;
+        }
+    }
+    let tab_count = host.io_mut().0.workspace.tabs.len();
+    for index in 0..tab_count {
+        let guest_copy_ok = guest_can_save_local_copy(host);
+        let pivot_running = host.pivot_bg_running();
+        let is_editing = host.is_editing();
+        let (active, due) = {
+            let (c, a) = host.io_mut();
+            let active = index == c.workspace.active_tab;
+            let (uid, enabled) = match &c.workspace.tabs[index] {
+                TabSlot::Active => {
+                    let enabled = a.autosave || c.tasks.manual_save_queued;
+                    let allowed = match &*c.net {
+                        Some(n) if n.hosting => {
+                            c.tasks.manual_save_queued
+                                || c.tasks.shared_autosave.unwrap_or(a.autosave)
+                        }
+                        Some(_) => enabled && c.wb.dirty && guest_copy_ok,
+                        None => c.tasks.autosave_after_detach.unwrap_or(
+                            c.tasks.manual_save_queued
+                                || c.tasks.shared_autosave.unwrap_or(a.autosave),
+                        ),
+                    };
+                    (*c.doc_uid, allowed)
+                }
+                TabSlot::Parked(doc) => {
+                    let allowed = match &doc.core.net {
+                        Some(n) if n.hosting => {
+                            doc.core.tasks.manual_save_queued
+                                || doc.core.tasks.shared_autosave.unwrap_or(a.autosave)
+                        }
+                        Some(_) => false,
+                        None => doc.core.tasks.autosave_after_detach.unwrap_or(
+                            doc.core.tasks.manual_save_queued
+                                || doc.core.tasks.shared_autosave.unwrap_or(a.autosave),
+                        ),
+                    };
+                    (doc.core.doc_uid, allowed)
+                }
+            };
+            let is_closing = c.workspace.save_all_before_exit
+                || c.workspace.tab_close_confirm == Some(uid)
+                || c.workspace.pending_tab_closes.contains(&uid);
+            if !enabled || is_closing || (active && pivot_running) {
+                (active, false)
+            } else {
+                let last_typing = a.last_typing_input;
+                let due = match &mut c.workspace.tabs[index] {
+                    TabSlot::Active => {
+                        c.tasks
+                            .autosave_due_while_editing(c.wb, ctx, is_editing, last_typing)
+                    }
+                    TabSlot::Parked(doc) => doc.core.tasks.autosave_due_while_editing(
+                        &doc.core.wb,
+                        ctx,
+                        is_editing,
+                        last_typing,
+                    ),
+                };
+                (active, due)
+            }
+        };
+        if !due {
+            continue;
+        }
+        let other_paths = other_document_paths(host, index);
+        let save_host_info = if active { save_host(host) } else { None };
+        let is_active_slot = matches!(
+            host.io_mut().0.workspace.tabs[index],
+            TabSlot::Active
+        );
+        let active_deps_for_save = if is_active_slot {
+            host.fresh_deps_for_worker()
+        } else {
+            None
+        };
+        host.flush_revision_writer();
+        let (c, a) = host.io_mut();
+        let my_name = a.my_name.to_string();
+        let mut kp_cache = a.audit_keypair.clone();
+        let (wb, tasks, diagnostic, generation, deps) = match &mut c.workspace.tabs[index] {
+            TabSlot::Active => {
+                H::prepare_audit_save_ctx(
+                    c.wb,
+                    &c.doc.audit.audit_state,
+                    c.tasks,
+                    c.net.as_ref(),
+                    &my_name,
+                    &mut kp_cache,
+                    c.doc.audit.rev.len(),
+                );
+                (
+                    &mut *c.wb,
+                    &mut *c.tasks,
+                    c.doc.load.load_diag.as_ref(),
+                    *c.doc_gen,
+                    active_deps_for_save,
+                )
+            }
+            TabSlot::Parked(doc) => {
+                H::prepare_audit_save_ctx(
+                    &doc.core.wb,
+                    &doc.state.audit.audit_state,
+                    &mut doc.core.tasks,
+                    doc.core.net.as_ref(),
+                    &my_name,
+                    &mut kp_cache,
+                    doc.state.audit.rev.len(),
+                );
+                (
+                    &mut doc.core.wb,
+                    &mut doc.core.tasks,
+                    doc.state.load.load_diag.as_ref(),
+                    doc.core.doc_gen,
+                    doc.state.calc.deps_built.then(|| doc.state.calc.deps.clone()),
+                )
+            }
+        };
+        if a.audit_keypair.is_none() && kp_cache.is_some() {
+            *a.audit_keypair = kp_cache;
+        }
+        tasks.automatic_history_save = !tasks.manual_save_queued;
+        let save_result = start_document_save(
+            wb,
+            tasks,
+            diagnostic,
+            false,
+            &other_paths,
+            save_host_info,
+            generation,
+            deps,
+        );
+        tasks.automatic_history_save = false;
+        match save_result {
+            Ok(_) => {
+                if let Some(pending) = &mut tasks.saving {
+                    pending.quiet = !tasks.manual_save_queued;
+                }
+                tasks.manual_save_queued = false;
+            }
+            Err(error) => {
+                tasks.manual_save_queued = false;
+                let delay = std::time::Duration::from_secs(12);
+                tasks.autosave_retry_at = Some(std::time::Instant::now() + delay);
+                *c.status = error;
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint_after(delay);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    if !ctx.input(|i| i.viewport().close_requested()) {
+        return;
+    }
+    if let Some(view) = host.workbook_draft_window(None) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd_to(view, egui::ViewportCommand::Focus);
+        *host.io_mut().0.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
+        return;
+    }
+    {
+        let (_, a) = host.io_mut();
+        if a.win_geom_dirty_at.take().is_some() {
+            a.prefs.save();
+        }
+    }
+    if !host.finish_pending_edit() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        return;
+    }
+    let tab_count = host.io_mut().0.workspace.tabs.len();
+    if let Some(idx) = (0..tab_count).find(|&idx| host.tab_has_queued_edits(idx)) {
+        tabs::request_close_tab(host, idx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        return;
+    }
+    let headless_exit = [
+        "SC_SHOT",
+        "SC_DUMP",
+        "SC_EXIT_AFTER_SHOT",
+        "SC_FRAME_EXIT",
+        "SC_SAVE_EXIT",
+        "SC_RECALC_EXIT",
+        "SC_NO_CLOSE_PROMPT",
+        "SC_LOCK",
+        "SC_LOCK_TRY",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some());
+    let pivot_running = host.pivot_bg_running();
+    let pending_save = has_pending_save(host);
+    let (c, _) = host.io_mut();
+    let dirty = c.workspace.has_open_workbook
+        && (c.wb.dirty
+            || c.tasks.reorder.is_some()
+            || pivot_running
+            || c.workspace.tabs.iter().any(|t| {
+                matches!(
+                    t,
+                    TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some()
+                )
+            }));
+    if !headless_exit && (dirty || pending_save || c.workspace.tab_close_confirm.is_some()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if c.workspace.tab_close_confirm.is_some() {
+            c.workspace.resume_exit_after_close_choice = true;
+        } else {
+            c.workspace.prompt_next_dirty_on_exit = true;
+            c.workspace.save_all_before_exit = true;
+        }
+        ctx.request_repaint();
+    }
+}
+
+// A missing path or failed write pauses the close on its owning document.
+// The same decision UI serves Ctrl+W, a tab's × and a whole-window close.
+pub(crate) fn pause_close(host: &mut impl DocIoHost, uid: u64, error: Option<String>) {
+    let (c, _) = host.io_mut();
+    c.workspace.resume_exit_after_close_choice |= c.workspace.save_all_before_exit;
+    c.workspace.save_all_before_exit = false;
+    c.workspace
+        .pending_tab_closes
+        .retain(|&pending| pending != uid);
+    c.workspace.tab_close_confirm = Some(uid);
+    if let Some(message) = &error {
+        *c.status = message.clone();
+    }
+    c.workspace.close_save_error = error;
+}
+
+pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
+    if host.io_mut().0.workspace.tab_close_confirm.is_some() || host.has_resign_dialog() {
+        return;
+    }
+    let save_all = host.io_mut().0.workspace.save_all_before_exit;
+    if save_all {
+        if has_pending_save(host) {
+            return;
+        }
+        if !host.finish_pending_edit() {
+            let (c, _) = host.io_mut();
+            c.workspace.save_all_before_exit = false;
+            c.workspace.prompt_next_dirty_on_exit = false;
+            return;
+        }
+        let pivot_running = host.pivot_bg_running();
+        let next_action = {
+            let (c, _) = host.io_mut();
+            let owner = if c.wb.dirty || c.tasks.reorder.is_some() || pivot_running {
+                Some(c.workspace.active_tab)
+            } else {
+                c.workspace.tabs.iter().position(|tab| {
+                    matches!(
+                        tab,
+                        TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some()
+                    )
+                })
+            };
+            if let Some(owner) = owner {
+                let owner_uid = match &c.workspace.tabs[owner] {
+                    TabSlot::Active => *c.doc_uid,
+                    TabSlot::Parked(doc) => doc.core.doc_uid,
+                };
+                if c.workspace.prompt_next_dirty_on_exit
+                    && !c.workspace.close_confirmed_uids.contains(&owner_uid)
+                {
+                    Err(owner_uid)
+                } else {
+                    Ok(Some(owner))
+                }
+            } else {
+                c.workspace.save_all_before_exit = false;
+                c.workspace.prompt_next_dirty_on_exit = false;
+                Ok(None)
+            }
+        };
+        match next_action {
+            Err(owner_uid) => {
+                pause_close(host, owner_uid, None);
+                return;
+            }
+            Ok(Some(owner)) => save_closing_document(host, owner, false),
+            Ok(None) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    } else if let Some(uid) = host.io_mut().0.workspace.pending_tab_closes.first().copied() {
+        if let Some(idx) = tabs::find_tab_by_uid(host, uid) {
+            save_closing_document(host, idx, false);
+        } else {
+            host.io_mut().0.workspace.pending_tab_closes.remove(0);
+        }
+    }
+    let (c, _) = host.io_mut();
+    if c.workspace.save_all_before_exit || !c.workspace.pending_tab_closes.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    }
+}
+
+pub(crate) fn save_closing_document<H: DocIoHost>(
+    host: &mut H,
+    idx: usize,
+    choose_path: bool,
+) {
+    let active_tab = host.io_mut().0.workspace.active_tab;
+    if idx == active_tab && host.pivot_bg_running() {
+        host.poll_pivot_model_bg();
+        return;
+    }
+    if idx == active_tab && !host.finish_pending_edit() {
+        let (c, _) = host.io_mut();
+        c.workspace.save_all_before_exit = false;
+        let uid = *c.doc_uid;
+        c.workspace
+            .pending_tab_closes
+            .retain(|&pending| pending != uid);
+        return;
+    }
+    let delegated = host.is_delegated_collab_client();
+    let covers = host.host_receipt_covers_workbook();
+    let shared_requires_host = host.shared_source_requires_host();
+    enum PreAction {
+        SwitchAndPollReorder,
+        PollReorder,
+        Return,
+        ForceClose,
+        Pause(u64, Option<String>),
+        ResignActive(u64),
+        Proceed { uid: u64, original: Option<PathBuf> },
+    }
+    let pre = {
+        let (c, _) = host.io_mut();
+        let (has_reorder, saving, dirty, uid, original, signed, requires_host_parked) =
+            match &c.workspace.tabs[idx] {
+                TabSlot::Active => (
+                    c.tasks.reorder.is_some(),
+                    c.tasks.saving.is_some(),
+                    c.wb.dirty,
+                    *c.doc_uid,
+                    c.wb.path.clone(),
+                    c.wb.document_signature_source.is_some(),
+                    false,
+                ),
+                TabSlot::Parked(doc) => (
+                    doc.core.tasks.reorder.is_some(),
+                    doc.core.tasks.saving.is_some(),
+                    doc.core.wb.dirty,
+                    doc.core.doc_uid,
+                    doc.core.wb.path.clone(),
+                    doc.core.wb.document_signature_source.is_some(),
+                    doc.core.tasks.autosave_after_detach == Some(false),
+                ),
+            };
+        if has_reorder {
+            if idx != c.workspace.active_tab {
+                PreAction::SwitchAndPollReorder
+            } else {
+                PreAction::PollReorder
+            }
+        } else if saving {
+            PreAction::Return
+        } else if !dirty {
+            c.workspace
+                .pending_tab_closes
+                .retain(|&pending| pending != uid);
+            if !c.workspace.save_all_before_exit {
+                PreAction::ForceClose
+            } else {
+                PreAction::Return
+            }
+        } else if !choose_path {
+            let can_save_orig = match &c.workspace.tabs[idx] {
+                TabSlot::Active => original
+                    .as_deref()
+                    .is_some_and(|path| sheetcore::xlsx::can_save_document_to(c.wb, path)),
+                TabSlot::Parked(doc) => original
+                    .as_deref()
+                    .is_some_and(|path| sheetcore::xlsx::can_save_document_to(&doc.core.wb, path)),
+            };
+            let delegated_started = match &c.workspace.tabs[idx] {
+                TabSlot::Active => c.doc.collab.delegated_save_pending,
+                TabSlot::Parked(doc) => doc.state.collab.delegated_save_pending,
+            }
+            .filter(|&(owner, _)| owner == uid)
+            .map(|(_, started)| started);
+            if !can_save_orig {
+                PreAction::Pause(uid, None)
+            } else if let Some(started) = delegated_started {
+                if started.elapsed() >= std::time::Duration::from_secs(8) {
+                    match &mut c.workspace.tabs[idx] {
+                        TabSlot::Active => c.doc.collab.delegated_save_pending = None,
+                        TabSlot::Parked(doc) => doc.state.collab.delegated_save_pending = None,
+                    }
+                    PreAction::Pause(
+                        uid,
+                        Some("协作宿主尚未确认保存。请重试或另存副本。".into()),
+                    )
+                } else {
+                    PreAction::Return
+                }
+            } else if idx == c.workspace.active_tab && delegated {
+                if !covers {
+                    PreAction::Pause(
+                        uid,
+                        Some("本地改动超出了宿主可确认的单元格内容，请另存副本。".into()),
+                    )
+                } else if let Some(net) = &*c.net {
+                    net.request_save();
+                    c.tasks.autosave_after_detach = Some(false);
+                    c.doc.collab.delegated_save_pending = Some((uid, std::time::Instant::now()));
+                    PreAction::Return
+                } else if shared_requires_host {
+                    PreAction::Pause(
+                        uid,
+                        Some("请重新连接协作宿主后保存，或另存为副本。".into()),
+                    )
+                } else if signed {
+                    PreAction::ResignActive(uid)
+                } else {
+                    PreAction::Proceed { uid, original }
+                }
+            } else {
+                let requires_host = if idx == c.workspace.active_tab {
+                    shared_requires_host
+                } else {
+                    requires_host_parked
+                };
+                if requires_host {
+                    PreAction::Pause(
+                        uid,
+                        Some("请重新连接协作宿主后保存，或另存为副本。".into()),
+                    )
+                } else if signed {
+                    PreAction::ResignActive(uid)
+                } else {
+                    PreAction::Proceed { uid, original }
+                }
+            }
+        } else {
+            PreAction::Proceed { uid, original }
+        }
+    };
+    let (uid, original) = match pre {
+        PreAction::SwitchAndPollReorder => {
+            tabs::switch_tab(host, idx);
+            host.poll_reorder();
+            return;
+        }
+        PreAction::PollReorder => {
+            host.poll_reorder();
+            return;
+        }
+        PreAction::Return => return,
+        PreAction::ForceClose => {
+            tabs::force_close_tab(host, idx);
+            return;
+        }
+        PreAction::Pause(uid, err) => {
+            pause_close(host, uid, err);
+            return;
+        }
+        PreAction::ResignActive(uid) => {
+            if idx != host.io_mut().0.workspace.active_tab {
+                tabs::switch_tab(host, idx);
+            }
+            save(host, false);
+            if !host.has_resign_dialog() && host.io_mut().0.tasks.saving.is_none() {
+                let st = host.io_mut().0.status.clone();
+                pause_close(host, uid, Some(st));
+            }
+            return;
+        }
+        PreAction::Proceed { uid, original } => (uid, original),
+    };
+    let mut paths = other_document_paths(host, idx);
+    // Choosing a rescue copy must never grant permission to overwrite the source.
+    if choose_path {
+        paths.extend(original);
+    }
+    let save_host_info = if idx == host.io_mut().0.workspace.active_tab {
+        save_host(host)
+    } else {
+        None
+    };
+    let active_deps_for_save = if matches!(host.io_mut().0.workspace.tabs[idx], TabSlot::Active) {
+        host.fresh_deps_for_worker()
+    } else {
+        None
+    };
+    host.flush_revision_writer();
+    let result = {
+        let (c, a) = host.io_mut();
+        let my_name = a.my_name.to_string();
+        let mut kp_cache = a.audit_keypair.clone();
+        let result = match &mut c.workspace.tabs[idx] {
+            TabSlot::Active => {
+                H::prepare_audit_save_ctx(
+                    c.wb,
+                    &c.doc.audit.audit_state,
+                    c.tasks,
+                    c.net.as_ref(),
+                    &my_name,
+                    &mut kp_cache,
+                    c.doc.audit.rev.len(),
+                );
+                start_document_save(
+                    c.wb,
+                    c.tasks,
+                    c.doc.load.load_diag.as_ref(),
+                    choose_path,
+                    &paths,
+                    save_host_info,
+                    *c.doc_gen,
+                    active_deps_for_save,
+                )
+            }
+            TabSlot::Parked(doc) => {
+                H::prepare_audit_save_ctx(
+                    &doc.core.wb,
+                    &doc.state.audit.audit_state,
+                    &mut doc.core.tasks,
+                    doc.core.net.as_ref(),
+                    &my_name,
+                    &mut kp_cache,
+                    doc.state.audit.rev.len(),
+                );
+                start_document_save(
+                    &mut doc.core.wb,
+                    &mut doc.core.tasks,
+                    doc.state.load.load_diag.as_ref(),
+                    choose_path,
+                    &paths,
+                    save_host_info,
+                    doc.core.doc_gen,
+                    doc.state.calc.deps_built.then(|| doc.state.calc.deps.clone()),
+                )
+            }
+        };
+        if a.audit_keypair.is_none() && kp_cache.is_some() {
+            *a.audit_keypair = kp_cache;
+        }
+        if result.is_ok() {
+            let tasks = match &mut c.workspace.tabs[idx] {
+                TabSlot::Active => &mut *c.tasks,
+                TabSlot::Parked(doc) => &mut doc.core.tasks,
+            };
+            if let Some(pending) = &mut tasks.saving {
+                pending.quiet = true;
+            }
+        }
+        result
+    };
+    if let Err(error) = result {
+        pause_close(host, uid, Some(error));
+    }
+}
