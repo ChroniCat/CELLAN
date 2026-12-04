@@ -5,11 +5,25 @@ use sheetcore::{
     sync::SheetMetaKind,
     transform::CoordTransform,
     tx::{
-        CellBatchIntent, RecalcScope, SheetTabIntent, TxCommit, TxEffects, TxError, TxIntent,
-        WorkbookTx,
+        CellBatchIntent, CellRichDelta, RecalcScope, SheetTabIntent, TxCollabPayload, TxCollabSync,
+        TxCommit, TxDeliveryState, TxEffects, TxError, TxIntent, WorkbookTx,
     },
-    undo::{ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSnapshot},
+    undo::{CellDelta, ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSnapshot},
 };
+
+/// Structured outcome returned by [`SheetApp::execute_cell_batch_tx_detailed`].
+#[derive(Clone, Debug)]
+pub(crate) struct TxBatchOutcome {
+    pub entry_id: u64,
+    #[allow(dead_code)]
+    pub delivery: TxDeliveryState,
+    pub effects: TxEffects,
+    /// Data-changed coordinates that require recalculation even when `defer_recalc == true`
+    /// suppresses immediate recalculation inside `tx_exec`.
+    pub deferred_recalc_cells: Vec<(usize, u32, u32)>,
+    #[allow(dead_code)]
+    pub collab_sync: TxCollabSync,
+}
 
 impl SheetApp {
     /// Invalidate all coordinate-, layout-, conditional-format-, validation-,
@@ -170,6 +184,101 @@ impl SheetApp {
         Ok((entry_id, effects))
     }
 
+    fn local_tx_delivery_state(&self) -> TxDeliveryState {
+        if self.net.as_ref().is_some_and(|n| n.hosting) {
+            TxDeliveryState::HostConfirmed
+        } else {
+            TxDeliveryState::LocalCommitted
+        }
+    }
+
+    /// Broadcast authoritative collaborative sync payloads produced by a committed [`TxCommit`].
+    ///
+    /// Consumes `sync.styles`, `sync.cells`, and `sync.meta` directly — completely decoupled
+    /// from `RecalcScope` and `defer_recalc`. Never re-broadcasts [`TxDeliveryState::RemoteApplied`].
+    pub(crate) fn broadcast_tx_collab_sync(
+        &mut self,
+        sync: &TxCollabSync,
+        delivery: TxDeliveryState,
+    ) {
+        if !delivery.allows_outbound_sync() || sync.is_empty() {
+            return;
+        }
+        if !sync.styles.is_empty() && (self.net.is_some() || self.should_queue_rejoin_outbox()) {
+            for group in sync.styles.chunk_by(|a, b| a.sheet == b.sheet) {
+                let sheet = group[0].sheet;
+                for chunk in group.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
+                    let wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = chunk
+                        .iter()
+                        .map(|item| {
+                            (
+                                item.row,
+                                item.col,
+                                self.wb.styles.get(item.style_id).clone(),
+                            )
+                        })
+                        .collect();
+                    self.queue_or_broadcast_style(sheet, wire);
+                }
+            }
+        }
+        if !sync.cells.is_empty()
+            && let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref())
+        {
+            let blank = sheetcore::Cell::default();
+            for chunk in sync.cells.chunks(sheetcore::sync::LIVE_OP_BATCH) {
+                let ops = chunk
+                    .iter()
+                    .filter_map(|&(si, r, c)| {
+                        let sh = self.wb.sheets.get(si)?;
+                        // Derived dynamic-array spill outputs are never authored cell inputs:
+                        // if clearing a blocker cell caused a spill to immediately refill it
+                        // during recalc, broadcast empty so peers clear the blocker and spill identically.
+                        let authored = if sh.spilled.contains(&sheetcore::CellRef::new(r, c)) {
+                            None
+                        } else {
+                            sh.get(r, c)
+                        };
+                        Some(peer.local_set_shared(
+                            si,
+                            r,
+                            c,
+                            authored.as_deref().unwrap_or(&blank),
+                        ))
+                    })
+                    .collect();
+                net.broadcast_shared_ops(ops);
+            }
+        }
+        if !sync.meta.is_empty()
+            && let Some(net) = self.net.as_ref()
+        {
+            for (si, kind) in &sync.meta {
+                net.broadcast_sheet_meta(*si, kind.clone());
+            }
+        }
+    }
+
+    /// Idempotently apply a remote collaborative [`TxCollabPayload`] onto `self.wb`.
+    ///
+    /// - Marks the resulting commit [`TxDeliveryState::RemoteApplied`];
+    /// - Never records an entry on `self.undo` and never re-broadcasts;
+    /// - Skips dirtying and cache/generation bumps when replay is a duplicate no-op.
+    #[allow(dead_code)]
+    pub(crate) fn apply_remote_tx_payload(
+        &mut self,
+        payload: &TxCollabPayload,
+    ) -> Result<TxCommit, TxError> {
+        let commit = WorkbookTx::apply_remote_sync(&mut self.wb, payload)?;
+        debug_assert_eq!(commit.delivery, TxDeliveryState::RemoteApplied);
+        debug_assert!(!commit.should_record_undo());
+        debug_assert!(!commit.should_broadcast());
+        if !commit.is_noop() {
+            self.apply_tx_effects(&commit.label, &commit.effects);
+        }
+        Ok(commit)
+    }
+
     /// Commit a pre-applied `MetaEdit` as a unified `Entry::Tx(TxDelta::Meta)`,
     /// run `apply_tx_effects`, and broadcast any collaborative `SheetMetaKind` items.
     pub(crate) fn commit_meta_tx(
@@ -181,6 +290,9 @@ impl SheetApp {
         invalidate_render_caches: bool,
         sync_kinds: Vec<(usize, SheetMetaKind)>,
     ) -> u64 {
+        if edit.is_empty() && sync_kinds.is_empty() {
+            return 0;
+        }
         let label = label.into();
         let sheet = edit.sheet;
         let effects = TxEffects {
@@ -190,15 +302,63 @@ impl SheetApp {
             touched_sheets: vec![sheet],
             ..TxEffects::default()
         };
-        let commit = TxCommit::from_meta(label.clone(), focus, edit).with_effects(effects);
+        let delivery = self.local_tx_delivery_state();
+        let commit = TxCommit::from_meta(label.clone(), focus, edit)
+            .with_effects(effects)
+            .with_meta_sync(sync_kinds)
+            .with_delivery(delivery);
+        let collab_sync = commit.collab_sync.clone();
         let effects = commit.effects.clone();
         let entry_id = self.undo.push_tx(commit);
-        if let Some(net) = self.net.as_ref() {
-            for (si, kind) in sync_kinds {
-                net.broadcast_sheet_meta(si, kind);
-            }
-        }
+        self.broadcast_tx_collab_sync(&collab_sync, delivery);
         self.apply_tx_effects(&label, &effects);
+        entry_id
+    }
+
+    /// Commit a pre-applied rich-text cell batch as a unified `Entry::Tx(TxDelta::CellBatch)`
+    /// and run unified post-commit side effects.
+    pub(crate) fn commit_rich_cell_batch_tx(
+        &mut self,
+        label: &str,
+        focus: (usize, u32, u32),
+        deltas: Vec<CellDelta>,
+        rich: Vec<CellRichDelta>,
+    ) -> u64 {
+        if deltas.is_empty() && rich.is_empty() {
+            return 0;
+        }
+        let mut sheets: Vec<_> = deltas
+            .iter()
+            .map(|d| d.sheet)
+            .chain(rich.iter().map(|d| d.sheet))
+            .collect();
+        sheets.sort_unstable();
+        sheets.dedup();
+        let sheet_ids = sheets
+            .iter()
+            .map(|&si| (si, self.wb.sheet(si).identity))
+            .collect();
+        let effects = TxEffects {
+            invalidate_render_caches: true,
+            touched_sheets: sheets,
+            ..TxEffects::default()
+        };
+        let delivery = self.local_tx_delivery_state();
+        let commit = TxCommit::from_cell_batch(
+            label,
+            focus,
+            deltas.clone(),
+            sheet_ids,
+            rich,
+            Vec::new(),
+            self.wb.precision_as_displayed,
+        )
+        .with_effects(effects)
+        .with_delivery(delivery);
+        let effects = commit.effects.clone();
+        self.record_revision(label, &deltas);
+        let entry_id = self.undo.push_tx(commit);
+        self.apply_tx_effects(label, &effects);
         entry_id
     }
 
@@ -336,7 +496,8 @@ impl SheetApp {
     }
 
     /// Execute a cell/formula/style batch transaction through `WorkbookTx`,
-    /// push `Entry::Tx(TxDelta::CellBatch)` onto `self.undo`, and run `apply_tx_effects`.
+    /// push `Entry::Tx(TxDelta::CellBatch)` onto `self.undo`, run `apply_tx_effects`,
+    /// and optionally broadcast authoritative `TxCommit::collab_sync` payloads.
     #[allow(dead_code)]
     pub(crate) fn execute_cell_batch_tx(
         &mut self,
@@ -348,7 +509,7 @@ impl SheetApp {
     }
 
     /// Same as [`Self::execute_cell_batch_tx`], with explicit control over deferred
-    /// recalculation (used by batched AI write rounds) and collaborative cell broadcast.
+    /// recalculation (used by batched AI write rounds) and collaborative sync broadcast.
     pub(crate) fn execute_cell_batch_tx_opts(
         &mut self,
         intent: CellBatchIntent,
@@ -357,28 +518,99 @@ impl SheetApp {
         defer_recalc: bool,
         broadcast_touched: bool,
     ) -> Result<(u64, TxEffects), TxError> {
+        let outcome = self.execute_cell_batch_tx_detailed(
+            intent,
+            label,
+            focus,
+            defer_recalc,
+            broadcast_touched,
+        )?;
+        Ok((outcome.entry_id, outcome.effects))
+    }
+
+    /// Unified batch cell/formula/style transaction executor shared by ordinary batch edits
+    /// and AI writes (`ai_agent` + `ai_sandbox`).
+    ///
+    /// Enforces protection and collaboration lock preflight before any mutation, skips
+    /// undo/dirty/broadcast on true no-op batches, and broadcasts styles + cells directly
+    /// from `TxCommit::collab_sync` independently of `RecalcScope` and `defer_recalc`.
+    pub(crate) fn execute_cell_batch_tx_detailed(
+        &mut self,
+        intent: CellBatchIntent,
+        label: Option<String>,
+        focus: (usize, u32, u32),
+        defer_recalc: bool,
+        broadcast_touched: bool,
+    ) -> Result<TxBatchOutcome, TxError> {
+        let sheet_idx = intent.sheet;
+        let style_only =
+            !intent.writes.is_empty() && intent.writes.iter().all(|w| w.cell.is_none());
+        let mut preflight_keys = Vec::new();
+        if !intent.writes.is_empty() {
+            let mut seen = std::collections::HashSet::with_capacity(intent.writes.len());
+            for w in &intent.writes {
+                if seen.insert((w.row, w.col)) {
+                    preflight_keys.push((w.row, w.col));
+                }
+            }
+        }
         let tx_intent = TxIntent::CellBatch(intent);
         WorkbookTx::preflight(&self.wb, &tx_intent)?;
-        let commit = WorkbookTx::execute_with_label(&mut self.wb, tx_intent, label, focus)?;
-        let commit_label = commit.label.clone();
-        let mut effects = commit.effects.clone();
-        let entry_id = self.undo.push_tx(commit);
-        let broadcast_keys = if broadcast_touched {
-            match &effects.recalc {
-                RecalcScope::Cells(keys) => keys.clone(),
-                _ => Vec::new(),
+        if !preflight_keys.is_empty() {
+            let preflight_label = label.as_deref().unwrap_or("批量写入");
+            let op = style_only.then_some(sheetcore::protection::ProtOp::FormatCells);
+            if !self.write_preflight_on_op(sheet_idx, &preflight_keys, preflight_label, op) {
+                let collab_blocked = self.doc.collab.in_snapshot
+                    || self.net.as_ref().is_some_and(|n| {
+                        (!n.hosting && !self.doc.collab.joined_doc)
+                            || n.pending_structure()
+                            || n.host_lock_conflict_cells(sheet_idx, &preflight_keys)
+                                .is_some()
+                    })
+                    || preflight_keys
+                        .iter()
+                        .any(|&(r, c)| self.lock_holder_on(sheet_idx, r, c).is_some());
+                return Err(if collab_blocked {
+                    TxError::CollabRejected
+                } else {
+                    TxError::WriteBlocked
+                });
             }
-        } else {
-            Vec::new()
+        }
+        let delivery = self.local_tx_delivery_state();
+        let commit = WorkbookTx::execute_with_label(&mut self.wb, tx_intent, label, focus)?
+            .with_delivery(delivery);
+        if commit.is_noop() {
+            return Ok(TxBatchOutcome {
+                entry_id: 0,
+                delivery,
+                effects: commit.effects,
+                deferred_recalc_cells: Vec::new(),
+                collab_sync: TxCollabSync::default(),
+            });
+        }
+        let commit_label = commit.label.clone();
+        let collab_sync = commit.collab_sync.clone();
+        let mut effects = commit.effects.clone();
+        let deferred_recalc_cells = match &effects.recalc {
+            RecalcScope::Cells(keys) => keys.clone(),
+            _ => Vec::new(),
         };
-        if defer_recalc {
+        let entry_id = self.undo.push_tx(commit);
+        if defer_recalc && matches!(effects.recalc, RecalcScope::Cells(_)) {
             effects.recalc = RecalcScope::None;
         }
         self.apply_tx_effects(&commit_label, &effects);
-        if broadcast_touched && !broadcast_keys.is_empty() {
-            self.broadcast_cells(&broadcast_keys);
+        if broadcast_touched {
+            self.broadcast_tx_collab_sync(&collab_sync, delivery);
         }
-        Ok((entry_id, effects))
+        Ok(TxBatchOutcome {
+            entry_id,
+            delivery,
+            effects,
+            deferred_recalc_cells,
+            collab_sync,
+        })
     }
 
     fn apply_tx_effects_internal(
@@ -481,5 +713,764 @@ mod tests {
     #[test]
     fn phase5_tx_architecture_guardrail_no_bypassed_undo_or_defined_names() {
         arch_guard_tests::assert_no_bypassed_phase5_undo_or_defined_names();
+    }
+
+    #[test]
+    fn m3b_guardrail_no_manual_ai_cell_batch_broadcast_bypass() {
+        use arch_guard_tests::{Delim, TokenKind};
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let files = [
+            "crates/app/src/ai_agent.rs",
+            "crates/app/src/ai_sandbox/host_ops.rs",
+        ];
+        let mut violations = Vec::new();
+        for rel in files {
+            let src = std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            let parsed = arch_guard_tests::parse_production_source(&src);
+            let tokens = &parsed.tokens;
+            for i in 0..tokens.len().saturating_sub(2) {
+                if tokens[i].kind == TokenKind::Dot
+                    && matches!(
+                        tokens[i + 1].kind,
+                        TokenKind::Ident("broadcast_style" | "broadcast_cells")
+                    )
+                    && tokens[i + 2].kind == TokenKind::Open(Delim::Paren)
+                {
+                    let line = tokens[i + 1].line;
+                    violations.push(format!("{rel}:{line}: {}", parsed.snippet(line)));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "M3b guardrail violation: AI batch writes must broadcast solely via tx_exec/TxCommit::collab_sync:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn m3b_noop_cell_batch_leaves_undo_dirty_doc_gen_and_peer_untouched() {
+        use sheetcore::tx::{CellBatchIntent, CellWrite, RecalcScope};
+        use sheetcore::{Cell, Value};
+
+        let env = crate::test_env::TestEnv::new("m3b-noop-cell-batch");
+        let (mut host, _guest) = crate::data_reorder::sort_apps_with_baseline(&env, |_| {});
+        let bold_sid = host.wb.sheet(0).style_of(0, 0);
+        host.wb.dirty = false;
+        let undo0 = host.undo.depth();
+        let gen0 = host.doc_gen;
+
+        // 1. Empty batch
+        let empty = host
+            .execute_cell_batch_tx_detailed(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: Vec::new(),
+                },
+                Some("空批次".into()),
+                (0, 0, 0),
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(empty.entry_id, 0);
+        assert!(empty.collab_sync.is_empty());
+        assert_eq!(empty.effects.recalc, RecalcScope::None);
+        assert!(!host.wb.dirty);
+        assert_eq!(host.doc_gen, gen0);
+        assert_eq!(host.undo.depth(), undo0);
+
+        // 2. Same-value + same-style overwrite on normal non-spill cell (0, 0)
+        let same = host
+            .execute_cell_batch_tx_detailed(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: vec![CellWrite::cell_and_style(
+                        0,
+                        0,
+                        Cell {
+                            value: Value::Number(2.0),
+                            formula: None,
+                        },
+                        bold_sid,
+                    )],
+                },
+                Some("同值覆写".into()),
+                (0, 0, 0),
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(same.entry_id, 0);
+        assert!(same.collab_sync.is_empty());
+        assert_eq!(same.effects.recalc, RecalcScope::None);
+        assert!(!host.wb.dirty, "no-op CellBatch must not mark wb.dirty");
+        assert_eq!(host.doc_gen, gen0, "no-op CellBatch must not bump doc_gen");
+        assert_eq!(host.undo.depth(), undo0, "no-op CellBatch must not push undo");
+    }
+
+    #[test]
+    fn m3b_pure_style_and_deferred_recalc_broadcast_complete_in_live_room() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use sheetcore::style::CellStyle;
+        use sheetcore::tx::{CellBatchIntent, CellWrite, RecalcScope, TxDeliveryState};
+        use sheetcore::{Cell, Value};
+
+        let env = crate::test_env::TestEnv::new("m3b-pure-style-defer-recalc");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+        let mut highlight = CellStyle::default();
+        highlight.font = "Calibri".into();
+        highlight.size = 11.0;
+        highlight.italic = true;
+        highlight.fill = Some([255, 232, 200]);
+        highlight.format = "#,##0.00".into();
+        let highlight_id = host.wb.styles.intern(highlight.clone());
+
+        // Part A: Pure style edit (values unchanged, RecalcScope::None) STILL broadcasts styles!
+        let undo0 = host.undo.depth();
+        let style_out = host
+            .execute_cell_batch_tx_detailed(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: vec![
+                        CellWrite::style(1, 0, highlight_id),
+                        CellWrite::style(3, 2, highlight_id),
+                    ],
+                },
+                Some("纯样式批量修改".into()),
+                (0, 1, 0),
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(style_out.entry_id > 0);
+        assert_eq!(style_out.delivery, TxDeliveryState::HostConfirmed);
+        assert_eq!(style_out.effects.recalc, RecalcScope::None);
+        assert!(style_out.collab_sync.cells.is_empty());
+        assert_eq!(style_out.collab_sync.styles.len(), 2);
+        assert_eq!(host.undo.depth(), (undo0.0 + 1, 0));
+
+        until(&mut host, &mut guest, |_, g| {
+            let sh = g.wb.sheet(0);
+            g.wb.styles.get(sh.style_of(1, 0)) == &highlight
+                && g.wb.styles.get(sh.style_of(3, 2)) == &highlight
+        });
+
+        // Save/reload persistence check + Undo/Redo roundtrip for pure style edit
+        let saved = env.path("pure_style_live.xlsx");
+        sheetcore::xlsx::save_atomic(&saved, &host.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&saved).unwrap();
+        assert_eq!(reloaded.styles.get(reloaded.sheets[0].style_of(1, 0)), &highlight);
+        assert_eq!(reloaded.styles.get(reloaded.sheets[0].style_of(3, 2)), &highlight);
+
+        assert!(host.apply_undo(false), "{}", host.status);
+        assert!(!host.wb.styles.get(host.wb.sheet(0).style_of(1, 0)).italic);
+        assert!(host.wb.styles.get(host.wb.sheet(0).style_of(3, 2)).fill.is_none());
+        // Blank cell C4 (3, 2) pure-style undo also syncs reverted style to peer in live room!
+        until(&mut host, &mut guest, |_, g| {
+            let sh = g.wb.sheet(0);
+            !g.wb.styles.get(sh.style_of(1, 0)).italic
+                && g.wb.styles.get(sh.style_of(3, 2)).fill.is_none()
+        });
+        assert!(host.apply_undo(true), "{}", host.status);
+        assert_eq!(host.wb.styles.get(host.wb.sheet(0).style_of(1, 0)), &highlight);
+        until(&mut host, &mut guest, |_, g| {
+            let sh = g.wb.sheet(0);
+            g.wb.styles.get(sh.style_of(1, 0)) == &highlight
+                && g.wb.styles.get(sh.style_of(3, 2)) == &highlight
+        });
+
+        // Verify remote modification by peer (`op.site != my_site`) STILL blocks host undo!
+        host.execute_cell_batch_tx_opts(
+            CellBatchIntent {
+                sheet: 0,
+                writes: vec![CellWrite::cell(
+                    6,
+                    0,
+                    Cell { value: Value::Number(11.0), formula: None },
+                )],
+            },
+            Some("宿主写入A7".into()),
+            (0, 6, 0),
+            false,
+            true,
+        )
+        .unwrap();
+        until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(6, 0) == Value::Number(11.0)
+        });
+        guest
+            .execute_cell_batch_tx_opts(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: vec![CellWrite::cell(
+                        6,
+                        0,
+                        Cell { value: Value::Number(22.0), formula: None },
+                    )],
+                },
+                Some("协作者改写A7".into()),
+                (0, 6, 0),
+                false,
+                true,
+            )
+            .unwrap();
+        until(&mut host, &mut guest, |h, _| {
+            h.wb.sheet(0).value(6, 0) == Value::Number(22.0)
+                && h.doc
+                    .collab
+                    .peer
+                    .as_ref()
+                    .and_then(|p| p.cells.get(&(0, 6, 0)))
+                    .is_some_and(|op| op.site == 2)
+        });
+        assert!(
+            !host.apply_undo(false),
+            "host undo must skip cell modified by another peer"
+        );
+        assert_eq!(host.wb.sheet(0).value(6, 0), Value::Number(22.0));
+
+        // Part B: defer_recalc = true STILL broadcasts BOTH cells and styles immediately!
+        let mut blue = CellStyle::default();
+        blue.bold = true;
+        blue.fill = Some([210, 230, 255]);
+        blue.format = "0.00".into();
+        let blue_id = host.wb.styles.intern(blue.clone());
+
+        let deferred = host
+            .execute_cell_batch_tx_detailed(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: vec![
+                        CellWrite::cell_and_style(
+                            4,
+                            0,
+                            Cell {
+                                value: Value::Number(15.0),
+                                formula: None,
+                            },
+                            blue_id,
+                        ),
+                        CellWrite::cell_and_style(
+                            4,
+                            1,
+                            Cell {
+                                value: Value::Empty,
+                                formula: Some("=A5*3".into()),
+                            },
+                            blue_id,
+                        ),
+                    ],
+                },
+                Some("延迟重算批量写入".into()),
+                (0, 4, 0),
+                true,
+                true,
+            )
+            .unwrap();
+        assert!(deferred.entry_id > 0);
+        assert_eq!(deferred.effects.recalc, RecalcScope::None);
+        assert_eq!(deferred.deferred_recalc_cells, vec![(0, 4, 0), (0, 4, 1)]);
+        assert_eq!(deferred.collab_sync.cells, vec![(0, 4, 0), (0, 4, 1)]);
+        assert_eq!(deferred.collab_sync.styles.len(), 2);
+
+        // Guest receives BOTH cells (and computes B5=45) AND blue styles BEFORE host runs deferred recalc!
+        until(&mut host, &mut guest, |_, g| {
+            let sh = g.wb.sheet(0);
+            sh.value(4, 0) == Value::Number(15.0)
+                && sh.formula_of(4, 1) == Some("=A5*3")
+                && sh.value(4, 1) == Value::Number(45.0)
+                && g.wb.styles.get(sh.style_of(4, 0)) == &blue
+                && g.wb.styles.get(sh.style_of(4, 1)) == &blue
+        });
+
+        host.fast_recalc_cells(&deferred.deferred_recalc_cells);
+        assert_eq!(host.wb.sheet(0).value(4, 1), Value::Number(45.0));
+    }
+
+    #[test]
+    fn m3b_same_value_spill_tail_overwrite_syncs_to_peer_and_reverts_cleanly() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+        use sheetcore::{Cell, CellRef, Value};
+
+        let env = crate::test_env::TestEnv::new("m3b-spill-tail-live");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+        host.execute_cell_batch_tx_opts(
+            CellBatchIntent {
+                sheet: 0,
+                writes: vec![
+                    CellWrite::cell(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(3,1)".into()) }),
+                    CellWrite::cell(1, 0, Cell::default()),
+                ],
+            },
+            Some("动态数组".into()),
+            (0, 0, 0),
+            false,
+            true,
+        )
+        .unwrap();
+
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheet(0).value(1, 0) == Value::Number(2.0)
+                && h.wb.sheet(0).spilled.contains(&CellRef::new(1, 0))
+                && g.wb.sheet(0).value(1, 0) == Value::Number(2.0)
+                && g.wb.sheet(0).spilled.contains(&CellRef::new(1, 0))
+        });
+
+        // Overwrite spill tail A2 with exact same value `2.0` -> ownership change must sync & trigger #SPILL!
+        let out = host
+            .execute_cell_batch_tx_detailed(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: vec![CellWrite::cell(
+                        1,
+                        0,
+                        Cell {
+                            value: Value::Number(2.0),
+                            formula: None,
+                        },
+                    )],
+                },
+                Some("覆盖溢出尾格".into()),
+                (0, 1, 0),
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(out.entry_id > 0);
+        assert_eq!(out.collab_sync.cells, vec![(0, 1, 0)]);
+        assert_eq!(out.collab_sync.overwritten_spills, vec![(0, 1, 0)]);
+        assert!(matches!(host.wb.sheet(0).value(0, 0), Value::Error(_)));
+        assert!(!host.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+
+        until(&mut host, &mut guest, |_, g| {
+            matches!(g.wb.sheet(0).value(0, 0), Value::Error(_))
+                && g.wb.sheet(0).value(1, 0) == Value::Number(2.0)
+                && !g.wb.sheet(0).spilled.contains(&CellRef::new(1, 0))
+        });
+
+        // Undo on host restores dynamic-array spill ownership and full output.
+        assert!(host.apply_undo(false), "{}", host.status);
+        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(host.wb.sheet(0).value(2, 0), Value::Number(3.0));
+        assert!(host.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+    }
+
+    #[test]
+    fn m3b_collab_lock_conflict_rejects_without_confirmed_undo_for_ordinary_and_ai_batches() {
+        use crate::ai_agent::ToolCallSpec;
+        use crate::ai_sandbox::host_ops::WorkbookBridge;
+        use crate::ai_sandbox::{HostRequest, SandboxHost};
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use serde_json::json;
+        use sheetcore::tx::{CellBatchIntent, CellWrite, TxError};
+        use sheetcore::{Cell, Value};
+
+        let env = crate::test_env::TestEnv::new("m3b-lock-conflict-reject");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+        // Guest acquires edit lock on B2 (row=1, col=1).
+        guest.editor.edit_sel = Some((1, 1));
+        guest.doc.collab.pending_edit = Some("2".into());
+        guest.net.as_ref().unwrap().request_lock(0, 1, 1, "G");
+        until(&mut host, &mut guest, |h, g| {
+            h.lock_holder_on(0, 1, 1).is_some()
+                && h.net
+                    .as_ref()
+                    .unwrap()
+                    .host_lock_conflict_cells(0, &[(1, 1)])
+                    .is_some()
+                && g.doc.collab.my_lock == Some((0, 1, 1))
+        });
+
+        host.wb.dirty = false;
+        let undo0 = host.undo.depth();
+        let gen0 = host.doc_gen;
+
+        // 1. Ordinary execute_cell_batch_tx_opts rejected before mutating wb or pushing undo
+        let err = host
+            .execute_cell_batch_tx_opts(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: vec![CellWrite::cell(
+                        1,
+                        1,
+                        Cell {
+                            value: Value::Number(999.0),
+                            formula: None,
+                        },
+                    )],
+                },
+                Some("冲突写入".into()),
+                (0, 1, 1),
+                false,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err, TxError::CollabRejected);
+
+        // 2. AI set_cells rejected without mutating wb or pushing undo
+        let ai_set = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"edits": [{"cell": "B2", "value": 888}]}),
+        };
+        assert!(host.apply_ai_write_tool_for_test(&ai_set, true).is_err());
+
+        // 3. AI fill_formula_range overlapping locked B2 rejected cleanly
+        let ai_fill = ToolCallSpec {
+            name: "fill_formula_range".into(),
+            arguments: json!({"range": "A1:C3", "top_left_formula": "=1+1"}),
+        };
+        assert!(host.apply_ai_write_tool_for_test(&ai_fill, true).is_err());
+
+        // 4. AI Python sandbox StagedWorkbookPatch rejected cleanly on commit_to_app
+        let mut bridge = WorkbookBridge::from_app(&host, &[], None).unwrap();
+        let resp = bridge.handle_call(HostRequest {
+            name: "wb_set_cells".into(),
+            args: vec![json!([{"cell": "B2", "value": 777}])],
+            kwargs: Default::default(),
+        });
+        assert!(
+            matches!(resp, crate::ai_sandbox::HostResponse::Ok { .. }),
+            "{resp:?}"
+        );
+        assert!(bridge.into_patch().commit_to_app(&mut host).is_err());
+
+        // All 4 rejected attempts left workbook, dirty bit, doc_gen, and UndoStack 100% clean!
+        assert_eq!(host.undo.depth(), undo0);
+        assert!(!host.wb.dirty);
+        assert_eq!(host.doc_gen, gen0);
+        assert_eq!(host.wb.sheet(0).value(1, 1), Value::Empty);
+        assert_eq!(guest.wb.sheet(0).value(1, 1), Value::Empty);
+    }
+
+    #[test]
+    fn m3b_ordinary_batch_ai_set_cells_ai_sandbox_and_ctrl_enter_produce_equivalent_undo_and_broadcast()
+    {
+        use crate::ai_agent::ToolCallSpec;
+        use crate::ai_sandbox::host_ops::WorkbookBridge;
+        use crate::ai_sandbox::{HostRequest, SandboxHost};
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use serde_json::json;
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+        use sheetcore::{Cell, Value};
+
+        let env = crate::test_env::TestEnv::new("m3b-ordinary-vs-ai-equiv");
+
+        // Room 1: Ordinary execute_cell_batch_tx_detailed
+        let (mut h1, mut g1) = sort_apps_with_baseline(&env, |_| {});
+
+        let mut expected_c_style = h1.wb.styles.get(0).clone();
+        expected_c_style.bold = true;
+        expected_c_style.fill = Some([0xDD, 0xF5, 0xDD]);
+        expected_c_style.format = "0.00".into();
+
+        let mut expected_d_style = h1.wb.styles.get(0).clone();
+        expected_d_style.bold = true;
+        expected_d_style.fill = Some([0xDD, 0xF5, 0xDD]);
+
+        let undo1_0 = h1.undo.depth();
+        let c_sid = h1.wb.styles.intern(expected_c_style.clone());
+        let d_sid = h1.wb.styles.intern(expected_d_style.clone());
+        let out1 = h1
+            .execute_cell_batch_tx_detailed(
+                CellBatchIntent {
+                    sheet: 0,
+                    writes: vec![
+                        CellWrite::cell_and_style(
+                            0,
+                            2,
+                            Cell { value: Value::Number(10.0), formula: None },
+                            c_sid,
+                        ),
+                        CellWrite::cell_and_style(
+                            1,
+                            2,
+                            Cell { value: Value::Empty, formula: Some("=C1*5".into()) },
+                            c_sid,
+                        ),
+                        CellWrite::style(0, 3, d_sid),
+                    ],
+                },
+                Some("普通批量写入".into()),
+                (0, 0, 2),
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(out1.entry_id > 0);
+        assert_eq!(out1.collab_sync.cells, vec![(0, 0, 2), (0, 1, 2)]);
+        assert_eq!(out1.collab_sync.styles.len(), 3);
+
+        // Room 2: AI set_cells (defer_recalc = true + batched fast_recalc_cells)
+        let (mut h2, mut g2) = sort_apps_with_baseline(&env, |_| {});
+        let undo2_0 = h2.undo.depth();
+        let ai_tc = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({
+                "edits": [
+                    {"cell": "C1", "value": 10, "bold": true, "fill_hex": "#DDF5DD", "format": "0.00"},
+                    {"cell": "C2", "formula": "=C1*5", "bold": true, "fill_hex": "#DDF5DD", "format": "0.00"},
+                    {"cell": "D1", "bold": true, "fill_hex": "#DDF5DD"}
+                ]
+            }),
+        };
+        let touched2 = h2.apply_ai_write_tool_for_test(&ai_tc, true).unwrap();
+        assert_eq!(touched2, vec![(0, 0, 2), (0, 1, 2)], "pure-style D1 excluded from recalc seeds");
+        h2.fast_recalc_cells(&touched2);
+
+        // Room 3: AI Python sandbox StagedWorkbookPatch::commit_to_app
+        let (mut h3, mut g3) = sort_apps_with_baseline(&env, |_| {});
+        let undo3_0 = h3.undo.depth();
+        let mut bridge = WorkbookBridge::from_app(&h3, &[], None).unwrap();
+        let resp = bridge.handle_call(HostRequest {
+            name: "wb_set_cells".into(),
+            args: vec![json!([
+                {"cell": "C1", "value": 10, "bold": true, "fill_hex": "#DDF5DD", "format": "0.00"},
+                {"cell": "C2", "formula": "=C1*5", "bold": true, "fill_hex": "#DDF5DD", "format": "0.00"},
+                {"cell": "D1", "bold": true, "fill_hex": "#DDF5DD"}
+            ])],
+            kwargs: Default::default(),
+        });
+        assert!(
+            matches!(resp, crate::ai_sandbox::HostResponse::Ok { .. }),
+            "{resp:?}"
+        );
+        let receipt = bridge.into_patch().commit_to_app(&mut h3).unwrap();
+        assert_eq!(receipt.undo_ids.len(), 1);
+
+        // Verify ALL 3 rooms produce identical Host state, Guest live broadcast, and Undo/Redo behavior!
+        for (name, h, g, undo0) in [
+            ("ordinary", &mut h1, &mut g1, undo1_0),
+            ("ai_set_cells", &mut h2, &mut g2, undo2_0),
+            ("ai_sandbox", &mut h3, &mut g3, undo3_0),
+        ] {
+            assert_eq!(h.wb.sheet(0).value(0, 2), Value::Number(10.0), "{name} host C1");
+            assert_eq!(h.wb.sheet(0).value(1, 2), Value::Number(50.0), "{name} host C2");
+            assert_eq!(h.wb.sheet(0).value(0, 3), Value::Empty, "{name} host D1 value");
+            assert_eq!(h.wb.styles.get(h.wb.sheet(0).style_of(0, 2)), &expected_c_style, "{name} host C1 style");
+            assert_eq!(h.wb.styles.get(h.wb.sheet(0).style_of(1, 2)), &expected_c_style, "{name} host C2 style");
+            assert_eq!(h.wb.styles.get(h.wb.sheet(0).style_of(0, 3)), &expected_d_style, "{name} host D1 style");
+            assert_eq!(h.undo.depth(), (undo0.0 + 1, 0), "{name} single undo entry");
+
+            until(h, g, |_, guest| {
+                let sh = guest.wb.sheet(0);
+                sh.value(0, 2) == Value::Number(10.0)
+                    && sh.value(1, 2) == Value::Number(50.0)
+                    && sh.value(0, 3) == Value::Empty
+                    && guest.wb.styles.get(sh.style_of(0, 2)) == &expected_c_style
+                    && guest.wb.styles.get(sh.style_of(1, 2)) == &expected_c_style
+                    && guest.wb.styles.get(sh.style_of(0, 3)) == &expected_d_style
+            });
+
+            // Undo & Redo roundtrip equivalence
+            assert!(h.apply_undo(false), "{name} undo failed: {}", h.status);
+            assert_eq!(h.wb.sheet(0).value(0, 2), Value::Empty, "{name} undo C1");
+            assert_eq!(h.wb.sheet(0).value(1, 2), Value::Empty, "{name} undo C2");
+            assert!(!h.wb.styles.get(h.wb.sheet(0).style_of(0, 3)).bold, "{name} undo D1 style");
+
+            assert!(h.apply_undo(true), "{name} redo failed: {}", h.status);
+            assert_eq!(h.wb.sheet(0).value(1, 2), Value::Number(50.0), "{name} redo C2");
+            assert_eq!(h.wb.styles.get(h.wb.sheet(0).style_of(0, 3)), &expected_d_style, "{name} redo D1 style");
+        }
+
+        // Also verify Ctrl+Enter (commit_edit_fill_selection) flows through unified tx_exec & broadcasts live!
+        h1.sel = (0, 4);
+        h1.sel_end = (1, 4);
+        h1.editing = Some(crate::EditState::new("=A1*10".into()));
+        let undo_before_ctrl_enter = h1.undo.depth();
+        assert!(h1.commit_edit_fill_selection(), "{}", h1.status);
+        assert_eq!(h1.undo.depth(), (undo_before_ctrl_enter.0 + 1, 0));
+        assert_eq!(h1.wb.sheet(0).value(0, 4), Value::Number(20.0));
+        assert_eq!(h1.wb.sheet(0).value(1, 4), Value::Number(10.0));
+        until(&mut h1, &mut g1, |_, guest| {
+            guest.wb.sheet(0).value(0, 4) == Value::Number(20.0)
+                && guest.wb.sheet(0).value(1, 4) == Value::Number(10.0)
+        });
+    }
+
+    #[test]
+    fn m3b_remote_payload_replay_is_idempotent_and_never_pushes_undo() {
+        use sheetcore::style::CellStyle;
+        use sheetcore::tx::{CellWrite, TxDeliveryState, TxIntent, WorkbookTx};
+        use sheetcore::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("m3b-remote-replay-app");
+        let ctx = eframe::egui::Context::default();
+        let mut src = crate::SheetApp::new_with_context(&ctx, None);
+        let mut dst = crate::SheetApp::new_with_context(&ctx, None);
+
+        let mut st = CellStyle::default();
+        st.bold = true;
+        st.fill = Some([240, 248, 255]);
+        let sid = src.wb.styles.intern(st.clone());
+
+        let commit = WorkbookTx::execute_with_label(
+            &mut src.wb,
+            TxIntent::from_cell_batch(
+                0,
+                vec![
+                    CellWrite::cell_and_style(
+                        0,
+                        0,
+                        Cell { value: Value::Number(12.0), formula: None },
+                        sid,
+                    ),
+                    CellWrite::cell(
+                        0,
+                        1,
+                        Cell { value: Value::Empty, formula: Some("=A1*4".into()) },
+                    ),
+                    CellWrite::style(2, 2, sid),
+                ],
+            ),
+            Some("源端编辑".into()),
+            (0, 0, 0),
+        )
+        .unwrap();
+        let payload = commit.build_collab_payload(&src.wb);
+
+        // First replay updates dst, calculates formula, and NEVER records local undo.
+        dst.wb.dirty = false;
+        let r1 = dst.apply_remote_tx_payload(&payload).unwrap();
+        assert_eq!(r1.delivery, TxDeliveryState::RemoteApplied);
+        assert!(!r1.is_noop());
+        assert_eq!(dst.undo.depth(), (0, 0));
+        assert_eq!(dst.wb.sheet(0).value(0, 0), Value::Number(12.0));
+        assert_eq!(dst.wb.sheet(0).value(0, 1), Value::Number(48.0));
+        assert_eq!(dst.wb.styles.get(dst.wb.sheet(0).style_of(2, 2)), &st);
+
+        // Second replay of the exact same payload is a strict no-op (dirty & doc_gen untouched).
+        dst.wb.dirty = false;
+        let gen_after_1 = dst.doc_gen;
+        let r2 = dst.apply_remote_tx_payload(&payload).unwrap();
+        assert_eq!(r2.delivery, TxDeliveryState::RemoteApplied);
+        assert!(r2.is_noop());
+        assert!(!dst.wb.dirty);
+        assert_eq!(dst.doc_gen, gen_after_1);
+        assert_eq!(dst.undo.depth(), (0, 0));
+    }
+
+    #[test]
+    fn m3b_remote_payload_replay_clearing_spill_blocker_is_strictly_idempotent() {
+        use sheetcore::tx::{CellWrite, TxDeliveryState, TxIntent, WorkbookTx};
+        use sheetcore::{Cell, CellRef, Value};
+
+        let _env = crate::test_env::TestEnv::new("m3b-remote-spill-blocker-idempotent");
+        let ctx = eframe::egui::Context::default();
+        let mut src = crate::SheetApp::new_with_context(&ctx, None);
+        let mut dst = crate::SheetApp::new_with_context(&ctx, None);
+
+        // Both replicas start with =SEQUENCE(3,1) in A1 blocked by literal 99 in A2 -> #SPILL!.
+        for app in [&mut src, &mut dst] {
+            app.wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(3,1)".into()),
+                },
+            );
+            app.wb.sheet_mut(0).set(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(99.0),
+                    formula: None,
+                },
+            );
+            app.recalc_all_and_deps_adaptive();
+            assert!(matches!(app.wb.sheet(0).value(0, 0), Value::Error(_)));
+            assert!(!app.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+            app.wb.dirty = false;
+        }
+
+        // Source clears blocker A2 and recalculates -> A2 is now spilled with derived value 2.0,
+        // so build_collab_payload encodes (0, 1, 0, Cell::default()).
+        let commit = WorkbookTx::execute_with_label(
+            &mut src.wb,
+            TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, Cell::default())]),
+            Some("清除溢出阻塞格".into()),
+            (0, 1, 0),
+        )
+        .unwrap();
+        src.apply_tx_effects(&commit.label, &commit.effects);
+        assert_eq!(src.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(src.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(src.wb.sheet(0).value(2, 0), Value::Number(3.0));
+        assert!(src.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+
+        let payload = commit.build_collab_payload(&src.wb);
+        assert_eq!(payload.cells.len(), 1);
+        assert!(payload.cells[0].3.is_blank());
+
+        // First replay clears blocker on dst and resolves #SPILL! into full spilled array.
+        dst.wb.dirty = false;
+        let r1 = dst.apply_remote_tx_payload(&payload).unwrap();
+        assert_eq!(r1.delivery, TxDeliveryState::RemoteApplied);
+        assert!(!r1.is_noop());
+        assert_eq!(dst.undo.depth(), (0, 0));
+        assert_eq!(dst.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(dst.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(dst.wb.sheet(0).value(2, 0), Value::Number(3.0));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(2, 0)));
+
+        // Duplicate replay of the exact same blank-blocker payload must be a strict no-op:
+        // must NOT strip A2 from `spilled`, dirty wb, or bump doc_gen.
+        dst.wb.dirty = false;
+        let gen_after_1 = dst.doc_gen;
+        let r2 = dst.apply_remote_tx_payload(&payload).unwrap();
+        assert_eq!(r2.delivery, TxDeliveryState::RemoteApplied);
+        assert!(r2.is_noop(), "duplicate replay of blank cell over spilled cell must be no-op");
+        assert!(!dst.wb.dirty, "duplicate replay must not dirty workbook");
+        assert_eq!(dst.doc_gen, gen_after_1, "duplicate replay must not bump doc_gen");
+        assert_eq!(dst.undo.depth(), (0, 0));
+        assert_eq!(dst.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(dst.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(dst.wb.sheet(0).value(2, 0), Value::Number(3.0));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(2, 0)));
+
+        // Contrast: replaying a remote NON-BLANK literal `2.0` onto spilled A2 still takes
+        // ownership and triggers #SPILL!, and its duplicate replay is also strictly idempotent.
+        let overwrite_commit = WorkbookTx::execute_with_label(
+            &mut src.wb,
+            TxIntent::from_cell_batch(
+                0,
+                vec![CellWrite::cell(
+                    1,
+                    0,
+                    Cell { value: Value::Number(2.0), formula: None },
+                )],
+            ),
+            Some("覆盖溢出尾格".into()),
+            (0, 1, 0),
+        )
+        .unwrap();
+        let overwrite_payload = overwrite_commit.build_collab_payload(&src.wb);
+        dst.wb.dirty = false;
+        let o1 = dst.apply_remote_tx_payload(&overwrite_payload).unwrap();
+        assert!(!o1.is_noop());
+        assert!(matches!(dst.wb.sheet(0).value(0, 0), Value::Error(_)));
+        assert_eq!(dst.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert!(!dst.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+
+        dst.wb.dirty = false;
+        let gen_after_o1 = dst.doc_gen;
+        let o2 = dst.apply_remote_tx_payload(&overwrite_payload).unwrap();
+        assert!(o2.is_noop());
+        assert!(!dst.wb.dirty);
+        assert_eq!(dst.doc_gen, gen_after_o1);
     }
 }

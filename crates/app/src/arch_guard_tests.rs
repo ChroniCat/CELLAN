@@ -1715,7 +1715,6 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/fill_ops.rs", 9),
     ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/headless_probes.rs", 2),
-    ("crates/app/src/rich_edit.rs", 1),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 2),

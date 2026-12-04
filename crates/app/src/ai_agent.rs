@@ -1088,6 +1088,16 @@ impl SheetApp {
         res
     }
 
+    #[cfg(test)]
+    pub(crate) fn apply_ai_write_tool_for_test(
+        &mut self,
+        tc: &ToolCallSpec,
+        defer_recalc: bool,
+    ) -> Result<Vec<(usize, u32, u32)>, (String, JsonValue)> {
+        self.apply_ai_write_tool(tc, defer_recalc)
+            .map(|(_, touched)| touched)
+    }
+
     fn tool_set_cells(
         &mut self,
         args: &JsonValue,
@@ -1119,14 +1129,15 @@ impl SheetApp {
         if keys.is_empty() {
             return Err(("写入失败".into(), json!({"ok": false, "error": "没有有效的单元格坐标"})));
         }
-        if !self.write_preflight_on(si, &keys, "AI 写入单元格") {
+        let style_only = parsed.iter().all(|e| e.cell.is_none());
+        let preflight_op = style_only.then_some(sheetcore::protection::ProtOp::FormatCells);
+        if !self.write_preflight_on_op(si, &keys, "AI 写入单元格", preflight_op) {
             return Err(("写入被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
         }
 
         let mut writes = Vec::with_capacity(parsed.len());
         let mut pending_styles: std::collections::HashMap<(u32, u32), u16> =
             std::collections::HashMap::new();
-        let mut wire_styles = Vec::new();
         for edit in &parsed {
             let style = if edit.has_style() {
                 let sid = *pending_styles
@@ -1134,9 +1145,8 @@ impl SheetApp {
                     .or_insert_with(|| self.wb.sheet(si).style_of(edit.row, edit.col));
                 let mut st = self.wb.styles.get(sid).clone();
                 edit.apply_style(&mut st);
-                let nsid = self.wb.styles.intern(st.clone());
+                let nsid = self.wb.styles.intern(st);
                 pending_styles.insert((edit.row, edit.col), nsid);
-                wire_styles.push((edit.row, edit.col, st));
                 Some(nsid)
             } else {
                 None
@@ -1151,22 +1161,22 @@ impl SheetApp {
             }
         }
         let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
-        if let Err(err) = self.execute_cell_batch_tx_opts(
+        let outcome = match self.execute_cell_batch_tx_detailed(
             intent,
             Some("AI 写入".into()),
             (si, keys[0].0, keys[0].1),
             defer_recalc,
-            false,
+            true,
         ) {
-            return Err(("写入失败".into(), json!({"ok": false, "error": err.message()})));
-        }
-        if !wire_styles.is_empty()
-            && let Some(net) = self.net.as_ref()
-        {
-            net.broadcast_style(si, wire_styles);
-        }
-        let touched: Vec<_> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
-        self.broadcast_cells(&touched);
+            Ok(outcome) => outcome,
+            Err(sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked) => {
+                return Err(("写入被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
+            }
+            Err(err) => {
+                return Err(("写入失败".into(), json!({"ok": false, "error": err.message()})));
+            }
+        };
+        let touched = outcome.deferred_recalc_cells;
 
         Ok((
             WrittenCells {
@@ -1215,14 +1225,8 @@ impl SheetApp {
 
         let sh_name = self.wb.sheet(si).name.clone();
         let mut fill_formulas = refs::FillFormulas::default();
-        let need_net_styles = fmt.is_some() && self.net.is_some();
-        let mut style_cache: std::collections::HashMap<u16, (u16, sheetcore::style::CellStyle)> =
+        let mut style_cache: std::collections::HashMap<u16, u16> =
             std::collections::HashMap::new();
-        let mut wire_styles = if need_net_styles {
-            Vec::with_capacity(keys.len())
-        } else {
-            Vec::new()
-        };
         let mut writes = Vec::with_capacity(keys.len());
         for r in r1..=r2 {
             for c in c1..=c2 {
@@ -1235,18 +1239,11 @@ impl SheetApp {
                 };
                 let style = if let Some(ref fstr) = fmt {
                     let sid = self.wb.sheet(si).style_of(r, c);
-                    let (nsid, cached_st) = style_cache
-                        .entry(sid)
-                        .or_insert_with(|| {
-                            let mut st = self.wb.styles.get(sid).clone();
-                            st.format = fstr.clone();
-                            let id = self.wb.styles.intern(st.clone());
-                            (id, st)
-                        })
-                        .clone();
-                    if need_net_styles {
-                        wire_styles.push((r, c, cached_st));
-                    }
+                    let nsid = *style_cache.entry(sid).or_insert_with(|| {
+                        let mut st = self.wb.styles.get(sid).clone();
+                        st.format = fstr.clone();
+                        self.wb.styles.intern(st)
+                    });
                     Some(nsid)
                 } else {
                     None
@@ -1263,24 +1260,22 @@ impl SheetApp {
             }
         }
         let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
-        if let Err(err) = self.execute_cell_batch_tx_opts(
+        let outcome = match self.execute_cell_batch_tx_detailed(
             intent,
             Some("AI 填充公式".into()),
             (si, r1, c1),
             defer_recalc,
-            false,
+            true,
         ) {
-            return Err(("填充公式失败".into(), json!({"ok": false, "error": err.message()})));
-        }
-        if !wire_styles.is_empty()
-            && let Some(net) = self.net.as_ref()
-        {
-            for chunk in wire_styles.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
-                net.broadcast_style(si, chunk.to_vec());
+            Ok(outcome) => outcome,
+            Err(sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked) => {
+                return Err(("填充被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
             }
-        }
-        let touched: Vec<_> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
-        self.broadcast_cells(&touched);
+            Err(err) => {
+                return Err(("填充公式失败".into(), json!({"ok": false, "error": err.message()})));
+            }
+        };
+        let touched = outcome.deferred_recalc_cells;
 
         let span = range_label((r1, c1), (r2, c2));
         Ok((

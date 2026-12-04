@@ -3496,3 +3496,410 @@ fn invariant_5_coord_participant_lifecycle_matrix_completeness() {
         );
     }
 }
+
+// ============================================================================
+// M3b: TxCommit Artifact Separation, Pure Style, Same-Value Spill Overwrite,
+// Delivery States, Rejection Rollback, and Idempotent Remote Replay Invariants
+// ============================================================================
+
+#[test]
+fn m3b_pure_style_edit_separates_recalc_from_collab_sync_undo_save_and_replay() {
+    use sheetcore::tx::{RecalcScope, TxDeliveryState};
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Report".into();
+    wb.sheets[0].set(0, 0, num(120.0));
+    wb.sheets[0].set(0, 1, fml("=A1*2"));
+    sheetcore::formula::recalc_all(&mut wb);
+    wb.dirty = false;
+
+    let mut highlight = CellStyle::default();
+    highlight.font = "Calibri".into();
+    highlight.size = 11.0;
+    highlight.bold = true;
+    highlight.fill = Some([255, 240, 200]);
+    highlight.format = "#,##0.00".into();
+    let highlight_id = wb.styles.intern(highlight.clone());
+
+    let s0 = BusinessState::capture(&wb);
+    let mut replica = wb.clone();
+    let trace = Trace::new("M3b:PureStyle", 0x3b01);
+
+    // Pure style-only edit on populated A1 and blank C3 (values/formulas untouched).
+    let commit = WorkbookTx::execute_with_label(
+        &mut wb,
+        TxIntent::from_cell_batch(
+            0,
+            vec![
+                CellWrite::style(0, 0, highlight_id),
+                CellWrite::style(2, 2, highlight_id),
+            ],
+        ),
+        Some("纯样式修改".into()),
+        (0, 0, 0),
+    )
+    .expect("pure style batch must succeed");
+
+    assert!(!commit.is_noop());
+    assert!(wb.dirty);
+    assert_eq!(commit.delivery, TxDeliveryState::LocalCommitted);
+    assert!(
+        commit.changes.data.is_empty(),
+        "pure style edit must not emit data changes"
+    );
+    assert_eq!(
+        commit.changes.style_coords(),
+        vec![(0, 0, 0), (0, 2, 2)],
+        "pure style edit must capture exact changed style coords"
+    );
+    assert_eq!(
+        commit.effects.recalc,
+        RecalcScope::None,
+        "pure style edit without precision_as_displayed must not request cell recalc"
+    );
+    assert!(
+        commit.collab_sync.cells.is_empty(),
+        "pure style edit must not emit redundant cell value ops"
+    );
+    assert_eq!(
+        commit
+            .collab_sync
+            .styles
+            .iter()
+            .map(|s| (s.sheet, s.row, s.col, s.style_id))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 0, highlight_id), (0, 2, 2, highlight_id)],
+        "collab_sync.styles must carry pure style changes even when RecalcScope::None"
+    );
+
+    let payload = commit.build_collab_payload(&wb);
+    assert!(payload.cells.is_empty());
+    assert_eq!(payload.styles.len(), 2);
+
+    let s1 = BusinessState::capture(&wb);
+    let mut undo = UndoStack::new();
+    assert!(undo.push_tx(commit) > 0);
+
+    // Remote replay produces exact BusinessState equivalence, never pushes undo, never re-broadcasts.
+    let mut remote_undo = UndoStack::new();
+    replica.dirty = false;
+    let remote1 = WorkbookTx::apply_remote_sync(&mut replica, &payload).unwrap();
+    assert_eq!(remote1.delivery, TxDeliveryState::RemoteApplied);
+    assert!(!remote1.is_noop());
+    assert!(!remote1.should_record_undo());
+    assert!(!remote1.should_broadcast());
+    assert_eq!(remote_undo.push_tx(remote1), 0);
+    assert_eq!(remote_undo.depth(), (0, 0));
+    assert_business_state_eq(&s1, &BusinessState::capture(&replica), &trace, 1, "remote apply S1");
+
+    // Duplicate replay of the exact same payload is strictly idempotent.
+    replica.dirty = false;
+    let remote2 = WorkbookTx::apply_remote_sync(&mut replica, &payload).unwrap();
+    assert_eq!(remote2.delivery, TxDeliveryState::RemoteApplied);
+    assert!(remote2.is_noop(), "second remote replay must be a strict no-op");
+    assert!(!replica.dirty, "duplicate remote replay must not dirty workbook");
+    assert_business_state_eq(&s1, &BusinessState::capture(&replica), &trace, 2, "remote idempotent replay");
+
+    // Save & reload preserves pure style edits.
+    let dir = tempfile::tempdir().unwrap();
+    let path_s1 = dir.path().join("pure_style_s1.xlsx");
+    sheetcore::xlsx::save_atomic(&path_s1, &wb).unwrap();
+    let loaded_s1 = sheetcore::xlsx::load(&path_s1).unwrap();
+    assert_eq!(
+        loaded_s1.styles.get(loaded_s1.sheets[0].style_of(0, 0)),
+        &highlight
+    );
+    assert_eq!(
+        loaded_s1.styles.get(loaded_s1.sheets[0].style_of(2, 2)),
+        &highlight
+    );
+    assert_eq!(loaded_s1.sheets[0].value(0, 0), Value::Number(120.0));
+
+    // Undo restores S0 and persists cleanly across save/reload; Redo restores S1.
+    let undone = undo.undo_workbook(&mut wb, allow_all).unwrap();
+    assert_eq!(undone.skipped, 0);
+    assert_business_state_eq(&s0, &BusinessState::capture(&wb), &trace, 3, "undo pure style S2 == S0");
+    let path_s2 = dir.path().join("pure_style_s2.xlsx");
+    sheetcore::xlsx::save_atomic(&path_s2, &wb).unwrap();
+    let loaded_s2 = sheetcore::xlsx::load(&path_s2).unwrap();
+    assert!(!loaded_s2.styles.get(loaded_s2.sheets[0].style_of(0, 0)).bold);
+    assert!(loaded_s2.styles.get(loaded_s2.sheets[0].style_of(2, 2)).fill.is_none());
+
+    let redone = undo.redo_workbook(&mut wb, allow_all).unwrap();
+    assert_eq!(redone.skipped, 0);
+    assert_business_state_eq(&s1, &BusinessState::capture(&wb), &trace, 4, "redo pure style S3 == S1");
+}
+
+#[test]
+fn m3b_same_value_overwrite_normal_noop_vs_dynamic_array_spill_tail() {
+    use sheetcore::tx::{RecalcScope, TxDeliveryState};
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Spill".into();
+    let mut fmt_style = CellStyle::default();
+    fmt_style.bold = true;
+    let sid = wb.styles.intern(fmt_style);
+
+    wb.sheets[0].set(0, 0, fml("=SEQUENCE(3,1)"));
+    wb.sheets[0].set(0, 1, fml("=SUM(A1#)"));
+    wb.sheets[0].set(0, 3, num(100.0));
+    wb.sheets[0].set_style(0, 3, sid);
+    sheetcore::formula::recalc_all(&mut wb);
+
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.0));
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(2.0));
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(6.0));
+    assert!(wb.sheets[0].spilled.contains(&CellRef::new(1, 0)));
+    assert!(wb.sheets[0].spilled.contains(&CellRef::new(2, 0)));
+
+    let mut undo = UndoStack::new();
+    let trace = Trace::new("M3b:SameValueSpill", 0x3b02);
+
+    // 1. Same-value overwrite on a normal (non-spill) cell with unchanged style is a true no-op.
+    wb.dirty = false;
+    let noop_commit = WorkbookTx::execute(
+        &mut wb,
+        TxIntent::from_cell_batch(0, vec![CellWrite::cell_and_style(0, 3, num(100.0), sid)]),
+        (0, 0, 3),
+    )
+    .unwrap();
+    assert!(noop_commit.is_noop());
+    assert!(noop_commit.changes.is_empty());
+    assert!(noop_commit.collab_sync.is_empty());
+    assert_eq!(noop_commit.effects.recalc, RecalcScope::None);
+    assert!(!wb.dirty, "normal same-value overwrite must not dirty workbook");
+    assert_eq!(undo.push_tx(noop_commit), 0);
+    assert_eq!(undo.depth(), (0, 0));
+
+    // 2. Same-value overwrite on a dynamic-array spill tail cell (A2 currently spills 2.0)
+    //    MUST change ownership, dirty workbook, trigger recalc (#SPILL!), and sync to peers!
+    let s0 = BusinessState::capture(&wb);
+    let mut replica = wb.clone();
+    wb.dirty = false;
+    let spill_commit = WorkbookTx::execute_with_label(
+        &mut wb,
+        TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, num(2.0))]),
+        Some("覆盖溢出尾格".into()),
+        (0, 1, 0),
+    )
+    .unwrap();
+    assert!(!spill_commit.is_noop());
+    assert!(wb.dirty);
+    assert_eq!(spill_commit.changes.data.len(), 1);
+    assert!(spill_commit.changes.data[0].overwrote_spill);
+    assert_eq!(spill_commit.changes.meta.overwritten_spills, vec![(0, 1, 0)]);
+    assert_eq!(spill_commit.effects.recalc, RecalcScope::Cells(vec![(0, 1, 0)]));
+    assert_eq!(spill_commit.collab_sync.cells, vec![(0, 1, 0)]);
+    assert_eq!(spill_commit.collab_sync.overwritten_spills, vec![(0, 1, 0)]);
+    assert!(!wb.sheets[0].spilled.contains(&CellRef::new(1, 0)));
+
+    let payload = spill_commit.build_collab_payload(&wb);
+    assert!(undo.push_tx(spill_commit) > 0);
+    sheetcore::formula::recalc_all(&mut wb);
+    assert!(matches!(wb.sheets[0].value(0, 0), Value::Error(_)));
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(2.0));
+    assert!(!wb.sheets[0].spilled.contains(&CellRef::new(1, 0)));
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Empty);
+    let s1 = BusinessState::capture(&wb);
+
+    // Save & reload preserves overwritten spill tail ownership.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spill_overwrite.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let mut reloaded = sheetcore::xlsx::load(&path).unwrap();
+    sheetcore::formula::recalc_all(&mut reloaded);
+    assert!(matches!(reloaded.sheets[0].value(0, 0), Value::Error(_)));
+    assert_eq!(reloaded.sheets[0].value(1, 0), Value::Number(2.0));
+    assert!(!reloaded.sheets[0].spilled.contains(&CellRef::new(1, 0)));
+
+    // Remote replay produces exact #SPILL! state equivalence, and 2nd replay is idempotent.
+    let remote1 = WorkbookTx::apply_remote_sync(&mut replica, &payload).unwrap();
+    assert_eq!(remote1.delivery, TxDeliveryState::RemoteApplied);
+    assert_eq!(remote1.changes.meta.overwritten_spills, vec![(0, 1, 0)]);
+    sheetcore::formula::recalc_all(&mut replica);
+    assert_business_state_eq(&s1, &BusinessState::capture(&replica), &trace, 1, "remote spill overwrite");
+
+    replica.dirty = false;
+    let remote2 = WorkbookTx::apply_remote_sync(&mut replica, &payload).unwrap();
+    assert!(remote2.is_noop(), "duplicate spill-overwrite replay must be idempotent no-op");
+    assert!(!replica.dirty);
+
+    // Undo restores spill ownership and full dynamic-array output; Redo re-blocks with #SPILL!.
+    let undone = undo.undo_workbook(&mut wb, allow_all).unwrap();
+    assert_eq!(undone.skipped, 0);
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.0));
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(2.0));
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(6.0));
+    assert!(wb.sheets[0].spilled.contains(&CellRef::new(1, 0)));
+    assert_business_state_eq(&s0, &BusinessState::capture(&wb), &trace, 2, "undo spill overwrite");
+
+    let redone = undo.redo_workbook(&mut wb, allow_all).unwrap();
+    assert_eq!(redone.skipped, 0);
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_business_state_eq(&s1, &BusinessState::capture(&wb), &trace, 3, "redo spill overwrite");
+}
+
+#[test]
+fn m3b_delivery_state_lifecycle_rejection_rollback_and_idempotent_meta_replay() {
+    use sheetcore::sync::SheetMetaKind;
+    use sheetcore::tx::{TxCommit, TxDeliveryState};
+    use sheetcore::undo::MetaEdit;
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "Data".into();
+    wb.sheets[0].set(0, 0, fml("=SEQUENCE(2,1)"));
+    let (rich_txt, runs) = make_rich_runs("Total ", "Amount", [180, 0, 0]);
+    wb.sheets[0].set(2, 0, txt(&rich_txt));
+    wb.sheets[0].rich.insert((2, 0), runs.clone());
+    sheetcore::formula::recalc_all(&mut wb);
+
+    let mut styled = CellStyle::default();
+    styled.fill = Some([220, 235, 255]);
+    let sid = wb.styles.intern(styled);
+
+    let s0 = BusinessState::capture(&wb);
+    let mut confirmed_undo = UndoStack::new();
+    let trace = Trace::new("M3b:DeliveryLifecycle", 0x3b03);
+
+    // 1. Optimistic LocalCommitted transaction rejected before host confirmation:
+    //    rollback_unconfirmed reverts wb cleanly without ever polluting confirmed_undo!
+    let unconfirmed = WorkbookTx::execute_with_label(
+        &mut wb,
+        TxIntent::from_cell_batch(
+            0,
+            vec![
+                CellWrite::cell(1, 0, num(2.0)),          // spill tail overwrite
+                CellWrite::cell_and_style(2, 0, num(99.0), sid), // replaces rich text + style
+                CellWrite::style(4, 1, sid),              // pure style
+            ],
+        ),
+        Some("待确认协作写入".into()),
+        (0, 1, 0),
+    )
+    .unwrap();
+    assert_eq!(unconfirmed.delivery, TxDeliveryState::LocalCommitted);
+    assert!(unconfirmed.rollback_unconfirmed(&mut wb));
+    sheetcore::formula::recalc_all(&mut wb);
+    assert_business_state_eq(
+        &s0,
+        &BusinessState::capture(&wb),
+        &trace,
+        1,
+        "rejected unconfirmed rollback must restore S0",
+    );
+    assert_eq!(
+        confirmed_undo.depth(),
+        (0, 0),
+        "rejected unconfirmed commit must never create a confirmed undo entry"
+    );
+
+    // 2. HostConfirmed lifecycle: cannot be rolled back as unconfirmed, CAN be pushed to UndoStack.
+    let confirmed = WorkbookTx::execute_with_label(
+        &mut wb,
+        TxIntent::from_cell_batch(0, vec![CellWrite::cell_and_style(3, 0, num(42.0), sid)]),
+        Some("宿主已确认写入".into()),
+        (0, 3, 0),
+    )
+    .unwrap()
+    .into_host_confirmed();
+    assert_eq!(confirmed.delivery, TxDeliveryState::HostConfirmed);
+    assert!(confirmed.should_record_undo());
+    assert!(confirmed.should_broadcast());
+    assert!(confirmed_undo.push_tx(confirmed) > 0);
+    assert_eq!(confirmed_undo.depth(), (1, 0));
+
+    // Verify rollback_unconfirmed rejects already-HostConfirmed commits.
+    let confirmed2 = WorkbookTx::execute(
+        &mut wb,
+        TxIntent::from_cell_batch(0, vec![CellWrite::cell(3, 1, num(7.0))]),
+        (0, 3, 1),
+    )
+    .unwrap()
+    .into_host_confirmed();
+    assert!(!confirmed2.rollback_unconfirmed(&mut wb));
+    assert_eq!(wb.sheets[0].value(3, 1), Value::Number(7.0));
+
+    // 3. Metadata TxCommit + portable replay + strict idempotency.
+    let mut replica = wb.clone();
+    wb.sheets[0].cols.set(0, 132.0);
+    wb.sheets[0].rows.set(0, 34.0);
+    wb.sheets[0].notes.insert(
+        CellRef::new(0, 0),
+        Note {
+            r: 0,
+            c: 0,
+            text: "核对完毕".into(),
+            author: "Audit".into(),
+        },
+    );
+    wb.sheets[0].hyperlinks.insert(
+        (0, 2),
+        Hyperlink {
+            target: "https://cellan.local/doc".into(),
+            location: String::new(),
+            tooltip: "文档".into(),
+            external: true,
+            span: (0, 0),
+            attributes: Vec::new(),
+        },
+    );
+    let meta_sync = vec![
+        (0, SheetMetaKind::ColWidths(vec![(0, 132.0)])),
+        (0, SheetMetaKind::RowHeights(vec![(0, 34.0)])),
+        (
+            0,
+            SheetMetaKind::Note {
+                row: 0,
+                col: 0,
+                text: Some("核对完毕".into()),
+                author: "Audit".into(),
+            },
+        ),
+        (
+            0,
+            SheetMetaKind::Hyperlink {
+                row: 0,
+                col: 2,
+                target: Some("https://cellan.local/doc".into()),
+                tooltip: "文档".into(),
+            },
+        ),
+    ];
+    let meta_commit = TxCommit::from_meta(
+        "元数据同步",
+        (0, 0, 0),
+        MetaEdit {
+            sheet: 0,
+            col_widths: vec![(0, None, Some(132.0))],
+            row_heights: vec![(0, None, Some(34.0))],
+            ..Default::default()
+        },
+    )
+    .with_meta_sync(meta_sync.clone())
+    .into_host_confirmed();
+    assert_eq!(meta_commit.changes.meta.sheet_meta, meta_sync);
+    assert_eq!(meta_commit.collab_sync.meta, meta_sync);
+
+    let meta_payload = meta_commit.build_collab_payload(&wb);
+    let expected_meta_state = BusinessState::capture(&wb);
+
+    let applied_meta1 = WorkbookTx::apply_remote_sync(&mut replica, &meta_payload).unwrap();
+    assert_eq!(applied_meta1.delivery, TxDeliveryState::RemoteApplied);
+    assert!(!applied_meta1.is_noop());
+    assert_eq!(confirmed_undo.push_tx(applied_meta1), 0);
+    assert_business_state_eq(
+        &expected_meta_state,
+        &BusinessState::capture(&replica),
+        &trace,
+        2,
+        "remote metadata sync",
+    );
+
+    replica.dirty = false;
+    let applied_meta2 = WorkbookTx::apply_remote_sync(&mut replica, &meta_payload).unwrap();
+    assert!(applied_meta2.is_noop(), "duplicate metadata replay must be no-op");
+    assert!(!replica.dirty);
+}

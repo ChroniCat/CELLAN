@@ -280,18 +280,12 @@ impl EditState {
 }
 
 impl crate::SheetApp {
-    pub(super) fn record_rich_edit(&mut self,label: &str, deltas: Vec<sheetcore::undo::CellDelta>,
-        rich: Vec<sheetcore::tx::CellRichDelta>) {
-        let mut sheets: Vec<_> = deltas.iter().map(|d| d.sheet).chain(rich.iter().map(|d| d.sheet)).collect();
-        sheets.sort_unstable();
-        sheets.dedup();
-        let sheet_ids = sheets.iter().map(|&si| (si, self.wb.sheet(si).identity)).collect();
-        let effects = sheetcore::tx::TxEffects { invalidate_render_caches: true, touched_sheets: sheets, ..Default::default() };
-        self.record_revision(label, &deltas);
-        self.undo.push_tx(sheetcore::tx::TxCommit {
-            label:label.into(), focus:(self.sheet_idx,self.sel.0,self.sel.1), by_site:0,
-            delta:sheetcore::tx::TxDelta::CellBatch { deltas, sheet_ids, rich, overwritten_spills: Vec::new() }, effects:effects.clone(),
-        });
-        self.apply_tx_effects(label, &effects);
+    pub(super) fn record_rich_edit(
+        &mut self,
+        label: &str,
+        deltas: Vec<sheetcore::undo::CellDelta>,
+        rich: Vec<sheetcore::tx::CellRichDelta>,
+    ) {
+        self.commit_rich_cell_batch_tx(label, (self.sheet_idx, self.sel.0, self.sel.1), deltas, rich);
     }
 }
