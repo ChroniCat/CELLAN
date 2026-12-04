@@ -1738,8 +1738,9 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/data_reorder.rs", 4),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/find_navigation.rs", 1),
+    ("crates/app/src/find_replace.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
-    ("crates/app/src/main.rs", 69),
+    ("crates/app/src/main.rs", 68),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
@@ -1779,10 +1780,11 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 3), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/find_navigation.rs", 2),
+    ("crates/app/src/find_replace.rs", 3),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 145), // 含 1 处后台单变量求解闭包参数 |wb|（其余 144 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 142), // 含 1 处后台单变量求解闭包参数 |wb|（其余 141 处为 self.wb）；preview/snapshot 已豁免
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
@@ -2017,6 +2019,7 @@ fn ui_modules_must_not_call_bare_value_display() {
         "crates/app/src/wps_dialogs.rs",
         "crates/app/src/document_sign_ui.rs",
         "crates/app/src/audit_ui.rs",
+        "crates/app/src/find_replace.rs",
         "crates/app/src/page_setup.rs",
         "crates/app/src/print_studio.rs",
     ];
@@ -2403,10 +2406,11 @@ const ALLOWED_SHEET_APP_TOP_LEVEL_FIELDS: &[&str] = &[
     "probes",
 ];
 
-/// M2 窄接口状态域模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
+/// M2 窄接口状态域/业务模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
 const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/doc_session.rs",
     "crates/app/src/app_state.rs",
+    "crates/app/src/find_replace.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
