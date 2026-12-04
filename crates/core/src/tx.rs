@@ -2207,7 +2207,10 @@ impl WorkbookTx {
         let mut was_spilled = Vec::new();
         if !sh.spilled.is_empty() {
             for w in &batch.writes {
-                if w.cell.is_some() && sh.spilled.contains(&CellRef::new(w.row, w.col)) {
+                if let Some(cell) = &w.cell
+                    && sh.spilled.contains(&CellRef::new(w.row, w.col))
+                    && (!cell.is_blank() || sh.rich.contains_key(&(w.row, w.col)))
+                {
                     was_spilled.push((w.row, w.col));
                 }
             }
@@ -2233,12 +2236,22 @@ impl WorkbookTx {
             let sh = &mut wb.sheets[sheet_idx];
             for w in batch.writes {
                 if let Some(cell) = w.cell {
-                    let changed = match sh.get(w.row, w.col) {
-                        Some(cur) => cell_input_changed(cur.as_ref(), &cell),
-                        None => !cell.is_blank(),
-                    };
-                    if changed || sh.spilled.contains(&CellRef::new(w.row, w.col)) {
-                        sh.set(w.row, w.col, cell);
+                    let key = CellRef::new(w.row, w.col);
+                    let is_spilled = sh.spilled.contains(&key);
+                    // A spilled cell holds derived spill output rather than authored cell input.
+                    // Writing blank `Cell::default()` onto an already-spilled cell with no rich
+                    // text is a strict no-op for cell content (matching `apply_remote_sync`),
+                    // while any explicit `w.style` write below (e.g. ClearAll) still executes.
+                    if is_spilled && cell.is_blank() && !sh.rich.contains_key(&(w.row, w.col)) {
+                        // No authored cell content to clear.
+                    } else {
+                        let changed = match sh.get(w.row, w.col) {
+                            Some(cur) => cell_input_changed(cur.as_ref(), &cell),
+                            None => !cell.is_blank(),
+                        };
+                        if changed || is_spilled {
+                            sh.set(w.row, w.col, cell);
+                        }
                     }
                 }
                 if let Some(style) = w.style

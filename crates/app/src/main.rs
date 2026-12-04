@@ -173,6 +173,7 @@ mod test_env;
 mod perf_wave_bench;
 #[cfg(test)]
 mod perf_app_probe_tests;
+#[cfg(test)] mod m4_e2e_invariant_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
