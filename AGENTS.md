@@ -53,6 +53,7 @@
 3. **面向用户的单元格展示格式**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`。
 4. **单一透视表架构**：透视表统一收敛在 `pivot_engine` + `pivot_parts2` + `pivot_xml` + `pivot_ui`，禁止重新引入已退场的旧 1 代/2 代结构（`pivots_pending*`、`pivot_parts.rs`、`pivot_dialog` / `pivot2_dialog` 等）。
 5. **典型 `.xlsx` 端到端验收**：大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md` 使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
+6. **架构治理路线图与 M0 基线门禁**：下一阶段重构按 `docs/architecture-roadmap.md`（M0 → M1 → M2 → M3a/M3b/M3c → M4）分阶段推进。涉及核心写入、`main.rs`、复制粘贴/填充、AI 写入或协作同步的改动，合入前运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json` 与 `-Mode Gate`，禁止新增 `Sheet::get_mut()` 生产调用、绕过 `tx_exec.rs` 的裸 `.undo.push*`/`wb.dirty = true` 或随意向 `SheetApp` 顶层堆叠新业务状态字段。
 
 ---
 

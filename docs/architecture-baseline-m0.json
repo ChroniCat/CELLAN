@@ -1,0 +1,458 @@
+{
+    "schema_version":  1,
+    "mode":  "All",
+    "timestamp_utc":  "2026-12-04T08:13:57Z",
+    "commit":  "0ff7ad5ee6ed82fcf544fd2df945c4bcbdaf9fab",
+    "short_commit":  "0ff7ad5e",
+    "branch":  "codex/arch-m0-baseline",
+    "environment":  {
+                        "rustc":  "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+                        "os":  "Microsoft Windows NT 10.0.26200.0",
+                        "cpu_count":  24
+                    },
+    "metrics":  {
+                    "main_rs_total_lines":  46327,
+                    "main_rs_prod_lines":  44612,
+                    "main_rs_inline_test_lines":  1715,
+                    "sheet_app_struct":  {
+                                             "start_line":  1454,
+                                             "end_line":  2285,
+                                             "span_lines":  832,
+                                             "fields":  526
+                                         },
+                    "parked_doc_struct":  {
+                                              "start_line":  2311,
+                                              "end_line":  2357,
+                                              "span_lines":  47,
+                                              "fields":  42
+                                          },
+                    "rolling_main_touch_30_all":  {
+                                                      "touched":  23,
+                                                      "denominator":  30,
+                                                      "pct":  76.7
+                                                  },
+                    "rolling_main_touch_30_feat":  {
+                                                       "touched":  24,
+                                                       "denominator":  30,
+                                                       "pct":  80
+                                                   },
+                    "rolling_main_touch_50_all":  {
+                                                      "touched":  33,
+                                                      "denominator":  50,
+                                                      "pct":  66
+                                                  },
+                    "rolling_main_touch_50_feat":  {
+                                                       "touched":  34,
+                                                       "denominator":  50,
+                                                       "pct":  68
+                                                   },
+                    "sheet_get_mut_2arg_prod":  3,
+                    "sheet_get_mut_2arg_callsites":  [
+                                                         "crates/core/src/xls_read.rs:1710",
+                                                         "crates/core/src/xlsx_load.rs:2536",
+                                                         "crates/core/src/xlsx_load.rs:2556"
+                                                     ],
+                    "app_wb_sheet_mut_prod":  420,
+                    "main_wb_sheet_mut_prod":  143,
+                    "app_undo_push_raw_prod":  30,
+                    "main_undo_push_raw_prod":  12,
+                    "app_wb_dirty_raw_prod":  144,
+                    "main_wb_dirty_raw_prod":  69,
+                    "app_execute_tx_calls_prod":  21,
+                    "app_commit_wrapper_tx_prod":  103,
+                    "sync_hello_bool_flag_count":  14,
+                    "sync_hello_bool_flags":  [
+                                                  "cell_shifts",
+                                                  "sort_permutation",
+                                                  "palette_styles",
+                                                  "binary_v3",
+                                                  "compact_v3",
+                                                  "room_tx",
+                                                  "full_tx_overlay",
+                                                  "conditional_paste",
+                                                  "reorder_tx",
+                                                  "table_image_sync",
+                                                  "overlay_unicode_labels",
+                                                  "pivot_sync",
+                                                  "validation_sync",
+                                                  "table_filter_sync"
+                                              ],
+                    "sync_meta_kind_variant_count":  14
+                },
+    "gate":  {
+                 "total_seconds":  60.61,
+                 "total_passed":  244,
+                 "total_ignored":  4,
+                 "suites":  [
+                                {
+                                    "suite":  "sheetcore (compile gate tests)",
+                                    "passed":  0,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.38,
+                                    "status":  "BUILD_OK"
+                                },
+                                {
+                                    "suite":  "sheetcore::tx_invariants",
+                                    "passed":  12,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.85,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::formula_state_machine",
+                                    "passed":  7,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.99,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::room_transaction_state_machine",
+                                    "passed":  1,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.41,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::peer_delivery_state_machine",
+                                    "passed":  3,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.33,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::layout_state_machine",
+                                    "passed":  4,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.45,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::multi_table_filters",
+                                    "passed":  9,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  2.92,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::biff8_rich_source",
+                                    "passed":  17,
+                                    "failed":  0,
+                                    "ignored":  1,
+                                    "seconds":  3.65,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::biff8_validation",
+                                    "passed":  10,
+                                    "failed":  0,
+                                    "ignored":  1,
+                                    "seconds":  1.25,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::biff8_semantic_roundtrip",
+                                    "passed":  4,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  1.04,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "sheetcore::biff_formula_state_machine",
+                                    "passed":  3,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.35,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app (compile glow tests)",
+                                    "passed":  0,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.6,
+                                    "status":  "BUILD_OK"
+                                },
+                                {
+                                    "suite":  "app::arch_guard_tests",
+                                    "passed":  4,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  1.47,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::tx_exec::tests",
+                                    "passed":  2,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  1.02,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::perf_typing_input_tests",
+                                    "passed":  7,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.93,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::multi_table_filter_tests",
+                                    "passed":  4,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  0.7,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::find_navigation",
+                                    "passed":  22,
+                                    "failed":  0,
+                                    "ignored":  1,
+                                    "seconds":  0.97,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::clipboard::regression_tests",
+                                    "passed":  39,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  3.06,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::pivot_collab_sync_tests",
+                                    "passed":  16,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  9.95,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::ai_sandbox::tests",
+                                    "passed":  14,
+                                    "failed":  0,
+                                    "ignored":  1,
+                                    "seconds":  11.78,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "app::ai_agent::workflow_tests",
+                                    "passed":  22,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  3.3,
+                                    "status":  "PASS"
+                                },
+                                {
+                                    "suite":  "scripts/test-data-integrity.ps1",
+                                    "passed":  44,
+                                    "failed":  0,
+                                    "ignored":  0,
+                                    "seconds":  13.83,
+                                    "status":  "PASS"
+                                }
+                            ]
+             },
+    "perf":  {
+                 "total_seconds":  5.72,
+                 "core_wave_benches":  {
+                                           "cell_memory_1m_num":  {
+                                                                      "cells":  1000000,
+                                                                      "fill_ms":  24.04,
+                                                                      "pages":  391,
+                                                                      "payload_mb":  8.2,
+                                                                      "raw_slots_mb":  38.18,
+                                                                      "rss_delta_mb":  8.8,
+                                                                      "size_of_cell":  40,
+                                                                      "slabs":  3910,
+                                                                      "slots":  1000960,
+                                                                      "xfd_100k_payload_mb":  0.91
+                                                                  },
+                                           "date_format_100k":  {
+                                                                    "ms":  4.67,
+                                                                    "n":  100000,
+                                                                    "total_len":  1900000
+                                                                },
+                                           "cf_stats_edit_200k":  {
+                                                                      "cold_ms":  0.41,
+                                                                      "fresh_after_edit_ms":  0.37,
+                                                                      "reused_after_edit_ms":  0.1,
+                                                                      "rows":  200000
+                                                                  },
+                                           "merge_query_10k_tall":  {
+                                                                        "batch_2k_into_2k_ms":  0.12,
+                                                                        "build_10k_ms":  0.16,
+                                                                        "hits":  50000,
+                                                                        "query_100k_lookups_ms":  0.73
+                                                                    },
+                                           "spilled_set_cow_100k":  {
+                                                                        "cow_20_edits_ms":  0.04,
+                                                                        "cow_broken_count":  0,
+                                                                        "spilled_len":  100000
+                                                                    },
+                                           "undo_paste_500k":  {
+                                                                   "cells":  500000,
+                                                                   "cow_batch_ms":  11.88,
+                                                                   "dense_delta_ms":  63.31
+                                                               },
+                                           "sort_200k_x10":  {
+                                                                 "apply_gather_ms":  5.41,
+                                                                 "apply_ms":  99.1,
+                                                                 "cols":  10,
+                                                                 "deltas":  2000000,
+                                                                 "gather_changed":  2000000,
+                                                                 "plan_ms":  6.43,
+                                                                 "rows":  200000,
+                                                                 "total_gather_ms":  11.84,
+                                                                 "total_ms":  105.53
+                                                             },
+                                           "structural_insert_50k_formulas":  {
+                                                                                  "formulas":  50000,
+                                                                                  "insert_ms":  2.6
+                                                                              },
+                                           "deps_make_mut_200k":  {
+                                                                      "deps_build_ms":  19.18,
+                                                                      "formulas":  200000,
+                                                                      "make_mut_clone_and_update_ms":  0.03
+                                                                  },
+                                           "recalc_degraded_name_50k":  {
+                                                                            "edit_recalc_ms":  0.05,
+                                                                            "formulas":  50001,
+                                                                            "recalced_cells":  2,
+                                                                            "requires_full_recalc":  false
+                                                                        },
+                                           "recalc_full_100k_mixed":  {
+                                                                          "deps_build_ms":  8.64,
+                                                                          "formulas":  100000,
+                                                                          "recalc_ms":  28.51
+                                                                      },
+                                           "recalc_narrow_chains_20x2000":  {
+                                                                                "formulas":  39980,
+                                                                                "recalc_ms":  9.87
+                                                                            },
+                                           "countif_text_on_nums_200k":  {
+                                                                             "formulas":  50,
+                                                                             "recalc_ms":  1.15,
+                                                                             "rows":  200000
+                                                                         },
+                                           "cond_index_edit_200k":  {
+                                                                        "edit_ms":  1.45,
+                                                                        "recalced":  500,
+                                                                        "rows":  200000
+                                                                    },
+                                           "xlsx_open_save_delta_200k_x10":  {
+                                                                                 "delta_save_ms":  206.34,
+                                                                                 "edit_used_delta":  true,
+                                                                                 "file_mb":  8.38,
+                                                                                 "fresh_save_ms":  155.29,
+                                                                                 "fresh_used_delta":  false,
+                                                                                 "load_ms":  78.04
+                                                                             },
+                                           "xlsx_styles_3000_open_save":  {
+                                                                              "fresh_save_ms":  61.67,
+                                                                              "load_ms":  24.03,
+                                                                              "style_delta_save_ms":  83.44,
+                                                                              "styles":  3002,
+                                                                              "used_delta":  true
+                                                                          },
+                                           "xlsx_encrypted_50k_x5":  {
+                                                                         "file_mb":  1.05,
+                                                                         "load_ms":  154.08,
+                                                                         "save1_ms":  234.07,
+                                                                         "save2_ms":  744.82
+                                                                     },
+                                           "xmlss_parse_sparse_100k":  {
+                                                                           "cells":  200000,
+                                                                           "parse_sparse_ms":  5.69,
+                                                                           "rows":  100000,
+                                                                           "xml_mb":  10.1
+                                                                       },
+                                           "xls_read_write_30k_x5":  {
+                                                                         "file_mb":  1.39,
+                                                                         "read_ms":  10.35,
+                                                                         "write_ms":  91.08
+                                                                     }
+                                       },
+                 "core_perf_regressions":  [
+                                               {
+                                                   "suite":  "sheetcore::release::perf_calc_regressions",
+                                                   "passed":  6,
+                                                   "failed":  0,
+                                                   "ignored":  0,
+                                                   "seconds":  0.33,
+                                                   "status":  "PASS"
+                                               },
+                                               {
+                                                   "suite":  "sheetcore::release::perf_formula_regressions",
+                                                   "passed":  6,
+                                                   "failed":  0,
+                                                   "ignored":  0,
+                                                   "seconds":  0.31,
+                                                   "status":  "PASS"
+                                               },
+                                               {
+                                                   "suite":  "sheetcore::release::perf_io_regressions",
+                                                   "passed":  6,
+                                                   "failed":  0,
+                                                   "ignored":  0,
+                                                   "seconds":  0.68,
+                                                   "status":  "PASS"
+                                               },
+                                               {
+                                                   "suite":  "sheetcore::release::perf_storage_regressions",
+                                                   "passed":  6,
+                                                   "failed":  0,
+                                                   "ignored":  0,
+                                                   "seconds":  0.46,
+                                                   "status":  "PASS"
+                                               },
+                                               {
+                                                   "suite":  "sheetcore::release::perf_data_ops_regressions",
+                                                   "passed":  6,
+                                                   "failed":  0,
+                                                   "ignored":  1,
+                                                   "seconds":  0.31,
+                                                   "status":  "PASS"
+                                               }
+                                           ],
+                 "app_wave_benches":  {
+                                          "app_startup_and_1440_frames":  {
+                                                                              "avg_frame_ms":  0.133,
+                                                                              "cold_init_ms":  3.08,
+                                                                              "frames_100_ms":  13.3,
+                                                                              "idle_repaint_delay_ms":  1.8446744073709552E+22
+                                                                          },
+                                          "app_grid_single_edit_30frames":  {
+                                                                                "avg_frame_ms":  0.215,
+                                                                                "edits":  30,
+                                                                                "total_ms":  6.45
+                                                                            },
+                                          "app_chart_scroll_50frames":  {
+                                                                            "chart_at_sel_200calls_ms":  0.0,
+                                                                            "chart_shapes_50frames_ms":  2.96,
+                                                                            "charts":  5,
+                                                                            "points_per_chart":  50000
+                                                                        },
+                                          "app_ai_set_cells_footprint_500x1500styles":  {
+                                                                                            "edits":  500,
+                                                                                            "footprint_refresh_ms":  0.06,
+                                                                                            "styles":  1501
+                                                                                        },
+                                          "app_collab_watermark_and_broadcast":  {
+                                                                                     "broadcast_20peers_64kb_ms":  0.25,
+                                                                                     "total_wire_kb":  180.6,
+                                                                                     "watermark_clone_ms":  0.0,
+                                                                                     "watermark_entries":  100000
+                                                                                 }
+                                      }
+             }
+}
