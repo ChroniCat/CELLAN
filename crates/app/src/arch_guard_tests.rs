@@ -1448,11 +1448,8 @@ pub(crate) fn assert_no_bypassed_phase5_undo_or_defined_names() {
 // 6. Per-File Ratchet Baseline Tables (M1-3 Locked Inventory)
 // ============================================================================
 
-/// 生产代码双参数 `Sheet::get_mut(r, c)` 存量基线（共 3 处文件装载点；待 `core-writes` 合入后清空归零）。
-const SHEET_GET_MUT_2ARG_BASELINE: &[(&str, usize)] = &[
-    ("crates/core/src/xls_read.rs", 1),
-    ("crates/core/src/xlsx_load.rs", 2),
-];
+/// 生产代码双参数 `Sheet::get_mut(r, c)` 存量基线（M1-2 已彻底清零，全局 0 容忍）。
+const SHEET_GET_MUT_2ARG_BASELINE: &[(&str, usize)] = &[];
 
 /// `crates/app/src` 中 `tx_exec.rs` 外裸 `.undo.push*(` 存量基线（共 35 处，含 5 处跨行 `.undo\n .push_cow_batch(`；后续 M3b 逐步清零）。
 ///
