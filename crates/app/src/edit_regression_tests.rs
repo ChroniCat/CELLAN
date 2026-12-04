@@ -15517,6 +15517,7 @@ fn phase4_tx_ai_agent_cell_batch_and_comments_meta_undo_recalc_revision() {
         tool_logs: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
+        exported_files: Vec::new(),
     });
 
     let rev0 = app.rev.len();
@@ -15834,6 +15835,7 @@ fn phase6_a2_ai_cell_batch_preserves_and_restores_rich_runs_on_undo_redo() {
         tool_logs: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
+        exported_files: Vec::new(),
     });
 
     // Exact peer-review setup: A1 = "Revenue total" with 2 RichRuns ("total" bold),

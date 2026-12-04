@@ -15,6 +15,7 @@
 //!   AI undo reverts the entire script cleanly.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,7 @@ pub struct CommitReceipt {
     pub created_sheets: Vec<String>,
     pub renamed_sheets: Vec<(String, String)>,
     pub exported_files: Vec<CreatedOutputFile>,
+    pub output_root: Option<PathBuf>,
     pub mutated_workbook: bool,
 }
 
@@ -168,6 +170,7 @@ pub struct StagedWorkbookPatch {
     final_active_sheet: Option<usize>,
     stats: HostBridgeStats,
     exported_files: Vec<CreatedOutputFile>,
+    output_root: Option<PathBuf>,
 }
 
 impl StagedWorkbookPatch {
@@ -422,6 +425,7 @@ impl StagedWorkbookPatch {
                 created_sheets: Vec::new(),
                 renamed_sheets: Vec::new(),
                 exported_files: self.exported_files,
+                output_root: self.output_root,
                 mutated_workbook: false,
             });
         }
@@ -710,6 +714,7 @@ impl StagedWorkbookPatch {
             created_sheets,
             renamed_sheets,
             exported_files: self.exported_files,
+            output_root: self.output_root,
             mutated_workbook: mutated,
         })
     }
@@ -878,6 +883,10 @@ impl WorkbookBridge {
             .as_ref()
             .map(|o| o.created_files().to_vec())
             .unwrap_or_default();
+        let output_root = self
+            .output_dir
+            .as_ref()
+            .map(|o| o.host_root_path().to_path_buf());
         StagedWorkbookPatch {
             orig_sheet_ids: self.orig_sheet_ids,
             sheet_ops: self.sheet_ops,
@@ -889,6 +898,7 @@ impl WorkbookBridge {
             final_active_sheet: self.final_active_sheet,
             stats: self.stats,
             exported_files,
+            output_root,
         }
     }
 
@@ -1029,9 +1039,9 @@ impl WorkbookBridge {
             .or_else(|| req.kwargs.get("path"))
             .or_else(|| req.kwargs.get("dir"));
         let virtual_dir = match dir_val {
-            None | Some(JsonValue::Null) => "/input".to_owned(),
+            None | Some(JsonValue::Null) => self.mounts.default_list_dir().to_owned(),
             Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
-            Some(JsonValue::String(_)) => "/input".to_owned(),
+            Some(JsonValue::String(_)) => self.mounts.default_list_dir().to_owned(),
             Some(_) => {
                 return HostResponse::type_error("parameter 'virtual_dir' must be a string or None");
             }
@@ -2285,6 +2295,7 @@ mod unit_tests {
             tool_logs: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         });
 
         let mounts = mount_specs_from_paths(&[in_dir.clone()]);
@@ -2735,6 +2746,7 @@ export_sheet_image("exported_a.png", "B2")
             tool_logs: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         });
 
         let mounts = mount_specs_from_paths(&[in_dir.clone()]);

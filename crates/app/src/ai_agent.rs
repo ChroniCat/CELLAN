@@ -14,6 +14,7 @@ mod confirmation;
 mod comment_plan;
 use confirmation::ai_sort_key;
 mod markdown;
+mod pasted_paths;
 mod profile;
 mod style;
 use style::ai_style_modifier;
@@ -39,6 +40,14 @@ pub enum AiRole {
     Assistant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiExportedFile {
+    pub host_path: std::path::PathBuf,
+    pub display_name: String,
+    pub virtual_path: String,
+    pub bytes_written: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct AiMessage {
     pub role: AiRole,
@@ -48,6 +57,7 @@ pub struct AiMessage {
     pub tool_logs: Vec<String>,
     pub error: Option<String>,
     pub undo_ids: Vec<u64>,
+    pub exported_files: Vec<AiExportedFile>,
 }
 
 #[derive(Clone, Debug)]
@@ -100,10 +110,31 @@ pub(crate) struct SandboxQuickAction {
 
 const MOUNT_HINT_SCAN_CAP: usize = 64;
 
+fn classify_mount_hint_ext(path: &std::path::Path, stats: &mut MountHintStats) {
+    let Some(ext) = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return;
+    };
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" => stats.image_count += 1,
+        "xlsx" | "xlsm" | "xls" | "xlsb" | "csv" | "tsv" | "ods" | "et" => {
+            stats.table_count += 1;
+        }
+        _ => {}
+    }
+}
+
 fn scan_mount_hint_stats(mounts: &[std::path::PathBuf]) -> MountHintStats {
     let mut stats = MountHintStats::default();
-    for dir in mounts {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+    for path in mounts {
+        if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            classify_mount_hint_ext(path, &mut stats);
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
             continue;
         };
         for entry in entries.take(MOUNT_HINT_SCAN_CAP).flatten() {
@@ -111,21 +142,7 @@ fn scan_mount_hint_stats(mounts: &[std::path::PathBuf]) -> MountHintStats {
             if !is_file {
                 continue;
             }
-            let Some(ext) = entry
-                .path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(str::to_ascii_lowercase)
-            else {
-                continue;
-            };
-            match ext.as_str() {
-                "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" => stats.image_count += 1,
-                "xlsx" | "xlsm" | "xls" | "xlsb" | "csv" | "tsv" | "ods" | "et" => {
-                    stats.table_count += 1;
-                }
-                _ => {}
-            }
+            classify_mount_hint_ext(&entry.path(), &mut stats);
         }
     }
     stats
@@ -140,6 +157,7 @@ pub struct AiState {
     pub open: bool,
     pub settings_open: bool,
     pub show_key: bool,
+    pub(crate) attach_menu_open: bool,
     pub cfg: AiConfig,
     pub draft_cfg: AiConfig,
     pub draft: String,
@@ -203,6 +221,7 @@ fn demo_ai_messages() -> Vec<AiMessage> {
             tool_logs: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         },
         AiMessage {
             role: AiRole::Assistant,
@@ -234,6 +253,7 @@ fn demo_ai_messages() -> Vec<AiMessage> {
             ],
             error: None,
             undo_ids: vec![1],
+            exported_files: Vec::new(),
         },
     ]
 }
@@ -246,6 +266,7 @@ impl Default for AiState {
             open: demo,
             settings_open: false,
             show_key: false,
+            attach_menu_open: false,
             draft_cfg: cfg.clone(),
             cfg,
             draft: String::new(),
@@ -285,12 +306,18 @@ impl Default for AiState {
 }
 
 impl AiState {
+    #[allow(dead_code)]
     pub(crate) fn sandbox_virtual_path(idx: usize) -> String {
         if idx == 0 {
             "/input".to_string()
         } else {
             format!("/input_{}", idx + 1)
         }
+    }
+
+    pub(crate) fn sandbox_virtual_path_for(&self, idx: usize) -> String {
+        crate::ai_sandbox::virtual_path_for_mount(&self.sandbox_mounts, idx)
+            .unwrap_or_else(|| Self::sandbox_virtual_path(idx))
     }
 
     pub(crate) fn clear_sandbox_mounts(&mut self) {
@@ -311,7 +338,7 @@ impl AiState {
         }
     }
 
-    fn find_sandbox_mount_idx(&self, path: &std::path::Path) -> Option<usize> {
+    pub(super) fn find_sandbox_mount_idx(&self, path: &std::path::Path) -> Option<usize> {
         let norm = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         self.sandbox_mounts.iter().position(|existing| {
             std::fs::canonicalize(existing)
@@ -332,13 +359,13 @@ impl AiState {
     pub(crate) fn mount_dropped_sandbox_dirs(
         &mut self,
         doc_uid: u64,
-        dirs: impl IntoIterator<Item = std::path::PathBuf>,
+        paths: impl IntoIterator<Item = std::path::PathBuf>,
     ) -> Vec<String> {
         let mut virtual_paths = Vec::new();
-        for dir in dirs {
-            self.add_sandbox_mount(doc_uid, dir.clone());
-            if let Some(idx) = self.find_sandbox_mount_idx(&dir) {
-                let vp = Self::sandbox_virtual_path(idx);
+        for path in paths {
+            self.add_sandbox_mount(doc_uid, path.clone());
+            if let Some(idx) = self.find_sandbox_mount_idx(&path) {
+                let vp = self.sandbox_virtual_path_for(idx);
                 if !virtual_paths.contains(&vp) {
                     virtual_paths.push(vp);
                 }
@@ -417,6 +444,7 @@ impl AiState {
         self.pending_object = None;
         self.structure_receipt = None;
         self.status_hint.clear();
+        self.attach_menu_open = false;
         self.card_heights.clear();
         self.clear_sandbox_mounts();
     }
@@ -424,25 +452,41 @@ impl AiState {
     /// 生成发送给模型的沙箱权限上下文说明（仅暴露虚拟路径，严禁泄露宿主机绝对路径或真实目录名）。
     pub(crate) fn sandbox_context_prompt(&self) -> String {
         let mut lines = Vec::new();
-        if self.sandbox_mounts.is_empty() {
-            lines.push("当前未挂载本地只读目录。".to_string());
-        } else {
-            let vpaths: Vec<String> = (0..self.sandbox_mounts.len())
-                .map(Self::sandbox_virtual_path)
-                .collect();
-            lines.push(format!(
-                "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；可通过 run_python 使用 pathlib.Path / os 只读查询或 list_files(recursive=True)/read_text/read_table/image_info/wb_insert_image 读取）。",
-                vpaths.join("、")
-            ));
-        }
-        if self.sandbox_output_dir.is_some() {
+        let specs = crate::ai_sandbox::mount_specs_from_paths(&self.sandbox_mounts);
+        let dir_vpaths: Vec<&str> = specs
+            .iter()
+            .filter(|s| !s.virtual_path.starts_with("/files/"))
+            .map(|s| s.virtual_path.as_str())
+            .collect();
+        let file_vpaths: Vec<&str> = specs
+            .iter()
+            .filter(|s| s.virtual_path.starts_with("/files/"))
+            .map(|s| s.virtual_path.as_str())
+            .collect();
+
+        if dir_vpaths.is_empty() && file_vpaths.is_empty() {
             lines.push(
-                "已授权新建输出目录：/output（仅允许通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 新建文件，严禁覆盖或删除已有文件）。"
+                "当前未附带本地只读文件或目录（用户可直接拖入文件/文件夹或在消息中粘贴本机路径）。"
                     .to_string(),
             );
         } else {
-            lines.push("未授权 /output 新建输出目录。".to_string());
+            if !dir_vpaths.is_empty() {
+                lines.push(format!(
+                    "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；可通过 run_python 使用 pathlib.Path / os 只读查询或 list_files(recursive=True)/read_text/read_table/image_info/wb_insert_image 读取）。",
+                    dir_vpaths.join("、")
+                ));
+            }
+            if !file_vpaths.is_empty() {
+                lines.push(format!(
+                    "已附带只读文件：{}（挂载于 /files，仅只读且绝不泄露宿主机目录路径；可通过 list_files('/files')、read_table、read_text、image_info、wb_insert_image 直接读取）。",
+                    file_vpaths.join("、")
+                ));
+            }
         }
+        lines.push(
+            "已就绪新建导出目录：/output（默认指向当前工作簿同级导出目录，首次导出时自动创建；仅允许通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 新建文件，严禁覆盖或删除已有文件）。"
+                .to_string(),
+        );
         lines.join("\n")
     }
 }
@@ -952,10 +996,8 @@ impl SheetApp {
         }
         let input_mounts = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
         let output_dir = self
-            .ai
-            .sandbox_output_dir
-            .clone()
-            .map(crate::ai_sandbox::OutputDirSpec::new);
+            .effective_ai_output_dir()
+            .map(|(dir, _)| crate::ai_sandbox::OutputDirSpec::new_lazy(dir));
         let wb_ref = self.ai_calculated_workbook().unwrap_or(&self.wb);
         let bridge = match crate::ai_sandbox::host_ops::WorkbookBridge::from_workbook(
             wb_ref,
@@ -1698,11 +1740,19 @@ impl SheetApp {
         let mut jump_preview = false;
         let mut undo_requested = false;
         let mut clear_chat = false;
+        let mut pick_ro_files = false;
         let mut pick_ro_mount = false;
         let mut remove_ro_mount: Option<usize> = None;
         let mut pick_output_dir = false;
         let mut clear_output_dir = false;
+        let mut open_exported_file: Option<std::path::PathBuf> = None;
+        let mut reveal_exported_file: Option<std::path::PathBuf> = None;
         let mut next_exec_mode: Option<AiExecutionMode> = None;
+        let mut attach_btn_rect: Option<Rect> = None;
+        let mut toggled_attach_this_frame = false;
+        if self.ai.busy {
+            self.ai.attach_menu_open = false;
+        }
         let pal = crate::theme::palette();
 
         // 仅在流式生成进行中（且非静态截图模式）驱动呼吸指示点重绘，空闲零 CPU 占用
@@ -2150,35 +2200,46 @@ impl SheetApp {
                                                 .wrap(),
                                             );
                                         });
+                                    let eff_out = self.effective_ai_output_dir();
+                                    let wb_has_path = self.wb.path.is_some();
                                     if let Some(py) = self.ai.pending_python.as_mut() {
-                                        // 授权目录范围提示
+                                        // 授权目录范围提示（仅展示友好名称，绝不展示宿主机绝对路径）
                                         let ro_scope = if self.ai.sandbox_mounts.is_empty() {
-                                            "只读目录：未挂载本地目录（仅访问当前工作簿）".to_string()
+                                            "只读附带：无（仅访问当前工作簿）".to_string()
                                         } else {
                                             let items: Vec<String> = self
                                                 .ai
                                                 .sandbox_mounts
                                                 .iter()
-                                                .enumerate()
-                                                .map(|(i, p)| {
-                                                    format!(
-                                                        "{} ({})",
-                                                        AiState::sandbox_virtual_path(i),
-                                                        folder_display_name(p)
-                                                    )
-                                                })
+                                                .map(|p| folder_display_name(p))
                                                 .collect();
                                             format!(
-                                                "只读目录：{}（只读，严禁修改宿主机文件）",
+                                                "只读附带：{}（只读，严禁修改原文件）",
                                                 items.join("、")
                                             )
                                         };
-                                        let out_scope = match &self.ai.sandbox_output_dir {
-                                            Some(dir) => format!(
-                                                "输出目录：/output ({})（仅新建文件，严禁覆盖或删除）",
-                                                folder_display_name(dir)
+                                        let (out_scope, out_highlight) = match &eff_out {
+                                            Some((dir, true)) => (
+                                                format!(
+                                                    "导出目录：{}（自定义，仅新建文件，严禁覆盖或删除）",
+                                                    folder_display_name(dir)
+                                                ),
+                                                true,
                                             ),
-                                            None => "输出目录：未授权（无法向磁盘新建文件）".to_string(),
+                                            Some((_, false)) => (
+                                                if wb_has_path {
+                                                    "导出目录：工作簿同级 CELLAN_导出（首次导出自动创建，仅新建不覆盖）"
+                                                        .to_string()
+                                                } else {
+                                                    "导出目录：默认文档 CELLAN_导出（首次导出自动创建，仅新建不覆盖）"
+                                                        .to_string()
+                                                },
+                                                false,
+                                            ),
+                                            None => (
+                                                "导出目录：未就绪（无法向磁盘新建文件）".to_string(),
+                                                false,
+                                            ),
                                         };
                                         egui::Frame::NONE
                                             .fill(pal.surface_subtle())
@@ -2200,7 +2261,7 @@ impl SheetApp {
                                                     egui::Label::new(
                                                         egui::RichText::new(out_scope)
                                                             .size(11.0)
-                                                            .color(if self.ai.sandbox_output_dir.is_some() {
+                                                            .color(if out_highlight {
                                                                 pal.warn_fg
                                                             } else {
                                                                 pal.text_weak
@@ -2389,59 +2450,31 @@ impl SheetApp {
                             }),
                     )
                     .show_inside(&mut body_ui, |ui| {
-                        // 3a. Python 沙箱会话目录授权条 + 执行模式切换（手动 / Auto / Turbo，运行中亦可实时切换）
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                            if ai_mount_action_btn(
-                                ui,
-                                egui::Id::new("ai_mount_ro_btn"),
-                                Icon::FolderPlus,
-                                "挂载只读文件夹",
-                                !self.ai.busy,
-                                "授权 Python 沙箱只读访问本地文件夹（映射为 /input、/input_2…，仅本次会话有效）",
-                            )
-                            .clicked()
-                                && !self.ai.busy
-                            {
-                                pick_ro_mount = true;
-                            }
-                            if ai_mount_action_btn(
-                                ui,
-                                egui::Id::new("ai_mount_out_btn"),
-                                Icon::SaveAs,
-                                "输出目录(仅新建)",
-                                !self.ai.busy,
-                                "可选：授权 Python 沙箱仅新建导出文件到该目录（严禁覆盖或删除已有文件，仅本次会话有效）",
-                            )
-                            .clicked()
-                                && !self.ai.busy
-                            {
-                                pick_output_dir = true;
-                            }
-                            if let Some(picked) = ai_execution_mode_pill(
-                                ui,
-                                egui::Id::new("ai_composer_exec_mode"),
-                                self.ai.cfg.execution_mode,
-                            ) {
-                                next_exec_mode = Some(picked);
-                            }
-                        });
+                        // 3a. 仅在已附带文件/文件夹或显式自定义导出目录时显示简洁附件标签（空闲零视觉噪音）
+                        let mut has_composer_header = false;
                         if !self.ai.sandbox_mounts.is_empty() || self.ai.sandbox_output_dir.is_some()
                         {
-                            ui.add_space(4.0);
+                            has_composer_header = true;
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                                 for (mi, path) in self.ai.sandbox_mounts.iter().enumerate() {
-                                    let vpath = AiState::sandbox_virtual_path(mi);
+                                    let icon = attachment_icon_for_path(path);
                                     let name = folder_display_name(path);
+                                    let kind_lbl = if std::fs::metadata(path)
+                                        .is_ok_and(|m| m.is_file())
+                                    {
+                                        "只读文件"
+                                    } else {
+                                        "只读文件夹"
+                                    };
                                     let tip = format!(
-                                        "只读挂载 {vpath} → {}\n（仅向模型暴露虚拟路径 {vpath}，点击 × 移除）",
+                                        "{kind_lbl}：{}\n不会修改原文件，点击 × 移除",
                                         path.display()
                                     );
-                                    if ai_mount_tag_chip(
+                                    if ai_attachment_chip(
                                         ui,
                                         egui::Id::new(("ai_ro_chip", mi)),
-                                        &vpath,
+                                        icon,
                                         &name,
                                         false,
                                         !self.ai.busy,
@@ -2452,15 +2485,16 @@ impl SheetApp {
                                 }
                                 if let Some(out_dir) = &self.ai.sandbox_output_dir {
                                     let name = folder_display_name(out_dir);
+                                    let label = format!("导出至 {name}");
                                     let tip = format!(
-                                        "新建输出目录 /output → {}\n（仅允许新建文件，严禁覆盖或删除，点击 × 移除）",
+                                        "自定义导出目录：{}\n仅新建文件，严禁覆盖或删除已有文件；点击 × 恢复默认同级 CELLAN_导出",
                                         out_dir.display()
                                     );
-                                    if ai_mount_tag_chip(
+                                    if ai_attachment_chip(
                                         ui,
                                         egui::Id::new("ai_out_chip"),
-                                        "/output 仅新建",
-                                        &name,
+                                        Icon::SaveAs,
+                                        &label,
                                         true,
                                         !self.ai.busy,
                                         &tip,
@@ -2476,7 +2510,10 @@ impl SheetApp {
                             let quick_actions =
                                 self.ai.sandbox_quick_actions(active_sheet_has_data);
                             if !quick_actions.is_empty() {
-                                ui.add_space(4.0);
+                                if has_composer_header {
+                                    ui.add_space(4.0);
+                                }
+                                has_composer_header = true;
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                                     for (qi, action) in quick_actions.iter().enumerate() {
@@ -2495,7 +2532,9 @@ impl SheetApp {
                                 });
                             }
                         }
-                        ui.add_space(5.0);
+                        if has_composer_header {
+                            ui.add_space(5.0);
+                        }
                         let (r1, c1, r2, c2) = self.sel_rect();
                         let ctx_lbl = format!(
                             "{}!{}",
@@ -2570,6 +2609,7 @@ impl SheetApp {
                         let border_col = ai_lerp_color(pal.card_border, pal.accent, focus_t);
                         let border_w = 1.0 + 0.5 * focus_t;
 
+                        let mut composer_control_clicked = false;
                         let box_resp = egui::Frame::NONE
                             .fill(box_bg)
                             .stroke(Stroke::new(border_w, border_col))
@@ -2583,7 +2623,7 @@ impl SheetApp {
                             .show(ui, |ui| {
                                 let avail_w = ui.available_width();
                                 ui.set_max_width(avail_w);
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
                                 let te_resp = ui.add(
                                     egui::TextEdit::multiline(&mut self.ai.draft)
@@ -2595,19 +2635,17 @@ impl SheetApp {
                                         .desired_width(avail_w)
                                         .hint_text(
                                             egui::RichText::new(
-                                                "输入表格需求…（Enter 发送，Shift+Enter 换行）",
+                                                "输入需求，或粘贴路径 / 拖入文件与文件夹…（Enter 发送）",
                                             )
-                                            .size(13.0)
+                                            .size(12.5)
                                             .color(pal.text_muted),
                                         ),
                                 );
 
-                                // 盒内集成底栏：左为选区上下文芯片 + 状态提示，右为发送 / 停止按钮
+                                // 盒内第 1 行：紧凑选区上下文芯片 + 状态提示
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    let btn_reserve = 66.0;
-                                    let chip_max_w =
-                                        ((avail_w - btn_reserve) * 0.56).clamp(84.0, 176.0);
+                                    let chip_max_w = (avail_w * 0.52).clamp(80.0, 176.0);
                                     let (ctx_short, _) = elide_to_width(
                                         ui.painter(),
                                         &ctx_lbl,
@@ -2621,10 +2659,10 @@ impl SheetApp {
                                     );
                                     let chip_w = cg.size().x + 22.0;
                                     let (chip_r, chip_resp) = ui.allocate_exact_size(
-                                        Vec2::new(chip_w, 22.0),
+                                        Vec2::new(chip_w, 20.0),
                                         Sense::hover(),
                                     );
-                                    ui.painter().rect_filled(chip_r, 6.0, pal.hover);
+                                    ui.painter().rect_filled(chip_r, 5.0, pal.hover);
                                     ui_icons::draw(
                                         ui.painter(),
                                         Rect::from_center_size(
@@ -2643,26 +2681,11 @@ impl SheetApp {
                                     );
                                     chip_resp.on_hover_text(format!("当前选区上下文：{ctx_lbl}"));
 
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            if self.ai.busy {
-                                                if ai_send_stop_btn(ui, true, true).clicked() {
-                                                    self.stop_ai_generation();
-                                                }
-                                            } else {
-                                                let has_draft = !self.ai.draft.trim().is_empty();
-                                                if ai_send_stop_btn(ui, false, has_draft).clicked()
-                                                    && has_draft
-                                                {
-                                                    let msg = self.ai.draft.trim().to_string();
-                                                    self.ai.draft.clear();
-                                                    send_prompt = Some(msg);
-                                                }
-                                            }
-                                            if !self.ai.status_hint.is_empty() {
-                                                let rem_w = (ui.available_width() - 4.0).max(24.0);
+                                    if !self.ai.status_hint.is_empty() {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let rem_w = (ui.available_width() - 2.0).max(24.0);
                                                 let (st_short, clipped) = elide_to_width(
                                                     ui.painter(),
                                                     &self.ai.status_hint,
@@ -2681,6 +2704,53 @@ impl SheetApp {
                                                 );
                                                 if clipped {
                                                     r.on_hover_text(&self.ai.status_hint);
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+
+                                // 盒内第 2 行：左为 [+] 附件入口 + 执行模式切换（手动 / Auto / Turbo），右为发送 / 停止按钮
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let plus_resp = ai_attach_plus_btn(
+                                        ui,
+                                        egui::Id::new("ai_attach_plus_btn"),
+                                        self.ai.attach_menu_open,
+                                        !self.ai.busy,
+                                        "添加只读文件/文件夹或自定义导出目录（也可直接拖入或粘贴路径）",
+                                    );
+                                    attach_btn_rect = Some(plus_resp.rect);
+                                    if plus_resp.clicked() && !self.ai.busy {
+                                        self.ai.attach_menu_open = !self.ai.attach_menu_open;
+                                        toggled_attach_this_frame = true;
+                                        composer_control_clicked = true;
+                                    }
+                                    if let Some(picked) = ai_execution_mode_pill(
+                                        ui,
+                                        egui::Id::new("ai_composer_exec_mode"),
+                                        self.ai.cfg.execution_mode,
+                                    ) {
+                                        next_exec_mode = Some(picked);
+                                        composer_control_clicked = true;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if self.ai.busy {
+                                                if ai_send_stop_btn(ui, true, true).clicked() {
+                                                    self.stop_ai_generation();
+                                                    composer_control_clicked = true;
+                                                }
+                                            } else {
+                                                let has_draft = !self.ai.draft.trim().is_empty();
+                                                if ai_send_stop_btn(ui, false, has_draft).clicked()
+                                                    && has_draft
+                                                {
+                                                    let msg = self.ai.draft.trim().to_string();
+                                                    self.ai.draft.clear();
+                                                    send_prompt = Some(msg);
+                                                    composer_control_clicked = true;
                                                 }
                                             }
                                         },
@@ -2705,6 +2775,7 @@ impl SheetApp {
                         } else if ui.input(|i| i.pointer.primary_clicked())
                             && ui.rect_contains_pointer(box_resp.response.rect)
                             && !te_resp.has_focus()
+                            && !composer_control_clicked
                         {
                             te_resp.request_focus();
                         }
@@ -3008,6 +3079,7 @@ impl SheetApp {
                                                     msg.reasoning_open,
                                                     tools_open,
                                                     msg.tool_logs.len(),
+                                                    msg.exported_files.len(),
                                                     msg.error.as_ref().map(String::len),
                                                     can_retry,
                                                     can_undo,
@@ -3417,6 +3489,162 @@ impl SheetApp {
                                                     );
                                                 }
 
+                                                // d2) 导出文件快捷卡片（支持一键打开文件或打开所在文件夹）
+                                                if !msg.exported_files.is_empty() {
+                                                    let parent_lbl = msg.exported_files[0]
+                                                        .host_path
+                                                        .parent()
+                                                        .map(folder_display_name)
+                                                        .unwrap_or_else(|| "CELLAN_导出".into());
+                                                    egui::Frame::NONE
+                                                        .fill(pal.surface_subtle())
+                                                        .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                                        .corner_radius(8.0)
+                                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width((avail_msg_w - 2.0).max(60.0));
+                                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                                let (ir, _) = ui.allocate_exact_size(
+                                                                    Vec2::splat(13.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                                ui_icons::draw(
+                                                                    ui.painter(),
+                                                                    ir,
+                                                                    Icon::SaveAs,
+                                                                    pal.brand_ink(),
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(format!(
+                                                                        "已导出 {} 个文件",
+                                                                        msg.exported_files.len()
+                                                                    ))
+                                                                    .size(11.5)
+                                                                    .strong()
+                                                                    .color(pal.text),
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(format!(
+                                                                        "· {parent_lbl}"
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(pal.text_weak),
+                                                                );
+                                                            });
+                                                            for (fi, exp) in
+                                                                msg.exported_files.iter().enumerate()
+                                                            {
+                                                                let can_open =
+                                                                    is_openable_spreadsheet_file(
+                                                                        &exp.host_path,
+                                                                    );
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x =
+                                                                        5.0;
+                                                                    let btn_reserve = if can_open {
+                                                                        106.0
+                                                                    } else {
+                                                                        64.0
+                                                                    };
+                                                                    let name_w =
+                                                                        (ui.available_width()
+                                                                            - btn_reserve
+                                                                            - 18.0)
+                                                                            .max(48.0);
+                                                                    let (ir, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            Vec2::splat(12.0),
+                                                                            Sense::hover(),
+                                                                        );
+                                                                    ui_icons::draw(
+                                                                        ui.painter(),
+                                                                        ir,
+                                                                        attachment_icon_for_path(
+                                                                            &exp.host_path,
+                                                                        ),
+                                                                        pal.text_weak,
+                                                                    );
+                                                                    let (short_name, _) =
+                                                                        elide_to_width(
+                                                                            ui.painter(),
+                                                                            &exp.display_name,
+                                                                            FontId::proportional(
+                                                                                11.5,
+                                                                            ),
+                                                                            name_w,
+                                                                        );
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            short_name,
+                                                                        )
+                                                                        .size(11.5)
+                                                                        .color(pal.text),
+                                                                    )
+                                                                    .on_hover_text(format!(
+                                                                        "{}\n大小：{}",
+                                                                        exp.host_path.display(),
+                                                                        format_byte_size_short(
+                                                                            exp.bytes_written
+                                                                        )
+                                                                    ));
+                                                                    ui.with_layout(
+                                                                        egui::Layout::right_to_left(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .x = 4.0;
+                                                                            if ai_micro_action(
+                                                                                ui,
+                                                                                egui::Id::new((
+                                                                                    "ai_exp_dir",
+                                                                                    idx,
+                                                                                    fi,
+                                                                                )),
+                                                                                Icon::Open,
+                                                                                "文件夹",
+                                                                                false,
+                                                                                "在资源管理器中打开所在文件夹并选中该文件",
+                                                                            )
+                                                                            .clicked()
+                                                                            {
+                                                                                reveal_exported_file =
+                                                                                    Some(
+                                                                                        exp.host_path
+                                                                                            .clone(),
+                                                                                    );
+                                                                            }
+                                                                            if can_open
+                                                                                && ai_micro_action(
+                                                                                    ui,
+                                                                                    egui::Id::new((
+                                                                                        "ai_exp_open",
+                                                                                        idx,
+                                                                                        fi,
+                                                                                    )),
+                                                                                    Icon::Sheet,
+                                                                                    "打开",
+                                                                                    true,
+                                                                                    "在新标签页中打开导出的表格文件",
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                open_exported_file =
+                                                                                    Some(
+                                                                                        exp.host_path
+                                                                                            .clone(),
+                                                                                    );
+                                                                            }
+                                                                        },
+                                                                    );
+                                                                });
+                                                            }
+                                                        });
+                                                }
+
                                                 // e) 轻量底部微操作行（复制 / 重试 / 撤销本轮表格编辑）
                                                 let can_copy = !msg.content.is_empty()
                                                     && !(is_last && ai_busy);
@@ -3533,9 +3761,9 @@ impl SheetApp {
                     Stroke::new(1.0_f32, pal.chrome_separator()),
                 );
 
-                // 拖放文件夹悬停反馈：在开放画布内叠加高对比边框与提示条（纯绘制不影响面板宽度）
+                // 拖放文件/文件夹悬停反馈：在开放画布内叠加高对比边框与提示条（纯绘制不影响面板宽度）
                 let live_drop_pos = self.drop_pointer_pos(ctx);
-                let hovering_dir_on_ai = !self.ai.busy
+                let hovering_attach_on_ai = !self.ai.busy
                     && ctx.input(|i| {
                         if i.raw.hovered_files.is_empty() {
                             return false;
@@ -3547,11 +3775,9 @@ impl SheetApp {
                             .any(|f| f.path.as_ref().is_some_and(|p| p.is_dir()));
                         let pointer_in_panel =
                             live_drop_pos.is_some_and(|p| panel_rect.contains(p));
-                        let has_unknown_over_panel = pointer_in_panel
-                            && i.raw.hovered_files.iter().any(|f| f.path.is_none());
-                        has_dir || has_unknown_over_panel
+                        has_dir || pointer_in_panel
                     });
-                if hovering_dir_on_ai {
+                if hovering_attach_on_ai {
                     let overlay_rect = body_rect.shrink(4.0);
                     if overlay_rect.width() > 40.0 && overlay_rect.height() > 40.0 {
                         ui.painter().rect_filled(
@@ -3590,14 +3816,14 @@ impl SheetApp {
                             ui.painter(),
                             egui::pos2(banner_rect.left() + 38.0, banner_rect.center().y - 8.0),
                             Align2::LEFT_CENTER,
-                            "松手将文件夹挂载为只读目录",
+                            "松手将文件或文件夹附带给 AI",
                             12.5,
                             pal.text,
                         );
                         ui.painter().text(
                             egui::pos2(banner_rect.left() + 38.0, banner_rect.center().y + 10.0),
                             Align2::LEFT_CENTER,
-                            "仅授权只读访问，不会修改原文件",
+                            "仅只读访问，不会修改原文件",
                             FontId::proportional(11.0),
                             pal.text_weak,
                         );
@@ -3611,16 +3837,153 @@ impl SheetApp {
                 );
             });
 
+        // 轻量 [+] 附件弹出菜单（悬浮于 + 按钮上方，不占用主输入栏空间）
+        if self.ai.attach_menu_open
+            && !self.ai.busy
+            && let Some(anchor) = attach_btn_rect
+        {
+            let has_custom_out = self.ai.sandbox_output_dir.is_some();
+            let menu_w = 216.0_f32;
+            let row_count = if has_custom_out { 4 } else { 3 };
+            let menu_h = 12.0 + (row_count as f32) * 28.0 + 9.0 + 20.0;
+            let screen = ctx.screen_rect();
+            let desired_x = anchor
+                .left()
+                .clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(8.0));
+            let desired_y = (anchor.top() - menu_h - 6.0)
+                .clamp(screen.top() + 8.0, (screen.bottom() - menu_h - 8.0).max(8.0));
+            let out_tip = match self.effective_ai_output_dir() {
+                Some((dir, true)) => format!(
+                    "当前自定义导出目录：{}\n（仅新建文件，不覆盖已有文件）",
+                    dir.display()
+                ),
+                Some((dir, false)) => format!(
+                    "当前默认导出目录：{}\n（首次导出时自动创建，仅新建不覆盖）",
+                    dir.display()
+                ),
+                None => "设置导出新文件的目录（仅新建，不覆盖已有文件）".into(),
+            };
+            let area_resp = egui::Area::new(egui::Id::new("ai_attach_popup_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(desired_x, desired_y))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(pal.dialog_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.card_border))
+                        .corner_radius(8.0)
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 4],
+                            blur: 12,
+                            spread: 0,
+                            color: Color32::from_black_alpha(36),
+                        })
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 12.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if ai_attach_menu_row(
+                                ui,
+                                egui::Id::new("ai_menu_pick_files"),
+                                Icon::DocLink,
+                                "选择文件…",
+                                "附带本地表格、图片或文本文件（只读，不修改原文件）",
+                            )
+                            .clicked()
+                            {
+                                pick_ro_files = true;
+                                self.ai.attach_menu_open = false;
+                            }
+                            if ai_attach_menu_row(
+                                ui,
+                                egui::Id::new("ai_menu_pick_folder"),
+                                Icon::FolderPlus,
+                                "选择文件夹…",
+                                "附带本地文件夹供 AI 只读扫描与批量处理",
+                            )
+                            .clicked()
+                            {
+                                pick_ro_mount = true;
+                                self.ai.attach_menu_open = false;
+                            }
+                            let (sep_r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 7.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(sep_r.left() + 4.0, sep_r.center().y),
+                                    egui::pos2(sep_r.right() - 4.0, sep_r.center().y),
+                                ],
+                                Stroke::new(1.0_f32, pal.chrome_separator()),
+                            );
+                            if ai_attach_menu_row(
+                                ui,
+                                egui::Id::new("ai_menu_pick_out"),
+                                Icon::SaveAs,
+                                "自定义导出目录…",
+                                &out_tip,
+                            )
+                            .clicked()
+                            {
+                                pick_output_dir = true;
+                                self.ai.attach_menu_open = false;
+                            }
+                            if has_custom_out
+                                && ai_attach_menu_row(
+                                    ui,
+                                    egui::Id::new("ai_menu_reset_out"),
+                                    Icon::Undo,
+                                    "恢复默认导出目录",
+                                    "恢复为工作簿同级 CELLAN_导出（首次导出自动创建）",
+                                )
+                                .clicked()
+                            {
+                                clear_output_dir = true;
+                                self.ai.attach_menu_open = false;
+                            }
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new("也可直接拖入文件，或在输入框粘贴路径")
+                                    .size(10.0)
+                                    .color(pal.text_muted),
+                            );
+                        });
+                });
+            let popup_rect = area_resp.response.rect;
+            let esc_or_outside = ctx.input(|i| {
+                i.key_pressed(Key::Escape)
+                    || (!toggled_attach_this_frame
+                        && i.pointer.primary_pressed()
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            !popup_rect.contains(p) && !anchor.contains(p)
+                        }))
+            });
+            if esc_or_outside {
+                self.ai.attach_menu_open = false;
+            }
+        }
+
         if close_panel {
             self.ai.open = false;
+            self.ai.attach_menu_open = false;
             self.ai.ai_panel_rect = None;
         }
         if clear_chat {
             self.ai.clear_conversation();
         }
+        if pick_ro_files && !self.ai.busy {
+            if let Some(files) = rfd::FileDialog::new()
+                .set_title("选择要附带的只读文件")
+                .pick_files()
+            {
+                for file in files {
+                    self.ai.add_sandbox_mount(self.doc_uid, file);
+                }
+            }
+        }
         if pick_ro_mount && !self.ai.busy {
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("选择要挂载的只读文件夹")
+                .set_title("选择要附带的只读文件夹")
                 .pick_folder()
             {
                 self.ai.add_sandbox_mount(self.doc_uid, dir);
@@ -3633,7 +3996,7 @@ impl SheetApp {
         }
         if pick_output_dir && !self.ai.busy {
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("选择输出目录（仅允许新建文件）")
+                .set_title("自定义导出目录（仅允许新建文件）")
                 .pick_folder()
             {
                 self.ai.set_sandbox_output_dir(self.doc_uid, Some(dir));
@@ -3641,6 +4004,12 @@ impl SheetApp {
         }
         if clear_output_dir && !self.ai.busy {
             self.ai.set_sandbox_output_dir(self.doc_uid, None);
+        }
+        if let Some(path) = open_exported_file {
+            self.open_in_new_tab(path);
+        }
+        if let Some(path) = reveal_exported_file {
+            reveal_file_in_explorer(&path);
         }
         if undo_requested {
             self.undo_last_ai_change();
@@ -4003,25 +4372,84 @@ fn ai_micro_action(
     resp.on_hover_text(tip)
 }
 
-fn ai_mount_action_btn(
+fn attachment_icon_for_path(path: &std::path::Path) -> Icon {
+    if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tiff") => Icon::Image,
+            Some("xlsx" | "xlsm" | "xls" | "xlsb" | "csv" | "tsv" | "ods" | "et") => Icon::Sheet,
+            _ => Icon::DocLink,
+        }
+    } else {
+        Icon::Open
+    }
+}
+
+fn is_openable_spreadsheet_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            [
+                "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv",
+            ]
+            .iter()
+            .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
+}
+
+fn format_byte_size_short(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn reveal_file_in_explorer(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let raw = path.to_string_lossy();
+        let clean = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+            .unwrap_or_else(|| raw.into_owned());
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if path.exists() {
+            cmd.raw_arg(format!("/select,\"{}\"", clean.replace('"', "")));
+        } else if let Some(parent) = path.parent() {
+            cmd.arg(parent);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+/// 输入盒左下角紧凑 `+` 附件入口按钮（22×22 图标按钮，展开文件/文件夹/自定义导出目录菜单）。
+fn ai_attach_plus_btn(
     ui: &mut egui::Ui,
     id: egui::Id,
-    icon: Icon,
-    label: &str,
+    active: bool,
     enabled: bool,
     tip: &str,
 ) -> egui::Response {
     let pal = crate::theme::palette();
-    let font = FontId::proportional(11.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
-    let size = Vec2::new(galley.size().x + 26.0, 21.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), sense);
     let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), enabled && resp.hovered(), 0.11);
     let bg = if !enabled {
         pal.surface_subtle()
+    } else if active {
+        pal.accent_tint
     } else if resp.is_pointer_button_down_on() {
         pal.pressed
     } else {
@@ -4029,18 +4457,17 @@ fn ai_mount_action_btn(
     };
     let border = if !enabled {
         pal.card_border
+    } else if active {
+        pal.accent
     } else {
         ai_lerp_color(pal.card_border, pal.accent_border(), hover_t)
     };
-    let fg = if !enabled {
-        pal.text_muted
-    } else {
-        ai_lerp_color(pal.text_weak, pal.text, hover_t)
-    };
     let icon_fg = if !enabled {
         pal.text_muted
+    } else if active {
+        pal.accent
     } else {
-        ai_lerp_color(pal.brand_ink(), pal.accent, hover_t)
+        ai_lerp_color(pal.text_weak, pal.text, hover_t)
     };
     ui.painter().rect(
         rect,
@@ -4049,22 +4476,53 @@ fn ai_mount_action_btn(
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
-    let ir = Rect::from_center_size(
-        egui::pos2(rect.left() + 10.0, rect.center().y),
-        Vec2::splat(11.5),
-    );
-    ui_icons::draw(ui.painter(), ir, icon, icon_fg);
-    ui.painter().text(
-        egui::pos2(rect.left() + 19.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        font,
-        fg,
-    );
+    let ir = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+    ui_icons::draw(ui.painter(), ir, Icon::Plus, icon_fg);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    ui_kit::a11y_name(&resp, label, enabled, None);
+    ui_kit::a11y_name(&resp, "添加文件或文件夹", enabled, Some(active));
+    resp.on_hover_text(tip)
+}
+
+fn ai_attach_menu_row(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    icon: Icon,
+    label: &str,
+    tip: &str,
+) -> egui::Response {
+    let pal = crate::theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+    let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.10);
+    if hover_t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            5.0,
+            ai_lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
+        );
+    }
+    let ir = Rect::from_center_size(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    ui_icons::draw(
+        ui.painter(),
+        ir,
+        icon,
+        ai_lerp_color(pal.brand_ink(), pal.accent, hover_t),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        pal.text,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui_kit::a11y_name(&resp, label, true, None);
     resp.on_hover_text(tip)
 }
 
@@ -4165,10 +4623,11 @@ fn ai_execution_mode_pill(
     clicked_mode
 }
 
-fn ai_mount_tag_chip(
+/// 简洁附件标签（仅展示图标 + 文件/文件夹名 + 移除按钮，隐藏内部虚拟路径细节）。
+fn ai_attachment_chip(
     ui: &mut egui::Ui,
     id: egui::Id,
-    badge: &str,
+    icon: Icon,
     name: &str,
     is_output: bool,
     can_remove: bool,
@@ -4176,19 +4635,15 @@ fn ai_mount_tag_chip(
 ) -> bool {
     let pal = crate::theme::palette();
     let font = FontId::proportional(11.0);
-    let badge_font = ui_kit::medium_in(ui.ctx(), 10.5);
-    let badge_g = ui
-        .painter()
-        .layout_no_wrap(badge.to_owned(), badge_font.clone(), Color32::PLACEHOLDER);
-    let (name_short, _) = elide_to_width(ui.painter(), name, font.clone(), 116.0);
+    let (name_short, _) = elide_to_width(ui.painter(), name, font.clone(), 144.0);
     let name_g = ui
         .painter()
         .layout_no_wrap(name_short.clone(), font.clone(), Color32::PLACEHOLDER);
     let close_w = if can_remove { 18.0 } else { 6.0 };
-    let chip_w = (8.0 + badge_g.size().x + 5.0 + name_g.size().x + close_w).min(ui.available_width().max(80.0));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 20.0), Sense::hover());
+    let chip_w = (22.0 + name_g.size().x + close_w).min(ui.available_width().max(72.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 21.0), Sense::hover());
 
-    let (bg, border, badge_fg) = if is_output {
+    let (bg, border, icon_fg) = if is_output {
         (pal.warn_bg, pal.warn_border(), pal.warn_fg)
     } else {
         (pal.info_bg, pal.accent_border(), pal.brand_ink())
@@ -4200,15 +4655,12 @@ fn ai_mount_tag_chip(
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
-    let mut x = rect.left() + 6.0;
-    ui.painter().text(
-        egui::pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        badge,
-        badge_font,
-        badge_fg,
+    let ir = Rect::from_center_size(
+        egui::pos2(rect.left() + 11.0, rect.center().y),
+        Vec2::splat(11.5),
     );
-    x += badge_g.size().x + 4.0;
+    ui_icons::draw(ui.painter(), ir, icon, icon_fg);
+    let x = rect.left() + 20.0;
     let max_name_w = (rect.right() - close_w - x).max(16.0);
     let (fit_name, _) = elide_to_width(ui.painter(), name, font.clone(), max_name_w);
     ui.painter().text(
@@ -4439,6 +4891,7 @@ mod grouped_undo_tests {
         app.ai.messages.push(AiMessage {
             role: AiRole::Assistant, content: String::new(), reasoning: String::new(),
             reasoning_open: false, tool_logs: Vec::new(), error: None, undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         });
         let tool = ToolCallSpec { name: "set_cells".into(), arguments: json!({
             "edits": [{"cell":"A1", "value":100}]
@@ -4518,6 +4971,7 @@ mod grouped_undo_tests {
             tool_logs: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         });
         let write = ToolCallSpec {
             name: "set_cells".into(),
@@ -4570,6 +5024,7 @@ mod grouped_undo_tests {
                 tool_logs: Vec::new(),
                 error: None,
                 undo_ids: Vec::new(),
+                exported_files: Vec::new(),
             },
         );
         if let Some(last) = app.ai.messages.last_mut() {
@@ -5004,10 +5459,13 @@ mod grouped_undo_tests {
         assert!(joined.contains("确认执行 Python 脚本"), "{joined}");
         assert!(joined.contains("统计已挂载目录中的图片并写入商品明细表"), "{joined}");
         assert!(joined.contains("wb_set_cell(1, 1, 'SKU')"), "{joined}");
-        assert!(joined.contains("挂载只读文件夹"), "{joined}");
-        assert!(joined.contains("输出目录(仅新建)"), "{joined}");
+        assert!(
+            !joined.contains("挂载只读文件夹") && !joined.contains("输出目录(仅新建)"),
+            "legacy sandbox jargon buttons must stay hidden from composer: {joined}"
+        );
         assert!(joined.contains("商品照片"), "{joined}");
         assert!(joined.contains("导出目录"), "{joined}");
+        assert!(joined.contains("Auto") && joined.contains("Turbo"), "{joined}");
         assert!(
             !joined.contains(&photos.to_string_lossy().to_string()),
             "chip/card visible text should show display name, not full host path: {joined}"
@@ -5049,6 +5507,7 @@ mod grouped_undo_tests {
             tool_logs: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         });
 
         let AiToolOutput::Ready(label, res) = app.execute_ai_tool(&tool, &ctx) else {
@@ -5117,7 +5576,7 @@ mod grouped_undo_tests {
         assert!(
             app.ai
                 .status_hint
-                .contains("已挂载只读目录：/input（拖入文件夹不会修改原文件）"),
+                .contains("已附带只读文件夹：产品照片_A（不会修改原文件）"),
             "{}",
             app.ai.status_hint
         );
@@ -5152,7 +5611,7 @@ mod grouped_undo_tests {
             collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
         }
         let joined = texts.join("\n");
-        assert!(joined.contains("松手将文件夹挂载为只读目录"), "{joined}");
+        assert!(joined.contains("松手将文件或文件夹附带给 AI"), "{joined}");
 
         // 3) Dropping a second directory mounts as /input_2
         let mut raw_drop2 = egui::RawInput::default();
@@ -5162,7 +5621,11 @@ mod grouped_undo_tests {
         });
         let _ = ctx.run(raw_drop2, |ctx| app.open_dropped_workbooks(ctx));
         assert_eq!(app.ai.sandbox_mounts.len(), 2);
-        assert!(app.ai.status_hint.contains("/input_2"), "{}", app.ai.status_hint);
+        assert!(
+            app.ai.status_hint.contains("产品照片_B"),
+            "{}",
+            app.ai.status_hint
+        );
 
         // 4) Dropping a regular .xlsx file still routes to workbook loader, NOT sandbox mounts
         app.dialog_modal = true; // pause open_any so we can inspect dropped_workbooks queue
@@ -5345,5 +5808,116 @@ mod grouped_undo_tests {
         assert_eq!(app.ai.mount_hint_stats.table_count, 2);
         app.ai.remove_sandbox_mount(0);
         assert_eq!(app.ai.mount_hint_stats, MountHintStats::default());
+    }
+
+    #[test]
+    fn ai_drag_drop_files_and_images_onto_ai_panel_attaches_and_plus_menu_renders_cleanly() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let env = crate::test_env::TestEnv::new("ai_dnd_files_on_panel");
+        let wb_ai = env.path("ai_sales.xlsx");
+        let img_ai = env.path("ai_photo.png");
+        let wb_grid = env.path("grid_book.xlsx");
+        let img_grid = env.path("grid_photo.png");
+
+        let blank = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save(&wb_ai, &blank).unwrap();
+        sheetcore::xlsx::save(&wb_grid, &blank).unwrap();
+        let png = {
+            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 120, 220, 255]));
+            let mut cur = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+            cur.into_inner()
+        };
+        std::fs::write(&img_ai, &png).unwrap();
+        std::fs::write(&img_grid, &png).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.ai.open = true;
+
+        let base_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(base_raw.clone(), |ctx| app.draw_ai_panel(ctx));
+        let panel_rect = app.ai.ai_panel_rect.expect("ai_panel_rect populated");
+
+        // 1) Dropping .xlsx + .png directly over AI panel attaches BOTH read-only (does NOT open workbook or insert grid image)
+        app.dialog_modal = true;
+        let mut drop_ai = base_raw.clone();
+        drop_ai.events.push(egui::Event::PointerMoved(panel_rect.center()));
+        drop_ai.dropped_files.push(egui::DroppedFile {
+            path: Some(wb_ai.clone()),
+            ..Default::default()
+        });
+        drop_ai.dropped_files.push(egui::DroppedFile {
+            path: Some(img_ai.clone()),
+            ..Default::default()
+        });
+        let _ = ctx.run(drop_ai, |ctx| app.open_dropped_workbooks(ctx));
+        assert_eq!(app.ai.sandbox_mounts, vec![img_ai.clone(), wb_ai.clone()]);
+        assert!(app.dropped_workbooks.is_empty());
+        assert!(app.dropped_images.is_empty());
+        assert_eq!(app.ai.mount_hint_stats.image_count, 1);
+        assert_eq!(app.ai.mount_hint_stats.table_count, 1);
+
+        // 2) Dropping .xlsx + .png over the spreadsheet grid (left of AI panel) keeps normal workbook/image behavior
+        let mut drop_grid = base_raw.clone();
+        drop_grid
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(120.0, 200.0)));
+        drop_grid.dropped_files.push(egui::DroppedFile {
+            path: Some(wb_grid.clone()),
+            ..Default::default()
+        });
+        drop_grid.dropped_files.push(egui::DroppedFile {
+            path: Some(img_grid.clone()),
+            ..Default::default()
+        });
+        let _ = ctx.run(drop_grid, |ctx| app.open_dropped_workbooks(ctx));
+        assert_eq!(app.ai.sandbox_mounts.len(), 2);
+        assert_eq!(app.dropped_workbooks.front(), Some(&wb_grid));
+        assert_eq!(app.dropped_images.len(), 1);
+        app.dropped_workbooks.clear();
+        app.dropped_images.clear();
+        app.dialog_modal = false;
+
+        // 3) Opening the compact `+` popup menu renders file/folder/export options with zero width creep
+        app.ai.attach_menu_open = true;
+        let mut base_w = None;
+        let mut last_out = None;
+        for _ in 0..3 {
+            last_out = Some(ctx.run(base_raw.clone(), |ctx| {
+                app.draw_ai_panel(ctx);
+                let w = 1440.0 - ctx.available_rect().right();
+                let exp = *base_w.get_or_insert(w);
+                assert!((w - exp).abs() < 0.01, "attach popup drifted panel width");
+            }));
+        }
+        let mut texts = Vec::new();
+        for cs in &last_out.unwrap().shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("选择文件…"), "{joined}");
+        assert!(joined.contains("选择文件夹…"), "{joined}");
+        assert!(joined.contains("自定义导出目录…"), "{joined}");
+        assert!(joined.contains("ai_sales.xlsx"), "{joined}");
+        assert!(joined.contains("ai_photo.png"), "{joined}");
+        assert!(!joined.contains("/files/"), "raw virtual path should not clutter chip UI: {joined}");
     }
 }

@@ -3971,64 +3971,108 @@ impl SheetApp {
                     }
                 }
             }
-            if !dropped_dirs.is_empty() {
-                let dropped_on_ai = self
+            let dropped_on_ai = self.ai.open
+                && self
                     .ai
                     .ai_panel_rect
                     .is_some_and(|r| drop_pos.is_some_and(|p| r.contains(p)));
-                let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
-                if self.ai.open || dropped_on_ai || only_dirs {
-                    if !self.ai.open {
-                        self.ai.open = true;
-                        self.show_start = false;
-                        self.backstage = false;
-                        self.has_open_workbook = true;
-                    }
-                    if self.ai.busy {
-                        self.ai.status_hint = "AI 正在执行任务，请等待完成后再拖入文件夹".into();
-                    } else {
-                        let mounted = self
-                            .ai
-                            .mount_dropped_sandbox_dirs(self.doc_uid, dropped_dirs);
-                        if !mounted.is_empty() {
-                            self.ai.status_hint = format!(
-                                "已挂载只读目录：{}（拖入文件夹不会修改原文件）",
-                                mounted.join("、")
-                            );
-                        }
-                    }
-                    ctx.request_repaint();
-                } else {
-                    for dir in dropped_dirs {
-                        self.status = format!("无法作为工作簿打开 {}", dir.display());
+            if dropped_on_ai {
+                let mut ai_paths = Vec::with_capacity(
+                    dropped_dirs.len() + dropped_images.len() + dropped_files.len(),
+                );
+                ai_paths.extend(dropped_dirs);
+                ai_paths.extend(dropped_images);
+                ai_paths.extend(dropped_files);
+                if self.ai.busy {
+                    self.ai.status_hint = "AI 正在执行任务，请等待完成后再拖入文件或文件夹".into();
+                } else if !ai_paths.is_empty() {
+                    let count = ai_paths.len();
+                    let first_name = ai_paths[0]
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("已选项目")
+                        .to_owned();
+                    let mounted = self
+                        .ai
+                        .mount_dropped_sandbox_dirs(self.doc_uid, ai_paths);
+                    if !mounted.is_empty() {
+                        self.ai.status_hint = if count == 1 {
+                            format!("已附带只读：{first_name}（不会修改原文件）")
+                        } else {
+                            format!("已附带 {count} 个只读文件/文件夹（不会修改原文件）")
+                        };
                     }
                 }
-            }
-            if !dropped_images.is_empty() {
-                let target = if self.has_open_workbook && !self.show_start && !self.backstage {
-                    drop_pos.and_then(|p| self.grid_cell_at_pos(p))
-                } else {
-                    None
-                };
-                self.dropped_images.push_back(PendingImageDrop {
-                    paths: dropped_images,
-                    target,
-                    embed_in_cell,
-                });
-            }
-            for path in dropped_files {
-                let supported = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| {
-                        ["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv", "tsv"]
+                ctx.request_repaint();
+            } else {
+                if !dropped_dirs.is_empty() {
+                    let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
+                    if self.ai.open || only_dirs {
+                        if !self.ai.open {
+                            self.ai.open = true;
+                            self.show_start = false;
+                            self.backstage = false;
+                            self.has_open_workbook = true;
+                        }
+                        if self.ai.busy {
+                            self.ai.status_hint =
+                                "AI 正在执行任务，请等待完成后再拖入文件夹".into();
+                        } else {
+                            let count = dropped_dirs.len();
+                            let first_name = dropped_dirs[0]
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("文件夹")
+                                .to_owned();
+                            let mounted = self
+                                .ai
+                                .mount_dropped_sandbox_dirs(self.doc_uid, dropped_dirs);
+                            if !mounted.is_empty() {
+                                self.ai.status_hint = if count == 1 {
+                                    format!("已附带只读文件夹：{first_name}（不会修改原文件）")
+                                } else {
+                                    format!("已附带 {count} 个只读文件夹（不会修改原文件）")
+                                };
+                            }
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        for dir in dropped_dirs {
+                            self.status = format!("无法作为工作簿打开 {}", dir.display());
+                        }
+                    }
+                }
+                if !dropped_images.is_empty() {
+                    let target = if self.has_open_workbook && !self.show_start && !self.backstage {
+                        drop_pos.and_then(|p| self.grid_cell_at_pos(p))
+                    } else {
+                        None
+                    };
+                    self.dropped_images.push_back(PendingImageDrop {
+                        paths: dropped_images,
+                        target,
+                        embed_in_cell,
+                    });
+                }
+                for path in dropped_files {
+                    let supported = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| {
+                            [
+                                "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods",
+                                "csv", "tsv",
+                            ]
                             .iter()
                             .any(|kind| ext.eq_ignore_ascii_case(kind))
-                    });
-                if supported && path.is_file() {
-                    self.dropped_workbooks.push_back(path);
-                } else {
-                    self.status = format!("无法作为工作簿打开 {}", path.display());
+                        });
+                    if supported && path.is_file() {
+                        self.dropped_workbooks.push_back(path);
+                    } else {
+                        self.status = format!("无法作为工作簿打开 {}", path.display());
+                    }
                 }
             }
         }
