@@ -505,21 +505,21 @@ impl SheetApp {
                         dst_sh.set_style_rect(r1, c1, r2, c2, sid);
                     }
                 }
-                if policy.writes_comments() {
-                    let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
-                    self.apply_pasted_notes(
-                        si,
-                        (r, c),
-                        Some(super::notes::NoteRows::Sparse(&dest_rows)),
-                        h,
-                        w,
-                        h,
-                        w,
-                        &notes,
-                        &threads,
-                        None,
-                    );
-                }
+            }
+            if policy.writes_comments() {
+                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
+                self.apply_pasted_notes(
+                    si,
+                    (r, c),
+                    Some(super::notes::NoteRows::Sparse(&dest_rows)),
+                    h,
+                    w,
+                    h,
+                    w,
+                    &notes,
+                    &threads,
+                    None,
+                );
             }
             if carry_cf {
                 self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), &plan);

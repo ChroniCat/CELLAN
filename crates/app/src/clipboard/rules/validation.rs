@@ -276,18 +276,7 @@ impl CopiedValidations {
         }
         let fallback_mask = (mode == AttributeTransferMode::FillMissingOnly
             && plan.write_mask.is_none())
-        .then(|| {
-            let existing: Vec<Rect> = sh
-                .dv
-                .iter()
-                .flat_map(|rule| rule.ranges.iter().copied())
-                .collect();
-            if existing.is_empty() {
-                plan.target_rects()
-            } else {
-                remaining_ranges(&plan.target_rects(), &existing)
-            }
-        });
+        .then(|| sheetcore::transfer::fill_missing_dv_mask(sh, &plan.target_rects()));
         let compacted_mask = plan
             .write_mask
             .as_deref()

@@ -1942,6 +1942,131 @@ pub fn compact_row_bands(cuts: &[Rect]) -> Vec<Rect> {
     out
 }
 
+/// Subtract arbitrary (potentially unsorted or overlapping) `cuts` from `targets`,
+/// returning strictly ordered, pairwise-disjoint horizontal row bands `(r1, c1, r2, c2)`
+/// where every rectangle intersecting any row `y` shares the exact same `(r1, r2)` band.
+pub fn subtract_rects_as_bands(targets: &[Rect], cuts: &[Rect]) -> Vec<Rect> {
+    let valid_targets: Vec<Rect> = targets
+        .iter()
+        .copied()
+        .filter(|&(r1, c1, r2, c2)| r1 <= r2 && c1 <= c2)
+        .collect();
+    if valid_targets.is_empty() {
+        return Vec::new();
+    }
+    let mut min_r = u32::MAX;
+    let mut min_c = u32::MAX;
+    let mut max_r = 0u32;
+    let mut max_c = 0u32;
+    for &(r1, c1, r2, c2) in &valid_targets {
+        min_r = min_r.min(r1);
+        min_c = min_c.min(c1);
+        max_r = max_r.max(r2);
+        max_c = max_c.max(c2);
+    }
+    let clamped_cuts: Vec<Rect> = cuts
+        .iter()
+        .copied()
+        .filter(|&(r1, c1, r2, c2)| {
+            r1 <= r2 && c1 <= c2 && r1 <= max_r && r2 >= min_r && c1 <= max_c && c2 >= min_c
+        })
+        .map(|(r1, c1, r2, c2)| (r1.max(min_r), c1.max(min_c), r2.min(max_r), c2.min(max_c)))
+        .collect();
+
+    let mut ys: Vec<u64> = Vec::with_capacity((valid_targets.len() + clamped_cuts.len()) * 2);
+    for &(r1, _, r2, _) in valid_targets.iter().chain(clamped_cuts.iter()) {
+        ys.push(u64::from(r1));
+        ys.push(u64::from(r2) + 1);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+
+    let merge_spans = |spans: &mut Vec<(u32, u32)>| {
+        if spans.len() <= 1 {
+            return;
+        }
+        spans.sort_unstable();
+        let mut write = 0usize;
+        for i in 1..spans.len() {
+            let (s, e) = spans[i];
+            if s <= spans[write].1.saturating_add(1) {
+                spans[write].1 = spans[write].1.max(e);
+            } else {
+                write += 1;
+                spans[write] = (s, e);
+            }
+        }
+        spans.truncate(write + 1);
+    };
+
+    let mut out = Vec::new();
+    let mut t_cols = Vec::new();
+    let mut c_cols = Vec::new();
+    for win in ys.windows(2) {
+        let y_lo = win[0] as u32;
+        let y_hi = (win[1] - 1) as u32;
+        t_cols.clear();
+        for &(r1, c1, r2, c2) in &valid_targets {
+            if r1 <= y_lo && r2 >= y_hi {
+                t_cols.push((c1, c2));
+            }
+        }
+        if t_cols.is_empty() {
+            continue;
+        }
+        merge_spans(&mut t_cols);
+
+        c_cols.clear();
+        for &(r1, c1, r2, c2) in &clamped_cuts {
+            if r1 <= y_lo && r2 >= y_hi {
+                c_cols.push((c1, c2));
+            }
+        }
+        merge_spans(&mut c_cols);
+
+        let mut ci = 0usize;
+        for &(t_left, t_right) in &t_cols {
+            while ci < c_cols.len() && c_cols[ci].1 < t_left {
+                ci += 1;
+            }
+            let mut left = t_left;
+            let mut exhausted = false;
+            let mut scan = ci;
+            while scan < c_cols.len() && c_cols[scan].0 <= t_right {
+                let (cl, cr) = c_cols[scan];
+                if left < cl {
+                    out.push((y_lo, left, y_hi, cl - 1));
+                }
+                if cr >= t_right {
+                    exhausted = true;
+                    break;
+                }
+                left = cr + 1;
+                scan += 1;
+            }
+            if !exhausted && left <= t_right {
+                out.push((y_lo, left, y_hi, t_right));
+            }
+        }
+    }
+    compact_row_bands(&out)
+}
+
+/// Compute the `FillMissingOnly` write mask for data validation across arbitrary
+/// `targets`, excluding every cell already covered by any existing validation rule on
+/// `sh` (even when `sh.dv` rules are unsorted or overlap across single/multi-row ranges).
+///
+/// The returned rectangles are strictly ordered, pairwise-disjoint horizontal row bands
+/// suitable for `compact_row_bands`, `remaining_ranges`, and `mapped_ranges_with_rows`.
+pub fn fill_missing_dv_mask(sh: &Sheet, targets: &[Rect]) -> Vec<Rect> {
+    let existing: Vec<Rect> = sh
+        .dv
+        .iter()
+        .flat_map(|rule| rule.ranges.iter().copied())
+        .collect();
+    subtract_rects_as_bands(targets, &existing)
+}
+
 /// Compute the `FillMissingOnly` write mask for data validation on `row` across
 /// columns `[left, right]`, excluding any column spans already covered by an
 /// existing validation rule on `sh`.
@@ -1949,29 +2074,7 @@ pub fn fill_missing_dv_row_mask(sh: &Sheet, row: u32, left: u32, right: u32) -> 
     if left > right {
         return Vec::new();
     }
-    let mut covered: Vec<(u32, u32)> = sh
-        .dv
-        .iter()
-        .flat_map(|rule| &rule.ranges)
-        .filter(|&&(r1, c1, r2, c2)| r1 <= row && row <= r2 && c1 <= right && c2 >= left)
-        .map(|&(_, c1, _, c2)| (c1.max(left), c2.min(right)))
-        .collect();
-    covered.sort_unstable();
-    let mut mask = Vec::new();
-    let mut cursor = left;
-    for (start, end) in covered {
-        if cursor < start {
-            mask.push((row, cursor, row, start - 1));
-        }
-        cursor = cursor.max(end.saturating_add(1));
-        if cursor > right {
-            break;
-        }
-    }
-    if cursor <= right {
-        mask.push((row, cursor, row, right));
-    }
-    mask
+    fill_missing_dv_mask(sh, &[(row, left, row, right)])
 }
 
 // ============================================================================
@@ -2328,6 +2431,80 @@ mod tests {
         // Mapping a source DV covering columns 1..=3 (compact 1..=3) hits ONLY col 1 (col 2..=3 masked out).
         let mapped = plan.map_source_rects(&[(0, 1, 0, 3)]);
         assert_eq!(mapped, vec![(3, 1, 3, 1)]);
+    }
+
+    #[test]
+    fn fill_missing_dv_mask_handles_unsorted_and_overlapping_multi_row_rules() {
+        // Scenario A: unsorted sh.dv (row 5 before row 1) must still protect (1,0,1,0).
+        let mut sh_unsorted = Sheet::new("Unsorted");
+        sh_unsorted.dv.push(DataValidation {
+            ranges: vec![(5, 0, 5, 1)],
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "9".into(),
+            ..Default::default()
+        });
+        sh_unsorted.dv.push(DataValidation {
+            ranges: vec![(1, 0, 1, 0)],
+            kind: DvKind::List,
+            f1: r#""Keep""#.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            fill_missing_dv_mask(&sh_unsorted, &[(1, 0, 1, 1)]),
+            vec![(1, 1, 1, 1)]
+        );
+
+        // Scenario B: multi-row (0,0,5,0) overlapping single-row (1,2,1,2) on row 1.
+        let mut sh_overlap = Sheet::new("Overlap");
+        sh_overlap.dv.push(DataValidation {
+            ranges: vec![(0, 0, 5, 0)],
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "9".into(),
+            ..Default::default()
+        });
+        sh_overlap.dv.push(DataValidation {
+            ranges: vec![(1, 2, 1, 2)],
+            kind: DvKind::List,
+            f1: r#""Keep2""#.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            fill_missing_dv_mask(&sh_overlap, &[(1, 0, 1, 3)]),
+            vec![(1, 1, 1, 1), (1, 3, 1, 3)]
+        );
+
+        // Scenario C: multi-row target with unsorted, overlapping & adjacent cuts produces
+        // strictly ordered disjoint row bands compatible with `remaining_ranges`.
+        let mut sh_multi = Sheet::new("Multi");
+        sh_multi.dv.push(DataValidation {
+            ranges: vec![(2, 1, 5, 2), (0, 0, 2, 0), (1, 3, 1, 3)],
+            kind: DvKind::Whole,
+            f1: "0".into(),
+            f2: "10".into(),
+            ..Default::default()
+        });
+        let mask = fill_missing_dv_mask(&sh_multi, &[(0, 0, 3, 3)]);
+        assert_eq!(
+            mask,
+            vec![
+                (0, 1, 0, 3),
+                (1, 1, 1, 2),
+                (2, 3, 2, 3),
+                (3, 0, 3, 0),
+                (3, 3, 3, 3),
+            ]
+        );
+        // Verify row-band invariant: bands have non-overlapping strictly increasing row spans.
+        let bands: Vec<&[Rect]> = mask.chunk_by(|a, b| a.0 == b.0 && a.2 == b.2).collect();
+        for pair in bands.windows(2) {
+            assert!(pair[0][0].2 < pair[1][0].0);
+        }
+        // Existing rules must remain untouched when `remaining_ranges` cuts by `mask`.
+        assert_eq!(remaining_ranges(&[(0, 0, 2, 0)], &mask), vec![(0, 0, 2, 0)]);
+        assert_eq!(remaining_ranges(&[(1, 3, 1, 3)], &mask), vec![(1, 3, 1, 3)]);
+        assert_eq!(remaining_ranges(&[(2, 1, 5, 2)], &mask), vec![(2, 1, 5, 2)]);
     }
 
     #[test]

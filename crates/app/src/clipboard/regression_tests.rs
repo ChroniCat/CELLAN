@@ -2899,4 +2899,77 @@ fn m3a_table_auto_expand_fill_missing_only_preserves_independent_dv_and_styles()
         dv::find(&sh_direct.dv, 1, 1).map(|d| d.f2.as_str()),
         Some("50")
     );
+
+    // Regression: unsorted sh.dv (row 5 before row 1) AND overlapping multi-row + single-row rules
+    // must BOTH be preserved intact by unmasked FillMissingOnly paste_plan.
+    let mut sh_unsorted = Sheet::new("UnsortedDirect");
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(0, 0, 0, 3)],
+        kind: DvKind::Whole,
+        f1: "1".into(),
+        f2: "50".into(),
+        ..Default::default()
+    });
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(5, 0, 5, 1)],
+        kind: DvKind::List,
+        f1: r#""Row5""#.into(),
+        ..Default::default()
+    });
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(0, 0, 5, 0)],
+        kind: DvKind::List,
+        f1: r#""MultiRowColA""#.into(),
+        ..Default::default()
+    });
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(1, 2, 1, 2)],
+        kind: DvKind::List,
+        f1: r#""SingleRowColC""#.into(),
+        ..Default::default()
+    });
+    let copied4 = super::CopiedValidations::capture(&sh_unsorted, (0, 0, 0, 3), None, None);
+    let plan4 = CellTransferPlan::new(
+        CellTransferPolicy::for_op(TransferOpKind::TableAutoExpand),
+        Some(0),
+        0,
+        SourceAxis::Contiguous { start: 0, len: 1 },
+        SourceAxis::Contiguous { start: 0, len: 4 },
+        1,
+        4,
+        1,
+        1,
+        MappedRows::contiguous(1, 1).unwrap(),
+        0,
+        false,
+        false,
+        None,
+    );
+    copied4.paste_plan(&mut sh_unsorted, &plan4);
+    // Col 0 (multi-row rule) & Col 2 (single-row rule) must stay untouched; Cols 1 & 3 filled!
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 0).map(|d| d.f1.as_str()),
+        Some(r#""MultiRowColA""#),
+        "multi-row DV on col A must not be overwritten"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 2).map(|d| d.f1.as_str()),
+        Some(r#""SingleRowColC""#),
+        "single-row DV on col C must not be overwritten"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 1).map(|d| d.f2.as_str()),
+        Some("50"),
+        "uncovered gap col B must be filled"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 3).map(|d| d.f2.as_str()),
+        Some("50"),
+        "uncovered gap col D must be filled"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 5, 1).map(|d| d.f1.as_str()),
+        Some(r#""Row5""#),
+        "unrelated row 5 DV must stay intact"
+    );
 }
