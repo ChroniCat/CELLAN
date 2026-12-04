@@ -3223,6 +3223,8 @@ fn phase7_f2_new_guest_against_legacy_host_gates_axis_permute_and_handles_v0_sna
             nonce,
             salt: sheetcore::wire::b64_encode(&salt),
             room_salt: sheetcore::wire::b64_encode(&room_salt),
+            protocol_gen: 0,
+            min_protocol_gen: 0,
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');
@@ -4369,4 +4371,366 @@ fn room_clear_all_whole_column_with_col_style_and_dv_converges_and_undoes() {
             && h.wb.sheet(0).value(4, 14) == Value::Empty
             && h.wb.sheet(0).dv == g.wb.sheet(0).dv
     });
+}
+
+#[test]
+fn m3c_protocol_rejection_preserves_unsaved_edits_outbox_failover_autoupdate_and_file_compat() {
+    use sheetcore::{
+        Cell, Value,
+        sync::{
+            Op, PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED, ProtocolNegotiation, ValueWire,
+        },
+    };
+    use std::time::Duration;
+
+    let env = crate::test_env::TestEnv::new("m3c-safe-degrade-and-failover");
+    let shared_path = env.path("shared-budget.xlsx");
+
+    // 1. Seed a real Gen 3 host & guest room with saved baseline file.
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("初始科目".into()),
+                formula: None,
+            },
+        );
+        wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(1000.0),
+                formula: None,
+            },
+        );
+    });
+    sheetcore::xlsx::save_atomic(&shared_path, &host.wb).unwrap();
+    guest.wb.path = Some(shared_path.clone());
+    guest.doc.collab.auto_share = true;
+
+    // 2. Adjacent generation (N <-> N-1) ProtocolUpgradeNotice shows non-blocking Info notice
+    //    with CheckUpdate action without breaking live collaboration.
+    {
+        let net = guest.net.as_ref().unwrap();
+        let neg = ProtocolNegotiation::UpgradeRecommended {
+            local_gen: PROTOCOL_GEN_CURRENT,
+            peer_gen: PROTOCOL_GEN_MIN_SUPPORTED,
+            min_required: PROTOCOL_GEN_MIN_SUPPORTED,
+        };
+        net.inject_event_for_test(crate::net::NetEvent::ProtocolUpgradeNotice {
+            negotiation: neg,
+            message: neg
+                .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None)
+                .unwrap(),
+        });
+    }
+    tick_ui_frame(&mut guest);
+    assert!(guest.net.is_some(), "N <-> N-1 upgrade notice must keep live session active");
+    let info_notice = guest
+        .doc
+        .load
+        .notice
+        .as_ref()
+        .expect("ProtocolUpgradeNotice must show NoticeBanner");
+    assert_eq!(info_notice.level, crate::NoticeLevel::Info);
+    assert_eq!(info_notice.tag, Some("collab_protocol_upgrade"));
+    assert!(
+        info_notice
+            .actions
+            .iter()
+            .any(|(_, a)| matches!(a, crate::NoticeAction::CheckUpdate)),
+        "upgrade notice must expose NoticeAction::CheckUpdate"
+    );
+
+    // 3. Reconnect / Rejoin rejection safe-degrade:
+    //    Guest holds unsaved local edit + offline rejoin_outbox + a stale remote peer lock on B2.
+    guest.wb.sheet_mut(0).set(
+        2,
+        0,
+        Cell {
+            value: Value::Text("本地未保存凭证".into()),
+            formula: None,
+        },
+    );
+    guest.wb.dirty = true;
+    let offline_op = Op {
+        sheet: 0,
+        row: 2,
+        col: 1,
+        value: ValueWire::Number(888.5),
+        formula: None,
+        ts: 999,
+        site: guest.net.as_ref().unwrap().site,
+    };
+    guest.doc.collab.rejoin_outbox = Some((guest.doc_uid, vec![offline_op.clone()]));
+    let _ = guest
+        .doc
+        .collab
+        .locks
+        .request(0, 1, 1, 99, "其他同事", 10);
+    guest.doc.collab.room_lost = true;
+
+    {
+        let net = guest.net.as_ref().unwrap();
+        let reason = ProtocolNegotiation::RejectedTooOld {
+            local_gen: PROTOCOL_GEN_CURRENT,
+            peer_gen: 5,
+            min_required: 4,
+        }
+        .denial_message(sheetcore::sync::ProtocolRole::Guest)
+        .unwrap();
+        net.inject_event_for_test(crate::net::NetEvent::Denied(reason));
+    }
+    tick_ui_frame(&mut guest);
+
+    // Must cleanly detach into standalone editing with ZERO data loss and clear upgrade guidance.
+    assert!(guest.net.is_none(), "protocol rejection must close incompatible net handle");
+    assert!(!guest.doc.collab.room_lost, "stale room_lost flag must clear");
+    assert!(!guest.doc.collab.auto_share, "auto_share must pause to avoid 3s reject loop");
+    assert!(
+        guest.doc.collab.locks.is_empty(),
+        "stale remote locks must clear so standalone editing is completely unblocked"
+    );
+    assert_eq!(
+        guest.wb.sheet(0).value(2, 0),
+        Value::Text("本地未保存凭证".into()),
+        "local unsaved workbook edits MUST be preserved on protocol rejection"
+    );
+    assert!(guest.wb.dirty, "dirty flag must remain true for unsaved local edits");
+    assert_eq!(
+        guest
+            .doc
+            .collab
+            .rejoin_outbox
+            .as_ref()
+            .map(|(_, ops)| ops.len()),
+        Some(1),
+        "offline rejoin_outbox MUST NOT be discarded on protocol rejection"
+    );
+    let warn_notice = guest
+        .doc
+        .load
+        .notice
+        .as_ref()
+        .expect("protocol rejection must display upgrade guidance banner");
+    assert_eq!(warn_notice.level, crate::NoticeLevel::Warn);
+    assert_eq!(warn_notice.tag, Some("collab_protocol_upgrade"));
+    assert!(warn_notice.detail.contains("升级客户端") && warn_notice.detail.contains("保留"));
+    assert!(
+        warn_notice
+            .actions
+            .iter()
+            .any(|(_, a)| matches!(a, crate::NoticeAction::CheckUpdate)),
+        "rejection banner must expose CheckUpdate so intranet auto-update stays unblocked"
+    );
+    assert!(
+        guest
+            .dialogs
+            .collab_chart_app
+            .members_join_error
+            .as_deref()
+            .is_some_and(sheetcore::sync::is_protocol_upgrade_message)
+    );
+
+    // Standalone local editing works immediately — including on the cell previously locked by remote peer!
+    guest.sel = (1, 1);
+    guest.sel_end = (1, 1);
+    guest.begin_edit(Some("单机继续编辑".into()));
+    assert!(guest.commit_edit(None), "standalone commit_edit should succeed after rejection");
+    assert_eq!(
+        guest.wb.sheet(0).value(1, 1),
+        Value::Text("单机继续编辑".into()),
+        "standalone local edit on previously remote-locked cell must succeed"
+    );
+    // Auto-update channel remains unblocked after protocol rejection (NoticeAction::CheckUpdate -> check_update opens dialog).
+    guest.app.update_ui.installed_ready_version = Some("9.99".into());
+    guest.check_update();
+    assert!(
+        guest.app.update_ui.dialog_open,
+        "auto-update channel must remain available after protocol rejection"
+    );
+
+    // 4. Host Failover / Election Takeover path:
+    //    4a) Disconnected guest seeing an incompatible failover `.lock` card refuses cleanly
+    //        at discovery before connecting and keeps local edits + outbox intact.
+    let mut failover_guest = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    failover_guest.wb = guest.wb.clone();
+    failover_guest.wb.path = Some(shared_path.clone());
+    failover_guest.wb.dirty = true;
+    failover_guest.doc.collab.room_lost = true;
+    failover_guest.doc.collab.auto_share = true;
+    failover_guest.doc.collab.rejoin_outbox = Some((failover_guest.doc_uid, vec![offline_op]));
+    // Simulate still having a disconnected guest Net handle (room_lost failover scenario).
+    let (dummy_host, dummy_port) = crate::net::host_for_test(11, "OldHost", "doc", "pw");
+    failover_guest.net = Some(
+        crate::net::join(
+            12,
+            "FailoverGuest".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{dummy_port}"),
+            "pw".into(),
+        )
+        .unwrap(),
+    );
+    let incompatible_lock = crate::session_lock::LockInfo {
+        file: "shared-budget.xlsx".into(),
+        host: "127.0.0.1:19999".into(),
+        hosts: vec!["127.0.0.1:19999".into()],
+        user: "OldFailoverHost".into(),
+        machine: "PC-OLD".into(),
+        pid: 4242,
+        beat: crate::session_lock::now_secs(),
+        session: "sess-old-gen1".into(),
+        started_ms: 1000,
+        secret: "sec".into(),
+        peer_count: Some(2),
+        protocol_gen: Some(1),
+        min_protocol_gen: Some(1),
+    };
+    failover_guest.join_lock(&incompatible_lock);
+    assert!(
+        failover_guest.net.is_none(),
+        "failover join_lock to Gen 1 host must refuse before connecting"
+    );
+    assert!(!failover_guest.doc.collab.auto_share);
+    assert_eq!(
+        failover_guest.wb.sheet(0).value(2, 0),
+        Value::Text("本地未保存凭证".into()),
+        "failover protocol rejection must preserve local edits"
+    );
+    assert!(
+        failover_guest
+            .doc
+            .collab
+            .rejoin_outbox
+            .as_ref()
+            .is_some_and(|(_, ops)| ops.len() == 1),
+        "failover protocol rejection must preserve offline outbox"
+    );
+    assert!(
+        failover_guest
+            .doc
+            .load
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.detail.contains("升级宿主"))
+    );
+    dummy_host.shutdown();
+
+    //    4b) Promoted Gen 3 host publishes proto_gen=3 / min_proto_gen=2 in `.lock` and refuses Gen 1 peers.
+    let promo_path = env.path("failover-promoted.xlsx");
+    sheetcore::xlsx::save_atomic(&promo_path, &guest.wb).unwrap();
+    let mut promoter = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    promoter.wb = guest.wb.clone();
+    promoter.wb.path = Some(promo_path.clone());
+    promoter.doc.collab.room_password = "promo-pw".into();
+    promoter.dialogs.collab_chart_app.join_addr = "127.0.0.1:1".into();
+    promoter.promote_to_host();
+    let promoted_net = promoter
+        .net
+        .as_ref()
+        .expect("promote_to_host must start Gen 3 host");
+    assert!(promoted_net.hosting);
+    let promo_lock = crate::session_lock::read(&promo_path)
+        .expect("promoted host must publish .lock card");
+    assert_eq!(promo_lock.protocol_gen, Some(PROTOCOL_GEN_CURRENT));
+    assert_eq!(promo_lock.min_protocol_gen, Some(PROTOCOL_GEN_MIN_SUPPORTED));
+    // Verify promoted host refuses a Gen 1 peer over real TCP.
+    {
+        use std::io::{BufRead, BufReader, Write};
+        let stream = std::net::TcpStream::connect(("127.0.0.1", promoted_net.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream);
+        let mut ch_line = String::new();
+        r.read_line(&mut ch_line).unwrap();
+        let sheetcore::sync::Msg::ChallengeSalt {
+            nonce,
+            salt,
+            room_salt,
+            protocol_gen,
+            min_protocol_gen,
+        } = serde_json::from_str(ch_line.trim()).unwrap()
+        else {
+            panic!("promoted host must send ChallengeSalt");
+        };
+        assert_eq!(protocol_gen, PROTOCOL_GEN_CURRENT);
+        assert_eq!(min_protocol_gen, PROTOCOL_GEN_MIN_SUPPORTED);
+        let rk = sheetcore::wire::RoomKey::derive(
+            "promo-pw",
+            &sheetcore::wire::b64_decode(&room_salt).unwrap(),
+        );
+        let mut sess = sheetcore::wire::Session::client_side(
+            &rk,
+            &sheetcore::wire::b64_decode(&salt).unwrap(),
+        );
+        let gen1_hello = serde_json::json!({
+            "t": "Hello", "site": 55, "name": "OldClient", "doc": promoter.wb.title(),
+            "proof": rk.proof(nonce), "auth": "old-55",
+            "protocol_gen": 1, "min_protocol_gen": 1, "reorder_tx": false
+        });
+        let mut sealed = sess.seal(&gen1_hello.to_string());
+        sealed.push('\n');
+        w.write_all(sealed.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).unwrap();
+        let plain = sess.open(resp_line.trim()).unwrap();
+        let resp: sheetcore::sync::Msg = serde_json::from_str(&plain).unwrap();
+        assert!(
+            matches!(resp, sheetcore::sync::Msg::Denied { ref reason } if reason.contains("升级客户端")),
+            "promoted host must reject Gen 1 peer, got {resp:?}"
+        );
+    }
+    promoter.leave_session();
+
+    // 5. Persistent user file formats (XLSX + BIFF8 XLS + AutoRecover snapshot) remain 100% compatible.
+    let xlsx_out = env.path("standalone-after-reject.xlsx");
+    sheetcore::xlsx::save_atomic(&xlsx_out, &guest.wb).unwrap();
+    let reloaded_xlsx = sheetcore::xlsx::load(&xlsx_out).unwrap();
+    assert_eq!(
+        reloaded_xlsx.sheet(0).value(2, 0),
+        Value::Text("本地未保存凭证".into())
+    );
+    assert_eq!(
+        reloaded_xlsx.sheet(0).value(1, 1),
+        Value::Text("单机继续编辑".into())
+    );
+
+    let xls_out = env.path("standalone-after-reject.xls");
+    sheetcore::xlsx::save_atomic(&xls_out, &guest.wb).unwrap();
+    let reloaded_xls = sheetcore::xlsx::load(&xls_out).unwrap();
+    assert_eq!(
+        reloaded_xls.sheet(0).value(2, 0),
+        Value::Text("本地未保存凭证".into())
+    );
+    assert_eq!(
+        reloaded_xls.sheet(0).value(1, 1),
+        Value::Text("单机继续编辑".into())
+    );
+
+    let rec_entry = crate::recovery::RecoveryEntry {
+        token: crate::recovery::make_token(std::process::id(), guest.doc_uid),
+        title: guest.wb.title(),
+        original_path: Some(shared_path.display().to_string()),
+        saved_unix_secs: crate::session_lock::now_secs(),
+        pid: std::process::id(),
+        doc_uid: guest.doc_uid,
+        ext: "xlsx".into(),
+    };
+    crate::recovery::write_recovery_snapshot(&rec_entry, &guest.wb).unwrap();
+    let reloaded_rec = sheetcore::xlsx::load(&rec_entry.snapshot_path()).unwrap();
+    assert_eq!(
+        reloaded_rec.sheet(0).value(2, 0),
+        Value::Text("本地未保存凭证".into())
+    );
+    assert_eq!(
+        reloaded_rec.sheet(0).value(1, 1),
+        Value::Text("单机继续编辑".into())
+    );
+
+    host.leave_session();
 }
