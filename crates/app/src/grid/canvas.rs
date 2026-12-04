@@ -669,7 +669,7 @@ impl SheetApp {
                 }
                 if !readonly && !dumping && !self.dialog_modal && self.pic_drag.is_none() {
                     let bar_y = (rect.top() - 30.0).max(origin.y + hh + 2.0);
-                    let bar_x = rect.left().clamp(origin.x + head_w + 2.0, (resp.rect.right() - 250.0).max(origin.x + head_w + 2.0));
+                    let bar_x = rect.left().clamp(origin.x + head_w + 2.0, (resp.rect.right() - 410.0).max(origin.x + head_w + 2.0));
                     egui::Area::new(egui::Id::new("pic_float_toolbar"))
                         .fixed_pos(egui::pos2(bar_x, bar_y))
                         .order(egui::Order::Foreground)
@@ -683,6 +683,8 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
+                                        if ui.small_button("嵌入单元格").on_hover_text("转为单元格内嵌图片（随行排序筛选）").clicked() { pic_bar_act = Some((i, 7)); }
+                                        if ui.small_button("贴合单元格").on_hover_text("保持比例居中贴合当前单元格").clicked() { pic_bar_act = Some((i, 8)); }
                                         if ui.small_button("旋转90°").clicked() { pic_bar_act = Some((i, 1)); }
                                         if ui.small_button("裁剪").clicked() { pic_bar_act = Some((i, 2)); }
                                         if ui.small_button("置顶").clicked() { pic_bar_act = Some((i, 3)); }
@@ -703,6 +705,8 @@ impl SheetApp {
                 4 => self.pic_zorder(pi, false),
                 5 => self.pic_duplicate(pi),
                 6 => self.pic_delete(pi),
+                7 => self.pic_embed_in_cell(pi),
+                8 => self.pic_fit_to_cell(pi),
                 _ => {}
             }
         }

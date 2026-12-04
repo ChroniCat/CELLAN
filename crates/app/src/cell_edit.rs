@@ -1357,6 +1357,7 @@ impl SheetApp {
     /// 打开一个新文档时把编辑态清干净
     pub(crate) fn reset_editor_state(&mut self) {
         self.cancel_layout_drags();
+        self.last_grid_hit = None;
         self.clear_cancelled_offline_drafts();
         self.pivot_ui.clear_transient_on_doc_switch();
         self.reset_struct_history();

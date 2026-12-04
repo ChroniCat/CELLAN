@@ -5495,7 +5495,13 @@ impl UndoStack {
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
         let mut style_changes = Vec::new();
-        if action.pictures.is_some() || action.shapes.is_some() {
+        if (action.pictures.is_some() || action.shapes.is_some())
+            && action.deltas.is_empty()
+            && action.merges.is_none()
+            && action.snap_before.is_none()
+            && arrays.is_none()
+            && notes.is_none()
+        {
             if let Some(p) = action.pictures.clone() {
                 if let Some(sheet) = sheets.get_mut(p.sheet) {
                     sheet.pictures = p.before;
@@ -5575,6 +5581,26 @@ impl UndoStack {
             arr.apply(sheets, false, &mut touched);
         }
         skipped = excluded.len();
+        if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
+            if let Some(p) = action.pictures.clone() {
+                if let Some(sheet) = sheets.get_mut(p.sheet) {
+                    sheet.pictures = p.before;
+                    for &(cid, before, _) in &p.chart_depths {
+                        if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == cid) {
+                            ch.picture_depth = before;
+                            sheet.charts_dirty = true;
+                        }
+                    }
+                    sheet.pictures_dirty = true;
+                }
+            }
+            if let Some(sh) = action.shapes.clone() {
+                if let Some(sheet) = sheets.get_mut(sh.sheet) {
+                    sheet.textboxes = sh.before;
+                    sheet.textboxes_dirty = true;
+                }
+            }
+        }
         if let Some(ref mut note_edit) = notes {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, false, &mut skipped);
@@ -5691,7 +5717,13 @@ impl UndoStack {
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
         let mut style_changes = Vec::new();
-        if action.pictures.is_some() || action.shapes.is_some() {
+        if (action.pictures.is_some() || action.shapes.is_some())
+            && action.deltas.is_empty()
+            && action.merges.is_none()
+            && action.snap_after.is_none()
+            && arrays.is_none()
+            && notes.is_none()
+        {
             if let Some(p) = action.pictures.clone() {
                 if let Some(sheet) = sheets.get_mut(p.sheet) {
                     sheet.pictures = p.after;
@@ -5771,6 +5803,26 @@ impl UndoStack {
             arr.apply(sheets, true, &mut touched);
         }
         skipped = excluded.len();
+        if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
+            if let Some(p) = action.pictures.clone() {
+                if let Some(sheet) = sheets.get_mut(p.sheet) {
+                    sheet.pictures = p.after;
+                    for &(cid, _, after) in &p.chart_depths {
+                        if let Some(ch) = sheet.charts.iter_mut().find(|ch| ch.uid.raw() == cid) {
+                            ch.picture_depth = after;
+                            sheet.charts_dirty = true;
+                        }
+                    }
+                    sheet.pictures_dirty = true;
+                }
+            }
+            if let Some(sh) = action.shapes.clone() {
+                if let Some(sheet) = sheets.get_mut(sh.sheet) {
+                    sheet.textboxes = sh.after;
+                    sheet.textboxes_dirty = true;
+                }
+            }
+        }
         if let Some(ref mut note_edit) = notes {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
                 self.last_meta_sync = note_edit.apply_history(sheets, true, &mut skipped);

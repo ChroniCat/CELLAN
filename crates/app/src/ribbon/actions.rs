@@ -1108,11 +1108,13 @@ impl SheetApp {
             }
             "InsertPivot" => self.open_pivot_create_wizard(None),
             "InsertPicture" => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("图片", &["png", "jpg", "jpeg", "gif", "bmp"])
-                    .pick_file()
+                if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("图片", crate::canvas_objects::SUPPORTED_IMAGE_EXTS)
+                    .pick_files()
                 {
-                    self.insert_picture_file(&p);
+                    if !paths.is_empty() {
+                        self.insert_picture_files_at(&paths, self.sel);
+                    }
                 }
             }
             "InsertTable" => self.make_table(),

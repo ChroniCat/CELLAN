@@ -1451,6 +1451,13 @@ struct CenterChromeKey {
     overlay_fp: u64,
 }
 
+/// 拖入的图片批次（若当前处于模态框或未提交的数据验证草稿中，先排队待完成后再插入）。
+struct PendingImageDrop {
+    paths: Vec<PathBuf>,
+    target: Option<(u32, u32)>,
+    embed_in_cell: bool,
+}
+
 struct SheetApp {
     wps_data_dialog: Option<wps_data_tools::ToolsDialog>,
     view_axes_cache: std::cell::RefCell<Option<ViewAxesCache>>,
@@ -1461,7 +1468,9 @@ struct SheetApp {
     show_load_diag: bool,
     /// C09 导入 CSV 的选择对话框
     dropped_workbooks: std::collections::VecDeque<PathBuf>,
+    dropped_images: std::collections::VecDeque<PendingImageDrop>,
     drop_waits_for_edit: bool,
+    last_grid_hit: Option<grid::GridHitSnapshot>,
     csv_dlg: Option<CsvDlg>,
     csv_job: Option<csv_import::PendingImport>,
     sheet_idx: usize,
@@ -3165,7 +3174,9 @@ impl SheetApp {
             load_diag: None,
             show_load_diag: false,
             dropped_workbooks: Default::default(),
+            dropped_images: Default::default(),
             drop_waits_for_edit: false,
+            last_grid_hit: None,
             csv_dlg: None,
             csv_job: None,
             sheet_idx: 0,
@@ -3924,28 +3935,48 @@ impl SheetApp {
         }
     }
 
+    /// OS 文件拖放期间读取实时鼠标逻辑坐标（Windows 原生 OLE 拖放不派发 `CursorMoved`，
+    /// 优先用 `GetCursorPos + ScreenToClient`，测试或非 Windows 回退到 egui 指针坐标）。
+    pub(crate) fn drop_pointer_pos(&self, ctx: &egui::Context) -> Option<egui::Pos2> {
+        win_chrome::live_cursor_client_pos(ctx.pixels_per_point()).or_else(|| {
+            ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        })
+    }
+
+    /// OS 文件拖放期间读取实时 Shift 修饰键状态（按住 Shift 拖入图片直接嵌入单元格）。
+    pub(crate) fn drop_shift_held(&self, ctx: &egui::Context) -> bool {
+        win_chrome::shift_key_down() || ctx.input(|i| i.modifiers.shift)
+    }
+
     fn open_dropped_workbooks(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            // Windows OLE DragOver 不派发 CursorMoved，悬停期间低频重绘以实时跟踪目标单元格与 Shift 状态
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         if !dropped.is_empty() {
+            let drop_pos = self.drop_pointer_pos(ctx);
+            let embed_in_cell = self.drop_shift_held(ctx);
             let mut dropped_dirs = Vec::new();
+            let mut dropped_images = Vec::new();
             let mut dropped_files = Vec::new();
             for file in dropped {
                 if let Some(path) = file.path {
                     if path.is_dir() {
                         dropped_dirs.push(path);
+                    } else if canvas_objects::is_supported_image_path(&path) {
+                        dropped_images.push(path);
                     } else {
                         dropped_files.push(path);
                     }
                 }
             }
             if !dropped_dirs.is_empty() {
-                let drop_pos =
-                    ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
                 let dropped_on_ai = self
                     .ai
                     .ai_panel_rect
                     .is_some_and(|r| drop_pos.is_some_and(|p| r.contains(p)));
-                let only_dirs = dropped_files.is_empty();
+                let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
                 if self.ai.open || dropped_on_ai || only_dirs {
                     if !self.ai.open {
                         self.ai.open = true;
@@ -3973,6 +4004,18 @@ impl SheetApp {
                     }
                 }
             }
+            if !dropped_images.is_empty() {
+                let target = if self.has_open_workbook && !self.show_start && !self.backstage {
+                    drop_pos.and_then(|p| self.grid_cell_at_pos(p))
+                } else {
+                    None
+                };
+                self.dropped_images.push_back(PendingImageDrop {
+                    paths: dropped_images,
+                    target,
+                    embed_in_cell,
+                });
+            }
             for path in dropped_files {
                 let supported = path
                     .extension()
@@ -3989,19 +4032,18 @@ impl SheetApp {
                 }
             }
         }
-        if self.dropped_workbooks.is_empty()
-            || self.dialog_modal
+        let modal_blocked = self.dialog_modal
             || self.csv_dlg.is_some()
             || self.csv_job.is_some()
             || self.pw_prompt.is_some()
             || self.dv_alert.is_some()
             || self.sort_warn_dlg.is_some()
             || self.tab_close_confirm.is_some()
-            || self.tasks.open_path.is_some()
-        {
+            || self.tasks.open_path.is_some();
+        if modal_blocked || (self.dropped_images.is_empty() && self.dropped_workbooks.is_empty()) {
             return;
         }
-        // Let the user finish an invalid cell entry before switching documents.
+        // Let the user finish an invalid cell entry before switching documents or inserting dropped images.
         if self.drop_waits_for_edit && self.editing.is_some() {
             return;
         }
@@ -4010,6 +4052,20 @@ impl SheetApp {
             return;
         }
         self.drop_waits_for_edit = false;
+        if let Some(batch) = self.dropped_images.pop_front() {
+            if !self.has_open_workbook {
+                self.new_document();
+            }
+            self.show_start = false;
+            self.backstage = false;
+            let anchor = batch.target.unwrap_or(self.sel);
+            if batch.embed_in_cell {
+                self.insert_cell_image_files_at(&batch.paths, anchor);
+            } else {
+                self.insert_picture_files_at(&batch.paths, anchor);
+            }
+            ctx.request_repaint();
+        }
         if let Some(path) = self.dropped_workbooks.pop_front() {
             self.backstage = false;
             self.open_any(path);
