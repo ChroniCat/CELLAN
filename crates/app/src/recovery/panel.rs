@@ -389,121 +389,512 @@ impl SheetApp {
         if !self.recovery_dlg_open {
             return;
         }
+        let pal = theme::palette();
         let mut open = true;
         let mut restore_idx: Option<usize> = None;
         let mut discard_idx: Option<usize> = None;
         let mut discard_all = false;
-        egui::SidePanel::left("document_recovery")
-            .default_width(345.0)
-            .width_range(270.0..=550.0)
-            .show(ctx, |ui| {
-                ui.heading("文档恢复");
-                if let Some(pending) = &self.recovery_open {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("正在读取「{}」…", pending.entry.title));
-                    });
-                    return;
-                }
-                if self.recovery_orphans.is_empty() {
-                    ui.label("当前没有待恢复的草稿。");
-                    if ui.button("关闭").clicked() {
-                        open = false;
-                    }
-                    return;
-                }
-                ui_kit::state_banner(
+        let draft_count = self.recovery_orphans.len();
+        let count_pill = (draft_count > 0).then(|| format!("{draft_count} 份"));
+
+        ui_kit::left_side_panel_card("document_recovery", 356.0, 290.0..=520.0)
+            .fill(pal.surface_subtle())
+            .show(ctx, |ui, inner_w| {
+                let panel_rect = ui.max_rect();
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                let (badge_bg, badge_border, badge_fg) = if draft_count > 0 {
+                    (pal.warn_bg, pal.warn_border(), pal.warn_fg)
+                } else {
+                    (pal.accent_tint, pal.accent_border(), pal.accent)
+                };
+                let hdr_rect = ui_kit::side_panel_header(
                     ui,
-                    ui_kit::StateKind::Warn,
-                    "检测到异常退出前的自动恢复草稿",
-                    "以下副本保存在独立恢复目录中，未覆盖任何原文件。可恢复查看后另存为正式文件。",
+                    crate::ui_icons::Icon::Revision,
+                    badge_bg,
+                    badge_border,
+                    badge_fg,
+                    "文档恢复",
+                    count_pill
+                        .as_deref()
+                        .map(|txt| (txt, pal.warn_bg, pal.warn_border(), pal.warn_fg)),
+                    |ui| {
+                        if ui_kit::close_icon_button(ui, "关闭文档恢复面板").clicked() {
+                            open = false;
+                        }
+                    },
                 );
-                ui.add_space(10.0);
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (idx, item) in self.recovery_orphans.iter().enumerate() {
+
+                let body_rect = Rect::from_min_max(
+                    egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
+                    panel_rect.max,
+                );
+                if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+                    return;
+                }
+                let mut body_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                body_ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                if let Some(pending) = &self.recovery_open {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::same(12))
+                        .show(&mut body_ui, |ui| {
                             egui::Frame::NONE
-                                .fill(theme::palette().card_bg)
-                                .stroke(Stroke::new(1.0, theme::palette().card_border))
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                .corner_radius(10.0)
+                                .shadow(ui_kit::card_shadow(pal, 6, 1))
+                                .inner_margin(egui::Margin::symmetric(14, 16))
                                 .show(ui, |ui| {
+                                    ui.set_width((inner_w - 54.0).max(80.0));
+                                    ui.spacing_mut().item_spacing.y = 8.0;
                                     ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&item.title)
-                                                    .strong()
-                                                    .color(theme::palette().text),
-                                            );
-                                            let sub = match &item.original_path {
-                                                Some(p) => format!("原路径：{p}"),
-                                                None => "未命名新建工作簿".into(),
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(sub)
-                                                    .size(11.0)
-                                                    .color(theme::palette().text_weak),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui_kit::secondary_button(ui, "删除").clicked()
-                                                {
-                                                    discard_idx = Some(idx);
-                                                }
-                                                if ui_kit::primary_button(ui, "恢复打开").clicked()
-                                                {
-                                                    restore_idx = Some(idx);
-                                                }
-                                            },
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.spinner();
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "正在读取「{}」…",
+                                                    pending.entry.title
+                                                ))
+                                                .font(ui_kit::medium_in(ui.ctx(), 13.0))
+                                                .color(pal.text),
+                                            )
+                                            .wrap(),
                                         );
                                     });
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                "正在独立线程中校验并加载恢复副本，不会改动原文件。",
+                                            )
+                                            .size(11.5)
+                                            .color(pal.text_weak),
+                                        )
+                                        .wrap(),
+                                    );
                                 });
-                            ui.add_space(6.0);
-                        }
-                    });
-                if let Some((ref tok, ref mut pw, ref err)) = self.recovery_pw {
-                    if self.recovery_orphans.iter().any(|o| &o.token == tok) {
-                        ui.add_space(6.0);
-                        ui.label("该恢复副本受打开密码保护，请输入密码：");
-                        ui.horizontal(|ui| {
-                            let r = ui.add(
-                                egui::TextEdit::singleline(pw)
-                                    .password(true)
-                                    .desired_width(220.0),
-                            );
-                            if (ui_kit::primary_button(ui, "解密并恢复").clicked()
-                                || (r.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-                            {
-                                if let Some(pos) =
-                                    self.recovery_orphans.iter().position(|o| &o.token == tok)
-                                {
-                                    restore_idx = Some(pos);
-                                }
-                            }
                         });
-                        if !err.is_empty() {
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .color(Color32::from_rgb(196, 43, 28))
-                                    .size(11.0),
-                            );
-                        }
-                    }
+                    return;
                 }
-                ui.add_space(10.0);
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "全部清理").clicked() {
-                        discard_all = true;
-                    }
-                    if ui_kit::secondary_button(ui, "稍后处理").clicked() {
-                        open = false;
-                    }
-                });
+
+                if self.recovery_orphans.is_empty() {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::same(12))
+                        .show(&mut body_ui, |ui| {
+                            egui::Frame::NONE
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                .corner_radius(10.0)
+                                .shadow(ui_kit::card_shadow(pal, 6, 1))
+                                .inner_margin(egui::Margin::symmetric(16, 20))
+                                .show(ui, |ui| {
+                                    ui.set_width((inner_w - 58.0).max(80.0));
+                                    ui.vertical_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 8.0;
+                                        let (br, _) = ui.allocate_exact_size(
+                                            Vec2::splat(38.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect(
+                                            br,
+                                            10.0,
+                                            pal.accent_tint,
+                                            Stroke::new(1.0_f32, pal.accent_border()),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        crate::ui_icons::draw_excel(
+                                            ui.painter(),
+                                            br.shrink(9.0),
+                                            crate::ui_icons::Icon::Sheet,
+                                            pal.accent,
+                                            true,
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("当前没有待恢复的草稿")
+                                                .font(ui_kit::medium_in(ui.ctx(), 13.5))
+                                                .color(pal.text),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(
+                                                    "所有未保存的工作簿恢复副本均已妥善处理或清理。",
+                                                )
+                                                .size(11.5)
+                                                .color(pal.text_weak),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui_kit::secondary_button(ui, "关闭").clicked() {
+                                            open = false;
+                                        }
+                                    });
+                                });
+                        });
+                    return;
+                }
+
+                // 底部固定操作栏（始终锚定在卡片底部，上方列表自然撑满剩余高度）
+                let bot_r = ui_kit::CARD_R.saturating_sub(1);
+                let footer_resp = egui::TopBottomPanel::bottom("recovery_panel_footer")
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(pal.card_bg)
+                            .corner_radius(egui::CornerRadius {
+                                nw: 0,
+                                ne: 0,
+                                sw: bot_r,
+                                se: bot_r,
+                            })
+                            .inner_margin(egui::Margin::symmetric(12, 9)),
+                    )
+                    .show_inside(&mut body_ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui_kit::secondary_button(ui, "全部清理")
+                                .on_hover_text("永久清除以下全部待恢复草稿")
+                                .clicked()
+                            {
+                                discard_all = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui_kit::secondary_button(ui, "稍后处理").clicked() {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                let footer_rect = footer_resp.response.rect;
+                body_ui.painter().line_segment(
+                    [
+                        egui::pos2(footer_rect.left(), footer_rect.top()),
+                        egui::pos2(footer_rect.right(), footer_rect.top()),
+                    ],
+                    Stroke::new(1.0_f32, pal.chrome_separator()),
+                );
+
+                // 中部可滚动草稿卡片区（严格裁切于底部操作栏之上）
+                let avail_list = body_ui.available_rect_before_wrap();
+                let list_rect = Rect::from_min_max(
+                    avail_list.min,
+                    egui::pos2(
+                        avail_list.right(),
+                        footer_rect.top().min(avail_list.bottom()).max(avail_list.top()),
+                    ),
+                );
+                if list_rect.height() > 8.0 {
+                    let mut list_ui = body_ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(list_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    list_ui.set_clip_rect(list_rect.intersect(body_ui.clip_rect()));
+                    egui::ScrollArea::vertical()
+                        .id_salt("recovery_drafts_scroll")
+                        .max_height(list_rect.height())
+                        .auto_shrink([false, false])
+                        .show(&mut list_ui, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 10,
+                                    right: 10,
+                                    top: 10,
+                                    bottom: 10,
+                                })
+                                .show(ui, |ui| {
+                                    let card_outer_w = ui.available_width().max(80.0);
+                                    ui.set_width(card_outer_w);
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                                    // 顶部琥珀提示卡片
+                                    let banner = egui::Frame::NONE
+                                        .fill(pal.warn_bg)
+                                        .stroke(Stroke::new(1.0_f32, pal.warn_border()))
+                                        .corner_radius(10.0)
+                                        .shadow(ui_kit::card_shadow(pal, 4, 1))
+                                        .inner_margin(egui::Margin {
+                                            left: 13,
+                                            right: 10,
+                                            top: 9,
+                                            bottom: 9,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.set_width((card_outer_w - 25.0).max(60.0));
+                                            ui.spacing_mut().item_spacing.y = 3.0;
+                                            ui.label(
+                                                egui::RichText::new("检测到异常退出前的自动恢复草稿")
+                                                    .font(ui_kit::medium_in(ui.ctx(), 12.5))
+                                                    .color(pal.warn_fg),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(
+                                                        "以下副本保存在独立恢复目录中，未覆盖任何原文件。可恢复查看后另存为正式文件。",
+                                                    )
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    let br = banner.response.rect;
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(
+                                            egui::pos2(br.left() + 1.0, br.top() + 5.0),
+                                            egui::pos2(br.left() + 4.0, br.bottom() - 5.0),
+                                        ),
+                                        1.5,
+                                        pal.warn_fg,
+                                    );
+
+                                    // 每份草稿一张独立悬浮白卡
+                                    for (idx, item) in self.recovery_orphans.iter().enumerate() {
+                                        let needs_pw = self
+                                            .recovery_pw
+                                            .as_ref()
+                                            .is_some_and(|(tok, _, _)| tok == &item.token);
+                                        egui::Frame::NONE
+                                            .fill(pal.card_bg)
+                                            .stroke(Stroke::new(
+                                                if needs_pw { 1.25 } else { 1.0 },
+                                                if needs_pw {
+                                                    pal.warn_border()
+                                                } else {
+                                                    pal.card_border
+                                                },
+                                            ))
+                                            .corner_radius(10.0)
+                                            .shadow(ui_kit::card_shadow(pal, 5, 1))
+                                            .inner_margin(egui::Margin::symmetric(11, 10))
+                                            .show(ui, |ui| {
+                                                let cw = (card_outer_w - 24.0).max(60.0);
+                                                ui.set_width(cw);
+                                                ui.spacing_mut().item_spacing.y = 7.0;
+
+                                                // 顶部：文档图标块 + 标题 + 保存时间与格式胶囊
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 9.0;
+                                                    let (tile_r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(30.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter().rect(
+                                                        tile_r,
+                                                        8.0,
+                                                        pal.accent_tint,
+                                                        Stroke::new(1.0_f32, pal.accent_border()),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    crate::ui_icons::draw_excel(
+                                                        ui.painter(),
+                                                        tile_r.shrink(7.0),
+                                                        crate::ui_icons::Icon::Sheet,
+                                                        pal.accent,
+                                                        true,
+                                                    );
+
+                                                    ui.vertical(|ui| {
+                                                        let text_w = (cw - 40.0).max(60.0);
+                                                        ui.set_max_width(text_w);
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&item.title)
+                                                                    .font(ui_kit::medium_in(
+                                                                        ui.ctx(),
+                                                                        13.0,
+                                                                    ))
+                                                                    .color(pal.text),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&item.title);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            let saved_lbl = format_recovery_age(
+                                                                item.saved_unix_secs,
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(saved_lbl)
+                                                                    .size(11.0)
+                                                                    .color(pal.text_weak),
+                                                            );
+                                                            let ext_lbl = if item.ext.is_empty() {
+                                                                ".xlsx".to_string()
+                                                            } else {
+                                                                format!(".{}", item.ext)
+                                                            };
+                                                            let eg = ui.painter().layout_no_wrap(
+                                                                ext_lbl.clone(),
+                                                                FontId::proportional(10.0),
+                                                                pal.text_weak,
+                                                            );
+                                                            let (er, _) = ui.allocate_exact_size(
+                                                                Vec2::new(eg.size().x + 10.0, 16.0),
+                                                                Sense::hover(),
+                                                            );
+                                                            ui.painter().rect(
+                                                                er,
+                                                                4.0,
+                                                                pal.surface_subtle(),
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    pal.chrome_separator(),
+                                                                ),
+                                                                egui::StrokeKind::Inside,
+                                                            );
+                                                            ui.painter().text(
+                                                                er.center(),
+                                                                Align2::CENTER_CENTER,
+                                                                ext_lbl,
+                                                                FontId::proportional(10.0),
+                                                                pal.text_weak,
+                                                            );
+                                                        });
+                                                    });
+                                                });
+
+                                                // 路径来源（截断显示 + 悬浮完整路径，绝不挤压按钮）
+                                                let (sub_short, sub_full) =
+                                                    match &item.original_path {
+                                                        Some(p) => (
+                                                            format!("原路径：{p}"),
+                                                            p.clone(),
+                                                        ),
+                                                        None => (
+                                                            "未命名新建工作簿".into(),
+                                                            "恢复前尚未保存到磁盘的新建工作簿"
+                                                                .into(),
+                                                        ),
+                                                    };
+                                                egui::Frame::NONE
+                                                    .fill(pal.surface_subtle())
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        pal.chrome_separator(),
+                                                    ))
+                                                    .corner_radius(6.0)
+                                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width((cw - 18.0).max(48.0));
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(sub_short)
+                                                                    .size(11.0)
+                                                                    .color(pal.text_weak),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(sub_full);
+                                                    });
+
+                                                // 若当前草稿需要打开密码，直接在卡片内部内嵌密码输入区
+                                                if needs_pw
+                                                    && let Some((_, ref mut pw, ref err)) =
+                                                        self.recovery_pw
+                                                {
+                                                    egui::Frame::NONE
+                                                        .fill(pal.warn_bg)
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            pal.warn_border(),
+                                                        ))
+                                                        .corner_radius(7.0)
+                                                        .inner_margin(egui::Margin::symmetric(9, 7))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width((cw - 20.0).max(48.0));
+                                                            ui.spacing_mut().item_spacing.y = 5.0;
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    "该恢复副本受打开密码保护，请输入密码：",
+                                                                )
+                                                                .size(11.5)
+                                                                .color(pal.warn_fg),
+                                                            );
+                                                            let pw_resp = ui.add(
+                                                                egui::TextEdit::singleline(pw)
+                                                                    .password(true)
+                                                                    .hint_text("输入打开密码")
+                                                                    .desired_width(
+                                                                        ui.available_width(),
+                                                                    ),
+                                                            );
+                                                            if !err.is_empty() {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(err)
+                                                                            .color(pal.err_fg)
+                                                                            .size(11.0),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            }
+                                                            if ui_kit::primary_button(
+                                                                ui,
+                                                                "解密并恢复",
+                                                            )
+                                                            .clicked()
+                                                                || (pw_resp.lost_focus()
+                                                                    && ui.input(|i| {
+                                                                        i.key_pressed(
+                                                                            egui::Key::Enter,
+                                                                        )
+                                                                    }))
+                                                            {
+                                                                restore_idx = Some(idx);
+                                                            }
+                                                        });
+                                                }
+
+                                                // 底部卡片操作条
+                                                let (div_r, _) = ui.allocate_exact_size(
+                                                    Vec2::new(cw, 1.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    div_r,
+                                                    0.0,
+                                                    pal.chrome_separator(),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if ui_kit::primary_button(ui, "恢复打开")
+                                                        .clicked()
+                                                    {
+                                                        restore_idx = Some(idx);
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui_kit::secondary_button(ui, "删除")
+                                                                .on_hover_text(
+                                                                    "永久删除此条自动恢复草稿",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                discard_idx = Some(idx);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                    }
+                                });
+                        });
+                }
             });
         if let Some(idx) = restore_idx {
             let entry = self.recovery_orphans[idx].clone();
@@ -536,5 +927,25 @@ impl SheetApp {
             self.clear_notice_tag("recovery");
         }
         self.recovery_dlg_open = open;
+    }
+}
+
+fn format_recovery_age(saved_unix_secs: u64) -> String {
+    if saved_unix_secs == 0 {
+        return "自动恢复草稿".into();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let diff = now.saturating_sub(saved_unix_secs);
+    if diff < 60 {
+        "刚刚保存".into()
+    } else if diff < 3600 {
+        format!("{} 分钟前保存", diff / 60)
+    } else if diff < 86400 {
+        format!("{} 小时前保存", diff / 3600)
+    } else {
+        format!("{} 天前保存", diff / 86400)
     }
 }
