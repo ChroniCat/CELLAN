@@ -359,25 +359,21 @@ impl StagedWorkbookPatch {
             return Ok(None);
         }
         let mut writes = Vec::with_capacity(edits.len());
-        let mut keys = Vec::with_capacity(edits.len());
-        let mut wire_styles = Vec::new();
-        let need_wire_styles = app.net.is_some();
+        let mut first_key: Option<(u32, u32)> = None;
 
         for ((r, c), edit) in edits {
             let style = if edit.has_style() {
                 let sid = app.wb.sheet(si).style_of(r, c);
                 let mut st = app.wb.styles.get(sid).clone();
                 edit.apply_style(&mut st);
-                let nsid = app.wb.styles.intern(st.clone());
-                if need_wire_styles {
-                    wire_styles.push((r, c, st));
-                }
-                Some(nsid)
+                Some(app.wb.styles.intern(st))
             } else {
                 None
             };
             if edit.cell.is_some() || style.is_some() {
-                keys.push((r, c));
+                if first_key.is_none() {
+                    first_key = Some((r, c));
+                }
                 writes.push(CellWrite {
                     row: r,
                     col: c,
@@ -386,24 +382,22 @@ impl StagedWorkbookPatch {
                 });
             }
         }
-        if writes.is_empty() {
+        let Some((fr, fc)) = first_key else {
             return Ok(None);
-        }
-        let focus = (si, keys[0].0, keys[0].1);
+        };
+        let focus = (si, fr, fc);
         let intent = CellBatchIntent { sheet: si, writes };
         let (entry_id, _) = app
-            .execute_cell_batch_tx_opts(intent, Some(label.to_owned()), focus, false, false)
-            .map_err(|e| e.message().to_owned())?;
-        if !wire_styles.is_empty()
-            && let Some(net) = app.net.as_ref()
-        {
-            for chunk in wire_styles.chunks(sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS) {
-                net.broadcast_style(si, chunk.to_vec());
-            }
-        }
-        let touched: Vec<_> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
-        app.broadcast_cells(&touched);
-        Ok(Some(entry_id))
+            .execute_cell_batch_tx_opts(intent, Some(label.to_owned()), focus, false, true)
+            .map_err(|e| match e {
+                sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked
+                    if !app.status.is_empty() =>
+                {
+                    app.status.clone()
+                }
+                other => other.message().to_owned(),
+            })?;
+        Ok((entry_id > 0).then_some(entry_id))
     }
 
     /// Atomically validate and commit all staged mutations onto `app` on the UI thread.

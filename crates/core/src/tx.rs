@@ -247,6 +247,8 @@ pub enum TxError {
     InvalidDefinedName,
     DuplicateDefinedName,
     InvalidCellCoord,
+    CollabRejected,
+    WriteBlocked,
     NoOp,
 }
 
@@ -260,6 +262,8 @@ impl TxError {
             Self::InvalidDefinedName => "定义名称无效或索引越界",
             Self::DuplicateDefinedName => "名称已存在",
             Self::InvalidCellCoord => "目标单元格坐标超出工作表范围",
+            Self::CollabRejected => "协作冲突或目标单元格已被他人锁定，未执行操作",
+            Self::WriteBlocked => "工作表受保护或当前状态禁止写入，未执行操作",
             Self::NoOp => "操作未产生任何变更",
         }
     }
@@ -276,6 +280,180 @@ impl std::error::Error for TxError {}
 impl From<CellShiftConflict> for TxError {
     fn from(c: CellShiftConflict) -> Self {
         Self::Conflict(c)
+    }
+}
+
+/// Delivery lifecycle boundary of a workbook transaction commit.
+///
+/// Clearly separates three non-interchangeable commit stages:
+/// - [`Self::LocalCommitted`]: Applied to the local workbook (solo session, optimistic guest
+///   write awaiting host confirmation, or offline draft while disconnected).
+/// - [`Self::HostConfirmed`]: Confirmed by the collaborative room authority (host-authored or
+///   acknowledged by the host), safe to retain as confirmed local undo history.
+/// - [`Self::RemoteApplied`]: Applied from a remote peer's confirmed broadcast / snapshot /
+///   idempotent replay; must never be pushed to local undo history or re-broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TxDeliveryState {
+    #[default]
+    LocalCommitted,
+    HostConfirmed,
+    RemoteApplied,
+}
+
+impl TxDeliveryState {
+    pub fn is_local_committed(self) -> bool {
+        matches!(self, Self::LocalCommitted)
+    }
+
+    pub fn is_host_confirmed(self) -> bool {
+        matches!(self, Self::HostConfirmed)
+    }
+
+    pub fn is_remote_applied(self) -> bool {
+        matches!(self, Self::RemoteApplied)
+    }
+
+    /// Whether a commit in this stage may be recorded on the local user's undo stack.
+    pub fn allows_local_undo(self) -> bool {
+        !matches!(self, Self::RemoteApplied)
+    }
+
+    /// Whether a commit in this stage may emit outbound collaborative sync messages.
+    pub fn allows_outbound_sync(self) -> bool {
+        !matches!(self, Self::RemoteApplied)
+    }
+}
+
+/// Single cell whose value, formula, declared-dynamic-formula flag, or dynamic-array spill
+/// ownership actually changed during a transaction. Pure style-only edits are excluded.
+#[derive(Clone, Debug)]
+pub struct TxDataChange {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    pub delta: CellDelta,
+    pub overwrote_spill: bool,
+}
+
+/// Single cell whose effective style ID actually changed during a transaction,
+/// including pure style-only edits where value and formula remained unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxStyleChange {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    pub before_style: u16,
+    pub after_style: u16,
+}
+
+/// Metadata changes produced by a transaction (sheet metadata items, rich-text runs,
+/// overwritten dynamic-array spill ownership records, and defined-name changes).
+#[derive(Clone, Debug, Default)]
+pub struct TxMetaChanges {
+    pub sheet_meta: Vec<(usize, crate::sync::SheetMetaKind)>,
+    pub rich: Vec<CellRichDelta>,
+    pub overwritten_spills: Vec<(usize, u32, u32)>,
+    pub defined_names_changed: bool,
+}
+
+impl TxMetaChanges {
+    pub fn is_empty(&self) -> bool {
+        self.sheet_meta.is_empty()
+            && self.rich.is_empty()
+            && self.overwritten_spills.is_empty()
+            && !self.defined_names_changed
+    }
+}
+
+/// Authoritative separated change sets committed by a transaction.
+///
+/// Explicitly separates actual data changes (value/formula/spill-ownership), actual style
+/// changes (effective style ID), and metadata changes so recalculation, undo history,
+/// revision logs, and collaboration sync never conflate them.
+#[derive(Clone, Debug, Default)]
+pub struct TxChangeSet {
+    pub data: Vec<TxDataChange>,
+    pub styles: Vec<TxStyleChange>,
+    pub meta: TxMetaChanges,
+}
+
+impl TxChangeSet {
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty() && self.styles.is_empty() && self.meta.is_empty()
+    }
+
+    pub fn data_coords(&self) -> Vec<(usize, u32, u32)> {
+        self.data.iter().map(|d| (d.sheet, d.row, d.col)).collect()
+    }
+
+    pub fn style_coords(&self) -> Vec<(usize, u32, u32)> {
+        self.styles.iter().map(|s| (s.sheet, s.row, s.col)).collect()
+    }
+
+    pub fn has_data_changes(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    pub fn has_style_changes(&self) -> bool {
+        !self.styles.is_empty()
+    }
+
+    pub fn has_meta_changes(&self) -> bool {
+        !self.meta.is_empty()
+    }
+}
+
+/// Single effective cell style update carried inside [`TxCollabSync`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxStyleSyncItem {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    pub style_id: u16,
+}
+
+/// Authoritative collaborative synchronization descriptor built directly from committed
+/// data, style, and metadata change sets — NEVER inferred from `RecalcScope`.
+///
+/// Decoupling this payload from `RecalcScope` guarantees that deferred recalculation
+/// (`defer_recalc = true`), pure style edits (`RecalcScope::None`), and same-value
+/// overwrites of dynamic-array spill tail cells never drop collaborative broadcasts.
+#[derive(Clone, Debug, Default)]
+pub struct TxCollabSync {
+    pub cells: Vec<(usize, u32, u32)>,
+    pub styles: Vec<TxStyleSyncItem>,
+    pub meta: Vec<(usize, crate::sync::SheetMetaKind)>,
+    pub rich: Vec<CellRichDelta>,
+    pub overwritten_spills: Vec<(usize, u32, u32)>,
+}
+
+impl TxCollabSync {
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+            && self.styles.is_empty()
+            && self.meta.is_empty()
+            && self.rich.is_empty()
+            && self.overwritten_spills.is_empty()
+    }
+}
+
+/// Portable, workbook-independent collaborative sync payload materialized from a
+/// committed [`TxCommit`] and its source [`Workbook`]. Can be replayed idempotently
+/// onto any replica [`Workbook`] via [`WorkbookTx::apply_remote_sync`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TxCollabPayload {
+    pub cells: Vec<(usize, u32, u32, Cell)>,
+    pub styles: Vec<(usize, u32, u32, crate::style::CellStyle)>,
+    pub meta: Vec<(usize, crate::sync::SheetMetaKind)>,
+    pub rich: Vec<(usize, u32, u32, Option<Vec<crate::richtext::RichRun>>)>,
+}
+
+impl TxCollabPayload {
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+            && self.styles.is_empty()
+            && self.meta.is_empty()
+            && self.rich.is_empty()
     }
 }
 
@@ -681,18 +859,181 @@ impl TxDelta {
     }
 }
 
-/// Result of executing a workbook transaction, ready to be pushed into
-/// `UndoStack::push_tx` and consumed by the UI/host effect runner.
+/// Result of executing a workbook transaction, separating committed data changes,
+/// style changes, metadata changes, reversible undo history, recalculation/UI side
+/// effects, collaborative synchronization payload, and delivery lifecycle stage.
 #[derive(Debug)]
 pub struct TxCommit {
     pub label: String,
     pub focus: (usize, u32, u32),
     pub delta: TxDelta,
+    pub changes: TxChangeSet,
+    pub collab_sync: TxCollabSync,
     pub effects: TxEffects,
+    pub delivery: TxDeliveryState,
     pub by_site: u32,
 }
 
 impl TxCommit {
+    /// Wrap an existing [`TxDelta`] and [`TxEffects`] as a local [`TxCommit`].
+    pub fn from_delta(
+        label: impl Into<String>,
+        focus: (usize, u32, u32),
+        delta: TxDelta,
+        effects: TxEffects,
+        by_site: u32,
+    ) -> Self {
+        let (changes, collab_sync) = match &delta {
+            TxDelta::SparseShift { deltas, .. } => {
+                let (data, styles, sync_cells, sync_styles) = classify_cell_deltas(deltas, &[]);
+                (
+                    TxChangeSet {
+                        data,
+                        styles,
+                        meta: TxMetaChanges::default(),
+                    },
+                    TxCollabSync {
+                        cells: sync_cells,
+                        styles: sync_styles,
+                        ..TxCollabSync::default()
+                    },
+                )
+            }
+            TxDelta::CellBatch {
+                deltas,
+                rich,
+                overwritten_spills,
+                ..
+            } => {
+                let (data, styles, mut sync_cells, sync_styles) =
+                    classify_cell_deltas(deltas, overwritten_spills);
+                append_stripped_rich_sync_coords(rich, &mut sync_cells);
+                (
+                    TxChangeSet {
+                        data,
+                        styles,
+                        meta: TxMetaChanges {
+                            sheet_meta: Vec::new(),
+                            rich: rich.clone(),
+                            overwritten_spills: overwritten_spills.clone(),
+                            defined_names_changed: false,
+                        },
+                    },
+                    TxCollabSync {
+                        cells: sync_cells,
+                        styles: sync_styles,
+                        meta: Vec::new(),
+                        rich: rich.clone(),
+                        overwritten_spills: overwritten_spills.clone(),
+                    },
+                )
+            }
+            TxDelta::DefinedNames { before, after } => {
+                let changed = before != after;
+                (
+                    TxChangeSet {
+                        meta: TxMetaChanges {
+                            defined_names_changed: changed,
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    TxCollabSync::default(),
+                )
+            }
+            _ => (TxChangeSet::default(), TxCollabSync::default()),
+        };
+        Self {
+            label: label.into(),
+            focus,
+            delta,
+            changes,
+            collab_sync,
+            effects,
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site,
+        }
+    }
+
+    /// Wrap a pre-computed cell/rich batch into a unified [`TxCommit`] with separated
+    /// data, style, metadata, recalculation, and collaboration sync sets.
+    pub fn from_cell_batch(
+        label: impl Into<String>,
+        focus: (usize, u32, u32),
+        deltas: Vec<CellDelta>,
+        sheet_ids: Vec<(usize, u64)>,
+        rich: Vec<CellRichDelta>,
+        overwritten_spills: Vec<(usize, u32, u32)>,
+        precision_as_displayed: bool,
+    ) -> Self {
+        let (data, styles, mut sync_cells, sync_styles) =
+            classify_cell_deltas(&deltas, &overwritten_spills);
+        let recalc_cells: Vec<(usize, u32, u32)> =
+            data.iter().map(|d| (d.sheet, d.row, d.col)).collect();
+        append_stripped_rich_sync_coords(&rich, &mut sync_cells);
+
+        let recalc = if precision_as_displayed && !styles.is_empty() {
+            RecalcScope::Full
+        } else if !recalc_cells.is_empty() {
+            RecalcScope::Cells(recalc_cells)
+        } else {
+            RecalcScope::None
+        };
+
+        let mut touched_sheets: Vec<usize> = deltas
+            .iter()
+            .map(|d| d.sheet)
+            .chain(rich.iter().map(|r| r.sheet))
+            .collect();
+        touched_sheets.sort_unstable();
+        touched_sheets.dedup();
+        let has_changes = !deltas.is_empty() || !rich.is_empty();
+
+        let changes = TxChangeSet {
+            data,
+            styles,
+            meta: TxMetaChanges {
+                sheet_meta: Vec::new(),
+                rich: rich.clone(),
+                overwritten_spills: overwritten_spills.clone(),
+                defined_names_changed: false,
+            },
+        };
+        let collab_sync = TxCollabSync {
+            cells: sync_cells,
+            styles: sync_styles,
+            meta: Vec::new(),
+            rich: rich.clone(),
+            overwritten_spills: overwritten_spills.clone(),
+        };
+
+        Self {
+            label: label.into(),
+            focus,
+            delta: TxDelta::CellBatch {
+                deltas: deltas.clone(),
+                sheet_ids,
+                rich,
+                overwritten_spills,
+            },
+            changes,
+            collab_sync,
+            effects: TxEffects {
+                recalc,
+                invalidate_deps: false,
+                invalidate_render_caches: has_changes,
+                coord_changed: false,
+                structural: false,
+                detached_sources: false,
+                revision_deltas: deltas,
+                touched_sheets,
+                new_focus: None,
+            },
+            delivery: TxDeliveryState::LocalCommitted,
+            by_site: 0,
+        }
+    }
+
     /// Wrap a pre-built sheet/workbook [`MetaEdit`] as a unified [`TxCommit`].
     pub fn from_meta(
         label: impl Into<String>,
@@ -718,10 +1059,40 @@ impl TxCommit {
         } else {
             vec![edit.sheet]
         };
+        let rich_changes: Vec<CellRichDelta> = edit
+            .rich
+            .iter()
+            .map(|((r, c), before_cell, after_cell, before_runs, after_runs)| CellRichDelta {
+                sheet: edit.sheet,
+                row: *r,
+                col: *c,
+                before_cell: before_cell.clone(),
+                after_cell: after_cell.clone(),
+                before_runs: before_runs.clone(),
+                after_runs: after_runs.clone(),
+            })
+            .collect();
+        let defined_names_changed = edit.names.is_some();
+        let changes = TxChangeSet {
+            data: Vec::new(),
+            styles: Vec::new(),
+            meta: TxMetaChanges {
+                sheet_meta: Vec::new(),
+                rich: rich_changes.clone(),
+                overwritten_spills: Vec::new(),
+                defined_names_changed,
+            },
+        };
+        let collab_sync = TxCollabSync {
+            rich: rich_changes,
+            ..TxCollabSync::default()
+        };
         Self {
             label: label.into(),
             focus,
             delta: TxDelta::Meta(Box::new(edit)),
+            changes,
+            collab_sync,
             effects: TxEffects {
                 recalc,
                 invalidate_deps,
@@ -733,6 +1104,7 @@ impl TxCommit {
                 touched_sheets,
                 new_focus: None,
             },
+            delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
         }
     }
@@ -748,6 +1120,8 @@ impl TxCommit {
             label: label.into(),
             focus,
             delta: TxDelta::Chart(Box::new(edit)),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
             effects: TxEffects {
                 recalc: RecalcScope::None,
                 invalidate_deps: false,
@@ -759,6 +1133,7 @@ impl TxCommit {
                 touched_sheets: vec![sheet],
                 new_focus: None,
             },
+            delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
         }
     }
@@ -770,6 +1145,7 @@ impl TxCommit {
         edit: PivotUndoEdit,
     ) -> Self {
         let has_inserted_sheet = !edit.inserted_sheets.is_empty();
+        let (data, styles, sync_cells, sync_styles) = classify_cell_deltas(&edit.deltas, &[]);
         let mut touched_cells: Vec<(usize, u32, u32)> = edit
             .deltas
             .iter()
@@ -799,10 +1175,25 @@ impl TxCommit {
         touched_sheets.extend(edit.inserted_sheets.iter().map(|(index, _)| *index));
         touched_sheets.sort_unstable();
         touched_sheets.dedup();
+        let changes = TxChangeSet {
+            data,
+            styles,
+            meta: TxMetaChanges {
+                defined_names_changed: changed_names,
+                ..TxMetaChanges::default()
+            },
+        };
+        let collab_sync = TxCollabSync {
+            cells: sync_cells,
+            styles: sync_styles,
+            ..TxCollabSync::default()
+        };
         Self {
             label: label.into(),
             focus,
             delta: TxDelta::Pivot(Box::new(edit)),
+            changes,
+            collab_sync,
             effects: TxEffects {
                 recalc,
                 invalidate_deps: has_inserted_sheet || changed_names,
@@ -814,6 +1205,7 @@ impl TxCommit {
                 touched_sheets,
                 new_focus: None,
             },
+            delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
         }
     }
@@ -831,7 +1223,10 @@ impl TxCommit {
             label: label.into(),
             focus,
             delta: TxDelta::Structure(history),
+            changes: TxChangeSet::default(),
+            collab_sync: TxCollabSync::default(),
             effects,
+            delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
         }
     }
@@ -840,6 +1235,119 @@ impl TxCommit {
     pub fn with_effects(mut self, effects: TxEffects) -> Self {
         self.effects = effects;
         self
+    }
+
+    /// Attach authoritative collaborative sheet metadata sync items to both
+    /// `changes.meta.sheet_meta` and `collab_sync.meta`.
+    pub fn with_meta_sync(mut self, sync_kinds: Vec<(usize, crate::sync::SheetMetaKind)>) -> Self {
+        self.changes.meta.sheet_meta = sync_kinds.clone();
+        self.collab_sync.meta = sync_kinds;
+        self
+    }
+
+    /// Set the explicit delivery lifecycle state of this commit.
+    pub fn with_delivery(mut self, delivery: TxDeliveryState) -> Self {
+        self.delivery = delivery;
+        if delivery.is_remote_applied() {
+            self.collab_sync = TxCollabSync::default();
+        }
+        self
+    }
+
+    /// Promote a [`TxDeliveryState::LocalCommitted`] commit to [`TxDeliveryState::HostConfirmed`].
+    pub fn mark_host_confirmed(&mut self) {
+        if self.delivery == TxDeliveryState::LocalCommitted {
+            self.delivery = TxDeliveryState::HostConfirmed;
+        }
+    }
+
+    /// Builder form of [`Self::mark_host_confirmed`].
+    pub fn into_host_confirmed(mut self) -> Self {
+        self.mark_host_confirmed();
+        self
+    }
+
+    /// Returns `true` when this commit produced no actual data, style, metadata, or undoable change.
+    pub fn is_noop(&self) -> bool {
+        self.delta.is_empty() && self.changes.is_empty() && self.collab_sync.is_empty()
+    }
+
+    /// Returns `true` when this commit should be pushed onto the local user's [`UndoStack`].
+    ///
+    /// No-op commits and [`TxDeliveryState::RemoteApplied`] commits must never create local undo entries.
+    pub fn should_record_undo(&self) -> bool {
+        !self.delta.is_empty() && self.delivery.allows_local_undo()
+    }
+
+    /// Returns `true` when this commit carries non-empty outbound collaborative sync payloads.
+    pub fn should_broadcast(&self) -> bool {
+        !self.collab_sync.is_empty() && self.delivery.allows_outbound_sync()
+    }
+
+    /// Materialize a portable [`TxCollabPayload`] directly from `self.collab_sync` and `wb`
+    /// without consulting `self.effects.recalc`.
+    pub fn build_collab_payload(&self, wb: &Workbook) -> TxCollabPayload {
+        if !self.should_broadcast() {
+            return TxCollabPayload::default();
+        }
+        let cells = self
+            .collab_sync
+            .cells
+            .iter()
+            .filter_map(|&(si, r, c)| {
+                let sh = wb.sheets.get(si)?;
+                let cell = if sh.spilled.contains(&CellRef::new(r, c)) {
+                    Cell::default()
+                } else {
+                    sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default()
+                };
+                Some((si, r, c, cell))
+            })
+            .collect();
+        let styles = self
+            .collab_sync
+            .styles
+            .iter()
+            .map(|item| {
+                let st = wb.styles.get(item.style_id).clone();
+                (item.sheet, item.row, item.col, st)
+            })
+            .collect();
+        let rich = self
+            .collab_sync
+            .rich
+            .iter()
+            .map(|rd| (rd.sheet, rd.row, rd.col, rd.after_runs.clone()))
+            .collect();
+        TxCollabPayload {
+            cells,
+            styles,
+            meta: self.collab_sync.meta.clone(),
+            rich,
+        }
+    }
+
+    /// Roll back an unconfirmed [`TxDeliveryState::LocalCommitted`] transaction against `wb`
+    /// (for example when rejected by collaborative lock/conflict before host confirmation)
+    /// without ever recording an entry in the caller's confirmed [`UndoStack`].
+    ///
+    /// Returns `true` if rollback succeeded cleanly (or if the commit was a no-op).
+    /// Returns `false` if this commit is already [`TxDeliveryState::HostConfirmed`] or
+    /// [`TxDeliveryState::RemoteApplied`], or if any delta could not be reverted cleanly.
+    pub fn rollback_unconfirmed(self, wb: &mut Workbook) -> bool {
+        if self.delivery != TxDeliveryState::LocalCommitted {
+            return false;
+        }
+        if self.delta.is_empty() {
+            return true;
+        }
+        let mut scratch = crate::undo::UndoStack::new();
+        if scratch.push_tx(self) == 0 {
+            return true;
+        }
+        scratch
+            .undo_workbook(wb, |_, _, _, _| true)
+            .is_some_and(|applied| applied.skipped == 0)
     }
 }
 
@@ -1075,6 +1583,8 @@ impl WorkbookTx {
                     label,
                     focus,
                     delta: TxDelta::Structure(history),
+                    changes: TxChangeSet::default(),
+                    collab_sync: TxCollabSync::default(),
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
                         invalidate_deps: true,
@@ -1086,6 +1596,7 @@ impl WorkbookTx {
                         touched_sheets,
                         new_focus: None,
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
@@ -1109,6 +1620,8 @@ impl WorkbookTx {
                     label,
                     focus,
                     delta: TxDelta::Structure(history),
+                    changes: TxChangeSet::default(),
+                    collab_sync: TxCollabSync::default(),
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
                         invalidate_deps: true,
@@ -1120,6 +1633,7 @@ impl WorkbookTx {
                         touched_sheets,
                         new_focus: None,
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
@@ -1158,6 +1672,8 @@ impl WorkbookTx {
                     label,
                     focus,
                     delta: TxDelta::Structure(history),
+                    changes: TxChangeSet::default(),
+                    collab_sync: TxCollabSync::default(),
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
                         invalidate_deps: true,
@@ -1169,6 +1685,7 @@ impl WorkbookTx {
                         touched_sheets,
                         new_focus: None,
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
@@ -1264,6 +1781,17 @@ impl WorkbookTx {
         let detached_sources = before_meta
             .as_ref()
             .is_some_and(|snapshot| snapshot.detached_source(wb));
+        let (data, styles, sync_cells, sync_styles) = classify_cell_deltas(&deltas, &[]);
+        let changes = TxChangeSet {
+            data,
+            styles,
+            meta: TxMetaChanges::default(),
+        };
+        let collab_sync = TxCollabSync {
+            cells: sync_cells,
+            styles: sync_styles,
+            ..TxCollabSync::default()
+        };
 
         if let Some(before) = before_meta.filter(|s| s.cell_shift_changed_metadata(wb)) {
             touched_sheets.extend(before.foreign_sheets());
@@ -1275,6 +1803,8 @@ impl WorkbookTx {
                 label,
                 focus,
                 delta: TxDelta::Structure(history),
+                changes,
+                collab_sync,
                 effects: TxEffects {
                     recalc: RecalcScope::Full,
                     invalidate_deps: true,
@@ -1286,6 +1816,7 @@ impl WorkbookTx {
                     touched_sheets,
                     new_focus: None,
                 },
+                delivery: TxDeliveryState::LocalCommitted,
                 by_site: 0,
             })
         } else {
@@ -1310,6 +1841,8 @@ impl WorkbookTx {
                     sheet_ids,
                     focus_sheet: sheet_idx,
                 },
+                changes,
+                collab_sync,
                 effects: TxEffects {
                     recalc: RecalcScope::Full,
                     invalidate_deps: true,
@@ -1321,6 +1854,7 @@ impl WorkbookTx {
                     touched_sheets,
                     new_focus: None,
                 },
+                delivery: TxDeliveryState::LocalCommitted,
                 by_site: 0,
             })
         }
@@ -1332,13 +1866,16 @@ impl WorkbookTx {
         label: String,
         focus: (usize, u32, u32),
     ) -> Result<TxCommit, TxError> {
+        use crate::sync::{SheetMetaKind, SheetTabSync};
         match tab {
             SheetTabIntent::Append { sheet } => {
                 let index = wb.sheets.len();
+                let tab_name = sheet.name.clone();
                 if !crate::sheet_ops::insert_sheet(wb, index, sheet) {
                     return Err(TxError::InvalidSheetName);
                 }
                 let identity = wb.sheets[index].identity;
+                let meta = vec![(index, SheetMetaKind::SheetTab(SheetTabSync::Add { name: tab_name }))];
                 Ok(TxCommit {
                     label,
                     focus,
@@ -1348,6 +1885,17 @@ impl WorkbookTx {
                         previous_focus: focus,
                         change: SheetTabChange::Append { removed: None },
                     },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
                         invalidate_deps: true,
@@ -1359,14 +1907,17 @@ impl WorkbookTx {
                         touched_sheets: vec![index],
                         new_focus: Some((index, 0, 0)),
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
             SheetTabIntent::Insert { index, sheet } => {
+                let tab_name = sheet.name.clone();
                 if !crate::sheet_ops::insert_sheet(wb, index, sheet) {
                     return Err(TxError::InvalidSheetName);
                 }
                 let identity = wb.sheets[index].identity;
+                let meta = vec![(index, SheetMetaKind::SheetTab(SheetTabSync::Add { name: tab_name }))];
                 Ok(TxCommit {
                     label,
                     focus,
@@ -1376,6 +1927,17 @@ impl WorkbookTx {
                         previous_focus: focus,
                         change: SheetTabChange::Insert { removed: None },
                     },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
                         invalidate_deps: true,
@@ -1387,6 +1949,7 @@ impl WorkbookTx {
                         touched_sheets: vec![index],
                         new_focus: Some((index, 0, 0)),
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
@@ -1407,6 +1970,7 @@ impl WorkbookTx {
                     None
                 };
                 let touched_sheets = (0..wb.sheets.len()).collect();
+                let meta = vec![(index, SheetMetaKind::SheetTab(SheetTabSync::Delete { index }))];
                 Ok(TxCommit {
                     label,
                     focus,
@@ -1421,6 +1985,17 @@ impl WorkbookTx {
                             pivots: rec.pivots,
                         },
                     },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
                         invalidate_deps: true,
@@ -1432,6 +2007,7 @@ impl WorkbookTx {
                         touched_sheets,
                         new_focus,
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
@@ -1450,6 +2026,7 @@ impl WorkbookTx {
                 let lo = from.min(to);
                 let hi = from.max(to);
                 let touched_sheets = (lo..=hi).collect();
+                let meta = vec![(to, SheetMetaKind::SheetTab(SheetTabSync::Move { from, to }))];
                 Ok(TxCommit {
                     label,
                     focus,
@@ -1458,6 +2035,17 @@ impl WorkbookTx {
                         identity,
                         previous_focus: focus,
                         change: SheetTabChange::Move { from, to },
+                    },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
                     },
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
@@ -1470,6 +2058,7 @@ impl WorkbookTx {
                         touched_sheets,
                         new_focus,
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
@@ -1485,6 +2074,13 @@ impl WorkbookTx {
                 };
                 let after = wb.sheets[index].name.clone();
                 let touched_sheets = (0..wb.sheets.len()).collect();
+                let meta = vec![(
+                    index,
+                    SheetMetaKind::SheetTab(SheetTabSync::Rename {
+                        index,
+                        name: after.clone(),
+                    }),
+                )];
                 Ok(TxCommit {
                     label,
                     focus,
@@ -1498,6 +2094,17 @@ impl WorkbookTx {
                             references,
                         },
                     },
+                    changes: TxChangeSet {
+                        meta: TxMetaChanges {
+                            sheet_meta: meta.clone(),
+                            ..TxMetaChanges::default()
+                        },
+                        ..TxChangeSet::default()
+                    },
+                    collab_sync: TxCollabSync {
+                        meta,
+                        ..TxCollabSync::default()
+                    },
                     effects: TxEffects {
                         recalc: RecalcScope::Full,
                         invalidate_deps: true,
@@ -1509,6 +2116,7 @@ impl WorkbookTx {
                         touched_sheets,
                         new_focus: None,
                     },
+                    delivery: TxDeliveryState::LocalCommitted,
                     by_site: 0,
                 })
             }
@@ -1557,6 +2165,14 @@ impl WorkbookTx {
             label,
             focus,
             delta: TxDelta::DefinedNames { before, after },
+            changes: TxChangeSet {
+                meta: TxMetaChanges {
+                    defined_names_changed: true,
+                    ..TxMetaChanges::default()
+                },
+                ..TxChangeSet::default()
+            },
+            collab_sync: TxCollabSync::default(),
             effects: TxEffects {
                 recalc: RecalcScope::Full,
                 invalidate_deps: true,
@@ -1568,6 +2184,7 @@ impl WorkbookTx {
                 touched_sheets,
                 new_focus: None,
             },
+            delivery: TxDeliveryState::LocalCommitted,
             by_site: 0,
         })
     }
@@ -1587,15 +2204,15 @@ impl WorkbookTx {
             }
         }
         let sh = &wb.sheets[sheet_idx];
-        let mut overwritten_spills = Vec::new();
+        let mut was_spilled = Vec::new();
         if !sh.spilled.is_empty() {
             for w in &batch.writes {
                 if w.cell.is_some() && sh.spilled.contains(&CellRef::new(w.row, w.col)) {
-                    overwritten_spills.push((sheet_idx, w.row, w.col));
+                    was_spilled.push((w.row, w.col));
                 }
             }
-            overwritten_spills.sort_unstable();
-            overwritten_spills.dedup();
+            was_spilled.sort_unstable();
+            was_spilled.dedup();
         }
         let before = crate::undo::capture(&wb.sheets[sheet_idx], sheet_idx, &keys);
         let mut before_rich: Vec<((u32, u32), Cell, Option<Vec<crate::richtext::RichRun>>)> =
@@ -1617,10 +2234,7 @@ impl WorkbookTx {
             for w in batch.writes {
                 if let Some(cell) = w.cell {
                     let changed = match sh.get(w.row, w.col) {
-                        Some(cur) => {
-                            cur.formula != cell.formula
-                                || !crate::undo::undo_values_eq(&cur.value, &cell.value)
-                        }
+                        Some(cur) => cell_input_changed(cur.as_ref(), &cell),
                         None => !cell.is_blank(),
                     };
                     if changed || sh.spilled.contains(&CellRef::new(w.row, w.col)) {
@@ -1634,8 +2248,15 @@ impl WorkbookTx {
                 }
             }
         }
+        let overwritten_spills: Vec<(usize, u32, u32)> = was_spilled
+            .into_iter()
+            .filter(|&(r, c)| !wb.sheets[sheet_idx].spilled.contains(&CellRef::new(r, c)))
+            .map(|(r, c)| (sheet_idx, r, c))
+            .collect();
         let deltas = crate::undo::finish_with_metadata(before, &wb.sheets[sheet_idx], |d| {
-            overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok()
+            overwritten_spills
+                .binary_search(&(d.sheet, d.row, d.col))
+                .is_ok()
         });
         let mut rich = Vec::new();
         if !before_rich.is_empty() {
@@ -1663,32 +2284,401 @@ impl WorkbookTx {
         if has_changes {
             wb.dirty = true;
         }
-        let touched: Vec<(usize, u32, u32)> =
-            deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
-        let recalc = if touched.is_empty() {
-            RecalcScope::None
-        } else {
-            RecalcScope::Cells(touched)
-        };
         let sheet_ids = if has_changes {
             vec![(sheet_idx, wb.sheets[sheet_idx].identity)]
         } else {
             Vec::new()
         };
-        let touched_sheets = if has_changes {
-            vec![sheet_idx]
-        } else {
-            Vec::new()
-        };
-        Ok(TxCommit {
+        Ok(TxCommit::from_cell_batch(
             label,
+            focus,
+            deltas,
+            sheet_ids,
+            rich,
+            overwritten_spills,
+            wb.precision_as_displayed,
+        ))
+    }
+
+    /// Idempotently apply a portable collaborative [`TxCollabPayload`] onto a replica
+    /// [`Workbook`], returning a [`TxCommit`] marked [`TxDeliveryState::RemoteApplied`].
+    ///
+    /// - Replaying the same payload multiple times produces zero changes on subsequent calls
+    ///   (`commit.is_noop() == true`) and does not mark `wb.dirty`.
+    /// - The returned commit has `delivery == TxDeliveryState::RemoteApplied`, so
+    ///   `UndoStack::push_tx` refuses it and `should_broadcast()` is `false`.
+    pub fn apply_remote_sync(
+        wb: &mut Workbook,
+        payload: &TxCollabPayload,
+    ) -> Result<TxCommit, TxError> {
+        use crate::sync::SheetMetaKind;
+
+        for &(si, r, c, _) in &payload.cells {
+            if si >= wb.sheets.len() {
+                return Err(TxError::InvalidSheet);
+            }
+            if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
+                return Err(TxError::InvalidCellCoord);
+            }
+        }
+        for &(si, r, c, _) in &payload.styles {
+            if si >= wb.sheets.len() {
+                return Err(TxError::InvalidSheet);
+            }
+            if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
+                return Err(TxError::InvalidCellCoord);
+            }
+        }
+        for &(si, r, c, _) in &payload.rich {
+            if si >= wb.sheets.len() {
+                return Err(TxError::InvalidSheet);
+            }
+            if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
+                return Err(TxError::InvalidCellCoord);
+            }
+        }
+        for (si, kind) in &payload.meta {
+            let allow_new = matches!(
+                kind,
+                SheetMetaKind::SheetTab(crate::sync::SheetTabSync::Add { .. })
+            );
+            if !allow_new && *si >= wb.sheets.len() {
+                return Err(TxError::InvalidSheet);
+            }
+        }
+
+        let mut data_changes: Vec<TxDataChange> = Vec::new();
+        let mut style_changes: Vec<TxStyleChange> = Vec::new();
+        let mut rich_changes: Vec<CellRichDelta> = Vec::new();
+        let mut overwritten_spills: Vec<(usize, u32, u32)> = Vec::new();
+        let mut applied_meta: Vec<(usize, SheetMetaKind)> = Vec::new();
+        let mut deltas: Vec<CellDelta> = Vec::new();
+        let mut recalc_cells: Vec<(usize, u32, u32)> = Vec::new();
+        let mut touched_sheets: Vec<usize> = Vec::new();
+        let mut filter_changed = false;
+
+        for (si, r, c, cell) in &payload.cells {
+            let sh = &mut wb.sheets[*si];
+            let key = CellRef::new(*r, *c);
+            let was_spilled = sh.spilled.contains(&key);
+            let before_cell = sh.get(*r, *c).map(|v| v.into_owned()).unwrap_or_default();
+            let changed = cell_input_changed(&before_cell, cell);
+            if changed || was_spilled {
+                let before_style = sh.style_of(*r, *c);
+                let before_dyn = sh.is_declared_dynamic_formula(*r, *c);
+                sh.set(*r, *c, cell.clone());
+                let after_cell = sh.get(*r, *c).map(|v| v.into_owned()).unwrap_or_default();
+                let after_style = sh.style_of(*r, *c);
+                let after_dyn = sh.is_declared_dynamic_formula(*r, *c);
+                let overwrote_spill = was_spilled && !sh.spilled.contains(&key);
+                if overwrote_spill {
+                    overwritten_spills.push((*si, *r, *c));
+                }
+                let delta = CellDelta {
+                    dynamic: (before_dyn || after_dyn).then_some((before_dyn, after_dyn)),
+                    sheet: *si,
+                    row: *r,
+                    col: *c,
+                    before: before_cell,
+                    after: after_cell,
+                    before_style,
+                    after_style,
+                };
+                data_changes.push(TxDataChange {
+                    sheet: *si,
+                    row: *r,
+                    col: *c,
+                    delta: delta.clone(),
+                    overwrote_spill,
+                });
+                deltas.push(delta);
+                recalc_cells.push((*si, *r, *c));
+                touched_sheets.push(*si);
+            }
+        }
+
+        for (si, r, c, style) in &payload.styles {
+            let before_sid = wb.sheets[*si].style_of(*r, *c);
+            if wb.styles.get(before_sid) != style {
+                let after_sid = wb.styles.intern(style.clone());
+                if after_sid != before_sid {
+                    let sh = &mut wb.sheets[*si];
+                    let cur_cell = sh.get(*r, *c).map(|v| v.into_owned()).unwrap_or_default();
+                    sh.set_style(*r, *c, after_sid);
+                    style_changes.push(TxStyleChange {
+                        sheet: *si,
+                        row: *r,
+                        col: *c,
+                        before_style: before_sid,
+                        after_style: after_sid,
+                    });
+                    if let Some(existing) = deltas
+                        .iter_mut()
+                        .find(|d| d.sheet == *si && d.row == *r && d.col == *c)
+                    {
+                        existing.after_style = after_sid;
+                    } else {
+                        deltas.push(CellDelta {
+                            dynamic: None,
+                            sheet: *si,
+                            row: *r,
+                            col: *c,
+                            before: cur_cell.clone(),
+                            after: cur_cell,
+                            before_style: before_sid,
+                            after_style: after_sid,
+                        });
+                    }
+                    touched_sheets.push(*si);
+                }
+            }
+        }
+
+        for (si, r, c, runs_opt) in &payload.rich {
+            let sh = &mut wb.sheets[*si];
+            let prev = sh.rich.get(&(*r, *c)).cloned();
+            if prev != *runs_opt {
+                let cur_cell = sh.get(*r, *c).map(|v| v.into_owned()).unwrap_or_default();
+                match runs_opt {
+                    Some(runs) if !runs.is_empty() => {
+                        sh.rich.insert((*r, *c), runs.clone());
+                    }
+                    _ => {
+                        sh.rich.remove(&(*r, *c));
+                    }
+                }
+                sh.rich_dirty = true;
+                sh.bump_display_style_revision();
+                rich_changes.push(CellRichDelta {
+                    sheet: *si,
+                    row: *r,
+                    col: *c,
+                    before_cell: cur_cell.clone(),
+                    after_cell: cur_cell,
+                    before_runs: prev,
+                    after_runs: runs_opt.clone(),
+                });
+                touched_sheets.push(*si);
+            }
+        }
+
+        for (si, kind) in &payload.meta {
+            let mut changed = false;
+            match kind {
+                SheetMetaKind::ColWidths(updates) => {
+                    let sh = &mut wb.sheets[*si];
+                    for &(c, w) in updates {
+                        if (sh.cols.size(c) - w).abs() > 0.01 {
+                            sh.cols.set(c, w);
+                            sh.layout_dirty = true;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        sh.bump_display_style_revision();
+                    }
+                }
+                SheetMetaKind::RowHeights(updates) => {
+                    let sh = &mut wb.sheets[*si];
+                    for &(r, h) in updates {
+                        if (sh.rows.size(r) - h).abs() > 0.01 {
+                            sh.rows.set(r, h);
+                            sh.layout_dirty = true;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        sh.bump_display_style_revision();
+                    }
+                }
+                SheetMetaKind::HiddenRows(updates) => {
+                    let sh = &mut wb.sheets[*si];
+                    for &(r, hide) in updates {
+                        let cur = sh.hidden_rows_user.contains(&r);
+                        if cur != hide {
+                            if hide {
+                                sh.hidden_rows_user.insert(r);
+                                sh.hidden_rows.insert(r);
+                            } else {
+                                sh.hidden_rows_user.remove(&r);
+                                sh.hidden_rows.remove(&r);
+                            }
+                            sh.layout_dirty = true;
+                            changed = true;
+                        }
+                    }
+                }
+                SheetMetaKind::HiddenCols(updates) => {
+                    let sh = &mut wb.sheets[*si];
+                    for &(c, hide) in updates {
+                        let cur = sh.hidden_cols.contains(&c);
+                        if cur != hide {
+                            if hide {
+                                sh.hidden_cols.insert(c);
+                            } else {
+                                sh.hidden_cols.remove(&c);
+                            }
+                            sh.layout_dirty = true;
+                            changed = true;
+                        }
+                    }
+                }
+                SheetMetaKind::Freeze(freeze) => {
+                    let sh = &mut wb.sheets[*si];
+                    if sh.freeze != *freeze {
+                        sh.freeze = *freeze;
+                        sh.layout_dirty = true;
+                        changed = true;
+                    }
+                }
+                SheetMetaKind::Note {
+                    row,
+                    col,
+                    text,
+                    author,
+                } => {
+                    let sh = &mut wb.sheets[*si];
+                    let key = CellRef::new(*row, *col);
+                    let target = text.as_ref().map(|t| crate::notes::Note {
+                        r: *row,
+                        c: *col,
+                        text: t.clone(),
+                        author: author.clone(),
+                    });
+                    if sh.notes.get(&key) != target.as_ref() {
+                        match target {
+                            Some(n) => {
+                                sh.notes.insert(key, n);
+                            }
+                            None => {
+                                sh.notes.remove(&key);
+                            }
+                        }
+                        sh.notes_dirty = true;
+                        sh.bump_display_style_revision();
+                        changed = true;
+                    }
+                }
+                SheetMetaKind::Thread { row, col, thread } => {
+                    let sh = &mut wb.sheets[*si];
+                    let key = CellRef::new(*row, *col);
+                    if sh.threads.get(&key) != thread.as_ref() {
+                        match thread {
+                            Some(t) => {
+                                sh.threads.insert(key, t.clone());
+                            }
+                            None => {
+                                sh.threads.remove(&key);
+                            }
+                        }
+                        sh.threads_dirty = true;
+                        sh.bump_display_style_revision();
+                        changed = true;
+                    }
+                }
+                SheetMetaKind::Hyperlink {
+                    row,
+                    col,
+                    target,
+                    tooltip,
+                } => {
+                    let sh = &mut wb.sheets[*si];
+                    let next = target.as_ref().map(|t| crate::hyperlinks::Hyperlink {
+                        target: t.clone(),
+                        location: String::new(),
+                        tooltip: tooltip.clone(),
+                        external: true,
+                        span: (0, 0),
+                        attributes: Vec::new(),
+                    });
+                    if sh.hyperlinks.get(&(*row, *col)) != next.as_ref() {
+                        match next {
+                            Some(h) => {
+                                sh.hyperlinks.insert((*row, *col), h);
+                            }
+                            None => {
+                                sh.hyperlinks.remove(&(*row, *col));
+                            }
+                        }
+                        sh.hyperlinks_dirty = true;
+                        changed = true;
+                    }
+                }
+                SheetMetaKind::AutoFilter { range } => {
+                    let sh = &mut wb.sheets[*si];
+                    let cur_range = sh.filter.as_ref().map(|f| f.range);
+                    if cur_range != *range {
+                        sh.filter = range.map(|(r1, c1, r2, c2)| {
+                            crate::sort_filter::Filter::new(r1, c1, r2, c2)
+                        });
+                        sh.filter_dirty = true;
+                        filter_changed = true;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            if changed {
+                applied_meta.push((*si, kind.clone()));
+                touched_sheets.push(*si);
+            }
+        }
+
+        overwritten_spills.sort_unstable();
+        overwritten_spills.dedup();
+        recalc_cells.sort_unstable();
+        recalc_cells.dedup();
+        touched_sheets.sort_unstable();
+        touched_sheets.dedup();
+
+        let changes = TxChangeSet {
+            data: data_changes,
+            styles: style_changes,
+            meta: TxMetaChanges {
+                sheet_meta: applied_meta,
+                rich: rich_changes.clone(),
+                overwritten_spills: overwritten_spills.clone(),
+                defined_names_changed: false,
+            },
+        };
+        let has_changes = !changes.is_empty();
+        if has_changes {
+            wb.dirty = true;
+        }
+        let recalc = if filter_changed || (wb.precision_as_displayed && !changes.styles.is_empty())
+        {
+            RecalcScope::Full
+        } else if !recalc_cells.is_empty() {
+            RecalcScope::Cells(recalc_cells)
+        } else {
+            RecalcScope::None
+        };
+        let sheet_ids = touched_sheets
+            .iter()
+            .filter_map(|&idx| wb.sheets.get(idx).map(|s| (idx, s.identity)))
+            .collect();
+        let focus = touched_sheets
+            .first()
+            .copied()
+            .map(|si| {
+                deltas
+                    .first()
+                    .map(|d| (d.sheet, d.row, d.col))
+                    .unwrap_or((si, 0, 0))
+            })
+            .unwrap_or((0, 0, 0));
+
+        Ok(TxCommit {
+            label: "远端同步".into(),
             focus,
             delta: TxDelta::CellBatch {
                 deltas: deltas.clone(),
                 sheet_ids,
-                rich,
+                rich: rich_changes,
                 overwritten_spills,
             },
+            changes,
+            collab_sync: TxCollabSync::default(),
             effects: TxEffects {
                 recalc,
                 invalidate_deps: false,
@@ -1700,8 +2690,83 @@ impl WorkbookTx {
                 touched_sheets,
                 new_focus: None,
             },
+            delivery: TxDeliveryState::RemoteApplied,
             by_site: 0,
         })
+    }
+}
+
+#[inline]
+fn cell_input_changed(before: &Cell, after: &Cell) -> bool {
+    if before.formula.is_some() || after.formula.is_some() {
+        before.formula != after.formula
+    } else {
+        !crate::undo::undo_values_eq(&before.value, &after.value)
+    }
+}
+
+fn classify_cell_deltas(
+    deltas: &[CellDelta],
+    overwritten_spills: &[(usize, u32, u32)],
+) -> (
+    Vec<TxDataChange>,
+    Vec<TxStyleChange>,
+    Vec<(usize, u32, u32)>,
+    Vec<TxStyleSyncItem>,
+) {
+    let mut data_changes = Vec::new();
+    let mut style_changes = Vec::new();
+    let mut sync_cells = Vec::new();
+    let mut sync_styles = Vec::new();
+    for d in deltas {
+        let overwrote_spill = overwritten_spills
+            .binary_search(&(d.sheet, d.row, d.col))
+            .is_ok();
+        let dynamic_changed = d.dynamic.is_some_and(|(b, a)| b != a);
+        let data_changed = overwrote_spill
+            || dynamic_changed
+            || cell_input_changed(&d.before, &d.after);
+        let style_changed = d.before_style != d.after_style;
+        if data_changed {
+            data_changes.push(TxDataChange {
+                sheet: d.sheet,
+                row: d.row,
+                col: d.col,
+                delta: d.clone(),
+                overwrote_spill,
+            });
+            sync_cells.push((d.sheet, d.row, d.col));
+        }
+        if style_changed {
+            style_changes.push(TxStyleChange {
+                sheet: d.sheet,
+                row: d.row,
+                col: d.col,
+                before_style: d.before_style,
+                after_style: d.after_style,
+            });
+            sync_styles.push(TxStyleSyncItem {
+                sheet: d.sheet,
+                row: d.row,
+                col: d.col,
+                style_id: d.after_style,
+            });
+        }
+    }
+    (data_changes, style_changes, sync_cells, sync_styles)
+}
+
+fn append_stripped_rich_sync_coords(
+    rich: &[CellRichDelta],
+    sync_cells: &mut Vec<(usize, u32, u32)>,
+) {
+    for rd in rich {
+        if rd.after_runs.is_none() {
+            let coord = (rd.sheet, rd.row, rd.col);
+            if !sync_cells.contains(&coord) {
+                sync_cells.push(coord);
+            }
+        }
     }
 }
 
