@@ -1788,6 +1788,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/comments_panel.rs", 12),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 3), // 仅计在线 self.wb；draft 协作草稿已豁免
+    ("crates/app/src/doc_io/open.rs", 1),
     ("crates/app/src/fill_ops.rs", 26),
     ("crates/app/src/find_navigation.rs", 2),
     ("crates/app/src/find_replace.rs", 3),
@@ -1795,7 +1796,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 45), // 仅在线 self.wb；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 44), // 仅在线 self.wb；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
@@ -2044,6 +2045,7 @@ fn ui_modules_must_not_call_bare_value_display() {
         "crates/app/src/home_page.rs",
         "crates/app/src/backstage_ui.rs",
         "crates/app/src/small_dialogs/",
+        "crates/app/src/doc_io/dialogs.rs",
     ];
 
     let app_src = root.join("crates/app/src");
@@ -2448,6 +2450,13 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/small_dialogs/review_security.rs",
     "crates/app/src/small_dialogs/what_if_formula.rs",
     "crates/app/src/small_dialogs/cell_sheet.rs",
+    "crates/app/src/doc_io/mod.rs",
+    "crates/app/src/doc_io/open.rs",
+    "crates/app/src/doc_io/save.rs",
+    "crates/app/src/doc_io/export_import.rs",
+    "crates/app/src/doc_io/dialogs.rs",
+    "crates/app/src/doc_io/xlinks.rs",
+    "crates/app/src/doc_io/tabs.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
