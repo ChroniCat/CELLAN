@@ -14557,8 +14557,15 @@ impl SheetApp {
         if !self.find.session_rects.is_empty() {
             return self.find.session_rects.clone();
         }
-        let mut rects = self.extra_sel.clone();
-        rects.push(self.find.session_rect.unwrap_or_else(|| self.sel_rect()));
+        let mut rects: Vec<(u32, u32, u32, u32)> = self
+            .extra_sel
+            .iter()
+            .copied()
+            .chain(std::iter::once(
+                self.find.session_rect.unwrap_or_else(|| self.sel_rect()),
+            ))
+            .map(|(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+            .collect();
         rects.sort_unstable();
         rects.dedup();
         rects
@@ -14568,9 +14575,15 @@ impl SheetApp {
         if self.find.scope != 2 || !self.find.session_rects.is_empty() {
             return;
         }
-        self.find.session_rect = Some(self.sel_rect());
-        let mut rects = self.extra_sel.clone();
-        rects.push(self.sel_rect());
+        let main = self.sel_rect();
+        self.find.session_rect = Some(main);
+        let mut rects: Vec<(u32, u32, u32, u32)> = self
+            .extra_sel
+            .iter()
+            .copied()
+            .chain(std::iter::once(main))
+            .map(|(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+            .collect();
         rects.sort_unstable();
         rects.dedup();
         self.find.session_rects = rects;
@@ -14578,37 +14591,7 @@ impl SheetApp {
 
     /// 当前范围（选区/工作表/工作簿）的全部命中，按选定顺序排序
     fn find_hits(&self) -> Vec<sheetcore::search::Hit> {
-        let opts = self.search_opts();
-        let needle = sheetcore::search::normalize_needle(&self.find.find, &opts);
-        if needle.is_empty() && !self.find.has_format_filter() {
-            return Vec::new();
-        }
-        let order = self.search_order();
-        match self.find.scope {
-            1 => sheetcore::search::hits(&self.wb, None, &needle, &opts, order),
-            2 => {
-                let mut out = Vec::new();
-                for (r1, c1, r2, c2) in self.find_rects() {
-                    out.extend(sheetcore::search::hits_in_rect(
-                        &self.wb,
-                        self.sheet_idx,
-                        (r1, c1, r2, c2),
-                        &needle,
-                        &opts,
-                        order,
-                    ));
-                }
-                match order {
-                    sheetcore::search::SearchOrder::RowMajor => out.sort_unstable(),
-                    sheetcore::search::SearchOrder::ColumnMajor => {
-                        out.sort_unstable_by_key(|h| (h.sheet, h.col, h.row))
-                    }
-                }
-                out.dedup();
-                out
-            }
-            _ => sheetcore::search::hits(&self.wb, Some(self.sheet_idx), &needle, &opts, order),
-        }
+        self.compiled_search().all_hits(&self.wb, self.search_order())
     }
 
     fn start_scan(&mut self, purpose: u8) {
@@ -14626,118 +14609,85 @@ impl SheetApp {
         }
     }
 
-    /// 按匹配规则算出替换后的格子；没有实际变化时返回 None。
-    /// 值模式默认不碰公式格：命中公式结果时必须由用户显式勾选“替换公式结果”。
-    fn replacement_at(
-        &self,
-        sheet: usize,
-        r: u32,
-        c: u32,
-        cell: &sheetcore::model::Cell,
-    ) -> Option<sheetcore::model::Cell> {
-        find_navigation::replacement(&self.wb, sheet, r, c, cell, &self.find.find,
-            &self.search_opts(), &self.find.replace, self.find.replace_formula_results)
-    }
-
-
     fn replace_current(&mut self) {
-        if self.find.find.is_empty() {
-            return;
-        }
-        self.find.record_history();
         let si = self.sheet_idx;
         let (r, c) = self.sel;
-        // 结果跳转会锁定原选区。用户随后可在非模态窗口外移动活动格。
-        if self.find.scope == 2
-            && !self.find_rects().iter().any(|&rect| grid::rect_contains_cell(rect, (r, c)))
-        {
-            self.find_next(false);
-            return;
-        }
-        if self.find.skip_hidden {
-            let sh = self.wb.sheet(si);
-            if sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r) {
-                self.find_next(false);
-                return;
-            }
-        }
-        if self.find.has_format_filter() {
-            let opts = self.search_opts();
-            let norm = sheetcore::search::normalize_needle(&self.find.find, &opts);
-            if !sheetcore::search::cell_matches(&self.wb, si, r, c, &norm, &opts) {
-                self.find_next(false);
-                return;
-            }
-        }
-        if self.find.in_comments {
-            let needle = self.find.find.clone();
-            let replace = self.find.replace.clone();
-            let opts = self.search_opts();
-            let res = if opts.use_wildcards {
-                self.replace_comment_text_at_opts(si, r, c, &needle, &replace, &opts)
-            } else {
-                self.replace_comment_text_at(
-                    si,
-                    r,
-                    c,
-                    &needle,
-                    &replace,
-                    self.find.whole_cell,
-                    self.find.match_case,
-                )
-            };
-            match res {
-                Ok(true) => {
-                    self.status = format!("已替换 {} 的批注", cell_name(r, c));
-                    self.find_next(false);
+        match self.plan_single_replace(si, r, c) {
+            find_navigation::SingleReplacePlan::EmptyNeedle => {
+                if self.find.has_format_filter() {
+                    self.status = "仅按格式查找不支持空关键词替换，请先输入要查找的内容".into();
                 }
-                Ok(false) => {
-                    self.find_next(false);
-                }
-                Err(_) => {}
             }
-            return;
+            find_navigation::SingleReplacePlan::NotAMatch
+            | find_navigation::SingleReplacePlan::NoChange => {
+                self.find.record_history();
+                self.find_next(false);
+            }
+            find_navigation::SingleReplacePlan::Comment => {
+                self.find.record_history();
+                let needle = self.find.find.clone();
+                let replace = self.find.replace.clone();
+                let opts = self.search_opts();
+                let res = if opts.use_wildcards {
+                    self.replace_comment_text_at_opts(si, r, c, &needle, &replace, &opts)
+                } else {
+                    self.replace_comment_text_at(
+                        si,
+                        r,
+                        c,
+                        &needle,
+                        &replace,
+                        self.find.whole_cell,
+                        self.find.match_case,
+                    )
+                };
+                match res {
+                    Ok(true) => {
+                        self.status = format!("已替换 {} 的批注", cell_name(r, c));
+                        self.find_next(false);
+                    }
+                    Ok(false) => {
+                        self.find_next(false);
+                    }
+                    Err(_) => {}
+                }
+            }
+            find_navigation::SingleReplacePlan::FormulaResultProtected => {
+                self.find.record_history();
+                let msg = format!(
+                    "{} 是公式结果：值模式不替换公式，请勾选“替换公式结果”或切到公式模式",
+                    cell_name(r, c)
+                );
+                self.find_next(false);
+                // find_next 会写“找到…”，这里要保留真正的拒绝原因
+                self.status = msg;
+            }
+            find_navigation::SingleReplacePlan::PivotProtected => {
+                self.find.record_history();
+                self.status = "不能替换数据透视表中的单元格".into();
+            }
+            find_navigation::SingleReplacePlan::Ready(new_cell) => {
+                self.find.record_history();
+                if !self.write_preflight(&[(r, c)], "替换") {
+                    return;
+                }
+                let txn = self.txn_begin(&[(r, c)]);
+                self.wb.sheet_mut(si).set(r, c, new_cell);
+                self.txn_end("替换", txn);
+                self.recalc_and_broadcast(&[(si, r, c)]);
+                self.wb.dirty = true;
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+                self.status = format!("已替换 {}", cell_name(r, c));
+                self.find_next(false);
+            }
         }
-        let Some(cell) = self.wb.sheet(si).get(r, c).map(|c| c.into_owned()) else {
-            self.find_next(false);
-            return;
-        };
-        if !self.find.in_formula
-            && cell.formula.is_some()
-            && !self.find.replace_formula_results
-        {
-            let msg = format!(
-                "{} 是公式结果：值模式不替换公式，请勾选“替换公式结果”或切到公式模式",
-                cell_name(r, c)
-            );
-            self.find_next(false);
-            // find_next 会写“找到…”，这里要保留真正的拒绝原因
-            self.status = msg;
-            return;
-        }
-        let Some(new_cell) = self.replacement_at(self.sheet_idx, r, c, &cell) else {
-            self.find_next(false);
-            return;
-        };
-        if self.cell_in_any_pivot(si, r, c) {
-            self.status = "不能替换数据透视表中的单元格".into();
-            return;
-        }
-        if !self.write_preflight(&[(r, c)], "替换") {
-            return;
-        }
-        let txn = self.txn_begin(&[(r, c)]);
-        self.wb.sheet_mut(si).set(r, c, new_cell);
-        self.txn_end("替换", txn);
-        self.recalc_and_broadcast(&[(si, r, c)]);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已替换 {}", cell_name(r, c));
-        self.find_next(false);
     }
 
     fn replace_all(&mut self) {
         if self.find.find.is_empty() {
+            if self.find.has_format_filter() {
+                self.status = "仅按格式查找不支持空关键词替换，请先输入要查找的内容".into();
+            }
             return;
         }
         self.find.record_history();
