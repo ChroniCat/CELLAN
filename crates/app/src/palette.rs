@@ -30,7 +30,7 @@ impl Entry {
 
 pub fn entries(app: &SheetApp) -> Vec<Entry> {
     let mut out = Vec::new();
-    for tab in &app.ribbon.tabs {
+    for tab in &app.chrome.ribbon.tabs {
         for g in &tab.groups {
             for n in &g.children {
                 walk(app, n, &tab.label, &g.label, &mut out);

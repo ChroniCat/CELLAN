@@ -144,7 +144,7 @@ impl SheetApp {
                 }
             }
             if !tb.text.is_empty() {
-                let fs = (tb.size * 4.0 / 3.0 * self.paint_scale * self.zoom).max(6.0);
+                let fs = (tb.size * 4.0 / 3.0 * self.interaction.paint_scale * self.doc.view.zoom).max(6.0);
                 let (fam, fsz, _) = if tb.bold { bold_font("", fs) } else { (cell_family(""), fs, false) };
                 let font = FontId::new(fsz, fam);
                 let col = Color32::from_rgb(tb.color[0], tb.color[1], tb.color[2]);
@@ -172,7 +172,7 @@ impl SheetApp {
             }
         }
         // 选中的文本框：虚线框 + 八个手柄（和图表同一套画法）
-        if let Some(i) = self.tb_sel {
+        if let Some(i) = self.interaction.tb_sel {
             if let Some((_, r)) = tb_rects.iter().find(|(k, _)| *k == i) {
                 let r = *r;
                 painter.add(egui::Shape::dashed_line(
@@ -230,7 +230,7 @@ impl SheetApp {
         let (base_x, base_y) = (view.x.body(0), view.y.body(0));
         let VisibleCells {body_rows, body_cols, frozen_rows, frozen_cols} = visible;
         // 图片（在单元格之上、图表之下；后台异步读 ZIP + 解码 + 64 张有界 LRU 纹理缓存）
-        self.img_cache.poll(ctx);
+        self.caches.img_cache.poll(ctx);
         if dumping {
             if self.wb.sheet(self.sheet_idx).has_formulas() {
                 let image_painter = painter.with_clip_rect(
@@ -256,12 +256,12 @@ impl SheetApp {
             }
         } else {
             if !viewport_hit {
-                self.cf_inputs.grid.viewport.cell_images.clear();
+                self.caches.cf_inputs.grid.viewport.cell_images.clear();
                 if self.wb.sheet(self.sheet_idx).has_formulas()
-                    && !self.cf_inputs.grid.viewport.cell_image_candidates.is_empty()
+                    && !self.caches.cf_inputs.grid.viewport.cell_image_candidates.is_empty()
                 {
                     let mut candidates =
-                        std::mem::take(&mut self.cf_inputs.grid.viewport.cell_image_candidates);
+                        std::mem::take(&mut self.caches.cf_inputs.grid.viewport.cell_image_candidates);
                     if candidates.len() > 1 {
                         candidates.sort_unstable();
                         candidates.dedup();
@@ -280,17 +280,17 @@ impl SheetApp {
                         let bg_rgb = self.wb.styles.get(sh.style_of(r, c)).fill;
                         found.push((spec, cell, bg_rgb));
                     }
-                    self.cf_inputs.grid.viewport.cell_images = found;
+                    self.caches.cf_inputs.grid.viewport.cell_images = found;
                 }
             }
-            if !self.cf_inputs.grid.viewport.cell_images.is_empty() {
+            if !self.caches.cf_inputs.grid.viewport.cell_images.is_empty() {
                 let image_painter = painter.with_clip_rect(
                     Rect::from_min_max(egui::pos2(origin.x + head_w, origin.y + hh), resp.rect.max)
                         .intersect(painter.clip_rect()),
                 );
-                let img_count = self.cf_inputs.grid.viewport.cell_images.len();
+                let img_count = self.caches.cf_inputs.grid.viewport.cell_images.len();
                 for i in 0..img_count {
-                    let (spec, cell, bg_rgb) = self.cf_inputs.grid.viewport.cell_images[i].clone();
+                    let (spec, cell, bg_rgb) = self.caches.cf_inputs.grid.viewport.cell_images[i].clone();
                     let bg = bg_rgb
                         .map(|[r, g, b]| Color32::from_rgb(r, g, b))
                         .unwrap_or(grid_pal.grid_bg);
@@ -301,7 +301,7 @@ impl SheetApp {
 
         let pic_count = self.wb.sheet(self.sheet_idx).pictures.len();
         let pic_preview = self
-            .pic_drag
+            .interaction.pic_drag
             .as_ref()
             .and_then(|d| d.preview.map(|p| (d.idx, p)));
         let pic_rect_for = |sh: &sheetcore::Sheet, pic_idx: usize| -> Option<Rect> {
@@ -424,7 +424,7 @@ impl SheetApp {
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
             );
-            if !dumping && self.chart_sel.is_some() {
+            if !dumping && self.interaction.chart_sel.is_some() {
                 self.paint_selected_chart_source_highlight(&painter, clip, &|i| view.x.position(i), &|i| view.y.position(i));
             }
             let fonts_gen = system_fonts::generation();
@@ -448,7 +448,7 @@ impl SheetApp {
                     painted_pictures += 1;
                 }
                 let chart = &self.wb.sheet(self.sheet_idx).charts[ci];
-                let (r1, c1, r2, c2) = self.chart_drag.as_ref()
+                let (r1, c1, r2, c2) = self.interaction.chart_drag.as_ref()
                     .filter(|d| d.uid == chart.uid.raw())
                     .and_then(|d| d.preview)
                     .unwrap_or(chart.anchor);
@@ -468,11 +468,11 @@ impl SheetApp {
                     } else {
                         let sh = &self.wb.sheets[self.sheet_idx];
                         let ch = &sh.charts[ci];
-                        let shapes = self.cf_inputs.chart_shapes_in(
+                        let shapes = self.caches.cf_inputs.chart_shapes_in(
                             &p2,
                             sh,
                             self.doc_gen,
-                            self.wb_epoch,
+                            self.workspace.wb_epoch,
                             fonts_gen,
                             ci,
                             rect,
@@ -481,7 +481,7 @@ impl SheetApp {
                         );
                         grid_render_cache::paint_translated_shapes(&p2, &shapes, rect.min.to_vec2());
                     }
-                    if self.chart_sel == Some(ci) {
+                    if self.interaction.chart_sel == Some(ci) {
                         painter.rect_stroke(
                             rect,
                             4.0,
@@ -513,7 +513,7 @@ impl SheetApp {
                     }
                     // WPS 数据透视图交互式字段筛选按钮（左上页筛选 / 左下行字段 / 右下列字段）
                     if !dumping
-                        && self.chart_drag.is_none()
+                        && self.interaction.chart_drag.is_none()
                         && !self.pivot_ui.hide_chart_field_buttons
                         && rect.width() >= 140.0
                         && rect.height() >= 90.0
@@ -619,7 +619,7 @@ impl SheetApp {
                             }
                         }
                     }
-                    if !dumping && self.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.chart_sel == Some(ci)) {
+                    if !dumping && self.interaction.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.interaction.chart_sel == Some(ci)) {
                         let ch = &self.wb.sheets[self.sheet_idx].charts[ci];
                         let out = chart_view::paint_chart_interactive_overlay(
                             &p2,
@@ -628,7 +628,7 @@ impl SheetApp {
                             ptr_pos.filter(|_| hovered_object == Some((true,ci))),
                             click_pos.filter(|_| hovered_object == Some((true,ci))),
                             dbl_pos.filter(|_| hovered_object == Some((true,ci))),
-                            self.chart_sel == Some(ci),
+                            self.interaction.chart_sel == Some(ci),
                             date_sys,
                         );
                         if out.hovered {
@@ -649,7 +649,7 @@ impl SheetApp {
         for pi in painted_pictures..pic_count { paint_picture_idx(self, pi, dump); }
         // 选中的图片：8 向缩放手柄 + 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
         let mut pic_bar_act: Option<(usize, u8)> = None;
-        if let Some(i) = self.pic_sel {
+        if let Some(i) = self.interaction.pic_sel {
             if let Some(rect) = pic_rect_for(self.wb.sheet(self.sheet_idx), i) {
                 let accent = Color32::from_rgb(64, 132, 214);
                 painter.rect_stroke(rect, 0.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
@@ -667,7 +667,7 @@ impl SheetApp {
                     painter.rect_filled(hr, 1.0, Color32::WHITE);
                     painter.rect_stroke(hr, 1.0, Stroke::new(1.2, accent), egui::StrokeKind::Inside);
                 }
-                if !readonly && !dumping && !self.dialog_modal && self.pic_drag.is_none() {
+                if !readonly && !dumping && !self.chrome.dialog_modal && self.interaction.pic_drag.is_none() {
                     let bar_y = (rect.top() - 30.0).max(origin.y + hh + 2.0);
                     let bar_x = rect.left().clamp(origin.x + head_w + 2.0, (resp.rect.right() - 410.0).max(origin.x + head_w + 2.0));
                     egui::Area::new(egui::Id::new("pic_float_toolbar"))
@@ -700,7 +700,7 @@ impl SheetApp {
         if let Some((pi, act)) = pic_bar_act {
             match act {
                 1 => self.pic_rotate_90(pi),
-                2 => self.pic_crop_dlg = Some(pi),
+                2 => self.dialogs.collab_chart_app.pic_crop_dlg = Some(pi),
                 3 => self.pic_zorder(pi, true),
                 4 => self.pic_zorder(pi, false),
                 5 => self.pic_duplicate(pi),
@@ -719,7 +719,7 @@ impl SheetApp {
 
         // 文本框：手柄缩放、本体拖动、双击编辑、绘制模式（屏幕坐标先换算到表格坐标）
         if !readonly {
-            if self.tb_insert {
+            if self.interaction.tb_insert {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             let tb_sheet_rects: Vec<(usize, (f32, f32, f32, f32))> = tb_rects
@@ -730,28 +730,28 @@ impl SheetApp {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let sp = egui::pos2(pos.x - base_x, pos.y - base_y);
                     let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
-                    self.tb_drag = self.tb_drag_begin(sp, &tb_sheet_rects, &tbs);
+                    self.interaction.tb_drag = self.tb_drag_begin(sp, &tb_sheet_rects, &tbs);
                 }
             }
             if resp.dragged() {
-                if let (Some(mut d), Some(pos)) = (self.tb_drag.take(), resp.interact_pointer_pos()) {
+                if let (Some(mut d), Some(pos)) = (self.interaction.tb_drag.take(), resp.interact_pointer_pos()) {
                     let sp = egui::pos2(pos.x - base_x, pos.y - base_y);
                     self.tb_drag_update(&mut d, sp);
-                    self.tb_drag = Some(d);
+                    self.interaction.tb_drag = Some(d);
                 }
             }
             if resp.drag_stopped() {
-                if let Some(d) = self.tb_drag.take() {
+                if let Some(d) = self.interaction.tb_drag.take() {
                     self.tb_drag_end(d);
                 }
             }
             // 绘制模式下单击：按默认尺寸放一个
-            if self.tb_insert && resp.clicked() {
+            if self.interaction.tb_insert && resp.clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let (lx, ly) = (pos.x - base_x, pos.y - base_y);
-                    self.tb_insert = false;
+                    self.interaction.tb_insert = false;
                     self.tb_create(lx, ly, 180.0, 60.0);
-                    let idx = self.tb_sel.unwrap_or(0);
+                    let idx = self.interaction.tb_sel.unwrap_or(0);
                     self.tb_open_edit(idx);
                 }
             }
@@ -768,7 +768,7 @@ impl SheetApp {
                         })
                         .map(|(i, r)| (*i, *r))
                     {
-                        self.tb_sel = Some(i);
+                        self.interaction.tb_sel = Some(i);
                         self.tb_open_edit(i);
                     }
                 }
@@ -782,7 +782,7 @@ impl SheetApp {
                     && !matches!(view.top_object(self.wb.sheet(self.sheet_idx),pos), Some((false,_))) {
                     let sh = self.wb.sheet(self.sheet_idx);
                     let mut started: Option<ChartDrag> = None;
-                    if let Some(i) = self.chart_sel {
+                    if let Some(i) = self.interaction.chart_sel {
                         if let Some(ch) = sh.charts.get(i) {
                             let r = view.chart_rect(ch);
                             if let Some(mode) = chart_handle_at(r, pos) {
@@ -822,16 +822,16 @@ impl SheetApp {
                                 })
                             });
                         if let Some((i, drag)) = hit {
-                            self.chart_sel = Some(i);
+                            self.interaction.chart_sel = Some(i);
                             started = Some(drag);
                         }
                     }
-                    self.chart_drag = started.filter(|d| self.chart_edit_allowed(d.idx, "调整图表"));
-                    if self.chart_drag.is_some() { self.bind_layout_drag(); }
+                    self.interaction.chart_drag = started.filter(|d| self.chart_edit_allowed(d.idx, "调整图表"));
+                    if self.interaction.chart_drag.is_some() { self.bind_layout_drag(); }
                 }
             }
             if resp.dragged() || resp.drag_stopped() {
-                if let (Some(d), Some(pos)) = (self.chart_drag.clone(), resp.interact_pointer_pos()) {
+                if let (Some(d), Some(pos)) = (self.interaction.chart_drag.clone(), resp.interact_pointer_pos()) {
                     let dx = pos.x - d.start.x;
                     let dy = pos.y - d.start.y;
                     let (mut x0, mut y0, mut x1, mut y1) = d.rect;
@@ -876,7 +876,7 @@ impl SheetApp {
                         let r1 = nearest_row(y0);
                         let c2 = nearest_col(x1).max(c1+1);
                         let r2 = nearest_row(y1).max(r1+1);
-                        self.chart_drag.as_mut().unwrap().preview = Some((r1, c1, r2, c2));
+                        self.interaction.chart_drag.as_mut().unwrap().preview = Some((r1, c1, r2, c2));
                         self.status = format!(
                             "图表{} {}",
                             if d.mode == 0 { "移动" } else { "调整大小" },
@@ -886,17 +886,17 @@ impl SheetApp {
                 }
             }
             if resp.drag_stopped() {
-                if let Some(d) = self.chart_drag.take() {
+                if let Some(d) = self.interaction.chart_drag.take() {
                     self.finish_chart_drag(d);
                 }
             }
 
             // 图片拖动 / 缩放（和图表同一套手柄判定；松手进撤销栈）
-            if resp.drag_started() && self.chart_drag.is_none() {
+            if resp.drag_started() && self.interaction.chart_drag.is_none() {
                 if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                     let pics = self.wb.sheet(self.sheet_idx).pictures.clone();
                     let mut started: Option<PicDrag> = None;
-                    if let Some(i) = self.pic_sel {
+                    if let Some(i) = self.interaction.pic_sel {
                         if let Some(pic) = pics.get(i) {
                             let r = view.picture_rect(pic);
                             if let Some(mode) = chart_handle_at(r, pos) {
@@ -915,7 +915,7 @@ impl SheetApp {
                         for (i, pic) in pics.iter().enumerate().rev() {
                             let r = view.picture_rect(pic);
                             if r.contains(pos) {
-                                self.pic_sel = Some(i);
+                                self.interaction.pic_sel = Some(i);
                                 started = Some(PicDrag {
                                     idx: i,
                                     mode: 0,
@@ -928,12 +928,12 @@ impl SheetApp {
                             }
                         }
                     }
-                    self.pic_drag = started.filter(|_| self.object_edit_allowed("调整图片"));
-                    if self.pic_drag.is_some() { self.bind_layout_drag(); }
+                    self.interaction.pic_drag = started.filter(|_| self.object_edit_allowed("调整图片"));
+                    if self.interaction.pic_drag.is_some() { self.bind_layout_drag(); }
                 }
             }
             if resp.dragged() || resp.drag_stopped() {
-                if let (Some(d), Some(pos)) = (self.pic_drag.as_ref(), resp.interact_pointer_pos()) {
+                if let (Some(d), Some(pos)) = (self.interaction.pic_drag.as_ref(), resp.interact_pointer_pos()) {
                     let dx = pos.x - d.start.x;
                     let dy = pos.y - d.start.y;
                     let (mut x0, mut y0, mut x1, mut y1) = d.rect;
@@ -959,7 +959,7 @@ impl SheetApp {
                         let offs = [x0-view.x.position(c1),y0-view.y.position(r1),x1-view.x.position(c2),y1-view.y.position(r2)]
                             .map(|v| (v * 9525. / view.zoom.max(0.01)).round().max(0.) as i64);
                         let mode = d.mode;
-                        self.pic_drag.as_mut().unwrap().preview = Some(((r1, c1, r2, c2), offs));
+                        self.interaction.pic_drag.as_mut().unwrap().preview = Some(((r1, c1, r2, c2), offs));
                         self.status = format!(
                             "图片{} {}",
                             if mode == 0 { "移动" } else { "缩放" },
@@ -969,7 +969,7 @@ impl SheetApp {
                 }
             }
             if resp.drag_stopped() {
-                if let Some(d) = self.pic_drag.take() {
+                if let Some(d) = self.interaction.pic_drag.take() {
                     self.finish_picture_drag(d);
                 }
             }
@@ -980,21 +980,21 @@ impl SheetApp {
                 2 | 6 => egui::CursorIcon::ResizeVertical,
                 _ => egui::CursorIcon::ResizeHorizontal,
             };
-            if let Some(d) = &self.chart_drag {
+            if let Some(d) = &self.interaction.chart_drag {
                 ctx.set_cursor_icon(handle_cursor(d.mode));
-            } else if let Some(d) = &self.pic_drag {
+            } else if let Some(d) = &self.interaction.pic_drag {
                 ctx.set_cursor_icon(handle_cursor(d.mode));
-            } else if self.tb_drag.is_some() {
+            } else if self.interaction.tb_drag.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if resp.hovered() && !self.dialog_modal {
+            } else if resp.hovered() && !self.chrome.dialog_modal {
                 if let Some(pos) = resp.hover_pos() {
                     let sh = self.wb.sheet(self.sheet_idx);
-                    if let Some(ci) = self.chart_sel
+                    if let Some(ci) = self.interaction.chart_sel
                         && let Some(ch) = sh.charts.get(ci)
                         && let Some(m) = chart_handle_at(view.chart_rect(ch), pos)
                     {
                         ctx.set_cursor_icon(handle_cursor(m));
-                    } else if let Some(pi) = self.pic_sel
+                    } else if let Some(pi) = self.interaction.pic_sel
                         && let Some(pic) = sh.pictures.get(pi)
                         && let Some(m) = chart_handle_at(view.picture_rect(pic), pos)
                     {

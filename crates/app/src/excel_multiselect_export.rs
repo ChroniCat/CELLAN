@@ -51,7 +51,7 @@ impl SheetApp {
             return;
         }
         if self
-            .other_document_paths(self.active_tab)
+            .other_document_paths(self.workspace.active_tab)
             .iter()
             .any(|open| sheetcore::xlsx::same_file(open, &path))
         {

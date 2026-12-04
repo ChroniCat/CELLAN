@@ -72,8 +72,8 @@ impl SheetApp {
             | "PasteValuesItem" | "PasteFormulasItem" | "PasteTransposeItem"
             | "PasteFormatsItem" | "PasteNoBordersItem" | "PasteColWidthsItem"
             | "PasteLinkItem" | "PasteAsPicItem" => {
-                st.enabled = self.clip.is_some()
-                    || self.clip_pic.is_some()
+                st.enabled = self.clipboard.clip.is_some()
+                    || self.clipboard.clip_pic.is_some()
                     || crate::office_clipboard::has_pasteable();
                 if !st.enabled {
                     st.tip = Some("剪贴板里没有可粘贴的内容".into());
@@ -168,8 +168,8 @@ impl SheetApp {
                 } else {
                     let (ar, ac) = self.note_anchor(self.sel.0, self.sel.1);
                     let key = sheetcore::model::CellRef::new(ar, ac);
-                    st.checked = self.show_all_comments
-                        || self.pinned_comments.contains(&(sh.identity, key));
+                    st.checked = self.app.show_all_comments
+                        || self.doc.comments.pinned_comments.contains(&(sh.identity, key));
                     st.tip = Some(if st.checked {
                         "当前批注已固定显示：再点一次取消固定".into()
                     } else {
@@ -178,11 +178,11 @@ impl SheetApp {
                 }
             }
             "FillColor" => {
-                let f = self.last_fill_color;
+                let f = self.clipboard.last_fill_color;
                 st.swatch = Some(egui::Color32::from_rgb(f[0], f[1], f[2]));
             }
             "FontColor" => {
-                let c = self.last_font_color;
+                let c = self.clipboard.last_font_color;
                 st.swatch = Some(egui::Color32::from_rgb(c[0], c[1], c[2]));
             }
             "NumberFormat" => st.text = Some(fmt_label(&cur.format)),
@@ -192,12 +192,12 @@ impl SheetApp {
             "PrintHeadings" | "PrintHeadingsToggle" => {
                 st.checked = self.wb.sheet(self.sheet_idx).page.headings;
             }
-            "ShowGridlines" | "ViewGridlines" => st.checked = self.show_gridlines,
-            "ShowHeadings" | "ViewHeadings" => st.checked = self.show_headings,
-            "ShowFormulaBar" => st.checked = self.show_formula_bar,
-            "TextSpill" => st.checked = self.text_spill,
-            "ShowFormulas" => st.checked = self.show_formulas,
-            "ShowAllComments" => st.checked = self.show_all_comments,
+            "ShowGridlines" | "ViewGridlines" => st.checked = self.doc.view.show_gridlines,
+            "ShowHeadings" | "ViewHeadings" => st.checked = self.doc.view.show_headings,
+            "ShowFormulaBar" => st.checked = self.app.show_formula_bar,
+            "TextSpill" => st.checked = self.app.text_spill,
+            "ShowFormulas" => st.checked = self.doc.view.show_formulas,
+            "ShowAllComments" => st.checked = self.app.show_all_comments,
             "CommentsPanel" => st.checked = self.comments_panel.open,
             "ExportCommentsSheet" => {
                 let has_any = self
@@ -223,12 +223,12 @@ impl SheetApp {
             "FreezeFirstColumn" => {
                 st.checked = self.wb.sheet(self.sheet_idx).freeze == Some((0, 1))
             }
-            "CompareSync" => st.checked = self.compare_sync,
-            "NormalView" => st.checked = self.view_mode == 0,
-            "PageLayoutView" => st.checked = self.view_mode == 1,
-            "PageBreakPreview" => st.checked = self.view_mode == 2,
-            "ToggleSpotlight" => st.checked = self.prefs.spotlight,
-            "SplitPanes" | "ViewSplitPanes" => st.checked = self.split_panes.is_some(),
+            "CompareSync" => st.checked = self.doc.compare.compare_sync,
+            "NormalView" => st.checked = self.doc.view.view_mode == 0,
+            "PageLayoutView" => st.checked = self.doc.view.view_mode == 1,
+            "PageBreakPreview" => st.checked = self.doc.view.view_mode == 2,
+            "ToggleSpotlight" => st.checked = self.app.prefs.spotlight,
+            "SplitPanes" | "ViewSplitPanes" => st.checked = self.doc.view.split_panes.is_some(),
             "TableTotals" => {
                 if let Some(t) = self.table_at_sel() {
                     st.checked = t.totals_row;
@@ -242,14 +242,14 @@ impl SheetApp {
             | "AutoShare" | "AutoAutoShare" => {
                 st.visible = self.net.is_none();
                 if id == "AutoShare" || id == "AutoAutoShare" {
-                    st.checked = self.auto_share;
+                    st.checked = self.doc.collab.auto_share;
                 }
             }
             "FileOnlinePeers" | "ReviewOnlinePeers" => {
                 st.visible = self.net.is_some();
-                st.label = Some(format!("在线 {}", self.peers_list.len()));
+                st.label = Some(format!("在线 {}", self.doc.collab.peers_list.len()));
             }
-            "PromoteHost" => st.visible = self.net.is_some() && self.room_lost,
+            "PromoteHost" => st.visible = self.net.is_some() && self.doc.collab.room_lost,
             "PaperSize" => {
                 let page = &self.wb.sheet(self.sheet_idx).page;
                 st.label = Some(if page.paper == 9 {
@@ -307,7 +307,7 @@ impl SheetApp {
                         print_area: p.print_area,
                     };
                     let cached = self
-                        .page_scale_cache
+                        .caches.page_scale_cache
                         .borrow()
                         .as_ref()
                         .and_then(|(k, v)| (*k == key).then_some(*v));
@@ -315,7 +315,7 @@ impl SheetApp {
                         v
                     } else {
                         let v = (p.scale_factor(sh) * 100.0).round() as i32;
-                        *self.page_scale_cache.borrow_mut() = Some((key, v));
+                        *self.caches.page_scale_cache.borrow_mut() = Some((key, v));
                         v
                     }
                 } else {
@@ -325,10 +325,10 @@ impl SheetApp {
                 st.enabled = !p.fit_to_page;
             }
             "ZoomLevel" | "ZoomPercent" => {
-                st.text = Some(format!("{:.0}%", self.zoom * 100.0))
+                st.text = Some(format!("{:.0}%", self.doc.view.zoom * 100.0))
             }
             "ToggleFileTree" => {
-                st.label = Some(if self.tree_open {
+                st.label = Some(if self.app.tree_open {
                     "隐藏文件列表".into()
                 } else {
                     "显示文件列表".into()
@@ -403,7 +403,7 @@ impl SheetApp {
             }
             "SparkAxis" => st.checked = self.spark_at_sel().map(|s| s.axis).unwrap_or(false),
             // 没有选中文本框时，编辑/删除不可用（和 Excel 一样）
-            "EditTextBox" | "DeleteTextBox" => st.enabled = self.tb_sel.is_some(),
+            "EditTextBox" | "DeleteTextBox" => st.enabled = self.interaction.tb_sel.is_some(),
             "InsertSlicer" => st.enabled = self.active_pivot().is_some() || self.external_pivot_at(self.sel).is_some(),
             "PivotName" => {
                 if let Some(p) = self.active_pivot() {
@@ -441,7 +441,7 @@ impl SheetApp {
                 };
             }
             "PivotToggleGenerateGetPivotData" => {
-                st.checked = self.prefs.generate_getpivotdata;
+                st.checked = self.app.prefs.generate_getpivotdata;
             }
             "PivotToggleDrillButtons" => {
                 st.checked = self.active_pivot().is_some_and(|p| p.options.show_drill);
@@ -582,7 +582,7 @@ impl SheetApp {
     pub fn ribbon_action(&mut self, action: &str, ctx: &egui::Context) {
         // UI-22.1：功能区点按与命令搜索共用同一份使用频率
         crate::cmdusage::touch(action);
-        self.unhandled_action = None;
+        self.app.unhandled_action = None;
         // 登记过的应用级命令（保存/另存为/打开/新建/打印/撤销/重做）只有一份实现，
         // 快捷键与菜单点击都落到这里。
         if self.command_exec(action, ctx) {
@@ -648,12 +648,12 @@ impl SheetApp {
             "FileSave" => self.save(false),
             "FileSaveAs" => self.save(true),
             "PrintPreview" => {
-                self.preview_page = 0;
-                self.print_preview = true;
+                self.dialogs.page_setup.preview_page = 0;
+                self.dialogs.page_setup.print_preview = true;
             }
             "ExportPdf" => self.export_pdf_dialog(),
             "ExportWorkbookPdf" => self.export_workbook_pdf_dialog(),
-            "ExportCsv" => self.csv_export_dlg = Some(crate::CsvExportDlg::default()),
+            "ExportCsv" => self.dialogs.data.csv_export_dlg = Some(crate::CsvExportDlg::default()),
             "Undo" => self.do_undo(false),
             "Redo" => self.do_undo(true),
             "NewTab" => self.open_in_new_tab(std::path::PathBuf::new()),
@@ -666,17 +666,17 @@ impl SheetApp {
                 }
             }
             "CloseTab" => {
-                let idx = self.active_tab;
+                let idx = self.workspace.active_tab;
                 self.request_close_tab(idx);
             }
             "Share" => {
                 if self.net.is_none() {
                     self.start_host();
                 } else {
-                    self.members_open = true;
+                    self.dialogs.collab_chart_app.members_open = true;
                 }
             }
-            "ShowMembers" => self.members_open = true,
+            "ShowMembers" => self.dialogs.collab_chart_app.members_open = true,
             "PromoteHost" => self.promote_to_host(),
             "JoinRoom" => self.join_shared(),
             "CheckUpdate" => self.check_update(),
@@ -696,7 +696,7 @@ impl SheetApp {
             "PasteTranspose" => self.paste_mode_exec(crate::wps_menus::PasteMode::Transpose, ctx),
             "PasteLink" => self.paste_mode_exec(crate::wps_menus::PasteMode::Link, ctx),
             "PasteAsPicture" => self.paste_mode_exec(crate::wps_menus::PasteMode::AsPicture, ctx),
-            "PasteSpecial" => self.paste_special = true,
+            "PasteSpecial" => self.dialogs.cell_sheet.paste_special = true,
             "Cut" => self.clip_copy(true, ctx),
             "Copy" => self.clip_copy(false, ctx),
             "CopyValuesText" => self.copy_values_text_only(ctx),
@@ -772,16 +772,16 @@ impl SheetApp {
                         cf_dxfs = sheet.cf.dxfs.clone();
                     }
                 }
-                let continuous = self.painter_double;
-                self.painter_double = false;
-                self.format_painter = Some(FormatPainter {
+                let continuous = self.clipboard.painter_double;
+                self.clipboard.painter_double = false;
+                self.clipboard.format_painter = Some(FormatPainter {
                     rect: (r1, c1, r2, c2),
                     styles,
                     merges,
                     cf_blocks,
                     cf_dxfs,
                     continuous,
-                    wb_epoch: self.wb_epoch,
+                    wb_epoch: self.workspace.wb_epoch,
                     sheet: self.sheet_idx,
                 });
                 self.status = if continuous {
@@ -821,16 +821,16 @@ impl SheetApp {
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("StrikeThrough".into()));
             }
             "BordersDefault" => {
-                let act = self.last_border_action.clone();
+                let act = self.clipboard.last_border_action.clone();
                 self.ribbon_action(&act, ctx);
             }
             "BordersAll" | "BorderBottom" | "BorderTop" | "BorderLeft" | "BorderRight" | "BorderOuter" | "BorderThickOuter" | "BorderDoubleBottom" | "BorderThickBottom" | "BorderTopBottom" | "BorderTopThickBottom" | "BorderTopDoubleBottom" | "BorderInsideH" | "BorderInsideV" | "BorderNone" => {
-                self.last_border_action = action.into();
-                self.border_brush = None;
-                self.border_brush_start = None;
+                self.clipboard.last_border_action = action.into();
+                self.clipboard.border_brush = None;
+                self.clipboard.border_brush_start = None;
                 let ranges = self.sel_rects();
-                let color = self.last_border_color;
-                let pen = self.border_brush_style;
+                let color = self.clipboard.last_border_color;
+                let pen = self.clipboard.border_brush_style;
                 self.apply_style_xy(|s, r, c| {
                     let Some(&(top, left, bottom, right)) = ranges.iter().find(|&&(t, l, b, rr)| {
                         (t..=b).contains(&r) && (l..=rr).contains(&c)
@@ -848,9 +848,9 @@ impl SheetApp {
             "BorderDraw" => self.set_border_brush(crate::BorderBrush::Outline),
             "BorderDrawGrid" => self.set_border_brush(crate::BorderBrush::Grid),
             "BorderErase" => self.set_border_brush(crate::BorderBrush::Erase),
-            "MoreBorders" => { self.open_format_dialog(); self.fmt_tab = 3; }
-            "FillColor" => self.apply_fill_color(Some(self.last_fill_color)),
-            "FontColor" => self.apply_font_color(self.last_font_color),
+            "MoreBorders" => { self.open_format_dialog(); self.dialogs.format.fmt_tab = 3; }
+            "FillColor" => self.apply_fill_color(Some(self.clipboard.last_fill_color)),
+            "FontColor" => self.apply_font_color(self.clipboard.last_font_color),
             "ClearFormat" => {
                 self.clear_formats();
                 self.set_repeat_action(crate::RepeatAction::Clear(crate::ClearPart::Formats));
@@ -899,7 +899,7 @@ impl SheetApp {
                 let was_merged = self.ctl_state("MergeCenter").checked;
                 let on = !was_merged;
                 self.toggle_merge(on);
-                if on && self.merge_pending.is_none() && self.ctl_state("MergeCenter").checked {
+                if on && self.editor.merge_pending.is_none() && self.ctl_state("MergeCenter").checked {
                     self.apply_style(|s| s.halign = 2);
                 }
                 self.set_repeat_action(crate::RepeatAction::MergeToggle);
@@ -945,10 +945,10 @@ impl SheetApp {
                 self.decimals(-1);
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("DecreaseDecimal".into()));
             }
-            "ConditionalFormatting" => self.cf_mgr = true,
+            "ConditionalFormatting" => self.dialogs.cell_sheet.cf_mgr = true,
             "FormatAsTable" => self.make_table(),
             "CellStyles" => self.open_format_dialog(),
-            "FormatDialogLauncher" => self.fmt_pending = true,
+            "FormatDialogLauncher" => self.dialogs.format.fmt_pending = true,
             "FormatCellsDialog" => self.open_format_dialog(),
             "InsertRow" => {
                 let (r1, _c1, r2, _c2) = self.sel_rect();
@@ -990,13 +990,13 @@ impl SheetApp {
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("DeleteCellsLeft".into()));
             }
             "RowHeight" => {
-                self.size_dlg = Some((
+                self.dialogs.cell_sheet.size_dlg = Some((
                     false,
                     self.wb.sheet(self.sheet_idx).rows.size(self.sel.0),
                 ))
             }
             "ColumnWidth" => {
-                self.size_dlg = Some((
+                self.dialogs.cell_sheet.size_dlg = Some((
                     true,
                     self.wb.sheet(self.sheet_idx).cols.size(self.sel.1),
                 ))
@@ -1088,7 +1088,7 @@ impl SheetApp {
             "HistogramChart" => self.insert_chart_of_kind(sheetcore::charts::ChartKind::Histogram),
             "BoxWhiskerChart" => self.insert_chart_of_kind(sheetcore::charts::ChartKind::BoxWhisker),
             "ChartManager" => {
-                self.chart_mgr = true;
+                self.dialogs.collab_chart_app.chart_mgr = true;
             }
             "InsertPivot" => self.open_pivot_create_wizard(None),
             "InsertPicture" => {
@@ -1105,7 +1105,7 @@ impl SheetApp {
             "InsertComment" | "NewComment" => {
                 self.open_note_editor(Some(ctx));
             }
-            "InsertSymbol" => self.symbol_dlg = true,
+            "InsertSymbol" => self.dialogs.cell_sheet.symbol_dlg = true,
             "RefreshPivot" => self.refresh_pivots_modern(false),
             "PivotOptions" => {
                 if self.active_pivot().is_some() {
@@ -1114,7 +1114,7 @@ impl SheetApp {
                     self.status = "请先选中一个数据透视表".into();
                 }
             }
-            "WorkbookLinks" => self.xlink_dlg = true,
+            "WorkbookLinks" => self.dialogs.formula.xlink_dlg = true,
             "InsertSlicer" => {
                 if self.active_pivot().is_some() {
                     self.run_pivot_command("PivotInsertSlicer");
@@ -1145,18 +1145,18 @@ impl SheetApp {
             "TracePrecedents" => self.trace_precedents(),
             "TraceDependents" => self.trace_dependents(),
             "RemoveArrows" => {
-                self.trace_arrows.clear();
-                self.cross_sheet_traces.clear();
-                self.cross_trace_popup = None;
+                self.doc.analysis.trace_arrows.clear();
+                self.doc.analysis.cross_sheet_traces.clear();
+                self.doc.analysis.cross_trace_popup = None;
                 self.status = "已移去追踪箭头".into();
             }
-            "ShowFormulas" => self.show_formulas = !self.show_formulas,
+            "ShowFormulas" => self.doc.view.show_formulas = !self.doc.view.show_formulas,
             "ErrorChecking" => self.open_error_check(),
             "EvaluateFormula" => self.open_evaluate_formula(),
             "CalculateNow" => self.recalc_all_async(),
             "CalculateSheet" => self.recalc_sheet_async(self.sheet_idx),
             "CalcAuto" => {
-                self.manual_calc = false;
+                self.doc.calc.manual_calc = false;
                 self.wb.calc_manual = false;
                 self.wb.calc_pending = false;
                 self.wb.calc_pending_sheets.clear();
@@ -1171,16 +1171,16 @@ impl SheetApp {
                     self.wb.calc_pending = true;
                     self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
                 }
-                self.manual_calc = true;
+                self.doc.calc.manual_calc = true;
                 self.wb.calc_manual = true;
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.status = "计算选项：手动（按 F9 或“开始计算”重算）".into();
             }
-            "WatchWindow" => self.watch_open = true,
+            "WatchWindow" => self.dialogs.formula.watch_open = true,
             // UI-30：旧「数据验证」菜单里的圈释/清除等，从功能区打开同一套窗口
-            "DvQuick" => self.dv_quick = true,
-            "CfQuick" => self.cf_quick = true,
+            "DvQuick" => self.dialogs.data.dv_quick = true,
+            "CfQuick" => self.dialogs.cell_sheet.cf_quick = true,
             "DataValidation" => self.open_dv_dialog(),
             "FilterClear" => {
                 self.clear_filter_criteria();
@@ -1191,7 +1191,7 @@ impl SheetApp {
             "FilterAdvanced" => {
                 self.open_adv_filter_dialog();
             }
-            "HeaderFooter" => self.hf_dlg = true,
+            "HeaderFooter" => self.dialogs.page_setup.hf_dlg = true,
             // ---------------------------------------------------- 文本框
             "InsertTextBox" => {
                 // 放在当前选区左上角，默认 200×60，插完直接打开编辑框
@@ -1200,7 +1200,7 @@ impl SheetApp {
                 let x = cols.pos(c) + 4.0;
                 let y = rows.pos(r) + 2.0;
                 self.tb_create(x, y, 200.0, 60.0);
-                if let Some(i) = self.tb_sel {
+                if let Some(i) = self.interaction.tb_sel {
                     self.tb_open_edit(i);
                 }
             }
@@ -1221,19 +1221,19 @@ impl SheetApp {
                 let x = cols.pos(c) + 4.0;
                 let y = rows.pos(r) + 2.0;
                 self.tb_create_kind(x, y, 160.0, 64.0, kind);
-                if let Some(i) = self.tb_sel {
+                if let Some(i) = self.interaction.tb_sel {
                     self.tb_open_edit(i);
                 }
             }
             "DrawTextBox" => {
-                self.tb_insert = true;
+                self.interaction.tb_insert = true;
                 self.status = "绘制文本框：在表格上拖出一个框（单击则用默认大小）".into();
             }
-            "EditTextBox" => match self.tb_sel {
+            "EditTextBox" => match self.interaction.tb_sel {
                 Some(i) => self.tb_open_edit(i),
                 None => self.status = "先选中一个文本框".into(),
             },
-            "DeleteTextBox" => match self.tb_sel {
+            "DeleteTextBox" => match self.interaction.tb_sel {
                 Some(i) => self.tb_delete(i),
                 None => self.status = "先选中一个文本框".into(),
             },
@@ -1259,49 +1259,49 @@ impl SheetApp {
             "SparkLast" => self.spark_apply_sel(|s| s.last = !s.last),
             "SparkNegative" => self.spark_apply_sel(|s| s.negative = !s.negative),
             "SparkAxis" => self.spark_apply_sel(|s| s.axis = !s.axis),
-            "NameManager" => self.name_mgr = true,
+            "NameManager" => self.dialogs.formula.name_mgr = true,
 
             // ---------------------------------------------------- 数据
             "Solver" => {
                 if self.finish_pending_edit() {
-                    self.solver = Some(crate::solver::Dialog::new(cell_name(self.sel.0, self.sel.1)));
+                    self.dialogs.what_if.solver = Some(crate::solver::Dialog::new(cell_name(self.sel.0, self.sel.1)));
                 }
             }
             "GoalSeek" => {
                 let (r, c) = self.sel;
-                self.goal_target = cell_name(r, c);
-                self.goal_goal = self
+                self.dialogs.what_if.goal_target = cell_name(r, c);
+                self.dialogs.what_if.goal_goal = self
                     .cell_num(r, c)
                     .map(|v| format!("{v}"))
                     .unwrap_or_default();
-                self.goal_input.clear();
-                self.goal_msg.clear();
-                self.goal_dlg = true;
+                self.dialogs.what_if.goal_input.clear();
+                self.dialogs.what_if.goal_msg.clear();
+                self.dialogs.what_if.goal_dlg = true;
             }
             "DataTable" => {
-                self.dtable_row.clear();
-                self.dtable_col.clear();
-                self.dtable_msg.clear();
-                self.dtable_dlg = true;
+                self.dialogs.what_if.dtable_row.clear();
+                self.dialogs.what_if.dtable_col.clear();
+                self.dialogs.what_if.dtable_msg.clear();
+                self.dialogs.what_if.dtable_dlg = true;
             }
             "ScenarioManager" => {
                 let (r1, c1, r2, c2) = self.sel_rect();
-                self.scen_range = if r1 == r2 && c1 == c2 {
+                self.dialogs.what_if.scen_range = if r1 == r2 && c1 == c2 {
                     cell_name(r1, c1)
                 } else {
                     format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
                 };
-                self.scen_name.clear();
-                self.scen_comment.clear();
+                self.dialogs.what_if.scen_name.clear();
+                self.dialogs.what_if.scen_comment.clear();
                 let sheet = self.wb.sheet(self.sheet_idx);
-                self.scen_result = sheet.scenario_settings.sqref.clone().unwrap_or_default();
-                self.scen_msg.clear();
-                self.scen_sel = sheet.scenario_settings.current.filter(|&i| i < sheet.scenarios.len());
-                self.scen_dlg = true;
+                self.dialogs.what_if.scen_result = sheet.scenario_settings.sqref.clone().unwrap_or_default();
+                self.dialogs.what_if.scen_msg.clear();
+                self.dialogs.what_if.scen_sel = sheet.scenario_settings.current.filter(|&i| i < sheet.scenarios.len());
+                self.dialogs.what_if.scen_dlg = true;
             }
             "GroupSelection" => self.group_selection(),
             "UngroupSelection" => self.ungroup_selection(),
-            "OutlineSettings" => self.outline_set_dlg = true,
+            "OutlineSettings" => self.dialogs.formula.outline_set_dlg = true,
             "OutlineAuto" => self.auto_outline(),
             "OutlineClear" => self.clear_outline(),
             "HideDetail" => self.toggle_detail(true),
@@ -1311,7 +1311,7 @@ impl SheetApp {
             "LinkSheet" => {
                 if !self.edit_blocked() {
                     self.commit_edit(None);
-                    self.link_dlg = Some((crate::sheet_edit_target::SheetEditTarget::current(self, self.sel), String::new()));
+                    self.dialogs.formula.link_dlg = Some((crate::sheet_edit_target::SheetEditTarget::current(self, self.sel), String::new()));
                 }
             }
             "TextToColumns" => self.open_data_dlg(1),
@@ -1348,7 +1348,7 @@ impl SheetApp {
                 } else {
                     format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
                 };
-                self.fc_dlg = Some(crate::ForecastDlg {
+                self.dialogs.data.fc_dlg = Some(crate::ForecastDlg {
                     range,
                     periods: 6,
                     season_len: 0,
@@ -1365,7 +1365,7 @@ impl SheetApp {
                     }
                 }
                 let range = format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2));
-                self.st_dlg = Some(crate::SubtotalDlg {
+                self.dialogs.data.st_dlg = Some(crate::SubtotalDlg {
                     range,
                     key_col: col_label(c1),
                     funcs: sheetcore::subtotal::SubFn::Sum,
@@ -1383,7 +1383,7 @@ impl SheetApp {
                 self.flash_fill_instant_or_dialog();
             }
             "Consolidate" => {
-                self.cs_dlg = Some(crate::ConsDlg {
+                self.dialogs.data.cs_dlg = Some(crate::ConsDlg {
                     funcs: sheetcore::consolidate::ConsFn::Sum,
                     sources: String::new(),
                     row_labels: true,
@@ -1391,7 +1391,7 @@ impl SheetApp {
                     msg: String::new(),
                 });
             }
-            "CFManager" => self.cf_mgr = true,
+            "CFManager" => self.dialogs.cell_sheet.cf_mgr = true,
 
             // ---------------------------------------------------- 审阅
             "Spelling" => self.open_proof(),
@@ -1401,9 +1401,9 @@ impl SheetApp {
             "ToTaiwan" => self.zh_convert(true, sheetcore::zhconv::Variant::Taiwan),
             "ToHongKong" => self.zh_convert(true, sheetcore::zhconv::Variant::HongKong),
             "ZhPreview" => {
-                self.zh_preview_variant = sheetcore::zhconv::Variant::Generic;
+                self.dialogs.review.zh_preview_variant = sheetcore::zhconv::Variant::Generic;
                 self.zh_preview_scan();
-                self.zh_preview_dlg = true;
+                self.dialogs.review.zh_preview_dlg = true;
             }
             "ConvertSimplified" => {
                 self.zh_convert(false, sheetcore::zhconv::Variant::Generic)
@@ -1420,7 +1420,7 @@ impl SheetApp {
                         let t = self.wb.display_cell(self.sheet_idx, r, c);
                         vec![sheetcore::richtext::RichRun::plain(t)]
                     });
-                self.rich_dlg = Some(crate::RichDlg {
+                self.dialogs.cell_sheet.rich_dlg = Some(crate::RichDlg {
                     doc_uid: self.doc_uid,
                     sheet_id: self.wb.sheet(self.sheet_idx).identity,
                     r,
@@ -1450,7 +1450,7 @@ impl SheetApp {
             }
             "MacroRun" => {
                 if self.wb.has_vba {
-                    self.macro_run_dlg = Some(String::new());
+                    self.dialogs.collab_chart_app.macro_run_dlg = Some(String::new());
                 } else {
                     self.status = "当前工作簿没有 VBA 宏，没有可运行的宏".into();
                 }
@@ -1466,8 +1466,8 @@ impl SheetApp {
             "NextComment" => self.note_step(true),
             "ShowComment" => self.note_show(),
             "ShowAllComments" => {
-                self.show_all_comments = !self.show_all_comments;
-                self.status = if self.show_all_comments {
+                self.app.show_all_comments = !self.app.show_all_comments;
+                self.status = if self.app.show_all_comments {
                     "已显示当前工作表的全部批注".into()
                 } else {
                     "已隐藏全部批注（悬停或选中单元格时自动展开）".into()
@@ -1479,34 +1479,34 @@ impl SheetApp {
             }
             "A11yChecker" => {
                 self.a11y_scan();
-                self.a11y_open = true;
+                self.dialogs.review.a11y_open = true;
             }
-            "AutoShare" => self.auto_share = !self.auto_share,
+            "AutoShare" => self.doc.collab.auto_share = !self.doc.collab.auto_share,
 
             // ---------------------------------------------------- 视图
             "ShowGridlines" => {
-                self.show_gridlines = !self.show_gridlines;
+                self.doc.view.show_gridlines = !self.doc.view.show_gridlines;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.show_gridlines = self.show_gridlines;
+                sh.show_gridlines = self.doc.view.show_gridlines;
                 sh.view_dirty = true;
                 self.wb.dirty = true;
             }
             "ShowHeadings" => {
-                self.show_headings = !self.show_headings;
+                self.doc.view.show_headings = !self.doc.view.show_headings;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.show_headings = self.show_headings;
+                sh.show_headings = self.doc.view.show_headings;
                 sh.view_dirty = true;
                 self.wb.dirty = true;
             }
-            "ShowFormulaBar" => self.show_formula_bar = !self.show_formula_bar,
-            "TextSpill" => self.text_spill = !self.text_spill,
+            "ShowFormulaBar" => self.app.show_formula_bar = !self.app.show_formula_bar,
+            "TextSpill" => self.app.text_spill = !self.app.text_spill,
             "Zoom100" => self.set_zoom(1.0),
-            "ToggleFileTree" => self.tree_open = !self.tree_open,
-            "ZoomIn" => self.set_zoom(self.zoom + 0.1),
-            "ZoomOut" => self.set_zoom(self.zoom - 0.1),
+            "ToggleFileTree" => self.app.tree_open = !self.app.tree_open,
+            "ZoomIn" => self.set_zoom(self.doc.view.zoom + 0.1),
+            "ZoomOut" => self.set_zoom(self.doc.view.zoom - 0.1),
             "FreezeTopRow" => {
-                self.split_panes = None;
-                self.split_scroll = egui::Vec2::ZERO;
+                self.doc.view.split_panes = None;
+                self.doc.view.split_scroll = egui::Vec2::ZERO;
                 let on = self.wb.sheet(self.sheet_idx).freeze == Some((1, 0));
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.freeze = if on { None } else { Some((1, 0)) };
@@ -1514,8 +1514,8 @@ impl SheetApp {
                 self.wb.dirty = true;
             }
             "FreezeFirstColumn" => {
-                self.split_panes = None;
-                self.split_scroll = egui::Vec2::ZERO;
+                self.doc.view.split_panes = None;
+                self.doc.view.split_scroll = egui::Vec2::ZERO;
                 let on = self.wb.sheet(self.sheet_idx).freeze == Some((0, 1));
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.freeze = if on { None } else { Some((0, 1)) };
@@ -1523,29 +1523,29 @@ impl SheetApp {
                 self.wb.dirty = true;
             }
             "ViewNew" => {
-                self.view_new = Some(format!("视图 {}", self.views.len() + 1));
+                self.dialogs.cell_sheet.view_new = Some(format!("视图 {}", self.doc.analysis.views.len() + 1));
             }
-            "ViewKeep" => match self.view_active {
+            "ViewKeep" => match self.doc.analysis.view_active {
                 Some(i) => {
-                    let name = self.views[i].name.clone();
+                    let name = self.doc.analysis.views[i].name.clone();
                     let v = self.view_capture(&name);
-                    self.views[i] = v;
-                    ui_prefs::save_views(&self.views_key(), &self.views);
+                    self.doc.analysis.views[i] = v;
+                    ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
                     self.status = format!("已保留「{name}」的当前状态");
                 }
                 None => self.status = "先切换到一个视图，再点「保留」".into(),
             },
             "ViewExit" => {
-                self.view_active = None;
+                self.doc.analysis.view_active = None;
                 self.status = "已退出工作表视图（不改变当前缩放/冻结）".into();
             }
-            "ViewSwitch" => self.views_open = true,
+            "ViewSwitch" => self.dialogs.cell_sheet.views_open = true,
             "HideSheet" => self.hide_current_sheet(),
-            "UnhideSheet" => self.unhide_open = true,
+            "UnhideSheet" => self.dialogs.cell_sheet.unhide_open = true,
             "FreezePanes" => {
                 // 冻结当前单元格上方的行与左侧的列（和 Excel 的「冻结窗格」一致，与拆分互斥）
-                self.split_panes = None;
-                self.split_scroll = egui::Vec2::ZERO;
+                self.doc.view.split_panes = None;
+                self.doc.view.split_scroll = egui::Vec2::ZERO;
                 let (r, c) = self.sel;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.freeze = if r == 0 && c == 0 { None } else { Some((r, c)) };
@@ -1560,8 +1560,8 @@ impl SheetApp {
             // UI-30：旧「页面布局」菜单里的并排比较，搬到视图页签的窗口组
             "CompareBooks" => self.open_compare(),
             "CompareSync" => {
-                self.compare_sync = !self.compare_sync;
-                self.status = if self.compare_sync {
+                self.doc.compare.compare_sync = !self.doc.compare.compare_sync;
+                self.status = if self.doc.compare.compare_sync {
                     "并排比较：同步滚动已打开".into()
                 } else {
                     "并排比较：同步滚动已关闭".into()
@@ -1639,13 +1639,13 @@ impl SheetApp {
             "ZoomToSelection" => {
                 let (r1, c1, r2, c2) = self.sel_rect();
                 let (cur_cols, cur_rows) = self.view_axes();
-                let cur_z = self.zoom.clamp(0.1, 4.0);
+                let cur_z = self.doc.view.zoom.clamp(0.1, 4.0);
                 // 还原为 100% 真实可见尺寸（已自动跳过隐藏行列）
                 let w = ((cur_cols.pos(c2.saturating_add(1)) - cur_cols.pos(c1)) / cur_z).max(0.0);
                 let h = ((cur_rows.pos(r2.saturating_add(1)) - cur_rows.pos(r1)) / cur_z).max(0.0);
                 let x0_unscaled = (cur_cols.pos(c1) / cur_z).max(0.0);
                 let y0_unscaled = (cur_rows.pos(r1) / cur_z).max(0.0);
-                let view = self.last_view;
+                let view = self.interaction.last_view;
                 if w > 1.0 && h > 1.0 && view.x > 60.0 && view.y > 40.0 {
                     let z = (((view.x - 52.0) / w).min((view.y - 32.0) / h)).clamp(0.1, 4.0);
                     self.set_zoom(z);
@@ -1653,30 +1653,30 @@ impl SheetApp {
                     let (new_cols, new_rows) = self.view_axes();
                     let fw = new_cols.pos(fx.min(16_383));
                     let fh = new_rows.pos(fy.min(1_048_575));
-                    self.scroll = egui::Vec2::new(
+                    self.doc.view.scroll = egui::Vec2::new(
                         (x0_unscaled * z - fw).max(0.0),
                         (y0_unscaled * z - fh).max(0.0),
                     );
                     self.status = format!("缩放到选定区域：{:.0}%", z * 100.0);
                 }
             }
-            "ZoomDialog" => self.zoom_dlg = Some(self.zoom),
+            "ZoomDialog" => self.dialogs.cell_sheet.zoom_dlg = Some(self.doc.view.zoom),
             "NormalView" => {
-                self.view_mode = 0;
-                self.scroll = egui::Vec2::ZERO;
+                self.doc.view.view_mode = 0;
+                self.doc.view.scroll = egui::Vec2::ZERO;
             }
             "PageLayoutView" => {
-                self.view_mode = 1;
-                self.scroll = egui::Vec2::ZERO;
+                self.doc.view.view_mode = 1;
+                self.doc.view.scroll = egui::Vec2::ZERO;
             }
             "PageBreakPreview" => {
-                self.view_mode = 2;
-                self.scroll = egui::Vec2::ZERO;
+                self.doc.view.view_mode = 2;
+                self.doc.view.scroll = egui::Vec2::ZERO;
             }
 
             // ---------------------------------------------------- 帮助
-            "Help" => self.help_open = true,
-            "About" => self.about_open = true,
+            "Help" => self.dialogs.collab_chart_app.help_open = true,
+            "About" => self.dialogs.collab_chart_app.about_open = true,
 
             // ---------------------------------------------------- 表设计
             "TablePivot" => {
@@ -1703,7 +1703,7 @@ impl SheetApp {
                     if changed {
                         self.wb.dirty = true;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
-                        self.ribbon_tab = 1;
+                        self.chrome.ribbon_tab = 1;
                         // 公式文本已从结构化引用改成 A1，必须让依赖图与缓存值跟上；
                         // 否则转换后的单元格仍显示旧缓存。
                         self.recalc_all_async();
@@ -1739,12 +1739,12 @@ impl SheetApp {
             "ChartToggleLabels" => self.toggle_selected_chart_labels(),
             "ChartToggleTrendline" => self.toggle_selected_chart_trendline(),
             "ChartExportSvg" => {
-                if let Some(ci) = self.chart_sel {
+                if let Some(ci) = self.interaction.chart_sel {
                     self.export_chart_svg_dialog(ci);
                 }
             }
             "ChartDuplicate" => {
-                if let Some(ci) = self.chart_sel {
+                if let Some(ci) = self.interaction.chart_sel {
                     self.duplicate_chart_at(ci);
                 }
             }
@@ -1858,7 +1858,7 @@ impl SheetApp {
             "SymStar" => self.insert_quick_symbol('★'),
             "SymCircle1" => self.insert_quick_symbol('①'),
             "DvCircleInvalid" => self.show_invalid(ctx),
-            "DvClearCircles" => { self.circle_invalid = false; self.invalid_cells.clear(); self.status = "已清除无效数据圈释".into(); }
+            "DvClearCircles" => { self.doc.analysis.circle_invalid = false; self.caches.invalid_cells.clear(); self.status = "已清除无效数据圈释".into(); }
             "DvClearValidation" => self.clear_dv_in_sel(),
 
             // 快捷会计币种（AccountingCur:CNY / HKD / USD / NONE ...）
@@ -1899,7 +1899,7 @@ impl SheetApp {
             // 其余（字体/字号/下拉里带值的项）已在上面处理
             _ => {
                 // UI-30：未命中的命令必须留痕并让用户看见，不能只写环境变量日志。
-                self.unhandled_action = Some(action.to_string());
+                self.app.unhandled_action = Some(action.to_string());
                 self.status = format!("这个命令还没有接入：{action}");
                 if crate::debug_flags::ribbon_log() {
                     eprintln!("[ribbon] 未实现的命令：{action}");

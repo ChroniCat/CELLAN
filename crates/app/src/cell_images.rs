@@ -184,7 +184,7 @@ impl SheetApp {
             Ok(next) => next,
             Err(reason) => { self.status=reason.into(); return Some(false); }
         };
-        if self.shift_intro.conditional_queue.iter().any(|q| q.local_image_redo==Some(entry)) {
+        if self.doc.collab.shift_intro.conditional_queue.iter().any(|q| q.local_image_redo==Some(entry)) {
             self.status="正在等待宿主确认图片重做".into();
             return Some(true);
         }
@@ -198,7 +198,7 @@ impl SheetApp {
         let Ok(id)=getrandom::u64() else { self.status="无法创建图片协作事务".into(); return Some(false) };
         let submitted=self.queue_room_paste(id,sheetcore::sync::CellShiftPhase::Forward,
             Arc::new(sheetcore::tx::RoomTxPatch::ConditionalPaste(patch)),None);
-        if submitted && let Some(last)=self.shift_intro.conditional_queue.back_mut() {
+        if submitted && let Some(last)=self.doc.collab.shift_intro.conditional_queue.back_mut() {
             last.local_image_redo=Some(entry);
         }
         Some(submitted)
@@ -228,7 +228,7 @@ impl SheetApp {
             formula: Some(formula.into()),
             value: sheetcore::model::Value::Text(asset.alt.clone().into()),
         };
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let original = self.wb.clone();
             self.wb.cell_images.insert(id, asset);
             self.wb
@@ -326,7 +326,7 @@ impl SheetApp {
         let failed = paths.len().saturating_sub(count);
         let first_target = targets[0];
 
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let original = self.wb.clone();
             for (&target, asset) in targets.iter().zip(loaded.into_iter()) {
                 let id = allocate_cell_image_id(&self.wb, &asset);
@@ -345,10 +345,10 @@ impl SheetApp {
             }
             self.sel = first_target;
             self.sel_end = first_target;
-            self.extra_sel.clear();
-            self.pic_sel = None;
-            self.chart_sel = None;
-            self.tb_sel = None;
+            self.doc.view.extra_sel.clear();
+            self.interaction.pic_sel = None;
+            self.interaction.chart_sel = None;
+            self.interaction.tb_sel = None;
             self.status = if count == 1 && failed == 0 {
                 format!(
                     "已将图片嵌入单元格 {}",
@@ -385,10 +385,10 @@ impl SheetApp {
         if inserted > 0 {
             self.sel = first_target;
             self.sel_end = first_target;
-            self.extra_sel.clear();
-            self.pic_sel = None;
-            self.chart_sel = None;
-            self.tb_sel = None;
+            self.doc.view.extra_sel.clear();
+            self.interaction.pic_sel = None;
+            self.interaction.chart_sel = None;
+            self.interaction.tb_sel = None;
             let total_failed = paths.len().saturating_sub(inserted);
             self.status = if inserted == 1 && total_failed == 0 {
                 format!(
@@ -415,13 +415,13 @@ impl SheetApp {
         inserted
     }
     pub(super) fn enable_image_links(&mut self) {
-        self.image_links.allowed.insert(self.doc_uid);
-        self.image_links
+        self.caches.image_links.allowed.insert(self.doc_uid);
+        self.caches.image_links
             .ready
             .retain(|(doc, _), res| *doc != self.doc_uid || res.is_ok());
-        self.image_links
+        self.caches.image_links
             .order
-            .retain(|k| self.image_links.ready.contains_key(k));
+            .retain(|k| self.caches.image_links.ready.contains_key(k));
         self.status = "已允许此工作簿从 HTTPS 来源加载 IMAGE 图片".into();
     }
     pub(super) fn paint_cell_image(
@@ -434,7 +434,7 @@ impl SheetApp {
         dump: bool,
     ) {
         let asset = if spec.remote {
-            match self.image_links.request(self.doc_uid, &spec.source, ctx) {
+            match self.caches.image_links.request(self.doc_uid, &spec.source, ctx) {
                 Ok(img) => img,
                 Err(status) => {
                     let clip = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
@@ -443,7 +443,7 @@ impl SheetApp {
                         rect.left_center() + Vec2::new(2., 0.),
                         egui::Align2::LEFT_CENTER,
                         status,
-                        egui::FontId::proportional(13. * self.zoom),
+                        egui::FontId::proportional(13. * self.doc.view.zoom),
                         Color32::from_rgb(145, 56, 43),
                     );
                     return;
@@ -462,13 +462,13 @@ impl SheetApp {
         }
         let draw_size = match spec.size {
             1 => fit.size(),
-            2 => size * self.zoom,
+            2 => size * self.doc.view.zoom,
             3 => {
                 let w = spec
                     .width
                     .unwrap_or_else(|| spec.height.unwrap_or(size.y) * size.x / size.y);
                 let h = spec.height.unwrap_or(w * size.y / size.x);
-                Vec2::new(w, h) * self.zoom
+                Vec2::new(w, h) * self.doc.view.zoom
             }
             _ => size * (fit.width() / size.x).min(fit.height() / size.y),
         };
@@ -669,13 +669,13 @@ mod tests {
         .unwrap();
         assert!(spec.remote);
         assert!(matches!(
-            app.image_links.request(app.doc_uid, url, &ctx),
+            app.caches.image_links.request(app.doc_uid, url, &ctx),
             Err("#BLOCKED!")
         ));
         app.enable_image_links();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         let asset = loop {
-            if let Some(a) = app.image_links.request(app.doc_uid, url, &ctx).unwrap() {
+            if let Some(a) = app.caches.image_links.request(app.doc_uid, url, &ctx).unwrap() {
                 break a;
             }
             assert!(
@@ -707,17 +707,17 @@ mod tests {
         let source = "https://example.invalid/product.png";
         let doc = app.doc_uid;
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap_err(),
             "#BLOCKED!"
         );
-        assert!(app.image_links.pending.is_empty());
+        assert!(app.caches.image_links.pending.is_empty());
         app.enable_image_links();
         let k = (doc, source.to_string());
-        app.image_links
+        app.caches.image_links
             .ready
             .insert(k.clone(), Err("offline".into()));
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap_err(),
             "#CONNECT!"
         );
         let asset = CellImage {
@@ -727,19 +727,19 @@ mod tests {
             height: 1,
             alt: "sample".into(),
         };
-        app.image_links.ready.insert(k, Ok(asset.clone()));
+        app.caches.image_links.ready.insert(k, Ok(asset.clone()));
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap(),
             Some(asset)
         );
         assert_eq!(
-            app.image_links.request(doc + 1, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc + 1, source, &ctx).unwrap_err(),
             "#BLOCKED!"
         );
-        app.image_links.forget(doc);
-        assert!(app.image_links.ready.is_empty());
+        app.caches.image_links.forget(doc);
+        assert!(app.caches.image_links.ready.is_empty());
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap_err(),
             "#BLOCKED!"
         );
     }

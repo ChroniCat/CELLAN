@@ -4,11 +4,11 @@ use eframe::egui;
 impl SheetApp {
     /// UI-26：打开页面设置。先记快照，取消时完整恢复。
     pub(super) fn open_page_setup(&mut self) {
-        if self.page_setup_open {
+        if self.dialogs.page_setup.page_setup_open {
             return;
         }
         let page = self.wb.sheet(self.sheet_idx).page.clone();
-        self.page_setup_sheet = self.wb.sheet(self.sheet_idx).identity;
+        self.dialogs.page_setup.page_setup_sheet = self.wb.sheet(self.sheet_idx).identity;
         if std::env::var("SC_PAGE_LOG").is_ok() {
             eprintln!(
                 "[page] landscape={} paper={} fit={} w={} h={} scale={} titles={:?} margins={:?}",
@@ -16,12 +16,12 @@ impl SheetApp {
                 page.scale, page.title_rows, page.margins
             );
         }
-        self.page_setup_draft = page;
-        self.page_setup_open = true;
+        self.dialogs.page_setup.page_setup_draft = page;
+        self.dialogs.page_setup.page_setup_open = true;
         if !self.print_studio.printers_requested {
             self.refresh_printers();
         }
-        if self.print_range == 2 {
+        if self.dialogs.page_setup.print_range == 2 {
             let eff_page = sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx);
             let total = sheetcore::print::paginate(
                 self.wb.sheet(self.sheet_idx),
@@ -30,13 +30,13 @@ impl SheetApp {
             .pages
             .len()
             .max(1) as u32;
-            self.print_to = self.print_to.clamp(self.print_from.max(1), total);
+            self.dialogs.page_setup.print_to = self.dialogs.page_setup.print_to.clamp(self.dialogs.page_setup.print_from.max(1), total);
         }
     }
 
     /// Only an accepted page setup becomes eligible for saving.
     pub(super) fn apply_page_setup_draft(&mut self) {
-        let draft = self.page_setup_draft.clone();
+        let draft = self.dialogs.page_setup.page_setup_draft.clone();
         if self.wb.sheet(self.sheet_idx).page == draft {
             return;
         }
@@ -47,18 +47,18 @@ impl SheetApp {
     }
 
     pub(super) fn cancel_page_setup(&mut self) {
-        self.page_setup_open = false;
+        self.dialogs.page_setup.page_setup_open = false;
         self.status = "已取消页面设置".into();
     }
 
     /// 系统打印机列表：使用 Win32 `winspool.drv` 原生接口在后台异步快速枚举，不阻塞界面线程，不拉起 PowerShell。
     pub(super) fn refresh_printers(&mut self) {
-        if self.bg_printers_rx.is_some() {
+        if self.app.bg_printers_rx.is_some() {
             return;
         }
         self.print_studio.printers_requested = true;
         let (tx, rx) = std::sync::mpsc::channel();
-        self.bg_printers_rx = Some(rx);
+        self.app.bg_printers_rx = Some(rx);
         std::thread::spawn(move || {
             let (list, def) = win_chrome::enumerate_printers_fast();
             let def_opt = (!def.is_empty()).then_some(def);
@@ -68,30 +68,30 @@ impl SheetApp {
 
     /// Preview the draft while the workbook continues saving committed edits.
     pub(super) fn page_setup_dialog(&mut self, ctx: &egui::Context) {
-        if !self.page_setup_open {
+        if !self.dialogs.page_setup.page_setup_open {
             return;
         }
-        if self.wb.sheet(self.sheet_idx).identity != self.page_setup_sheet {
-            self.page_setup_open = false;
+        if self.wb.sheet(self.sheet_idx).identity != self.dialogs.page_setup.page_setup_sheet {
+            self.dialogs.page_setup.page_setup_open = false;
             return;
         }
         let sel = self.sel;
         let sel_rect = self.sel_rect();
-        let printers = self.page_setup_printers.clone();
-        let printer_cur = self.page_setup_printer.clone();
+        let printers = self.dialogs.page_setup.page_setup_printers.clone();
+        let printer_cur = self.dialogs.page_setup.page_setup_printer.clone();
         let total_pages = sheetcore::print::paginate(
             self.wb.sheet(self.sheet_idx),
-            &self.page_setup_draft,
+            &self.dialogs.page_setup.page_setup_draft,
         )
         .pages
         .len()
         .max(1) as u32;
-        let mut draft = self.page_setup_draft.clone();
+        let mut draft = self.dialogs.page_setup.page_setup_draft.clone();
         let mut printer = printer_cur;
-        let mut copies = self.print_copies;
-        let mut range = self.print_range;
-        let mut from = self.print_from;
-        let mut to = self.print_to;
+        let mut copies = self.dialogs.page_setup.print_copies;
+        let mut range = self.dialogs.page_setup.print_range;
+        let mut from = self.dialogs.page_setup.print_from;
+        let mut to = self.dialogs.page_setup.print_to;
         let mut open = true;
         let mut ok = false;
         let mut cancel = false;
@@ -321,7 +321,7 @@ impl SheetApp {
                                 }
                             });
                         if ui.button("刷新").clicked() {
-                            self.page_setup_printers.clear();
+                            self.dialogs.page_setup.page_setup_printers.clear();
                             self.refresh_printers();
                         }
                     });
@@ -359,15 +359,15 @@ impl SheetApp {
                 });
             });
 
-        self.page_setup_draft = draft;
-        self.page_setup_printer = printer;
-        self.print_copies = copies;
-        self.print_range = range;
-        self.print_from = from;
-        self.print_to = to;
+        self.dialogs.page_setup.page_setup_draft = draft;
+        self.dialogs.page_setup.page_setup_printer = printer;
+        self.dialogs.page_setup.print_copies = copies;
+        self.dialogs.page_setup.print_range = range;
+        self.dialogs.page_setup.print_from = from;
+        self.dialogs.page_setup.print_to = to;
         if ok {
             self.apply_page_setup_draft();
-            self.page_setup_open = false;
+            self.dialogs.page_setup.page_setup_open = false;
             self.status = "页面设置已应用".into();
             if do_export {
                 self.export_pdf_dialog();

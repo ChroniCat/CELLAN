@@ -1,0 +1,402 @@
+//! 打印页码范围、PDF 导出与外部工作簿/CSV 导入（M2-4b）。
+
+use std::path::Path;
+
+use eframe::egui;
+use sheetcore::Workbook;
+
+use crate::print_studio;
+
+use super::{DocIoHost, save};
+
+pub(crate) fn print_preview_window(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    host.draw_print_preview_wps(ctx);
+}
+
+/// 打印页码范围（0 基闭区间）。None=全部；单页返回 (p,p)。
+#[cfg(test)]
+pub(crate) fn print_page_span_for(
+    print_range: u8,
+    preview_page: usize,
+    print_from: u32,
+    print_to: u32,
+    total: usize,
+) -> Option<(usize, usize)> {
+    let total = total.max(1);
+    match print_range {
+        1 => {
+            let p = preview_page.min(total - 1);
+            Some((p, p))
+        }
+        2 => {
+            let a = (print_from.max(1) as usize - 1).min(total - 1);
+            let b = (print_to.max(1) as usize - 1).min(total - 1);
+            Some((a.min(b), b.max(a)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn print_page_span(host: &impl DocIoHost, total: usize) -> Option<(usize, usize)> {
+    let (print_range, preview_page, print_from, print_to) = host.print_range_config();
+    print_page_span_for(print_range, preview_page, print_from, print_to, total)
+}
+
+pub(crate) fn print_to_printer(host: &mut impl DocIoHost) {
+    host.print_to_printer_native();
+}
+
+pub(crate) fn export_pdf_dialog(host: &mut impl DocIoHost) {
+    let title = host.io_mut().0.wb.title();
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(format!("{title}.pdf"))
+        .add_filter("PDF", &["pdf"])
+        .save_file()
+    else {
+        return;
+    };
+    if let Some(target) = selected_export_target(host, &path) {
+        export_pdf_selected(host, target);
+    }
+}
+
+/// 导出当前工作表为 PDF（内嵌常规/粗体 + Windows `.ttc` CJK 回退链零豆腐块；大表交互导出走后台线程）
+pub(crate) fn selected_export_target(
+    host: &mut impl DocIoHost,
+    path: &Path,
+) -> Option<sheetcore::xlsx::SaveTarget> {
+    match save::confirm_export_path(path) {
+        Ok(target) => target,
+        Err(e) => {
+            *host.io_mut().0.status = format!("无法核验导出目标：{e:#}");
+            None
+        }
+    }
+}
+
+pub(crate) fn capture_export_target(
+    host: &mut impl DocIoHost,
+    path: &Path,
+) -> Option<sheetcore::xlsx::SaveTarget> {
+    match sheetcore::xlsx::SaveTarget::capture(path) {
+        Ok(target) => Some(target),
+        Err(error) => {
+            *host.io_mut().0.status = format!("无法核验导出目标：{error:#}");
+            None
+        }
+    }
+}
+
+pub(crate) fn export_pdf_to(host: &mut impl DocIoHost, path: &Path) {
+    if let Some(target) = capture_export_target(host, path) {
+        export_pdf_selected(host, target);
+    }
+}
+
+pub(crate) fn export_pdf_selected(
+    host: &mut impl DocIoHost,
+    target: sheetcore::xlsx::SaveTarget,
+) {
+    let path = target.path();
+    let (c, _) = host.io_mut();
+    match print_studio::build_pdf_font_pack() {
+        Ok(pack) => {
+            let async_eligible = !cfg!(test)
+                && std::env::var_os("SC_EXPORT_PDF").is_none()
+                && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none()
+                && {
+                    let sh = c.wb.sheet(*c.sheet_idx);
+                    sh.len() > 4_096 || !sh.pictures.is_empty() || !sh.charts.is_empty()
+                };
+            if async_eligible {
+                let snapshot = c.wb.clone();
+                *c.status = format!("正在后台导出 {}…", path.display());
+                c.tasks
+                    .start_pdf_export_pack(snapshot, *c.sheet_idx, target, pack, None);
+                return;
+            }
+            match target.write_export(|stage| {
+                sheetcore::print::export_pdf_sheet_with_pack(
+                    c.wb,
+                    *c.sheet_idx,
+                    stage,
+                    pack,
+                    c.wb.path.as_deref(),
+                    None,
+                )
+            }) {
+                Ok(n) => {
+                    *c.status = format!("已导出 {}", path.display());
+                    eprintln!("[pdf] 已导出 {} 页 {}", n, path.display());
+                }
+                Err(e) => {
+                    *c.status = format!("导出失败：{e:#}");
+                    eprintln!("[pdf] 导出失败 {e:#}");
+                }
+            }
+        }
+        Err(e) => {
+            *c.status = format!("导出失败：内嵌字体解析失败 {e:#}");
+            eprintln!("[pdf] 内嵌字体解析失败 {e:#}");
+        }
+    }
+}
+
+/// 导入 CSV/TSV 到当前选区左上角
+pub(crate) fn import_csv(host: &mut impl DocIoHost) {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("CSV / TSV", &["csv", "tsv", "txt"])
+        .pick_file()
+    else {
+        return;
+    };
+    host.open_csv_dialog(&path);
+}
+
+/// 为复制/导入的工作表准备独立部件身份、唯一表名与可落盘的新图表副本
+pub(crate) fn prepare_cloned_sheet_objects(
+    wb: &Workbook,
+    sheet: &mut sheetcore::Sheet,
+    orig_name: &str,
+) {
+    sheet.renew_identity();
+    sheet.edited = true;
+    if !sheet.notes.is_empty() {
+        sheet.notes_dirty = true;
+    }
+    if !sheet.threads.is_empty() {
+        sheet.threads_dirty = true;
+    }
+    // 表格对象：保留并保证表名在目标工作簿内全局唯一
+    if !sheet.tables.is_empty() {
+        let mut taken: std::collections::HashSet<String> = wb
+            .sheets
+            .iter()
+            .flat_map(|s| s.tables.iter().map(|t| t.name.to_ascii_lowercase()))
+            .collect();
+        for t in &mut sheet.tables {
+            let mut cand = t.name.clone();
+            if cand.is_empty() {
+                cand = "Table1".into();
+            }
+            let base = cand.clone();
+            let mut k = 2usize;
+            while taken.contains(&cand.to_ascii_lowercase()) {
+                cand = format!("{base}_{k}");
+                k += 1;
+            }
+            taken.insert(cand.to_ascii_lowercase());
+            t.name = cand.clone();
+            t.display = cand;
+        }
+        sheet.tables_dirty = true;
+        // A cloned table with no filter was explicitly closed in its source.
+        sheet.filter_dirty = true;
+    }
+    // 图表对象：清空源部件路径，保存时按新图表写入独立 chartN.xml + drawingN.xml，并改写指向原表的引用
+    if !sheet.charts.is_empty() {
+        let new_name = sheet.name.clone();
+        for ch in sheet.charts.iter_mut() {
+            ch.uid = sheetcore::charts::ChartUid::next();
+            ch.part.clear();
+            ch.drawing.clear();
+            ch.ref_fixes.clear();
+            if !orig_name.eq_ignore_ascii_case(&new_name) {
+                for s in &mut ch.series {
+                    if !s.name_ref.is_empty() {
+                        s.name_ref =
+                            sheetcore::refs::rewrite_sheet(&s.name_ref, orig_name, Some(&new_name));
+                    }
+                    if !s.cat_ref.is_empty() {
+                        s.cat_ref =
+                            sheetcore::refs::rewrite_sheet(&s.cat_ref, orig_name, Some(&new_name));
+                    }
+                    if !s.val_ref.is_empty() {
+                        s.val_ref =
+                            sheetcore::refs::rewrite_sheet(&s.val_ref, orig_name, Some(&new_name));
+                    }
+                }
+            }
+        }
+        sheet.charts_dirty = true;
+    }
+}
+
+/// 选一个工作簿，把它的每张表复制到当前工作簿末尾（后台读取不冻结界面，值 + 公式 + 样式重映射 + 图表/表格保真）
+pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
+    {
+        let (c, a) = host.io_mut();
+        if a.import_wb_rx.is_some() {
+            *c.status = "正在导入外部工作簿，请稍候…".into();
+            return;
+        }
+    }
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Excel 工作簿", &["xlsx", "xlsm", "xls"])
+        .pick_file()
+    else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let (c, a) = host.io_mut();
+        *a.import_wb_rx = Some(rx);
+        *c.status = format!("正在后台读取要导入的工作簿 {}…", path.display());
+    }
+    std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            if sheetcore::crypto::needs_password(&path) {
+                return Err(
+                    "导入失败：源文件已加密，请先单独打开并解除打开密码后再导入".to_string(),
+                );
+            }
+            sheetcore::xlsx::load(&path).map_err(|e| format!("打开失败：{e:#}"))
+        }))
+        .unwrap_or_else(|_| Err("导入工作簿时后台解析线程异常退出".to_string()));
+        let _ = tx.send(res);
+    });
+}
+
+pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook) {
+    let (added, first_added) = {
+        let (c, _) = host.io_mut();
+        let mut added: Vec<String> = Vec::new();
+        let mut style_map: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+        let mut map_sid = |dst_styles: &mut sheetcore::style::StyleTable, sid: u16| -> u16 {
+            if sid == 0 {
+                return 0;
+            }
+            *style_map
+                .entry(sid)
+                .or_insert_with(|| dst_styles.copy_from(&other.styles, sid))
+        };
+        for src in other.sheets.iter() {
+            let base = src.name.clone();
+            let mut name = base.clone();
+            let mut n = 2;
+            while c.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+                let suffix = format!(" ({n})");
+                let prefix: String = base
+                    .chars()
+                    .take(31usize.saturating_sub(suffix.chars().count()))
+                    .collect();
+                name = format!("{prefix}{suffix}");
+                n += 1;
+            }
+            let mut sheet = src.clone();
+            sheet.name = name.clone();
+            // 重映射全部单元格、行、列样式到目标工作簿样式表，避免跨簿样式号错乱
+            let cell_styles: Vec<(u32, u32, u16)> = sheet
+                .styles
+                .iter()
+                .map(|(k, &sid)| (k.row, k.col, map_sid(&mut c.wb.styles, sid)))
+                .collect();
+            sheet.styles = sheetcore::store::CellStyles::default();
+            for (r, col, new_sid) in cell_styles {
+                if new_sid != 0 {
+                    sheet.set_style(r, col, new_sid);
+                }
+            }
+            let row_styles: Vec<(u32, u16)> = sheet
+                .row_styles
+                .iter()
+                .map(|(&r, &sid)| (r, map_sid(&mut c.wb.styles, sid)))
+                .collect();
+            sheet.row_styles.clear();
+            for (r, new_sid) in row_styles {
+                if new_sid != 0 {
+                    sheet.set_row_style(r, new_sid);
+                }
+            }
+            let col_styles: Vec<(u32, u16)> = sheet
+                .col_styles
+                .iter()
+                .map(|(&col, &sid)| (col, map_sid(&mut c.wb.styles, sid)))
+                .collect();
+            sheet.col_styles.clear();
+            for (col, new_sid) in col_styles {
+                if new_sid != 0 {
+                    sheet.set_col_style(col, new_sid);
+                }
+            }
+            prepare_cloned_sheet_objects(c.wb, &mut sheet, &base);
+            let at = c.wb.sheets.len();
+            if sheetcore::sheet_ops::insert_sheet(c.wb, at, sheet) {
+                added.push(name);
+            }
+        }
+        let n = added.len();
+        let first_added = c.wb.sheets.len().checked_sub(n);
+        (added, first_added)
+    };
+    let n = added.len();
+    if let Some(first) = first_added {
+        let _ = host.switch_sheet_view(first);
+    }
+    {
+        let (c, _) = host.io_mut();
+        *c.sel = (0, 0);
+        *c.sel_end = *c.sel;
+    }
+    if n > 0 {
+        host.finish_sheet_change();
+    }
+    *host.io_mut().0.status = if n == 0 {
+        "目标文件里没有工作表".into()
+    } else {
+        format!("已导入 {n} 张表：{}", added.join("、"))
+    };
+}
+
+pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    let imported = {
+        let (c, a) = host.io_mut();
+        let mut imported = None;
+        if let Some(rx) = &*a.import_wb_rx {
+            match rx.try_recv() {
+                Ok(Ok(other)) => {
+                    *a.import_wb_rx = None;
+                    imported = Some(other);
+                }
+                Ok(Err(e)) => {
+                    *a.import_wb_rx = None;
+                    *c.status = e;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *a.import_wb_rx = None;
+                    *c.status = "导入工作簿任务意外中断".into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        if let Some(rx) = &*a.macro_run_rx {
+            match rx.try_recv() {
+                Ok(status) => {
+                    *a.macro_run_rx = None;
+                    *c.status = status;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *a.macro_run_rx = None;
+                    *c.status = "宏执行后台线程意外中断".into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+            }
+        }
+        imported
+    };
+    if let Some(other) = imported {
+        finish_import_workbook(host, other);
+        ctx.request_repaint();
+    }
+}
+
+pub(crate) fn import_csv_from(host: &mut impl DocIoHost, path: &Path) {
+    host.import_csv_choice(path, ',', false, None, '"', &[]);
+}

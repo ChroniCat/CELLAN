@@ -16,11 +16,11 @@ impl SheetApp {
         let body_x = surface.view.x.body_start;
         let body_y = surface.view.y.body_start;
         let readonly = surface.readonly;
-        if self.split_panes.is_some() && readonly {
+        if self.doc.view.split_panes.is_some() && readonly {
             return;
         }
         if !readonly {
-            self.last_comment_callout_rects.clear();
+            self.interaction.last_comment_callout_rects.clear();
         }
         // 计算任意（可能合并的）单元格在当前窗格中的精确屏幕矩形与所属窗格裁剪边界：
         // 彻底修复冻结首行/首列末尾格调用 view.x.position(mc2+1)/view.y.position(mr2+1) 跌入滚动区导致浮签漂移或穿模的问题。
@@ -98,18 +98,18 @@ impl SheetApp {
                 .sheet(self.sheet_idx)
                 .merge_at(self.sel.0, self.sel.1)
                 .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
-            self.last_sel_cell_rect = cell_screen_bounds(sr1, sc1, sr2, sc2).map(|(r, _)| r);
+            self.interaction.last_sel_cell_rect = cell_screen_bounds(sr1, sc1, sr2, sc2).map(|(r, _)| r);
         }
 
         // 交互式批注浮签展示（支持：冻结窗格精准定位、单格固定常显、全部显示自动防重叠、
         // 悬停 180ms 离开宽限、文本可选中/一键复制、点击直编、拖拽调位、长批注内部滚动条）
         let has_any_comments = has_notes
             || if readonly {
-                self.compare.as_ref().is_some_and(|(w, s, _)| !w.sheet(*s).threads.is_empty())
+                self.doc.compare.compare.as_ref().is_some_and(|(w, s, _)| !w.sheet(*s).threads.is_empty())
             } else {
                 !self.wb.sheet(self.sheet_idx).threads.is_empty()
             };
-        if has_any_comments && !self.dialog_modal && self.ctx_menu.is_none() && self.note_edit.is_none() {
+        if has_any_comments && !self.chrome.dialog_modal && self.interaction.ctx_menu.is_none() && self.dialogs.note.note_edit.is_none() {
             struct CalloutCard {
                 mr1: u32,
                 mc1: u32,
@@ -133,20 +133,20 @@ impl SheetApp {
             }
 
             let cur_sheet_id = if readonly {
-                self.compare.as_ref().map(|(w, s, _)| w.sheet(*s).identity).unwrap_or(0)
+                self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s).identity).unwrap_or(0)
             } else {
                 self.wb.sheet(self.sheet_idx).identity
             };
 
             let resolve_card = |hr: u32, hc: u32, ephemeral: bool| -> Option<CalloutCard> {
                 let sh_ref = if readonly {
-                    self.compare.as_ref().map(|(w, s, _)| w.sheet(*s))?
+                    self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))?
                 } else {
                     self.wb.sheet(self.sheet_idx)
                 };
                 let (mr1, mc1, mr2, mc2) = sh_ref.merge_at(hr, hc).unwrap_or((hr, hc, hr, hc));
                 let key = sheetcore::model::CellRef::new(mr1, mc1);
-                let pinned = !readonly && self.pinned_comments.contains(&(sh_ref.identity, key));
+                let pinned = !readonly && self.doc.comments.pinned_comments.contains(&(sh_ref.identity, key));
                 if let Some(tc) = sh_ref.threads.get(&key) {
                     return Some(CalloutCard {
                         mr1,
@@ -178,7 +178,7 @@ impl SheetApp {
 
             let mut cards: Vec<CalloutCard> = Vec::new();
             let mut seen_keys = std::collections::HashSet::new();
-            if self.show_all_comments && !readonly {
+            if self.app.show_all_comments && !readonly {
                 let keys = self.sheet_comment_keys(self.sheet_idx);
                 for (kr, kc) in keys.into_iter().take(64) {
                     if let Some(card) = resolve_card(kr, kc, false) {
@@ -189,9 +189,9 @@ impl SheetApp {
                 }
             } else {
                 // 1) 单格固定常显批注
-                if !readonly && !self.pinned_comments.is_empty() {
+                if !readonly && !self.doc.comments.pinned_comments.is_empty() {
                     let mut pin_keys: Vec<(u32, u32)> = self
-                        .pinned_comments
+                        .doc.comments.pinned_comments
                         .iter()
                         .filter(|&&(sid, _)| sid == cur_sheet_id)
                         .map(|&(_, k)| (k.row, k.col))
@@ -214,13 +214,13 @@ impl SheetApp {
                 let now = std::time::Instant::now();
                 let mut dynamic_card: Option<CalloutCard> = None;
                 if let Some(hc) = hovered_cell_card {
-                    self.note_hover_hold = Some((
+                    self.interaction.note_hover_hold = Some((
                         cur_sheet_id,
                         sheetcore::model::CellRef::new(hc.mr1, hc.mc1),
                         now,
                     ));
                     dynamic_card = Some(hc);
-                } else if let Some((hold_sid, hold_key, last_at)) = self.note_hover_hold {
+                } else if let Some((hold_sid, hold_key, last_at)) = self.interaction.note_hover_hold {
                     if hold_sid == cur_sheet_id
                         && pointer_pos.is_some()
                         && now.saturating_duration_since(last_at)
@@ -230,17 +230,17 @@ impl SheetApp {
                             dynamic_card = Some(hc);
                             ctx.request_repaint_after(std::time::Duration::from_millis(45));
                         } else {
-                            self.note_hover_hold = None;
+                            self.interaction.note_hover_hold = None;
                         }
                     } else {
-                        self.note_hover_hold = None;
+                        self.interaction.note_hover_hold = None;
                     }
                 }
                 // 3) 若无悬停批注，按偏好自动展开当前选中格批注
                 if dynamic_card.is_none()
                     && !readonly
                     && self.editing.is_none()
-                    && self.auto_show_selected_comment
+                    && self.app.auto_show_selected_comment
                 {
                     dynamic_card = resolve_card(self.sel.0, self.sel.1, true);
                 }
@@ -334,7 +334,7 @@ impl SheetApp {
                 let est_box_h = (est_body_h + 52.0 + footer_h).max(58.0);
 
                 let user_offset = self
-                    .comment_card_offsets
+                    .doc.comments.comment_card_offsets
                     .get(&(cur_sheet_id, key))
                     .copied()
                     .unwrap_or(Vec2::ZERO);
@@ -495,7 +495,7 @@ impl SheetApp {
                                 let _ = hdr_frame;
                                 // 正文区：支持选中复制；超长内容启用随视口自适应上限与清晰暖色调常驻滚动条
                                 let scroll_cmd = if needs_scroll {
-                                    self.callout_scroll_cmds.remove(&(cur_sheet_id, key))
+                                    self.interaction.callout_scroll_cmds.remove(&(cur_sheet_id, key))
                                 } else {
                                     None
                                 };
@@ -682,7 +682,7 @@ impl SheetApp {
                 let actual_rect = area_resp.response.rect;
                 occupied.push(actual_rect);
                 if !readonly {
-                    self.last_comment_callout_rects.push(actual_rect);
+                    self.interaction.last_comment_callout_rects.push(actual_rect);
                 }
 
                 // egui::Area 首帧会进入不可见的 sizing_pass 测量真实尺寸；
@@ -744,7 +744,7 @@ impl SheetApp {
             }
 
             if let Some(hk) = hovered_card_key {
-                self.note_hover_hold = Some((cur_sheet_id, hk, std::time::Instant::now()));
+                self.interaction.note_hover_hold = Some((cur_sheet_id, hk, std::time::Instant::now()));
             }
             for act in actions {
                 match act {
@@ -755,8 +755,8 @@ impl SheetApp {
                     CalloutAction::Edit(cr, cc, anchor) => {
                         self.sel = (cr, cc);
                         self.sel_end = (cr, cc);
-                        self.extra_sel.clear();
-                        self.note_hover_hold = None;
+                        self.doc.view.extra_sel.clear();
+                        self.interaction.note_hover_hold = None;
                         self.open_note_editor_at(Some(ctx), Some(anchor));
                     }
                     CalloutAction::TogglePin(cr, cc) => {
@@ -766,22 +766,22 @@ impl SheetApp {
                     CalloutAction::Delete(cr, cc) => {
                         self.sel = (cr, cc);
                         self.sel_end = (cr, cc);
-                        self.extra_sel.clear();
-                        self.note_hover_hold = None;
+                        self.doc.view.extra_sel.clear();
+                        self.interaction.note_hover_hold = None;
                         self.delete_comments_in_selection("删除批注");
                         ctx.request_repaint();
                     }
                     CalloutAction::DragOffset(sid, k, delta) => {
-                        let e = self.comment_card_offsets.entry((sid, k)).or_insert(Vec2::ZERO);
+                        let e = self.doc.comments.comment_card_offsets.entry((sid, k)).or_insert(Vec2::ZERO);
                         *e += delta;
                         ctx.request_repaint();
                     }
                     CalloutAction::ResetOffset(sid, k) => {
-                        self.comment_card_offsets.remove(&(sid, k));
+                        self.doc.comments.comment_card_offsets.remove(&(sid, k));
                         ctx.request_repaint();
                     }
                     CalloutAction::ScrollJump(sid, k, to_bottom) => {
-                        self.callout_scroll_cmds.insert((sid, k), to_bottom);
+                        self.interaction.callout_scroll_cmds.insert((sid, k), to_bottom);
                         ctx.request_repaint();
                     }
                 }

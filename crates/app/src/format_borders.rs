@@ -96,46 +96,46 @@ impl SheetApp {
                 lines[7] = line;
             }
         }
-        self.fmt_lines = lines;
-        self.fmt_line_edits = [false; 8];
-        self.fmt_state.border = std::array::from_fn(|i| lines[i].style != 0);
-        self.fmt_state.border_inside_h = lines[4].style != 0;
-        self.fmt_state.border_inside_v = lines[5].style != 0;
+        self.dialogs.format.fmt_lines = lines;
+        self.dialogs.format.fmt_line_edits = [false; 8];
+        self.dialogs.format.fmt_state.border = std::array::from_fn(|i| lines[i].style != 0);
+        self.dialogs.format.fmt_state.border_inside_h = lines[4].style != 0;
+        self.dialogs.format.fmt_state.border_inside_v = lines[5].style != 0;
     }
     fn set_draft_line(&mut self, i: usize, line: Border) {
-        self.fmt_lines[i] = line;
-        if i >= 6 && line.style != 0 && self.fmt_lines[13 - i].style != 0 {
-            self.fmt_lines[13 - i] = line;
+        self.dialogs.format.fmt_lines[i] = line;
+        if i >= 6 && line.style != 0 && self.dialogs.format.fmt_lines[13 - i].style != 0 {
+            self.dialogs.format.fmt_lines[13 - i] = line;
         }
-        self.fmt_line_edits[i] = true;
+        self.dialogs.format.fmt_line_edits[i] = true;
         let on = line.style != 0;
         match i {
             0..=3 => {
-                self.fmt_state.border[i] = on;
-                self.fmt_touched.border[i] = true;
+                self.dialogs.format.fmt_state.border[i] = on;
+                self.dialogs.format.fmt_touched.border[i] = true;
             }
             4 => {
-                self.fmt_state.border_inside_h = on;
-                self.fmt_touched.border_inside_h = true;
+                self.dialogs.format.fmt_state.border_inside_h = on;
+                self.dialogs.format.fmt_touched.border_inside_h = true;
             }
             5 => {
-                self.fmt_state.border_inside_v = on;
-                self.fmt_touched.border_inside_v = true;
+                self.dialogs.format.fmt_state.border_inside_v = on;
+                self.dialogs.format.fmt_touched.border_inside_v = true;
             }
             _ => {}
         }
     }
     fn pen(&self) -> Border {
         Border {
-            style: self.fmt_border_style,
-            color: self.fmt_border_color,
+            style: self.dialogs.format.fmt_border_style,
+            color: self.dialogs.format.fmt_border_color,
         }
     }
     fn toggle_line(&mut self, i: usize) {
         let pen = self.pen();
         self.set_draft_line(
             i,
-            if self.fmt_lines[i] == pen {
+            if self.dialogs.format.fmt_lines[i] == pen {
                 Border::default()
             } else {
                 pen
@@ -144,14 +144,14 @@ impl SheetApp {
     }
     fn edge_button(&mut self, ui: &mut egui::Ui, i: usize, enabled: bool) {
         ui.add_enabled_ui(enabled, |ui| {
-            if icon(ui, &[i], 22., NAMES[i], Some(self.fmt_lines[i].style != 0)).clicked() {
+            if icon(ui, &[i], 22., NAMES[i], Some(self.dialogs.format.fmt_lines[i].style != 0)).clicked() {
                 self.toggle_line(i);
             }
         });
     }
     pub(crate) fn format_borders_tab(&mut self, ui: &mut egui::Ui) {
         let pal = crate::theme::palette();
-        let [red, green, blue] = self.fmt_border_color;
+        let [red, green, blue] = self.dialogs.format.fmt_border_color;
         let pen = Color32::from_rgb(red, green, blue);
         let rects = self.sel_rects();
         let h = rects.iter().any(|(t, _, b, _)| t != b);
@@ -174,7 +174,7 @@ impl SheetApp {
                                 };
                                 let (r, response) =
                                     ui.allocate_exact_size(Vec2::new(61., 19.), Sense::click());
-                                let selected = self.fmt_border_style == style;
+                                let selected = self.dialogs.format.fmt_border_style == style;
                                 let surface = if selected {
                                     ui.painter().rect(r, 3.0, pal.accent_tint, Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
                                     pal.accent_tint
@@ -207,7 +207,7 @@ impl SheetApp {
                                 crate::ui_kit::focus_ring(ui, &response, r, 3.0);
                                 crate::ui_kit::a11y_name(&response, name, ui.is_enabled(), Some(selected));
                                 if response.on_hover_text(name).clicked() {
-                                    self.fmt_border_style = style;
+                                    self.dialogs.format.fmt_border_style = style;
                                 }
                             }
                             ui.end_row();
@@ -215,7 +215,7 @@ impl SheetApp {
                     });
                 ui.add_space(5.);
                 ui.label("颜色");
-                let rgb = self.fmt_border_color;
+                let rgb = self.dialogs.format.fmt_border_color;
                 ui.menu_button(
                     if rgb == [0, 0, 0] {
                         "自动 ▼".to_owned()
@@ -228,22 +228,22 @@ impl SheetApp {
                         crate::wps_chrome::paint_wps_color_palette(
                             ui,
                             Some(rgb),
-                            &self.recent_colors,
+                            &self.clipboard.recent_colors,
                             Some("自动（黑色）"),
                             &mut automatic,
                             &mut picked,
                         );
                         if automatic {
-                            self.fmt_border_color = [0, 0, 0];
+                            self.dialogs.format.fmt_border_color = [0, 0, 0];
                             ui.close_menu();
                         }
                         if let Some(color) = picked {
-                            self.fmt_border_color = color;
+                            self.dialogs.format.fmt_border_color = color;
                             ui.close_menu();
                         }
                         ui.horizontal(|ui| {
                             ui.label("自定义");
-                            ui.color_edit_button_srgb(&mut self.fmt_border_color);
+                            ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_border_color);
                         });
                     },
                 );
@@ -320,7 +320,7 @@ impl SheetApp {
                                 Color32::BLACK,
                             );
                             for i in [6, 7] {
-                                let line = self.fmt_lines[i];
+                                let line = self.dialogs.format.fmt_lines[i];
                                 if line.style != 0 {
                                     let [a, b] = endpoints(tile, i);
                                     crate::border_lines::paint(
@@ -344,7 +344,7 @@ impl SheetApp {
                             continue;
                         }
                         let [a, b] = endpoints(cell, i);
-                        let line = self.fmt_lines[i];
+                        let line = self.dialogs.format.fmt_lines[i];
                         if line.style == 0 {
                             crate::border_lines::paint(
                                 ui.painter(),
@@ -429,14 +429,14 @@ mod tests {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.open_format_dialog();
         app.toggle_line(0);
-        app.deps_pending = true;
+        app.doc.calc.deps_pending = true;
         app.apply_format_dialog();
-        assert!(app.fmt_dlg);
+        assert!(app.dialogs.format.fmt_dlg);
         assert!(app.status.contains("后台构建依赖图"));
         assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).border[0].is_none());
-        app.deps_pending = false;
+        app.doc.calc.deps_pending = false;
         app.apply_format_dialog();
-        assert!(!app.fmt_dlg);
+        assert!(!app.dialogs.format.fmt_dlg);
         assert_eq!(
             app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).border[0].style,
             1

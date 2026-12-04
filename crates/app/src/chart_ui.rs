@@ -321,7 +321,7 @@ fn collect_chart_source_rects(
 impl SheetApp {
     /// 单元格/公式/筛选变动时，实时刷新当前工作表全部图表的缓存数据（支持跨表与 `plot_vis_only` 筛选隐藏行）。
     pub(crate) fn sync_live_charts(&mut self) {
-        let sig = (self.wb_epoch, self.doc_gen, self.sheet_idx);
+        let sig = (self.workspace.wb_epoch, self.doc_gen, self.sheet_idx);
         if self.chart_studio.last_refresh_sig == sig {
             return;
         }
@@ -340,7 +340,7 @@ impl SheetApp {
             clear_snaps(&mut self.chart_studio);
             return;
         }
-        if prev_sig.0 != self.wb_epoch || prev_sig.2 != self.sheet_idx {
+        if prev_sig.0 != self.workspace.wb_epoch || prev_sig.2 != self.sheet_idx {
             clear_snaps(&mut self.chart_studio);
         }
         // Only recompute chart caches when a referenced source sheet's cell/style/visibility
@@ -351,7 +351,7 @@ impl SheetApp {
         let (chart_meta_fp, data_fp) = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.wb_epoch.hash(&mut h);
+            self.workspace.wb_epoch.hash(&mut h);
             self.sheet_idx.hash(&mut h);
             let cur_sh = &self.wb.sheets[self.sheet_idx];
             cur_sh.identity.hash(&mut h);
@@ -399,14 +399,14 @@ impl SheetApp {
             }
             (meta_fp, h.finish())
         };
-        if prev_sig.0 == self.wb_epoch
+        if prev_sig.0 == self.workspace.wb_epoch
             && prev_sig.2 == self.sheet_idx
             && self.chart_studio.last_refresh_data_fp == data_fp
         {
             return;
         }
 
-        let can_diff_ranges = prev_sig.0 == self.wb_epoch
+        let can_diff_ranges = prev_sig.0 == self.workspace.wb_epoch
             && prev_sig.2 == self.sheet_idx
             && !fallback_all
             && self.chart_studio.last_refresh_chart_meta_fp == chart_meta_fp
@@ -674,7 +674,7 @@ impl SheetApp {
     pub(crate) fn open_chart_studio_for_selected(&mut self) {
         if self.chart_at_sel().is_none() {
             if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
-                self.chart_sel = Some(0);
+                self.interaction.chart_sel = Some(0);
             } else {
                 self.status = "当前工作表没有可设计的图表".into();
                 return;
@@ -685,7 +685,7 @@ impl SheetApp {
     }
 
     pub(super) fn object_edit_allowed(&mut self, action: &str) -> bool {
-        if self.room_lost {
+        if self.doc.collab.room_lost {
             self.status = format!("协作连接中断，重连后再{action}");
             return false;
         }
@@ -766,9 +766,9 @@ impl SheetApp {
                 deleted_after,
             },
         );
-        self.chart_sel = Some(new_idx);
-        self.pic_sel = None;
-        self.tb_sel = None;
+        self.interaction.chart_sel = Some(new_idx);
+        self.interaction.pic_sel = None;
+        self.interaction.tb_sel = None;
         self.pivot_ui.sidebar_open = false;
         self.chart_studio.sidebar_open = true;
         self.chart_studio.selected_series = 0;
@@ -827,7 +827,7 @@ impl SheetApp {
         label: &str,
         f: impl FnOnce(&mut Chart) -> bool,
     ) -> bool {
-        let Some(ci) = self.chart_sel else {
+        let Some(ci) = self.interaction.chart_sel else {
             return false;
         };
         self.mutate_chart_at(ci, label, f)
@@ -898,7 +898,7 @@ impl SheetApp {
             sheet: si, charts_before: before, charts_after: sh.charts.clone(),
             deleted_before: sh.deleted_charts.clone(), deleted_after: sh.deleted_charts.clone(),
         };
-        self.chart_sel = Some(target);
+        self.interaction.chart_sel = Some(target);
         self.commit_chart_tx("调整图表层级", (si, self.sel.0, self.sel.1), edit);
     }
 
@@ -935,13 +935,13 @@ impl SheetApp {
                 deleted_after,
             },
         );
-        if self.chart_sel == Some(idx) {
-            self.chart_sel = None;
+        if self.interaction.chart_sel == Some(idx) {
+            self.interaction.chart_sel = None;
             self.chart_studio.sidebar_open = false;
-        } else if let Some(sel) = self.chart_sel
+        } else if let Some(sel) = self.interaction.chart_sel
             && sel > idx
         {
-            self.chart_sel = Some(sel - 1);
+            self.interaction.chart_sel = Some(sel - 1);
         }
         let name = if removed.title.is_empty() {
             removed.kind.label()
@@ -952,7 +952,7 @@ impl SheetApp {
     }
 
     pub(crate) fn delete_selected_chart(&mut self) {
-        if let Some(ci) = self.chart_sel {
+        if let Some(ci) = self.interaction.chart_sel {
             self.delete_chart_at(ci);
         }
     }
@@ -981,7 +981,7 @@ impl SheetApp {
 
     /// 一键行列互换（Switch Row / Column）
     pub(crate) fn switch_selected_chart_row_col(&mut self) {
-        let Some(ci) = self.chart_sel else {
+        let Some(ci) = self.interaction.chart_sel else {
             return;
         };
         let Some(mut draft) = self.wb.sheet(self.sheet_idx).charts.get(ci).cloned() else {
@@ -1158,14 +1158,14 @@ impl SheetApp {
         }
         if out.title_double_clicked {
             if let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci) {
-                self.chart_sel = Some(ci);
+                self.interaction.chart_sel = Some(ci);
                 self.chart_studio.inline_title_modal =
                     Some((ci, ch.title.clone(), ch.subtitle.clone()));
             }
             return;
         }
         if let Some(act) = out.quick_action {
-            self.chart_sel = Some(ci);
+            self.interaction.chart_sel = Some(ci);
             match act {
                 chart_view::ChartQuickAction::CycleTheme => self.cycle_selected_chart_theme(),
                 chart_view::ChartQuickAction::SwitchRowCol => self.switch_selected_chart_row_col(),
@@ -1591,13 +1591,13 @@ impl SheetApp {
             self.flush_chart_pending_undo();
             return;
         }
-        let Some(ci) = self.chart_sel else {
+        let Some(ci) = self.interaction.chart_sel else {
             self.chart_studio.sidebar_open = false;
             self.flush_chart_pending_undo();
             return;
         };
         if ci >= self.wb.sheet(self.sheet_idx).charts.len() {
-            self.chart_sel = None;
+            self.interaction.chart_sel = None;
             self.chart_studio.sidebar_open = false;
             self.flush_chart_pending_undo();
             return;
@@ -3423,7 +3423,7 @@ impl SheetApp {
     // 4. 升级版全内存可撤销图表管理器（支持 22 种图型与 SVG 导出）
     // =========================================================================
     pub(crate) fn draw_modern_chart_manager(&mut self, ctx: &egui::Context) {
-        if !self.chart_mgr {
+        if !self.dialogs.collab_chart_app.chart_mgr {
             return;
         }
         let mut open = true;
@@ -3512,7 +3512,7 @@ impl SheetApp {
             self.status = format!("已切换为{}", k.label());
         }
         if let Some(i) = open_studio {
-            self.chart_sel = Some(i);
+            self.interaction.chart_sel = Some(i);
             self.open_chart_studio_for_selected();
         }
         if let Some(i) = svg {
@@ -3525,7 +3525,7 @@ impl SheetApp {
             self.delete_chart_at(i);
         }
         if !open {
-            self.chart_mgr = false;
+            self.dialogs.collab_chart_app.chart_mgr = false;
         }
     }
 }
@@ -3586,7 +3586,7 @@ mod tests {
         let idx = app.insert_chart_in_memory(wiz.preview_chart);
         assert_eq!(idx, Some(0));
         assert_eq!(app.wb.sheet(0).charts.len(), 1);
-        assert_eq!(app.chart_sel, Some(0));
+        assert_eq!(app.interaction.chart_sel, Some(0));
         assert!(app.chart_studio.sidebar_open);
 
         // 切换主题 + 行列互换 + 趋势线 + 删除 → 全程一步一撤销
@@ -3695,7 +3695,7 @@ mod tests {
         // 2. 插入图表并渲染网格（含源区域高亮+交互叠层）与五大设计器页签 + 图表管理器
         let wiz = app.chart_studio.wizard.take().unwrap();
         app.insert_chart_in_memory(wiz.preview_chart);
-        app.chart_mgr = true;
+        app.dialogs.collab_chart_app.chart_mgr = true;
         for tab in [
             ChartStudioTab::Style,
             ChartStudioTab::Data,

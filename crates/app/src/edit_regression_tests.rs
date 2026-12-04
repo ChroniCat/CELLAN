@@ -19,8 +19,8 @@ fn text(s: &str) -> Cell {
 /// 测试侧独立读取视口内的首/末可见行；不复用 page_move/visible_page_rows 的落点计算。
 fn visible_row_window(app: &SheetApp) -> (u32, u32) {
     let (_, rows) = app.view_axes();
-    let view_h = (app.last_view.y - HEAD_H).max(44.0);
-    let top = app.scroll.y;
+    let view_h = (app.interaction.last_view.y - HEAD_H).max(44.0);
+    let top = app.doc.view.scroll.y;
     let mut first = rows.index_at(top);
     while first < 1_048_575 && rows.size(first) <= 0.0 {
         first += 1;
@@ -128,8 +128,8 @@ fn deferred_clipboard_snapshot_preserves_values_formulas_and_format_exports() {
     app.sel_end = (1024, 0);
     app.clip_copy(false, &ctx);
     assert_eq!(app.deferred_clip_current(), Some(true));
-    let range = app.clip.as_ref().unwrap().deferred.clone().unwrap();
-    assert!(app.clip.as_ref().unwrap().cells.is_empty());
+    let range = app.clipboard.clip.as_ref().unwrap().deferred.clone().unwrap();
+    assert!(app.clipboard.clip.as_ref().unwrap().cells.is_empty());
     app.wb.sheets[0].set(0, 0, number(99.0));
     let xml = office_clipboard::selection_xmlss(range.book(), 0, (0, 0, 1024, 0));
     assert!(xml.contains("ss:Formula="));
@@ -152,7 +152,7 @@ fn deferred_clipboard_cut_requires_unchanged_source_and_current_owner() {
     app.sel = (0, 0);
     app.sel_end = (1024, 0);
     app.clip_copy(true, &ctx);
-    let identical = app.clip.as_ref().unwrap().deferred.as_ref().unwrap().text();
+    let identical = app.clipboard.clip.as_ref().unwrap().deferred.as_ref().unwrap().text();
     app.wb.sheets[0].set(0, 0, number(99.0));
     app.sel = (0, 2);
     app.clip_paste(false, None);
@@ -190,17 +190,17 @@ fn clipboard_small_and_filtered_copy_retire_the_previous_delayed_owner() {
     app.sel = (0, 0);
     app.sel_end = (1024, 0);
     app.clip_copy(false, &ctx);
-    assert!(app.clipboard_owner.is_some());
+    assert!(app.clipboard.clipboard_owner.is_some());
     app.sel_end = app.sel;
     app.clip_copy(false, &ctx);
-    assert!(app.clipboard_owner.is_none());
+    assert!(app.clipboard.clipboard_owner.is_none());
     app.sel_end = (1024, 0);
     app.clip_copy(false, &ctx);
-    assert!(app.clipboard_owner.is_some());
+    assert!(app.clipboard.clipboard_owner.is_some());
     app.wb.sheets[0].hidden_rows.insert(0);
     app.clip_copy(false, &ctx);
-    assert!(app.clipboard_owner.is_none());
-    assert_eq!(app.clip.as_ref().unwrap().source_rows.as_ref().unwrap().len(), 1024);
+    assert!(app.clipboard.clipboard_owner.is_none());
+    assert_eq!(app.clipboard.clip.as_ref().unwrap().source_rows.as_ref().unwrap().len(), 1024);
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn deferred_clipboard_rejects_cutting_three_entire_columns_without_truncating() 
     app.clip_copy(true, &ctx);
     assert!(app.status.contains("超过 50 万格"));
     assert_eq!(app.deferred_clip_current(), Some(true));
-    assert_eq!(app.clip.as_ref().unwrap().rect, (0, 0, 1024, 0));
+    assert_eq!(app.clipboard.clip.as_ref().unwrap().rect, (0, 0, 1024, 0));
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn paste_prefers_new_system_clipboard_over_stale_internal_clip() {
     app.sel_end = (9, 9);
     app.wb.sheets[0].set(9, 9, text("旧值"));
     app.clip_copy(false, &ctx);
-    assert!(app.clip.is_some(), "内部 clip 已经建立");
+    assert!(app.clipboard.clip.is_some(), "内部 clip 已经建立");
 
     // 模拟用户刚在 Excel 复制，系统剪贴板已经是新文本；内部 clip 仍指向“旧值”
     crate::set_test_clipboard("2\t3\n4\t5\n");
@@ -256,11 +256,11 @@ fn display_name_is_persisted_and_used_by_a_fresh_app() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     assert!(app.apply_display_name("  张三\n "));
-    assert_eq!(app.my_name, "张三");
+    assert_eq!(app.app.my_name, "张三");
     assert_eq!(ui_prefs::UiPrefs::load().user_name, "张三");
     // 新进程/新窗口不会丢掉名字；这是“所有人都是 Administrator”的根因修正。
     let app2 = SheetApp::new_with_context(&egui::Context::default(), None);
-    assert_eq!(app2.my_name, "张三");
+    assert_eq!(app2.app.my_name, "张三");
     drop(env);
 }
 
@@ -269,7 +269,7 @@ fn sc_user_name_overrides_saved_profile_for_deployment() {
     let env = crate::test_env::TestEnv::new("profile-sc-user-name");
     env.sc("SC_USER_NAME", "李四");
     let app = SheetApp::new_with_context(&egui::Context::default(), None);
-    assert_eq!(app.my_name, "李四");
+    assert_eq!(app.app.my_name, "李四");
     drop(env);
 }
 
@@ -284,7 +284,7 @@ fn filtered_copy_compacts_visible_rows_and_paste_skips_filtered_rows() {
     app.sel = (0, 0);
     app.sel_end = (3, 0);
     app.clip_copy(false, &ctx);
-    let clip = app.clip.as_ref().expect("筛选复制应建立内部块");
+    let clip = app.clipboard.clip.as_ref().expect("筛选复制应建立内部块");
     assert_eq!(clip.cells.len(), 3, "筛选隐藏行不能被复制");
     assert_eq!(clip.cells[1][0].0.value, Value::Text("R2".into()));
     app.sel = (0, 3);
@@ -302,7 +302,7 @@ fn filtered_copy_compacts_visible_rows_and_paste_skips_filtered_rows() {
     app.sel = (0, 0);
     app.sel_end = (3, 0);
     app.clip_copy(false, &ctx);
-    assert_eq!(app.clip.as_ref().unwrap().cells.len(), 4);
+    assert_eq!(app.clipboard.clip.as_ref().unwrap().cells.len(), 4);
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn ribbon_context_and_shortcut_paste_share_the_latest_system_text() {
     app.sel = (9, 9);
     app.sel_end = (9, 9);
     app.clip_copy(false, &ctx);
-    assert!(app.clip.is_some(), "内部 clip 1 已建立");
+    assert!(app.clipboard.clip.is_some(), "内部 clip 1 已建立");
     crate::set_test_clipboard("7\t8\n9\t10\n");
     for (row, entry) in [(0u32, "ribbon"), (3, "context"), (6, "shortcut")] {
         app.sel = (row, 0);
@@ -383,7 +383,7 @@ fn ribbon_context_and_shortcut_paste_share_the_latest_system_text() {
 #[test]
 fn paste_keeps_empty_rows_and_quotes_from_external_tsv() {
     let mut app = app();
-    app.clip = None;
+    app.clipboard.clip = None;
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.clip_paste(false, Some("a\t\"b\tc\"\n\n1\t2\n".into()));
@@ -587,7 +587,7 @@ fn selection_worker_ignores_unrelated_updates_and_observes_filter_columns() {
     let ranges = [(1,0,5_000,0)];
     let poll = |app: &mut SheetApp| app.selection_stats_label(&ctx, &ranges, 5_000,8);
     assert_eq!(poll(&mut app), "计算中…");
-    let origin = app.stats_job.as_ref().unwrap().snapshot.clone();
+    let origin = app.caches.stats_job.as_ref().unwrap().snapshot.clone();
     let wait = |app: &mut SheetApp| {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -596,7 +596,7 @@ fn selection_worker_ignores_unrelated_updates_and_observes_filter_columns() {
             app.wb.sheets[0].set(1,2,number(app.doc_gen as f64)); // neither selected nor filtered
             app.wb.sheets[0].rows.set(8_000, 12.0 + (app.doc_gen % 3) as f32);
             app.doc_gen += 1;
-            app.wb_epoch += 1;
+            app.workspace.wb_epoch += 1;
             let label = poll(app);
             if label != "计算中…" { return label; }
             assert!(std::time::Instant::now() < until, "statistics worker starved");
@@ -604,7 +604,7 @@ fn selection_worker_ignores_unrelated_updates_and_observes_filter_columns() {
         }
     };
     assert_eq!(wait(&mut app), "求和: 9");
-    assert!(std::sync::Arc::ptr_eq(&origin, app.stat_cache.as_ref().unwrap().2.as_ref().unwrap()));
+    assert!(std::sync::Arc::ptr_eq(&origin, app.caches.stat_cache.as_ref().unwrap().2.as_ref().unwrap()));
     app.wb.sheets[0].set(1,1,text("no"));
     assert_eq!(poll(&mut app), "计算中…");
     assert_eq!(wait(&mut app), "求和: 5");
@@ -660,7 +660,7 @@ fn cross_sheet_cut_undo_restores_both_sides_styles_and_dependencies() {
     let bold = app.wb.styles.intern(style);
     app.wb.sheets[0].set_style(0, 0, bold);
     sheetcore::formula::recalc_all(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     app.clip_copy(true, &egui::Context::default());
     app.sheet_idx = 1;
     app.clip_paste(false, None);
@@ -876,7 +876,7 @@ fn name_box_selects_named_range_and_prefers_local_scope() {
         None,
         format!("'{sheet}'!$A$1:$B$3"),
     ));
-    app.name_buf = "销售额".into();
+    app.editor.name_buf = "销售额".into();
     app.goto_name();
     assert_eq!(app.sel, (0, 0), "全局名称应选中左上角");
     assert_eq!(app.sel_end, (2, 1), "全局名称应选中 A1:B3 六格");
@@ -887,7 +887,7 @@ fn name_box_selects_named_range_and_prefers_local_scope() {
         Some(0),
         format!("'{sheet}'!$C$2:$D$4"),
     ));
-    app.name_buf = "销售额".into();
+    app.editor.name_buf = "销售额".into();
     app.goto_name();
     assert_eq!(app.sel, (1, 2), "局部名称应覆盖全局名称");
     assert_eq!(app.sel_end, (3, 3), "局部名称应选中 C2:D4");
@@ -902,7 +902,7 @@ fn name_box_selects_named_range_across_sheets() {
         None,
         "'Other'!$B$2:$C$4".into(),
     ));
-    app.name_buf = "跨表销售额".into();
+    app.editor.name_buf = "跨表销售额".into();
     app.goto_name();
     assert_eq!(app.sheet_idx, 1, "名称体带表名时应切到目标表");
     assert_eq!(app.sel, (1, 1));
@@ -922,12 +922,12 @@ fn local_names_with_same_text_resolve_per_sheet() {
     app.wb.names.push(("值".into(), Some(1), "'Other'!$C$3:$D$4".into()));
 
     app.sheet_idx = 0;
-    app.name_buf = "值".into();
+    app.editor.name_buf = "值".into();
     app.goto_name();
     assert_eq!((app.sel, app.sel_end), ((0, 0), (1, 0)), "S1 的局部名称");
 
     app.sheet_idx = 1;
-    app.name_buf = "值".into();
+    app.editor.name_buf = "值".into();
     app.goto_name();
     assert_eq!((app.sel, app.sel_end), ((2, 2), (3, 3)), "Other 的局部名称");
 }
@@ -979,7 +979,7 @@ fn named_navigation_cannot_move_a_rejected_draft_to_another_sheet() {
     app.wb.sheets.push(sheetcore::Sheet::new("Other"));
     app.wb.names.push(("Destination".into(), None, "Other!$C$1".into()));
     restrict_a1(&mut app);
-    app.name_buf = "Destination".into();
+    app.editor.name_buf = "Destination".into();
     app.goto_name();
     assert_eq!(app.sheet_idx, 0);
     assert_eq!(app.sel, (0, 0));
@@ -1041,7 +1041,7 @@ fn cut_and_undo_publish_source_clears_across_sheets() {
     host.sel = (0, 0);
     host.sel_end = host.sel;
     host.clip_copy(true, &egui::Context::default());
-    let clipboard = host.clip_stamp.clone();
+    let clipboard = host.clipboard.clip_stamp.clone();
     host.switch_sheet_view(1);
     host.sel = (0, 0);
     host.sel_end = host.sel;
@@ -1064,17 +1064,17 @@ fn closing_parked_dirty_tabs_requires_confirmation_for_that_tab() {
     app.editing = Some(EditState::new("456".into()));
     app.open_in_new_tab(PathBuf::new());
     app.close_tab(0);
-    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.workspace.tabs.len(), 3);
     app.close_tab(1);
-    assert_eq!(app.tabs.len(), 3, "confirmation for A must not discard B");
+    assert_eq!(app.workspace.tabs.len(), 3, "confirmation for A must not discard B");
     app.close_tab(1);
-    assert_eq!(app.tabs.len(), 2);
-    let TabSlot::Parked(doc) = &app.tabs[0] else { panic!("A remains parked") };
-    assert_eq!(doc.wb.sheets[0].value(0, 0), Value::Number(123.0));
+    assert_eq!(app.workspace.tabs.len(), 2);
+    let TabSlot::Parked(doc) = &app.workspace.tabs[0] else { panic!("A remains parked") };
+    assert_eq!(doc.core.wb.sheets[0].value(0, 0), Value::Number(123.0));
     app.close_tab(0);
-    assert_eq!(app.tabs.len(), 2, "indices changing clears prior confirmation");
+    assert_eq!(app.workspace.tabs.len(), 2, "indices changing clears prior confirmation");
     app.close_tab(0);
-    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.workspace.tabs.len(), 1);
 }
 
 #[test]
@@ -1083,13 +1083,13 @@ fn edits_after_close_prompt_require_a_new_confirmation() {
     app.open_in_new_tab(PathBuf::new());
     app.editing = Some(EditState::new("1".into()));
     app.close_tab(1);
-    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.workspace.tabs.len(), 2);
     app.editing = Some(EditState::new("2".into()));
     app.close_tab(1);
-    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.workspace.tabs.len(), 2);
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(2.0));
     app.close_tab(1);
-    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.workspace.tabs.len(), 1);
 }
 
 #[test]
@@ -1101,7 +1101,7 @@ fn sorting_rebuilds_dependencies_for_edit_undo_and_redo() {
         app.wb.sheets[0].set(0, 1, formula("=A1*10"));
         app.wb.sheets[0].set(1, 1, formula("=A2*10"));
         sheetcore::formula::recalc_all(&mut app.wb);
-        app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+        app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
         app.sel_end = (1, 1);
         if multi {
             app.run_sort(&DataDlg { tab: 0, keys: vec![(0, true, true)], header: false, delim: ",".into(), sort_mode: 0, custom: String::new(), merge_consecutive: false, quote: false, detect_types: false, sort_by_row: false, split_fixed: false, widths: String::new(), col_modes: String::new(), ..Default::default() });
@@ -1175,7 +1175,7 @@ fn structural_undo_after_disconnect_preserves_received_edit() {
     let _env = crate::test_env::TestEnv::new("structural-disconnect-undo");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut app = app();
-    app.peer = Some(sheetcore::sync::Peer::new(1));
+    app.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
     app.net = Some(net::host_on(listener, 1, "host".into(), "doc".into(), "pw".into()).unwrap());
     app.undo.set_site(1);
     app.wb.sheets[0].set(0, 0, number(3.0));
@@ -1224,14 +1224,14 @@ fn large_structural_edits_preserve_cross_sheet_undo_and_save_pending_calculation
     });
     app.wb.sheets.push(large);
     app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
-    assert!(app.tasks.needs_full && !app.deps_built);
+    assert!(app.tasks.needs_full && !app.doc.calc.deps_built);
     assert_eq!(app.wb.sheets[1].get(9_999, 0).unwrap().formula.as_deref(), Some("='sOurCe DaTa'!A3"));
     app.do_undo(false);
     assert_eq!(app.wb.sheets[1].get(9_999, 0).unwrap().formula.as_deref(), Some("='sOurCe DaTa'!A2"));
     app.do_undo(true);
     assert_eq!(app.wb.sheets[1].get(9_999, 0).unwrap().formula.as_deref(), Some("='sOurCe DaTa'!A3"));
     app.wb.calc_manual = true;
-    app.manual_calc = true;
+    app.doc.calc.manual_calc = true;
     app.structural(sheetcore::structural::Structural::DeleteRows { at: 0, n: 1 });
     assert!(app.wb.calc_pending && !app.tasks.needs_full);
     assert_eq!(app.wb.sheets[1].get(9_999, 0).unwrap().formula.as_deref(), Some("='sOurCe DaTa'!A2"));
@@ -1322,7 +1322,7 @@ fn filtered_grid_paints_first_screen_across_hidden_runs_with_frozen_panes_and_cf
     for expected in ["!COR", "!TOP", "!LEFT", "!BODY", "!MERGE", "20003"] {
         assert!(labels.iter().any(|s| s == expected), "首屏缺少 {expected}");
     }
-    let overlays = &app.cf_cache.as_ref().unwrap().1;
+    let overlays = &app.caches.cf_cache.as_ref().unwrap().1;
     assert!(overlays.contains_key(&(20_002, 9_000)));
     assert!(overlays.contains_key(&(20_003, 8_999)));
     assert!(!overlays.contains_key(&(333, 9_000)));
@@ -1331,7 +1331,7 @@ fn filtered_grid_paints_first_screen_across_hidden_runs_with_frozen_panes_and_cf
     sh.hidden_rows.insert(20_002);
     let labels = paint(&mut app);
     assert!(labels.iter().any(|s| s == "!ALT"));
-    let overlays = &app.cf_cache.as_ref().unwrap().1;
+    let overlays = &app.caches.cf_cache.as_ref().unwrap().1;
     assert!(overlays.contains_key(&(333, 9_000)));
     assert!(!overlays.contains_key(&(20_002, 9_000)));
 }
@@ -1408,11 +1408,11 @@ fn right_clicking_a_column_header_opens_the_header_menu() {
     run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
     run_grid_frame(&mut app, &ctx, vec![secondary(pos, true)]);
     run_grid_frame(&mut app, &ctx, vec![secondary(pos, false)]);
-    match app.ctx_menu.as_ref().map(|m| (m.kind, m.idx)) {
+    match app.interaction.ctx_menu.as_ref().map(|m| (m.kind, m.idx)) {
         Some((CtxKind::Cols, idx)) => assert_eq!(idx, 0, "应该指向 A 列"),
         other => panic!("列标右键没有打开表头菜单：{other:?}"),
     }
-    app.ctx_menu = None;
+    app.interaction.ctx_menu = None;
 }
 
 #[test]
@@ -1714,9 +1714,9 @@ fn chart_selection_exposes_the_chart_tools_tab() {
     };
     app.wb.sheet_mut(0).charts.push(ch);
     assert!(app.chart_at_sel().is_none(), "没选中时没有图表工具");
-    app.chart_sel = Some(0);
+    app.interaction.chart_sel = Some(0);
     assert!(app.chart_at_sel().is_some(), "选中后应有图表工具");
-    app.chart_sel = Some(9);
+    app.interaction.chart_sel = Some(9);
     assert!(app.chart_at_sel().is_none(), "越界索引不应崩");
 }
 
@@ -1736,13 +1736,13 @@ fn page_layout_modes_render_and_keep_the_selection() {
     }
     app.sel = (3, 0);
     app.sel_end = (3, 0);
-    app.view_mode = 1;
+    app.doc.view.view_mode = 1;
     run_grid_frame(&mut app, &ctx, vec![]);
     assert_eq!(app.sel, (3, 0), "页面布局不应改变选区");
-    app.view_mode = 2;
+    app.doc.view.view_mode = 2;
     run_grid_frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.view_mode, 2);
-    app.view_mode = 0;
+    assert_eq!(app.doc.view.view_mode, 2);
+    app.doc.view.view_mode = 0;
     run_grid_frame(&mut app, &ctx, vec![]);
 }
 
@@ -1872,8 +1872,8 @@ fn column_filter_flyout_fits_short_viewport_and_escape_closes_one_level() {
     sheet.set(1, 0, sheetcore::model::Cell { value: Value::Number(50.0), formula: None });
     app.start_filter();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(533.0, 320.0));
-    app.filter_popup = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, screen.right_bottom());
-    app.filter_popup.as_mut().unwrap().ops_open = true;
+    app.dialogs.data.filter_popup = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, screen.right_bottom());
+    app.dialogs.data.filter_popup.as_mut().unwrap().ops_open = true;
     let frame = |app: &mut SheetApp, events| {
         let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
         let _ = ctx.run(input, |ctx| app.filter_dialog(ctx));
@@ -1884,9 +1884,9 @@ fn column_filter_flyout_fits_short_viewport_and_escape_closes_one_level() {
     assert!(screen.contains_rect(parent) && screen.contains_rect(child), "{parent:?} {child:?}");
     assert!(child.right() <= parent.left(), "{parent:?} {child:?}");
     frame(&mut app, vec![esc_event()]);
-    assert!(!app.filter_popup.as_ref().unwrap().ops_open);
+    assert!(!app.dialogs.data.filter_popup.as_ref().unwrap().ops_open);
     frame(&mut app, vec![esc_event()]);
-    assert!(app.filter_popup.is_none());
+    assert!(app.dialogs.data.filter_popup.is_none());
 }
 
 #[test]
@@ -1925,7 +1925,7 @@ fn plain_range_filter_opens_from_header_arrow() {
     };
     run_grid_frame(&mut app, &ctx, vec![press]);
     run_grid_frame(&mut app, &ctx, vec![release]);
-    assert!(app.filter_popup.is_some(), "点表头漏斗应弹出筛选面板");
+    assert!(app.dialogs.data.filter_popup.is_some(), "点表头漏斗应弹出筛选面板");
 }
 
 #[test]
@@ -1943,7 +1943,7 @@ fn merged_filter_arrow_opens_the_anchor_column_in_both_panes() {
         let (cols,rows) = app.view_axes();
         let pos = egui::pos2(HEAD_W+cols.pos(2)-8., HEAD_H+rows.size(0)/2.);
         click_grid(&mut app,&ctx,pos);
-        assert_eq!(app.filter_popup.as_ref().map(|f|f.col),Some(0),"{freeze:?}");
+        assert_eq!(app.dialogs.data.filter_popup.as_ref().map(|f|f.col),Some(0),"{freeze:?}");
     }
 }
 
@@ -1988,19 +1988,19 @@ fn start_filter_from_e2_under_banner_places_arrows_on_row2_and_vertical_merge_is
     let row2_y = HEAD_H + rows.pos(1) + rows.size(1) / 2.0;
     let e2_arrow = egui::pos2(HEAD_W + cols.pos(5) - 8.0, row2_y);
     click_grid(&mut app, &ctx, e2_arrow);
-    assert_eq!(app.filter_popup.as_ref().map(|f| f.col), Some(4), "E2 箭头应打开 E 列筛选");
+    assert_eq!(app.dialogs.data.filter_popup.as_ref().map(|f| f.col), Some(4), "E2 箭头应打开 E 列筛选");
 
-    app.filter_popup = None;
+    app.dialogs.data.filter_popup = None;
     let a2_arrow = egui::pos2(HEAD_W + cols.pos(1) - 8.0, row2_y);
     click_grid(&mut app, &ctx, a2_arrow);
     assert_eq!(
-        app.filter_popup.as_ref().map(|f| f.col),
+        app.dialogs.data.filter_popup.as_ref().map(|f| f.col),
         Some(0),
         "纵向合并格 A1:A2 在第 2 行的箭头应可点击并打开 A 列筛选"
     );
 
     // 3. 在纵向合并列头 A1:A2 再点一次筛选应正常关闭；关闭后在 E3（女）使用「按所选单元格的值筛选」：表头行第 2 行绝不可被当成数据隐藏
-    app.filter_popup = None;
+    app.dialogs.data.filter_popup = None;
     app.sel = (0, 0);
     app.sel_end = (1, 0);
     app.start_filter();
@@ -2114,11 +2114,11 @@ fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
     );
     click_wide_grid(&mut app, &ctx, k2_arrow);
     assert_eq!(
-        app.filter_popup.as_ref().map(|f| f.col),
+        app.dialogs.data.filter_popup.as_ref().map(|f| f.col),
         Some(10),
         "K2 筛选箭头必须可点击并打开 K 列筛选面板"
     );
-    app.filter_popup = None;
+    app.dialogs.data.filter_popup = None;
 
     // 1b. K2:K6 单列筛选下拉菜单里触发排序：默认仅以当前选区或扩展选区按「排序提醒」工作
     //     先验证「仅以当前选定区域排序」(expand=false) 只排 K3:K6 且绝不把 K2 混入数据
@@ -2149,18 +2149,18 @@ fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
     app.sel = (0, 10);
     app.sel_end = (max_row, 10);
     app.ribbon_action("SortAscending", &ctx);
-    assert!(app.sort_warn_dlg.is_some(), "选中整列 K 且左右有相邻数据时应弹出排序提醒");
+    assert!(app.dialogs.data.sort_warn_dlg.is_some(), "选中整列 K 且左右有相邻数据时应弹出排序提醒");
     // 渲染一帧排序提醒窗口验证无 panic 且不自动关闭
     let _ = ctx.run(egui::RawInput::default(), |ctx| app.sort_warn_dialog(ctx));
     let warn = app
-        .sort_warn_dlg
+        .dialogs.data.sort_warn_dlg
         .take()
         .expect("渲染排序提醒后弹窗仍应保持开启");
     assert!(warn.expand, "排序提醒默认应选中扩展选定区域");
     assert_eq!(warn.current_rect, (0, 10, 5, 10));
     assert_eq!(warn.expanded_rect, (0, 0, 5, 12));
     app.apply_sort_warn(warn);
-    assert!(app.notice.is_none(), "双行合并表头排序成功不应残留报错条：{:?}", app.notice);
+    assert!(app.doc.load.notice.is_none(), "双行合并表头排序成功不应残留报错条：{:?}", app.doc.load.notice);
     assert_eq!(app.wb.sheet(0).value(0, 0).display(), "姓名");
     assert_eq!(app.wb.sheet(0).value(0, 1).display(), "基本信息");
     assert_eq!(app.wb.sheet(0).value(1, 10).display(), "入职日期");
@@ -2173,16 +2173,16 @@ fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
     app.sel = (0, 10);
     app.sel_end = (max_row, 10);
     app.ribbon_action("MultiSort", &ctx);
-    let warn_m = app.sort_warn_dlg.take().expect("自定义排序同样应弹排序提醒");
+    let warn_m = app.dialogs.data.sort_warn_dlg.take().expect("自定义排序同样应弹排序提醒");
     app.apply_sort_warn(warn_m);
     // 渲染一帧多级排序窗口验证 ScrollArea 与双行标题标签渲染正常
     let _ = ctx.run(egui::RawInput::default(), |ctx| app.data_dialog(ctx));
-    let mut dlg = app.data_dlg.take().expect("确认后应打开多级排序对话框");
+    let mut dlg = app.dialogs.data.data_dlg.take().expect("确认后应打开多级排序对话框");
     assert!(dlg.header, "双行表头应默认勾选数据包含标题");
     assert_eq!(dlg.keys[0], (10, true, true), "K 列应默认勾选并排在首位");
     dlg.keys[0].1 = false; // 改降序
     app.run_sort(&dlg);
-    assert!(app.notice.is_none(), "多级排序成功不应报错：{:?}", app.notice);
+    assert!(app.doc.load.notice.is_none(), "多级排序成功不应报错：{:?}", app.doc.load.notice);
     assert_eq!(app.wb.sheet(0).value(1, 10).display(), "入职日期");
     let desc_names: Vec<String> = (2..=5u32)
         .map(|r| app.wb.sheet(0).value(r, 0).display())
@@ -2194,22 +2194,22 @@ fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
     app.sel_end = (max_row, 10);
     app.ribbon_action("FilterByCell", &ctx);
     assert!(app.wb.sheet(0).hidden_rows.is_empty(), "整列按值筛选不得误藏数据行");
-    assert_eq!(app.notice.as_ref().and_then(|n| n.tag), Some("filter_err"));
+    assert_eq!(app.doc.load.notice.as_ref().and_then(|n| n.tag), Some("filter_err"));
 
     // 5. 防御性验证：即使筛选直接落在横向合并行 K1:K6（如加载自外部 xlsx），K1 筛选箭头仍可见可点
     app.wb.sheet_mut(0).filter = Some(sheetcore::sort_filter::Filter::new(0, 10, 5, 10));
-    app.filter_popup = None;
+    app.dialogs.data.filter_popup = None;
     let k1_arrow = egui::pos2(
         HEAD_W + cols.pos(11) - 8.0,
         HEAD_H + rows.pos(0) + rows.size(0) / 2.0,
     );
     click_wide_grid(&mut app, &ctx, k1_arrow);
     assert_eq!(
-        app.filter_popup.as_ref().map(|f| f.col),
+        app.dialogs.data.filter_popup.as_ref().map(|f| f.col),
         Some(10),
         "横向合并行 B1:L1 中的 K1 筛选箭头也必须可点击"
     );
-    app.filter_popup = None;
+    app.dialogs.data.filter_popup = None;
     app.wb.sheet_mut(0).filter = None;
 
     // 6. 数据区内部真正存在合并单元格时，排序应弹出顶部警告横幅告知原因（不再静默没反应）
@@ -2217,7 +2217,7 @@ fn wps_aligned_whole_column_k_sort_filter_and_horizontal_merge_arrows() {
     app.sel = (1, 10);
     app.sel_end = (1, 10);
     app.ribbon_action("SortAscending", &ctx);
-    let banner = app.notice.as_ref().expect("数据区有合并格被拦截时应展示顶部警告条");
+    let banner = app.doc.load.notice.as_ref().expect("数据区有合并格被拦截时应展示顶部警告条");
     assert_eq!(banner.level, NoticeLevel::Warn);
     assert!(banner.detail.contains("合并单元格"), "{}", banner.detail);
     assert!(app.status.contains("合并单元格"), "{}", app.status);
@@ -2321,30 +2321,30 @@ fn common_selection_and_format_shortcuts_work() {
 
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.extra_sel = vec![(10, 10, 11, 11)];
+    app.doc.view.extra_sel = vec![(10, 10, 11, 11)];
     run_keys(&mut app, &ctx, vec![ctrl_key_event(egui::Key::A)]);
     assert_eq!((app.sel, app.sel_end), ((0, 0), (1, 1)), "第一次 Ctrl+A 选当前区域");
-    assert!(app.extra_sel.is_empty(), "Ctrl+A 必须替换旧多选区");
-    app.extra_sel = vec![(10, 10, 11, 11)];
+    assert!(app.doc.view.extra_sel.is_empty(), "Ctrl+A 必须替换旧多选区");
+    app.doc.view.extra_sel = vec![(10, 10, 11, 11)];
     run_keys(&mut app, &ctx, vec![ctrl_key_event(egui::Key::A)]);
     assert_eq!((app.sel, app.sel_end), ((0, 0), (1_048_575, 16_383)), "第二次 Ctrl+A 选全表");
-    assert!(app.extra_sel.is_empty(), "第二次 Ctrl+A 也必须清旧多选区");
+    assert!(app.doc.view.extra_sel.is_empty(), "第二次 Ctrl+A 也必须清旧多选区");
 
     // A1:B2 的整行选择必须覆盖两行，而不是只取活动格所在的第 1 行。
     app.sel = (0, 0);
     app.sel_end = (1, 1);
-    app.extra_sel = vec![(20, 20, 21, 21)];
+    app.doc.view.extra_sel = vec![(20, 20, 21, 21)];
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Space, true)]);
     assert_eq!((app.sel, app.sel_end), ((0, 0), (1, 16_383)), "Shift+Space 应按选区跨两行");
-    assert!(app.extra_sel.is_empty(), "整行选择必须替换旧多选区");
+    assert!(app.doc.view.extra_sel.is_empty(), "整行选择必须替换旧多选区");
 
     // C3:D5 的整列选择必须覆盖 C:D 两列。
     app.sel = (2, 2);
     app.sel_end = (4, 3);
-    app.extra_sel = vec![(30, 30, 31, 31)];
+    app.doc.view.extra_sel = vec![(30, 30, 31, 31)];
     run_keys(&mut app, &ctx, vec![ctrl_key_event(egui::Key::Space)]);
     assert_eq!((app.sel, app.sel_end), ((0, 2), (1_048_575, 3)), "Ctrl+Space 应按选区跨两列");
-    assert!(app.extra_sel.is_empty(), "整列选择必须替换旧多选区");
+    assert!(app.doc.view.extra_sel.is_empty(), "整列选择必须替换旧多选区");
 
     // 单格仍保持原来的整行/整列语义。
     app.sel = (1, 1);
@@ -2358,12 +2358,12 @@ fn common_selection_and_format_shortcuts_work() {
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Space, true)]);
     assert_eq!((app.sel, app.sel_end), ((1, 0), (1, 16_383)), "Shift+Space 单格选整行");
 
-    app.goto_dlg = None;
+    app.dialogs.cell_sheet.goto_dlg = None;
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::F5, false)]);
-    assert!(app.goto_dlg.is_some(), "F5 应打开「定位」对话框");
-    app.goto_dlg = None;
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_some(), "F5 应打开「定位」对话框");
+    app.dialogs.cell_sheet.goto_dlg = None;
     run_keys(&mut app, &ctx, vec![ctrl_key_event(egui::Key::G)]);
-    assert!(app.goto_dlg.is_some(), "Ctrl+G 应打开「定位」对话框");
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_some(), "Ctrl+G 应打开「定位」对话框");
 }
 
 #[test]
@@ -2374,8 +2374,8 @@ fn page_keys_follow_viewport_and_ctrl_page_switches_sheet() {
     app.wb.sheets.push(sheetcore::Sheet::new("Second"));
     app.wb.sheet_mut(1).set(0, 0, number(99.0));
     app.wb.sheet_mut(0).rows.set_default(19.0);
-    app.last_view = egui::vec2(1000.0, 720.0);
-    app.scroll = egui::Vec2::ZERO;
+    app.interaction.last_view = egui::vec2(1000.0, 720.0);
+    app.doc.view.scroll = egui::Vec2::ZERO;
     app.sel = (0, 0);
     app.sel_end = (0, 0);
 
@@ -2392,14 +2392,14 @@ fn page_keys_follow_viewport_and_ctrl_page_switches_sheet() {
     assert!(last1 > last0, "视口必须真的向下翻页");
     assert!(app.sel.0 >= 3, "隐藏行 1/2 不能成为落点");
     let row_top = app.view_axes().1.pos(app.sel.0);
-    assert!((app.scroll.y - row_top).abs() < 0.5, "scroll.y={} 应到新首行位置 {}", app.scroll.y, row_top);
-    assert!(app.scroll.y > 100.0, "从第 0 行翻页不能只滚动 2px");
+    assert!((app.doc.view.scroll.y - row_top).abs() < 0.5, "scroll.y={} 应到新首行位置 {}", app.doc.view.scroll.y, row_top);
+    assert!(app.doc.view.scroll.y > 100.0, "从第 0 行翻页不能只滚动 2px");
 
     // 1080p：可见行更多，翻页目标仍是旧视口末行，scroll 同步到新首行。
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.scroll = egui::Vec2::ZERO;
-    app.last_view = egui::vec2(1000.0, 1080.0);
+    app.doc.view.scroll = egui::Vec2::ZERO;
+    app.interaction.last_view = egui::vec2(1000.0, 1080.0);
     let last720 = last0;
     let (first1080, last1080) = visible_row_window(&app);
     assert_eq!(first1080, 0);
@@ -2409,11 +2409,11 @@ fn page_keys_follow_viewport_and_ctrl_page_switches_sheet() {
     assert_eq!(after_first, last1080, "1080p 也保留一行重叠");
     assert!(after_last > last1080);
     let row_top1080 = app.view_axes().1.pos(app.sel.0);
-    assert!((app.scroll.y - row_top1080).abs() < 0.5, "1080p scroll 未同步");
+    assert!((app.doc.view.scroll.y - row_top1080).abs() < 0.5, "1080p scroll 未同步");
 
     // 中部：活动格在页内偏移 10；翻页后视口首行是旧末行，活动格保持偏移 10。
-    app.last_view = egui::vec2(1000.0, 720.0);
-    app.scroll = egui::Vec2::ZERO;
+    app.interaction.last_view = egui::vec2(1000.0, 720.0);
+    app.doc.view.scroll = egui::Vec2::ZERO;
     app.sel = (10, 0);
     app.sel_end = (10, 0);
     let (mid_first0, mid_last0) = visible_row_window(&app);
@@ -2424,7 +2424,7 @@ fn page_keys_follow_viewport_and_ctrl_page_switches_sheet() {
     assert_eq!(app.sel.0, mid_first1 + mid_offset, "活动格应保持可见页内偏移");
     assert!(mid_last1 > mid_last0);
     let mid_top = app.view_axes().1.pos(mid_first1);
-    assert!((app.scroll.y - mid_top).abs() < 0.5, "中部 scroll 应到旧末行");
+    assert!((app.doc.view.scroll.y - mid_top).abs() < 0.5, "中部 scroll 应到旧末行");
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::PageUp, false)]);
     let (back_first, _) = visible_row_window(&app);
     assert_eq!(back_first, mid_first0, "PageUp 应回到原页首");
@@ -2432,7 +2432,7 @@ fn page_keys_follow_viewport_and_ctrl_page_switches_sheet() {
 
     // 底部页：同样从旧末行开始，不跳过中间行。
     let rows_pos = app.view_axes().1.pos(900);
-    app.scroll = egui::Vec2::new(0.0, rows_pos);
+    app.doc.view.scroll = egui::Vec2::new(0.0, rows_pos);
     app.sel = (910, 0);
     app.sel_end = (910, 0);
     let (bot_first0, bot_last0) = visible_row_window(&app);
@@ -2459,8 +2459,8 @@ fn page_keys_follow_viewport_and_ctrl_page_switches_sheet() {
     app.wb.sheet_mut(0).rows.set(1_048_575, 19.0);
     app.sel = (1_048_575, 0);
     app.sel_end = (1_048_575, 0);
-    app.scroll = egui::Vec2::ZERO;
-    app.last_view = egui::vec2(1000.0, 720.0);
+    app.doc.view.scroll = egui::Vec2::ZERO;
+    app.interaction.last_view = egui::vec2(1000.0, 720.0);
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::PageDown, false)]);
     assert_eq!(app.sel.0, 1_048_575);
 
@@ -2537,11 +2537,11 @@ fn format_dialog_preserves_unchanged_fields_and_mixed_cell_styles() {
 
     // 只改数字格式：两格各自保留字体、字号、颜色、粗斜体。
     app.open_format_dialog();
-    assert!(app.fmt_mixed.font, "字体不同应标记混合");
-    assert!(app.fmt_mixed.color, "颜色不同应标记混合");
-    assert!(app.fmt_mixed.size, "字号不同应标记混合");
-    assert!(app.fmt_mixed.format, "数字格式不同应标记混合");
-    app.fmt_state.format = "#,##0.00".into();
+    assert!(app.dialogs.format.fmt_mixed.font, "字体不同应标记混合");
+    assert!(app.dialogs.format.fmt_mixed.color, "颜色不同应标记混合");
+    assert!(app.dialogs.format.fmt_mixed.size, "字号不同应标记混合");
+    assert!(app.dialogs.format.fmt_mixed.format, "数字格式不同应标记混合");
+    app.dialogs.format.fmt_state.format = "#,##0.00".into();
     app.apply_format_dialog();
     for (r, want_font, want_bold, want_italic, want_color, want_size) in [
         (0u32, "宋体", true, false, [180, 20, 20], 13.0f32),
@@ -2561,8 +2561,8 @@ fn format_dialog_preserves_unchanged_fields_and_mixed_cell_styles() {
     app.sel = (0, 0);
     app.sel_end = (1, 0);
     app.open_format_dialog();
-    assert!(!app.fmt_mixed.format, "数字格式已统一，不应再报混合");
-    assert!(app.fmt_mixed.font, "字体仍不同，应保持混合");
+    assert!(!app.dialogs.format.fmt_mixed.format, "数字格式已统一，不应再报混合");
+    assert!(app.dialogs.format.fmt_mixed.font, "字体仍不同，应保持混合");
     app.apply_format_dialog();
     assert_eq!(app.wb.sheet(0).style_of(0, 0), before.0);
     assert_eq!(app.wb.sheet(0).style_of(1, 0), before.1);
@@ -2596,21 +2596,21 @@ fn mixed_field_explicit_choice_equal_to_active_value_is_applied() {
     app.sel = (0, 0);
     app.sel_end = (1, 0);
     app.open_format_dialog();
-    assert!(app.fmt_mixed.font);
-    assert!(app.fmt_mixed.format);
+    assert!(app.dialogs.format.fmt_mixed.font);
+    assert!(app.dialogs.format.fmt_mixed.format);
     // 下拉里明确点“宋体”：值与活动格原值相同，但仍是明确的用户选择。
-    app.fmt_state.font = "宋体".into();
-    app.fmt_touched.font = true;
+    app.dialogs.format.fmt_state.font = "宋体".into();
+    app.dialogs.format.fmt_touched.font = true;
     // 数字格式同样明确选回活动格原值 "0"。
-    app.fmt_state.format = "0".into();
-    app.fmt_touched.format = true;
+    app.dialogs.format.fmt_state.format = "0".into();
+    app.dialogs.format.fmt_touched.format = true;
     app.apply_format_dialog();
     for r in 0..2u32 {
         let st = app.wb.styles.get(app.wb.sheet(0).style_of(r, 0));
         assert_eq!(st.font, "宋体", "A{} 字体应被明确选择覆盖", r + 1);
         assert_eq!(st.format, "0", "A{} 格式应被明确选择覆盖", r + 1);
     }
-    assert_eq!(app.fmt_state.font, "宋体");
+    assert_eq!(app.dialogs.format.fmt_state.font, "宋体");
 }
 
 /// UI-15.1：自定义数字格式用活动格当前值预览，并写回样式。
@@ -2622,7 +2622,7 @@ fn custom_format_previews_active_cell_value() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.open_format_dialog();
-    app.fmt_state.format = "#,##0.00;[Red](#,##0.00);-".into();
+    app.dialogs.format.fmt_state.format = "#,##0.00;[Red](#,##0.00);-".into();
     assert_eq!(app.format_dialog_preview(), "(1,234.50)");
     app.apply_format_dialog();
     let st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
@@ -2647,13 +2647,13 @@ fn custom_format_cancel_leaves_workbook_untouched() {
     let before = app.wb.sheet(0).style_of(0, 0);
     let undo_before = app.undo.depth();
     app.open_format_dialog();
-    app.fmt_state.format = "#,##0.00;[Red](#,##0.00);\"-\"".into();
-    app.fmt_state.bold = !app.fmt_state.bold;
+    app.dialogs.format.fmt_state.format = "#,##0.00;[Red](#,##0.00);\"-\"".into();
+    app.dialogs.format.fmt_state.bold = !app.dialogs.format.fmt_state.bold;
     app.cancel_format_dialog();
     assert_eq!(app.wb.sheet(0).style_of(0, 0), before, "取消不得改样式");
     assert!(!app.wb.dirty, "取消不得标脏");
     assert_eq!(app.undo.depth(), undo_before, "取消不得记撤销");
-    assert!(!app.fmt_dlg, "取消应关闭对话框");
+    assert!(!app.dialogs.format.fmt_dlg, "取消应关闭对话框");
 }
 
 /// UI-15.1 / QA-04.1：格式对话框打开时 Enter 只能由对话框消费，不能漏给网格移动选区。
@@ -2664,7 +2664,7 @@ fn format_dialog_enter_does_not_leak_grid_move() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.open_format_dialog();
-    assert!(app.fmt_dlg);
+    assert!(app.dialogs.format.fmt_dlg);
     run_keys(
         &mut app,
         &ctx,
@@ -2677,7 +2677,7 @@ fn format_dialog_enter_does_not_leak_grid_move() {
         }],
     );
     assert_eq!(app.sel, (0, 0), "对话框的 Enter 不得移动网格");
-    assert!(app.fmt_dlg, "未渲染对话框时 handle_keys 不应替它关闭");
+    assert!(app.dialogs.format.fmt_dlg, "未渲染对话框时 handle_keys 不应替它关闭");
 }
 
 /// UI-15.1：自定义格式的正/负/零三段预览，并在保存重开后保持一致。
@@ -2711,7 +2711,7 @@ fn custom_format_three_sections_preview_and_reload() {
         app2.sel = (r, 0);
         app2.sel_end = (r, 0);
         app2.open_format_dialog();
-        assert_eq!(app2.fmt_state.format, fmt, "重开后格式串必须保留");
+        assert_eq!(app2.dialogs.format.fmt_state.format, fmt, "重开后格式串必须保留");
         assert_eq!(app2.format_dialog_preview(), want, "重开后第 {} 行显示", r + 1);
     }
 }
@@ -2741,16 +2741,16 @@ fn format_dialog_fill_and_protection_apply_to_selection() {
     app.sel = (0, 0);
     app.sel_end = (1, 0);
     app.open_format_dialog();
-    assert!(app.fmt_mixed.fill);
-    assert!(app.fmt_mixed.locked, "锁定状态不同应显示混合");
-    assert!(app.fmt_mixed.hidden, "隐藏状态不同应显示混合");
-    app.fmt_state.fill = Some([10, 200, 10]);
-    app.fmt_touched.fill = true;
+    assert!(app.dialogs.format.fmt_mixed.fill);
+    assert!(app.dialogs.format.fmt_mixed.locked, "锁定状态不同应显示混合");
+    assert!(app.dialogs.format.fmt_mixed.hidden, "隐藏状态不同应显示混合");
+    app.dialogs.format.fmt_state.fill = Some([10, 200, 10]);
+    app.dialogs.format.fmt_touched.fill = true;
     // 显式选回活动格的锁定/不隐藏，即使等于原值也必须应用。
-    app.fmt_state.locked = true;
-    app.fmt_touched.locked = true;
-    app.fmt_state.hidden = false;
-    app.fmt_touched.hidden = true;
+    app.dialogs.format.fmt_state.locked = true;
+    app.dialogs.format.fmt_touched.locked = true;
+    app.dialogs.format.fmt_state.hidden = false;
+    app.dialogs.format.fmt_touched.hidden = true;
     app.apply_format_dialog();
     for r in 0..2u32 {
         let st = app.wb.styles.get(app.wb.sheet(0).style_of(r, 0));
@@ -2785,16 +2785,16 @@ fn format_dialog_clears_fill_and_protection_on_existing_file() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.open_format_dialog();
-    assert_eq!(app.fmt_state.fill, Some([200, 10, 10]), "载入应读到旧填充");
-    assert!(!app.fmt_state.locked && app.fmt_state.hidden, "载入应读到旧保护");
-    app.fmt_state.fill = None;
-    app.fmt_touched.fill = true;
-    app.fmt_state.locked = true;
-    app.fmt_touched.locked = true;
-    app.fmt_state.hidden = false;
-    app.fmt_touched.hidden = true;
+    assert_eq!(app.dialogs.format.fmt_state.fill, Some([200, 10, 10]), "载入应读到旧填充");
+    assert!(!app.dialogs.format.fmt_state.locked && app.dialogs.format.fmt_state.hidden, "载入应读到旧保护");
+    app.dialogs.format.fmt_state.fill = None;
+    app.dialogs.format.fmt_touched.fill = true;
+    app.dialogs.format.fmt_state.locked = true;
+    app.dialogs.format.fmt_touched.locked = true;
+    app.dialogs.format.fmt_state.hidden = false;
+    app.dialogs.format.fmt_touched.hidden = true;
     app.apply_format_dialog();
-    assert!(!app.fmt_dlg);
+    assert!(!app.dialogs.format.fmt_dlg);
     sheetcore::xlsx::save_atomic(&path, &app.wb).expect("save after format");
     let back = sheetcore::xlsx::load(&path).expect("reload");
     let st = back.styles.get(back.sheet(0).style_of(0, 0));
@@ -2817,21 +2817,21 @@ fn sheet_view_state_is_restored_by_stable_identity() {
     let second_id = app.wb.sheets[1].identity;
     app.sel = (99, 25);
     app.sel_end = (100, 26);
-    app.extra_sel = vec![(3, 3, 4, 4)];
-    app.scroll = egui::vec2(123.0, 456.0);
-    app.zoom = 1.5;
-    app.view_mode = 2;
+    app.doc.view.extra_sel = vec![(3, 3, 4, 4)];
+    app.doc.view.scroll = egui::vec2(123.0, 456.0);
+    app.doc.view.zoom = 1.5;
+    app.doc.view.view_mode = 2;
     assert!(app.switch_sheet_view(1));
     assert_eq!(app.sel, (0, 0), "新表不能继承上一表的选区");
-    assert_eq!(app.view_mode, 0, "新表默认普通视图");
-    assert_eq!(app.scroll, Vec2::ZERO);
-    assert_eq!(app.zoom, 1.0);
+    assert_eq!(app.doc.view.view_mode, 0, "新表默认普通视图");
+    assert_eq!(app.doc.view.scroll, Vec2::ZERO);
+    assert_eq!(app.doc.view.zoom, 1.0);
     assert!(app.switch_sheet_view(0));
     assert_eq!((app.sel, app.sel_end), ((99, 25), (100, 26)));
-    assert_eq!(app.extra_sel, vec![(3, 3, 4, 4)]);
-    assert_eq!(app.scroll, egui::vec2(123.0, 456.0));
-    assert!((app.zoom - 1.5).abs() < f32::EPSILON);
-    assert_eq!(app.view_mode, 2, "分页预览要随表恢复");
+    assert_eq!(app.doc.view.extra_sel, vec![(3, 3, 4, 4)]);
+    assert_eq!(app.doc.view.scroll, egui::vec2(123.0, 456.0));
+    assert!((app.doc.view.zoom - 1.5).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.view_mode, 2, "分页预览要随表恢复");
 
     // 改名后 identity 不变，仍恢复原状态；重排后也不串到别的表。
     app.wb.sheets[0].name = "Renamed".into();
@@ -2852,24 +2852,24 @@ fn sheet_view_state_is_restored_by_stable_identity() {
     assert!(app.switch_sheet_view(0));
     app.sel = (1, 2);
     app.sel_end = (1, 2);
-    app.scroll = egui::vec2(7.0, 8.0);
-    app.zoom = 1.2;
+    app.doc.view.scroll = egui::vec2(7.0, 8.0);
+    app.doc.view.zoom = 1.2;
     run_keys(&mut app, &ctx, vec![ctrl_key_event(egui::Key::PageDown)]);
     assert_eq!(app.sheet_idx, 1);
     app.sel = (5, 6);
     app.sel_end = (5, 7);
-    app.scroll = egui::vec2(9.0, 10.0);
-    app.zoom = 0.8;
+    app.doc.view.scroll = egui::vec2(9.0, 10.0);
+    app.doc.view.zoom = 0.8;
     run_keys(&mut app, &ctx, vec![ctrl_key_event(egui::Key::PageUp)]);
     assert_eq!(app.sheet_idx, 0);
     assert_eq!((app.sel, app.sel_end), ((1, 2), (1, 2)));
-    assert_eq!(app.scroll, egui::vec2(7.0, 8.0));
-    assert!((app.zoom - 1.2).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.scroll, egui::vec2(7.0, 8.0));
+    assert!((app.doc.view.zoom - 1.2).abs() < f32::EPSILON);
     run_keys(&mut app, &ctx, vec![ctrl_key_event(egui::Key::PageDown)]);
     assert_eq!(app.sheet_idx, 1);
     assert_eq!((app.sel, app.sel_end), ((5, 6), (5, 7)));
-    assert_eq!(app.scroll, egui::vec2(9.0, 10.0));
-    assert!((app.zoom - 0.8).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.scroll, egui::vec2(9.0, 10.0));
+    assert!((app.doc.view.zoom - 0.8).abs() < f32::EPSILON);
 }
 
 /// UI-16：30 张表时工作表列表可按名称搜索并定位到目标。
@@ -2907,8 +2907,8 @@ fn sheet_move_and_copy_targets_preserve_active_identity() {
     }
     let a_id = app.wb.sheets[0].identity;
     app.sel = (4, 5);
-    app.scroll = egui::vec2(12.0, 34.0);
-    app.zoom = 1.3;
+    app.doc.view.scroll = egui::vec2(12.0, 34.0);
+    app.doc.view.zoom = 1.3;
     assert!(app.move_sheet_to(0, 3));
     assert_eq!(
         app.wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
@@ -2921,8 +2921,8 @@ fn sheet_move_and_copy_targets_preserve_active_identity() {
     assert_eq!(app.sel, (0, 0));
     assert!(app.switch_sheet_view(2));
     assert_eq!(app.sel, (4, 5));
-    assert_eq!(app.scroll, egui::vec2(12.0, 34.0));
-    assert!((app.zoom - 1.3).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.scroll, egui::vec2(12.0, 34.0));
+    assert!((app.doc.view.zoom - 1.3).abs() < f32::EPSILON);
 
     // 复制到指定位置；新表成为活动表，源表仍保留。
     assert!(app.copy_sheet_to(0, 0));
@@ -2948,7 +2948,7 @@ fn format_dialog_preserves_border_thickness_and_color_when_other_side_changes() 
 
     app.open_format_dialog();
     // 用户只加下框；原有左侧粗红线、右侧双蓝线不能被降成细灰线。
-    app.fmt_state.border[BorderSide::Bottom.idx()] = true;
+    app.dialogs.format.fmt_state.border[BorderSide::Bottom.idx()] = true;
     app.apply_format_dialog();
     let st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
     assert_eq!(st.border[BorderSide::Left.idx()], Border { style: 2, color: [200, 10, 10] });
@@ -2968,12 +2968,12 @@ fn nav_rect_is_invalidated_by_find_jump_undo_and_document_switch() {
     app.sel = (0, 0);
     app.sel_end = (1, 1);
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
-    assert!(app.nav_rect.is_some(), "选区 Tab 后应记录原始矩形");
+    assert!(app.interaction.nav_rect.is_some(), "选区 Tab 后应记录原始矩形");
 
     app.find.find = "target".into();
     app.find_next(false);
     assert_eq!(app.sel, (9, 3));
-    assert_eq!(app.nav_rect, None, "查找跳转必须清除旧导航矩形");
+    assert_eq!(app.interaction.nav_rect, None, "查找跳转必须清除旧导航矩形");
     // 给 A1 一个非默认格式；跳转后的 Delete 不能借用旧矩形处理 A1:B2。
     let style = sheetcore::style::CellStyle {
         bold: true,
@@ -2992,18 +2992,18 @@ fn nav_rect_is_invalidated_by_find_jump_undo_and_document_switch() {
     app.sel_end = (1, 1);
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
     let parked = app.park_current();
-    assert_eq!(app.nav_rect, None);
+    assert_eq!(app.interaction.nav_rect, None);
     app.activate_parked(parked);
-    assert_eq!(app.nav_rect, None, "激活文档后不能恢复上一份文档的导航矩形");
+    assert_eq!(app.interaction.nav_rect, None, "激活文档后不能恢复上一份文档的导航矩形");
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("left".into()));
 
     // 新建/重置编辑状态也清空。
     app.sel = (0, 0);
     app.sel_end = (1, 1);
     app.begin_nav_rect();
-    assert!(app.nav_rect.is_some());
+    assert!(app.interaction.nav_rect.is_some());
     app.reset_editor_state();
-    assert_eq!(app.nav_rect, None, "reset_editor_state 必须清空导航矩形");
+    assert_eq!(app.interaction.nav_rect, None, "reset_editor_state 必须清空导航矩形");
 }
 
 /// UI-08.1：Ribbon 边框方向必须落到左/右/上/下正确下标，内外框不能写反。
@@ -3072,8 +3072,8 @@ fn combined_border_preset_styles_each_selected_block_and_undoes_once() {
     use sheetcore::style::BorderSide::{Bottom, Top};
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.border_brush_style = 6;
-    app.last_border_color = [191, 19, 30];
+    app.clipboard.border_brush_style = 6;
+    app.clipboard.last_border_color = [191, 19, 30];
     let edge = |app: &SheetApp, r, c, side: sheetcore::style::BorderSide| {
         app.wb.styles.get(app.wb.sheet(0).style_of(r, c)).border[side.idx()]
     };
@@ -3084,11 +3084,11 @@ fn combined_border_preset_styles_each_selected_block_and_undoes_once() {
     ] {
         app.sel = (0, 0);
         app.sel_end = (2, 1);
-        app.extra_sel = vec![(5, 3, 7, 3)];
+        app.doc.view.extra_sel = vec![(5, 3, 7, 3)];
         app.ribbon_action(cmd, &ctx);
         for (row, col) in [(0, 0), (5, 3)] {
             assert_eq!(edge(&app, row, col, Top).style, 6);
-            assert_eq!(edge(&app, row, col, Top).color, app.last_border_color);
+            assert_eq!(edge(&app, row, col, Top).color, app.clipboard.last_border_color);
             assert_eq!(edge(&app, row + 2, col, Bottom).style, lower);
             assert_eq!(edge(&app, row + 1, col, Bottom).style, 0);
         }
@@ -3104,7 +3104,7 @@ fn tab_enter_cycle_inside_selection_and_stop_at_sheet_edges() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.sel = (0, 0);
     app.sel_end = (1, 1); // A1:B2
-    app.nav_rect = None;
+    app.interaction.nav_rect = None;
 
     // Enter 是逐行扫描，不是只在一列里回绕：A1→A2→B1→B2→A1。
     for want in [(1, 0), (0, 1), (1, 1), (0, 0)] {
@@ -3122,7 +3122,7 @@ fn tab_enter_cycle_inside_selection_and_stop_at_sheet_edges() {
     app.wb.sheet_mut(0).rows.set(1, 0.0);
     app.sel = (0, 0);
     app.sel_end = (2, 1);
-    app.nav_rect = None;
+    app.interaction.nav_rect = None;
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
     assert_eq!((app.sel, app.sel_rect()), ((0, 1), (0, 0, 2, 1)));
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
@@ -3135,7 +3135,7 @@ fn tab_enter_cycle_inside_selection_and_stop_at_sheet_edges() {
     app.wb.sheet_mut(0).cols.set(1, 0.0);
     app.sel = (0, 0);
     app.sel_end = (1, 2);
-    app.nav_rect = None;
+    app.interaction.nav_rect = None;
     for want in [(1, 0), (0, 2), (1, 2), (0, 0)] {
         run_keys(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
         assert_eq!(app.sel, want, "Enter 必须跳过隐藏列 B");
@@ -3143,7 +3143,7 @@ fn tab_enter_cycle_inside_selection_and_stop_at_sheet_edges() {
 
     app.sel = (0, 0);
     app.sel_end = (0, 2); // A1:C1，B 在区域内
-    app.nav_rect = None;
+    app.interaction.nav_rect = None;
     app.wb.sheet_mut(0).cols.set(1, 0.0); // B 列隐藏
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
     assert_eq!(app.sel, (0, 2), "Tab 跳过隐藏 B 列");
@@ -3153,7 +3153,7 @@ fn tab_enter_cycle_inside_selection_and_stop_at_sheet_edges() {
     app.wb.sheet_mut(0).rows.set(1, 0.0); // 恢复第 2 行隐藏
     app.sel = (0, 0);
     app.sel_end = (2, 1);
-    app.nav_rect = None;
+    app.interaction.nav_rect = None;
     app.begin_edit(Some("值".into()));
     assert!(app.editing.is_some());
     // 网格编辑框的 Enter 由绘制层转成 commit_edit(advance)，这里直接走同一提交入口。
@@ -3162,14 +3162,14 @@ fn tab_enter_cycle_inside_selection_and_stop_at_sheet_edges() {
     assert_eq!(app.sel, (2, 0), "编辑提交 Enter 跳过隐藏行");
 
     // 方向键也不能落到隐藏行。
-    app.nav_rect = None;
+    app.interaction.nav_rect = None;
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, false)]);
     assert_eq!(app.sel, (2, 0), "向下方向键必须跳过隐藏的第 2 行");
 
     // 单格边界：XFD 列和 1048576 行不产生越界坐标。
-    app.nav_rect = None;
+    app.interaction.nav_rect = None;
     app.sel = (0, 16_383);
     app.sel_end = (0, 16_383);
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Tab, false)]);
@@ -3358,7 +3358,7 @@ fn cut_from_a_protected_sheet_cannot_be_pasted() {
     second.protection = Some(sheetcore::protection::SheetProtection::default());
     app.wb.sheets.push(second);
     let cells = vec![vec![(Cell { value: sheetcore::model::Value::Number(7.0), formula: None }, 0)]];
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(), sheet: 1, rect: (0, 0, 0, 0), cells, cut: true });
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(), sheet: 1, rect: (0, 0, 0, 0), cells, cut: true });
     app.sheet_idx = 0;
     app.sel = (2, 2);
     let before = snapshot(&app);
@@ -3381,33 +3381,33 @@ fn paste_special_values_transpose_and_operations() {
         vec![(num(1.0), 0), (num(2.0), 0)],
         vec![(num(3.0), 0), (num(4.0), 0)],
     ];
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 1, 1),
         cells,
         cut: false,
     });
     // 只粘数值
-    app.ps_kind = 1;
-    app.ps_transpose = false;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (5, 0);
     app.paste_special_apply(&ctx);
     assert_eq!(app.wb.sheet(0).value(5, 0), sheetcore::model::Value::Number(1.0));
     assert_eq!(app.wb.sheet(0).value(6, 1), sheetcore::model::Value::Number(4.0));
     // 转置到 D1
-    app.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_transpose = true;
     app.sel = (0, 3);
     app.paste_special_apply(&ctx);
     assert_eq!(app.wb.sheet(0).value(0, 3), sheetcore::model::Value::Number(1.0));
     assert_eq!(app.wb.sheet(0).value(1, 3), sheetcore::model::Value::Number(2.0));
     assert_eq!(app.wb.sheet(0).value(0, 4), sheetcore::model::Value::Number(3.0));
     // 运算：10 + 来源
-    app.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_transpose = false;
     app.wb.sheet_mut(0).set(10, 0, num(10.0));
     app.wb.sheet_mut(0).set(10, 1, num(10.0));
     app.sel = (10, 0);
-    app.ps_op = 1;
+    app.dialogs.cell_sheet.ps_op = 1;
     app.paste_special_apply(&ctx);
     assert_eq!(app.wb.sheet(0).value(10, 0), sheetcore::model::Value::Number(11.0));
     assert_eq!(app.wb.sheet(0).value(10, 1), sheetcore::model::Value::Number(12.0));
@@ -3481,12 +3481,12 @@ fn paste_special_formula_shifts_relative_and_keeps_absolute() {
         cells: vec![vec![(src.clone(), 0)]],
         cut: false,
     };
-    app.ps_kind = 2;
-    app.ps_transpose = false;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 0;
 
     // C3 (2,2) → B2 (1,1)：相对 A1 变成 -1,-1 → #REF!
-    app.clip = Some(clip((2, 2, 2, 2)));
+    app.clipboard.clip = Some(clip((2, 2, 2, 2)));
     app.sel = (1, 1);
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -3496,7 +3496,7 @@ fn paste_special_formula_shifts_relative_and_keeps_absolute() {
     );
 
     // C3 (2,2) → D4 (3,3)：+1,+1 → B2
-    app.clip = Some(clip((2, 2, 2, 2)));
+    app.clipboard.clip = Some(clip((2, 2, 2, 2)));
     app.sel = (3, 3);
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -3518,15 +3518,15 @@ fn paste_special_all_carries_font_and_fill_and_undoes_once() {
         ..Default::default()
     });
     let cell = Cell { value: Value::Number(9.0), formula: None };
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 0, 0),
         cells: vec![vec![(cell, sid as u16)]],
         cut: false,
     });
-    app.ps_kind = 0;
-    app.ps_transpose = false;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (4, 4);
     let before_undo = app.undo.depth();
     app.paste_special_apply(&ctx);
@@ -3550,15 +3550,15 @@ fn paste_special_transpose_keeps_source_coordinates() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     // 源 A1:B1，两个公式分别为 =A1 与 =B1
     let f = |t: &str| (Cell { value: Value::Empty, formula: Some(t.into()) }, 0u16);
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 0, 1),
         cells: vec![vec![f("=A1"), f("=B1")]],
         cut: false,
     });
-    app.ps_kind = 2;
-    app.ps_transpose = true;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.dialogs.cell_sheet.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (10, 3); // D11
     app.paste_special_apply(&ctx);
     // 转置后占 D11:D12：D11 来自 A1（+10,+3 → =D11），D12 来自 B1（+10,+2 → =D12）。
@@ -3574,11 +3574,11 @@ fn paste_special_transpose_keeps_source_coordinates() {
 fn paste_special_external_tsv_keeps_blank_rows() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.clip = None;
-    app.clip_stamp = None;
-    app.ps_kind = 1;
-    app.ps_transpose = false;
-    app.ps_op = 0;
+    app.clipboard.clip = None;
+    app.clipboard.clip_stamp = None;
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (0, 0);
     app.paste_special_apply_text(&ctx, Some("a\n\nb".into()));
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("a".into()));
@@ -3592,15 +3592,15 @@ fn paste_special_divide_by_zero_reports_error() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(8.0), formula: None });
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (5, 5, 5, 5),
         cells: vec![vec![(Cell { value: Value::Number(0.0), formula: None }, 0)]],
         cut: false,
     });
-    app.ps_kind = 1;
-    app.ps_transpose = false;
-    app.ps_op = 4;
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 4;
     app.sel = (0, 0);
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -3626,7 +3626,7 @@ fn deleting_a_picture_is_one_undo_step_and_restores_its_anchor() {
         ..Default::default()
     });
     let depth = app.undo.depth();
-    app.pic_sel = Some(0);
+    app.interaction.pic_sel = Some(0);
     app.pic_delete(0);
     assert!(app.wb.sheet(0).pictures.is_empty(), "Delete 应删掉图片");
     assert!(app.wb.sheet(0).pictures_dirty, "删图要标脏，保存时才写回");
@@ -3728,7 +3728,7 @@ fn ctrl_click_builds_multi_range_selection() {
     let ctrl = egui::Modifiers { command: true, ..Default::default() };
     run_grid_frame_mods(&mut app, &ctx, click(p2, ctrl), ctrl);
     assert_eq!(app.sel, (2, 2));
-    assert_eq!(app.extra_sel.len(), 1, "A1 应固定在多选区里");
+    assert_eq!(app.doc.view.extra_sel.len(), 1, "A1 应固定在多选区里");
     // 给两块区域加粗
     app.apply_style(|st| st.bold = true);
     let a1 = app.wb.sheet(0).style_of(0, 0);
@@ -3819,11 +3819,11 @@ fn check_two_cell_shift(horizontal: bool, insert: bool) {
     };
     app.sel = lane(0);
     app.sel_end = lane(1);
-    app.shift_cells_dlg = Some(ShiftCellsDlg { insert, choice: if horizontal { 0 } else { 1 } });
+    app.dialogs.cell_sheet.shift_cells_dlg = Some(ShiftCellsDlg { insert, choice: if horizontal { 0 } else { 1 } });
     let input = egui::RawInput { events: vec![key_event(egui::Key::Enter, false)], ..Default::default() };
     let original_revision = app.wb.sheet(0).coordinate_revision();
     let _ = ctx.run(input, |ctx| app.shift_cells_dialog(ctx));
-    assert!(app.shift_cells_dlg.is_none());
+    assert!(app.dialogs.cell_sheet.shift_cells_dlg.is_none());
     let shifted_revision = app.wb.sheet(0).coordinate_revision();
     assert_ne!(shifted_revision, original_revision);
     assert_eq!(app.undo.depth(), (1, 0));
@@ -3900,7 +3900,7 @@ fn issue_23_multi_cell_shift_records_each_worksheet_in_its_own_revision() {
     assert_eq!(app.wb.sheet(0).value(6, 0), Value::Number(22.0));
     assert_eq!(app.wb.sheet(1).get(0, 0).unwrap().formula.as_deref(), Some("=S!A6"));
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(11.0));
-    let entries: Vec<_> = app.rev.iter().filter(|e| e.label == "插入单元格").collect();
+    let entries: Vec<_> = app.doc.audit.rev.iter().filter(|e| e.label == "插入单元格").collect();
     assert_eq!(entries.len(), 2);
     let source = entries.iter().find(|e| e.sheet == "S").unwrap();
     assert_eq!(source.cells.len(), 4);
@@ -4142,7 +4142,7 @@ fn ctx_menu_paste_values_keeps_number_but_drops_formula() {
     app.sel_end = (0, 0);
     app.clip_copy(false, &ctx);
     // 该用例只验证“只贴值”；并行测试会改系统剪贴板，这里固定走内部 Clip
-    app.clip_stamp = None;
+    app.clipboard.clip_stamp = None;
     app.sel = (2, 2);
     app.sel_end = (2, 2);
     app.ctx_menu_run(CtxAct::PasteValues, 0, &ctx);
@@ -4272,7 +4272,7 @@ fn typed_text_commits_on_enter_through_full_window() {
 
 /// 编辑栏输入行的点击位置：网格面板上沿往上就是编辑栏（窗口分栏变了也不用改）
 fn formula_bar_point(app: &SheetApp) -> egui::Pos2 {
-    egui::pos2(600.0, app.last_pane.y - ui_kit::FX_H * 0.5)
+    egui::pos2(600.0, app.interaction.last_pane.y - ui_kit::FX_H * 0.5)
 }
 
 fn click(app: &mut SheetApp, ctx: &egui::Context, pos: egui::Pos2) {
@@ -4412,7 +4412,7 @@ fn clicking_another_cell_commits_the_draft() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![egui::Event::Text("123".into())]);
-    let p = app.last_pane
+    let p = app.interaction.last_pane
         + egui::vec2(
             HEAD_W + app.wb.sheets[0].cols.pos(2) + 15.0,
             HEAD_H + app.wb.sheets[0].rows.pos(2) + 10.0,
@@ -4490,8 +4490,8 @@ fn dv_scan_uses_range_anchor_and_reports_config_errors() {
         sh.dv_dirty = true;
     }
     app.compute_invalid();
-    assert!(!app.invalid_cells.contains(&(1, 2)), "C2 不应比 A2");
-    assert!(!app.invalid_cells.contains(&(2, 2)), "C3 不应比 A3");
+    assert!(!app.caches.invalid_cells.contains(&(1, 2)), "C2 不应比 A2");
+    assert!(!app.caches.invalid_cells.contains(&(2, 2)), "C3 不应比 A3");
 
     {
         let sh = &mut app.wb.sheets[0];
@@ -4507,7 +4507,7 @@ fn dv_scan_uses_range_anchor_and_reports_config_errors() {
     }
     app.doc_gen = app.doc_gen.wrapping_add(1);
     app.compute_invalid();
-    assert!(app.invalid_cells.contains(&(1, 3)), "坏阈值应标记为不通过");
+    assert!(app.caches.invalid_cells.contains(&(1, 3)), "坏阈值应标记为不通过");
     assert!(app.status.contains("配置无效"), "scan 应显示配置失败：{}", app.status);
 }
 
@@ -4593,7 +4593,7 @@ fn goto_name_commits_pending_edit_before_navigating() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![egui::Event::Text("123".into())]);
-    app.name_buf = "C3".into();
+    app.editor.name_buf = "C3".into();
     app.goto_name();
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(123.0), "跳转前必须先提交");
     assert_eq!(app.sel, (2, 2), "然后才跳到 C3");
@@ -4840,14 +4840,14 @@ fn ctrl_n_creates_a_blank_document_without_losing_the_current_one() {
     app.wb.dirty = false;
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::N, false)]);
-    assert_eq!(app.tabs.len(), 2, "新文档应在新标签里开");
-    assert_eq!(app.active_tab, 1);
+    assert_eq!(app.workspace.tabs.len(), 2, "新文档应在新标签里开");
+    assert_eq!(app.workspace.active_tab, 1);
     assert!(app.wb.path.is_none(), "新文档没有路径");
     assert!(!app.wb.dirty, "新文档不该是脏的");
     assert_eq!(app.wb.sheet(0).len(), 0, "新文档应为空白");
     // 原文档仍停在旧标签里
-    match &app.tabs[0] {
-        TabSlot::Parked(doc) => assert_eq!(doc.wb.path.as_ref(), Some(&path)),
+    match &app.workspace.tabs[0] {
+        TabSlot::Parked(doc) => assert_eq!(doc.core.wb.path.as_ref(), Some(&path)),
         TabSlot::Active => panic!("旧文档应被 park"),
     }
     drop(env);
@@ -4876,11 +4876,11 @@ fn ctrl_p_opens_print_preview() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     ui_frame(&mut app, &ctx, vec![]);
-    assert!(!app.print_preview);
-    app.preview_page = 3;
+    assert!(!app.dialogs.page_setup.print_preview);
+    app.dialogs.page_setup.preview_page = 3;
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::P, false)]);
-    assert!(app.print_preview, "Ctrl+P 应打开打印预览");
-    assert_eq!(app.preview_page, 0, "预览从第一页开始");
+    assert!(app.dialogs.page_setup.print_preview, "Ctrl+P 应打开打印预览");
+    assert_eq!(app.dialogs.page_setup.preview_page, 0, "预览从第一页开始");
 }
 
 // ---------------------------------------------------------------- C13.3 保存失败回执
@@ -4937,11 +4937,11 @@ fn ctrl_n_while_editing_commits_the_draft_before_adding_a_document() {
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![egui::Event::Text("123".into())]);
     assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("123"));
-    let tabs = app.tabs.len();
+    let tabs = app.workspace.tabs.len();
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::N, false)]);
     assert!(app.editing.is_none(), "命令执行前必须先结束编辑");
     let parked = app
-        .tabs
+        .workspace.tabs
         .iter()
         .find_map(|t| match t {
             TabSlot::Parked(d) => Some(d),
@@ -4949,11 +4949,11 @@ fn ctrl_n_while_editing_commits_the_draft_before_adding_a_document() {
         })
         .expect("原来的文档应保留在标签里");
     assert_eq!(
-        parked.wb.sheet(0).value(0, 0),
+        parked.core.wb.sheet(0).value(0, 0),
         Value::Number(123.0),
         "没提交的 123 必须写回原文档，不能随快捷键丢掉"
     );
-    assert_eq!(app.tabs.len(), tabs + 1, "Ctrl+N 仍然要新开一个文档");
+    assert_eq!(app.workspace.tabs.len(), tabs + 1, "Ctrl+N 仍然要新开一个文档");
 }
 
 /// Ctrl+P 同理：先提交再进打印预览，预览里的内容必须是刚输入的值。
@@ -4964,7 +4964,7 @@ fn ctrl_p_commits_the_draft_before_opening_print_preview() {
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![egui::Event::Text("42".into())]);
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::P, false)]);
-    assert!(app.print_preview, "Ctrl+P 必须进打印预览");
+    assert!(app.dialogs.page_setup.print_preview, "Ctrl+P 必须进打印预览");
     assert!(app.editing.is_none());
     assert_eq!(
         app.wb.sheet(0).value(0, 0),
@@ -4978,21 +4978,21 @@ fn ctrl_p_commits_the_draft_before_opening_print_preview() {
 fn app_shortcuts_are_ignored_while_a_modal_dialog_is_open() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.hf_dlg = true; // 页眉和页脚
+    app.dialogs.page_setup.hf_dlg = true; // 页眉和页脚
     ui_frame(&mut app, &ctx, vec![]); // 让对话框真正画出来
-    let tabs = app.tabs.len();
+    let tabs = app.workspace.tabs.len();
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::N, false)]);
     assert_eq!(
-        app.tabs.len(),
+        app.workspace.tabs.len(),
         tabs,
         "模态对话框打开时 Ctrl+N 不得在背后新建文档"
     );
-    assert!(!app.print_preview, "也不得在背后打开打印预览");
+    assert!(!app.dialogs.page_setup.print_preview, "也不得在背后打开打印预览");
     // 对话框关掉后快捷键恢复
-    app.hf_dlg = false;
+    app.dialogs.page_setup.hf_dlg = false;
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::N, false)]);
-    assert_eq!(app.tabs.len(), tabs + 1, "对话框关掉后 Ctrl+N 必须恢复");
+    assert_eq!(app.workspace.tabs.len(), tabs + 1, "对话框关掉后 Ctrl+N 必须恢复");
 }
 
 /// 开始页没有文档：Ctrl+S/Ctrl+P 不得给不存在的文档弹另存为或写文件，
@@ -5004,7 +5004,7 @@ fn start_page_only_allows_new_and_open_shortcuts() {
     let target = env.path("should-not-exist.xlsx");
     env.sc("SC_SAVE_AS", target.to_str().unwrap());
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = true;
+    app.workspace.show_start = true;
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::S, false)]);
     assert!(
@@ -5013,9 +5013,9 @@ fn start_page_only_allows_new_and_open_shortcuts() {
     );
     assert!(!target.exists(), "开始页 Ctrl+S 不得写出文件");
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::P, false)]);
-    assert!(!app.print_preview, "开始页没有文档，Ctrl+P 不得进预览");
+    assert!(!app.dialogs.page_setup.print_preview, "开始页没有文档，Ctrl+P 不得进预览");
     ui_frame(&mut app, &ctx, vec![ctrl_key(egui::Key::N, false)]);
-    assert!(!app.show_start, "开始页 Ctrl+N 必须新建文档");
+    assert!(!app.workspace.show_start, "开始页 Ctrl+N 必须新建文档");
     drop(env);
 }
 
@@ -5296,7 +5296,7 @@ fn incomplete_load_blocks_overwrite_but_allows_rescue_save_as() {
     assert!(diag.has_fatal(), "坏表必须被标成致命：{:?}", diag.problems);
     app.wb = loaded;
     app.wb.path = Some(path.clone());
-    app.load_diag = Some(diag);
+    app.doc.load.load_diag = Some(diag);
     app.wb.dirty = true;
     let before = file_sha256(&path);
 
@@ -5314,7 +5314,7 @@ fn incomplete_load_blocks_overwrite_but_allows_rescue_save_as() {
     wait_save(&mut app);
     assert!(rescue.is_file(), "抢救副本必须写出来");
     assert!(sheetcore::xlsx::load(&rescue).is_ok());
-    assert!(app.load_diag.is_none(), "另存成功后不应继续挡住新文件的保存");
+    assert!(app.doc.load.load_diag.is_none(), "另存成功后不应继续挡住新文件的保存");
     drop(env);
 }
 
@@ -5353,8 +5353,8 @@ fn opening_a_damaged_document_reports_it_immediately_and_diag_follows_the_tab() 
     drop(tx);
     app.poll_open();
     assert!(app.status.contains("读取问题"), "打开当时就要报：{}", app.status);
-    assert!(app.show_load_diag, "加载问题窗口应自动弹出");
-    assert!(app.load_diag.as_ref().is_some_and(|d| d.has_fatal()));
+    assert!(app.doc.load.show_load_diag, "加载问题窗口应自动弹出");
+    assert!(app.doc.load.load_diag.as_ref().is_some_and(|d| d.has_fatal()));
 
     // 切到 B：诊断必须换成 B 的（干净），保存不再被挡
     let parked_a = app.park_current();
@@ -5364,18 +5364,18 @@ fn opening_a_damaged_document_reports_it_immediately_and_diag_follows_the_tab() 
     drop(tx2);
     app.poll_open();
     assert!(
-        !app.load_diag.as_ref().is_some_and(|d| d.has_fatal()),
+        !app.doc.load.load_diag.as_ref().is_some_and(|d| d.has_fatal()),
         "B 是完好的，不应继承 A 的致命诊断：{:?}",
-        app.load_diag
+        app.doc.load.load_diag
     );
     assert!(!app.status.contains("读取问题"), "B 不该显示 A 的问题：{}", app.status);
 
     // 切回 A：致命诊断跟着文档回来
     let parked_b = app.park_current();
     app.activate_parked(parked_a);
-    assert!(app.load_diag.as_ref().is_some_and(|d| d.has_fatal()), "切回 A 必须恢复 A 的诊断");
+    assert!(app.doc.load.load_diag.as_ref().is_some_and(|d| d.has_fatal()), "切回 A 必须恢复 A 的诊断");
     app.activate_parked(parked_b);
-    assert!(app.load_diag.is_none(), "再切回 B 仍然干净");
+    assert!(app.doc.load.load_diag.is_none(), "再切回 B 仍然干净");
     drop(env);
 }
 
@@ -5395,7 +5395,7 @@ fn save_as_back_to_the_original_path_is_refused_for_damaged_documents() {
     let (loaded, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
     app.wb = loaded;
     app.wb.path = Some(path.clone());
-    app.load_diag = Some(diag);
+    app.doc.load.load_diag = Some(diag);
     let before = file_sha256(&path);
 
     // 另存为把目标选回原路径：同样要拒绝
@@ -5430,7 +5430,7 @@ fn rescue_save_started_before_switching_tabs_clears_diag_when_it_finishes() {
     assert!(diag.has_fatal());
     app.wb = loaded;
     app.wb.path = Some(path.clone());
-    app.load_diag = Some(diag);
+    app.doc.load.load_diag = Some(diag);
     app.wb.dirty = true;
 
     let rescue = env.path("parked_rescue.xlsx");
@@ -5440,9 +5440,9 @@ fn rescue_save_started_before_switching_tabs_clears_diag_when_it_finishes() {
 
     // 保存还没完成就切标签：A 连同 diag/pending save 一起挂起
     let parked = app.park_current();
-    app.tabs[0] = crate::TabSlot::Parked(parked);
-    app.tabs.push(crate::TabSlot::Active);
-    app.active_tab = 1;
+    app.workspace.tabs[0] = crate::TabSlot::Parked(parked);
+    app.workspace.tabs.push(crate::TabSlot::Active);
+    app.workspace.active_tab = 1;
     let mut good = Workbook::new_blank();
     good.sheets[0].name = "汇总".into();
     good.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: None });
@@ -5451,7 +5451,7 @@ fn rescue_save_started_before_switching_tabs_clears_diag_when_it_finishes() {
     // 等挂起的保存完成（poll_save 会轮询所有 Parked 文档）
     for _ in 0..200 {
         app.poll_save();
-        let still = matches!(&app.tabs[0], crate::TabSlot::Parked(d) if d.tasks.saving.is_some());
+        let still = matches!(&app.workspace.tabs[0], crate::TabSlot::Parked(d) if d.core.tasks.saving.is_some());
         if !still {
             break;
         }
@@ -5460,13 +5460,13 @@ fn rescue_save_started_before_switching_tabs_clears_diag_when_it_finishes() {
     assert!(rescue.is_file(), "抢救副本必须写出来：{}", rescue.display());
 
     // 切回 A：诊断应已清掉，保存不再被拦
-    let slot = std::mem::replace(&mut app.tabs[0], crate::TabSlot::Active);
+    let slot = std::mem::replace(&mut app.workspace.tabs[0], crate::TabSlot::Active);
     if let crate::TabSlot::Parked(doc) = slot {
         app.activate_parked(doc);
     } else {
         panic!("A 应当是挂起状态");
     }
-    assert!(app.load_diag.is_none(), "保存成功后旧诊断必须清掉：{:?}", app.load_diag);
+    assert!(app.doc.load.load_diag.is_none(), "保存成功后旧诊断必须清掉：{:?}", app.doc.load.load_diag);
     assert!(app.wb.path.is_some());
     app.wb.dirty = true;
     app.save(false);
@@ -5485,7 +5485,7 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
     let env = crate::test_env::TestEnv::new("c14_compat_banner");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = false;
+    app.workspace.show_start = false;
 
     // 1. 真正损坏的 xlsx：必须自动弹出诊断弹窗，并挂上红色「打开不完整，已禁止覆盖保存」横幅
     let bad = env.path("bad.xlsx");
@@ -5502,8 +5502,8 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
     tx.send(crate::OpenMsg::Loaded(Box::new(wb_bad), false, Box::new(diag_bad), String::new())).unwrap();
     drop(tx);
     app.poll_open();
-    assert!(app.show_load_diag, "真正损坏/缺数据的文档必须继续自动弹出工作簿加载诊断窗口");
-    let bad_banner = app.notice.as_ref().expect("损坏文档必须挂顶部错误横幅");
+    assert!(app.doc.load.show_load_diag, "真正损坏/缺数据的文档必须继续自动弹出工作簿加载诊断窗口");
+    let bad_banner = app.doc.load.notice.as_ref().expect("损坏文档必须挂顶部错误横幅");
     assert_eq!(bad_banner.level, NoticeLevel::Error);
     assert_eq!(bad_banner.tag, Some("load_incomplete"));
     assert_eq!(bad_banner.title.as_str(), "打开不完整，已禁止覆盖保存");
@@ -5528,11 +5528,11 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
     tx2.send(crate::OpenMsg::Loaded(Box::new(wb_xls.clone()), true, Box::new(diag_xls.clone()), String::new())).unwrap();
     app.poll_open();
     assert!(
-        !app.show_load_diag,
+        !app.doc.load.show_load_diag,
         "BIFF8 原包受限兼容打开不应自动弹出阻塞式工作簿加载诊断窗口"
     );
-    assert_eq!(app.load_diag.as_ref(), Some(&diag_xls), "必须保留加载诊断供随时查看详情");
-    let compat_banner = app.notice.as_ref().expect("BIFF8 受限兼容打开必须展示顶部非阻塞提示横幅");
+    assert_eq!(app.doc.load.load_diag.as_ref(), Some(&diag_xls), "必须保留加载诊断供随时查看详情");
+    let compat_banner = app.doc.load.notice.as_ref().expect("BIFF8 受限兼容打开必须展示顶部非阻塞提示横幅");
     assert_eq!(compat_banner.level, NoticeLevel::Warn);
     assert_eq!(compat_banner.tag, Some("load_incomplete"));
     assert_eq!(compat_banner.title.as_str(), "原格式受限兼容打开（复杂编辑需另存为）");
@@ -5560,7 +5560,7 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
     .unwrap();
     drop(tx2);
     app.poll_open();
-    assert!(!app.show_load_diag, "重算完成后仍不应自动弹出模态窗");
+    assert!(!app.doc.load.show_load_diag, "重算完成后仍不应自动弹出模态窗");
     assert!(
         !app.status.contains("会丢数据"),
         "BIFF8 原包受限兼容重算完成后状态栏不应误报会丢数据：{}",
@@ -5613,7 +5613,7 @@ fn load_banner_distinguishes_compat_inplace_biff_from_damaged_document() {
         },
         |ctx| app.draw_notice_banner(ctx),
     );
-    assert!(app.show_load_diag, "点击顶部横幅「查看详情」必须打开加载诊断弹窗");
+    assert!(app.doc.load.show_load_diag, "点击顶部横幅「查看详情」必须打开加载诊断弹窗");
     let _ = ui_kit::take_dialog_shown(&ctx);
     let _ = ctx.run(
         egui::RawInput {
@@ -5631,8 +5631,8 @@ fn biff8_compat_open_policy_covers_background_tab_guards_and_missing_formulas() 
     let env = crate::test_env::TestEnv::new("biff8_compat_policy");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.has_open_workbook = true;
-    app.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
 
     let xls = env.path("compat_bg.xls");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5661,13 +5661,13 @@ fn biff8_compat_open_policy_covers_background_tab_guards_and_missing_formulas() 
         .unwrap();
     drop(tx_bg);
     app.poll_open();
-    assert!(!app.show_load_diag, "后台标签加载不应影响当前干净标签");
-    assert!(app.notice.is_none(), "后台标签横幅不应串到当前标签");
+    assert!(!app.doc.load.show_load_diag, "后台标签加载不应影响当前干净标签");
+    assert!(app.doc.load.notice.is_none(), "后台标签横幅不应串到当前标签");
 
     app.switch_tab(1);
-    assert!(!app.show_load_diag, "切到后台打开的 BIFF8 受限兼容标签也不应自动弹模态窗");
-    assert_eq!(app.load_diag.as_ref(), Some(&diag_xls));
-    let bg_banner = app.notice.as_ref().expect("后台打开的 BIFF8 标签切回后必须显示非阻塞提示横幅");
+    assert!(!app.doc.load.show_load_diag, "切到后台打开的 BIFF8 受限兼容标签也不应自动弹模态窗");
+    assert_eq!(app.doc.load.load_diag.as_ref(), Some(&diag_xls));
+    let bg_banner = app.doc.load.notice.as_ref().expect("后台打开的 BIFF8 标签切回后必须显示非阻塞提示横幅");
     assert_eq!(bg_banner.level, NoticeLevel::Warn);
     assert_eq!(bg_banner.tag, Some("load_incomplete"));
     assert_eq!(bg_banner.title.as_str(), "原格式受限兼容打开（复杂编辑需另存为）");
@@ -5684,16 +5684,16 @@ fn biff8_compat_open_policy_covers_background_tab_guards_and_missing_formulas() 
     app.save(true);
     wait_save(&mut app);
     assert!(exported.is_file());
-    assert!(app.load_diag.is_none(), "另存为 XLSX 后应清除旧诊断");
+    assert!(app.doc.load.load_diag.is_none(), "另存为 XLSX 后应清除旧诊断");
     assert!(
-        !app.notice.as_ref().is_some_and(|n| n.tag == Some("load_incomplete")),
+        !app.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("load_incomplete")),
         "另存为 XLSX 后应清除受限兼容提示横幅：{:?}",
-        app.notice
+        app.doc.load.notice
     );
 
     // 切回标签 0：干净标签无横幅残留
     app.switch_tab(0);
-    assert!(app.notice.is_none());
+    assert!(app.doc.load.notice.is_none());
 
     // 2. 存在真实数据/公式缺失（例如致命「全部公式」）时：can_save_compat_diagnostics 为 false，必须自动弹模态窗 + 红条
     let mut diag_missing_formula = diag_xls.clone();
@@ -5721,8 +5721,8 @@ fn biff8_compat_open_policy_covers_background_tab_guards_and_missing_formulas() 
         .unwrap();
     drop(tx_bad);
     app.poll_open();
-    assert!(app.show_load_diag, "致命公式缺失打开时必须自动弹出工作簿加载诊断窗口");
-    let err_banner = app.notice.as_ref().expect("致命公式缺失必须挂红色错误横幅");
+    assert!(app.doc.load.show_load_diag, "致命公式缺失打开时必须自动弹出工作簿加载诊断窗口");
+    let err_banner = app.doc.load.notice.as_ref().expect("致命公式缺失必须挂红色错误横幅");
     assert_eq!(err_banner.level, NoticeLevel::Error);
     assert_eq!(err_banner.title.as_str(), "打开不完整，已禁止覆盖保存");
 
@@ -5799,17 +5799,17 @@ fn csv_import_dialog_renders_with_real_preview_before_any_write() {
     let csv = env.path("dlg.csv");
     std::fs::write(&csv, "编号,名称\n00123,甲\n".as_bytes()).unwrap();
     app.open_csv_dialog(&csv);
-    app.csv_dlg.as_mut().unwrap().wait_preview();
-    let dlg = app.csv_dlg.as_ref().unwrap();
+    app.dialogs.data.csv_dlg.as_mut().unwrap().wait_preview();
+    let dlg = app.dialogs.data.csv_dlg.as_ref().unwrap();
     assert_eq!(dlg.preview().len(), 2, "对话框打开即解析出预览");
     assert_eq!(dlg.preview()[1][0], "00123");
     // 渲染一帧：窗口能画出来，且不因预览/勾选框 panic
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         app.csv_dlg_ui(ctx);
     });
-    assert!(app.csv_dlg.is_some(), "未确认前对话框保持打开");
+    assert!(app.dialogs.data.csv_dlg.is_some(), "未确认前对话框保持打开");
     // 取消不写任何格
-    app.csv_dlg = None;
+    app.dialogs.data.csv_dlg = None;
     assert!(app.wb.sheet(app.sheet_idx).get(0, 0).is_none());
     drop(env);
 }
@@ -5822,11 +5822,11 @@ fn csv_import_choices_persist_and_refresh_reuses_them() {
     std::fs::write(&csv, "账号,金额\n001234567890123456,5\n").unwrap();
     // 模拟对话框选择：UTF-8 + 首行表头 + 第 1 列按文本
     app.open_csv_dialog(&csv);
-    app.csv_dlg.as_mut().unwrap().wait_preview();
-    let dlg = app.csv_dlg.as_ref().expect("应打开导入对话框");
+    app.dialogs.data.csv_dlg.as_mut().unwrap().wait_preview();
+    let dlg = app.dialogs.data.csv_dlg.as_ref().expect("应打开导入对话框");
     assert!(!dlg.preview().is_empty(), "对话框要有真实预览");
     let delim = dlg.delim;
-    app.csv_dlg = None;
+    app.dialogs.data.csv_dlg = None;
     app.import_csv_choice(&csv, delim, true, Some(sheetcore::csv::Encoding::Utf8), '"', &[0]);
     app.finish_csv_probe();
 
@@ -5991,7 +5991,7 @@ fn spill_clip_follows_excel_neighbour_rules_and_scales_with_zoom() {
     let rect = Rect::from_min_size(pos2(100.0, 50.0), vec2(80.0, 20.0));
 
     // B1 有内容（seeded 的 v01）：左对齐只能停在本格右边界
-    app.paint_scale = 1.0;
+    app.interaction.paint_scale = 1.0;
     let clip = app.spill_clip(0, 0, rect, Align2::LEFT_CENTER);
     assert_eq!(clip.min.x, 100.0, "左对齐起点必须在本格左边界");
     assert_eq!(clip.max.x, 180.0, "右邻非空时不能溢出");
@@ -6022,9 +6022,9 @@ fn spill_clip_follows_excel_neighbour_rules_and_scales_with_zoom() {
     app.wb.sheet_mut(0).hidden_cols.remove(&2);
 
     // 缩放 2 倍：延伸宽度等比翻倍，边界仍对齐列边界
-    app.paint_scale = 1.0;
+    app.interaction.paint_scale = 1.0;
     let one = app.spill_clip(0, 0, rect, Align2::LEFT_CENTER);
-    app.paint_scale = 2.0;
+    app.interaction.paint_scale = 2.0;
     let clip2 = app.spill_clip(0, 0, Rect::from_min_size(pos2(200.0, 100.0), vec2(160.0, 40.0)), Align2::LEFT_CENTER);
     let ext1 = one.max.x - 180.0;
     let ext2 = clip2.max.x - 360.0;
@@ -6180,7 +6180,7 @@ fn one_locked_cell_blocks_multi_select_clear_format_and_sort() {
     let ctx = egui::Context::default();
     let mut app = seeded_app(&env, "lock2");
     app.net = Some(crate::net::host(92, "我".into(), "ui03b".into(), 0, "t".into()).unwrap());
-    app.locks.request(0, 1, 1, 93, "丙", 0);
+    app.doc.collab.locks.request(0, 1, 1, 93, "丙", 0);
     app.sel = (0, 0);
     app.sel_end = (2, 2);
     let before = snapshot(&app);
@@ -6237,7 +6237,7 @@ fn every_write_entry_is_blocked_by_one_remote_lock() {
         let mut app = seeded_app(&env, "lockmx");
         app.net = Some(crate::net::host_for_test(95, "我", "ui03mx", "t").0);
         // 锁在 B2（(1,1)），选区 A1:B2 覆盖它
-        app.locks.request(0, 1, 1, 96, "丁", 0);
+        app.doc.collab.locks.request(0, 1, 1, 96, "丁", 0);
         app.sel = (0, 0);
         app.sel_end = (1, 1);
         let before = snapshot(&app);
@@ -6250,7 +6250,7 @@ fn every_write_entry_is_blocked_by_one_remote_lock() {
             cells: vec![vec![cell("粘贴"), cell("粘贴")], vec![cell("粘贴"), cell("粘贴")]],
             cut: false,
         };
-        app.clip = Some(clip);
+        app.clipboard.clip = Some(clip);
 
         run(&mut app);
 
@@ -6270,8 +6270,8 @@ fn paste_cut_replace_and_dv_pick_respect_a_remote_lock() {
     let mut app = seeded_app(&env, "lockmx2");
     app.net = Some(crate::net::host(97, "我".into(), "ui03mx2".into(), 0, "t".into()).unwrap());
     // B1 与 B2 都被远程锁住：粘贴/剪切看整块，替换看被替换的那一格
-    app.locks.request(0, 0, 1, 98, "戊", 0);
-    app.locks.request(0, 1, 1, 98, "戊", 0);
+    app.doc.collab.locks.request(0, 0, 1, 98, "戊", 0);
+    app.doc.collab.locks.request(0, 1, 1, 98, "戊", 0);
     app.sel = (0, 0);
     app.sel_end = (1, 1);
     let before = snapshot(&app);
@@ -6279,7 +6279,7 @@ fn paste_cut_replace_and_dv_pick_respect_a_remote_lock() {
 
     // 普通粘贴：2×2 内部剪贴板 → 目标覆盖 B2
     let cell = |t: &str| (Cell { value: Value::Text(t.into()), formula: None }, 0u16);
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 1, 1),
         cells: vec![vec![cell("P"), cell("P")], vec![cell("P"), cell("P")]],
@@ -6290,7 +6290,7 @@ fn paste_cut_replace_and_dv_pick_respect_a_remote_lock() {
     assert!(app.status.contains("戊"), "粘贴应指出锁持有人：{}", app.status);
 
     // 剪切粘贴：源块里就有被锁格
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 1, 1),
         cells: vec![vec![cell("C"), cell("C")], vec![cell("C"), cell("C")]],
@@ -6324,7 +6324,7 @@ fn one_locked_cell_blocks_the_whole_clear() {
     let ctx = egui::Context::default();
     let mut app = seeded_app(&env, "lock");
     app.net = Some(crate::net::host(91, "我".into(), "ui03".into(), 0, "t".into()).unwrap());
-    app.locks.request(0, 1, 1, 92, "乙", 0);
+    app.doc.collab.locks.request(0, 1, 1, 92, "乙", 0);
     app.sel = (0, 0);
     app.sel_end = (1, 1);
     let before = snapshot(&app);
@@ -6428,7 +6428,7 @@ fn clear_multi_select_does_not_touch_the_gap() {
     app.wb.sheet_mut(0).set(2, 0, num(3.0));
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.extra_sel = vec![(2, 0, 2, 0)];
+    app.doc.view.extra_sel = vec![(2, 0, 2, 0)];
     app.clear_values();
     assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::model::Value::Empty);
     assert_eq!(app.wb.sheet(0).value(1, 0), sheetcore::model::Value::Number(2.0), "A2 不能被误清");
@@ -6562,7 +6562,7 @@ fn fill_shortcuts_are_blocked_by_protection_tail_locks_and_pending_deps() {
     let mut right = app();
     right.wb.sheet_mut(0).set(0, 0, number(3.0));
     let now_r = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    right.locks.request(0, 0, 2, 93, "庚", now_r);
+    right.doc.collab.locks.request(0, 0, 2, 93, "庚", now_r);
     right.sel = (0, 0);
     right.sel_end = (0, 2);
     right.wb.dirty = false;
@@ -6577,7 +6577,7 @@ fn fill_shortcuts_are_blocked_by_protection_tail_locks_and_pending_deps() {
     locked.wb.sheet_mut(0).set(0, 0, number(1.0));
     locked.wb.sheet_mut(0).set(1, 0, number(2.0));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    locked.locks.request(0, 1, 0, 98, "乙", now);
+    locked.doc.collab.locks.request(0, 1, 0, 98, "乙", now);
     locked.sel = (0, 0);
     locked.sel_end = (1, 0);
     locked.wb.dirty = false;
@@ -6590,7 +6590,7 @@ fn fill_shortcuts_are_blocked_by_protection_tail_locks_and_pending_deps() {
     let mut pending = app();
     pending.wb.sheet_mut(0).set(0, 0, number(1.0));
     pending.wb.sheet_mut(0).set(1, 0, number(2.0));
-    pending.deps_pending = true;
+    pending.doc.calc.deps_pending = true;
     pending.sel = (0, 0);
     pending.sel_end = (1, 0);
     pending.wb.dirty = false;
@@ -6606,7 +6606,7 @@ fn horizontal_fill_gate_covers_the_real_target_column() {
     let mut app = app();
     app.wb.sheet_mut(0).set(0, 0, number(7.0));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    app.locks.request(0, 0, 2, 97, "丙", now); // C1 末端目标被他人锁
+    app.doc.collab.locks.request(0, 0, 2, 97, "丙", now); // C1 末端目标被他人锁
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.wb.dirty = false;
@@ -6626,7 +6626,7 @@ fn drag_moves_copy_and_shift_check_source_target_and_moved_ranges() {
     moved.wb.sheet_mut(0).set(0, 0, number(7.0));
     moved.wb.sheet_mut(0).set(1, 0, number(8.0));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    moved.locks.request(0, 0, 0, 96, "乙", now);
+    moved.doc.collab.locks.request(0, 0, 0, 96, "乙", now);
     moved.sel = (0, 0);
     moved.sel_end = (1, 0);
     moved.wb.dirty = false;
@@ -6640,7 +6640,7 @@ fn drag_moves_copy_and_shift_check_source_target_and_moved_ranges() {
     let mut copy = app();
     copy.wb.sheet_mut(0).set(0, 0, number(7.0));
     let now2 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    copy.locks.request(0, 0, 2, 95, "丙", now2);
+    copy.doc.collab.locks.request(0, 0, 2, 95, "丙", now2);
     copy.sel = (0, 0);
     copy.sel_end = (0, 0);
     copy.wb.dirty = false;
@@ -6654,7 +6654,7 @@ fn drag_moves_copy_and_shift_check_source_target_and_moved_ranges() {
     shift.wb.sheet_mut(0).set(0, 0, number(7.0));
     shift.wb.sheet_mut(0).set(0, 1, number(8.0));
     let now3 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    shift.locks.request(0, 0, 2, 94, "丁", now3); // C1：插列后会被右移的格
+    shift.doc.collab.locks.request(0, 0, 2, 94, "丁", now3); // C1：插列后会被右移的格
     shift.sel = (0, 0);
     shift.sel_end = (0, 0);
     shift.wb.dirty = false;
@@ -6678,8 +6678,8 @@ fn clear_all_broadcasts_style_and_content_to_a_second_client_and_undo_restores_b
 
     let mut a = app();
     let mut b = app();
-    a.peer = Some(sheetcore::sync::Peer::new(1));
-    b.peer = Some(sheetcore::sync::Peer::new(2));
+    a.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+    b.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
     a.net = Some(host);
     b.net = Some(peer);
     for _ in 0..40 {
@@ -6928,21 +6928,21 @@ fn background_replace_scan_is_cancellable_and_commits_once() {
         ..Default::default()
     };
     app.start_scan(1);
-    assert!(app.find_scan.is_some(), "9000 格应进入后台扫描");
+    assert!(app.find_jobs.find_scan.is_some(), "9000 格应进入后台扫描");
 
     app.cancel_find_scan();
-    assert!(app.find_scan.is_none());
+    assert!(app.find_jobs.find_scan.is_none());
     assert_eq!(app.status, "已取消扫描");
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("old".into()));
     assert_eq!(app.undo.depth(), (0, 0), "取消不能产生撤销步");
 
     app.start_scan(1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.find_scan.is_some() && std::time::Instant::now() < deadline {
+    while app.find_jobs.find_scan.is_some() && std::time::Instant::now() < deadline {
         app.poll_find_scan();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(app.find_scan.is_none(), "后台扫描应及时完成");
+    assert!(app.find_jobs.find_scan.is_none(), "后台扫描应及时完成");
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("new".into()));
     assert_eq!(app.wb.sheet(0).value(8999, 0), Value::Text("new".into()));
     assert_eq!(app.undo.depth(), (1, 0), "扫描完成后一次提交、一步撤销");
@@ -7238,17 +7238,17 @@ fn stale_scan_is_dropped_after_document_switch() {
         ..Default::default()
     };
     app.start_scan(1);
-    let stale = app.find_scan.take().expect("应进入后台扫描");
+    let stale = app.find_jobs.find_scan.take().expect("应进入后台扫描");
     // 模拟切到另一份文档：内容与世代都换了，但扫描被错误地保留
     let mut b = sheetcore::model::Workbook::new_blank();
     b.sheets[0].set(0, 0, text("old"));
     b.sheets[0].set(1, 1, text("old"));
     app.wb = b;
-    app.wb_epoch += 1;
+    app.workspace.wb_epoch += 1;
     app.wb.dirty = false;
-    app.find_scan = Some(stale);
+    app.find_jobs.find_scan = Some(stale);
     app.poll_find_scan();
-    assert!(app.find_scan.is_none(), "跨文档的扫描必须立即丢弃");
+    assert!(app.find_jobs.find_scan.is_none(), "跨文档的扫描必须立即丢弃");
     assert_eq!(app.status, "文档已切换，已取消扫描");
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("old".into()));
     assert!(!app.wb.dirty, "取消的扫描不能把新文档标脏");
@@ -7258,7 +7258,7 @@ fn stale_scan_is_dropped_after_document_switch() {
     app.undo = sheetcore::undo::UndoStack::new();
     app.start_scan(1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.find_scan.is_some() && std::time::Instant::now() < deadline {
+    while app.find_jobs.find_scan.is_some() && std::time::Instant::now() < deadline {
         app.poll_find_scan();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -7280,9 +7280,9 @@ fn parking_a_document_cancels_its_find_scan() {
         ..Default::default()
     };
     app.start_scan(1);
-    assert!(app.find_scan.is_some());
+    assert!(app.find_jobs.find_scan.is_some());
     let _doc = app.park_current();
-    assert!(app.find_scan.is_none(), "park 要取消扫描");
+    assert!(app.find_jobs.find_scan.is_none(), "park 要取消扫描");
     assert!(app.find.find_all.is_empty());
 }
 
@@ -7294,16 +7294,16 @@ fn paste_special_formula_translates_negative_and_positive_offsets() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     let f = |s: &str| Cell { value: Value::Number(3.0), formula: Some(s.into()) };
     app.wb.sheet_mut(0).set(2, 2, f("=A1+$B$1")); // C3
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (2, 2, 2, 2),
         cells: vec![vec![(app.wb.sheet(0).get(2, 2).unwrap().into_owned(), 0)]],
         cut: false,
     });
     // C3 → B2：相对 A1 平移 (-1,-1) → #REF!；$B$1 不变
-    app.ps_kind = 2;
-    app.ps_transpose = false;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (1, 1);
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -7334,7 +7334,7 @@ fn paste_special_transpose_keeps_original_source_coordinates() {
     let f = |s: &str| Cell { value: Value::Number(1.0), formula: Some(s.into()) };
     app.wb.sheet_mut(0).set(0, 0, f("=A2")); // A1
     app.wb.sheet_mut(0).set(1, 0, f("=A3")); // A2
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 1, 0),
         cells: vec![
@@ -7343,9 +7343,9 @@ fn paste_special_transpose_keeps_original_source_coordinates() {
         ],
         cut: false,
     });
-    app.ps_kind = 2;
-    app.ps_transpose = true;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.dialogs.cell_sheet.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (4, 2); // C5
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -7372,15 +7372,15 @@ fn paste_special_all_keeps_format_and_divide_by_zero_is_an_error() {
     let sid = app.wb.styles.intern(st);
     app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(7.0), formula: Some("=3+4".into()) });
     app.wb.sheet_mut(0).set_style(0, 0, sid);
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 0, 0),
         cells: vec![vec![(app.wb.sheet(0).get(0, 0).unwrap().into_owned(), sid)]],
         cut: false,
     });
     // 全部：公式 + 样式都过去
-    app.ps_kind = 0;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (5, 5);
     app.paste_special_apply(&ctx);
     let got = app.wb.sheet(0).get(5, 5).unwrap();
@@ -7390,14 +7390,14 @@ fn paste_special_all_keeps_format_and_divide_by_zero_is_an_error() {
     // 除以 0：显示 #DIV/0!，不能静默保留原值
     app.wb.sheet_mut(0).set(10, 0, Cell { value: Value::Number(5.0), formula: None });
     app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(0.0), formula: None });
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (0, 0, 0, 0),
         cells: vec![vec![(app.wb.sheet(0).get(0, 0).unwrap().into_owned(), 0)]],
         cut: false,
     });
-    app.ps_kind = 1;
-    app.ps_op = 4;
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.dialogs.cell_sheet.ps_op = 4;
     app.sel = (10, 0);
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -7437,10 +7437,10 @@ fn merge_warns_cancel_keeps_data_and_confirm_is_undoable() {
     assert_eq!(app.wb.sheet(0).get(0, 2).unwrap().value, Value::Number(9.0));
     assert!(app.status.contains("再点一次"), "status 应说明要二次确认: {}", app.status);
     // 取消 = 不再点；数据完整
-    assert!(app.merge_pending.is_some());
+    assert!(app.editor.merge_pending.is_some());
     // 再次点击同一区域才执行
     app.toggle_merge(true);
-    assert!(app.merge_pending.is_none());
+    assert!(app.editor.merge_pending.is_none());
     assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 2)]);
     assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().value, Value::Text("甲".into()));
     assert!(app.wb.sheet(0).get(0, 1).is_none(), "非锚点内容应删除");
@@ -7482,14 +7482,14 @@ fn format_dialog_merge_is_deferred_until_ok() {
     app.wb.sheet_mut(0).set(0, 1, text("乙"));
     app.sel = (0, 0);
     app.sel_end = (0, 1);
-    app.fmt_merge_pending = Some(true);
+    app.dialogs.format.fmt_merge_pending = Some(true);
     // 模拟“取消”：挂起被清掉，模型完全没动
-    app.fmt_merge_pending = None;
+    app.dialogs.format.fmt_merge_pending = None;
     assert!(app.wb.sheet(0).merges.is_empty());
     assert_eq!(app.wb.sheet(0).get(0, 1).unwrap().value, Value::Text("乙".into()));
     // 模拟“确定”：执行挂起动作（无内容损失才会直接合并；这里先清掉乙避免确认分支）
     app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Empty, formula: None });
-    app.fmt_merge_pending = Some(true);
+    app.dialogs.format.fmt_merge_pending = Some(true);
     app.commit_fmt_merge();
     assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
     assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().value, Value::Text("甲".into()));
@@ -7511,9 +7511,9 @@ fn format_painter_maps_range_continuous_and_escape() {
     // 源区域 A1:B1 已是 bold / fill，arm 连续模式
     app.sel = (0, 0);
     app.sel_end = (0, 1);
-    app.painter_double = true;
+    app.clipboard.painter_double = true;
     app.ribbon_action("FormatPainter", &ctx);
-    let p = app.format_painter.clone().expect("应进入格式刷");
+    let p = app.clipboard.format_painter.clone().expect("应进入格式刷");
     assert!(p.continuous, "双击格式刷应连续");
     assert_eq!(p.styles, vec![vec![s_bold, s_fill]]);
     // 目标 A3:B5，样式按 1 行 2 列循环平铺
@@ -7528,7 +7528,7 @@ fn format_painter_maps_range_continuous_and_escape() {
             "第 {r} 行右列应填充"
         );
     }
-    assert!(app.format_painter.is_some(), "连续模式刷完不退出");
+    assert!(app.clipboard.format_painter.is_some(), "连续模式刷完不退出");
     // 再刷第二个范围仍然生效
     app.sel = (7, 0);
     app.sel_end = (7, 1);
@@ -7536,16 +7536,16 @@ fn format_painter_maps_range_continuous_and_escape() {
     assert!(app.wb.styles.get(app.wb.sheet(0).style_of(7, 0)).bold);
     // Esc 结束
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
-    assert!(app.format_painter.is_none(), "Esc 必须结束格式刷");
+    assert!(app.clipboard.format_painter.is_none(), "Esc 必须结束格式刷");
     // 单击模式：刷一次自动退出
     app.sel = (0, 0);
     app.sel_end = (0, 1);
-    app.painter_double = false;
+    app.clipboard.painter_double = false;
     app.ribbon_action("FormatPainter", &ctx);
     app.sel = (10, 3);
     app.sel_end = (10, 4);
     app.apply_format_painter();
-    assert!(app.format_painter.is_none(), "单击格式刷只生效一次");
+    assert!(app.clipboard.format_painter.is_none(), "单击格式刷只生效一次");
     assert!(app.wb.styles.get(app.wb.sheet(0).style_of(10, 3)).bold);
 }
 
@@ -7560,15 +7560,15 @@ fn paste_special_all_translates_formula_offsets() {
     let sid = app.wb.styles.intern(st);
     app.wb.sheet_mut(0).set(2, 2, Cell { value: Value::Number(3.0), formula: Some("=A1+$B$1".into()) });
     app.wb.sheet_mut(0).set_style(2, 2, sid);
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (2, 2, 2, 2),
         cells: vec![vec![(app.wb.sheet(0).get(2, 2).unwrap().into_owned(), sid)]],
         cut: false,
     });
-    app.ps_kind = 0;
-    app.ps_transpose = false;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (1, 1); // B2：负偏移
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -7592,15 +7592,15 @@ fn paste_special_transpose_negative_offset_is_ref_error() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.wb.sheet_mut(0).set(2, 2, Cell { value: Value::Number(1.0), formula: Some("=A1".into()) }); // C3
-    app.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
+    app.clipboard.clip = Some(Clip { deferred: None, source_rows: None, source_cols: None, merges: Vec::new(),
         sheet: 0,
         rect: (2, 2, 2, 2),
         cells: vec![vec![(app.wb.sheet(0).get(2, 2).unwrap().into_owned(), 0)]],
         cut: false,
     });
-    app.ps_kind = 2;
-    app.ps_transpose = true;
-    app.ps_op = 0;
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.dialogs.cell_sheet.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_op = 0;
     app.sel = (1, 1); // B2：相对 A1 负位移
     app.paste_special_apply(&ctx);
     assert_eq!(
@@ -7624,9 +7624,9 @@ fn paste_special_prefers_newer_system_clipboard_over_stale_internal_clip() {
     app.clip_copy(false, &ctx);
     // 2) 外部应用复制 B（系统剪贴板换成外部文本）
     app.sel = (5, 0);
-    app.ps_kind = 1;
-    app.ps_op = 0;
-    app.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_transpose = false;
     app.paste_special_apply_text(&ctx, Some("外部乙\t2\n".into()));
     assert_eq!(app.wb.sheet(0).get(5, 0).unwrap().value, Value::Text("外部乙".into()));
     assert_eq!(app.wb.sheet(0).get(5, 1).unwrap().value, Value::Number(2.0));
@@ -7634,7 +7634,7 @@ fn paste_special_prefers_newer_system_clipboard_over_stale_internal_clip() {
     app.sel = (0, 0);
     app.sel_end = (0, 1);
     app.clip_copy(false, &ctx);
-    app.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_kind = 0;
     app.sel = (8, 0);
     app.paste_special_apply_text(&ctx, Some("内部甲\t内部乙\n".into()));
     assert_eq!(app.wb.sheet(0).get(8, 0).unwrap().value, Value::Text("内部甲".into()));
@@ -7651,7 +7651,7 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
     app.sel = (0, 0);
     app.sel_end = (0, 1);
     app.toggle_merge(true);
-    assert!(app.merge_pending.is_some(), "首次丢内容应进入待确认");
+    assert!(app.editor.merge_pending.is_some(), "首次丢内容应进入待确认");
 
     // 同表同矩形但待删内容变了：旧确认必须失效，且这一下不能删
     app.wb.sheet_mut(0).set(0, 1, text("乙改"));
@@ -7663,7 +7663,7 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
     // 换到另一张表，同矩形一次点击也不能复用 A 表的确认
     app.wb.sheet_mut(0).set(0, 1, text("乙"));
     app.toggle_merge(true);
-    assert!(app.merge_pending.is_some());
+    assert!(app.editor.merge_pending.is_some());
     let mut sh = sheetcore::model::Sheet::new("另一表");
     sh.set(0, 0, text("丙"));
     sh.set(0, 1, text("丁"));
@@ -7679,11 +7679,11 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
     // 合并警告仍在时启用格式刷，再按一次真实 Esc：两个挂起状态必须一起失效，
     // 不能因为格式刷分支提前 return 而留下旧合并确认。
     app.ribbon_action("FormatPainter", &ctx);
-    assert!(app.format_painter.is_some(), "格式刷应已启用");
-    assert!(app.merge_pending.is_some(), "格式刷不能悄悄清掉合并警告");
+    assert!(app.clipboard.format_painter.is_some(), "格式刷应已启用");
+    assert!(app.editor.merge_pending.is_some(), "格式刷不能悄悄清掉合并警告");
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
-    assert!(app.format_painter.is_none(), "Esc 必须结束格式刷");
-    assert!(app.merge_pending.is_none(), "Esc 必须同时失效待确认合并");
+    assert!(app.clipboard.format_painter.is_none(), "Esc 必须结束格式刷");
+    assert!(app.editor.merge_pending.is_none(), "Esc 必须同时失效待确认合并");
     assert!(app.status.contains("格式刷与未确认的合并已取消"), "{}", app.status);
     app.toggle_merge(true);
     assert!(app.wb.sheet(1).merges.is_empty(), "Esc 后不能沿用旧确认直接删内容");
@@ -7691,7 +7691,7 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
 
     // 只有合并警告、没有格式刷时，Esc 仍是原来的单义提示。
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
-    assert!(app.merge_pending.is_none());
+    assert!(app.editor.merge_pending.is_none());
     assert!(app.status.contains("已取消未确认的合并"), "{}", app.status);
 }
 
@@ -7703,14 +7703,14 @@ fn format_painter_is_rejected_after_document_switch_even_with_same_style_id() {
     bold.bold = true;
     let a_sid = app.wb.styles.intern(bold);
     app.wb.sheet_mut(0).set_style(0, 0, a_sid);
-    app.format_painter = Some(FormatPainter {
+    app.clipboard.format_painter = Some(FormatPainter {
         rect: (0, 0, 0, 0),
         styles: vec![vec![a_sid]],
         merges: Vec::new(),
         cf_blocks: Vec::new(),
         cf_dxfs: Vec::new(),
         continuous: false,
-        wb_epoch: app.wb_epoch,
+        wb_epoch: app.workspace.wb_epoch,
         sheet: 0,
     });
 
@@ -7722,7 +7722,7 @@ fn format_painter_is_rejected_after_document_switch_even_with_same_style_id() {
     assert_eq!(a_sid, b_sid, "两簿同一样式号但语义不同，正是风险场景");
     wb2.sheet_mut(0).set_style(0, 1, b_sid);
     app.wb = wb2;
-    app.wb_epoch = app.wb_epoch.wrapping_add(1);
+    app.workspace.wb_epoch = app.workspace.wb_epoch.wrapping_add(1);
     app.doc_gen = 0;
     app.sheet_idx = 0;
     app.sel = (0, 0);
@@ -7732,7 +7732,7 @@ fn format_painter_is_rejected_after_document_switch_even_with_same_style_id() {
     assert_eq!(app.wb.sheet(0).style_of(0, 0), 0, "目标格不能套上 A 簿样式号");
     assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).bold, "B 簿自己的同号样式不能被改写");
     assert_eq!(app.undo.depth(), before, "取消的格式刷不能新增撤销");
-    assert!(app.format_painter.is_none());
+    assert!(app.clipboard.format_painter.is_none());
     assert!(app.status.contains("格式刷已取消"));
 }
 
@@ -7763,7 +7763,7 @@ fn overlapping_merge_redo_conflict_keeps_values_and_both_structures_intact() {
     app.sel = (0, 0);
     app.sel_end = (0, 1);
     app.toggle_merge(true);
-    assert!(app.merge_pending.is_some(), "第一次只提示");
+    assert!(app.editor.merge_pending.is_some(), "第一次只提示");
     app.toggle_merge(true);
     assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
@@ -7798,8 +7798,8 @@ fn merge_undo_and_redo_broadcast_to_second_client_preserving_its_new_merge() {
     let peer = crate::net::join(2, "乙".into(), "doc".into(), &addr, "pw".into()).unwrap();
     let mut a = app();
     let mut b = app();
-    a.peer = Some(sheetcore::sync::Peer::new(1));
-    b.peer = Some(sheetcore::sync::Peer::new(2));
+    a.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+    b.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
     a.net = Some(host);
     b.net = Some(peer);
     for _ in 0..40 {
@@ -7865,11 +7865,11 @@ fn manual_calc_edit_marks_pending_and_f9_forces_recalculation() {
     app.wb.sheet_mut(0).set(0, 0, number(1.0));
     app.wb.sheet_mut(0).set(0, 1, formula("=A1*2"));
     sheetcore::formula::recalc_all_force(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(2.0));
 
     app.ribbon_action("CalcManual", &ctx);
-    assert!(app.manual_calc);
+    assert!(app.doc.calc.manual_calc);
     assert!(app.wb.calc_manual, "工作簿标志要同步，保存 calcPr 才正确");
     app.sel = (0, 0);
     app.sel_end = (0, 0);
@@ -7892,7 +7892,7 @@ fn manual_calc_edit_marks_pending_and_f9_forces_recalculation() {
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.0), "F9 必须强制重算");
     assert!(!app.wb.calc_pending);
     assert!(app.wb.calc_manual, "强制重算后仍保留手动模式");
-    assert!(app.manual_calc);
+    assert!(app.doc.calc.manual_calc);
 }
 
 /// UI-21：CalculateSheet 只算当前表，不因另一张表的 RAND 触发全局重算。
@@ -7907,7 +7907,7 @@ fn calculate_sheet_command_keeps_unrelated_volatile_sheet_cached() {
     let mut other = sheetcore::Sheet::new("易失表");
     other.set(0, 0, Cell { value: Value::Number(999.0), formula: Some("=RAND()".into()) });
     app.wb.sheets.push(other);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     app.ribbon_action("CalcManual", &ctx);
     app.sheet_idx = 0;
     app.sel = (0, 0);
@@ -7940,8 +7940,8 @@ fn overlapping_merge_redo_conflict_does_not_broadcast_or_touch_peer() {
     let peer = crate::net::join(2, "乙".into(), "doc".into(), &addr, "pw".into()).unwrap();
     let mut a = app();
     let mut b = app();
-    a.peer = Some(sheetcore::sync::Peer::new(1));
-    b.peer = Some(sheetcore::sync::Peer::new(2));
+    a.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
+    b.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
     a.net = Some(host);
     b.net = Some(peer);
     for _ in 0..40 {
@@ -8027,7 +8027,7 @@ fn calculate_sheet_keeps_other_sheet_pending_until_full_recalc() {
     second.set(0, 1, formula("=A1*2"));
     app.wb.sheets.push(second);
     sheetcore::formula::recalc_all_force(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     app.ribbon_action("CalcManual", &ctx);
 
     app.sheet_idx = 0;
@@ -8078,7 +8078,7 @@ fn manual_mode_delete_keeps_cached_dependents_until_f9() {
     app.wb.sheet_mut(0).set(0, 0, number(1.0));
     app.wb.sheet_mut(0).set(0, 1, formula("=A1*2"));
     sheetcore::formula::recalc_all_force(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     app.ribbon_action("CalcManual", &ctx);
     app.sel = (0, 0);
     app.sel_end = (0, 0);
@@ -8099,7 +8099,7 @@ fn manual_mode_sort_marks_pending_without_recalculating() {
     app.wb.sheet_mut(0).set(0, 1, formula("=A1*10"));
     app.wb.sheet_mut(0).set(1, 1, formula("=A2*10"));
     sheetcore::formula::recalc_all_force(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     app.ribbon_action("CalcManual", &ctx);
     app.sel = (0, 0);
     app.sel_end = (0, 0);
@@ -8119,7 +8119,7 @@ fn manual_mode_dv_and_paste_keep_cached_values() {
     app.wb.sheet_mut(0).set(0, 0, number(1.0));
     app.wb.sheet_mut(0).set(0, 1, formula("=A1*2"));
     sheetcore::formula::recalc_all_force(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     app.ribbon_action("CalcManual", &ctx);
 
     assert!(app.dv_pick_apply(0, 0, "5"));
@@ -8147,7 +8147,7 @@ fn find_selection_scope_includes_ctrl_multi_ranges_and_keeps_snapshot() {
     app.find.scope = 2;
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.extra_sel = vec![(4, 1, 4, 1), (9, 3, 9, 3)];
+    app.doc.view.extra_sel = vec![(4, 1, 4, 1), (9, 3, 9, 3)];
 
     let hits = app.find_hits();
     assert_eq!(
@@ -8160,7 +8160,7 @@ fn find_selection_scope_includes_ctrl_multi_ranges_and_keeps_snapshot() {
     app.find.session_rects.clear();
     app.find_next(false);
     assert_eq!(app.sel, (4, 1), "第一处应从主选区跳到第二块");
-    assert!(app.extra_sel.is_empty(), "跳转本身仍清当前多选");
+    assert!(app.doc.view.extra_sel.is_empty(), "跳转本身仍清当前多选");
     app.find_next(false);
     assert_eq!(app.sel, (9, 3), "锁定快照必须保留第三块");
 }
@@ -8180,7 +8180,7 @@ fn ribbon_find_replace_clears_stale_scope_before_replace_all() {
     // 模拟上一次查找留下的 A1/A3 会话快照
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.extra_sel = vec![(2, 0, 2, 0)];
+    app.doc.view.extra_sel = vec![(2, 0, 2, 0)];
     app.find.session_rect = Some((0, 0, 2, 0));
     app.find.session_rects = vec![(0, 0, 2, 0)];
     app.find.open = false;
@@ -8188,7 +8188,7 @@ fn ribbon_find_replace_clears_stale_scope_before_replace_all() {
     // 关闭旧会话后，改选不相邻的 B1/B3，再从 Ribbon 打开查找
     app.sel = (0, 1);
     app.sel_end = (0, 1);
-    app.extra_sel = vec![(2, 1, 2, 1)];
+    app.doc.view.extra_sel = vec![(2, 1, 2, 1)];
     app.ribbon_action("FindReplace", &ctx);
     assert!(app.find.open, "Ribbon FindReplace 必须打开查找会话");
     assert!(app.find.session_rect.is_none(), "新会话不能沿用旧主选区");
@@ -8237,22 +8237,22 @@ fn copy_sheet_to_front_preserves_original_sheet_views() {
     let b_id = app.wb.sheet(1).identity;
     let c_id = app.wb.sheet(2).identity;
     app.sel = (0, 0);
-    app.scroll = egui::vec2(3.0, 4.0);
-    app.zoom = 1.1;
+    app.doc.view.scroll = egui::vec2(3.0, 4.0);
+    app.doc.view.zoom = 1.1;
     app.remember_sheet_view();
     assert!(app.switch_sheet_view(1));
     app.sel = (1, 1);
     app.sel_end = (1, 1);
-    app.extra_sel = vec![(2, 2, 3, 3)];
-    app.scroll = egui::vec2(5.0, 6.0);
-    app.zoom = 1.2;
+    app.doc.view.extra_sel = vec![(2, 2, 3, 3)];
+    app.doc.view.scroll = egui::vec2(5.0, 6.0);
+    app.doc.view.zoom = 1.2;
     app.remember_sheet_view();
     assert!(app.switch_sheet_view(2));
     app.sel = (99, 25);
     app.sel_end = (99, 25);
-    app.extra_sel = vec![(4, 4, 5, 5)];
-    app.scroll = egui::vec2(7.0, 8.0);
-    app.zoom = 1.3;
+    app.doc.view.extra_sel = vec![(4, 4, 5, 5)];
+    app.doc.view.scroll = egui::vec2(7.0, 8.0);
+    app.doc.view.zoom = 1.3;
     app.remember_sheet_view();
     assert_eq!(app.wb.sheet(2).identity, c_id);
 
@@ -8260,20 +8260,20 @@ fn copy_sheet_to_front_preserves_original_sheet_views() {
     assert_eq!(app.sheet_idx, 0, "复制后活动表应是新副本");
     assert_eq!(app.wb.sheet(0).name, "C (2)");
     assert_eq!(app.wb.sheet(3).identity, c_id, "原 C 仍在末尾");
-    let b = app.sheet_views.get(&b_id).expect("B 视图");
+    let b = app.doc.view.sheet_views.get(&b_id).expect("B 视图");
     assert_eq!((b.sel, b.sel_end), ((1, 1), (1, 1)));
     assert_eq!(b.extra_sel, vec![(2, 2, 3, 3)]);
     assert_eq!(b.scroll, egui::vec2(5.0, 6.0));
     assert_eq!(b.zoom, 1.2);
-    let c = app.sheet_views.get(&c_id).expect("C 视图");
+    let c = app.doc.view.sheet_views.get(&c_id).expect("C 视图");
     assert_eq!((c.sel, c.sel_end), ((99, 25), (99, 25)));
     assert_eq!(c.extra_sel, vec![(4, 4, 5, 5)]);
     assert_eq!(c.scroll, egui::vec2(7.0, 8.0));
     assert_eq!(c.zoom, 1.3);
-    assert_eq!(app.sheet_views.get(&a_id).map(|v| v.sel), Some((0, 0)));
+    assert_eq!(app.doc.view.sheet_views.get(&a_id).map(|v| v.sel), Some((0, 0)));
     // 副本自己是新视图，不能继承原 C 的 Z100 选区。
     assert_eq!(app.sel, (0, 0));
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
 }
 
 /// UI-16 复核：插入位置等于旧索引时不能走 switch 的 same-index 早返。
@@ -8286,31 +8286,31 @@ fn copy_sheet_to_same_index_restores_original_view_before_switching() {
     let c_id = app.wb.sheet(2).identity;
     assert!(app.switch_sheet_view(1));
     app.sel = (7, 2);
-    app.scroll = egui::vec2(11.0, 12.0);
-    app.zoom = 1.4;
+    app.doc.view.scroll = egui::vec2(11.0, 12.0);
+    app.doc.view.zoom = 1.4;
     app.remember_sheet_view();
     assert!(app.switch_sheet_view(2));
     app.sel = (99, 25);
-    app.extra_sel = vec![(20, 20, 21, 21)];
-    app.scroll = egui::vec2(13.0, 14.0);
-    app.zoom = 1.5;
+    app.doc.view.extra_sel = vec![(20, 20, 21, 21)];
+    app.doc.view.scroll = egui::vec2(13.0, 14.0);
+    app.doc.view.zoom = 1.5;
     app.remember_sheet_view();
 
     assert!(app.copy_sheet_to(2, 2));
     assert_eq!(app.sheet_idx, 2, "副本插在原 C 的位置");
     assert_eq!(app.wb.sheet(2).name, "C (2)");
     assert_eq!(app.wb.sheet(3).identity, c_id);
-    let c = app.sheet_views.get(&c_id).expect("原 C 视图");
+    let c = app.doc.view.sheet_views.get(&c_id).expect("原 C 视图");
     assert_eq!(c.sel, (99, 25));
     assert_eq!(c.extra_sel, vec![(20, 20, 21, 21)]);
     assert_eq!(c.scroll, egui::vec2(13.0, 14.0));
     assert_eq!(c.zoom, 1.5);
-    let b = app.sheet_views.get(&b_id).expect("B 视图");
+    let b = app.doc.view.sheet_views.get(&b_id).expect("B 视图");
     assert_eq!(b.sel, (7, 2));
     assert_eq!(b.scroll, egui::vec2(11.0, 12.0));
     assert_eq!(b.zoom, 1.4);
     assert_eq!(app.sel, (0, 0), "副本使用自己的默认视图");
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
 }
 
 /// UI-16 复核：标签栏右键隐藏必须先提交有效编辑。
@@ -8338,16 +8338,16 @@ fn hide_sheet_ribbon_rejects_invalid_edit_without_state_change() {
     restrict_a1(&mut app);
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.extra_sel = vec![(4, 4, 5, 5)];
-    app.scroll = egui::vec2(15.0, 16.0);
-    app.zoom = 1.6;
+    app.doc.view.extra_sel = vec![(4, 4, 5, 5)];
+    app.doc.view.scroll = egui::vec2(15.0, 16.0);
+    app.doc.view.zoom = 1.6;
     app.ribbon_action("HideSheet", &ctx);
     assert!(app.wb.sheet(0).hidden == false, "验证拒绝不能隐藏");
     assert_eq!(app.sheet_idx, 0, "验证拒绝不能切表");
     assert_eq!(app.sel, (0, 0));
-    assert_eq!(app.extra_sel, vec![(4, 4, 5, 5)]);
-    assert_eq!(app.scroll, egui::vec2(15.0, 16.0));
-    assert_eq!(app.zoom, 1.6);
+    assert_eq!(app.doc.view.extra_sel, vec![(4, 4, 5, 5)]);
+    assert_eq!(app.doc.view.scroll, egui::vec2(15.0, 16.0));
+    assert_eq!(app.doc.view.zoom, 1.6);
     let ed = app.editing.as_ref().expect("编辑框必须保留");
     assert_eq!(ed.buf, "99", "验证失败必须保留用户输入");
 }
@@ -8365,16 +8365,16 @@ fn cross_sheet_undo_clears_restored_extra_selection() {
     app.sel_end = (0, 0);
     app.editing = Some(EditState::new("2".into()));
     assert!(app.commit_edit(None), "先建立跨表撤销历史");
-    app.extra_sel = vec![(9, 9, 9, 9)];
-    app.scroll = egui::vec2(17.0, 18.0);
-    app.zoom = 1.7;
+    app.doc.view.extra_sel = vec![(9, 9, 9, 9)];
+    app.doc.view.scroll = egui::vec2(17.0, 18.0);
+    app.doc.view.zoom = 1.7;
     assert!(app.switch_sheet_view(1));
     assert_ne!(app.sheet_idx, 0);
     let remote_style = app.wb.sheet(0).style_of(9, 9);
 
     app.do_undo(false);
     assert_eq!(app.sheet_idx, 0, "撤销应回到出事表");
-    assert!(app.extra_sel.is_empty(), "撤销落点必须清掉恢复的旧多选区");
+    assert!(app.doc.view.extra_sel.is_empty(), "撤销落点必须清掉恢复的旧多选区");
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0));
     app.clear_selection();
     assert_eq!(
@@ -8436,10 +8436,10 @@ fn modal_dialog_click_does_not_select_grid_behind() {
         HEAD_W + app.wb.sheets[0].cols.pos(2) + 15.0,
         HEAD_H + app.wb.sheets[0].rows.pos(2) + 10.0,
     );
-    app.dialog_modal = true;
+    app.chrome.dialog_modal = true;
     click_grid(&mut app, &ctx, pos);
     assert_eq!(app.sel, (0, 0), "对话框打开时点击关闭不能选中背后的 C3");
-    app.dialog_modal = false;
+    app.chrome.dialog_modal = false;
     click_grid(&mut app, &ctx, pos);
     assert_eq!(app.sel, (2, 2), "对话框关闭后网格点击应恢复正常");
 }
@@ -8478,13 +8478,13 @@ fn dv_warning_alert_defers_write_until_yes() {
     app.editing = Some(EditState::new("99".into()));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "警告样式不能直接写入");
-    assert!(app.dv_alert.is_some(), "应弹出警告框");
+    assert!(app.editor.dv_alert.is_some(), "应弹出警告框");
     assert!(app.editing.is_none(), "提示框期间编辑框收起");
 
     // Enter = 是
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(99.0), "点是后写入");
-    assert!(app.dv_alert.is_none());
+    assert!(app.editor.dv_alert.is_none());
 }
 
 #[test]
@@ -8494,10 +8494,10 @@ fn dv_warning_escape_cancels_entry() {
     app.sel = (1, 1);
     app.editing = Some(EditState::new("99".into()));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
-    assert!(app.dv_alert.is_some());
+    assert!(app.editor.dv_alert.is_some());
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "取消不写入");
-    assert!(app.dv_alert.is_none());
+    assert!(app.editor.dv_alert.is_none());
     assert!(app.editing.is_none());
 }
 
@@ -8509,10 +8509,10 @@ fn dv_information_accepts_after_acknowledge() {
     app.editing = Some(EditState::new("99".into()));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "信息框先提示");
-    assert!(app.dv_alert.as_ref().map(|a| a.info_only).unwrap_or(false));
+    assert!(app.editor.dv_alert.as_ref().map(|a| a.info_only).unwrap_or(false));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(99.0), "确定后写入");
-    assert!(app.dv_alert.is_none());
+    assert!(app.editor.dv_alert.is_none());
 }
 
 #[test]
@@ -8527,7 +8527,7 @@ fn dv_without_error_alert_writes_silently() {
         Value::Number(99.0),
         "showErrorMessage=0 时按 Excel 静默放行"
     );
-    assert!(app.dv_alert.is_none());
+    assert!(app.editor.dv_alert.is_none());
 }
 
 #[test]
@@ -8539,7 +8539,7 @@ fn dv_stop_style_still_keeps_draft() {
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
     assert!(app.editing.is_some(), "停止样式留在编辑框");
-    assert!(app.dv_alert.is_none(), "停止样式不弹框");
+    assert!(app.editor.dv_alert.is_none(), "停止样式不弹框");
     assert!(app.status.contains("越界"), "{}", app.status);
 }
 
@@ -8598,17 +8598,17 @@ fn app_with_list(ratings: &str) -> (egui::Context, SheetApp) {
 fn dv_keyboard_dropdown_picks_with_arrows_and_is_undoable() {
     let (ctx, mut app) = app_with_list("\"甲,乙,丙\"");
     ui_frame(&mut app, &ctx, vec![key_event_alt(egui::Key::ArrowDown)]);
-    assert!(app.dv_open.is_some(), "Alt+↓ 应打开序列下拉");
-    assert_eq!(app.dv_hilite, 0, "没有当前值时高亮第一项");
+    assert!(app.interaction.dv_open.is_some(), "Alt+↓ 应打开序列下拉");
+    assert_eq!(app.interaction.dv_hilite, 0, "没有当前值时高亮第一项");
 
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, false)]);
-    assert_eq!(app.dv_hilite, 1);
+    assert_eq!(app.interaction.dv_hilite, 1);
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::ArrowUp, false)]);
-    assert_eq!(app.dv_hilite, 0);
+    assert_eq!(app.interaction.dv_hilite, 0);
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, false)]);
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
 
-    assert!(app.dv_open.is_none(), "选择后关闭");
+    assert!(app.interaction.dv_open.is_none(), "选择后关闭");
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("乙".into()));
     app.do_undo(false);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "下拉选择必须可撤销");
@@ -8618,9 +8618,9 @@ fn dv_keyboard_dropdown_picks_with_arrows_and_is_undoable() {
 fn dv_keyboard_dropdown_escape_leaves_cell_unchanged() {
     let (ctx, mut app) = app_with_list("\"甲,乙\"");
     ui_frame(&mut app, &ctx, vec![key_event_alt(egui::Key::ArrowDown)]);
-    assert!(app.dv_open.is_some());
+    assert!(app.interaction.dv_open.is_some());
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
-    assert!(app.dv_open.is_none(), "Esc 关闭");
+    assert!(app.interaction.dv_open.is_none(), "Esc 关闭");
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "Esc 不写");
     assert!(app.undo.depth() == (0, 0), "没有产生撤销记录");
 }
@@ -8631,7 +8631,7 @@ fn dv_alt_down_without_list_reports_and_does_not_open() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.sel = (0, 0);
     ui_frame(&mut app, &ctx, vec![key_event_alt(egui::Key::ArrowDown)]);
-    assert!(app.dv_open.is_none());
+    assert!(app.interaction.dv_open.is_none());
     assert!(app.status.contains("没有可用的序列来源"), "{}", app.status);
 }
 
@@ -8666,12 +8666,12 @@ fn dv_information_escape_cancels_without_write_or_undo() {
     app.sel = (1, 1);
     app.editing = Some(EditState::new("99".into()));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
-    assert!(app.dv_alert.as_ref().map(|a| a.info_only).unwrap_or(false));
+    assert!(app.editor.dv_alert.as_ref().map(|a| a.info_only).unwrap_or(false));
     let before = app.undo.depth();
 
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "信息框 Esc 不写入");
-    assert!(app.dv_alert.is_none(), "Esc 关闭提示框");
+    assert!(app.editor.dv_alert.is_none(), "Esc 关闭提示框");
     assert_eq!(app.undo.depth(), before, "取消不能留下撤销记录");
     assert!(app.status.contains("已取消"), "状态栏要说明已取消：{}", app.status);
 
@@ -8851,14 +8851,14 @@ fn selection_permissions_block_jumping_into_forbidden_cells() {
     assert!(!app.sel_blocked_at(0, 1), "允许选未锁格");
     assert!(app.sel_blocked_at(0, 0), "禁止选锁定格");
 
-    app.name_buf = "A1".into();
+    app.editor.name_buf = "A1".into();
     app.goto_name();
     assert_eq!(app.sel, (0, 1), "被拒后选区不能跳到锁定格");
     assert!(app.status.contains("不允许选择"), "状态栏要说明原因：{}", app.status);
 
     // 只关「选定未锁定」：未锁格也不能选
     app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_unlocked = false;
-    app.name_buf = "B1".into();
+    app.editor.name_buf = "B1".into();
     app.goto_name();
     assert_eq!(app.sel, (0, 1));
     assert!(app.status.contains("不允许选择"));
@@ -8867,7 +8867,7 @@ fn selection_permissions_block_jumping_into_forbidden_cells() {
     let p = app.wb.sheet_mut(0).protection.as_mut().unwrap();
     p.perms.select_locked = true;
     p.perms.select_unlocked = true;
-    app.name_buf = "A1".into();
+    app.editor.name_buf = "A1".into();
     app.goto_name();
     assert_eq!(app.sel, (0, 0), "有权限时应能定位到锁定格");
 
@@ -8933,14 +8933,14 @@ fn name_box_range_rejects_when_any_cell_is_forbidden() {
 
     app.sel = (0, 1);
     app.sel_end = (0, 1);
-    app.name_buf = "A1:B2".into();
+    app.editor.name_buf = "A1:B2".into();
     app.goto_name();
     assert_eq!(app.sel, (0, 1), "含锁定格的整块选区不能被接受");
     assert_eq!(app.sel_end, (0, 1));
     assert!(app.rect_sel_blocked((0, 0), (1, 1)));
     assert!(!app.rect_sel_blocked((0, 1), (0, 1)));
 
-    app.name_buf = "B1".into();
+    app.editor.name_buf = "B1".into();
     app.goto_name();
     assert_eq!(app.sel, (0, 1), "仅未锁格可以定位");
     assert_eq!(app.sel_end, (0, 1));
@@ -9177,21 +9177,21 @@ fn broad_structural_worker_publishes_relocated_edges_and_position_sensitive_valu
     }
     app.wb.sheets[0].set(0,2,formula("=ROW()+B1"));
     sheetcore::formula::recalc_all(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build_after_recalc(&app.wb).into();
-    app.deps_built = true;
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build_after_recalc(&app.wb).into();
+    app.doc.calc.deps_built = true;
     app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
     assert!(app.tasks.structural_recalc.is_some());
     app.tasks.last_edit = None;
     app.start_silent_recalc(&ctx);
     let start = std::time::Instant::now();
-    while app.bg_recalc_rx.is_some() {
+    while app.doc.calc.bg_recalc_rx.is_some() {
         app.poll_silent_recalc();
         assert!(start.elapsed().as_secs() < 30);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(app.deps_built && !app.tasks.recalc_pending());
+    assert!(app.doc.calc.deps_built && !app.tasks.recalc_pending());
     assert_eq!(app.wb.sheets[0].value(1,2),sheetcore::Value::Number(3.));
-    let downstream = app.deps.edit_closure(&[(0,1,0)]);
+    let downstream = app.doc.calc.deps.edit_closure(&[(0,1,0)]);
     assert!(downstream.contains(&(0,1,1)) && downstream.contains(&(0,1,2)));
 }
 
@@ -9203,8 +9203,8 @@ fn structural_edit_validates_fast_open_formula_caches_before_reusing_them() {
     app.wb.sheets[0].set(0,1,sheetcore::Cell { value: sheetcore::Value::Number(999.0),
         formula: Some("=A1+1".into()) });
     // Fast-open explicitly builds the graph without recalculating imported caches.
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
-    app.deps_built = true;
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps_built = true;
     app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
     assert_eq!(app.wb.sheets[0].value(1,1),sheetcore::Value::Number(4.0));
     app.structural(sheetcore::structural::Structural::InsertCols { at: 0, n: 1 });
@@ -9309,24 +9309,24 @@ fn dv_dropdown_filters_and_selection_is_one_undo_step() {
     });
     app.sel = (1, 1);
     app.dv_open_for_selection();
-    assert_eq!(app.dv_query, "", "打开下拉应先清空搜索词");
+    assert_eq!(app.interaction.dv_query, "", "打开下拉应先清空搜索词");
     assert_eq!(app.dv_visible_items(1, 1).len(), 4);
 
     // 无匹配时下拉不能自己关掉，否则用户没法退格改搜索词
-    app.dv_query = "不存在".into();
+    app.interaction.dv_query = "不存在".into();
     ui_frame(&mut app, &ctx, Vec::new());
-    assert!(app.dv_open.is_some(), "无匹配项时下拉应保持打开");
+    assert!(app.interaction.dv_open.is_some(), "无匹配项时下拉应保持打开");
     assert!(app.dv_visible_items(1, 1).is_empty());
 
-    app.dv_query = "AP".into();
+    app.interaction.dv_query = "AP".into();
     let vis = app.dv_visible_items(1, 1);
     assert_eq!(vis, vec!["Apple".to_string(), "apricot".to_string()], "大小写不敏感");
-    app.dv_hilite = 1;
+    app.interaction.dv_hilite = 1;
     // 走真实键盘路径：下拉打开时 Enter 应选中过滤后的第 2 项
-    app.dv_open = Some((1, 1));
+    app.interaction.dv_open = Some((1, 1));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("apricot".into()));
-    assert!(app.dv_open.is_none(), "选择后应关闭下拉");
+    assert!(app.interaction.dv_open.is_none(), "选择后应关闭下拉");
 
     app.do_undo(false);
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "一次撤销应整体回退");
@@ -9346,18 +9346,18 @@ fn dv_filter_handles_large_lists() {
 #[test]
 fn grid_zoom_scales_axes_and_hit_testing() {
     let mut app = app();
-    app.zoom = 2.0;
+    app.doc.view.zoom = 2.0;
     let (cols, rows) = app.view_axes();
     assert!((cols.size(0) - sheetcore::layout::DEFAULT_COL_W * 2.0).abs() < 0.01);
     assert!((rows.size(0) - sheetcore::layout::DEFAULT_ROW_H * 2.0).abs() < 0.01);
     assert_eq!(cols.index_at(sheetcore::layout::DEFAULT_COL_W * 2.0 - 0.5), 0);
     assert_eq!(cols.index_at(sheetcore::layout::DEFAULT_COL_W * 2.0 + 0.5), 1);
 
-    app.zoom = 0.5;
+    app.doc.view.zoom = 0.5;
     let (cols, rows) = app.view_axes();
     assert!((cols.size(0) - sheetcore::layout::DEFAULT_COL_W * 0.5).abs() < 0.01);
     assert!((rows.size(0) - sheetcore::layout::DEFAULT_ROW_H * 0.5).abs() < 0.01);
-    assert_eq!(app.zoom, 0.5, "缩放状态留在表格视图里");
+    assert_eq!(app.doc.view.zoom, 0.5, "缩放状态留在表格视图里");
 }
 
 /// UI-12.2：缩放前后左上角单元格和格内偏移都不变（含冻结窗格）。
@@ -9365,30 +9365,30 @@ fn grid_zoom_scales_axes_and_hit_testing() {
 fn zoom_keeps_anchor_cell_with_and_without_freeze() {
     let mut app = app();
     let (cols, rows) = app.view_axes();
-    app.scroll = egui::vec2(cols.pos(5) + 9.0, rows.pos(3) + 4.0);
-    let anchor = (cols.index_at(app.scroll.x), rows.index_at(app.scroll.y));
-    let frac = ((app.scroll.x - cols.pos(anchor.0)) / cols.size(anchor.0),
-                (app.scroll.y - rows.pos(anchor.1)) / rows.size(anchor.1));
+    app.doc.view.scroll = egui::vec2(cols.pos(5) + 9.0, rows.pos(3) + 4.0);
+    let anchor = (cols.index_at(app.doc.view.scroll.x), rows.index_at(app.doc.view.scroll.y));
+    let frac = ((app.doc.view.scroll.x - cols.pos(anchor.0)) / cols.size(anchor.0),
+                (app.doc.view.scroll.y - rows.pos(anchor.1)) / rows.size(anchor.1));
     app.set_zoom(2.0);
     let (cols2, rows2) = app.view_axes();
-    assert_eq!((cols2.index_at(app.scroll.x), rows2.index_at(app.scroll.y)), anchor);
-    assert!(((app.scroll.x - cols2.pos(anchor.0)) / cols2.size(anchor.0) - frac.0).abs() < 0.01);
-    assert!(((app.scroll.y - rows2.pos(anchor.1)) / rows2.size(anchor.1) - frac.1).abs() < 0.01);
+    assert_eq!((cols2.index_at(app.doc.view.scroll.x), rows2.index_at(app.doc.view.scroll.y)), anchor);
+    assert!(((app.doc.view.scroll.x - cols2.pos(anchor.0)) / cols2.size(anchor.0) - frac.0).abs() < 0.01);
+    assert!(((app.doc.view.scroll.y - rows2.pos(anchor.1)) / rows2.size(anchor.1) - frac.1).abs() < 0.01);
 
     // 冻结两行两列：锚点按「冻结宽度 + scroll」计算，缩放后仍命中同一格。
-    app.zoom = 1.0;
+    app.doc.view.zoom = 1.0;
     app.wb.sheets[0].freeze = Some((2, 2));
-    app.scroll = egui::vec2(17.0, 11.0);
+    app.doc.view.scroll = egui::vec2(17.0, 11.0);
     let (cols, rows) = app.view_axes();
     let fw = cols.pos(2);
     let fh = rows.pos(2);
-    let anchor = (cols.index_at(fw + app.scroll.x), rows.index_at(fh + app.scroll.y));
+    let anchor = (cols.index_at(fw + app.doc.view.scroll.x), rows.index_at(fh + app.doc.view.scroll.y));
     app.set_zoom(1.5);
     let (cols2, rows2) = app.view_axes();
     let fw2 = cols2.pos(2);
     let fh2 = rows2.pos(2);
     assert_eq!(
-        (cols2.index_at(fw2 + app.scroll.x), rows2.index_at(fh2 + app.scroll.y)),
+        (cols2.index_at(fw2 + app.doc.view.scroll.x), rows2.index_at(fh2 + app.doc.view.scroll.y)),
         anchor,
         "冻结区缩放后锚点不能跳到别的格"
     );
@@ -9399,14 +9399,14 @@ fn zoom_is_per_sheet() {
     let mut app = app();
     app.wb.sheets.push(sheetcore::Sheet::new("Other"));
     app.set_zoom(2.0);
-    assert_eq!(app.zoom, 2.0);
+    assert_eq!(app.doc.view.zoom, 2.0);
     app.switch_sheet_relative(1);
-    assert_eq!(app.zoom, 1.0, "新表默认 100%");
+    assert_eq!(app.doc.view.zoom, 1.0, "新表默认 100%");
     app.set_zoom(1.5);
     app.switch_sheet_relative(-1);
-    assert_eq!(app.zoom, 2.0, "切回第一张表恢复它自己的 200%");
+    assert_eq!(app.doc.view.zoom, 2.0, "切回第一张表恢复它自己的 200%");
     app.switch_sheet_relative(1);
-    assert_eq!(app.zoom, 1.5, "第二张表恢复 150%");
+    assert_eq!(app.doc.view.zoom, 1.5, "第二张表恢复 150%");
 }
 /// UI-25：多选、隐藏行/列、筛选与百万行稀疏选区。
 #[test]
@@ -9679,21 +9679,21 @@ fn switching_sheets_restores_each_view_state() {
     app.wb.sheets.push(sheetcore::Sheet::new("Other"));
     app.sel = (99, 25);
     app.sel_end = (100, 26);
-    app.extra_sel = vec![(1, 1, 2, 2)];
-    app.scroll = egui::vec2(123.0, 456.0);
-    app.zoom = 1.5;
+    app.doc.view.extra_sel = vec![(1, 1, 2, 2)];
+    app.doc.view.scroll = egui::vec2(123.0, 456.0);
+    app.doc.view.zoom = 1.5;
     assert!(app.switch_sheet_view(1));
     assert_eq!((app.sel, app.sel_end), ((0, 0), (0, 0)), "新表默认 A1");
-    assert!(app.extra_sel.is_empty());
-    assert_eq!((app.scroll.x, app.scroll.y), (0.0, 0.0));
-    assert_eq!(app.zoom, 1.0);
+    assert!(app.doc.view.extra_sel.is_empty());
+    assert_eq!((app.doc.view.scroll.x, app.doc.view.scroll.y), (0.0, 0.0));
+    assert_eq!(app.doc.view.zoom, 1.0);
     app.sel = (1, 1);
     app.sel_end = (2, 2);
     assert!(app.switch_sheet_view(0));
     assert_eq!((app.sel, app.sel_end), ((99, 25), (100, 26)));
-    assert_eq!(app.extra_sel, vec![(1, 1, 2, 2)]);
-    assert_eq!((app.scroll.x, app.scroll.y), (123.0, 456.0));
-    assert_eq!(app.zoom, 1.5);
+    assert_eq!(app.doc.view.extra_sel, vec![(1, 1, 2, 2)]);
+    assert_eq!((app.doc.view.scroll.x, app.doc.view.scroll.y), (123.0, 456.0));
+    assert_eq!(app.doc.view.zoom, 1.5);
     assert!(app.switch_sheet_view(1));
     assert_eq!((app.sel, app.sel_end), ((1, 1), (2, 2)), "第二张表自己的选区");
 }
@@ -9711,7 +9711,7 @@ fn sheet_views_survive_rename_and_delete() {
     app.sel_end = (8, 8);
     assert!(app.switch_sheet_view(0));
 
-    app.rename_sheet = None;
+    app.dialogs.cell_sheet.rename_sheet = None;
     assert!(app.set_sheet_name(0, "Renamed"));
     assert!(app.switch_sheet_view(1));
     assert_eq!((app.sel, app.sel_end), ((7, 7), (8, 8)), "重命名不影响 identity 绑定");
@@ -9752,16 +9752,16 @@ fn page_setup_cancel_restores_everything() {
     app.wb.sheet_mut(0).page_dirty = false;
     let before = app.wb.sheet(0).page.clone();
     app.open_page_setup();
-    app.page_setup_draft.paper = 8;
-    app.page_setup_draft.landscape = true;
-    app.page_setup_draft.margins = [10.0 / 25.4, 10.0 / 25.4, 0.5, 0.5, 0.3, 0.3];
-    app.page_setup_draft.title_rows = Some((0, 0));
-    app.page_setup_draft.title_cols = Some((0, 1));
-    app.page_setup_draft.fit_to_page = true;
-    app.page_setup_draft.fit_width = 1;
-    app.page_setup_draft.fit_height = 0;
-    app.page_setup_draft.row_breaks = vec![8];
-    app.page_setup_draft.col_breaks = vec![2];
+    app.dialogs.page_setup.page_setup_draft.paper = 8;
+    app.dialogs.page_setup.page_setup_draft.landscape = true;
+    app.dialogs.page_setup.page_setup_draft.margins = [10.0 / 25.4, 10.0 / 25.4, 0.5, 0.5, 0.3, 0.3];
+    app.dialogs.page_setup.page_setup_draft.title_rows = Some((0, 0));
+    app.dialogs.page_setup.page_setup_draft.title_cols = Some((0, 1));
+    app.dialogs.page_setup.page_setup_draft.fit_to_page = true;
+    app.dialogs.page_setup.page_setup_draft.fit_width = 1;
+    app.dialogs.page_setup.page_setup_draft.fit_height = 0;
+    app.dialogs.page_setup.page_setup_draft.row_breaks = vec![8];
+    app.dialogs.page_setup.page_setup_draft.col_breaks = vec![2];
     assert_eq!(app.wb.sheet(0).page, before);
     app.wb.sheet_mut(0).set(0, 0, number(128.0));
     app.wb.dirty = true;
@@ -9775,7 +9775,7 @@ fn page_setup_cancel_restores_everything() {
     assert_eq!(app.wb.sheet(0).page, before, "取消后页面设置完全恢复");
     assert!(app.wb.dirty, "取消草稿不会清除其间发生的其他改动");
     assert!(!app.wb.sheet(0).page_dirty);
-    assert!(!app.page_setup_open);
+    assert!(!app.dialogs.page_setup.page_setup_open);
 }
 
 #[test]
@@ -9786,23 +9786,23 @@ fn page_setup_switching_sheets_discards_the_open_draft_without_dirtying_either_s
     let mut other = sheetcore::Sheet::new("Other");
     other.page.scale = 80;
     app.wb.sheets.push(other);
-    app.page_setup_printers.push("Test printer".into());
+    app.dialogs.page_setup.page_setup_printers.push("Test printer".into());
     let first_page = app.wb.sheet(0).page.clone();
     let second_page = app.wb.sheet(1).page.clone();
 
     app.ribbon_action("PageSetup", &ctx);
-    assert!(app.page_setup_open);
-    app.page_setup_draft.scale = 125;
+    assert!(app.dialogs.page_setup.page_setup_open);
+    app.dialogs.page_setup.page_setup_draft.scale = 125;
     assert!(app.switch_sheet_view(1));
     ui_frame(&mut app, &ctx, vec![]);
 
-    assert!(!app.page_setup_open);
+    assert!(!app.dialogs.page_setup.page_setup_open);
     assert_eq!(app.wb.sheet(0).page, first_page);
     assert_eq!(app.wb.sheet(1).page, second_page);
     assert!(!app.wb.sheet(0).page_dirty && !app.wb.sheet(1).page_dirty);
     assert!(!app.wb.dirty);
     app.ribbon_action("PageSetup", &ctx);
-    assert_eq!(app.page_setup_draft, second_page);
+    assert_eq!(app.dialogs.page_setup.page_setup_draft, second_page);
 }
 
 /// UI-26：A4 横向、左右 10mm、首行重复、宽 1 页高自动 + 横纵分页符能一起生效。
@@ -9810,17 +9810,17 @@ fn page_setup_switching_sheets_discards_the_open_draft_without_dirtying_either_s
 fn page_setup_accepts_excel_style_fields() {
     let mut app = app();
     app.open_page_setup();
-    app.page_setup_draft.landscape = true;
-    app.page_setup_draft.margins[0] = 10.0 / 25.4;
-    app.page_setup_draft.margins[1] = 10.0 / 25.4;
-    app.page_setup_draft.title_rows = Some((0, 0));
-    app.page_setup_draft.fit_to_page = true;
-    app.page_setup_draft.fit_width = 1;
-    app.page_setup_draft.fit_height = 0;
-    app.page_setup_draft.row_breaks = vec![49];
-    app.page_setup_draft.col_breaks = vec![6];
+    app.dialogs.page_setup.page_setup_draft.landscape = true;
+    app.dialogs.page_setup.page_setup_draft.margins[0] = 10.0 / 25.4;
+    app.dialogs.page_setup.page_setup_draft.margins[1] = 10.0 / 25.4;
+    app.dialogs.page_setup.page_setup_draft.title_rows = Some((0, 0));
+    app.dialogs.page_setup.page_setup_draft.fit_to_page = true;
+    app.dialogs.page_setup.page_setup_draft.fit_width = 1;
+    app.dialogs.page_setup.page_setup_draft.fit_height = 0;
+    app.dialogs.page_setup.page_setup_draft.row_breaks = vec![49];
+    app.dialogs.page_setup.page_setup_draft.col_breaks = vec![6];
     app.apply_page_setup_draft();
-    app.page_setup_open = false;
+    app.dialogs.page_setup.page_setup_open = false;
     let ps = &app.wb.sheet(0).page;
     assert!(ps.landscape);
     assert_eq!(ps.paper, 9);
@@ -9835,19 +9835,19 @@ fn page_setup_accepts_excel_style_fields() {
 #[test]
 fn print_page_span_modes_are_clamped() {
     let mut app = app();
-    app.print_range = 0;
+    app.dialogs.page_setup.print_range = 0;
     assert_eq!(app.print_page_span(5), None, "全部");
-    app.print_range = 1;
-    app.preview_page = 3;
+    app.dialogs.page_setup.print_range = 1;
+    app.dialogs.page_setup.preview_page = 3;
     assert_eq!(app.print_page_span(5), Some((3, 3)));
-    app.preview_page = 99;
+    app.dialogs.page_setup.preview_page = 99;
     assert_eq!(app.print_page_span(5), Some((4, 4)), "当前页越界夹到末页");
-    app.print_range = 2;
-    app.print_from = 3;
-    app.print_to = 5;
+    app.dialogs.page_setup.print_range = 2;
+    app.dialogs.page_setup.print_from = 3;
+    app.dialogs.page_setup.print_to = 5;
     assert_eq!(app.print_page_span(5), Some((2, 4)), "1 基转 0 基");
-    app.print_from = 9;
-    app.print_to = 7;
+    app.dialogs.page_setup.print_from = 9;
+    app.dialogs.page_setup.print_to = 7;
     assert_eq!(app.print_page_span(5), Some((4, 4)), "反序+越界");
 }
 
@@ -9857,9 +9857,9 @@ fn ribbon_page_buttons_open_explicit_dialog() {
     let ctx = egui::Context::default();
     let mut app = app();
     for action in ["PaperSize", "PageMargins", "PageOrientation"] {
-        app.page_setup_open = false;
+        app.dialogs.page_setup.page_setup_open = false;
         app.ribbon_action(action, &ctx);
-        assert!(app.page_setup_open, "{action} 应打开页面设置");
+        assert!(app.dialogs.page_setup.page_setup_open, "{action} 应打开页面设置");
         app.cancel_page_setup();
     }
 }
@@ -9886,8 +9886,8 @@ fn keytips_reach_border_filter_and_freeze_from_tabs() {
     let mut app = app();
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.keytips = true;
-    app.keytip_tab = Some(1); // 开始
+    app.chrome.keytips = true;
+    app.chrome.keytip_tab = Some(1); // 开始
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::B, false)]);
     let st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
     assert_eq!(
@@ -9900,15 +9900,15 @@ fn keytips_reach_border_filter_and_freeze_from_tabs() {
     app.wb.sheet_mut(0).set(1, 0, text("乙"));
     app.sel = (0, 0);
     app.sel_end = (1, 0);
-    app.keytips = true;
-    app.keytip_tab = Some(5); // 数据
+    app.chrome.keytips = true;
+    app.chrome.keytip_tab = Some(5); // 数据
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::F, false)]);
     assert!(app.wb.sheet(0).filter.is_some(), "数据+F 应打开筛选");
 
     app.sel = (1, 1);
     app.sel_end = (1, 1);
-    app.keytips = true;
-    app.keytip_tab = Some(7); // 视图
+    app.chrome.keytips = true;
+    app.chrome.keytip_tab = Some(7); // 视图
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::F, false)]);
     assert_eq!(app.wb.sheet(0).freeze, Some((1, 1)), "视图+F 应冻结 B2 以上/以左");
 }
@@ -9920,21 +9920,21 @@ fn keytips_support_two_stage_sequences() {
     let mut app = app();
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.keytips = true;
-    app.keytip_tab = Some(1); // 开始
-    app.keytip_prefix.clear();
+    app.chrome.keytips = true;
+    app.chrome.keytip_tab = Some(1); // 开始
+    app.chrome.keytip_prefix.clear();
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::F, false)]);
-    assert_eq!(app.keytip_prefix, "F", "F 应只收窄，不执行");
+    assert_eq!(app.chrome.keytip_prefix, "F", "F 应只收窄，不执行");
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::P, false)]);
-    assert!(app.format_painter.is_some(), "FP 应执行格式刷");
-    assert!(app.keytip_prefix.is_empty());
-    assert!(!app.keytips);
+    assert!(app.clipboard.format_painter.is_some(), "FP 应执行格式刷");
+    assert!(app.chrome.keytip_prefix.is_empty());
+    assert!(!app.chrome.keytips);
 }
 
 #[test]
 fn keytips_cover_home_controls_uniquely() {
     let app = app();
-    let tab = &app.ribbon.tabs[1];
+    let tab = &app.chrome.ribbon.tabs[1];
     fn walk(nodes: &[crate::ribbon::Node], out: &mut Vec<String>) {
         for n in nodes {
             use crate::ribbon::Node;
@@ -9994,35 +9994,35 @@ fn shift_f10_menu_supports_keyboard_and_window_edges() {
         modifiers: egui::Modifiers { shift: true, ..Default::default() },
     };
     run_keys(&mut app, &ctx, vec![f10]);
-    assert!(app.ctx_menu.is_some(), "Shift+F10 应打开单元格右键菜单");
+    assert!(app.interaction.ctx_menu.is_some(), "Shift+F10 应打开单元格右键菜单");
 
     // 放到窗口右下角，绘制后所有菜单矩形必须在 800×600 内
-    if let Some(m) = app.ctx_menu.as_mut() {
+    if let Some(m) = app.interaction.ctx_menu.as_mut() {
         m.pos = egui::pos2(790.0, 590.0);
     }
     run_ctx_menu(&mut app, &ctx, vec![]);
-    for r in &app.ctx_rects {
+    for r in &app.interaction.ctx_rects {
         assert!(r.left() >= 0.0 && r.top() >= 0.0, "菜单越左/上界: {r:?}");
         assert!(r.right() <= 800.0 && r.bottom() <= 600.0, "菜单越右/下界: {r:?}");
     }
     // 子菜单也在右下角打开，仍不能越界
-    if let Some(m) = app.ctx_menu.as_mut() {
+    if let Some(m) = app.interaction.ctx_menu.as_mut() {
         m.key = 7; // 插入（父项）
         m.sub = Some(7);
     }
     run_ctx_menu(&mut app, &ctx, vec![]);
-    assert!(app.ctx_rects.len() >= 2, "应同时绘制主菜单和子菜单");
-    for r in &app.ctx_rects {
+    assert!(app.interaction.ctx_rects.len() >= 2, "应同时绘制主菜单和子菜单");
+    for r in &app.interaction.ctx_rects {
         assert!(r.left() >= 0.0 && r.top() >= 0.0, "子菜单越左/上界: {r:?}");
         assert!(r.right() <= 800.0 && r.bottom() <= 600.0, "子菜单越右/下界: {r:?}");
     }
-    let parent = app.ctx_rects[0];
-    let submenu = app.ctx_rects[1];
+    let parent = app.interaction.ctx_rects[0];
+    let submenu = app.interaction.ctx_rects[1];
     assert!(
         parent.intersect(submenu).area() <= 0.0,
         "子菜单不能盖住父菜单可点击区域: parent={parent:?} sub={submenu:?}"
     );
-    if let Some(m) = app.ctx_menu.as_mut() {
+    if let Some(m) = app.interaction.ctx_menu.as_mut() {
         m.sub = None;
         m.key = 0;
     }
@@ -10032,11 +10032,11 @@ fn shift_f10_menu_supports_keyboard_and_window_edges() {
     let mut visited = Vec::new();
     for _ in 0..4 {
         run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, false)]);
-        visited.push(rows[app.ctx_menu.as_ref().unwrap().key].label.clone());
+        visited.push(rows[app.interaction.ctx_menu.as_ref().unwrap().key].label.clone());
     }
     assert_eq!(visited, ["复制", "插入", "删除", "清除内容"]);
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
-    assert!(app.ctx_menu.is_none(), "Enter 执行后菜单关闭");
+    assert!(app.interaction.ctx_menu.is_none(), "Enter 执行后菜单关闭");
     assert!(
         app.wb.sheet(0).get(0, 0).map(|c| c.value.display()).unwrap_or_default().is_empty(),
         "清除内容应生效"
@@ -10049,7 +10049,7 @@ fn context_submenu_escape_steps_back_one_level() {
     let _env = crate::test_env::TestEnv::new("cell-submenu-escape");
     let ctx = egui::Context::default();
     let mut app = app();
-    app.ctx_menu = Some(CtxMenuState {
+    app.interaction.ctx_menu = Some(CtxMenuState {
         pos: egui::pos2(100.0, 100.0),
         frame: 0,
         sub: None,
@@ -10063,12 +10063,12 @@ fn context_submenu_escape_steps_back_one_level() {
         run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, false)]);
     }
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowRight, false)]);
-    assert!(app.ctx_menu.as_ref().and_then(|m| m.sub).is_some(), "Right 应展开插入子菜单");
+    assert!(app.interaction.ctx_menu.as_ref().and_then(|m| m.sub).is_some(), "Right 应展开插入子菜单");
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
-    let m = app.ctx_menu.as_ref().expect("第一次 Esc 不应关闭整个菜单");
+    let m = app.interaction.ctx_menu.as_ref().expect("第一次 Esc 不应关闭整个菜单");
     assert!(m.sub.is_none(), "第一次 Esc 只收起子菜单");
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
-    assert!(app.ctx_menu.is_none(), "第二次 Esc 关闭菜单");
+    assert!(app.interaction.ctx_menu.is_none(), "第二次 Esc 关闭菜单");
 }
 
 #[test]
@@ -10077,7 +10077,7 @@ fn context_menu_scrolls_to_end_and_keeps_child_selection_on_idle_frames() {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(590.0, 330.0));
-    app.ctx_menu = Some(CtxMenuState {
+    app.interaction.ctx_menu = Some(CtxMenuState {
         pos: screen.max, frame: 0, sub: None, kind: CtxKind::Cell, idx: 0, key: 0, sub_key: 0,
     });
     let render = |app: &mut SheetApp, events| ctx.run(
@@ -10091,7 +10091,7 @@ fn context_menu_scrolls_to_end_and_keeps_child_selection_on_idle_frames() {
     let output = render(&mut app, vec![]);
     let rows = app.cell_ctx_menu_rows();
     let last = rows.last().unwrap().label.as_ref();
-    assert_eq!(rows[app.ctx_menu.as_ref().unwrap().key].label.as_ref(), last);
+    assert_eq!(rows[app.interaction.ctx_menu.as_ref().unwrap().key].label.as_ref(), last);
     let painted = output.shapes.iter().filter_map(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.job.text == last => {
             Some((text.visual_bounding_rect(), shape.clip_rect))
@@ -10104,25 +10104,25 @@ fn context_menu_scrolls_to_end_and_keeps_child_selection_on_idle_frames() {
     render(&mut app, vec![key_event(egui::Key::Home, false)]);
     let insert = rows.iter().position(|r| r.children.len() > 1 && r.enabled).unwrap();
     for _ in 0..rows.len() {
-        if app.ctx_menu.as_ref().unwrap().key == insert { break; }
+        if app.interaction.ctx_menu.as_ref().unwrap().key == insert { break; }
         render(&mut app, vec![key_event(egui::Key::ArrowDown, false)]);
     }
-    assert_eq!(app.ctx_menu.as_ref().unwrap().key, insert);
+    assert_eq!(app.interaction.ctx_menu.as_ref().unwrap().key, insert);
     render(&mut app, vec![key_event(egui::Key::ArrowRight, false)]);
     render(&mut app, vec![key_event(egui::Key::ArrowDown, false)]);
     render(&mut app, vec![]);
     render(&mut app, vec![]);
-    let menu = app.ctx_menu.as_ref().unwrap();
+    let menu = app.interaction.ctx_menu.as_ref().unwrap();
     assert_eq!((menu.sub, menu.sub_key), (Some(insert), 1));
-    assert!(app.ctx_rects.len() >= 2);
-    for (i, panel) in app.ctx_rects.iter().enumerate() {
+    assert!(app.interaction.ctx_rects.len() >= 2);
+    for (i, panel) in app.interaction.ctx_rects.iter().enumerate() {
         assert!(screen.contains_rect(*panel));
-        assert!(app.ctx_rects[..i].iter().all(|other| !panel.intersect(*other).is_positive()),
-            "菜单内面板不能重叠：{:?}", app.ctx_rects);
+        assert!(app.interaction.ctx_rects[..i].iter().all(|other| !panel.intersect(*other).is_positive()),
+            "菜单内面板不能重叠：{:?}", app.interaction.ctx_rects);
     }
     render(&mut app, vec![key_event(egui::Key::Escape, false)]);
     render(&mut app, vec![]);
-    assert!(app.ctx_menu.as_ref().unwrap().sub.is_none());
+    assert!(app.interaction.ctx_menu.as_ref().unwrap().sub.is_none());
 }
 
 #[test]
@@ -10233,10 +10233,10 @@ fn ui113_clicking_grid_while_editing_formula_inserts_reference() {
         assert_eq!(ed.caret, 6);
     }
     assert_eq!(app.sel, (0, 2), "编辑格不能被点选带走");
-    assert_eq!(app.pick_rect, Some((1, 1, 1, 1)), "被引用格子要有细框");
+    assert_eq!(app.editor.pick_rect, Some((1, 1, 1, 1)), "被引用格子要有细框");
     assert!(app.commit_edit(None));
     assert_eq!(app.wb.sheets[0].value(0, 2), Value::Number(13.0));
-    assert_eq!(app.pick_rect, None, "提交后细框要清掉");
+    assert_eq!(app.editor.pick_rect, None, "提交后细框要清掉");
 }
 
 #[test]
@@ -10474,10 +10474,10 @@ fn ui115_shift_click_extends_reference_to_range() {
     let b3 = egui::pos2(HEAD_W + sheet.cols.pos(1) + 12.0, HEAD_H + sheet.rows.pos(2) + 8.0);
     click_grid(&mut app, &ctx, a1);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1");
-    assert_eq!(app.pick_rect, Some((0, 0, 0, 0)));
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 0, 0)));
     click_grid_mods(&mut app, &ctx, b3, egui::Modifiers::SHIFT);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:B3", "Shift+点扩成区域");
-    assert_eq!(app.pick_rect, Some((0, 0, 2, 1)), "引用框跟着扩");
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 2, 1)), "引用框跟着扩");
     assert_eq!(app.sel, (0, 2), "取引用不动选区");
 }
 
@@ -10493,7 +10493,7 @@ fn ui115_dragging_while_picking_rewrites_reference_to_range() {
     let c4 = egui::pos2(HEAD_W + sheet.cols.pos(2) + 12.0, HEAD_H + sheet.rows.pos(3) + 8.0);
     drag_grid(&mut app, &ctx, a1, c4);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:C4", "拖动 = 锚点到当前格");
-    assert_eq!(app.pick_rect, Some((0, 0, 3, 2)));
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 3, 2)));
     assert_eq!(app.sel, (0, 2), "拖引用不改选区");
 }
 
@@ -10508,17 +10508,17 @@ fn ui115_header_click_inserts_whole_column_and_row_reference() {
     let col_b = egui::pos2(HEAD_W + sheet.cols.pos(1) + 12.0, HEAD_H / 2.0);
     click_grid(&mut app, &ctx, col_b);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B:B", "列标 = 整列引用");
-    assert_eq!(app.pick_rect, Some((0, 1, 1_048_575, 1)));
+    assert_eq!(app.editor.pick_rect, Some((0, 1, 1_048_575, 1)));
     app.editing.as_mut().unwrap().buf = "=SUM(".into();
     app.editing.as_mut().unwrap().caret = 5;
-    app.pick_rect = None;
-    app.pick_anchor = None;
-    app.pick_span = None;
+    app.editor.pick_rect = None;
+    app.editor.pick_anchor = None;
+    app.editor.pick_span = None;
     let sheet = &app.wb.sheets[0];
     let row_3 = egui::pos2(HEAD_W / 2.0, HEAD_H + sheet.rows.pos(2) + 8.0);
     click_grid(&mut app, &ctx, row_3);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(3:3", "行号 = 整行引用");
-    assert_eq!(app.pick_rect, Some((2, 0, 2, 16_383)));
+    assert_eq!(app.editor.pick_rect, Some((2, 0, 2, 16_383)));
     assert_eq!(app.sel, (0, 2), "点表头取引用绝不能劫持当前编辑格 sel");
 }
 
@@ -10560,10 +10560,10 @@ fn xlookup_header_click_and_drag_keep_origin_cell_and_replace_cleanly() {
         let ed = app.editing.as_mut().unwrap();
         ed.buf.push(',');
         ed.caret = ed.buf.chars().count();
-        app.pick_span = None;
-        app.pick_anchor = None;
-        app.pick_header_axis = None;
-        app.pick_rect = None;
+        app.editor.pick_span = None;
+        app.editor.pick_anchor = None;
+        app.editor.pick_header_axis = None;
+        app.editor.pick_rect = None;
     }
     drag_grid(&mut app, &ctx, col_b, col_c);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(D2,A:A,B:C");
@@ -10640,10 +10640,10 @@ fn xlookup_cross_sheet_clicking_target_a1_and_headers_picks_without_committing()
         let ed = app.editing.as_mut().unwrap();
         ed.buf.push(',');
         ed.caret = ed.buf.chars().count();
-        app.pick_span = None;
-        app.pick_anchor = None;
-        app.pick_header_axis = None;
-        app.pick_rect = None;
+        app.editor.pick_span = None;
+        app.editor.pick_anchor = None;
+        app.editor.pick_header_axis = None;
+        app.editor.pick_rect = None;
     }
     click_grid(&mut app, &ctx, col_b);
     app.editing.as_mut().unwrap().buf.push(')');
@@ -10717,8 +10717,8 @@ fn formula_editor_click_and_drag_after_range_pick_never_hits_cells_underneath() 
     // 1) 框选 A1:B4，松开鼠标
     drag_grid(&mut app, &ctx, a1, b4);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:B4)");
-    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
-    assert_eq!(app.pick_drag, grid::FormulaPickDrag::None);
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 3, 1)));
+    assert_eq!(app.editor.pick_drag, grid::FormulaPickDrag::None);
     run_grid_frame(&mut app, &ctx, vec![]);
 
     // 2) 计算格内输入框覆盖区（=SUM(A1:B4) 会从 C2 向右延展覆盖到 D2）
@@ -10771,13 +10771,13 @@ fn formula_editor_click_and_drag_after_range_pick_never_hits_cells_underneath() 
         "点击输入框括号内内容不得穿透到底层单元格改写公式"
     );
     assert_eq!(
-        app.pick_rect,
+        app.editor.pick_rect,
         Some((0, 0, 3, 1)),
         "点击输入框不得把框选区扩到输入框下方单元格"
     );
     assert_eq!(app.editing.as_ref().unwrap().mode, EditMode::Edit);
-    assert!(app.pick_anchor.is_none());
-    assert!(app.pick_span.is_none());
+    assert!(app.editor.pick_anchor.is_none());
+    assert!(app.editor.pick_span.is_none());
     assert!(
         ctx.memory(|mem| mem.has_focus(egui::Id::new("grid_edit"))),
         "点击输入框后格内编辑器应保持焦点"
@@ -10792,7 +10792,7 @@ fn formula_editor_click_and_drag_after_range_pick_never_hits_cells_underneath() 
         "=SUM(A1:B4)",
         "在输入框内拖选文本绝不能触发底层网格框选"
     );
-    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 3, 1)));
     let (s, e) = app
         .editing
         .as_ref()
@@ -10925,7 +10925,7 @@ fn formula_editor_tall_cell_padding_click_does_not_fall_through_or_commit() {
     );
 
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:A3");
-    assert_eq!(app.pick_rect, Some((0, 0, 2, 0)));
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 2, 0)));
     assert!(ctx.memory(|mem| mem.has_focus(egui::Id::new("grid_edit"))));
 
     // 普通文本编辑下点击白底留白也不能误提交结束编辑
@@ -10980,7 +10980,7 @@ fn formula_editor_full_ui_click_cell_and_formula_bar_after_drag_pick() {
     }
     ui_frame(&mut app, &ctx, vec![]);
 
-    let pane = app.last_pane;
+    let pane = app.interaction.last_pane;
     let a1 = pane
         + egui::vec2(
             HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0,
@@ -11017,7 +11017,7 @@ fn formula_editor_full_ui_click_cell_and_formula_bar_after_drag_pick() {
         }],
     );
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:B4)");
-    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 3, 1)));
     ui_frame(&mut app, &ctx, vec![]);
 
     // 1) 全界面下多帧点击格内输入框括号区域：绝不穿透到下方单元格
@@ -11051,10 +11051,10 @@ fn formula_editor_full_ui_click_cell_and_formula_bar_after_drag_pick() {
         }],
     );
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:B4)");
-    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
+    assert_eq!(app.editor.pick_rect, Some((0, 0, 3, 1)));
 
     // 2) 再点击顶部编辑栏文本处（左起偏前位置）：无缝切换到编辑栏并落入括号内部光标，绝不误框选下方单元格
-    let fx_y = app.last_pane.y - ui_kit::FX_H * 0.5;
+    let fx_y = app.interaction.last_pane.y - ui_kit::FX_H * 0.5;
     let fx_click_inside = egui::pos2(248.0, fx_y);
     click(&mut app, &ctx, fx_click_inside);
     let ed = app.editing.as_ref().expect("编辑态必须保留");
@@ -11082,7 +11082,7 @@ fn formula_header_pick_drag_does_not_leak_when_clicking_editor_after_release() {
     let col_b = egui::pos2(HEAD_W + app.wb.sheets[0].cols.pos(1) + 12.0, HEAD_H / 2.0);
     drag_grid(&mut app, &ctx, col_a, col_b);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A:B");
-    assert_eq!(app.pick_drag, grid::FormulaPickDrag::None);
+    assert_eq!(app.editor.pick_drag, grid::FormulaPickDrag::None);
     run_grid_frame(&mut app, &ctx, vec![]);
 
     let sh = &app.wb.sheets[0];
@@ -11115,7 +11115,7 @@ fn formula_header_pick_drag_does_not_leak_when_clicking_editor_after_release() {
         }],
     );
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A:B");
-    assert!(app.pick_header_axis.is_none());
+    assert!(app.editor.pick_header_axis.is_none());
 }
 
 #[test]
@@ -11302,7 +11302,7 @@ fn unknown_ribbon_action_is_reported_to_the_user() {
     let ctx = egui::Context::default();
     app.ribbon_action("ThisCommandDoesNotExist", &ctx);
     assert_eq!(
-        app.unhandled_action.as_deref(),
+        app.app.unhandled_action.as_deref(),
         Some("ThisCommandDoesNotExist"),
         "未命中的命令必须留在 unhandled_action 里，不能只写日志"
     );
@@ -11313,7 +11313,7 @@ fn unknown_ribbon_action_is_reported_to_the_user() {
     );
     // 后续成功命令要把它清掉，避免一直挂着旧值
     app.ribbon_action("Undo", &ctx);
-    assert!(app.unhandled_action.is_none(), "成功命令后应清空未命中标记");
+    assert!(app.app.unhandled_action.is_none(), "成功命令后应清空未命中标记");
 }
 
 #[test]
@@ -11323,7 +11323,7 @@ fn macro_buttons_are_reachable_and_explain_missing_vba() {
     assert!(!app.wb.has_vba, "默认工作簿不该带宏");
     for action in ["MacroView", "MacroRun", "MacroExport"] {
         app.ribbon_action(action, &ctx);
-        assert!(app.unhandled_action.is_none(), "{action} 没有 dispatch 臂");
+        assert!(app.app.unhandled_action.is_none(), "{action} 没有 dispatch 臂");
         assert!(
             app.status.contains("没有 VBA"),
             "{action} 对无宏文件要给明确提示，实际：{}",
@@ -11338,7 +11338,7 @@ fn macro_run_button_opens_the_runner_when_vba_exists() {
     let ctx = egui::Context::default();
     app.wb.has_vba = true;
     app.ribbon_action("MacroRun", &ctx);
-    assert!(app.macro_run_dlg.is_some(), "运行宏按钮要打开宏名输入框");
+    assert!(app.dialogs.collab_chart_app.macro_run_dlg.is_some(), "运行宏按钮要打开宏名输入框");
 }
 
 #[test]
@@ -11346,11 +11346,11 @@ fn legacy_cf_and_dv_menus_are_reachable_from_the_ribbon() {
     let mut app = app();
     let ctx = egui::Context::default();
     app.ribbon_action("CfQuick", &ctx);
-    assert!(app.cf_quick, "条件格式快捷规则没打开");
-    assert!(app.unhandled_action.is_none(), "CfQuick 没有 dispatch 臂");
+    assert!(app.dialogs.cell_sheet.cf_quick, "条件格式快捷规则没打开");
+    assert!(app.app.unhandled_action.is_none(), "CfQuick 没有 dispatch 臂");
     app.ribbon_action("DvQuick", &ctx);
-    assert!(app.dv_quick, "数据验证快捷设置没打开");
-    assert!(app.unhandled_action.is_none(), "DvQuick 没有 dispatch 臂");
+    assert!(app.dialogs.data.dv_quick, "数据验证快捷设置没打开");
+    assert!(app.app.unhandled_action.is_none(), "DvQuick 没有 dispatch 臂");
 }
 
 #[test]
@@ -11365,7 +11365,7 @@ fn cf_quick_window_renders_without_panicking() {
         drawn += 1;
     });
     assert_eq!(drawn, 1);
-    assert!(app.cf_quick, "窗口自己不该被关掉");
+    assert!(app.dialogs.cell_sheet.cf_quick, "窗口自己不该被关掉");
 }
 
 /// UI-30 点击矩阵：把功能区 XML 里的每个动作都真跑一遍，任何落到兜底分支的
@@ -11410,7 +11410,7 @@ fn click_matrix_every_ribbon_action_is_handled() {
             eprintln!("[matrix] {action}");
         }
         app.ribbon_action(action, &ctx);
-        if let Some(miss) = app.unhandled_action.clone() {
+        if let Some(miss) = app.app.unhandled_action.clone() {
             unrouted.push(format!("{action} -> {miss}"));
         }
     }
@@ -11495,8 +11495,8 @@ fn ctrl_s_during_a_write_saves_the_next_edit_with_autosave_off() {
     let (_env, path) = saved_copy("manual-save-again", 1.0);
     let mut app = app();
     app.wb = sheetcore::xlsx::load(&path).unwrap();
-    app.show_start = false;
-    app.autosave = false;
+    app.workspace.show_start = false;
+    app.app.autosave = false;
     let ctx = egui::Context::default();
     app.wb.sheet_mut(0).set(0, 0, number(2.0));
     app.wb.dirty = true;
@@ -11957,18 +11957,18 @@ fn switching_tabs_keeps_values_selection_scroll_and_dirty_per_document() {
     app.wb.dirty = true;
     app.sel = (3, 2);
     app.sel_end = (3, 2);
-    app.zoom = 1.0;
-    app.scroll = egui::vec2(120.0, 240.0);
+    app.doc.view.zoom = 1.0;
+    app.doc.view.scroll = egui::vec2(120.0, 240.0);
 
     app.open_in_new_tab(std::path::PathBuf::new());
-    assert_eq!(app.tabs.len(), 2);
-    assert_eq!(app.active_tab, 1);
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert_eq!(app.workspace.active_tab, 1);
     assert!(
         app.wb.sheet(0).get(0, 0).is_none(),
         "新标签应该是空白文档"
     );
     assert_eq!(app.sel, (0, 0), "新标签选区应回到 A1");
-    assert_eq!(app.scroll.y, 0.0, "新标签滚动应回到顶部");
+    assert_eq!(app.doc.view.scroll.y, 0.0, "新标签滚动应回到顶部");
 
     // 文档 2：写值
     app.sel = (0, 0);
@@ -11978,14 +11978,14 @@ fn switching_tabs_keeps_values_selection_scroll_and_dirty_per_document() {
     assert!(app.wb.dirty);
 
     app.switch_tab(0);
-    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.workspace.active_tab, 0);
     assert_eq!(
         app.wb.sheet(0).get(0, 0).map(|c| c.value.display()),
         Some("doc1".to_string()),
         "切回来拿到的不是文档 1 的内容"
     );
     assert_eq!(app.sel, (3, 2), "文档 1 的选区没被记住");
-    assert!(app.scroll.y > 200.0, "文档 1 的滚动位置没被记住");
+    assert!(app.doc.view.scroll.y > 200.0, "文档 1 的滚动位置没被记住");
     assert!(app.wb.dirty, "文档 1 的未保存标记丢了");
 
     app.switch_tab(1);
@@ -12062,7 +12062,7 @@ fn background_save_finishes_in_its_own_tab_after_switching() {
     app.commit_edit(None);
     assert!(app.wb.dirty, "文档 2 应该是脏的");
 
-    assert!(matches!(&app.tabs[0], TabSlot::Parked(d) if d.tasks.saving.is_some()),
+    assert!(matches!(&app.workspace.tabs[0], TabSlot::Parked(d) if d.core.tasks.saving.is_some()),
         "文档 1 的保存任务应随标签挂起");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -12071,7 +12071,7 @@ fn background_save_finishes_in_its_own_tab_after_switching() {
         assert!(std::time::Instant::now() < deadline, "文档 1 后台保存超时：{}", app.status);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(matches!(&app.tabs[0], TabSlot::Parked(d) if !d.wb.dirty && d.tasks.autosave_retry_at.is_none()),
+    assert!(matches!(&app.workspace.tabs[0], TabSlot::Parked(d) if !d.core.wb.dirty && d.core.tasks.autosave_retry_at.is_none()),
         "文档 1 后台保存失败：{}", app.status);
 
     // 文档 1：文件里应该有值、脏标记清掉
@@ -12117,10 +12117,10 @@ fn switching_tabs_cancels_inflight_recalc_and_keeps_other_doc_intact() {
         "切到新标签后旧文档的重算状态不该带过来"
     );
     // 取消信号必须真的打到旧文档自己的标志位上（状态栏随后会被「已新建标签」覆盖）
-    match &app.tabs[0] {
+    match &app.workspace.tabs[0] {
         TabSlot::Parked(doc) => {
             let flag = doc
-                .tasks
+                .core.tasks
                 .recalc_cancel
                 .as_ref()
                 .expect("旧文档应保留自己的重算取消标志");
@@ -12176,7 +12176,7 @@ fn recalc_result_from_another_document_is_discarded_even_if_epoch_matches() {
     let mut foreign = sheetcore::model::Workbook::new_blank();
     foreign.sheet_mut(0).set(0, 0, text("FOREIGN"));
     let deps = sheetcore::formula::deps::Deps::build(&foreign);
-    let epoch_now = app.wb_epoch;
+    let epoch_now = app.workspace.wb_epoch;
     let (tx, rx) = std::sync::mpsc::channel();
     app.tasks.open_rx = Some(rx);
     tx.send(OpenMsg::RecalcedWb(Box::new(foreign), Box::new(deps), epoch_now, doc1_gen, true))
@@ -12197,7 +12197,7 @@ fn recalc_result_from_another_document_is_discarded_even_if_epoch_matches() {
     tx2.send(OpenMsg::RecalcedWb(
         Box::new(mine),
         Box::new(deps2),
-        app.wb_epoch,
+        app.workspace.wb_epoch,
         app.doc_gen,
         true,
     ))
@@ -13015,8 +13015,8 @@ fn a11y_split_menu_items_appear_when_popup_forced_open() {
         ("FormatAsTable", &["插入表格"]),
     ];
     for (id, wants) in cases {
-        let menu = app.ribbon.find_menu(id).unwrap_or_else(|| panic!("找不到 {id} 菜单"));
-        app.ribbon_popup = Some(crate::ribbon::ui::Popup {
+        let menu = app.chrome.ribbon.find_menu(id).unwrap_or_else(|| panic!("找不到 {id} 菜单"));
+        app.chrome.ribbon_popup = Some(crate::ribbon::ui::Popup {
             kind: crate::ribbon::ui::PopupKind::Menu(menu),
             pos: egui::pos2(320.0, 140.0),
             opened_at: 0.0,
@@ -13028,12 +13028,12 @@ fn a11y_split_menu_items_appear_when_popup_forced_open() {
         for want in wants {
             assert!(names.iter().any(|n| n == want), "{id} 菜单项「{want}」没进树：{:?}", &names[..names.len().min(20)]);
         }
-        app.ribbon_popup = None;
+        app.chrome.ribbon_popup = None;
     }
 
     // 画廊：PopupKind::Items，内容来自 find_dropdown
-    let items = app.ribbon.find_dropdown("CellStylesGallery").expect("找不到单元格样式画廊");
-    app.ribbon_popup = Some(crate::ribbon::ui::Popup {
+    let items = app.chrome.ribbon.find_dropdown("CellStylesGallery").expect("找不到单元格样式画廊");
+    app.chrome.ribbon_popup = Some(crate::ribbon::ui::Popup {
         kind: crate::ribbon::ui::PopupKind::Items(items),
         pos: egui::pos2(320.0, 140.0),
         opened_at: 0.0,
@@ -13401,7 +13401,7 @@ fn filtered_cut_tracks_source_rows_for_formulas_clearing_and_undo() {
     app.sel = (9, 1);
     app.sel_end = (11, 1);
     app.clip_copy(true, &ctx);
-    let from_windows = app.clip_stamp.as_ref().unwrap().replace('\n', "\r\n");
+    let from_windows = app.clipboard.clip_stamp.as_ref().unwrap().replace('\n', "\r\n");
     app.sel = (19, 3);
     app.sel_end = app.sel;
     app.clip_paste(false, Some(from_windows));
@@ -13422,7 +13422,7 @@ fn filtered_cut_tracks_source_rows_for_formulas_clearing_and_undo() {
     app.sel = (9, 1);
     app.sel_end = (11, 1);
     app.clip_copy(false, &ctx);
-    let from_windows_copy = app.clip_stamp.as_ref().unwrap().replace('\n', "\r\n");
+    let from_windows_copy = app.clipboard.clip_stamp.as_ref().unwrap().replace('\n', "\r\n");
     app.sel = (19, 3);
     app.sel_end = app.sel;
     app.clip_paste(false, Some(from_windows_copy));
@@ -13579,31 +13579,31 @@ fn gap9_fn_wizard_prefills_existing_formula_and_name_box_full_features() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.open_fn_wizard();
-    let wiz = app.fn_wizard.as_ref().expect("向导应打开");
+    let wiz = app.dialogs.formula.fn_wizard.as_ref().expect("向导应打开");
     assert_eq!(wiz.name, "VLOOKUP");
     assert_eq!(wiz.args, vec!["A2", "B1:D10", "3", "FALSE"]);
-    app.fn_wizard = None;
+    app.dialogs.formula.fn_wizard = None;
 
     // 2) 名称框支持 $A$1、跨表 'Sheet 2'!$B$2:$D$4、整列 A:C、整行 2:4
-    app.name_buf = "$C$5".into();
+    app.editor.name_buf = "$C$5".into();
     app.goto_name();
     assert_eq!((app.sel, app.sel_end), ((4, 2), (4, 2)));
 
-    app.name_buf = "A:C".into();
+    app.editor.name_buf = "A:C".into();
     app.goto_name();
     assert_eq!((app.sel, app.sel_end), ((0, 0), (1_048_575, 2)));
 
-    app.name_buf = "2:4".into();
+    app.editor.name_buf = "2:4".into();
     app.goto_name();
     assert_eq!((app.sel, app.sel_end), ((1, 0), (3, 16_383)));
 
-    app.name_buf = "'Sheet 2'!$B$2:$C$4".into();
+    app.editor.name_buf = "'Sheet 2'!$B$2:$C$4".into();
     app.goto_name();
     assert_eq!(app.sheet_idx, 1);
     assert_eq!((app.sel, app.sel_end), ((1, 1), (3, 2)));
 
     // 3) 名称框输入合法新标识符 -> 创建定义名称 + 反显 + 撤销
-    app.name_buf = "Q1_Sales".into();
+    app.editor.name_buf = "Q1_Sales".into();
     app.goto_name();
     assert_eq!(app.matching_defined_name_for_sel().as_deref(), Some("Q1_Sales"));
     assert!(app.wb.names.iter().any(|(n, _, _)| n == "Q1_Sales"));
@@ -13682,16 +13682,16 @@ fn gap10_palette_cmdusage_toggles_and_mini_toolbar_aliases() {
     );
 
     // 3) 修复的 6 个 Ribbon Toggle 控件 checked 状态对齐
-    app.show_gridlines = false;
+    app.doc.view.show_gridlines = false;
     assert!(!app.ctl_state("ViewGridlines").checked);
-    app.show_headings = false;
+    app.doc.view.show_headings = false;
     assert!(!app.ctl_state("ViewHeadings").checked);
     app.wb.sheet_mut(0).page.gridlines = true;
     assert!(app.ctl_state("PrintGridlinesToggle").checked);
     assert!(app.ctl_state("PrintPrintGridlines").checked);
     app.wb.sheet_mut(0).page.headings = true;
     assert!(app.ctl_state("PrintHeadingsToggle").checked);
-    app.auto_share = true;
+    app.doc.collab.auto_share = true;
     assert!(app.ctl_state("AutoAutoShare").checked);
 
     // 4) ShowAllComments 与 FontGrow/FontShrink 别名
@@ -13727,11 +13727,11 @@ fn gap10_hyperlinks_formula_jump_and_dialog_prefill() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.open_hyperlink_dialog();
-    let (u, t, tip) = app.hyper_dlg.clone().expect("应打开并预填超链接编辑框");
+    let (u, t, tip) = app.dialogs.cell_sheet.hyper_dlg.clone().expect("应打开并预填超链接编辑框");
     assert_eq!(u, "#明细表!C5");
     assert_eq!(t, "查看明细");
     assert_eq!(tip, "跳转到明细表 C5");
-    app.hyper_dlg = None;
+    app.dialogs.cell_sheet.hyper_dlg = None;
 
     // 内部跨表跳转与同表 #A10 跳转
     let link = app.wb.sheet(0).hyperlinks.get(&(0, 0)).unwrap().clone();
@@ -13860,7 +13860,7 @@ fn gap10_picture_transforms_shapes_and_sparkline_batch_edit() {
     app.sel = (0, 4);
     app.sel_end = (1, 4);
     app.spark_open_edit();
-    let mut dlg = app.spark_dlg.take().expect("应打开批量编辑迷你图对话框");
+    let mut dlg = app.dialogs.cell_sheet.spark_dlg.take().expect("应打开批量编辑迷你图对话框");
     assert_eq!(dlg.source, "A1:C2");
     assert_eq!(dlg.location, "E1:E2");
     dlg.kind = sheetcore::sparkline::SparkKind::Column;
@@ -13940,7 +13940,7 @@ fn gap10_shortcuts_table_borders_general_note_and_new_sheet() {
     });
     let _ = ctx.run(raw, |c| app.handle_keys(c));
     assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).format.is_empty());
-    assert!(!app.show_formulas, "Ctrl+Shift+~ 不应误触发显示公式");
+    assert!(!app.doc.view.show_formulas, "Ctrl+Shift+~ 不应误触发显示公式");
 
     // Shift+F2 -> 打开批注编辑
     let mut raw = egui::RawInput::default();
@@ -13953,8 +13953,8 @@ fn gap10_shortcuts_table_borders_general_note_and_new_sheet() {
         modifiers: egui::Modifiers::SHIFT,
     });
     let _ = ctx.run(raw, |c| app.handle_keys(c));
-    assert!(app.note_edit.is_some(), "Shift+F2 应打开批注编辑器");
-    app.note_edit = None;
+    assert!(app.dialogs.note.note_edit.is_some(), "Shift+F2 应打开批注编辑器");
+    app.dialogs.note.note_edit = None;
 
     // Shift+F11 -> 新增工作表
     let n_before = app.wb.sheets.len();
@@ -14018,7 +14018,7 @@ fn v180_a5_name_box_defined_name_persists_after_xlsx_save() {
     app.wb = sheetcore::xlsx::load(&path).unwrap();
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.name_buf = "Rate_Month".into();
+    app.editor.name_buf = "Rate_Month".into();
     app.goto_name();
 
     assert!(app.wb.names_dirty, "名称框新建名称必须置 names_dirty=true");
@@ -14059,7 +14059,7 @@ fn v180_a6_overlapping_paste_special_comments_preserves_all_notes() {
 
     app.sel = (1, 0);
     app.sel_end = (1, 0);
-    app.ps_kind = 8; // 仅批注
+    app.dialogs.cell_sheet.ps_kind = 8; // 仅批注
     app.paste_special_apply_text(&ctx, None);
 
     let sh = app.wb.sheet(0);
@@ -14137,11 +14137,11 @@ fn v180_b5_confirming_warning_cannot_bypass_other_cell_stop_dv() {
     app.editing = Some(EditState::new("100".into()));
     let committed = app.commit_edit_fill_selection();
     assert!(!committed, "含 B2 Stop 规则时整批必须被直接拒绝");
-    assert!(app.dv_alert.is_none(), "存在 Stop 违例时不应弹出可强制放行的 Warning 框");
+    assert!(app.editor.dv_alert.is_none(), "存在 Stop 违例时不应弹出可强制放行的 Warning 框");
     assert!(app.wb.sheet(0).get(1, 1).is_none(), "B2 不得写入 100");
 
     // 即使人工置 dv_force_once=true，也不能绕过 B2 的 Stop 规则
-    app.dv_force_once = true;
+    app.editor.dv_force_once = true;
     app.editing = Some(EditState::new("100".into()));
     assert!(!app.commit_edit_fill_selection(), "dv_force_once 也不能绕过 Stop 规则");
     assert!(app.wb.sheet(0).get(1, 1).is_none(), "B2 仍不得写入 100");
@@ -14160,7 +14160,7 @@ fn v180_c2_print_studio_rejects_out_of_range_custom_pages() {
 
     let pdf_path = env.path("out_of_range.pdf");
     app.print_studio.scope = 0;
-    app.print_range = 2; // 自定义页码
+    app.dialogs.page_setup.print_range = 2; // 自定义页码
     app.print_studio.page_range_text = format!("{}", total + 1);
     app.export_pdf_from_studio_to(&pdf_path);
 
@@ -14182,8 +14182,8 @@ fn v180_d1_undo_rich_text_recalculates_dependent_formula() {
     app.wb.sheet_mut(0).set(0, 0, new_c.clone());
     app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Empty, formula: Some("=A1&\"!\"".into()) });
     sheetcore::formula::recalc_all(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build_after_recalc(&app.wb).into();
-    app.deps_built = true;
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build_after_recalc(&app.wb).into();
+    app.doc.calc.deps_built = true;
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("新版标题内容!".into()));
 
     app.undo.push_meta(
@@ -14242,8 +14242,8 @@ fn v180_d2_delegated_collab_guest_can_save_after_row_height_and_col_width_resize
         },
     );
     host.net = Some(host_net);
-    host.peer = Some(host_peer);
-    host.joined_doc = true;
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
 
     let guest_net = crate::net::join(
         2,
@@ -14255,12 +14255,12 @@ fn v180_d2_delegated_collab_guest_can_save_after_row_height_and_col_width_resize
     .unwrap();
     let mut guest = app();
     guest.wb = sheetcore::xlsx::load(&path).unwrap();
-    guest.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
     guest.net = Some(guest_net);
-    guest.peer = Some(sheetcore::sync::Peer::new(2));
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !guest.joined_doc && std::time::Instant::now() < deadline {
+    while !guest.doc.collab.joined_doc && std::time::Instant::now() < deadline {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -14278,13 +14278,13 @@ fn v180_d2_delegated_collab_guest_can_save_after_row_height_and_col_width_resize
     // 访客执行保存（委托宿主写盘并广播 Saved 回执）
     guest.save(false);
     assert!(
-        guest.delegated_save_pending.is_some(),
+        guest.doc.collab.delegated_save_pending.is_some(),
         "访客 save(false) 应向宿主发起委托保存而非被本地拦截: status={}",
         guest.status
     );
 
     let save_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while (guest.wb.dirty || guest.delegated_save_pending.is_some())
+    while (guest.wb.dirty || guest.doc.collab.delegated_save_pending.is_some())
         && std::time::Instant::now() < save_deadline
     {
         host.poll_net();
@@ -14293,7 +14293,7 @@ fn v180_d2_delegated_collab_guest_can_save_after_row_height_and_col_width_resize
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(!guest.wb.dirty, "宿主保存回执后访客应清脏标，status={}", guest.status);
-    assert!(guest.delegated_save_pending.is_none());
+    assert!(guest.doc.collab.delegated_save_pending.is_none());
 
     let reopened = sheetcore::xlsx::load(&path).unwrap();
     assert!(
@@ -14323,7 +14323,7 @@ fn v180_d4_external_rich_clipboard_paste_formats_only_preserves_style() {
     app.wb.sheet_mut(0).set(0, 0, text("保留原值"));
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.ps_kind = 3;
+    app.dialogs.cell_sheet.ps_kind = 3;
     app.paste_special_apply_rich(&ctx, Some("123.45".into()), Some(make_rich()));
 
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("保留原值".into()), "仅格式不应覆写目标值");
@@ -14359,12 +14359,12 @@ fn v180_d5_switching_sheet_tab_preserves_cross_sheet_format_painter() {
         s.bold = true;
         s.fill = Some([220, 235, 255]);
     });
-    app.painter_double = false;
+    app.clipboard.painter_double = false;
     app.ribbon_action("FormatPainter", &ctx);
-    assert!(app.format_painter.is_some());
+    assert!(app.clipboard.format_painter.is_some());
 
     assert!(app.switch_sheet_view(1), "切换到 Sheet2");
-    assert!(app.format_painter.is_some(), "切换工作表页签绝不能取消跨表格式刷");
+    assert!(app.clipboard.format_painter.is_some(), "切换工作表页签绝不能取消跨表格式刷");
 
     app.sel = (2, 2);
     app.sel_end = (2, 2);
@@ -14408,7 +14408,7 @@ fn v180_d6_format_painter_over_cow_threshold_copies_merges_and_cf_with_undo() {
     }
     app.sel = (0, 0);
     app.sel_end = (0, 1); // 源 1×2
-    app.painter_double = false;
+    app.clipboard.painter_double = false;
     app.ribbon_action("FormatPainter", &ctx);
 
     // 目标 10,000 × 2 = 20,000 格 (> COW_BATCH_THRESHOLD = 16,384)
@@ -14464,7 +14464,7 @@ fn v181_item1_paste_special_values_skips_filter_hidden_rows() {
 
     app.sel = (1, 1);
     app.sel_end = (3, 1); // 选中 B2:B4
-    app.ps_kind = 1; // 仅数值
+    app.dialogs.cell_sheet.ps_kind = 1; // 仅数值
     app.paste_special_apply_text(&ctx, None);
 
     let sh = app.wb.sheet(0);
@@ -14568,11 +14568,11 @@ fn v181_item5a_noncontiguous_multicol_copy_paste_shifts_formula_col_accurately()
     // 模拟 Ctrl 不连续选中 A1 与 C1
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.extra_sel = vec![(0, 2, 0, 2)];
+    app.doc.view.extra_sel = vec![(0, 2, 0, 2)];
     app.clip_copy(false, &ctx);
 
     // 普通粘贴至 E1
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.sel = (0, 4);
     app.sel_end = (0, 4);
     app.clip_paste(false, None);
@@ -14588,7 +14588,7 @@ fn v181_item5a_noncontiguous_multicol_copy_paste_shifts_formula_col_accurately()
     // 选择性粘贴公式至 E3 也应遵循实际源列坐标
     app.sel = (2, 4);
     app.sel_end = (2, 4);
-    app.ps_kind = 2; // 仅公式
+    app.dialogs.cell_sheet.ps_kind = 2; // 仅公式
     app.paste_special_apply_text(&ctx, None);
     assert_eq!(
         app.wb.sheet(0).get(2, 5).and_then(|c| c.formula.clone()).as_deref(),
@@ -14658,7 +14658,7 @@ fn v181_item6_name_box_does_not_shadow_existing_global_constant() {
     // 光标在 A1，于名称框输入已有常量名 Rate_Month
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.name_buf = "Rate_Month".into();
+    app.editor.name_buf = "Rate_Month".into();
     app.goto_name();
 
     assert_eq!(app.wb.names.len(), 1, "绝不能在同作用域追加第二个同名全局定义");
@@ -14711,7 +14711,7 @@ fn v181_item13_paste_special_dv_does_not_merge_into_show_error_false_rule() {
 
     app.sel = (0, 2);
     app.sel_end = (0, 2);
-    app.ps_kind = 9; // 仅数据验证
+    app.dialogs.cell_sheet.ps_kind = 9; // 仅数据验证
     app.paste_special_apply_text(&ctx, None);
 
     let c1_dv = sheetcore::dv::find(&app.wb.sheet(0).dv, 0, 2).expect("C1 应有数据验证规则");
@@ -14756,7 +14756,7 @@ fn v181_item14_format_painter_translates_relative_cf_references() {
     }
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.painter_double = false;
+    app.clipboard.painter_double = false;
     app.ribbon_action("FormatPainter", &ctx);
 
     app.sel = (0, 1);
@@ -14805,8 +14805,8 @@ fn v181_item15a_collab_guest_rejects_over_100k_row_heights_before_mutating() {
         },
     );
     host.net = Some(host_net);
-    host.peer = Some(host_peer);
-    host.joined_doc = true;
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
 
     let guest_net = crate::net::join(
         2,
@@ -14818,17 +14818,17 @@ fn v181_item15a_collab_guest_rejects_over_100k_row_heights_before_mutating() {
     .unwrap();
     let mut guest = app();
     guest.wb = sheetcore::xlsx::load(&path).unwrap();
-    guest.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
     guest.net = Some(guest_net);
-    guest.peer = Some(sheetcore::sync::Peer::new(2));
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !guest.joined_doc && std::time::Instant::now() < deadline {
+    while !guest.doc.collab.joined_doc && std::time::Instant::now() < deadline {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(guest.joined_doc);
+    assert!(guest.doc.collab.joined_doc);
 
     let orig_h = guest.wb.sheet(0).rows.size(0);
     let too_many: Vec<(u32, f32)> = (0..100_001u32).map(|r| (r, 42.0)).collect();
@@ -14876,8 +14876,8 @@ fn v181_item15b_collab_stale_save_receipt_does_not_ack_newer_guest_col_width() {
         },
     );
     host.net = Some(host_net);
-    host.peer = Some(host_peer);
-    host.joined_doc = true;
+    host.doc.collab.peer = Some(host_peer);
+    host.doc.collab.joined_doc = true;
 
     let guest_net = crate::net::join(
         2,
@@ -14889,12 +14889,12 @@ fn v181_item15b_collab_stale_save_receipt_does_not_ack_newer_guest_col_width() {
     .unwrap();
     let mut guest = app();
     guest.wb = sheetcore::xlsx::load(&path).unwrap();
-    guest.shared_client_source = Some((guest.doc_uid, path.clone()));
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, path.clone()));
     guest.net = Some(guest_net);
-    guest.peer = Some(sheetcore::sync::Peer::new(2));
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !guest.joined_doc && std::time::Instant::now() < deadline {
+    while !guest.doc.collab.joined_doc && std::time::Instant::now() < deadline {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -14902,7 +14902,7 @@ fn v181_item15b_collab_stale_save_receipt_does_not_ack_newer_guest_col_width() {
     assert!(guest.is_delegated_collab_client());
 
     // 模拟宿主在 T0 拍下保存快照：记录当时的 cell clock 与房间 watermark_seq
-    let t0_clock = host.peer.as_ref().unwrap().clock;
+    let t0_clock = host.doc.collab.peer.as_ref().unwrap().clock;
     let t0_wm = host.net.as_ref().unwrap().note_save_snapshot(t0_clock);
 
     // T1：在宿主 T0 保存尚未完成期间，访客调整了 A 列宽到 210
@@ -15058,12 +15058,12 @@ fn phase2_app_move_axis_headers_updates_charts_cfvo_pivots_sparklines_invalidate
     app.wb.pivots.push(pivot);
 
     // Prime CF/validation generations to verify move_axis_headers invalidates them.
-    app.cf_stats_gen = 77;
-    app.invalid_gen = 77;
+    app.caches.cf_stats_gen = 77;
+    app.caches.invalid_gen = 77;
     let gen0 = app.doc_gen;
     assert!(app.move_axis_headers(true, 1, 2, 5));
-    assert_eq!(app.cf_stats_gen, u64::MAX, "move_axis_headers must invalidate cf_stats_gen");
-    assert_eq!(app.invalid_gen, u64::MAX, "move_axis_headers must invalidate invalid_gen");
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX, "move_axis_headers must invalidate cf_stats_gen");
+    assert_eq!(app.caches.invalid_gen, u64::MAX, "move_axis_headers must invalidate invalid_gen");
     assert!(app.wb.dirty && app.doc_gen != gen0);
 
     // Rows 1..=2 moved to rows 3..=4 (1-based 4:5).
@@ -15174,13 +15174,13 @@ fn phase2_app_shift_cells_rewrites_cfvo_with_undo_and_preflight_blocks_overlappi
     app.wb.sheets.push(rules);
 
     // Local shift_cells on empty Data!A2:A3 (shift down) must rewrite foreign Bar CFVO and undo/redo cleanly.
-    app.cf_stats_gen = 55;
-    app.invalid_gen = 55;
+    app.caches.cf_stats_gen = 55;
+    app.caches.invalid_gen = 55;
     app.sel = (1, 0);
     app.sel_end = (2, 0);
     app.shift_cells(true, false);
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     let CfKind::Bar { min, max, .. } = &app.wb.sheet(1).cf.blocks[0].rules[0].kind else {
         panic!("expected bar rule");
     };
@@ -15283,15 +15283,15 @@ fn phase3_tx_shift_cells_sparse_and_metadata_detached_source_revisions_and_cache
     sheetcore::formula::recalc_all(&mut app.wb);
 
     // 1) Sparse-only shift_cells via WorkbookTx + revision log + cache invalidation + Undo/Redo.
-    app.cf_stats_gen = 42;
-    app.invalid_gen = 42;
+    app.caches.cf_stats_gen = 42;
+    app.caches.invalid_gen = 42;
     let gen0 = app.doc_gen;
     app.sel = (1, 0);
     app.sel_end = (1, 0);
     app.shift_cells(true, false);
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
-    assert!(app.cf_cache.is_none());
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
+    assert!(app.caches.cf_cache.is_none());
     assert!(app.wb.dirty && app.doc_gen != gen0);
     assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
     assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(10.0));
@@ -15301,15 +15301,15 @@ fn phase3_tx_shift_cells_sparse_and_metadata_detached_source_revisions_and_cache
         Some("=Data!A3+Data!A4")
     );
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(30.0));
-    let rev_entries: Vec<_> = app.rev.iter().filter(|e| e.label == "插入单元格").collect();
+    let rev_entries: Vec<_> = app.doc.audit.rev.iter().filter(|e| e.label == "插入单元格").collect();
     assert_eq!(rev_entries.len(), 2, "must record one revision per affected sheet");
     assert_eq!(app.undo.depth(), (1, 0));
 
-    app.cf_stats_gen = 88;
-    app.invalid_gen = 88;
+    app.caches.cf_stats_gen = 88;
+    app.caches.invalid_gen = 88;
     assert!(app.apply_undo(false), "{}", app.status);
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(10.0));
     assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(20.0));
     assert_eq!(
@@ -15349,14 +15349,14 @@ fn phase3_tx_shift_cells_sparse_and_metadata_detached_source_revisions_and_cache
         cols: 2,
         csv_opts: None,
     });
-    let rev_before = app.rev.len();
-    app.cf_stats_gen = 99;
-    app.invalid_gen = 99;
+    let rev_before = app.doc.audit.rev.len();
+    app.caches.cf_stats_gen = 99;
+    app.caches.invalid_gen = 99;
     app.sel = (1, 1);
     app.sel_end = (1, 1);
     app.shift_cells(true, false);
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert!(
         app.status.contains("部分数据源的绑定区域已失效"),
         "expected detached-source suffix, got: {}",
@@ -15367,7 +15367,7 @@ fn phase3_tx_shift_cells_sparse_and_metadata_detached_source_revisions_and_cache
     assert!(!app.wb.sheet(0).notes.contains_key(&CellRef::new(2, 1)));
     assert_eq!(app.wb.names[0].2, "Data!$B$4");
     assert!(
-        app.rev.len() > rev_before,
+        app.doc.audit.rev.len() > rev_before,
         "metadata-only structural cell shift must still emit a revision entry"
     );
     assert_eq!(app.undo.depth(), (2, 0));
@@ -15478,11 +15478,11 @@ fn phase3_tx_structural_and_move_axis_headers_undo_redo_objects_and_caches() {
     sheetcore::formula::recalc_all(&mut app.wb);
 
     // 1) Structural InsertRows via WorkbookTx
-    app.cf_stats_gen = 11;
-    app.invalid_gen = 11;
+    app.caches.cf_stats_gen = 11;
+    app.caches.invalid_gen = 11;
     app.structural(Structural::InsertRows { at: 1, n: 2 });
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(50.0));
     assert_eq!(app.wb.sheet(1).charts[0].series[0].val_ref, "Data!$B$4:$B$5");
     assert_eq!(app.wb.sheet(1).sparklines[0].rect, (3, 1, 4, 1));
@@ -15509,11 +15509,11 @@ fn phase3_tx_structural_and_move_axis_headers_undo_redo_objects_and_caches() {
     assert_eq!(app.wb.sheet(1).charts[0].series[0].val_ref, "Data!$B$4:$B$5");
 
     // 3) move_axis_headers (rows & cols) via WorkbookTx + Undo/Redo
-    app.cf_stats_gen = 22;
-    app.invalid_gen = 22;
+    app.caches.cf_stats_gen = 22;
+    app.caches.invalid_gen = 22;
     assert!(app.move_axis_headers(true, 3, 2, 1));
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(app.wb.sheet(1).charts[0].series[0].val_ref, "Data!$B$2:$B$3");
     assert_eq!(app.wb.sheet(1).sparklines[0].rect, (1, 1, 2, 1));
     assert_eq!(app.wb.pivots[0].spec.source, (1, 0, 2, 1));
@@ -15543,7 +15543,7 @@ fn phase3_tx_sheet_tab_rename_move_copy_delete_undo_redo_preserves_views_and_for
     assert_eq!(app.wb.sheets.len(), 2);
     assert_eq!(app.sheet_idx, 1);
     assert_eq!(app.wb.sheet(1).name, "Sheet2");
-    assert_eq!(app.sheet_views.get(&s1_id).map(|v| v.sel), Some((3, 2)));
+    assert_eq!(app.doc.view.sheet_views.get(&s1_id).map(|v| v.sel), Some((3, 2)));
     let s2_id = app.wb.sheets[1].identity;
 
     app.wb.sheets[1].set(0, 0, formula("=Sheet1!A1*2"));
@@ -15559,11 +15559,11 @@ fn phase3_tx_sheet_tab_rename_move_copy_delete_undo_redo_preserves_views_and_for
     assert_eq!(app.undo.depth(), depth_before_bad);
 
     // 3) Valid rename rewrites formula qualifier and invalidates caches.
-    app.cf_stats_gen = 33;
-    app.invalid_gen = 33;
+    app.caches.cf_stats_gen = 33;
+    app.caches.invalid_gen = 33;
     assert!(app.set_sheet_name(0, "Sales"));
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(
         app.wb.sheet(1).get(0, 0).unwrap().formula.as_deref(),
         Some("='Sales'!A1*2")
@@ -15582,7 +15582,7 @@ fn phase3_tx_sheet_tab_rename_move_copy_delete_undo_redo_preserves_views_and_for
     assert_eq!(app.wb.sheets.len(), 3);
     assert_eq!(app.sheet_idx, 0);
     assert_eq!(app.wb.sheet(0).name, "Sales (2)");
-    assert_eq!(app.sheet_views.get(&s2_id).map(|v| v.sel), Some((5, 1)));
+    assert_eq!(app.doc.view.sheet_views.get(&s2_id).map(|v| v.sel), Some((5, 1)));
 
     // 6) Delete "Sales" (index 2); Sheet2 formula becomes #REF!.
     app.delete_sheet(2);
@@ -15656,18 +15656,18 @@ fn phase3_tx_sheet_tab_undo_redo_preserves_other_sheet_views_without_index_corru
     // Seed distinct views on A, B, and C.
     app.sel = (2, 1);
     app.sel_end = (2, 1);
-    app.scroll = egui::vec2(3.0, 4.0);
-    app.zoom = 1.1;
+    app.doc.view.scroll = egui::vec2(3.0, 4.0);
+    app.doc.view.zoom = 1.1;
     assert!(app.switch_sheet_view(1));
     app.sel = (7, 2);
     app.sel_end = (7, 2);
-    app.scroll = egui::vec2(11.0, 12.0);
-    app.zoom = 1.4;
+    app.doc.view.scroll = egui::vec2(11.0, 12.0);
+    app.doc.view.zoom = 1.4;
     assert!(app.switch_sheet_view(2));
     app.sel = (99, 25);
     app.sel_end = (99, 25);
-    app.scroll = egui::vec2(13.0, 14.0);
-    app.zoom = 1.5;
+    app.doc.view.scroll = egui::vec2(13.0, 14.0);
+    app.doc.view.zoom = 1.5;
 
     // 1) Delete A (index 0) while active on C (index 2 -> 1), then Undo -> [A, B, C].
     //    `B` now sits at index 1; Undo must NOT overwrite B's saved view with C's live view.
@@ -15680,36 +15680,36 @@ fn phase3_tx_sheet_tab_undo_redo_preserves_other_sheet_views_without_index_corru
     assert_eq!(app.wb.sheet(0).identity, a_id);
     assert_eq!(app.wb.sheet(1).identity, b_id);
     assert_eq!(app.wb.sheet(2).identity, c_id);
-    let b_view = app.sheet_views.get(&b_id).expect("B view must survive");
+    let b_view = app.doc.view.sheet_views.get(&b_id).expect("B view must survive");
     assert_eq!(b_view.scroll, egui::vec2(11.0, 12.0));
     assert!((b_view.zoom - 1.4).abs() < f32::EPSILON);
     // Verify C's live/saved view was not lost either.
     assert!(app.switch_sheet_view(2));
-    assert_eq!(app.scroll, egui::vec2(13.0, 14.0));
-    assert!((app.zoom - 1.5).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.scroll, egui::vec2(13.0, 14.0));
+    assert!((app.doc.view.zoom - 1.5).abs() < f32::EPSILON);
 
     // 2) Move B (index 1) to index 0 while active on B, then Undo -> [A, B, C].
     //    `A` now sits at index 0; Undo must NOT corrupt A's saved view with B's live view.
     assert!(app.switch_sheet_view(0));
     app.sel = (2, 1);
     app.sel_end = (2, 1);
-    app.scroll = egui::vec2(3.0, 4.0);
-    app.zoom = 1.1;
+    app.doc.view.scroll = egui::vec2(3.0, 4.0);
+    app.doc.view.zoom = 1.1;
     assert!(app.switch_sheet_view(1));
-    assert_eq!(app.scroll, egui::vec2(11.0, 12.0));
-    assert!((app.zoom - 1.4).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.scroll, egui::vec2(11.0, 12.0));
+    assert!((app.doc.view.zoom - 1.4).abs() < f32::EPSILON);
     assert!(app.swap_sheet_positions(1, 0));
     assert_eq!(app.sheet_idx, 0);
     assert_eq!(app.wb.sheet(0).identity, b_id);
     assert!(app.apply_undo(false), "{}", app.status);
     assert_eq!(app.wb.sheet(0).identity, a_id);
     assert_eq!(app.wb.sheet(1).identity, b_id);
-    let a_view = app.sheet_views.get(&a_id).expect("A view must survive");
+    let a_view = app.doc.view.sheet_views.get(&a_id).expect("A view must survive");
     assert_eq!(a_view.scroll, egui::vec2(3.0, 4.0));
     assert!((a_view.zoom - 1.1).abs() < f32::EPSILON);
     assert!(app.switch_sheet_view(1));
-    assert_eq!(app.scroll, egui::vec2(11.0, 12.0));
-    assert!((app.zoom - 1.4).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.scroll, egui::vec2(11.0, 12.0));
+    assert!((app.doc.view.zoom - 1.4).abs() < f32::EPSILON);
 
     // 3) Delete active sheet A -> lands on B, user scrolls B, then Undo restores A at index 0.
     //    B's updated live scroll/zoom must be saved under b_id (not lost or written to a_id).
@@ -15717,17 +15717,17 @@ fn phase3_tx_sheet_tab_undo_redo_preserves_other_sheet_views_without_index_corru
     app.delete_sheet(0);
     assert_eq!(app.sheet_idx, 0);
     assert_eq!(app.wb.sheet(0).identity, b_id);
-    app.scroll = egui::vec2(44.0, 55.0);
-    app.zoom = 1.75;
+    app.doc.view.scroll = egui::vec2(44.0, 55.0);
+    app.doc.view.zoom = 1.75;
     assert!(app.apply_undo(false), "{}", app.status);
     assert_eq!(app.wb.sheet(0).identity, a_id);
     assert_eq!(app.wb.sheet(1).identity, b_id);
-    let b_after = app.sheet_views.get(&b_id).expect("B view must be saved under b_id");
+    let b_after = app.doc.view.sheet_views.get(&b_id).expect("B view must be saved under b_id");
     assert_eq!(b_after.scroll, egui::vec2(44.0, 55.0));
     assert!((b_after.zoom - 1.75).abs() < f32::EPSILON);
     assert!(app.switch_sheet_view(1));
-    assert_eq!(app.scroll, egui::vec2(44.0, 55.0));
-    assert!((app.zoom - 1.75).abs() < f32::EPSILON);
+    assert_eq!(app.doc.view.scroll, egui::vec2(44.0, 55.0));
+    assert!((app.doc.view.zoom - 1.75).abs() < f32::EPSILON);
 }
 
 #[test]
@@ -15745,15 +15745,15 @@ fn phase4_tx_defined_names_name_box_and_manager_recalc_and_undo_redo() {
     app.sel_end = (1, 0);
     app.wb.names_dirty = false;
     app.wb.dirty = false;
-    app.cf_stats_gen = 19;
-    app.invalid_gen = 19;
+    app.caches.cf_stats_gen = 19;
+    app.caches.invalid_gen = 19;
     let gen0 = app.doc_gen;
-    app.name_buf = "Q1_Sales".into();
+    app.editor.name_buf = "Q1_Sales".into();
     app.goto_name();
     assert!(app.wb.names_dirty && app.wb.dirty);
     assert_ne!(app.doc_gen, gen0);
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(35.0));
     assert_eq!(app.wb.names.len(), 1);
     assert_eq!(app.wb.names[0].0, "Q1_Sales");
@@ -15838,13 +15838,13 @@ fn phase4_tx_chart_pivot_validation_autofit_undo_redo_and_caches() {
     app.open_chart_create_wizard(Some(sheetcore::charts::ChartKind::Column));
     let wiz = app.chart_studio.wizard.take().expect("chart wizard");
     app.wb.dirty = false;
-    app.cf_stats_gen = 51;
-    app.invalid_gen = 51;
+    app.caches.cf_stats_gen = 51;
+    app.caches.invalid_gen = 51;
     let gen0 = app.doc_gen;
     app.insert_chart_in_memory(wiz.preview_chart);
     assert!(app.wb.dirty && app.doc_gen != gen0);
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(app.wb.sheet(0).charts.len(), 1);
     assert!(app.apply_undo(false), "{}", app.status);
     assert!(app.wb.sheet(0).charts.is_empty());
@@ -15862,20 +15862,20 @@ fn phase4_tx_chart_pivot_validation_autofit_undo_redo_and_caches() {
     app.create_pivot_from_wizard(pwiz);
     let ep1 = app.wb.coord_epoch();
     assert!(ep1 > ep0, "creating pivot on new sheet must advance coord_epoch");
-    assert_eq!(app.last_seen_coord_epoch, ep1);
+    assert_eq!(app.doc.calc.last_seen_coord_epoch, ep1);
     assert!(app.pivot_ui.options_pivot_id.is_none());
     assert_eq!(app.wb.sheets.len(), 2);
     assert_eq!(app.wb.pivots.len(), 1);
     assert!(app.apply_undo(false), "{}", app.status);
     let ep2 = app.wb.coord_epoch();
     assert!(ep2 > ep1, "undoing pivot with inserted sheet must advance coord_epoch");
-    assert_eq!(app.last_seen_coord_epoch, ep2);
+    assert_eq!(app.doc.calc.last_seen_coord_epoch, ep2);
     assert_eq!(app.wb.sheets.len(), 1);
     assert!(app.wb.pivots.is_empty());
     assert!(app.apply_undo(true), "{}", app.status);
     let ep3 = app.wb.coord_epoch();
     assert!(ep3 > ep2, "redoing pivot with inserted sheet must advance coord_epoch");
-    assert_eq!(app.last_seen_coord_epoch, ep3);
+    assert_eq!(app.doc.calc.last_seen_coord_epoch, ep3);
     assert_eq!(app.wb.sheets.len(), 2);
     assert_eq!(app.wb.pivots.len(), 1);
 
@@ -15884,7 +15884,7 @@ fn phase4_tx_chart_pivot_validation_autofit_undo_redo_and_caches() {
     app.sel = (4, 0);
     app.sel_end = (4, 0);
     app.wb.dirty = false;
-    app.invalid_gen = 61;
+    app.caches.invalid_gen = 61;
     let gen_dv = app.doc_gen;
     assert!(app.replace_validation_rule(
         (4, 0, 4, 0),
@@ -15895,7 +15895,7 @@ fn phase4_tx_chart_pivot_validation_autofit_undo_redo_and_caches() {
         }),
     ));
     assert!(app.wb.dirty && app.doc_gen != gen_dv);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(app.wb.sheet(0).dv.len(), 1);
     assert!(app.apply_undo(false), "{}", app.status);
     assert!(app.wb.sheet(0).dv.is_empty());
@@ -15904,9 +15904,9 @@ fn phase4_tx_chart_pivot_validation_autofit_undo_redo_and_caches() {
 
     app.sel = (5, 0);
     app.sel_end = (6, 0);
-    app.invalid_gen = 62;
+    app.caches.invalid_gen = 62;
     app.reject_duplicates();
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
     assert_eq!(app.wb.sheet(0).dv.len(), 2);
     assert!(app.apply_undo(false), "{}", app.status);
     assert_eq!(app.wb.sheet(0).dv.len(), 1);
@@ -15951,7 +15951,7 @@ fn phase4_tx_ai_agent_cell_batch_and_comments_meta_undo_recalc_revision() {
         exported_files: Vec::new(),
     });
 
-    let rev0 = app.rev.len();
+    let rev0 = app.doc.audit.rev.len();
     // 1) AI set_cells (values + style) via CellBatchIntent / execute_cell_batch_tx.
     let tc1 = crate::ai_agent::ToolCallSpec {
         name: "set_cells".into(),
@@ -15967,10 +15967,10 @@ fn phase4_tx_ai_agent_cell_batch_and_comments_meta_undo_recalc_revision() {
     assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(20.0));
     assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
     assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(1, 0)).format, "#,##0.00");
-    assert!(app.rev.len() > rev0, "AI set_cells must record revision deltas");
+    assert!(app.doc.audit.rev.len() > rev0, "AI set_cells must record revision deltas");
 
     // 2) AI fill_formula_range via CellBatchIntent / execute_cell_batch_tx.
-    let rev1 = app.rev.len();
+    let rev1 = app.doc.audit.rev.len();
     let tc2 = crate::ai_agent::ToolCallSpec {
         name: "fill_formula_range".into(),
         arguments: serde_json::json!({
@@ -15981,7 +15981,7 @@ fn phase4_tx_ai_agent_cell_batch_and_comments_meta_undo_recalc_revision() {
     let _ = app.execute_ai_tool(&tc2, &ctx);
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(30.0));
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(60.0));
-    assert!(app.rev.len() > rev1, "AI fill_formula_range must record revision deltas");
+    assert!(app.doc.audit.rev.len() > rev1, "AI fill_formula_range must record revision deltas");
 
     // 3) Later non-overlapping user edit on D10: AI group undo (`prepare_group_undo`)
     //    must still commute past D10 because `TxDelta::CellBatch` participates in `simple_cells()`.
@@ -16029,7 +16029,7 @@ fn phase4_tx_coord_epoch_monotonic_across_local_undo_and_room_cell_shift() {
     app.wb.sheets[0].set(3, 0, number(30.0));
 
     let mut prev_epoch = app.wb.coord_epoch();
-    assert_eq!(app.last_seen_coord_epoch, prev_epoch);
+    assert_eq!(app.doc.calc.last_seen_coord_epoch, prev_epoch);
     let mut assert_advanced = |app: &mut SheetApp, step: &str| {
         let cur = app.wb.coord_epoch();
         assert!(
@@ -16037,53 +16037,53 @@ fn phase4_tx_coord_epoch_monotonic_across_local_undo_and_room_cell_shift() {
             "{step}: expected coord_epoch to advance monotonically ({cur} <= {prev_epoch})"
         );
         assert_eq!(
-            app.last_seen_coord_epoch, cur,
+            app.doc.calc.last_seen_coord_epoch, cur,
             "{step}: SheetApp::last_seen_coord_epoch must stay synced"
         );
-        assert_eq!(app.cf_stats_gen, u64::MAX, "{step}: cf_stats_gen must invalidate");
-        assert_eq!(app.invalid_gen, u64::MAX, "{step}: invalid_gen must invalidate");
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX, "{step}: cf_stats_gen must invalidate");
+        assert_eq!(app.caches.invalid_gen, u64::MAX, "{step}: invalid_gen must invalidate");
         prev_epoch = cur;
     };
 
     // 1) Local Structural InsertRows
-    app.cf_stats_gen = 1;
-    app.invalid_gen = 1;
+    app.caches.cf_stats_gen = 1;
+    app.caches.invalid_gen = 1;
     app.structural(sheetcore::structural::Structural::InsertRows { at: 1, n: 1 });
     assert_advanced(&mut app, "Structural::InsertRows");
 
     // 2) Local CellShift (insert down)
-    app.cf_stats_gen = 2;
-    app.invalid_gen = 2;
+    app.caches.cf_stats_gen = 2;
+    app.caches.invalid_gen = 2;
     app.sel = (2, 0);
     app.sel_end = (2, 0);
     app.shift_cells(true, false);
     assert_advanced(&mut app, "CellShift");
 
     // 3) Local AxisPermute (move_axis_headers)
-    app.cf_stats_gen = 3;
-    app.invalid_gen = 3;
+    app.caches.cf_stats_gen = 3;
+    app.caches.invalid_gen = 3;
     assert!(app.move_axis_headers(true, 3, 1, 1));
     assert_advanced(&mut app, "AxisPermute");
 
     // 4) Local SheetTab (add_sheet + rename)
-    app.cf_stats_gen = 4;
-    app.invalid_gen = 4;
+    app.caches.cf_stats_gen = 4;
+    app.caches.invalid_gen = 4;
     app.add_sheet();
     assert_advanced(&mut app, "SheetTab::Append");
 
-    app.cf_stats_gen = 5;
-    app.invalid_gen = 5;
+    app.caches.cf_stats_gen = 5;
+    app.caches.invalid_gen = 5;
     assert!(app.set_sheet_name(1, "Summary"));
     assert_advanced(&mut app, "SheetTab::Rename");
 
     // 5) Undo & Redo must advance coord_epoch monotonically (never roll back)
-    app.cf_stats_gen = 6;
-    app.invalid_gen = 6;
+    app.caches.cf_stats_gen = 6;
+    app.caches.invalid_gen = 6;
     assert!(app.apply_undo(false), "{}", app.status);
     assert_advanced(&mut app, "Undo SheetTab::Rename");
 
-    app.cf_stats_gen = 7;
-    app.invalid_gen = 7;
+    app.caches.cf_stats_gen = 7;
+    app.caches.invalid_gen = 7;
     assert!(app.apply_undo(true), "{}", app.status);
     assert_advanced(&mut app, "Redo SheetTab::Rename");
 
@@ -16097,8 +16097,8 @@ fn phase4_tx_coord_epoch_monotonic_across_local_undo_and_room_cell_shift() {
         sheetcore::cell_shift_patch::CellShiftPatch::prepare(&app.wb, 0, shift)
             .expect("prepare room CellShiftPatch"),
     );
-    app.cf_stats_gen = 8;
-    app.invalid_gen = 8;
+    app.caches.cf_stats_gen = 8;
+    app.caches.invalid_gen = 8;
     assert!(app.commit_room_cell_shift(
         2,
         101,
@@ -16108,8 +16108,8 @@ fn phase4_tx_coord_epoch_monotonic_across_local_undo_and_room_cell_shift() {
     ));
     assert_advanced(&mut app, "Room CellShiftCommitted Forward");
 
-    app.cf_stats_gen = 9;
-    app.invalid_gen = 9;
+    app.caches.cf_stats_gen = 9;
+    app.caches.invalid_gen = 9;
     assert!(app.commit_room_cell_shift(
         2,
         101,
@@ -16335,16 +16335,16 @@ fn phase6_a2_ai_cell_batch_preserves_and_restores_rich_runs_on_undo_redo() {
 
     // 3) undo_last_ai_change restores exact text AND exact 2 RichRuns on both A1 and B1,
     //    invalidating render caches cleanly.
-    app.cf_stats_gen = 55;
-    app.invalid_gen = 55;
+    app.caches.cf_stats_gen = 55;
+    app.caches.invalid_gen = 55;
     app.undo_last_ai_change();
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("Revenue total".into()));
     assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)), Some(&a1_runs));
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("Margin pct".into()));
     assert_eq!(app.wb.sheet(0).formula_of(0, 1), None);
     assert_eq!(app.wb.sheet(0).rich.get(&(0, 1)), Some(&b1_runs));
-    assert_eq!(app.cf_stats_gen, u64::MAX);
-    assert_eq!(app.invalid_gen, u64::MAX);
+    assert_eq!(app.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(app.caches.invalid_gen, u64::MAX);
 
     // 4) Redo clears rich runs and reapplies both AI writes.
     assert!(app.apply_undo(true), "{}", app.status);
@@ -16384,18 +16384,18 @@ fn phase6_p2b_apply_undo_shares_post_mutation_cache_and_epoch_effects() {
     let prime_caches_and_popups = |app: &mut SheetApp| {
         app.wb.dirty = false;
         app.tasks.last_edit = None;
-        app.cf_stats_gen = 77;
-        app.invalid_gen = 77;
+        app.caches.cf_stats_gen = 77;
+        app.caches.invalid_gen = 77;
         let _ = app.view_axes();
-        assert!(app.view_axes_cache.borrow().is_some());
-        assert!(app.normal_page_breaks.base_axes.borrow().is_some());
-        app.normal_page_breaks.formula_bar = Some((
+        assert!(app.caches.view_axes_cache.borrow().is_some());
+        assert!(app.caches.normal_page_breaks.base_axes.borrow().is_some());
+        app.caches.normal_page_breaks.formula_bar = Some((
             crate::grid_render_cache::FormulaBarKey {
                 sheet_id: app.wb.sheet(0).identity,
                 row: 0,
                 col: 0,
                 doc_gen: app.doc_gen,
-                wb_epoch: app.wb_epoch,
+                wb_epoch: app.workspace.wb_epoch,
                 cells: app.wb.sheet(0).cell_version().clone(),
                 style_rev: app.wb.sheet(0).display_style_revision(),
                 protected: false,
@@ -16423,14 +16423,14 @@ fn phase6_p2b_apply_undo_shares_post_mutation_cache_and_epoch_effects() {
             assert!(cur_epoch > prev_epoch, "{step}: coord_epoch must advance");
         }
         assert_eq!(
-            app.last_seen_coord_epoch, cur_epoch,
+            app.doc.calc.last_seen_coord_epoch, cur_epoch,
             "{step}: last_seen_coord_epoch must match wb.coord_epoch()"
         );
-        assert_eq!(app.cf_stats_gen, u64::MAX, "{step}: cf_stats_gen must invalidate");
-        assert_eq!(app.invalid_gen, u64::MAX, "{step}: invalid_gen must invalidate");
-        assert!(app.cf_cache.is_none(), "{step}: cf_cache must clear");
+        assert_eq!(app.caches.cf_stats_gen, u64::MAX, "{step}: cf_stats_gen must invalidate");
+        assert_eq!(app.caches.invalid_gen, u64::MAX, "{step}: invalid_gen must invalidate");
+        assert!(app.caches.cf_cache.is_none(), "{step}: cf_cache must clear");
         assert!(
-            app.normal_page_breaks.formula_bar.is_none(),
+            app.caches.normal_page_breaks.formula_bar.is_none(),
             "{step}: formula_bar cache must clear"
         );
         assert!(
@@ -16496,7 +16496,7 @@ fn phase6_p2b_apply_undo_shares_post_mutation_cache_and_epoch_effects() {
     )
     .unwrap();
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(75.0));
-    assert!(app.doc_gen > g3 && app.wb.dirty && app.last_seen_coord_epoch == e3);
+    assert!(app.doc_gen > g3 && app.wb.dirty && app.doc.calc.last_seen_coord_epoch == e3);
 
     prime_caches_and_popups(&mut app);
     let g4 = app.doc_gen;
@@ -16548,8 +16548,8 @@ fn phase7_r2_app_subtotal_replace_existing_overflow_atomic_and_success_undo_redo
         },
     );
     sheetcore::formula::recalc_all(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build_after_recalc(&app.wb).into();
-    app.deps_built = true;
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build_after_recalc(&app.wb).into();
+    app.doc.calc.deps_built = true;
     app.wb.dirty = false;
 
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(7.0));
@@ -16650,8 +16650,8 @@ fn review_interaction_ime_and_modified_enter_reach_both_editors() {
     for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         ui_frame(&mut app, &ctx, vec![]);
         let key = |key, modifiers| egui::Event::Key {
             key,
@@ -16687,7 +16687,7 @@ fn review_interaction_ime_and_modified_enter_reach_both_editors() {
         app.cancel_edit();
         app.sel = (0, 1);
         app.sel_end = (1, 1);
-        app.extra_sel = vec![(3, 1, 3, 1)];
+        app.doc.view.extra_sel = vec![(3, 1, 3, 1)];
         app.begin_edit_at(Some("=A1+1".into()), spot);
         ui_frame(&mut app, &ctx, vec![]);
         let mut modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
@@ -16698,8 +16698,8 @@ fn review_interaction_ime_and_modified_enter_reach_both_editors() {
         assert!(app.wb.sheet(0).get(2, 1).is_none());
         app.sel = (0, 3);
         app.sel_end = (1, 3);
-        app.extra_sel.clear();
-        app.nav_rect = None;
+        app.doc.view.extra_sel.clear();
+        app.interaction.nav_rect = None;
         app.begin_edit_at(Some("=A1:A2".into()), spot);
         ui_frame(&mut app, &ctx, vec![]);
         modifiers.shift = true;
@@ -16720,8 +16720,8 @@ fn review_interaction_in_cell_rich_replace_shortcut_undo_and_roundtrip() {
     let env = crate::test_env::TestEnv::new("interaction-rich");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = false;
-    app.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
     let old = vec![
         RichRun {
             bold: true,
@@ -16894,14 +16894,14 @@ fn review_interaction_native_file_drop_opens_workbook_then_csv_in_separate_tabs(
     let mut frame = eframe::Frame::_new_kittest();
     let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.csv_dlg.is_none() {
+    while app.dialogs.data.csv_dlg.is_none() {
         ui_frame(&mut app, &ctx, vec![]);
         assert!(std::time::Instant::now() < deadline, "{}", app.status);
         std::thread::yield_now();
     }
-    assert_eq!(app.tabs.len(), 2);
-    assert!(app.dropped_workbooks.is_empty());
-    app.csv_dlg.take();
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert!(app.workspace.dropped_workbooks.is_empty());
+    app.dialogs.data.csv_dlg.take();
     app.switch_tab(0);
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(46.));
 }
@@ -16919,7 +16919,7 @@ fn review_interaction_rich_fill_preserves_each_destination_on_undo() {
     app.wb.sheet_mut(0).rich.insert((3, 0), old.clone());
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.extra_sel = vec![(3, 0, 3, 0)];
+    app.doc.view.extra_sel = vec![(3, 0, 3, 0)];
     app.begin_edit(Some("新金额".into()));
     app.editing
         .as_mut()
@@ -16941,20 +16941,20 @@ fn review_interaction_rejected_draft_preserves_dropped_files() {
     let env = crate::test_env::TestEnv::new("dropped-files-after-validation");
     let ctx = egui::Context::default();
     let mut app = app();
-    app.show_start = false;
-    app.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
     let csv = env.path("waiting.csv");
     std::fs::write(&csv, "x\n1").unwrap();
     restrict_a1(&mut app);
-    app.dropped_workbooks.push_back(csv.clone());
+    app.workspace.dropped_workbooks.push_back(csv.clone());
     let _ = ctx.run(Default::default(), |ctx| app.open_dropped_workbooks(ctx));
-    assert!(app.drop_waits_for_edit);
-    assert_eq!(app.dropped_workbooks.front(), Some(&csv));
+    assert!(app.workspace.drop_waits_for_edit);
+    assert_eq!(app.workspace.dropped_workbooks.front(), Some(&csv));
     assert!(app.editing.is_some());
     app.editing.as_mut().unwrap().buf = "3".into();
     assert!(app.commit_edit(None));
     let _ = ctx.run(Default::default(), |ctx| app.open_dropped_workbooks(ctx));
-    assert!(app.csv_dlg.is_some() && app.dropped_workbooks.is_empty());
+    assert!(app.dialogs.data.csv_dlg.is_some() && app.workspace.dropped_workbooks.is_empty());
 }
 
 #[test]
@@ -16964,10 +16964,10 @@ fn review_interaction_copy_outline_follows_disjoint_sources_and_sheet_identity()
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.sel = (4, 2);
     app.sel_end = (5, 2);
-    app.extra_sel = vec![(0, 2, 1, 2)];
+    app.doc.view.extra_sel = vec![(0, 2, 1, 2)];
     app.clip_copy(false, &ctx);
-    let clip = app.clip.as_ref().unwrap();
-    let outline = &app.clip_outline;
+    let clip = app.clipboard.clip.as_ref().unwrap();
+    let outline = &app.clipboard.clip_outline;
     assert_eq!(
         outline.visible(clip.rect, &[3, 4, 5], &[], &[0], &[]),
         vec![(0, 2, 1, 2), (4, 2, 5, 2)]
@@ -17024,8 +17024,8 @@ fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
         for kind in ["chart", "picture", "width", "height"] {
             let ctx = egui::Context::default();
             let mut app = SheetApp::new_with_context(&ctx, None);
-            app.show_start = false;
-            app.has_open_workbook = true;
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
             if documents {
                 app.open_in_new_tab(std::path::PathBuf::new());
                 populate(app.wb.sheet_mut(0), false);
@@ -17047,7 +17047,7 @@ fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
                 _ => egui::pos2(HEAD_W / 2., HEAD_H + sh.rows.size(0)),
             };
             if kind == "chart" {
-                app.chart_sel = Some(0);
+                app.interaction.chart_sel = Some(0);
             }
             let end = pos + egui::vec2(70., 40.);
             for events in [
@@ -17058,7 +17058,7 @@ fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
                 run_grid_frame(&mut app, &ctx, events);
             }
             assert!(
-                app.layout_drag_target.is_some(),
+                app.interaction.layout_drag_target.is_some(),
                 "drag did not begin for {kind} (cross-document={documents}, position={pos:?}, status={})", app.status
             );
             assert_eq!(
@@ -17073,7 +17073,7 @@ fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
             };
             run_keys(&mut app, &ctx, vec![ctrl_key_event(key)]);
             let target = if documents {
-                assert_eq!(app.active_tab, 1);
+                assert_eq!(app.workspace.active_tab, 1);
                 0
             } else {
                 assert_eq!(app.sheet_idx, 1);
@@ -17086,7 +17086,7 @@ fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
                 vec![egui::Event::PointerMoved(end + egui::vec2(30., 10.))],
             );
             run_grid_frame(&mut app, &ctx, vec![button(end, false)]);
-            assert!(app.layout_drag_target.is_none());
+            assert!(app.interaction.layout_drag_target.is_none());
             assert!(app.undo.undo_label().is_none());
             assert_eq!(layout(app.wb.sheet(target)), untouched);
             if documents {
@@ -17159,9 +17159,9 @@ fn v192_cse_reverse_selection_writes_only_top_left_without_self_spill() {
     app.sel = (2, 1);
     app.sel_end = (0, 0);
     app.begin_edit_at(Some("=SEQUENCE(3,2)".into()), EditSpot::Grid);
-    app.cse_pending = true;
+    app.editor.cse_pending = true;
     assert!(app.commit_edit(None));
-    assert!(!app.cse_pending);
+    assert!(!app.editor.cse_pending);
 
     let sh = app.wb.sheet(0);
     assert_eq!(sh.formula_of(0, 0), Some("=SEQUENCE(3,2)"));
@@ -17185,9 +17185,9 @@ fn v192_cse_pending_clears_when_dv_alert_rejects_edit() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.begin_edit_at(Some("99".into()), EditSpot::Grid);
-    app.cse_pending = true;
+    app.editor.cse_pending = true;
     assert!(!app.commit_edit(None));
-    assert!(!app.cse_pending, "rejected DV edit must not leave cse_pending armed");
+    assert!(!app.editor.cse_pending, "rejected DV edit must not leave cse_pending armed");
 }
 
 #[test]
@@ -17215,7 +17215,7 @@ fn v192_office_paste_clears_stale_values_under_pasted_merge() {
     app.wb.sheet_mut(0).set(0, 1, number(500.0));
     app.wb.sheet_mut(0).set(0, 2, formula("=SUM(A1:B1)"));
     sheetcore::formula::recalc_all(&mut app.wb);
-    app.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
+    app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
     app.sel = (0, 0);
     app.sel_end = (0, 0);
 
@@ -17361,7 +17361,7 @@ fn shift_click_row_and_column_headers_extends_and_reanchors_selection() {
         r6,
         egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
     );
-    assert_eq!(app.extra_sel, vec![(0, 0, 0, 16_383)]);
+    assert_eq!(app.doc.view.extra_sel, vec![(0, 0, 0, 16_383)]);
     assert_eq!(app.sel_rect(), (3, 0, 6, 16_383));
 
     // 6. 右击已选多行内部（第 5 行）不得塌缩多行选区；右击区域外（第 10 行）再切换为单行
@@ -17376,15 +17376,15 @@ fn shift_click_row_and_column_headers_extends_and_reanchors_selection() {
     run_grid_frame(&mut app, &ctx, vec![secondary(r4, true)]);
     run_grid_frame(&mut app, &ctx, vec![secondary(r4, false)]);
     assert_eq!(app.sel_rect(), (3, 0, 6, 16_383), "右击多行选区内部应保留多行选区");
-    assert_eq!(app.extra_sel, vec![(0, 0, 0, 16_383)]);
-    app.ctx_menu = None;
+    assert_eq!(app.doc.view.extra_sel, vec![(0, 0, 0, 16_383)]);
+    app.interaction.ctx_menu = None;
 
     let r9 = row_pos(&app, 9);
     run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(r9)]);
     run_grid_frame(&mut app, &ctx, vec![secondary(r9, true)]);
     run_grid_frame(&mut app, &ctx, vec![secondary(r9, false)]);
     assert_eq!(app.sel_rect(), (9, 0, 9, 16_383), "右击选区外行号应切到该单行");
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
 }
 
 #[test]
@@ -17404,40 +17404,40 @@ fn shift_arrow_and_ctrl_shift_arrow_extend_whole_rows_and_cols_without_jumping_v
     // 整行选中第 2 行 → Shift+↓ 两次选中第 2–4 行，且横向滚动留在 0（不能跳到 XFD 列）
     app.sel = (1, 0);
     app.sel_end = (1, 16_383);
-    app.scroll = egui::Vec2::ZERO;
+    app.doc.view.scroll = egui::Vec2::ZERO;
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, true)]);
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, true)]);
     assert_eq!(app.sel_rect(), (1, 0, 3, 16_383));
-    assert_eq!(app.scroll.x, 0.0, "整行 Shift+↓ 不得把视口横向滚到 XFD");
+    assert_eq!(app.doc.view.scroll.x, 0.0, "整行 Shift+↓ 不得把视口横向滚到 XFD");
     // 整行选区下按 Shift+→/← 应保持整行且不跳视口
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowLeft, true)]);
     assert_eq!(app.sel_rect(), (1, 0, 3, 16_383));
-    assert_eq!(app.scroll.x, 0.0);
+    assert_eq!(app.doc.view.scroll.x, 0.0);
 
     // 整列选中 B 列 → Shift+→ 两次选中 B–D 列，且纵向滚动留在 0（不能跳到 1048576 行）
     app.sel = (0, 1);
     app.sel_end = (1_048_575, 1);
-    app.scroll = egui::Vec2::ZERO;
+    app.doc.view.scroll = egui::Vec2::ZERO;
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowRight, true)]);
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowRight, true)]);
     assert_eq!(app.sel_rect(), (0, 1, 1_048_575, 3));
-    assert_eq!(app.scroll.y, 0.0, "整列 Shift+→ 不得把视口纵向滚到 1048576 行");
+    assert_eq!(app.doc.view.scroll.y, 0.0, "整列 Shift+→ 不得把视口纵向滚到 1048576 行");
 
     // 整行选中第 1 行 → Ctrl+Shift+↓ 沿 A 列数据边界扩选到第 5 行，不跳横向滚动
     app.sel = (0, 0);
     app.sel_end = (0, 16_383);
-    app.scroll = egui::Vec2::ZERO;
+    app.doc.view.scroll = egui::Vec2::ZERO;
     run_keys(&mut app, &ctx, vec![ctrl_key(egui::Key::ArrowDown, true)]);
     assert_eq!(app.sel_rect(), (0, 0, 4, 16_383));
-    assert_eq!(app.scroll.x, 0.0);
+    assert_eq!(app.doc.view.scroll.x, 0.0);
 
     // 整列选中 A 列 → Ctrl+Shift+→ 沿第 1 行数据边界扩选到 D 列，不跳纵向滚动
     app.sel = (0, 0);
     app.sel_end = (1_048_575, 0);
-    app.scroll = egui::Vec2::ZERO;
+    app.doc.view.scroll = egui::Vec2::ZERO;
     run_keys(&mut app, &ctx, vec![ctrl_key(egui::Key::ArrowRight, true)]);
     assert_eq!(app.sel_rect(), (0, 0, 1_048_575, 3));
-    assert_eq!(app.scroll.y, 0.0);
+    assert_eq!(app.doc.view.scroll.y, 0.0);
 }
 
 #[test]
@@ -17459,12 +17459,12 @@ fn shift_click_header_while_editing_formula_extends_whole_axis_reference() {
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B:B");
     click_grid_mods(&mut app, &ctx, col_d, egui::Modifiers::SHIFT);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B:D");
-    assert_eq!(app.pick_rect, Some((0, 1, 1_048_575, 3)));
+    assert_eq!(app.editor.pick_rect, Some((0, 1, 1_048_575, 3)));
 
     app.editing = Some(EditState::new("=SUM(".into()));
-    app.pick_rect = None;
-    app.pick_anchor = None;
-    app.pick_span = None;
+    app.editor.pick_rect = None;
+    app.editor.pick_anchor = None;
+    app.editor.pick_span = None;
     let row_3 = {
         let sh = &app.wb.sheets[0];
         egui::pos2(HEAD_W * 0.5, HEAD_H + sh.rows.pos(2) + 8.0)
@@ -17477,7 +17477,7 @@ fn shift_click_header_while_editing_formula_extends_whole_axis_reference() {
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(3:3");
     click_grid_mods(&mut app, &ctx, row_6, egui::Modifiers::SHIFT);
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(3:6");
-    assert_eq!(app.pick_rect, Some((2, 0, 5, 16_383)));
+    assert_eq!(app.editor.pick_rect, Some((2, 0, 5, 16_383)));
 }
 
 #[test]
@@ -17532,7 +17532,7 @@ fn shift_drag_unselected_header_extends_selection_instead_of_moving_rows() {
         modifiers: m,
     }]);
 
-    assert!(app.header_move.is_none());
+    assert!(app.interaction.header_move.is_none());
     assert_eq!(app.sel_rect(), (1, 0, 5, 16_383));
     assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(5.0), "行数据不得被误移动");
     assert_eq!(app.wb.sheet(0).value(5, 0), Value::Number(6.0));
@@ -17583,7 +17583,7 @@ fn piu8_wizard_catalog_unbounded_variadic_args_and_in_place_edit_replace() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.open_fn_wizard();
-    let w = app.fn_wizard.take().unwrap();
+    let w = app.dialogs.formula.fn_wizard.take().unwrap();
     assert_eq!(w.name, "SUM");
     assert_eq!(&w.args[..4], &["A1", "B1", "C1", "D1"]);
     assert_eq!(w.args.len(), 5, "末尾非空的可变长函数应留出下一空槽");
@@ -17595,7 +17595,7 @@ fn piu8_wizard_catalog_unbounded_variadic_args_and_in_place_edit_replace() {
     app.sel = (0, 1);
     app.sel_end = (0, 1);
     app.open_fn_wizard();
-    let w = app.fn_wizard.take().unwrap();
+    let w = app.dialogs.formula.fn_wizard.take().unwrap();
     assert_eq!(w.name, "SUMIFS");
     assert_eq!(&w.args[..5], &["C:C", "A:A", "\"x\"", "B:B", "\">0\""]);
     assert_eq!(w.args.len(), 7, "成对可变长函数应追加一组两个空槽");
@@ -17607,7 +17607,7 @@ fn piu8_wizard_catalog_unbounded_variadic_args_and_in_place_edit_replace() {
     // 2) 编辑态打开 fx 修改整条公式时原地替换，绝不拼成 =SUM(...)SUM(...)
     app.editing = Some(EditState::new("=SUM(A1:A5)".into()));
     app.open_fn_wizard();
-    let mut w = app.fn_wizard.take().unwrap();
+    let mut w = app.dialogs.formula.fn_wizard.take().unwrap();
     assert!(w.editing);
     assert!(w.replace_span.is_some());
     w.args[0] = "A1:A10".into();
@@ -17619,7 +17619,7 @@ fn piu8_wizard_catalog_unbounded_variadic_args_and_in_place_edit_replace() {
     ed.caret = 10; // 光标位于 SUM(A1:A5) 内
     app.editing = Some(ed);
     app.open_fn_wizard();
-    let mut w = app.fn_wizard.take().unwrap();
+    let mut w = app.dialogs.formula.fn_wizard.take().unwrap();
     assert_eq!(w.name, "SUM");
     w.args[0] = "A1:A9".into();
     app.apply_fn_wizard(&w);
@@ -17630,7 +17630,7 @@ fn piu8_wizard_catalog_unbounded_variadic_args_and_in_place_edit_replace() {
     ed2.caret = 12;
     app.editing = Some(ed2);
     app.open_fn_wizard();
-    let mut w2 = app.fn_wizard.take().unwrap();
+    let mut w2 = app.dialogs.formula.fn_wizard.take().unwrap();
     assert_eq!(w2.name, "SUM");
     w2.args[0] = "B1:B20".into();
     app.apply_fn_wizard(&w2);
@@ -17655,10 +17655,10 @@ fn piu9_f4_guards_plain_text_and_cycles_pick_span_range_without_corruption() {
     app.editing = Some(EditState::new("=SUM(".into()));
     app.step_formula_point_ref(1, 0, false, false); // ArrowDown -> A2
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A2");
-    assert_eq!(app.pick_span, Some((5, 7)));
+    assert_eq!(app.editor.pick_span, Some((5, 7)));
     assert!(app.handle_f4_in_edit());
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM($A$2");
-    assert_eq!(app.pick_span, Some((5, 9)), "F4 后必须更新 pick_span 终点");
+    assert_eq!(app.editor.pick_span, Some((5, 9)), "F4 后必须更新 pick_span 终点");
     assert_eq!(app.editing.as_ref().unwrap().caret, 9);
     app.step_formula_point_ref(1, 0, true, false); // Shift+ArrowDown -> A2:A3
     assert_eq!(
@@ -17666,11 +17666,11 @@ fn piu9_f4_guards_plain_text_and_cycles_pick_span_range_without_corruption() {
         "=SUM(A2:A3",
         "扩选不能残留旧的 $2 碎片"
     );
-    assert_eq!(app.pick_span, Some((5, 10)));
+    assert_eq!(app.editor.pick_span, Some((5, 10)));
 
     // 3) 点选模式区域按 F4 同时循环两端点（四态全循环），且同步更新 pick_span
     app.editing = Some(EditState::new("=SUM(A1:C10".into()));
-    app.pick_span = Some((5, 11));
+    app.editor.pick_span = Some((5, 11));
     for (want_buf, want_span) in [
         ("=SUM($A$1:$C$10", (5, 15)),
         ("=SUM(A$1:C$10", (5, 13)),
@@ -17679,19 +17679,19 @@ fn piu9_f4_guards_plain_text_and_cycles_pick_span_range_without_corruption() {
     ] {
         assert!(app.handle_f4_in_edit());
         assert_eq!(app.editing.as_ref().unwrap().buf, want_buf);
-        assert_eq!(app.pick_span, Some(want_span));
+        assert_eq!(app.editor.pick_span, Some(want_span));
         assert_eq!(app.editing.as_ref().unwrap().caret, want_span.1);
     }
 
     // 跨表点选区域同样保留表名并循环两端点
     app.editing = Some(EditState::new("=SUM(Sheet2!A1:C10".into()));
-    app.pick_span = Some((5, 18));
+    app.editor.pick_span = Some((5, 18));
     assert!(app.handle_f4_in_edit());
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(Sheet2!$A$1:$C$10");
-    assert_eq!(app.pick_span, Some((5, 22)));
+    assert_eq!(app.editor.pick_span, Some((5, 22)));
 
     // 4) 非点选模式（pick_span == None）保持原有行为：=SUM(B2:C3) 末尾只循环 C3
-    app.pick_span = None;
+    app.editor.pick_span = None;
     app.editing = Some(EditState::new("=SUM(B2:C3)".into()));
     assert!(app.handle_f4_in_edit());
     assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B2:$C$3)");
@@ -17839,7 +17839,7 @@ fn piu19_wizard_cross_sheet_pick_qualifies_and_restores_origin_sheet() {
     app.open_fn_wizard();
 
     // 切到 Sheet2 拾取 A1:B3 -> 自动带 Sheet2! 前缀并还原回 Sheet1!C3
-    app.wiz_pick = Some(0);
+    app.editor.wiz_pick = Some(0);
     assert!(app.activate_sheet_tab(1));
     assert_eq!(app.sheet_idx, 1);
     app.sel = (0, 0);
@@ -17848,10 +17848,10 @@ fn piu19_wizard_cross_sheet_pick_qualifies_and_restores_origin_sheet() {
     assert_eq!(picked1, "Sheet2!A1:B3");
     assert_eq!(app.sheet_idx, 0, "拾取后应切回打开向导时的原工作表");
     assert_eq!((app.sel, app.sel_end), ((2, 2), (2, 2)));
-    assert_eq!(app.fn_wizard.as_ref().unwrap().args[0], "Sheet2!A1:B3");
+    assert_eq!(app.dialogs.formula.fn_wizard.as_ref().unwrap().args[0], "Sheet2!A1:B3");
 
     // 切到形如 A1 的表名 Q1 拾取整列 B:C -> 自动加单引号 `'Q1'!B:C` 并还原原表
-    app.wiz_pick = Some(1);
+    app.editor.wiz_pick = Some(1);
     assert!(app.activate_sheet_tab(2));
     assert_eq!(app.sheet_idx, 2);
     app.sel = (0, 1);
@@ -17860,7 +17860,7 @@ fn piu19_wizard_cross_sheet_pick_qualifies_and_restores_origin_sheet() {
     assert_eq!(picked2, "'Q1'!B:C");
     assert_eq!(app.sheet_idx, 0);
     assert_eq!((app.sel, app.sel_end), ((2, 2), (2, 2)));
-    assert_eq!(app.fn_wizard.as_ref().unwrap().args[1], "'Q1'!B:C");
+    assert_eq!(app.dialogs.formula.fn_wizard.as_ref().unwrap().args[1], "'Q1'!B:C");
 }
 
 #[test]
@@ -18052,7 +18052,7 @@ fn excel_cursor_states_cover_cell_border_fill_handle_headers_and_editor() {
     app.cancel_edit();
 
     // 6. Modal dialog suppresses grid Cell cursor
-    app.dialog_modal = true;
+    app.chrome.dialog_modal = true;
     assert_eq!(
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w + 25.0, y0 + h + 9.0))]),
         egui::CursorIcon::Default
@@ -18097,9 +18097,9 @@ fn excel_border_drag_blocks_fast_micro_slip_and_allows_deliberate_move() {
     run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(start, true)]);
     let drag_cursor = run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(dest)]);
     assert_eq!(drag_cursor, egui::CursorIcon::Grabbing);
-    assert!(app.cell_move.is_some());
+    assert!(app.interaction.cell_move.is_some());
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(dest), primary(dest, false)]);
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.wb.sheets[0].value(1, 1), Value::Empty);
     assert_eq!(app.wb.sheets[0].value(2, 1).display(), "重要数据");
 }
@@ -18140,15 +18140,15 @@ fn excel_border_drag_and_fill_drag_cancel_cleanly_on_escape() {
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(border_pt)]);
     run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(border_pt, true)]);
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(drag_to)]);
-    assert!(app.cell_move.is_some());
+    assert!(app.interaction.cell_move.is_some());
     run_grid_frame_with_cursor(&mut app, &ctx, vec![esc_key.clone()]);
-    assert!(app.cell_move.is_none());
-    assert!(app.drag_cancelled_until_release);
+    assert!(app.interaction.cell_move.is_none());
+    assert!(app.interaction.drag_cancelled_until_release);
     // Moving further before release must NOT hijack into range drag-selection
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(further)]);
     assert_eq!((app.sel, app.sel_end), ((1, 1), (1, 1)));
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(further), primary(further, false)]);
-    assert!(!app.drag_cancelled_until_release);
+    assert!(!app.interaction.drag_cancelled_until_release);
     assert_eq!(app.wb.sheets[0].value(1, 1).display(), "保底值");
     assert_eq!(app.wb.sheets[0].value(2, 1).display(), "原邻值");
 
@@ -18162,9 +18162,9 @@ fn excel_border_drag_and_fill_drag_cancel_cleanly_on_escape() {
     run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(handle_pt, true)]);
     let fill_cursor = run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(fill_to)]);
     assert_eq!(fill_cursor, egui::CursorIcon::Crosshair);
-    assert!(app.fill_drag.is_some());
+    assert!(app.interaction.fill_drag.is_some());
     run_grid_frame_with_cursor(&mut app, &ctx, vec![esc_key]);
-    assert!(app.fill_drag.is_none());
+    assert!(app.interaction.fill_drag.is_none());
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(fill_to), primary(fill_to, false)]);
     assert_eq!(app.wb.sheets[0].value(2, 1), Value::Empty);
     assert_eq!(app.wb.sheets[0].value(3, 1), Value::Empty);
@@ -18246,26 +18246,26 @@ fn excel_drag_from_unselected_column_seam_selects_range_without_moving_cell() {
         run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(seam_right, true)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.cell_move_armed.is_none());
-    assert!(app.grid_press.is_some());
+    assert!(app.interaction.cell_move_armed.is_none());
+    assert!(app.interaction.grid_press.is_some());
     // 拖动前 2px（仍在新选区 3px 边框带内、未过 6px 拖动阈值）：光标保持十字，不闪四箭头
     assert_eq!(
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(micro_move)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     // 跨过 6px 触发 drag_started()：绝不能被新选区 C2 的左边框劫持成 cell_move
     assert_eq!(
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(past_drag_threshold)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     // 继续拖到 E4 并松开：应完整框选 C2:E4，且原格内容丝毫未动
     assert_eq!(
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.sel_rect(), (1, 2, 3, 4));
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4), primary(target_e4, false)]);
     assert_eq!(app.sel_rect(), (1, 2, 3, 4));
@@ -18288,7 +18288,7 @@ fn excel_drag_from_unselected_column_seam_selects_range_without_moving_cell() {
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.sel_rect(), (1, 1, 3, 3));
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4), primary(target_d4, false)]);
     assert_eq!(app.wb.sheets[0].value(1, 1).display(), "B2值");
@@ -18309,7 +18309,7 @@ fn excel_drag_from_unselected_column_seam_selects_range_without_moving_cell() {
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e5)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.sel_rect(), (2, 2, 4, 4));
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e5), primary(target_e5, false)]);
     assert_eq!(app.wb.sheets[0].value(2, 2).display(), "C3值");
@@ -18328,7 +18328,7 @@ fn excel_drag_from_unselected_column_seam_selects_range_without_moving_cell() {
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.sel_rect(), (1, 2, 3, 3));
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_d4), primary(target_d4, false)]);
     assert_eq!(app.wb.sheets[0].value(1, 2).display(), "C2值");
@@ -18355,8 +18355,8 @@ fn excel_drag_from_unselected_column_seam_selects_range_without_moving_cell() {
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4)]),
         egui::CursorIcon::Cell
     );
-    assert!(app.fill_drag.is_none());
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.fill_drag.is_none());
+    assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.sel_rect(), (1, 2, 3, 4));
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(target_e4), primary(target_e4, false)]);
     assert_eq!(app.wb.sheets[0].value(1, 2).display(), "C2值");
@@ -18401,18 +18401,18 @@ fn excel_selected_border_press_keeps_grabbing_before_threshold_and_editing_borde
         run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(right_border, true)]),
         egui::CursorIcon::Grabbing
     );
-    assert!(app.cell_move_armed.is_some());
+    assert!(app.interaction.cell_move_armed.is_some());
     assert_eq!(
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(inward_3_5)]),
         egui::CursorIcon::Grabbing
     );
     // 在 6px 阈值前按 Esc 也能干净取消，后续拖到更远不会搬走 B2 或误框选
     run_grid_frame_with_cursor(&mut app, &ctx, vec![esc_key]);
-    assert!(app.cell_move_armed.is_none());
-    assert!(app.drag_cancelled_until_release);
+    assert!(app.interaction.cell_move_armed.is_none());
+    assert!(app.interaction.drag_cancelled_until_release);
     let far = egui::pos2(right_border.x + 80.0, right_border.y);
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(far)]);
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     assert_eq!(app.sel_rect(), (1, 1, 1, 1));
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(far), primary(far, false)]);
     assert_eq!(app.wb.sheets[0].value(1, 1).display(), "原值");
@@ -18423,9 +18423,9 @@ fn excel_selected_border_press_keeps_grabbing_before_threshold_and_editing_borde
     let drag_to_c2 = egui::pos2(x0 + w + 35.0, y0 + h * 0.5);
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(right_border)]);
     run_grid_frame_with_cursor(&mut app, &ctx, vec![primary(right_border, true)]);
-    assert!(app.cell_move_armed.is_none());
+    assert!(app.interaction.cell_move_armed.is_none());
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(drag_to_c2)]);
-    assert!(app.cell_move.is_none());
+    assert!(app.interaction.cell_move.is_none());
     run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(drag_to_c2), primary(drag_to_c2, false)]);
     assert_eq!(app.wb.sheets[0].value(1, 1).display(), "编辑后");
     assert_eq!(app.wb.sheets[0].value(1, 2), Value::Empty);
@@ -18464,7 +18464,7 @@ fn ctx_menu_split_clear_left_click_clears_directly_without_opening_submenu() {
     app.wb.sheets[0].set_style(0, 0, bold_id);
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.ctx_menu = Some(CtxMenuState {
+    app.interaction.ctx_menu = Some(CtxMenuState {
         pos: egui::pos2(100.0, 40.0),
         frame: 0,
         sub: None,
@@ -18474,7 +18474,7 @@ fn ctx_menu_split_clear_left_click_clears_directly_without_opening_submenu() {
         sub_key: 0,
     });
     run_ctx_menu(&mut app, &ctx, vec![]);
-    let menu_rect = app.ctx_rects[0];
+    let menu_rect = app.interaction.ctx_rects[0];
     let rows = app.cell_ctx_menu_rows();
     let clear_idx = rows.iter().position(|r| r.label == "清除内容").unwrap();
     let row_y = ctx_row_center_y(&rows, clear_idx, menu_rect.top());
@@ -18483,8 +18483,8 @@ fn ctx_menu_split_clear_left_click_clears_directly_without_opening_submenu() {
     // 鼠标移到竖线左侧：不得误弹清除子菜单（ctx_rects 仅含主菜单 + 浮动工具条，不含子菜单）
     run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(menu_rect.left() + 20.0, row_y))]);
     run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(left_pt)]);
-    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), None, "悬停竖线左侧不应展开子菜单");
-    assert_eq!(app.ctx_rects.len(), 2, "未展开子菜单时只应有主菜单和浮动工具条");
+    assert_eq!(app.interaction.ctx_menu.as_ref().and_then(|m| m.sub), None, "悬停竖线左侧不应展开子菜单");
+    assert_eq!(app.interaction.ctx_rects.len(), 2, "未展开子菜单时只应有主菜单和浮动工具条");
 
     // 点击竖线左侧：直接清除内容并关闭菜单，保留格式且一步可撤销
     run_ctx_menu(
@@ -18505,7 +18505,7 @@ fn ctx_menu_split_clear_left_click_clears_directly_without_opening_submenu() {
             },
         ],
     );
-    assert!(app.ctx_menu.is_none(), "左半区点击直接执行后菜单关闭");
+    assert!(app.interaction.ctx_menu.is_none(), "左半区点击直接执行后菜单关闭");
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Empty, "左半区点击应直接清除内容");
     assert!(app.wb.styles.get(app.wb.sheets[0].style_of(0, 0)).bold, "仅清除内容必须保留格式");
     app.do_undo(false);
@@ -18525,7 +18525,7 @@ fn ctx_menu_split_clear_right_zone_opens_submenu_and_runs_child() {
     app.wb.sheets[0].set_style(0, 0, bold_id);
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.ctx_menu = Some(CtxMenuState {
+    app.interaction.ctx_menu = Some(CtxMenuState {
         pos: egui::pos2(80.0, 40.0),
         frame: 0,
         sub: None,
@@ -18535,7 +18535,7 @@ fn ctx_menu_split_clear_right_zone_opens_submenu_and_runs_child() {
         sub_key: 0,
     });
     run_ctx_menu(&mut app, &ctx, vec![]);
-    let menu_rect = app.ctx_rects[0];
+    let menu_rect = app.interaction.ctx_rects[0];
     let rows = app.cell_ctx_menu_rows();
     let clear_idx = rows.iter().position(|r| r.label == "清除内容").unwrap();
     let row_y = ctx_row_center_y(&rows, clear_idx, menu_rect.top());
@@ -18544,10 +18544,10 @@ fn ctx_menu_split_clear_right_zone_opens_submenu_and_runs_child() {
     // 悬停竖线右侧 `>`：展开清除子菜单且不直接清除（ctx_rects = 主菜单 + 子菜单 + 浮动工具条）
     run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(menu_rect.left() + 80.0, row_y))]);
     run_ctx_menu(&mut app, &ctx, vec![egui::Event::PointerMoved(right_pt)]);
-    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx), "悬停竖线右侧应展开子菜单");
-    assert_eq!(app.ctx_rects.len(), 3, "应同时渲染主菜单、清除子菜单与浮动工具条");
+    assert_eq!(app.interaction.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx), "悬停竖线右侧应展开子菜单");
+    assert_eq!(app.interaction.ctx_rects.len(), 3, "应同时渲染主菜单、清除子菜单与浮动工具条");
     assert!(
-        app.ctx_rects[0].intersect(app.ctx_rects[1]).area() <= 0.0,
+        app.interaction.ctx_rects[0].intersect(app.interaction.ctx_rects[1]).area() <= 0.0,
         "清除子菜单不得遮挡主菜单"
     );
     assert!(app.wb.sheets[0].get(0, 0).unwrap().formula.is_some(), "悬停右侧不应改动单元格");
@@ -18571,12 +18571,12 @@ fn ctx_menu_split_clear_right_zone_opens_submenu_and_runs_child() {
             },
         ],
     );
-    assert!(app.ctx_menu.is_some(), "点击右侧触发区不应关闭菜单");
-    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx));
+    assert!(app.interaction.ctx_menu.is_some(), "点击右侧触发区不应关闭菜单");
+    assert_eq!(app.interaction.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx));
     assert!(app.wb.sheets[0].get(0, 0).unwrap().formula.is_some());
 
     // 点击子菜单中的「清除公式(仅保留值)」
-    let sub_rect = app.ctx_rects[1];
+    let sub_rect = app.interaction.ctx_rects[1];
     let kids = &rows[clear_idx].children;
     let keep_val_idx = kids.iter().position(|k| k.label == "清除公式(仅保留值)").unwrap();
     let sub_y = ctx_row_center_y(kids, keep_val_idx, sub_rect.top());
@@ -18600,7 +18600,7 @@ fn ctx_menu_split_clear_right_zone_opens_submenu_and_runs_child() {
             },
         ],
     );
-    assert!(app.ctx_menu.is_none());
+    assert!(app.interaction.ctx_menu.is_none());
     let cell = app.wb.sheets[0].get(0, 0).unwrap();
     assert!(cell.formula.is_none(), "公式应被清除");
     assert_eq!(cell.value, Value::Number(3.0), "计算值必须保留");
@@ -18623,7 +18623,7 @@ fn ctx_menu_split_clear_keyboard_right_opens_sub_and_enter_runs_direct() {
     app.sel_end = (0, 0);
     let rows = app.cell_ctx_menu_rows();
     let clear_idx = rows.iter().position(|r| r.label == "清除内容").unwrap();
-    app.ctx_menu = Some(CtxMenuState {
+    app.interaction.ctx_menu = Some(CtxMenuState {
         pos: egui::pos2(100.0, 40.0),
         frame: 0,
         sub: None,
@@ -18636,16 +18636,16 @@ fn ctx_menu_split_clear_keyboard_right_opens_sub_and_enter_runs_direct() {
 
     // 焦点在分栏行按 →：展开清除子菜单
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowRight, false)]);
-    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx));
+    assert_eq!(app.interaction.ctx_menu.as_ref().and_then(|m| m.sub), Some(clear_idx));
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(99.0));
 
     // 按 ← 收起子菜单
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::ArrowLeft, false)]);
-    assert_eq!(app.ctx_menu.as_ref().and_then(|m| m.sub), None);
+    assert_eq!(app.interaction.ctx_menu.as_ref().and_then(|m| m.sub), None);
 
     // 再按 Enter：直接执行清除内容并关闭菜单
     run_ctx_menu(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
-    assert!(app.ctx_menu.is_none());
+    assert!(app.interaction.ctx_menu.is_none());
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Empty);
 }
 
@@ -18897,7 +18897,7 @@ fn wps_clear_data_formulas_errors_dv_links_objects_and_undo() {
 
     // 6) 清除重复值… 打开去重对话框
     app.ctx_menu_run(CtxAct::ClearDuplicates, 0, &ctx);
-    assert!(app.dedup_dlg.is_some(), "清除重复值应打开去重对话框");
+    assert!(app.dialogs.data.dedup_dlg.is_some(), "清除重复值应打开去重对话框");
 
     // 7) 行号右键菜单的「清除内容 | >」同样支持动态灰态与分栏展开
     app.sel = (0, 0);
@@ -19099,8 +19099,8 @@ fn formula_ref_picking_and_arrows_insert_cleanly_inside_autopaired_parens() {
     );
     let (cols, rows) = app.view_axes();
     let d1_pt = egui::pos2(
-        app.last_pane.x + HEAD_W + cols.pos(3) + 16.0,
-        app.last_pane.y + HEAD_H + rows.pos(0) + 10.0,
+        app.interaction.last_pane.x + HEAD_W + cols.pos(3) + 16.0,
+        app.interaction.last_pane.y + HEAD_H + rows.pos(0) + 10.0,
     );
     click(&mut app, &ctx, d1_pt);
     ui_frame(&mut app, &ctx, vec![]);
@@ -19326,8 +19326,8 @@ fn formula_popup_double_click_lower_row_and_zero_arg_never_fall_through_to_grid(
     // 紧接着点击其他远离该点的单元格 D1（>12px），仍应立即正常拾取引用！
     let (cols, rows) = app.view_axes();
     let d1_pt = egui::pos2(
-        app.last_pane.x + HEAD_W + cols.pos(3) + 16.0,
-        app.last_pane.y + HEAD_H + rows.pos(0) + 10.0,
+        app.interaction.last_pane.x + HEAD_W + cols.pos(3) + 16.0,
+        app.interaction.last_pane.y + HEAD_H + rows.pos(0) + 10.0,
     );
     assert!(d1_pt.distance(sp_pt) > 30.0);
     click_at(&mut app, &ctx, d1_pt, 1.25);
@@ -19477,7 +19477,7 @@ fn ctrl_multi_frame_click_and_drag_non_contiguous_segments_update_status_stats()
     step(&mut app, p0, Some((egui::PointerButton::Primary, false)), Default::default());
     step(&mut app, p2, Some((egui::PointerButton::Primary, true)), ctrl);
     step(&mut app, p2, Some((egui::PointerButton::Primary, false)), Default::default());
-    assert_eq!(app.extra_sel, vec![(0, 0, 0, 0)], "松开鼠标前提前松开 Ctrl 不得清空已固化的旧选区");
+    assert_eq!(app.doc.view.extra_sel, vec![(0, 0, 0, 0)], "松开鼠标前提前松开 Ctrl 不得清空已固化的旧选区");
     assert_eq!(app.sel_rect(), (2, 0, 2, 0));
     step(&mut app, p4, Some((egui::PointerButton::Primary, true)), ctrl);
     step(&mut app, p4, Some((egui::PointerButton::Primary, false)), ctrl);
@@ -19500,10 +19500,10 @@ fn ctrl_multi_frame_click_and_drag_non_contiguous_segments_update_status_stats()
     assert_eq!(app.sel_rects(), vec![(0, 0, 4, 0)]);
 
     step(&mut app, p7, Some((egui::PointerButton::Primary, true)), ctrl);
-    assert_eq!(app.extra_sel, vec![(0, 0, 4, 0)], "Ctrl 按下起新段时必须立即把旧段存入 extra_sel");
+    assert_eq!(app.doc.view.extra_sel, vec![(0, 0, 4, 0)], "Ctrl 按下起新段时必须立即把旧段存入 extra_sel");
     assert_eq!(app.sel_rect(), (7, 0, 7, 0));
     step(&mut app, p8, None, ctrl);
-    assert_eq!(app.extra_sel, vec![(0, 0, 4, 0)]);
+    assert_eq!(app.doc.view.extra_sel, vec![(0, 0, 4, 0)]);
     assert_eq!(app.sel_rect(), (7, 0, 8, 0));
     step(&mut app, p8, Some((egui::PointerButton::Primary, false)), ctrl);
     assert_eq!(app.sel_rects(), vec![(0, 0, 4, 0), (7, 0, 8, 0)]);
@@ -19527,7 +19527,7 @@ fn ctrl_multi_frame_click_and_drag_non_contiguous_segments_update_status_stats()
         vec![(0, 0, 4, 0), (7, 0, 9, 0)],
         "右击 extra_sel 内部必须保留多选区"
     );
-    app.ctx_menu = None;
+    app.interaction.ctx_menu = None;
 }
 
 #[test]
@@ -19879,7 +19879,7 @@ fn ctrl_click_hyperlink_keeps_existing_selection_on_press_and_follows_link() {
     // 按下超链接帧不得先把原选区 A1:A2 改到 C1 或塞进 extra_sel
     run(&mut app, Some(true), ctrl);
     assert_eq!(app.sel_rect(), (0, 0, 1, 0));
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
     // 松开后正常执行内部跳转至 E5
     run(&mut app, Some(false), ctrl);
     assert_eq!(app.sel, (4, 4), "Ctrl+点击内部超链接应跳转到目标 E5");
@@ -19892,7 +19892,7 @@ fn size_dialog_row_height_spin_clicks_persist_and_apply_to_selected_rows() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = false;
+    app.workspace.show_start = false;
 
     // 连续选中第 2–4 行，再 Ctrl 追加选中不连续的第 6 行
     assert!(app.select_axis_header(1, false, false, false));
@@ -19901,7 +19901,7 @@ fn size_dialog_row_height_spin_clicks_persist_and_apply_to_selected_rows() {
     let base_h = app.wb.sheet(0).rows.size(1);
 
     app.ribbon_action("RowHeight", &ctx);
-    assert_eq!(app.size_dlg, Some((false, base_h)));
+    assert_eq!(app.dialogs.cell_sheet.size_dlg, Some((false, base_h)));
 
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
     let mut now = 0.0_f64;
@@ -19982,7 +19982,7 @@ fn size_dialog_row_height_spin_clicks_persist_and_apply_to_selected_rows() {
         let out = click_at(&mut frame, &mut app, up_pos);
         let expected = base_h + step as f32;
         assert_eq!(
-            app.size_dlg,
+            app.dialogs.cell_sheet.size_dlg,
             Some((false, expected)),
             "第 {step} 次点击上箭头后像素值应保持为 {expected}"
         );
@@ -19995,13 +19995,13 @@ fn size_dialog_row_height_spin_clicks_persist_and_apply_to_selected_rows() {
     // 点击下箭头 1 次，数值应递减并保持
     let out = click_at(&mut frame, &mut app, dn_pos);
     let target_h = base_h + 2.0;
-    assert_eq!(app.size_dlg, Some((false, target_h)));
+    assert_eq!(app.dialogs.cell_sheet.size_dlg, Some((false, target_h)));
     assert!(has_painted_text(&out, &format!("{target_h:.0}")));
 
     // 点击确定，所有选中行（含 Ctrl 多选的不连续行）应统一生效且支持单步撤销
     let ok_rect = find_button_rect(&out, "确定");
     let _ = click_at(&mut frame, &mut app, ok_rect.center());
-    assert!(app.size_dlg.is_none(), "点击确定后应关闭行高弹窗");
+    assert!(app.dialogs.cell_sheet.size_dlg.is_none(), "点击确定后应关闭行高弹窗");
     for r in [1u32, 2, 3, 5] {
         assert!(
             (app.wb.sheet(0).rows.size(r) - target_h).abs() < 0.01,
@@ -20035,7 +20035,7 @@ fn size_dialog_col_width_spin_clicks_persist_and_cancel_discards() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = false;
+    app.workspace.show_start = false;
 
     assert!(app.select_axis_header(1, true, false, false));
     assert!(app.select_axis_header(2, true, false, true));
@@ -20109,10 +20109,10 @@ fn size_dialog_col_width_spin_clicks_persist_and_cancel_discards() {
     let up_pos = egui::pos2(spin_rect.right() - 10.0, spin_rect.top() + spin_rect.height() * 0.25);
     let dn_pos = egui::pos2(spin_rect.right() - 10.0, spin_rect.top() + spin_rect.height() * 0.75);
     let out = click_at(&mut frame, &mut app, up_pos);
-    assert_eq!(app.size_dlg, Some((true, base_w + 1.0)));
+    assert_eq!(app.dialogs.cell_sheet.size_dlg, Some((true, base_w + 1.0)));
     let cancel_rect = find_button_rect(&out, "取消");
     let _ = click_at(&mut frame, &mut app, cancel_rect.center());
-    assert!(app.size_dlg.is_none());
+    assert!(app.dialogs.cell_sheet.size_dlg.is_none());
     assert!((app.wb.sheet(0).cols.size(1) - base_w).abs() < 0.01);
     assert!((app.wb.sheet(0).cols.size(2) - base_w).abs() < 0.01);
 
@@ -20122,10 +20122,10 @@ fn size_dialog_col_width_spin_clicks_persist_and_cancel_discards() {
     let _ = frame(&mut app, vec![]);
     let _ = click_at(&mut frame, &mut app, dn_pos);
     let out = click_at(&mut frame, &mut app, dn_pos);
-    assert_eq!(app.size_dlg, Some((true, base_w - 2.0)));
+    assert_eq!(app.dialogs.cell_sheet.size_dlg, Some((true, base_w - 2.0)));
     let ok_rect = find_button_rect(&out, "确定");
     let _ = click_at(&mut frame, &mut app, ok_rect.center());
-    assert!(app.size_dlg.is_none());
+    assert!(app.dialogs.cell_sheet.size_dlg.is_none());
     assert!((app.wb.sheet(0).cols.size(1) - (base_w - 2.0)).abs() < 0.01);
     assert!((app.wb.sheet(0).cols.size(2) - (base_w - 2.0)).abs() < 0.01);
 }

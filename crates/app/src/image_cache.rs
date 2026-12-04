@@ -269,7 +269,7 @@ impl SheetApp {
         ctx: &egui::Context,
     ) -> ImgTexState {
         let path = self.wb.path.clone();
-        self.img_cache
+        self.caches.img_cache
             .get_or_request_part(key, path.as_deref(), part, max_dim, sync_now, ctx)
     }
 
@@ -282,7 +282,7 @@ impl SheetApp {
         sync_now: bool,
         ctx: &egui::Context,
     ) -> ImgTexState {
-        self.img_cache
+        self.caches.img_cache
             .get_or_request_mem(key, bytes, max_dim, sync_now, ctx)
     }
 }

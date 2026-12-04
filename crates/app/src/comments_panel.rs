@@ -366,10 +366,10 @@ fn quote_sheet_ref(name: &str) -> String {
 
 impl SheetApp {
     pub(crate) fn comment_author_default(&self) -> String {
-        if self.my_name.trim().is_empty() {
+        if self.app.my_name.trim().is_empty() {
             "CELLAN".to_string()
         } else {
-            self.my_name.trim().to_string()
+            self.app.my_name.trim().to_string()
         }
     }
 
@@ -1119,8 +1119,8 @@ impl SheetApp {
                     let rm_t = sh.threads.remove(&key);
                     if rm_n.is_some() || rm_t.is_some() {
                         total_deleted += 1;
-                        self.pinned_comments.remove(&(sid, key));
-                        self.comment_card_offsets.remove(&(sid, key));
+                        self.doc.comments.pinned_comments.remove(&(sid, key));
+                        self.doc.comments.comment_card_offsets.remove(&(sid, key));
                         if let Some(old_n) = rm_n {
                             note_diffs.push(((r, c), Some(old_n), None));
                         }
@@ -1602,7 +1602,7 @@ impl SheetApp {
         }
         self.undo.record_appended_sheet(&self.wb, prev_focus);
         self.switch_sheet_view(index);
-        self.selected_sheets.clear();
+        self.interaction.selected_sheets.clear();
         self.sel = (0, 0);
         self.sel_end = (0, 0);
         self.refresh_after_sheet_change();
@@ -1639,7 +1639,7 @@ impl SheetApp {
             h
         };
         let data_sig = (
-            self.wb_epoch,
+            self.workspace.wb_epoch,
             self.doc_gen,
             self.sheet_idx,
             scope_all,
@@ -2035,7 +2035,7 @@ impl SheetApp {
                                 .get(item.sheet_idx)
                                 .map(|s| s.identity)
                                 .unwrap_or(0);
-                            let pinned = self.pinned_comments.contains(&(
+                            let pinned = self.doc.comments.pinned_comments.contains(&(
                                 sheet_id,
                                 CellRef::new(item.row, item.col),
                             ));
@@ -2462,7 +2462,7 @@ impl SheetApp {
                     }
                     self.sel = (r, c);
                     self.sel_end = (r, c);
-                    self.extra_sel.clear();
+                    self.doc.view.extra_sel.clear();
                     self.ensure_visible();
                 }
                 PanelAction::Edit(si, r, c) => {
@@ -2471,7 +2471,7 @@ impl SheetApp {
                     }
                     self.sel = (r, c);
                     self.sel_end = (r, c);
-                    self.extra_sel.clear();
+                    self.doc.view.extra_sel.clear();
                     self.ensure_visible();
                     self.open_note_editor(Some(ctx));
                 }

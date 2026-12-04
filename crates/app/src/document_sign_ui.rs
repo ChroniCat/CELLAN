@@ -60,7 +60,7 @@ impl SheetApp {
         let (Some(path), Some(digest)) = (&self.wb.path, self.wb.document_signature_source) else {
             return;
         };
-        if self.resign_dialog.as_ref().is_some_and(|s| s.matches(self)) {
+        if self.dialogs.security.resign_dialog.as_ref().is_some_and(|s| s.matches(self)) {
             return;
         }
         let dialog = ResignDialog {
@@ -74,11 +74,11 @@ impl SheetApp {
             use_wps_results: false,
             error: None,
         };
-        self.resign_dialog = Some(dialog);
+        self.dialogs.security.resign_dialog = Some(dialog);
     }
 
     pub(super) fn draw_resign_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.resign_dialog.take() else {
+        let Some(mut dialog) = self.dialogs.security.resign_dialog.take() else {
             return;
         };
         if !dialog.matches(self) {
@@ -141,17 +141,17 @@ impl SheetApp {
                         use_wps_results: dialog.use_wps_results,
                     }),
                 );
-                if self.tasks.saving.is_none() && self.close_confirmed_uids.contains(&dialog.uid) {
+                if self.tasks.saving.is_none() && self.workspace.close_confirmed_uids.contains(&dialog.uid) {
                     self.pause_close(dialog.uid, Some(self.status.clone()));
                 }
             }
         } else {
-            self.resign_dialog = Some(dialog);
+            self.dialogs.security.resign_dialog = Some(dialog);
         }
     }
 
     fn cancel_resign(&mut self, uid: u64) {
-        if self.save_all_before_exit || self.pending_tab_closes.contains(&uid) {
+        if self.workspace.save_all_before_exit || self.workspace.pending_tab_closes.contains(&uid) {
             self.pause_close(uid, Some("签名已取消，改动仍待保存".into()));
         } else {
             self.status = "签名已取消".into();
@@ -177,7 +177,7 @@ mod tests {
         assert!(app.wb.document_signature_source.is_some());
         app.wb.dirty = true;
         app.save(false);
-        let dialog = app.resign_dialog.take().unwrap();
+        let dialog = app.dialogs.security.resign_dialog.take().unwrap();
         assert!(dialog.matches(&app));
         assert!(!dialog.started && dialog.selected.is_none());
         assert!(app.tasks.saving.is_none() && app.wb.dirty);
@@ -221,7 +221,7 @@ mod tests {
         );
         app.wb.dirty = true;
         app.save(false);
-        assert!(app.resign_dialog.take().is_some());
+        assert!(app.dialogs.security.resign_dialog.take().is_some());
         app.save_with_certificate(
             false,
             Some(SignatureChoice {
@@ -253,6 +253,6 @@ mod tests {
         assert!(app.wb.dirty);
         assert_eq!(app.wb.sheet(0).value(0, 4), value("签署期间的新编辑").value);
         app.save(false);
-        assert!(app.resign_dialog.is_some() && app.tasks.saving.is_none());
+        assert!(app.dialogs.security.resign_dialog.is_some() && app.tasks.saving.is_none());
     }
 }

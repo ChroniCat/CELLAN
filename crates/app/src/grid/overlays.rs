@@ -24,7 +24,7 @@ impl SheetApp {
             )
             .intersect(painter.clip_rect());
             let cell_visual_rect = |rr: u32, cc: u32| -> Rect {
-                if let Some((r1, c1, r2, c2)) = self.cf_inputs.merges.at(rr, cc) {
+                if let Some((r1, c1, r2, c2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                     let x0 = view.x.position(c1);
                     let y0 = view.y.position(r1);
                     let x1 = view.x.position(c2) + cols.size(c2);
@@ -45,7 +45,7 @@ impl SheetApp {
                         let hc = view.x.index_at(hp.x);
                         let hr = view.y.index_at(hp.y);
                         let (ar, ac) = self
-                            .cf_inputs
+                            .caches.cf_inputs
                             .merges
                             .at(hr, hc)
                             .map(|(r1, c1, _, _)| (r1, c1))
@@ -58,7 +58,7 @@ impl SheetApp {
             }
 
             // 1) 绘制本表其他在线成员的实时多格选区底色、边框与彩色 ID 胶囊标签
-            for (&psite, (sh, name, color, rr, cc, er, ec)) in self.remote.iter() {
+            for (&psite, (sh, name, color, rr, cc, er, ec)) in self.doc.collab.remote.iter() {
                 if *sh != self.sheet_idx || psite == my_site {
                     continue;
                 }
@@ -81,7 +81,7 @@ impl SheetApp {
                 let col = ui_kit::peer_color(*color);
                 let same_locked = (r1, c1) == (r2, c2)
                     && self
-                        .locks
+                        .doc.collab.locks
                         .holder(self.sheet_idx, r1, c1)
                         .is_some_and(|h| h.site == psite);
                 if !same_locked {
@@ -136,7 +136,7 @@ impl SheetApp {
             // 2) 绘制他人正在编辑并锁定禁用的单元格斜纹覆盖层与徽章（挂锁图标 + 用户 ID + 正在编辑）
             if my_site != 0 {
                 let mut other_locks: Vec<(u32, u32, u32, String)> = self
-                    .locks
+                    .doc.collab.locks
                     .iter()
                     .filter(|((sh, _, _), h)| *sh == self.sheet_idx && h.site != my_site)
                     .map(|((_, lr, lc), h)| (lr, lc, h.site, h.name.clone()))
@@ -232,7 +232,7 @@ impl SheetApp {
         let readonly = surface.readonly;
         let grid_pal = theme::palette();
         // Ctrl+点击追加的选区：同样的浅绿底 + 边框（按冻结区与正文区分区裁剪，并展开单格合并块）
-        if !self.extra_sel.is_empty() {
+        if !self.doc.view.extra_sel.is_empty() {
             let fx = if view.split { 0 } else { view.x.frozen_index };
             let fy = if view.split { 0 } else { view.y.frozen_index };
             let body_x = if fx > 0 { view.x.body_start } else { origin.x + head_w };
@@ -240,7 +240,7 @@ impl SheetApp {
             let root_clip = painter.clip_rect();
             let fill_col = grid_pal.accent.gamma_multiply(0.12);
             let stroke = Stroke::new(1.5_f32, grid_pal.accent);
-            for &raw_rect in &self.extra_sel {
+            for &raw_rect in &self.doc.view.extra_sel {
                 let (er1, ec1, er2, ec2) = self.expand_single_merge_rect(raw_rect);
                 let row_bands: [(bool, Option<(u32, u32)>); 2] = if fy > 0 && er1 < fy && er2 >= fy {
                     [(true, Some((er1, fy - 1))), (false, Some((fy, er2)))]
@@ -405,10 +405,10 @@ impl SheetApp {
         }
 
         // 公式审核箭头：从引用区域边缘画到公式格（Excel 的蓝色追踪线；仅在目标工作表上绘制）
-        if self.trace_sheet_idx == self.sheet_idx && !self.trace_arrows.is_empty() {
+        if self.doc.analysis.trace_sheet_idx == self.sheet_idx && !self.doc.analysis.trace_arrows.is_empty() {
             let clip = painter.clip_rect();
             let col = Color32::from_rgb(0, 102, 204);
-            for &(from, to) in &self.trace_arrows {
+            for &(from, to) in &self.doc.analysis.trace_arrows {
                 let (sx0, sy0) = (view.x.body(from.1), view.y.body(from.0));
                 let (sx1, sy1) = (view.x.body(from.3 + 1), view.y.body(from.2 + 1));
                 let (tx0, ty0) = (view.x.body(to.1), view.y.body(to.0));
@@ -449,11 +449,11 @@ impl SheetApp {
             }
         }
         // 跨表公式追踪虚线箭头 + 工作表小图标（点击弹出目标列表并跳转）
-        if self.trace_sheet_idx == self.sheet_idx && !self.cross_sheet_traces.is_empty() {
+        if self.doc.analysis.trace_sheet_idx == self.sheet_idx && !self.doc.analysis.cross_sheet_traces.is_empty() {
             let clip = painter.clip_rect();
             let dash_col = Color32::from_rgb(35, 35, 35);
             let mut open_cross: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> = None;
-            for (idx, &(cell_rc, ref targets)) in self.cross_sheet_traces.iter().enumerate() {
+            for (idx, &(cell_rc, ref targets)) in self.doc.analysis.cross_sheet_traces.iter().enumerate() {
                 let cx = view.x.body(cell_rc.1) + cols.size(cell_rc.1) * 0.5;
                 let cy = view.y.body(cell_rc.0) + rows.size(cell_rc.0) * 0.5;
                 let icon_center = egui::pos2(
@@ -508,7 +508,7 @@ impl SheetApp {
                 }
             }
             if let Some(entry) = open_cross {
-                self.cross_trace_popup = Some(entry);
+                self.doc.analysis.cross_trace_popup = Some(entry);
             }
         }
 
@@ -533,8 +533,8 @@ impl SheetApp {
                     view.x.frozen_index,
                     view.x.body_start,
                     view.y.body_start,
-                    self.paint_scale,
-                    readonly || self.dialog_modal,
+                    self.interaction.paint_scale,
+                    readonly || self.chrome.dialog_modal,
                 );
             }
         }

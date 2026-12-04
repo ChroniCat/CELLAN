@@ -33,22 +33,22 @@ impl QueuedPaste {
 
 impl SheetApp {
     pub(crate) fn tab_has_queued_edits(&self, idx: usize) -> bool {
-        match &self.tabs[idx] {
-            crate::TabSlot::Active => !self.shift_intro.conditional_queue.is_empty(),
-            crate::TabSlot::Parked(doc) => !doc.shift_intro.conditional_queue.is_empty(),
+        match &self.workspace.tabs[idx] {
+            crate::TabSlot::Active => !self.doc.collab.shift_intro.conditional_queue.is_empty(),
+            crate::TabSlot::Parked(doc) => !doc.state.collab.shift_intro.conditional_queue.is_empty(),
         }
     }
     pub(crate) fn reset_room_tracking(&mut self) {
-        let mut queue = std::mem::take(&mut self.shift_intro.conditional_queue);
+        let mut queue = std::mem::take(&mut self.doc.collab.shift_intro.conditional_queue);
         for q in &mut queue {
             q.state =
                 State::Conflict("协作会话已切换，此笔编辑仍保留在原房间的坐标与内容上".into());
         }
-        self.shift_intro = Default::default();
-        self.shift_intro.conditional_queue = queue;
+        self.doc.collab.shift_intro = Default::default();
+        self.doc.collab.shift_intro.conditional_queue = queue;
     }
     pub(crate) fn room_paste_original(&self, carry: bool) -> Option<Workbook> {
-        (carry && (self.net.is_some() || self.room_lost)).then(|| self.wb.clone())
+        (carry && (self.net.is_some() || self.doc.collab.room_lost)).then(|| self.wb.clone())
     }
 
     /// Restore the authoritative document before submitting the complete in-memory edit.
@@ -97,7 +97,7 @@ impl SheetApp {
         };
         if p.is_empty() {
             if !rich_edit {
-                self.last_paste = badge;
+                self.editor.last_paste = badge;
             }
             return true;
         }
@@ -134,7 +134,7 @@ impl SheetApp {
         if !self.queue_room_paste(id, CellShiftPhase::Forward, Arc::new(RoomTxPatch::ConditionalPaste(patch)), None) {
             return false;
         }
-        if let Some(job) = self.shift_intro.conditional_queue.back_mut() { job.preserve_clipboard = true; }
+        if let Some(job) = self.doc.collab.shift_intro.conditional_queue.back_mut() { job.preserve_clipboard = true; }
         true
     }
 
@@ -153,7 +153,7 @@ impl SheetApp {
             return false;
         }
         if self
-            .shift_intro
+            .doc.collab.shift_intro
             .conditional_queue
             .iter()
             .any(|q| q.id == id && q.phase == phase)
@@ -166,8 +166,8 @@ impl SheetApp {
             return false;
         }
         let coord = self.current_outbox_coord();
-        let offline = self.room_lost || !net.is_live();
-        let state = if offline || !self.shift_intro.conditional_queue.is_empty() {
+        let offline = self.doc.collab.room_lost || !net.is_live();
+        let state = if offline || !self.doc.collab.shift_intro.conditional_queue.is_empty() {
             self.status = "编辑已排队，连接恢复后将由宿主核对并提交".into();
             State::Waiting
         } else {
@@ -178,11 +178,11 @@ impl SheetApp {
             self.status = "正在等待宿主确认编辑".into();
             State::Submitted
         };
-        self.shift_intro.conditional_queue.push_back(QueuedPaste {
+        self.doc.collab.shift_intro.conditional_queue.push_back(QueuedPaste {
             id,
             phase,
             doc: self.doc_uid,
-            clipboard_generation: self.clip_generation,
+            clipboard_generation: self.clipboard.clip_generation,
             preserve_clipboard: false,
             patch,
             coord,
@@ -193,25 +193,25 @@ impl SheetApp {
         true
     }
     pub(crate) fn queued_local_image_redo(&self, id: u64) -> Option<u64> {
-        self.shift_intro.conditional_queue.iter().find(|q|q.id==id).and_then(|q|q.local_image_redo)
+        self.doc.collab.shift_intro.conditional_queue.iter().find(|q|q.id==id).and_then(|q|q.local_image_redo)
     }
 
     pub(crate) fn finish_queued_paste(&mut self, id: u64, phase: CellShiftPhase) {
         if self
-            .shift_intro
+            .doc.collab.shift_intro
             .conditional_queue
             .front()
             .is_some_and(|q| q.id == id && q.phase == phase)
         {
-            let pending = self.shift_intro.conditional_queue.pop_front().unwrap();
+            let pending = self.doc.collab.shift_intro.conditional_queue.pop_front().unwrap();
             if let RoomTxPatch::ConditionalPaste(p) = &*pending.patch
                 && !pending.preserve_clipboard && !p.rich_edit && p.reorder_rect().is_none()
                 && phase == CellShiftPhase::Forward
             {
-                self.last_paste = pending.badge;
+                self.editor.last_paste = pending.badge;
                 if p.cut
                     && pending.doc == self.doc_uid
-                    && pending.clipboard_generation == self.clip_generation
+                    && pending.clipboard_generation == self.clipboard.clip_generation
                 {
                     self.clear_internal_clip();
                 }
@@ -219,7 +219,7 @@ impl SheetApp {
         }
     }
     pub(crate) fn reject_queued_paste(&mut self, reason: &str) {
-        if let Some(q) = self.shift_intro.conditional_queue.front_mut()
+        if let Some(q) = self.doc.collab.shift_intro.conditional_queue.front_mut()
             && matches!(q.state, State::Submitted)
         {
             q.state = if reason.contains("重连后宿主未确认") {
@@ -230,7 +230,7 @@ impl SheetApp {
         }
     }
     pub(crate) fn poll_queued_paste(&mut self) {
-        let Some(q) = self.shift_intro.conditional_queue.front() else {
+        let Some(q) = self.doc.collab.shift_intro.conditional_queue.front() else {
             return;
         };
         let Some(net) = &self.net else {
@@ -241,11 +241,11 @@ impl SheetApp {
         };
         if !matches!(q.state, State::Waiting)
             || !net.is_live()
-            || self.room_lost
-            || self.in_snapshot
+            || self.doc.collab.room_lost
+            || self.doc.collab.in_snapshot
             || net.pending_structure()
-            || self.deps_pending
-            || (!net.hosting && !self.joined_doc)
+            || self.doc.calc.deps_pending
+            || (!net.hosting && !self.doc.collab.joined_doc)
         {
             return;
         }
@@ -263,7 +263,7 @@ impl SheetApp {
             self.check_room_tx(net.site, q.phase, &q.patch)
                 .and_then(|()| net.request_room_tx(q.id, q.phase, q.patch.clone()))
         };
-        let q = self.shift_intro.conditional_queue.front_mut().unwrap();
+        let q = self.doc.collab.shift_intro.conditional_queue.front_mut().unwrap();
         match result {
             Ok(()) => q.state = State::Submitted,
             Err(reason) => {
@@ -273,11 +273,11 @@ impl SheetApp {
         }
     }
     pub(crate) fn show_queued_paste(&mut self, ui: &mut egui::Ui) {
-        let Some(q) = self.shift_intro.conditional_queue.front_mut() else {
+        let Some(q) = self.doc.collab.shift_intro.conditional_queue.front_mut() else {
             return;
         };
         if matches!(q.state, State::Waiting) && ui.small_button("取消排队编辑").clicked() {
-            self.shift_intro.conditional_queue.pop_front();
+            self.doc.collab.shift_intro.conditional_queue.pop_front();
             return;
         }
         if let State::Conflict(reason) = &q.state {
@@ -289,7 +289,7 @@ impl SheetApp {
                 q.state = State::Waiting;
             }
             if ui.small_button("放弃此笔编辑").clicked() {
-                self.shift_intro.conditional_queue.pop_front();
+                self.doc.collab.shift_intro.conditional_queue.pop_front();
             }
         }
     }

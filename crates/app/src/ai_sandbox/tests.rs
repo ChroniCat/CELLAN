@@ -2325,12 +2325,12 @@ fn polish_drag_drop_folder_mount_quick_chips_tool_schema_and_no_host_leak() {
         "{}",
         chat.app.ai.status_hint
     );
-    assert!(chat.app.dropped_workbooks.is_empty());
+    assert!(chat.app.workspace.dropped_workbooks.is_empty());
     assert_eq!(chat.app.ai.mount_hint_stats.image_count, 2);
     assert_eq!(chat.app.ai.mount_hint_stats.table_count, 0);
 
     // 2. Drop regular .xlsx file while AI panel is open -> routes to workbook loader, NOT sandbox_mounts!
-    chat.app.dialog_modal = true;
+    chat.app.chrome.dialog_modal = true;
     let mut drop_xlsx_in = egui::RawInput::default();
     drop_xlsx_in.dropped_files.push(egui::DroppedFile {
         path: Some(drop_xlsx.clone()),
@@ -2338,9 +2338,9 @@ fn polish_drag_drop_folder_mount_quick_chips_tool_schema_and_no_host_leak() {
     });
     let _ = chat.ctx.run(drop_xlsx_in, |ctx| chat.app.open_dropped_workbooks(ctx));
     assert_eq!(chat.app.ai.sandbox_mounts.len(), 1, ".xlsx drop must not mount as sandbox folder");
-    assert_eq!(chat.app.dropped_workbooks, vec![drop_xlsx]);
-    chat.app.dropped_workbooks.clear();
-    chat.app.dialog_modal = false;
+    assert_eq!(chat.app.workspace.dropped_workbooks, vec![drop_xlsx]);
+    chat.app.workspace.dropped_workbooks.clear();
+    chat.app.chrome.dialog_modal = false;
 
     // 3. Drop second directory (tables) + authorize /output + populate active sheet -> all 3 quick chips!
     let mut drop_tbl_in = egui::RawInput::default();

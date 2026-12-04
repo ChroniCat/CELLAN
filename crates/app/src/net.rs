@@ -11000,9 +11000,9 @@ mod tests {
             "test-room".into()).unwrap();
         assert!(wait_for(&client, 3, |e| matches!(e, NetEvent::Connected)));
         app.net = Some(host);
-        app.auto_share = true;
+        app.doc.collab.auto_share = true;
         app.set_workbook_open_password("book-password".into());
-        assert!(app.net.is_none() && !app.auto_share && app.protected_workbook());
+        assert!(app.net.is_none() && !app.doc.collab.auto_share && app.protected_workbook());
         assert!(wait_for(&client, 3, |e| matches!(e, NetEvent::Disconnected(_))));
     }
 }
@@ -11868,7 +11868,7 @@ mod integrity_tests {
                 end_col: None,
             },
         );
-        host.peer = Some(peer_host);
+        host.doc.collab.peer = Some(peer_host);
         host.net = Some(net_host);
         host.undo.set_site(1);
 
@@ -11882,17 +11882,17 @@ mod integrity_tests {
             )
             .unwrap(),
         );
-        guest.peer = Some(sheetcore::sync::Peer::new(2));
+        guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
         guest.undo.set_site(2);
 
         let deadline = Instant::now() + Duration::from_secs(8);
-        while guest.in_snapshot || !guest.net.as_ref().unwrap().connected.load(Ordering::Relaxed) {
+        while guest.doc.collab.in_snapshot || !guest.net.as_ref().unwrap().connected.load(Ordering::Relaxed) {
             host.poll_net();
             guest.poll_net();
             assert!(Instant::now() < deadline, "guest snapshot sync timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
-        guest.rev.clear();
+        guest.doc.audit.rev.clear();
 
         let mut coords = Vec::with_capacity(2_500);
         for row in 0..2_500u32 {
@@ -11910,25 +11910,25 @@ mod integrity_tests {
 
         // Give the 5 compressed Ops frames time to land in guest's channel, then drain with poll_net().
         std::thread::sleep(Duration::from_millis(120));
-        guest.rev.clear();
+        guest.doc.audit.rev.clear();
         let drain_deadline = Instant::now() + Duration::from_secs(8);
         while guest.wb.sheet(0).value(2_499, 0) != sheetcore::Value::Number(2_500.0) {
             guest.poll_net();
             assert!(Instant::now() < drain_deadline, "2500-cell burst did not converge");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let total_rev_cells: usize = guest.rev.iter().map(|e| e.cells.len()).sum();
+        let total_rev_cells: usize = guest.doc.audit.rev.iter().map(|e| e.cells.len()).sum();
         assert!(
-            guest.rev.len() <= 3 && total_rev_cells <= 600,
+            guest.doc.audit.rev.len() <= 3 && total_rev_cells <= 600,
             "coalesced poll_net must cap remote revision entries: entries={}, cells={total_rev_cells}",
-            guest.rev.len()
+            guest.doc.audit.rev.len()
         );
 
         // Whole-column style via apply_style_xy syncs via O(1) AxisStyleOp instead of 1M per-cell styles.
         host.sheet_idx = 0;
         host.sel = (0, 1);
         host.sel_end = (1_048_575, 1);
-        host.extra_sel.clear();
+        host.doc.view.extra_sel.clear();
         host.apply_style_xy(|st, _, _| {
             st.bold = true;
             st.fill = Some([0xE2, 0xF0, 0xD9]);
@@ -12103,7 +12103,7 @@ mod integrity_tests {
                 end_col: None,
             },
         );
-        host.peer = Some(peer_host);
+        host.doc.collab.peer = Some(peer_host);
         host.net = Some(net_host);
         host.undo.set_site(1);
 
@@ -12117,7 +12117,7 @@ mod integrity_tests {
             )
             .unwrap(),
         );
-        guest.peer = Some(sheetcore::sync::Peer::new(2));
+        guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
         guest.undo.set_site(2);
 
         fn poll_until(
@@ -12141,7 +12141,7 @@ mod integrity_tests {
         }
 
         poll_until(&mut host, &mut guest, "initial snapshot", |_, g| {
-            !g.in_snapshot
+            !g.doc.collab.in_snapshot
                 && g.net.as_ref().unwrap().connected.load(Ordering::Relaxed)
                 && g.wb.sheet(0).value(2, 0) == Value::Number(30.0)
         });
@@ -12158,7 +12158,7 @@ mod integrity_tests {
         guest.sheet_idx = 0;
         guest.sel = (0, 1);
         guest.sel_end = (1_048_575, 1);
-        guest.extra_sel.clear();
+        guest.doc.view.extra_sel.clear();
         assert!(guest.apply_style_xy(|st, _, _| st.italic = true));
         poll_until(&mut host, &mut guest, "live AxisStyleOp on col 1", |h, g| {
             h.wb.styles.get(h.wb.sheet(0).style_of(500_000, 1)).italic
@@ -12205,8 +12205,8 @@ mod integrity_tests {
         });
 
         host.editing = Some(crate::EditState::new("10".into()));
-        host.edit_sheet = Some(0);
-        host.edit_sel = Some((0, 0));
+        host.editor.edit_sheet = Some(0);
+        host.editor.edit_sel = Some((0, 0));
         host.net.as_ref().unwrap().request_lock(0, 0, 0, "Host");
         // Guest has not polled Host's lock yet -> attempts descending sort optimistically.
         guest.sort_region((0, 0, 2, 1), 0, false);

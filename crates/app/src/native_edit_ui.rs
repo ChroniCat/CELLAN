@@ -25,7 +25,7 @@ impl SheetApp {
         {
             return false;
         }
-        self.native_edit_dialog = Some(PrivatePartEdit {
+        self.dialogs.security.native_edit_dialog = Some(PrivatePartEdit {
             owner: self.doc_uid,
             sheet: self.wb.sheet(self.sheet_idx).identity,
             generation: self.doc_gen,
@@ -35,7 +35,7 @@ impl SheetApp {
     }
 
     pub(super) fn draw_native_edit_dialog(&mut self, ctx: &egui::Context) {
-        let Some(pending) = self.native_edit_dialog.take() else {
+        let Some(pending) = self.dialogs.security.native_edit_dialog.take() else {
             return;
         };
         if pending.owner != self.doc_uid
@@ -58,7 +58,7 @@ impl SheetApp {
         if proceed {
             self.apply_confirmed_native_edit(pending);
         } else if open && !cancel {
-            self.native_edit_dialog = Some(pending);
+            self.dialogs.security.native_edit_dialog = Some(pending);
         }
     }
 
@@ -107,10 +107,10 @@ mod tests {
         assert!(!matches!(old, sheetcore::Value::Empty));
         app.structural(Structural::InsertRows { at: 0, n: 1 });
         assert_eq!(app.wb.sheet(0).value(0, 0), old);
-        let pending = app.native_edit_dialog.take().unwrap();
+        let pending = app.dialogs.security.native_edit_dialog.take().unwrap();
         app.apply_confirmed_native_edit(pending);
         assert_eq!(app.wb.sheet(0).value(1, 0), old);
-        assert!(app.native_edit_dialog.is_none());
+        assert!(app.dialogs.security.native_edit_dialog.is_none());
         app.save(false);
         assert!(app.tasks.saving.is_some(), "{}", app.status);
         let deadline = Instant::now() + Duration::from_secs(150);

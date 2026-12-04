@@ -1,0 +1,472 @@
+//! 单文档会话（`DocSession`）与单文档生命周期状态域（`DocState`）。
+//!
+//! 本模块与顶层 UI 宿主完全解耦：
+//! - `DocCore` 固定封装 9 个高频单文档核心字段，与活动工作簿采用穷尽解构对称搬运；
+//! - `DocState` 聚合所有其余单文档生命周期字段（视图、计算/后台依赖、协同、审计、加载诊断、批注锚点、分析辅助、并排比较），
+//!   在切文档标签、新建标签与关闭标签时以 `std::mem::replace` 原子换入换出，从类型层根除跨标签状态串扰；
+//! - `TabSlot` 统一承载活动标签（`Active`）与后台挂起标签（`Parked(Box<DocSession>)`）。
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Instant;
+
+use eframe::egui::{self, Vec2};
+use sheetcore::model::Workbook;
+use sheetcore::sync::Peer;
+
+use crate::audit_ui::DocAuditState;
+use crate::cell_shift;
+use crate::data_reorder;
+use crate::debug_flags;
+use crate::document_tasks::{CalculatedSnapshot, DocumentTasks};
+use crate::net;
+use crate::ui_prefs;
+use crate::{EditSpot, HostHeartbeat, NoticeBanner};
+
+pub(crate) fn default_auto_share() -> bool {
+    debug_flags::auto_share_enabled()
+}
+
+pub(crate) fn opening_zoom(sheet_percent: u16) -> f32 {
+    debug_flags::var("SC_ZOOM")
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|z| z.clamp(0.5, 2.5))
+        .unwrap_or_else(|| f32::from(sheet_percent.clamp(10, 400)) / 100.0)
+}
+
+/// UI-16：每张工作表自己的视图状态，按 Sheet.identity 绑定。
+/// 不能按索引存：重排、改名、删除后索引会变；identity 在运行期稳定。
+#[derive(Clone)]
+pub(crate) struct SheetViewState {
+    pub(crate) sel: (u32, u32),
+    pub(crate) sel_end: (u32, u32),
+    pub(crate) extra_sel: Vec<(u32, u32, u32, u32)>,
+    pub(crate) scroll: Vec2,
+    pub(crate) zoom: f32,
+    /// UI-16.1：普通/页面布局/分页预览是每张表各自的视图状态
+    pub(crate) view_mode: u8,
+    pub(crate) split_panes: Option<(u32, u32)>,
+    pub(crate) split_scroll: Vec2,
+}
+
+impl Default for SheetViewState {
+    fn default() -> Self {
+        Self {
+            sel: (0, 0),
+            sel_end: (0, 0),
+            extra_sel: Vec::new(),
+            scroll: Vec2::ZERO,
+            zoom: 1.0,
+            view_mode: 0,
+            split_panes: None,
+            split_scroll: Vec2::ZERO,
+        }
+    }
+}
+
+/// 冻结的 9 个高频单文档核心投影字段。
+///
+/// 活动文档在顶层保持同名投影字段以维持原生 split-borrow 与全仓测试稳定；
+/// 停放与激活统一通过穷尽解构本结构体完成，确保编译期 100% 对称搬运。
+pub(crate) struct DocCore {
+    pub(crate) wb: Workbook,
+    pub(crate) undo: sheetcore::undo::UndoStack,
+    pub(crate) sheet_idx: usize,
+    pub(crate) sel: (u32, u32),
+    pub(crate) sel_end: (u32, u32),
+    pub(crate) doc_gen: u64,
+    pub(crate) doc_uid: u64,
+    pub(crate) tasks: DocumentTasks,
+    pub(crate) net: Option<net::Net>,
+}
+
+/// 单文档视图与选区状态（12 字段）。
+pub(crate) struct DocViewState {
+    /// Ctrl+点击追加的多块选区
+    pub(crate) extra_sel: Vec<(u32, u32, u32, u32)>,
+    pub(crate) scroll: Vec2,
+    /// 缩放
+    pub(crate) zoom: f32,
+    /// 工作簿视图：0 普通 1 页面布局 2 分页预览
+    pub(crate) view_mode: u8,
+    pub(crate) show_gridlines: bool,
+    pub(crate) show_headings: bool,
+    /// 显示公式（Ctrl+`）：单元格里画公式文本而不是结果
+    pub(crate) show_formulas: bool,
+    /// 显示分页虚线
+    pub(crate) show_pages: bool,
+    pub(crate) split_panes: Option<(u32, u32)>,
+    pub(crate) split_scroll: Vec2,
+    /// UI-16：按工作表 identity 保存的每表视图（切表时保存/恢复）
+    pub(crate) sheet_views: HashMap<u64, SheetViewState>,
+    /// 工作表标签条的横向滚动量
+    pub(crate) tab_scroll: f32,
+}
+
+impl DocViewState {
+    pub(crate) fn new_blank() -> Self {
+        Self {
+            extra_sel: Vec::new(),
+            scroll: Vec2::ZERO,
+            zoom: opening_zoom(100),
+            view_mode: 0,
+            show_gridlines: !debug_flags::is_set("SC_VIEW_OFF"),
+            show_headings: !debug_flags::is_set("SC_VIEW_OFF"),
+            show_formulas: false,
+            show_pages: false,
+            split_panes: None,
+            split_scroll: Vec2::ZERO,
+            sheet_views: HashMap::new(),
+            tab_scroll: 0.0,
+        }
+    }
+}
+
+/// 单文档依赖图、后台重算与公式求值通道状态（16 字段）。
+pub(crate) struct DocCalcState {
+    /// 手动计算模式
+    pub(crate) manual_calc: bool,
+    /// 依赖图：编辑后只重算受影响的公式
+    pub(crate) deps: Arc<sheetcore::formula::deps::Deps>,
+    /// 当前文档的依赖图是否已经构建完毕（避免无公式大表每次删除/粘贴重复全表扫描）
+    pub(crate) deps_built: bool,
+    /// 大文件依赖图还在后台准备，先别让用户编辑
+    pub(crate) deps_pending: bool,
+    /// 已同步到 UI 缓存的 `wb.coord_epoch()` 值（任一本地/远端/撤销坐标变更自动失效缓存）
+    pub(crate) last_seen_coord_epoch: u64,
+    /// 后台异步依赖图构建通道：(doc_uid, wb_epoch, doc_gen, Deps)，不阻塞前台编辑
+    pub(crate) bg_deps_rx: Option<Receiver<(u64, u64, u64, Box<sheetcore::formula::deps::Deps>)>>,
+    /// 静默无遮罩后台公式补算通道：(doc_uid, wb_epoch, doc_gen, snapshot, deps)
+    pub(crate) bg_recalc_rx: Option<
+        Receiver<(
+            u64,
+            u64,
+            u64,
+            CalculatedSnapshot,
+            Option<Box<sheetcore::formula::deps::Deps>>,
+        )>,
+    >,
+    pub(crate) bg_recalc_cancel: Option<Arc<AtomicBool>>,
+    /// Formulas done / total for a full background recalculation (valid while `bg_recalc_rx` is set).
+    pub(crate) bg_recalc_progress: Arc<(AtomicUsize, AtomicUsize)>,
+    /// 后台重算期间发生的并发编辑单元集合，供部分采纳（不丢弃无关区域重算结果）
+    pub(crate) bg_recalc_concurrent_edits: Vec<(usize, u32, u32)>,
+    pub(crate) bg_recalc_wake: Option<egui::Context>,
+    /// 当后台线程仍持有 `Arc<Deps>`（`strong_count > 1`）时，延迟入队的增量依赖更新
+    pub(crate) pending_dep_updates: Vec<sheetcore::formula::deps::CellKey>,
+    /// 打开大文件后台构建 `Deps` 期间用户提前编辑过的单元格坐标（供 `DepsReady`/`Recalced` 增量套用）
+    pub(crate) open_edited_keys: Vec<sheetcore::formula::deps::CellKey>,
+    pub(crate) open_edited_keys_overflow: bool,
+    /// 后台重算连续编辑防饥饿起点
+    pub(crate) bg_recalc_first_dirty: Option<Instant>,
+    /// 异步单变量求解结果回传通道
+    pub(crate) bg_goal_seek_rx: Option<Receiver<(u64, usize, u32, u32, u32, u32, Result<f64, String>)>>,
+}
+
+impl DocCalcState {
+    pub(crate) fn new_blank() -> Self {
+        Self {
+            manual_calc: false,
+            deps: sheetcore::formula::deps::Deps::empty().into(),
+            deps_built: true,
+            deps_pending: false,
+            last_seen_coord_epoch: 0,
+            bg_deps_rx: None,
+            bg_recalc_rx: None,
+            bg_recalc_cancel: None,
+            bg_recalc_progress: Default::default(),
+            bg_recalc_concurrent_edits: Vec::new(),
+            bg_recalc_wake: None,
+            pending_dep_updates: Vec::new(),
+            open_edited_keys: Vec::new(),
+            open_edited_keys_overflow: false,
+            bg_recalc_first_dirty: None,
+            bg_goal_seek_rx: None,
+        }
+    }
+}
+
+/// 单文档局域网协同会话、租约、离线补发队列与同步基线状态（47 字段）。
+pub(crate) struct DocCollabState {
+    pub(crate) peer: Option<Peer>,
+    /// 远端在线协作者选区：site -> (sheet, name, color, anchor_r, anchor_c, end_r, end_c)
+    pub(crate) remote: HashMap<u32, (usize, String, u8, u32, u32, u32, u32)>,
+    pub(crate) peers_list: Vec<(u32, String, u8)>,
+    pub(crate) room_password: String,
+    /// 网盘/共享文件夹打开后静默自动开房或加入（默认开启，零配置）
+    pub(crate) auto_share: bool,
+    pub(crate) wb_base_hash: String,
+    /// 独立宿主后台心跳线程（切标签/最小化/模态系统对话框期间持续续期 `.lock`/`.elect` 与脑裂裁决）
+    pub(crate) host_heartbeat: Option<HostHeartbeat>,
+    /// 编辑租约（客户端看到的）
+    pub(crate) locks: sheetcore::sync::LockTable,
+    /// 等待授权中的编辑（初始输入）
+    pub(crate) pending_edit: Option<String>,
+    /// 等协作锁批准后，编辑框开在哪（格内 / 编辑栏）
+    pub(crate) pending_spot: EditSpot,
+    /// 我当前持有的格
+    pub(crate) my_lock: Option<(usize, u32, u32)>,
+    pub(crate) requested_lock: Option<(usize, u32, u32)>,
+    /// 上次续期
+    pub(crate) lock_renew: Instant,
+    pub(crate) lock_first_at: Option<Instant>,
+    /// 占用卡心跳时间
+    pub(crate) lock_beat: Option<Instant>,
+    /// 已经为哪个文件尝试过自动发现（避免反复重连）
+    pub(crate) auto_join_tried: Option<PathBuf>,
+    /// 占用卡上写着的编辑者（没连上时显示在标题栏）
+    pub(crate) remote_editor: Option<String>,
+    /// 房间断了（可以接任宿主）
+    pub(crate) room_lost: bool,
+    pub(crate) joined_doc: bool,
+    pub(crate) in_snapshot: bool,
+    pub(crate) shift_intro: cell_shift::ShiftIntro,
+    pub(crate) snapshot_is_delta: bool,
+    /// 远端做过的结构改动（本地换文件后要重新套用）
+    pub(crate) struct_history: Vec<(usize, sheetcore::structural::Structural)>,
+    /// 已套用到当前工作簿的历史条数
+    pub(crate) history_planted: usize,
+    /// 上次套用时工作簿的 epoch
+    pub(crate) history_last_epoch: u64,
+    pub(crate) fw_blocked_peer: Option<String>,
+    pub(crate) bg_editor_rx: Option<Receiver<Option<String>>>,
+    pub(crate) last_cursor: Option<(usize, u32, u32, u32, u32)>,
+    /// 周期发现的节流
+    pub(crate) auto_tick: Option<Instant>,
+    /// 协作面板 UI 状态缓存：(时间, 远端宿主地址, 是否标记目录, 是否共享路径)
+    pub(crate) collab_ui_cache: Option<(Instant, Option<String>, bool, bool)>,
+    /// 协作面板后台 SMB/锁文件探测通道与对应文档路径
+    pub(crate) collab_ui_probe_rx: Option<Receiver<(Option<PathBuf>, Option<String>, bool, bool)>>,
+    pub(crate) collab_ui_probe_path: Option<PathBuf>,
+    /// 委托宿主保存等待状态
+    pub(crate) delegated_save_pending: Option<(u64, Instant)>,
+    /// The source and tab identified by the host's lock card when joining.
+    pub(crate) shared_client_source: Option<(u64, PathBuf)>,
+    /// Latest document generation reached exclusively through replicated cell edits.
+    pub(crate) shared_cell_generation: Option<(u64, u64)>,
+    /// Per-(doc_uid, sheet.identity) layout revisions whose `layout_dirty` state was synced to the collab host.
+    pub(crate) synced_layout_revs: HashMap<(u64, u64), (u64, u64, u64, u64)>,
+    pub(crate) synced_record_metadata: HashMap<(u64, u64), data_reorder::SharedRecordMetadata>,
+    pub(crate) synced_tables:
+        HashMap<(u64, u64), (Vec<sheetcore::table::Table>, Option<sheetcore::sort_filter::Filter>)>,
+    pub(crate) synced_validations: HashMap<(u64, u64), Vec<sheetcore::dv::DataValidation>>,
+    /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）
+    pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
+    /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
+    pub(crate) rejoin_outbox_meta: Option<cell_shift::RejoinOutboxMeta>,
+    /// 断线期间暂存的本地样式、合并与透视表变更
+    pub(crate) rejoin_style_outbox: Vec<cell_shift::RejoinStyleEntry>,
+    pub(crate) rejoin_merge_outbox: Vec<cell_shift::RejoinMergeEntry>,
+    pub(crate) rejoin_pivot_outbox: Vec<cell_shift::RejoinPivotEntry>,
+    /// 重连坐标冲突/切换房间时被取消的未确认离线编辑本地恢复草稿
+    pub(crate) cancelled_offline_drafts: Vec<cell_shift::CancelledOfflineDraft>,
+    /// O(1) 去重索引：`(room_id, coord_epoch, sheet, row, col) -> index in cancelled_offline_drafts`
+    pub(crate) cancelled_offline_draft_index: HashMap<cell_shift::CancelledDraftKey, usize>,
+    /// 超出容量上限而被截断丢弃的冲突草稿条数
+    pub(crate) cancelled_offline_drafts_dropped: usize,
+}
+
+impl DocCollabState {
+    pub(crate) fn new_blank() -> Self {
+        let now = Instant::now();
+        Self {
+            peer: None,
+            remote: HashMap::new(),
+            peers_list: Vec::new(),
+            room_password: String::new(),
+            auto_share: default_auto_share(),
+            wb_base_hash: String::new(),
+            host_heartbeat: None,
+            locks: sheetcore::sync::LockTable::new(20_000),
+            pending_edit: None,
+            pending_spot: EditSpot::Grid,
+            my_lock: None,
+            requested_lock: None,
+            lock_renew: now,
+            lock_first_at: None,
+            lock_beat: None,
+            auto_join_tried: None,
+            remote_editor: None,
+            room_lost: false,
+            joined_doc: false,
+            in_snapshot: false,
+            shift_intro: Default::default(),
+            snapshot_is_delta: false,
+            struct_history: Vec::new(),
+            history_planted: 0,
+            history_last_epoch: u64::MAX,
+            fw_blocked_peer: None,
+            bg_editor_rx: None,
+            last_cursor: None,
+            auto_tick: None,
+            collab_ui_cache: None,
+            collab_ui_probe_rx: None,
+            collab_ui_probe_path: None,
+            delegated_save_pending: None,
+            shared_client_source: None,
+            shared_cell_generation: None,
+            synced_layout_revs: HashMap::new(),
+            synced_record_metadata: HashMap::new(),
+            synced_tables: HashMap::new(),
+            synced_validations: HashMap::new(),
+            rejoin_outbox: None,
+            rejoin_outbox_meta: None,
+            rejoin_style_outbox: Vec::new(),
+            rejoin_merge_outbox: Vec::new(),
+            rejoin_pivot_outbox: Vec::new(),
+            cancelled_offline_drafts: Vec::new(),
+            cancelled_offline_draft_index: HashMap::new(),
+            cancelled_offline_drafts_dropped: 0,
+        }
+    }
+
+    /// 停放或切离文档时清理仅限前台短暂有效的探针、光标与未授权等锁状态，保留后台协同会话与离线补发队列。
+    pub(crate) fn clear_transient_on_park(&mut self) {
+        self.pending_edit = None;
+        self.pending_spot = EditSpot::Grid;
+        self.my_lock = None;
+        self.requested_lock = None;
+        self.last_cursor = None;
+        self.bg_editor_rx = None;
+        self.lock_beat = None;
+        self.fw_blocked_peer = None;
+        self.collab_ui_cache = None;
+        self.collab_ui_probe_rx = None;
+        self.collab_ui_probe_path = None;
+        self.auto_join_tried = None;
+        self.cancelled_offline_drafts.clear();
+        self.cancelled_offline_draft_index.clear();
+        self.cancelled_offline_drafts_dropped = 0;
+    }
+}
+
+/// 单文档修订历史与防篡改审计运行态（2 字段）。
+pub(crate) struct DocAuditRuntime {
+    /// 修订记录（新的在后）
+    pub(crate) rev: Vec<sheetcore::revision::Entry>,
+    /// 当前活动文档的防篡改审计运行态
+    pub(crate) audit_state: DocAuditState,
+}
+
+impl DocAuditRuntime {
+    pub(crate) fn new_for_blank(wb: &Workbook) -> Self {
+        Self {
+            rev: Vec::new(),
+            audit_state: DocAuditState::new_for_blank(wb),
+        }
+    }
+}
+
+/// 单文档加载诊断与绑定横幅状态（3 字段）。
+pub(crate) struct DocLoadState {
+    /// C14：本次打开的结构化诊断。带致命问题时禁止覆盖保存，只允许另存抢救副本。
+    pub(crate) load_diag: Option<sheetcore::xlsx::LoadDiag>,
+    /// 打开不完整时自动弹出的「加载问题」窗口是否显示
+    pub(crate) show_load_diag: bool,
+    /// 顶部可关闭分级消息条（文档专属通知随文档停放/恢复；`target_doc_uid == None` 的全局通知跨标签保留）
+    pub(crate) notice: Option<NoticeBanner>,
+}
+
+impl Default for DocLoadState {
+    fn default() -> Self {
+        Self {
+            load_diag: None,
+            show_load_diag: false,
+            notice: None,
+        }
+    }
+}
+
+/// 单文档批注固定与卡片拖拽位置状态（2 字段）。
+#[derive(Default)]
+pub(crate) struct DocCommentState {
+    /// 单格固定显示（常驻）的批注集合：`(sheet.identity, anchor CellRef)`
+    pub(crate) pinned_comments: HashSet<(u64, sheetcore::model::CellRef)>,
+    /// 用户手动拖拽过的批注便签偏移量：`(sheet.identity, anchor CellRef) -> 相对默认锚点偏移`
+    pub(crate) comment_card_offsets: HashMap<(u64, sheetcore::model::CellRef), egui::Vec2>,
+}
+
+/// 单文档自定义视图、公式追踪、圈释校验、跳转栈、导入源与区域解锁授权（10 字段）。
+#[derive(Default)]
+pub(crate) struct DocAnalysisState {
+    /// 工作表视图
+    pub(crate) views: Vec<ui_prefs::SavedView>,
+    pub(crate) view_active: Option<usize>,
+    /// 圈释无效数据
+    pub(crate) circle_invalid: bool,
+    /// 公式审核箭头：（来源区域行1,列1,行2,列2）→（目标行,目标列）
+    pub(crate) trace_arrows: Vec<((u32, u32, u32, u32), (u32, u32))>,
+    /// 跨表公式审核箭头（含目标表信息）与双击跳转弹窗
+    pub(crate) trace_sheet_idx: usize,
+    pub(crate) cross_sheet_traces: Vec<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)>,
+    pub(crate) cross_trace_popup: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)>,
+    /// Ctrl+[ / Ctrl+] 跳转返回栈
+    pub(crate) goto_history: Vec<(usize, u32, u32)>,
+    /// 上次导入的外部数据（路径, 起始行, 起始列），刷新用
+    pub(crate) last_import: Option<(PathBuf, u32, u32)>,
+    /// 受保护工作表内已通过密码授权的区域
+    pub(crate) range_grants: Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
+}
+
+/// 单文档并排比较状态（3 字段）。
+pub(crate) struct DocCompareState {
+    /// 并排比较的第二个工作簿 + 表序号 + 滚动
+    pub(crate) compare: Option<(sheetcore::model::Workbook, usize, Vec2)>,
+    /// 同步滚动
+    pub(crate) compare_sync: bool,
+    /// 用独立窗口显示比较文件（否则同窗左右分栏）
+    pub(crate) compare_window: bool,
+}
+
+impl DocCompareState {
+    pub(crate) fn new_blank() -> Self {
+        Self {
+            compare: None,
+            compare_sync: true,
+            compare_window: false,
+        }
+    }
+}
+
+/// 单文档完整非核心状态集合（8 个生命周期子域，合计 95 字段）。
+pub(crate) struct DocState {
+    pub(crate) view: DocViewState,
+    pub(crate) calc: DocCalcState,
+    pub(crate) collab: DocCollabState,
+    pub(crate) audit: DocAuditRuntime,
+    pub(crate) load: DocLoadState,
+    pub(crate) comments: DocCommentState,
+    pub(crate) analysis: DocAnalysisState,
+    pub(crate) compare: DocCompareState,
+}
+
+impl DocState {
+    pub(crate) fn new_for_blank(wb: &Workbook) -> Self {
+        Self {
+            view: DocViewState::new_blank(),
+            calc: DocCalcState::new_blank(),
+            collab: DocCollabState::new_blank(),
+            audit: DocAuditRuntime::new_for_blank(wb),
+            load: DocLoadState::default(),
+            comments: DocCommentState::default(),
+            analysis: DocAnalysisState::default(),
+            compare: DocCompareState::new_blank(),
+        }
+    }
+}
+
+/// 统一的单文档会话（替代旧 `ParkedDoc`），完整容纳 9 核心投影字段与全部 `DocState`。
+pub(crate) struct DocSession {
+    pub(crate) title: String,
+    pub(crate) core: DocCore,
+    pub(crate) state: DocState,
+}
+
+/// 标签页槽位：一个是当前活动的，其余挂起为 `DocSession`。
+pub(crate) enum TabSlot {
+    Active,
+    Parked(Box<DocSession>),
+}

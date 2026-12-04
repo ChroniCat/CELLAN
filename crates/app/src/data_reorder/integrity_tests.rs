@@ -35,7 +35,7 @@ fn wide_dedup_compares_every_selected_column_and_moves_the_whole_record() {
         app.sel = (0, 0);
         app.sel_end = (2, width - 1);
         app.open_dedup_dialog();
-        let dlg = app.dedup_dlg.take().unwrap();
+        let dlg = app.dialogs.data.dedup_dlg.take().unwrap();
         assert_eq!(dlg.rect, (0, 0, 2, width - 1));
         assert_eq!(dlg.cols, vec![true; width as usize]);
         let all: Vec<_> = (0..width).collect();
@@ -73,7 +73,7 @@ fn large_dedup_moves_a_metadata_only_last_column_with_its_record() {
     app.sel = (2, 0);
     app.sel_end = (401, 512);
     app.open_dedup_dialog();
-    let dialog = app.dedup_dlg.take().unwrap();
+    let dialog = app.dialogs.data.dedup_dlg.take().unwrap();
     assert_eq!(dialog.rect, (2, 0, 4, 512));
     app.apply_dedup(dialog.rect, false, &[0]);
     let wait = std::time::Instant::now();
@@ -118,8 +118,8 @@ fn room_dedup_new_lease_or_changed_kept_record_leaves_every_row_intact_after_sav
             h.sel_end = h.sel;
             h.begin_edit(None);
             h.poll_net();
-            assert_eq!(h.my_lock, Some((0, 3, 1)));
-            assert!(g.locks.is_empty());
+            assert_eq!(h.doc.collab.my_lock, Some((0, 3, 1)));
+            assert!(g.doc.collab.locks.is_empty());
         } else {
             // An unchanged retained key also participates in the decision to drop a row.
             h.wb.sheets[0].set(2, 0, number(505.));

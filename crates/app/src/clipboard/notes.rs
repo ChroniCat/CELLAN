@@ -47,13 +47,13 @@ impl SheetApp {
         source_rows: Option<&[u32]>,
         source_cols: Option<&[u32]>,
     ) {
-        self.clip_notes.clear();
-        self.clip_threads.clear();
-        self.clip_metadata_captured = true;
+        self.clipboard.clip_notes.clear();
+        self.clipboard.clip_threads.clear();
+        self.clipboard.clip_metadata_captured = true;
         let sh = self.wb.sheet(si);
-        self.clip_cf = super::CopiedRules::capture(sh, rect, source_rows, source_cols);
-        self.clip_dv = super::CopiedValidations::capture(sh, rect, source_rows, source_cols);
-        self.clip_dynamic = Default::default();
+        self.clipboard.clip_cf = super::CopiedRules::capture(sh, rect, source_rows, source_cols);
+        self.clipboard.clip_dv = super::CopiedValidations::capture(sh, rect, source_rows, source_cols);
+        self.clipboard.clip_dynamic = Default::default();
         if sh.notes.is_empty() && sh.threads.is_empty() && sh.dynamic_formula_declarations().is_empty() {
             return;
         }
@@ -91,20 +91,20 @@ impl SheetApp {
             };
             Some((ri, ci))
         };
-        self.clip_dynamic = sh.dynamic_formula_declarations().iter()
+        self.clipboard.clip_dynamic = sh.dynamic_formula_declarations().iter()
             .filter_map(|k| map_coord(k.row, k.col)).collect();
         for (&k, n) in &sh.notes {
             if let Some((ri, ci)) = map_coord(k.row, k.col) {
-                self.clip_notes.push((ri, ci, n.clone()));
+                self.clipboard.clip_notes.push((ri, ci, n.clone()));
             }
         }
         for (&k, tc) in &sh.threads {
             if let Some((ri, ci)) = map_coord(k.row, k.col) {
-                self.clip_threads.push((ri, ci, tc.clone()));
+                self.clipboard.clip_threads.push((ri, ci, tc.clone()));
             }
         }
-        self.clip_notes.sort_unstable_by_key(|(r, c, _)| (*r, *c));
-        self.clip_threads.sort_unstable_by_key(|(r, c, _)| (*r, *c));
+        self.clipboard.clip_notes.sort_unstable_by_key(|(r, c, _)| (*r, *c));
+        self.clipboard.clip_threads.sort_unstable_by_key(|(r, c, _)| (*r, *c));
     }
 
 
@@ -115,8 +115,8 @@ impl SheetApp {
         Vec<(u32, u32, sheetcore::notes::Note)>,
         Vec<(u32, u32, sheetcore::notes::ThreadedComment)>,
     ) {
-        if self.clip_metadata_captured {
-            return (self.clip_notes.clone(), self.clip_threads.clone());
+        if self.clipboard.clip_metadata_captured {
+            return (self.clipboard.clip_notes.clone(), self.clipboard.clip_threads.clone());
         }
         let Some(sh) = self.wb.sheets.get(clip.sheet) else {
             return (Vec::new(), Vec::new());

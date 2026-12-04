@@ -32,7 +32,7 @@ impl SheetApp {
             rect.3,
         );
         let cols = vec![true; (rect.3 - rect.1 + 1) as usize];
-        self.dedup_dlg = Some(DedupDlg {
+        self.dialogs.data.dedup_dlg = Some(DedupDlg {
             owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
             preview: None,
             rect,
@@ -43,7 +43,7 @@ impl SheetApp {
     }
 
     pub(crate) fn dedup_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.dedup_dlg.take() else { return };
+        let Some(mut dlg) = self.dialogs.data.dedup_dlg.take() else { return };
         let (_, c1, _, c2) = dlg.rect;
         let chosen: Vec<u32> = (c1..=c2)
             .filter(|c| dlg.cols.get((c - c1) as usize).copied().unwrap_or(true))
@@ -142,13 +142,13 @@ impl SheetApp {
                 .collect();
             self.apply_dedup(dlg.rect, dlg.header, &chosen_now);
         } else if open {
-            self.dedup_dlg = Some(dlg);
+            self.dialogs.data.dedup_dlg = Some(dlg);
         }
     }
 
     /// 预测工作表对话框
     pub(crate) fn forecast_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.fc_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.data.fc_dlg.clone() else { return };
         let mut open = true;
         let mut ok = false;
         ui_kit::window(ctx, "ETS 预测工作表", 450.0)
@@ -205,20 +205,20 @@ impl SheetApp {
             });
         if ok {
             match self.forecast_run_opts(&d.range, d.periods.max(1), d.season_len, d.confidence) {
-                Ok(_) => self.fc_dlg = None,
+                Ok(_) => self.dialogs.data.fc_dlg = None,
                 Err(e) => {
                     d.msg = e;
-                    self.fc_dlg = Some(d);
+                    self.dialogs.data.fc_dlg = Some(d);
                 }
             }
         } else {
-            self.fc_dlg = if open { Some(d) } else { None };
+            self.dialogs.data.fc_dlg = if open { Some(d) } else { None };
         }
     }
 
     /// 分类汇总对话框
     pub(crate) fn subtotal_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.st_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.data.st_dlg.clone() else { return };
         let mut open = true;
         let mut ok = false;
         ui_kit::window(ctx, "分类汇总", 450.0)
@@ -294,24 +294,24 @@ impl SheetApp {
                 summary_below: true,
             };
             match self.subtotal_run_opts(&d.range, &d.key_col, &d.value_cols, d.funcs, opts) {
-                Ok(_) => self.st_dlg = None,
+                Ok(_) => self.dialogs.data.st_dlg = None,
                 Err(e) => {
                     d.msg = e;
-                    self.st_dlg = Some(d);
+                    self.dialogs.data.st_dlg = Some(d);
                 }
             }
         } else {
-            self.st_dlg = if open { Some(d) } else { None };
+            self.dialogs.data.st_dlg = if open { Some(d) } else { None };
         }
     }
 
     /// 快速填充对话框
     pub(crate) fn flashfill_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.ff_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.data.ff_dlg.clone() else { return };
         let mut open = true;
         let mut ok = false;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.ff_dlg = None;
+            self.dialogs.data.ff_dlg = None;
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
@@ -366,20 +366,20 @@ impl SheetApp {
             });
         if ok {
             match self.flashfill_run(&d.range, &d.src_col, &d.dst_col, &d.aux_col) {
-                Ok(_) => self.ff_dlg = None,
+                Ok(_) => self.dialogs.data.ff_dlg = None,
                 Err(e) => {
                     d.msg = e;
-                    self.ff_dlg = Some(d);
+                    self.dialogs.data.ff_dlg = Some(d);
                 }
             }
         } else {
-            self.ff_dlg = if open { Some(d) } else { None };
+            self.dialogs.data.ff_dlg = if open { Some(d) } else { None };
         }
     }
 
     /// 合并计算对话框
     pub(crate) fn consolidate_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.cs_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.data.cs_dlg.clone() else { return };
         let mut open = true;
         let mut ok = false;
         ui_kit::window(ctx, "合并计算", 460.0)
@@ -439,14 +439,14 @@ impl SheetApp {
         if ok {
             let src = d.sources.clone();
             match self.consolidate_run(&src, d.funcs, d.row_labels, d.col_labels) {
-                Ok(_) => self.cs_dlg = None,
+                Ok(_) => self.dialogs.data.cs_dlg = None,
                 Err(e) => {
                     d.msg = e;
-                    self.cs_dlg = Some(d);
+                    self.dialogs.data.cs_dlg = Some(d);
                 }
             }
         } else {
-            self.cs_dlg = if open { Some(d) } else { None };
+            self.dialogs.data.cs_dlg = if open { Some(d) } else { None };
         }
     }
 
@@ -463,7 +463,7 @@ impl SheetApp {
         } else {
             format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
         };
-        self.adv_filter_dlg = Some(AdvFilterDlg {
+        self.dialogs.data.adv_filter_dlg = Some(AdvFilterDlg {
             list_range: list,
             criteria_range: String::new(),
             copy_to: String::new(),
@@ -475,7 +475,7 @@ impl SheetApp {
 
     /// 高级筛选对话框（支持条件区域 AND/OR/通配符、原地筛选或复制到其他位置、选择不重复记录）
     pub(crate) fn adv_filter_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.adv_filter_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.data.adv_filter_dlg.clone() else { return };
         let mut open = true;
         let mut ok = false;
         ui_kit::window(ctx, "高级筛选", 460.0)
@@ -537,15 +537,15 @@ impl SheetApp {
             match res {
                 Ok(msg) => {
                     self.status = msg;
-                    self.adv_filter_dlg = None;
+                    self.dialogs.data.adv_filter_dlg = None;
                 }
                 Err(e) => {
                     d.msg = e;
-                    self.adv_filter_dlg = Some(d);
+                    self.dialogs.data.adv_filter_dlg = Some(d);
                 }
             }
         } else {
-            self.adv_filter_dlg = if open { Some(d) } else { None };
+            self.dialogs.data.adv_filter_dlg = if open { Some(d) } else { None };
         }
     }
 
@@ -654,7 +654,7 @@ impl SheetApp {
                 a <= expanded_rect.2 && c >= expanded_rect.0 && b <= expanded_rect.3 && d >= expanded_rect.1
             })
         {
-            self.sort_warn_dlg = Some(crate::SortWarnDlg {
+            self.dialogs.data.sort_warn_dlg = Some(crate::SortWarnDlg {
                 owner: (self.doc_uid, sh.identity),
                 current_rect: range,
                 expanded_rect,
@@ -668,7 +668,7 @@ impl SheetApp {
 
     /// 表头筛选下拉（照 Excel 那个面板做：排序 / 清除 / 文本筛选 / 搜索框 / 值列表 / 确定取消）
     pub(crate) fn filter_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut st) = self.filter_popup.take() else {
+        let Some(mut st) = self.dialogs.data.filter_popup.take() else {
             return;
         };
         let bounds = ctx.screen_rect().shrink(4.0);
@@ -743,7 +743,7 @@ impl SheetApp {
                             });
                         });
                     if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !panel.response.clicked_elsewhere() {
-                        self.filter_popup = Some(st);
+                        self.dialogs.data.filter_popup = Some(st);
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));
                     }
                     return;
@@ -1261,7 +1261,7 @@ impl SheetApp {
                                     }
                                     any_rendered = true;
                                     let y_str = format!("{year}年");
-                                    let expanded = searching || self.filter_expanded_years.contains(&year);
+                                    let expanded = searching || self.dialogs.data.filter_expanded_years.contains(&year);
                                     let y_rows: u64 = y_days
                                         .iter()
                                         .map(|k| u64::from(date_counts.get(k).copied().unwrap_or(0)))
@@ -1288,9 +1288,9 @@ impl SheetApp {
                                         {
                                             if !searching {
                                                 if expanded {
-                                                    self.filter_expanded_years.remove(&year);
+                                                    self.dialogs.data.filter_expanded_years.remove(&year);
                                                 } else {
-                                                    self.filter_expanded_years.insert(year);
+                                                    self.dialogs.data.filter_expanded_years.insert(year);
                                                 }
                                             }
                                         }
@@ -1357,7 +1357,7 @@ impl SheetApp {
                                             let m_cnt = (m_rows > 0)
                                                 .then(|| ui_kit::format_count(m_rows));
                                             let m_exp = searching
-                                                || self.filter_expanded_months.contains(&(year, month));
+                                                || self.dialogs.data.filter_expanded_months.contains(&(year, month));
                                             ui.horizontal(|ui| {
                                                 ui.add_space(16.0);
                                                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1367,9 +1367,9 @@ impl SheetApp {
                                                 {
                                                     if !searching {
                                                         if m_exp {
-                                                            self.filter_expanded_months.remove(&(year, month));
+                                                            self.dialogs.data.filter_expanded_months.remove(&(year, month));
                                                         } else {
-                                                            self.filter_expanded_months.insert((year, month));
+                                                            self.dialogs.data.filter_expanded_months.insert((year, month));
                                                         }
                                                     }
                                                 }
@@ -2047,7 +2047,7 @@ impl SheetApp {
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| format!("已清除 {} 列的筛选", cell_name(0, col)));
-            self.filter_popup = None;
+            self.dialogs.data.filter_popup = None;
             return;
         }
         if let Some(tf) = top_req {
@@ -2066,7 +2066,7 @@ impl SheetApp {
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| format!("{} 列已按前/后 {} 筛选", cell_name(0, col), tf.count));
-            self.filter_popup = None;
+            self.dialogs.data.filter_popup = None;
             return;
         }
         if let Some(df) = dyn_req {
@@ -2085,7 +2085,7 @@ impl SheetApp {
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| format!("{} 列已按「{}」筛选", cell_name(0, col), df.label()));
-            self.filter_popup = None;
+            self.dialogs.data.filter_popup = None;
             return;
         }
         if let Some(next_colors) = color_req {
@@ -2109,7 +2109,7 @@ impl SheetApp {
                 }
             });
             // 保持筛选面板打开，方便用户连续勾选多种颜色（如 7月 + 8月）
-            self.filter_popup = Some(st);
+            self.dialogs.data.filter_popup = Some(st);
             return;
         }
         if let Some(c) = crit_req {
@@ -2138,7 +2138,7 @@ impl SheetApp {
             self.status = self
                 .filter_match_summary_for_range(range)
                 .unwrap_or_else(|| format!("{} 列已按条件筛选", cell_name(0, col)));
-            self.filter_popup = None;
+            self.dialogs.data.filter_popup = None;
             return;
         }
         if apply {
@@ -2303,17 +2303,17 @@ impl SheetApp {
             return;
         }
         if cancel {
-            self.filter_popup = None;
+            self.dialogs.data.filter_popup = None;
             return;
         }
         if !crit_open {
             crit_close = true;
         }
         if crit_close {
-            self.filter_popup = None;
+            self.dialogs.data.filter_popup = None;
             return;
         }
         // 还开着：写回状态
-        self.filter_popup = Some(st);
+        self.dialogs.data.filter_popup = Some(st);
     }
 }

@@ -4,7 +4,7 @@ use crate::*;
 
 impl SheetApp {
     pub(crate) fn eval_formula_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.eval_formula_dlg.take() else {
+        let Some(mut dlg) = self.dialogs.formula.eval_formula_dlg.take() else {
             return;
         };
         let mut open = true;
@@ -124,7 +124,7 @@ impl SheetApp {
             dlg.finished_value = None;
         }
         if open {
-            self.eval_formula_dlg = Some(dlg);
+            self.dialogs.formula.eval_formula_dlg = Some(dlg);
         }
     }
 
@@ -133,17 +133,17 @@ impl SheetApp {
     /// 并记录被编辑的函数调用字符区间，以便确定后原地替换而不重复拼接。
     pub(crate) fn open_fn_wizard(&mut self) {
         let orig_doc_uid = if self.editing.is_some() {
-            self.edit_doc_uid.unwrap_or(self.doc_uid)
+            self.editor.edit_doc_uid.unwrap_or(self.doc_uid)
         } else {
             self.doc_uid
         };
         let orig_sheet = if self.editing.is_some() {
-            self.edit_sheet.unwrap_or(self.sheet_idx)
+            self.editor.edit_sheet.unwrap_or(self.sheet_idx)
         } else {
             self.sheet_idx
         };
         let orig_sel = if self.editing.is_some() {
-            self.edit_sel.unwrap_or(self.sel)
+            self.editor.edit_sel.unwrap_or(self.sel)
         } else {
             self.sel
         };
@@ -181,7 +181,7 @@ impl SheetApp {
                 (span, n, a)
             })
             .unwrap_or_else(|| (None, "SUM".into(), Vec::new()));
-        self.fn_wizard = Some(FnWizard {
+        self.dialogs.formula.fn_wizard = Some(FnWizard {
             query: String::new(),
             name,
             args,
@@ -191,7 +191,7 @@ impl SheetApp {
             orig_doc_uid,
             orig_sheet,
             orig_sel,
-            picked_books: self.edit_picked_books.clone(),
+            picked_books: self.editor.edit_picked_books.clone(),
             replace_span,
         });
     }
@@ -199,8 +199,8 @@ impl SheetApp {
     /// 应用函数向导确认结果：编辑已有公式且存在 `replace_span` 时原地替换调用区间（绝不重复拼接），
     /// 否则在当前光标处插入；跨工作簿/跨表拾取中断时自动恢复原始文档、工作表与目标格。
     pub(crate) fn apply_fn_wizard(&mut self, w: &FnWizard) {
-        self.wiz_pick = None;
-        self.wiz_pick_armed = false;
+        self.editor.wiz_pick = None;
+        self.editor.wiz_pick_armed = false;
         if self.doc_uid != w.orig_doc_uid
             && let Some(ti) = self.find_tab_by_uid(w.orig_doc_uid)
         {
@@ -224,7 +224,7 @@ impl SheetApp {
         } else {
             self.insert_formula_at_caret(&formula);
         }
-        self.edit_picked_books.extend(w.picked_books.clone());
+        self.editor.edit_picked_books.extend(w.picked_books.clone());
         if !cfg!(test) || debug_flags::fnrecent_record() {
             crate::fnrecent::record(&w.name);
         }
@@ -234,11 +234,11 @@ impl SheetApp {
     /// 完成函数向导区域拾取：跨工作簿/跨表拾取时自动补上限定前缀，
     /// 写入目标参数槽并按需扩展可变长槽位，然后切回打开向导时的原始工作簿、工作表与目标格。
     pub(crate) fn apply_wiz_pick_selection(&mut self) -> Option<String> {
-        let i = self.wiz_pick.take()?;
-        self.wiz_pick_armed = false;
+        let i = self.editor.wiz_pick.take()?;
+        self.editor.wiz_pick_armed = false;
         let picked_sheet = self.sheet_idx;
-        let orig_doc_uid = self.fn_wizard.as_ref().map(|w| w.orig_doc_uid);
-        let orig_sheet = self.fn_wizard.as_ref().map(|w| w.orig_sheet);
+        let orig_doc_uid = self.dialogs.formula.fn_wizard.as_ref().map(|w| w.orig_doc_uid);
+        let orig_sheet = self.dialogs.formula.fn_wizard.as_ref().map(|w| w.orig_sheet);
         let cross_doc = orig_doc_uid.is_some_and(|u| u != self.doc_uid);
         let mut picked_book_entry: Option<(String, u64)> = None;
         let label = if cross_doc {
@@ -266,7 +266,7 @@ impl SheetApp {
         let mut restore_doc_uid = None;
         let mut restore_sheet = None;
         let mut restore_sel = None;
-        if let Some(w) = self.fn_wizard.as_mut() {
+        if let Some(w) = self.dialogs.formula.fn_wizard.as_mut() {
             if let Some((ref bk, suid)) = picked_book_entry {
                 w.picked_books.insert(bk.clone(), suid);
             }
@@ -287,7 +287,7 @@ impl SheetApp {
             restore_sel = Some(w.orig_sel);
         }
         if let Some((bk, suid)) = picked_book_entry {
-            self.edit_picked_books.insert(bk, suid);
+            self.editor.edit_picked_books.insert(bk, suid);
         }
         if let Some(ouid) = restore_doc_uid
             && self.doc_uid != ouid
@@ -312,7 +312,7 @@ impl SheetApp {
 
     /// UI-11.4：插入函数向导 —— 搜索 + 参数填空 + 插到光标处。
     pub(crate) fn fn_wizard_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut w) = self.fn_wizard.take() else {
+        let Some(mut w) = self.dialogs.formula.fn_wizard.take() else {
             return;
         };
         if w.name.is_empty() {
@@ -346,7 +346,7 @@ impl SheetApp {
         let dlg_out = ui_kit::window(ctx, "插入函数", 620.0)
             .open(&mut open)
             .resizable(true)
-            .block_background(self.wiz_pick.is_none())
+            .block_background(self.editor.wiz_pick.is_none())
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("fn_wizard_cat")
@@ -507,7 +507,7 @@ impl SheetApp {
                 n_args,
                 open,
                 apply,
-                self.last_view,
+                self.interaction.last_view,
                 ctx.used_rect(),
                 dlg_rect
             );
@@ -529,10 +529,10 @@ impl SheetApp {
                 );
             }
         } else if !cancel && open {
-            self.fn_wizard = Some(w);
+            self.dialogs.formula.fn_wizard = Some(w);
         } else {
-            self.wiz_pick = None;
-            self.wiz_pick_armed = false;
+            self.editor.wiz_pick = None;
+            self.editor.wiz_pick_armed = false;
             if self.doc_uid != w.orig_doc_uid
                 && let Some(ti) = self.find_tab_by_uid(w.orig_doc_uid)
             {
@@ -544,15 +544,15 @@ impl SheetApp {
             }
         }
         if let Some(i) = pick_req {
-            self.wiz_pick = Some(i);
-            self.wiz_pick_armed = false;
-            self.wiz_pick_time = ctx.input(|i| i.time);
+            self.editor.wiz_pick = Some(i);
+            self.editor.wiz_pick_armed = false;
+            self.editor.wiz_pick_time = ctx.input(|i| i.time);
             self.status = "在表格里拖选区域（可切工作表或工作簿标签），松手后填进参数".into();
         }
         // 拾取：在表格内按下拖选并松手那一帧，把选区（含跨表前缀）写入目标参数槽并还原原表与目标格
-        if self.wiz_pick.is_some()
-            && self.wiz_pick_armed
-            && ctx.input(|i| i.time) > self.wiz_pick_time
+        if self.editor.wiz_pick.is_some()
+            && self.editor.wiz_pick_armed
+            && ctx.input(|i| i.time) > self.editor.wiz_pick_time
             && ctx.input(|inp| inp.pointer.any_released())
         {
             self.apply_wiz_pick_selection();
@@ -561,10 +561,10 @@ impl SheetApp {
 
     /// 外部链接：看看有哪些、缓存多少格、需不需要更新、打开源工作簿或断开链接
     pub(crate) fn xlink_dialog(&mut self, ctx: &egui::Context) {
-        if !self.xlink_dlg {
+        if !self.dialogs.formula.xlink_dlg {
             return;
         }
-        let mut open = self.xlink_dlg;
+        let mut open = self.dialogs.formula.xlink_dlg;
         let mut do_refresh = false;
         let mut forget: Option<usize> = None;
         let mut change: Option<usize> = None;
@@ -595,11 +595,11 @@ impl SheetApp {
                             for (i, l) in self.wb.links.iter().enumerate() {
                                 let open_tab = self.find_open_tab_for_link(l);
                                 // 区分“尚未解析(None)”与“已解析但文件缺失(Some(None))”，绝不在每帧渲染时重复扫目录或访问离线网络盘
-                                let resolved = match self.xlink_resolved.get(&(uid, l.index)) {
+                                let resolved = match self.app.xlink_resolved.get(&(uid, l.index)) {
                                     Some(cached) => cached.clone(),
                                     None => {
                                         let found = sheetcore::xlinks::resolve_link_path_with_hints(&self.wb, l, &hints);
-                                        self.xlink_resolved.insert((uid, l.index), found.clone());
+                                        self.app.xlink_resolved.insert((uid, l.index), found.clone());
                                         found
                                     }
                                 };
@@ -685,19 +685,19 @@ impl SheetApp {
                         do_refresh = true;
                     }
                     if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        self.xlink_dlg = false;
+                        self.dialogs.formula.xlink_dlg = false;
                     }
                 });
                 ui.weak("已启用全自动同步：源工作簿（原路径 / 同级目录 / 子目录 / 本窗口标签页）修改保存后会自动拉取并重算；断开链接会将公式转为静态数值。");
             });
         if let Some(ti) = switch_open_tab {
-            self.xlink_dlg = false;
+            self.dialogs.formula.xlink_dlg = false;
             self.switch_tab(ti);
             return;
         }
         if let Some(p) = open_source {
             self.open_in_new_tab(p);
-            self.xlink_dlg = false;
+            self.dialogs.formula.xlink_dlg = false;
         }
         if let Some(i) = change {
             if i < self.wb.links.len() {
@@ -706,7 +706,7 @@ impl SheetApp {
                     .pick_file()
                 {
                     recent::touch(&p);
-                    self.recent_cache = None;
+                    self.app.recent_cache = None;
                     let Some((target,absolute))=Self::xlink_file_targets(self.wb.path.as_deref(),&p) else {
                         self.status="文件路径无法写入工作簿外部关系".into(); return;
                     };
@@ -718,16 +718,16 @@ impl SheetApp {
                         l.cache.clear();
                         l.refreshed = true; // persist the cleared cache even when the new source cannot be read
                     }
-                    self.xlinks_trusted_docs.insert(uid);
-                    self.xlink_stamps.remove(&(uid, link_idx));
-                    self.xlink_tab_gens.remove(&(uid, link_idx));
-                    self.xlink_tab_uids.remove(&(uid, link_idx));
-                    self.xlink_resolved.insert((uid, link_idx), Some(p));
+                    self.app.xlinks_trusted_docs.insert(uid);
+                    self.app.xlink_stamps.remove(&(uid, link_idx));
+                    self.app.xlink_tab_gens.remove(&(uid, link_idx));
+                    self.app.xlink_tab_uids.remove(&(uid, link_idx));
+                    self.app.xlink_resolved.insert((uid, link_idx), Some(p));
                     let new_hints = self.xlink_hint_paths();
                     let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &new_hints);
                     self.wb.dirty = true;
                     self.doc_gen = self.doc_gen.wrapping_add(1);
-                    self.cf_stats_gen = u64::MAX;
+                    self.caches.cf_stats_gen = u64::MAX;
                     self.tasks.last_edit = None;
                     self.request_silent_bg_recalc();
                     self.status = if rep.failed.is_empty() {
@@ -745,7 +745,7 @@ impl SheetApp {
         if let Some(i) = forget {
             if i < self.wb.links.len() {
                 if self.edit_blocked() {
-                    self.xlink_dlg = open;
+                    self.dialogs.formula.xlink_dlg = open;
                     return;
                 }
                 let link_idx = self.wb.links[i].index;
@@ -768,7 +768,7 @@ impl SheetApp {
                     .collect();
                 for (si, coords) in &affected_by_sheet {
                     if !self.write_preflight_on(*si, coords, "断开外部链接") {
-                        self.xlink_dlg = open;
+                        self.dialogs.formula.xlink_dlg = open;
                         return;
                     }
                 }
@@ -803,43 +803,43 @@ impl SheetApp {
                         refresh_sizes: None,
                     });
                 }
-                if !broadcast_keys.is_empty() && (self.net.is_some() || self.room_lost) {
+                if !broadcast_keys.is_empty() && (self.net.is_some() || self.doc.collab.room_lost) {
                     self.broadcast_cells(&broadcast_keys);
                 }
                 let old_max = self.wb.links.len() + 1;
-                self.xlink_stamps.remove(&(uid, link_idx));
-                self.xlink_resolved.remove(&(uid, link_idx));
-                self.xlink_tab_gens.remove(&(uid, link_idx));
-                self.xlink_tab_uids.remove(&(uid, link_idx));
+                self.app.xlink_stamps.remove(&(uid, link_idx));
+                self.app.xlink_resolved.remove(&(uid, link_idx));
+                self.app.xlink_tab_gens.remove(&(uid, link_idx));
+                self.app.xlink_tab_uids.remove(&(uid, link_idx));
                 for k in (link_idx + 1)..=old_max {
-                    if let Some(v) = self.xlink_stamps.remove(&(uid, k)) {
-                        self.xlink_stamps.insert((uid, k - 1), v);
+                    if let Some(v) = self.app.xlink_stamps.remove(&(uid, k)) {
+                        self.app.xlink_stamps.insert((uid, k - 1), v);
                     }
-                    if let Some(v) = self.xlink_resolved.remove(&(uid, k)) {
-                        self.xlink_resolved.insert((uid, k - 1), v);
+                    if let Some(v) = self.app.xlink_resolved.remove(&(uid, k)) {
+                        self.app.xlink_resolved.insert((uid, k - 1), v);
                     }
-                    if let Some(v) = self.xlink_tab_gens.remove(&(uid, k)) {
-                        self.xlink_tab_gens.insert((uid, k - 1), v);
+                    if let Some(v) = self.app.xlink_tab_gens.remove(&(uid, k)) {
+                        self.app.xlink_tab_gens.insert((uid, k - 1), v);
                     }
-                    if let Some(v) = self.xlink_tab_uids.remove(&(uid, k)) {
-                        self.xlink_tab_uids.insert((uid, k - 1), v);
+                    if let Some(v) = self.app.xlink_tab_uids.remove(&(uid, k)) {
+                        self.app.xlink_tab_uids.insert((uid, k - 1), v);
                     }
                 }
                 self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
-                self.deps_built = true;
+                self.doc.calc.deps_built = true;
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.status = format!("已断开 {name}，并将 {converted} 处公式转为当前数值");
             }
         }
         if do_refresh {
-            self.xlinks_trusted_docs.insert(uid);
+            self.app.xlinks_trusted_docs.insert(uid);
             if self
-                .notice
+                .doc.load.notice
                 .as_ref()
                 .is_some_and(|n| n.tag == Some("xlink_trust"))
             {
-                self.notice = None;
+                self.doc.load.notice = None;
             }
             let tab_synced = self.sync_xlinks_from_open_tabs(Some(ctx));
             let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &hints);
@@ -850,7 +850,7 @@ impl SheetApp {
             }
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.cf_stats_gen = u64::MAX;
+            self.caches.cf_stats_gen = u64::MAX;
             self.tasks.last_edit = None;
             self.request_silent_bg_recalc();
             self.status = if rep.failed.is_empty() {
@@ -865,7 +865,7 @@ impl SheetApp {
             };
         }
         if !open {
-            self.xlink_dlg = false;
+            self.dialogs.formula.xlink_dlg = false;
         }
     }
 }

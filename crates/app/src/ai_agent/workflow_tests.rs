@@ -399,7 +399,7 @@ fn ai_manual_refresh_uses_existing_pivot_and_calculated_source_values() {
         }),
     );
     assert_eq!(chart["ok"], true);
-    chat.app.manual_calc = true;
+    chat.app.doc.calc.manual_calc = true;
     chat.app.wb.calc_manual = true;
     chat.app.wb.calc_pending = true;
     chat.app.wb.sheet_mut(0).set(
@@ -639,7 +639,7 @@ fn ai_retry_retains_tool_results_and_undo_ids() {
 #[test]
 fn ai_first_manual_inspection_recalculates_if_precedent_changes() {
     let mut chat = Conversation::new();
-    chat.app.manual_calc = true;
+    chat.app.doc.calc.manual_calc = true;
     chat.app.wb.calc_manual = true;
     let input = |n| Cell { value: Value::Number(n), formula: None };
     chat.app.wb.sheet_mut(0).set(0, 0, input(1.0));
@@ -1082,10 +1082,10 @@ fn ai_large_data_operation_completes_asynchronously_without_false_conflict_and_s
 #[test]
 fn ai_manual_large_workbook_reuses_calc_base_deps_and_broadcasts_fill_formula_styles() {
     let mut chat = Conversation::new();
-    chat.app.manual_calc = true;
+    chat.app.doc.calc.manual_calc = true;
     chat.app.wb.calc_manual = true;
     chat.app.wb.calc_pending = true;
-    chat.app.deps_built = false;
+    chat.app.doc.calc.deps_built = false;
 
     // Pair with a LAN Guest so we also verify tool_fill_formula_range broadcasts number formats!
     let (net_host, port) = crate::net::host_for_test(1, "Host", "ai-fill-doc", "pw");
@@ -1115,7 +1115,7 @@ fn ai_manual_large_workbook_reuses_calc_base_deps_and_broadcasts_fill_formula_st
             end_col: None,
         },
     );
-    chat.app.peer = Some(peer_host);
+    chat.app.doc.collab.peer = Some(peer_host);
     chat.app.net = Some(net_host);
     chat.app.undo.set_site(1);
 
@@ -1130,9 +1130,9 @@ fn ai_manual_large_workbook_reuses_calc_base_deps_and_broadcasts_fill_formula_st
         )
         .unwrap(),
     );
-    guest.peer = Some(sheetcore::sync::Peer::new(2));
+    guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
     let sync_deadline = Instant::now() + Duration::from_secs(8);
-    while guest.in_snapshot || guest.wb.sheet(0).value(2_999, 0) != Value::Number(3_000.0) {
+    while guest.doc.collab.in_snapshot || guest.wb.sheet(0).value(2_999, 0) != Value::Number(3_000.0) {
         chat.app.poll_net();
         guest.poll_net();
         assert!(Instant::now() < sync_deadline, "guest sync timed out");
@@ -1153,7 +1153,7 @@ fn ai_manual_large_workbook_reuses_calc_base_deps_and_broadcasts_fill_formula_st
         ),
     );
     let (second, req2) = chat.request();
-    assert!(!chat.app.deps_built, "manual mode must not force live deps_built");
+    assert!(!chat.app.doc.calc.deps_built, "manual mode must not force live deps_built");
     assert!(
         chat.app
             .ai

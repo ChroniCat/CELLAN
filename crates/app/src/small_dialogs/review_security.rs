@@ -1,0 +1,2373 @@
+//! 审阅、校对、繁简转换、错误检查、保护、辅助功能与修订弹窗（零 `SheetApp` 耦合）：
+//! - 简繁转换与差异预览 (`zh_preview_scan`, `zh_apply_preview`, `zh_preview_window`, `zh_convert`)
+//! - 拼写 / 排版校对检查与修正 (`proof_rescan`, `open_proof`, `proof_window`, `proof_fix_cells`, `proof_apply_fix`)
+//! - 公式与文本型数字错误检查、网格浮标与选项 (`scan_issues`, `open_error_check`, `error_window`, `issue_at_cell`, `convert_selection_text_to_numbers`, `convert_text_cells_to_numbers`, `draw_error_badge`, `ec_options_window`)
+//! - 工作表 / 工作簿保护对话框 (`protect_dialog`)
+//! - 辅助功能检查器 (`a11y_scan`, `a11y_window`)
+//! - 编辑与防篡改记录窗口及单条撤回 (`revision_panel`, `revert_revision`)
+
+use crate::app_state::{FormulaDialogsState, RenderCacheState, ReviewDialogsState, SecurityDialogsState};
+use crate::error_opts::ErrorCheckOptions;
+use crate::{debug_flags, style_visual_eq, theme, ui_kit, ui_prefs};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Sense, Stroke, Vec2};
+use sheetcore::model::{cell_name, Cell, Value, Workbook};
+use std::time::Instant;
+
+/// 短生命周期窄状态视图（保留 `wb` 原始字段名，与 M1 裸写棘轮 1:1 对齐）。
+pub(crate) struct ReviewSecurityCtx<'a> {
+    pub(crate) wb: &'a mut Workbook,
+    pub(crate) sheet_idx: &'a mut usize,
+    pub(crate) doc_uid: u64,
+    pub(crate) doc_gen: &'a mut u64,
+    pub(crate) sel: &'a mut (u32, u32),
+    pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) status: &'a mut String,
+    pub(crate) review: &'a mut ReviewDialogsState,
+    pub(crate) formula_dlg: &'a mut FormulaDialogsState,
+    pub(crate) security: &'a mut SecurityDialogsState,
+    pub(crate) ec: &'a mut ErrorCheckOptions,
+    pub(crate) prefs: &'a mut ui_prefs::UiPrefs,
+    pub(crate) caches: &'a mut RenderCacheState,
+    pub(crate) error_badge_open: &'a mut bool,
+    pub(crate) last_edit: &'a mut Option<Instant>,
+    pub(crate) range_grants: &'a mut Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
+    pub(crate) rev: &'a [sheetcore::revision::Entry],
+    pub(crate) has_net: bool,
+    pub(crate) room_lost: bool,
+}
+
+/// 审阅与安全弹窗窄接口宿主（所有写后钩子均在释放 `ctx_mut()` 后调用）。
+pub(crate) trait ReviewSecurityHost {
+    fn ctx_mut(&mut self) -> ReviewSecurityCtx<'_>;
+    fn sel_rect(&self) -> (u32, u32, u32, u32);
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
+    fn visible_rects_for_filter(&self, rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)>;
+    fn edit_blocked(&mut self) -> bool;
+    fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
+    fn keys_overlap_any_pivot(&self, sheet: usize, keys: &[(u32, u32)]) -> bool;
+    fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool;
+    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
+    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>);
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        anchor: (usize, u32, u32),
+        edit: sheetcore::undo::MetaEdit,
+        recalc: sheetcore::tx::RecalcScope,
+        clear_grid_press: bool,
+        broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+    );
+    fn broadcast_style(&mut self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>);
+    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
+    fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]);
+    fn ensure_visible(&mut self);
+    fn switch_sheet_view(&mut self, idx: usize) -> bool;
+    fn range_edit_allowed(
+        &self,
+        identity: u64,
+        pr: &sheetcore::protection::ProtectedRange,
+    ) -> bool;
+    fn draw_unified_audit_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        jump: &mut Option<(String, u32, u32)>,
+        revert: &mut Option<usize>,
+    );
+    fn reload_revisions(&mut self);
+}
+
+// ============================================================================
+// 1. 中文简繁转换与差异预览
+// ============================================================================
+
+/// 算一遍简转繁的差异（不动数据），供预览对话框显示。
+pub(crate) fn zh_preview_scan<H: ReviewSecurityHost>(host: &mut H) {
+    let sel_rect = host.sel_rect();
+    let ctx = host.ctx_mut();
+    let v = ctx.review.zh_preview_variant;
+    let mut rows = Vec::new();
+    let scan_sheet = |wb: &Workbook,
+                      si: usize,
+                      r1: u32,
+                      c1: u32,
+                      r2: u32,
+                      c2: u32,
+                      out: &mut Vec<(usize, u32, u32, String, String)>| {
+        let sh = wb.sheet(si);
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                let Some(cell) = sh.get(r, c) else { continue };
+                let Value::Text(t) = &cell.value else {
+                    continue;
+                };
+                let new = sheetcore::zhconv::to_traditional_with(t, v);
+                if new.as_str() != t.as_ref() {
+                    out.push((si, r, c, t.to_string(), new));
+                }
+            }
+        }
+    };
+    if ctx.review.zh_preview_all_sheets {
+        let only = ctx.review.zh_preview_sheet;
+        for si in 0..ctx.wb.sheets.len() {
+            if let Some(only) = only {
+                if si != only {
+                    continue;
+                }
+            }
+            let bounds = ctx.wb.sheet(si).used_bounds();
+            if let Some((r1, c1, r2, c2)) = bounds {
+                if (r2 - r1) as u64 * (c2 - c1) as u64 <= 400_000 {
+                    scan_sheet(ctx.wb, si, r1, c1, r2, c2, &mut rows);
+                }
+            }
+            if rows.len() > 5000 {
+                break;
+            }
+        }
+    } else {
+        let (r1, c1, r2, c2) = sel_rect;
+        if (r2 - r1) as u64 * (c2 - c1) as u64 <= 200_000 {
+            scan_sheet(ctx.wb, *ctx.sheet_idx, r1, c1, r2, c2, &mut rows);
+        }
+    }
+    ctx.review.zh_preview = rows;
+}
+
+/// 按预览列表逐条写入（跨表也用这个，一个撤销事务）。
+pub(crate) fn zh_apply_preview<H: ReviewSecurityHost>(host: &mut H) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (v, items, cur) = {
+        let ctx = host.ctx_mut();
+        if ctx.review.zh_preview.is_empty() {
+            return;
+        }
+        (
+            ctx.review.zh_preview_variant,
+            ctx.review.zh_preview.clone(),
+            *ctx.sheet_idx,
+        )
+    };
+    let txn = host.txn_begin(&[(0, 0)]);
+    let (n, touched_len) = {
+        let ctx = host.ctx_mut();
+        let mut n = 0usize;
+        let mut touched: Vec<usize> = Vec::new();
+        for (si, r, c, old, _new) in items {
+            let sh = ctx.wb.sheet_mut(si);
+            let Some(cell) = sh.get(r, c).map(|c| c.into_owned()) else {
+                continue;
+            };
+            let Value::Text(t) = &cell.value else {
+                continue;
+            };
+            if t.as_ref() != old.as_str() {
+                continue;
+            }
+            let new = sheetcore::zhconv::to_traditional_with(t.as_ref(), v);
+            let mut cell = cell;
+            cell.value = Value::Text(new.into());
+            sh.set(r, c, cell);
+            n += 1;
+            if !touched.contains(&si) {
+                touched.push(si);
+            }
+        }
+        *ctx.sheet_idx = cur;
+        (n, touched.len())
+    };
+    host.txn_end("简转繁", txn);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = format!("简转繁：{n} 个单元格（{touched_len} 张表）");
+    ctx.review.zh_preview_dlg = false;
+}
+
+pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (open, apply, variant_changed) = {
+        let ctx = host.ctx_mut();
+        if !ctx.review.zh_preview_dlg {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut variant_changed = false;
+        ui_kit::window(egui_ctx, "简转繁预览", 660.0)
+            .open(&mut open)
+            .show(egui_ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut ctx.review.zh_preview_all_sheets, "所有工作表")
+                        .changed()
+                    {
+                        ctx.review.zh_preview_sheet = None;
+                        variant_changed = true;
+                    }
+                    if ctx.review.zh_preview_all_sheets {
+                        let label = match ctx.review.zh_preview_sheet {
+                            Some(i) => ctx.wb.sheet(i).name.clone(),
+                            None => "全部表".to_string(),
+                        };
+                        egui::ComboBox::from_id_salt("zh_prev_sheet")
+                            .selected_text(label)
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut ctx.review.zh_preview_sheet,
+                                        None,
+                                        "全部表",
+                                    )
+                                    .clicked()
+                                {
+                                    variant_changed = true;
+                                }
+                                for i in 0..ctx.wb.sheets.len() {
+                                    let name = ctx.wb.sheet(i).name.clone();
+                                    if ui
+                                        .selectable_value(
+                                            &mut ctx.review.zh_preview_sheet,
+                                            Some(i),
+                                            &name,
+                                        )
+                                        .clicked()
+                                    {
+                                        variant_changed = true;
+                                    }
+                                }
+                            });
+                    }
+                    ui.separator();
+                    ui.label("目标:");
+                    variant_changed |= ui
+                        .radio_value(
+                            &mut ctx.review.zh_preview_variant,
+                            sheetcore::zhconv::Variant::Generic,
+                            "通用繁体",
+                        )
+                        .changed();
+                    variant_changed |= ui
+                        .radio_value(
+                            &mut ctx.review.zh_preview_variant,
+                            sheetcore::zhconv::Variant::Taiwan,
+                            "台湾正体",
+                        )
+                        .changed();
+                    variant_changed |= ui
+                        .radio_value(
+                            &mut ctx.review.zh_preview_variant,
+                            sheetcore::zhconv::Variant::HongKong,
+                            "香港繁体",
+                        )
+                        .changed();
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} 个单元格会被改动（只列有差异的）",
+                        if ctx.review.zh_preview_all_sheets {
+                            "整簿内"
+                        } else {
+                            "选区内"
+                        },
+                        ctx.review.zh_preview.len()
+                    ))
+                    .size(11.0)
+                    .color(theme::palette().text_weak),
+                );
+                ui.add_space(2.0);
+                if ctx.review.zh_preview.is_empty() {
+                    ui.label(egui::RichText::new("选区里没有需要转换的内容。").size(12.0));
+                } else {
+                    let all_sheets = ctx.review.zh_preview_all_sheets;
+                    egui::ScrollArea::vertical()
+                        .max_height(330.0)
+                        .auto_shrink([false, true])
+                        .show_rows(
+                            ui,
+                            20.0,
+                            ctx.review.zh_preview.len(),
+                            |ui, row_range| {
+                                for idx in row_range {
+                                    let (si, r, c, ref old, ref new) = ctx.review.zh_preview[idx];
+                                    ui.horizontal(|ui| {
+                                        let addr = if all_sheets {
+                                            let name = &ctx.wb.sheet(si).name;
+                                            format!("{name}!{}", cell_name(r, c))
+                                        } else {
+                                            cell_name(r, c)
+                                        };
+                                        ui.add_sized(
+                                            [110.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(addr).size(11.0).monospace(),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [220.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(old.as_str())
+                                                    .size(11.0)
+                                                    .color(theme::palette().text_weak),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(egui::RichText::new("→").size(11.0));
+                                        ui.add_sized(
+                                            [220.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(new.as_str()).size(11.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                }
+                            },
+                        );
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            !ctx.review.zh_preview.is_empty(),
+                            egui::Button::new("应用转换"),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui_kit::primary_button(ui, "取消").clicked() {
+                        ctx.review.zh_preview_dlg = false;
+                    }
+                });
+            });
+        (open, apply, variant_changed)
+    };
+    if variant_changed {
+        {
+            let ctx = host.ctx_mut();
+            let v = ui_prefs::variant_to_u8(ctx.review.zh_preview_variant);
+            if ctx.prefs.zh_variant != v {
+                ctx.prefs.zh_variant = v;
+                ctx.prefs.save();
+            }
+        }
+        zh_preview_scan(host);
+    }
+    if apply {
+        zh_apply_preview(host);
+    }
+    if !open {
+        host.ctx_mut().review.zh_preview_dlg = false;
+    }
+}
+
+/// 中文简繁转换：把选区里的文本单元格整段转换（词组优先，见 core::zhconv）。
+pub(crate) fn zh_convert<H: ReviewSecurityHost>(
+    host: &mut H,
+    to_trad: bool,
+    variant: sheetcore::zhconv::Variant,
+) {
+    if to_trad {
+        let ctx = host.ctx_mut();
+        let v = ui_prefs::variant_to_u8(variant);
+        if ctx.prefs.zh_variant != v {
+            ctx.prefs.zh_variant = v;
+            ctx.prefs.save();
+        }
+    }
+    if host.edit_blocked() {
+        return;
+    }
+    let (r1, c1, r2, c2) = host.sel_rect();
+    if (r2 - r1) as u64 * (c2 - c1) as u64 > 200_000 {
+        *host.ctx_mut().status = "选区太大，先选一块再转换".into();
+        return;
+    }
+    let (sheet_idx, keys, work) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let mut keys: Vec<(u32, u32)> = Vec::new();
+        let mut work: Vec<(u32, u32, String)> = Vec::new();
+        let sh = ctx.wb.sheet(si);
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                let Some(cell) = sh.get(r, c) else { continue };
+                let Value::Text(t) = &cell.value else {
+                    continue;
+                };
+                let new = if to_trad {
+                    sheetcore::zhconv::to_traditional_with(t, variant)
+                } else {
+                    sheetcore::zhconv::to_simplified(t)
+                };
+                if new.as_str() != t.as_ref() {
+                    keys.push((r, c));
+                    work.push((r, c, new));
+                }
+            }
+        }
+        (si, keys, work)
+    };
+    if work.is_empty() {
+        *host.ctx_mut().status = "选区里没有需要转换的文本".into();
+        return;
+    }
+    if host.keys_overlap_any_pivot(sheet_idx, &keys) {
+        *host.ctx_mut().status = "不能对数据透视表区域执行简繁转换".into();
+        return;
+    }
+    let txn = host.txn_begin(&keys);
+    let n = work.len();
+    {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        for (r, c, text) in work {
+            let sh = ctx.wb.sheet_mut(si);
+            let mut cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
+            cell.value = Value::Text(text.into());
+            sh.set(r, c, cell);
+        }
+    }
+    host.txn_end(if to_trad { "简转繁" } else { "繁转简" }, txn);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    let label = if to_trad {
+        match variant {
+            sheetcore::zhconv::Variant::Generic => "简转繁（通用）",
+            sheetcore::zhconv::Variant::Taiwan => "简转繁（台湾正体）",
+            sheetcore::zhconv::Variant::HongKong => "简转繁（香港繁体）",
+        }
+    } else {
+        "繁转简"
+    };
+    *ctx.status = format!("{label}：已转换 {n} 个单元格");
+}
+
+// ============================================================================
+// 2. 拼写与排版校对检查
+// ============================================================================
+
+/// 按当前范围重扫：整表或选区。
+pub(crate) fn proof_rescan<H: ReviewSecurityHost>(host: &mut H) {
+    let sel_rect = host.sel_rect();
+    let ctx = host.ctx_mut();
+    let all = sheetcore::proof::scan(ctx.wb.sheet(*ctx.sheet_idx), &ctx.review.proof_rules);
+    if ctx.review.proof_only_sel {
+        let (r1, c1, r2, c2) = sel_rect;
+        ctx.review.proof_list = all
+            .into_iter()
+            .filter(|i| i.row >= r1 && i.row <= r2 && i.col >= c1 && i.col <= c2)
+            .collect();
+    } else {
+        ctx.review.proof_list = all;
+    }
+}
+
+pub(crate) fn open_proof<H: ReviewSecurityHost>(host: &mut H) {
+    proof_rescan(host);
+    let ctx = host.ctx_mut();
+    ctx.review.proof_dlg = true;
+    *ctx.status = if ctx.review.proof_list.is_empty() {
+        "没有发现排版问题".into()
+    } else {
+        format!("发现 {} 处排版问题", ctx.review.proof_list.len())
+    };
+}
+
+/// 只修指定的几格（双击列表行时用）。
+pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, cells: Vec<(u32, u32)>) {
+    if host.edit_blocked() || cells.is_empty() {
+        return;
+    }
+    let si = *host.ctx_mut().sheet_idx;
+    if host.keys_overlap_any_pivot(si, &cells) {
+        *host.ctx_mut().status = "不能直接修改数据透视表中的单元格".into();
+        return;
+    }
+    let txn = host.txn_begin(&cells);
+    let n = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let mut n = 0usize;
+        for (r, c) in &cells {
+            let sh = ctx.wb.sheet(si);
+            let Some(cell) = sh.get(*r, *c) else { continue };
+            let Value::Text(t) = &cell.value else {
+                continue;
+            };
+            let fixed = sheetcore::proof::fix_text(t, &ctx.review.proof_rules);
+            if fixed.as_str() == t.as_ref() {
+                continue;
+            }
+            let sh = ctx.wb.sheet_mut(si);
+            let mut cell = sh.get(*r, *c).map(|c| c.into_owned()).unwrap_or_default();
+            cell.value = Value::Text(fixed.into());
+            sh.set(*r, *c, cell);
+            n += 1;
+        }
+        n
+    };
+    host.txn_end("校对修正", txn);
+    {
+        let ctx = host.ctx_mut();
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    }
+    proof_rescan(host);
+    *host.ctx_mut().status = format!("校对修正：{n} 个单元格");
+}
+
+/// 按当前规则修正：only_sel=true 只修当前选中的那一格。
+pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: bool) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (si, mut targets) = {
+        let ctx = host.ctx_mut();
+        let mut targets: Vec<(u32, u32)> = if only_sel {
+            let (r, c) = *ctx.sel;
+            ctx.review
+                .proof_list
+                .iter()
+                .filter(|i| i.row == r && i.col == c)
+                .map(|i| (i.row, i.col))
+                .collect()
+        } else {
+            ctx.review.proof_list.iter().map(|i| (i.row, i.col)).collect()
+        };
+        targets.sort();
+        targets.dedup();
+        (*ctx.sheet_idx, targets)
+    };
+    if only_sel && host.keys_overlap_any_pivot(si, &targets) {
+        *host.ctx_mut().status = "不能直接修改数据透视表中的单元格".into();
+        return;
+    }
+    if !only_sel {
+        targets.retain(|&(r, c)| !host.cell_in_any_pivot(si, r, c));
+    }
+    if targets.is_empty() {
+        *host.ctx_mut().status = "没有可修正的单元格".into();
+        return;
+    }
+    let txn = host.txn_begin(&targets);
+    let n = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let mut n = 0usize;
+        for (r, c) in &targets {
+            let sh = ctx.wb.sheet(si);
+            let Some(cell) = sh.get(*r, *c) else { continue };
+            let Value::Text(t) = &cell.value else {
+                continue;
+            };
+            let fixed = sheetcore::proof::fix_text(t, &ctx.review.proof_rules);
+            if fixed.as_str() == t.as_ref() {
+                continue;
+            }
+            let sh = ctx.wb.sheet_mut(si);
+            let mut cell = sh.get(*r, *c).map(|c| c.into_owned()).unwrap_or_default();
+            cell.value = Value::Text(fixed.into());
+            sh.set(*r, *c, cell);
+            n += 1;
+        }
+        n
+    };
+    host.txn_end("校对修正", txn);
+    {
+        let ctx = host.ctx_mut();
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    }
+    proof_rescan(host);
+    *host.ctx_mut().status = format!("校对修正：{n} 个单元格");
+}
+
+pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (open, jump, changed, fix_all, fix_one, do_rescan, fix_cells) = {
+        let ctx = host.ctx_mut();
+        if !ctx.review.proof_dlg {
+            return;
+        }
+        let mut open = true;
+        let mut jump: Option<(u32, u32)> = None;
+        let mut changed = false;
+        let mut fix_all = false;
+        let mut fix_one = false;
+        let mut do_rescan = false;
+        let mut fix_cells: Vec<(u32, u32)> = Vec::new();
+        ui_kit::window(egui_ctx, "拼写检查", 600.0)
+            .open(&mut open)
+            .show(egui_ctx, |ui| {
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(&mut ctx.review.proof_only_sel, "只查选区")
+                        .on_hover_text("不勾就查整张表")
+                        .changed();
+                    if ui
+                        .checkbox(&mut ctx.prefs.proof_group, "按类型分组")
+                        .changed()
+                    {
+                        ctx.prefs.save();
+                        changed = true;
+                    }
+                    ui.separator();
+                    changed |= ui
+                        .checkbox(&mut ctx.review.proof_rules.double_space, "多个空格")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut ctx.review.proof_rules.edge_space, "首尾空格")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut ctx.review.proof_rules.full_width, "全角字母数字")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut ctx.review.proof_rules.repeat_punct, "重复标点")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut ctx.review.proof_rules.half_punct, "中文里的半角标点")
+                        .changed();
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "当前表共 {} 处（点一行跳到那个单元格）",
+                        ctx.review.proof_list.len()
+                    ))
+                    .size(11.0)
+                    .color(theme::palette().text_weak),
+                );
+                ui.add_space(2.0);
+                if ctx.review.proof_list.is_empty() {
+                    ui.label(egui::RichText::new("没有发现排版问题。").size(12.0));
+                } else {
+                    enum ProofRow {
+                        Header(sheetcore::proof::ProofKind, usize),
+                        Item(usize),
+                    }
+                    let group_mode = ctx.prefs.proof_group;
+                    let mut order_idx: Vec<usize> = (0..ctx.review.proof_list.len()).collect();
+                    if group_mode {
+                        let order = |k: sheetcore::proof::ProofKind| -> u8 {
+                            use sheetcore::proof::ProofKind::*;
+                            match k {
+                                EdgeSpace => 0,
+                                DoubleSpace => 1,
+                                FullWidth => 2,
+                                RepeatPunct => 3,
+                                HalfPunct => 4,
+                            }
+                        };
+                        order_idx.sort_by_key(|&idx| {
+                            let i = &ctx.review.proof_list[idx];
+                            (order(i.kind), i.row, i.col)
+                        });
+                    }
+                    let mut rows_view: Vec<ProofRow> =
+                        Vec::with_capacity(order_idx.len() + if group_mode { 5 } else { 0 });
+                    if group_mode {
+                        let mut counts = [0usize; 5];
+                        for it in &ctx.review.proof_list {
+                            let k = match it.kind {
+                                sheetcore::proof::ProofKind::EdgeSpace => 0,
+                                sheetcore::proof::ProofKind::DoubleSpace => 1,
+                                sheetcore::proof::ProofKind::FullWidth => 2,
+                                sheetcore::proof::ProofKind::RepeatPunct => 3,
+                                sheetcore::proof::ProofKind::HalfPunct => 4,
+                            };
+                            counts[k] += 1;
+                        }
+                        let mut last_kind: Option<sheetcore::proof::ProofKind> = None;
+                        for idx in order_idx {
+                            let k = ctx.review.proof_list[idx].kind;
+                            if last_kind != Some(k) {
+                                let ki = match k {
+                                    sheetcore::proof::ProofKind::EdgeSpace => 0,
+                                    sheetcore::proof::ProofKind::DoubleSpace => 1,
+                                    sheetcore::proof::ProofKind::FullWidth => 2,
+                                    sheetcore::proof::ProofKind::RepeatPunct => 3,
+                                    sheetcore::proof::ProofKind::HalfPunct => 4,
+                                };
+                                rows_view.push(ProofRow::Header(k, counts[ki]));
+                                last_kind = Some(k);
+                            }
+                            rows_view.push(ProofRow::Item(idx));
+                        }
+                    } else {
+                        rows_view.extend(order_idx.into_iter().map(ProofRow::Item));
+                    }
+                    let sc_proof_rect = debug_flags::is_set("SC_PROOF_RECT");
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, 22.0, rows_view.len(), |ui, row_range| {
+                            for vr in row_range {
+                                match rows_view[vr] {
+                                    ProofRow::Header(kind, n) => {
+                                        ui.label(
+                                            egui::RichText::new(format!("{}（{n}）", kind.detail()))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(theme::palette().accent),
+                                        );
+                                    }
+                                    ProofRow::Item(idx) => {
+                                        let it = &ctx.review.proof_list[idx];
+                                        let row_resp = ui.horizontal(|ui| {
+                                            if ui
+                                                .add_sized(
+                                                    [64.0, 20.0],
+                                                    egui::Button::new(
+                                                        egui::RichText::new(cell_name(
+                                                            it.row, it.col,
+                                                        ))
+                                                        .size(11.0)
+                                                        .monospace(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("双击就地修好这一格")
+                                                .clicked()
+                                            {
+                                                jump = Some((it.row, it.col));
+                                            }
+                                            ui.add_sized(
+                                                [150.0, 20.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new(it.text.as_str()).size(11.0),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(it.kind.detail())
+                                                    .size(11.0)
+                                                    .color(theme::palette().text_weak),
+                                            );
+                                        });
+                                        let resp = row_resp
+                                            .response
+                                            .interact(egui::Sense::click())
+                                            .on_hover_text("双击：跳过去并修好这一格");
+                                        if sc_proof_rect {
+                                            let r = resp.rect;
+                                            eprintln!(
+                                                "[rect] {} center=({:.0},{:.0}) ppp={:.2} screen={:?}",
+                                                cell_name(it.row, it.col),
+                                                r.center().x,
+                                                r.center().y,
+                                                ui.ctx().pixels_per_point(),
+                                                ui.ctx().input(|i| i.pointer.latest_pos())
+                                            );
+                                            if resp.clicked() || resp.double_clicked() {
+                                                eprintln!(
+                                                    "[row] {} click={} dbl={}",
+                                                    cell_name(it.row, it.col),
+                                                    resp.clicked(),
+                                                    resp.double_clicked()
+                                                );
+                                            }
+                                        }
+                                        if resp.double_clicked() {
+                                            jump = Some((it.row, it.col));
+                                            fix_cells.push((it.row, it.col));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                }
+                ui.add_space(4.0);
+                ui_kit::footer(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            !ctx.review.proof_list.is_empty(),
+                            egui::Button::new("修正全部"),
+                        )
+                        .on_hover_text("按当前规则修掉列表里的所有问题（可撤销）")
+                        .clicked()
+                    {
+                        fix_all = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !ctx.review.proof_list.is_empty(),
+                            egui::Button::new("修正此单元格"),
+                        )
+                        .clicked()
+                    {
+                        fix_one = true;
+                    }
+                    if ui.button("重新检查").clicked() {
+                        do_rescan = true;
+                    }
+                    if ui_kit::primary_button(ui, "关闭").clicked() {
+                        ctx.review.proof_dlg = false;
+                    }
+                });
+            });
+        (open, jump, changed, fix_all, fix_one, do_rescan, fix_cells)
+    };
+    if do_rescan {
+        proof_rescan(host);
+    }
+    if !fix_cells.is_empty() {
+        proof_fix_cells(host, fix_cells);
+    } else if fix_all {
+        proof_apply_fix(host, false);
+    } else if fix_one {
+        proof_apply_fix(host, true);
+    } else if changed {
+        let ctx = host.ctx_mut();
+        ctx.review.proof_list =
+            sheetcore::proof::scan(ctx.wb.sheet(*ctx.sheet_idx), &ctx.review.proof_rules);
+    }
+    if let Some((r, c)) = jump {
+        {
+            let ctx = host.ctx_mut();
+            *ctx.sel = (r, c);
+            *ctx.sel_end = (r, c);
+        }
+        host.ensure_visible();
+    }
+    if !open {
+        host.ctx_mut().review.proof_dlg = false;
+    }
+}
+
+// ============================================================================
+// 3. 错误检查、文本型数字转换、网格浮标与错误检查选项
+// ============================================================================
+
+/// 按当前规则扫一遍：公式错误 / 数字存为文本 各自可以关掉。
+pub(crate) fn scan_issues(
+    wb: &Workbook,
+    sheet_idx: usize,
+    ec: &ErrorCheckOptions,
+) -> Vec<sheetcore::errors::Issue> {
+    sheetcore::errors::scan_wb(wb, sheet_idx)
+        .into_iter()
+        .filter(|i| match i.kind {
+            sheetcore::errors::IssueKind::NumberAsText => ec.check_text,
+            _ => ec.check_errors,
+        })
+        .collect()
+}
+
+/// O(1) 检查单个单元格的错误检查类型（供网格「!」浮标使用，不扫描整表）。
+pub(crate) fn issue_at_cell(
+    wb: &Workbook,
+    sheet_idx: usize,
+    ec: &ErrorCheckOptions,
+    r: u32,
+    c: u32,
+) -> Option<sheetcore::errors::IssueKind> {
+    sheetcore::errors::issue_at(wb, sheet_idx, r, c).filter(|kind| match kind {
+        sheetcore::errors::IssueKind::NumberAsText => ec.check_text,
+        _ => ec.check_errors,
+    })
+}
+
+/// 打开错误检查：重扫一遍当前表。
+pub(crate) fn open_error_check<H: ReviewSecurityHost>(host: &mut H) {
+    let ctx = host.ctx_mut();
+    ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+    ctx.formula_dlg.error_dlg = true;
+    *ctx.status = if ctx.formula_dlg.error_list.is_empty() {
+        "这张表没发现错误".into()
+    } else {
+        format!("找到 {} 处问题", ctx.formula_dlg.error_list.len())
+    };
+}
+
+/// 一键将当前选区中所有「文本型数字」转换为真实数值并清除文本格式 `@` / 撇号标记。
+pub(crate) fn convert_selection_text_to_numbers<H: ReviewSecurityHost>(host: &mut H) -> usize {
+    let sel_rects = host.sel_rects();
+    let rects = host.visible_rects_for_filter(&sel_rects);
+    let targets = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let mut targets: Vec<(u32, u32)> = Vec::new();
+        let sh = ctx.wb.sheet(si);
+        for rect in rects {
+            for (cr, _) in sh.iter_rect(rect) {
+                if sheetcore::errors::issue_at(ctx.wb, si, cr.row, cr.col)
+                    == Some(sheetcore::errors::IssueKind::NumberAsText)
+                {
+                    targets.push((cr.row, cr.col));
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    };
+    convert_text_cells_to_numbers(host, &targets)
+}
+
+pub(crate) fn convert_text_cells_to_numbers<H: ReviewSecurityHost>(
+    host: &mut H,
+    targets: &[(u32, u32)],
+) -> usize {
+    if host.edit_blocked() || targets.is_empty() {
+        return 0;
+    }
+    if !host.write_preflight(targets, "转换为数字") {
+        return 0;
+    }
+    let txn = host.txn_begin(targets);
+    let (si, converted, style_wire) = {
+        let ctx = host.ctx_mut();
+        let mut converted: Vec<(usize, u32, u32)> = Vec::new();
+        let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+        let si = *ctx.sheet_idx;
+        let sys = ctx.wb.date_system;
+        for &(r, c) in targets {
+            let raw = match ctx.wb.sheet(si).get(r, c) {
+                Some(cell) if cell.formula.is_none() => match &cell.value {
+                    Value::Text(s) => s.to_string(),
+                    Value::Number(n)
+                        if ctx
+                            .wb
+                            .styles
+                            .get(ctx.wb.sheet(si).style_of(r, c))
+                            .format
+                            .trim()
+                            == "@" =>
+                    {
+                        n.to_string()
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let parsed = sheetcore::input_parse::parse_cell_input(&raw, "", sys);
+            let (num_val, suggest_fmt) = match parsed.value {
+                Value::Number(n) if n.is_finite() => (n, parsed.auto_format),
+                _ => {
+                    let core = raw.trim().replace(',', "");
+                    let (core_num, pct) = match core.strip_suffix('%') {
+                        Some(p) => (p.trim(), true),
+                        None => (core.as_str(), false),
+                    };
+                    let Ok(n) = core_num.parse::<f64>() else {
+                        continue;
+                    };
+                    if !n.is_finite() {
+                        continue;
+                    }
+                    if pct {
+                        (n / 100.0, Some("0.00%".to_string()))
+                    } else {
+                        (n, None)
+                    }
+                }
+            };
+            ctx.wb.sheet_mut(si).set(
+                r,
+                c,
+                Cell {
+                    value: Value::Number(num_val),
+                    formula: None,
+                },
+            );
+            let old_sid = ctx.wb.sheet(si).style_of(r, c);
+            let old_quote = ctx.wb.styles.quote_of(old_sid);
+            let old_st = ctx.wb.styles.get(old_sid);
+            if old_st.format.trim() == "@" || old_quote || suggest_fmt.is_some() {
+                let mut st = old_st.clone();
+                if st.format.trim() == "@" {
+                    st.format.clear();
+                }
+                if st.format.is_empty() {
+                    if let Some(fmt) = suggest_fmt {
+                        st.format = fmt;
+                    }
+                }
+                let new_sid = ctx.wb.styles.intern_with_quote(st.clone(), false);
+                ctx.wb.sheet_mut(si).set_style(r, c, new_sid);
+                style_wire.push((r, c, st));
+            }
+            if ctx.caches.error_marks.remove(&(r, c)) {
+                ctx.caches.error_marks_rev = ctx.caches.error_marks_rev.wrapping_add(1);
+            }
+            converted.push((si, r, c));
+        }
+        (si, converted, style_wire)
+    };
+    if converted.is_empty() {
+        return 0;
+    }
+    host.txn_end("转换为数字", txn);
+    if !style_wire.is_empty() {
+        host.broadcast_style(si, style_wire);
+    }
+    host.recalc_and_broadcast(&converted);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.last_edit = Some(Instant::now());
+    *ctx.error_badge_open = false;
+    *ctx.status = format!("已将 {} 个文本型数字转换为数值", converted.len());
+    converted.len()
+}
+
+pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (open, jump, ignore_sel, ignore_all, reset_ignored, convert_nums, options_clicked) = {
+        let ctx = host.ctx_mut();
+        if !ctx.formula_dlg.error_dlg {
+            return;
+        }
+        let mut open = true;
+        let mut jump: Option<(u32, u32)> = None;
+        let mut ignore_sel = false;
+        let mut ignore_all = false;
+        let mut reset_ignored = false;
+        let mut convert_nums = false;
+        let mut options_clicked = false;
+        ui_kit::window(egui_ctx, "错误检查", 600.0)
+            .open(&mut open)
+            .show(egui_ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "当前表共 {} 处（点一行跳到那个单元格）",
+                        ctx.formula_dlg.error_list.len()
+                    ))
+                    .size(11.0)
+                    .color(theme::palette().text_weak),
+                );
+                ui.add_space(4.0);
+                if ctx.formula_dlg.error_list.is_empty() {
+                    ui.label(egui::RichText::new("没有发现错误。").size(12.0));
+                }
+                if !ctx.formula_dlg.error_list.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show_rows(
+                            ui,
+                            20.0,
+                            ctx.formula_dlg.error_list.len(),
+                            |ui, row_range| {
+                                for idx in row_range {
+                                    let it = &ctx.formula_dlg.error_list[idx];
+                                    ui.horizontal(|ui| {
+                                        let addr = cell_name(it.row, it.col);
+                                        if ui
+                                            .add_sized(
+                                                [64.0, 20.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new(addr).size(11.0).monospace(),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            jump = Some((it.row, it.col));
+                                        }
+                                        ui.add_sized(
+                                            [120.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(if it.text.is_empty() {
+                                                    "-"
+                                                } else {
+                                                    it.text.as_str()
+                                                })
+                                                .size(11.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(it.kind.detail())
+                                                .size(11.0)
+                                                .color(theme::palette().text_weak),
+                                        );
+                                    });
+                                }
+                            },
+                        );
+                }
+                ui.add_space(6.0);
+                let has_num_as_text = ctx
+                    .formula_dlg
+                    .error_list
+                    .iter()
+                    .any(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText);
+                ui_kit::footer(ui, |ui| {
+                    if has_num_as_text && ui.button("转换为数字").clicked() {
+                        convert_nums = true;
+                    }
+                    if ui.button("忽略此单元格").clicked() {
+                        ignore_sel = true;
+                    }
+                    if ui.button("忽略全部").clicked() {
+                        ignore_all = true;
+                    }
+                    if ui.button("重置忽略").clicked() {
+                        reset_ignored = true;
+                    }
+                    if ui.button("选项…").clicked() {
+                        options_clicked = true;
+                    }
+                    if ui.button("重新检查").clicked() {
+                        ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+                    }
+                    if ui_kit::primary_button(ui, "关闭").clicked() {
+                        ctx.formula_dlg.error_dlg = false;
+                    }
+                });
+            });
+        (
+            open,
+            jump,
+            ignore_sel,
+            ignore_all,
+            reset_ignored,
+            convert_nums,
+            options_clicked,
+        )
+    };
+    if let Some((r, c)) = jump {
+        {
+            let ctx = host.ctx_mut();
+            *ctx.sel = (r, c);
+            *ctx.sel_end = (r, c);
+        }
+        host.ensure_visible();
+    }
+    if convert_nums {
+        let targets: Vec<(u32, u32)> = host
+            .ctx_mut()
+            .formula_dlg
+            .error_list
+            .iter()
+            .filter(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText)
+            .map(|it| (it.row, it.col))
+            .collect();
+        convert_text_cells_to_numbers(host, &targets);
+        let ctx = host.ctx_mut();
+        ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+    }
+    if ignore_sel {
+        let commit_info = {
+            let ctx = host.ctx_mut();
+            let (r, c) = *ctx.sel;
+            let si = *ctx.sheet_idx;
+            let was = ctx.wb.sheet(si).ignored_errors.contains(&(r, c));
+            if !was {
+                let sh = ctx.wb.sheet_mut(si);
+                sh.ignored_errors.insert((r, c));
+                sh.ignored_errors_dirty = true;
+                Some((si, r, c))
+            } else {
+                None
+            }
+        };
+        if let Some((si, r, c)) = commit_info {
+            host.commit_meta_tx(
+                "忽略错误",
+                (si, r, c),
+                sheetcore::undo::MetaEdit {
+                    sheet: si,
+                    ignored_errors: vec![((r, c), false, true)],
+                    ..Default::default()
+                },
+                sheetcore::tx::RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+        }
+        let ctx = host.ctx_mut();
+        let (r, c) = *ctx.sel;
+        if ctx.caches.error_marks.remove(&(r, c)) {
+            ctx.caches.error_marks_rev = ctx.caches.error_marks_rev.wrapping_add(1);
+        }
+        ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+        *ctx.status = format!("已忽略 {} 的错误", cell_name(r, c));
+    }
+    if ignore_all {
+        let (si, sel, n, diffs) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            let sel = *ctx.sel;
+            let all: Vec<(u32, u32)> = ctx
+                .formula_dlg
+                .error_list
+                .iter()
+                .map(|i| (i.row, i.col))
+                .collect();
+            let mut diffs = Vec::new();
+            {
+                let sh = ctx.wb.sheet_mut(si);
+                for &k in &all {
+                    if sh.ignored_errors.insert(k) {
+                        diffs.push((k, false, true));
+                    }
+                }
+                if !diffs.is_empty() {
+                    sh.ignored_errors_dirty = true;
+                }
+            }
+            if diffs.is_empty() {
+                ctx.wb.dirty = true;
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            }
+            (si, sel, all.len(), diffs)
+        };
+        if !diffs.is_empty() {
+            host.commit_meta_tx(
+                "忽略全部错误",
+                (si, sel.0, sel.1),
+                sheetcore::undo::MetaEdit {
+                    sheet: si,
+                    ignored_errors: diffs,
+                    ..Default::default()
+                },
+                sheetcore::tx::RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+        }
+        let ctx = host.ctx_mut();
+        if !ctx.caches.error_marks.is_empty() {
+            ctx.caches.error_marks.clear();
+            ctx.caches.error_marks_rev = ctx.caches.error_marks_rev.wrapping_add(1);
+        }
+        ctx.formula_dlg.error_list.clear();
+        *ctx.status = format!("已忽略 {n} 处错误");
+    }
+    if options_clicked {
+        host.ctx_mut().formula_dlg.ec_options = true;
+    }
+    if reset_ignored {
+        let (si, sel, prev) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            let sel = *ctx.sel;
+            let prev: Vec<((u32, u32), bool, bool)> = ctx
+                .wb
+                .sheet(si)
+                .ignored_errors
+                .iter()
+                .map(|&pos| (pos, true, false))
+                .collect();
+            {
+                let sh = ctx.wb.sheet_mut(si);
+                sh.ignored_errors.clear();
+                sh.ignored_errors_dirty = true;
+            }
+            if prev.is_empty() {
+                ctx.wb.dirty = true;
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            }
+            (si, sel, prev)
+        };
+        if !prev.is_empty() {
+            host.commit_meta_tx(
+                "重置忽略错误",
+                (si, sel.0, sel.1),
+                sheetcore::undo::MetaEdit {
+                    sheet: si,
+                    ignored_errors: prev,
+                    ..Default::default()
+                },
+                sheetcore::tx::RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+        }
+        let ctx = host.ctx_mut();
+        ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+        *ctx.status = "已重置忽略的错误".into();
+    }
+    if !open {
+        host.ctx_mut().formula_dlg.error_dlg = false;
+    }
+}
+
+/// 活动单元格带错误检查绿三角时，在旁绘出可点击的黄色「!」浮标与快捷处理菜单。
+pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
+    host: &mut H,
+    egui_ctx: &egui::Context,
+    anchor: egui::Pos2,
+) {
+    let (kind, is_open) = {
+        let ctx = host.ctx_mut();
+        let Some(kind) = issue_at_cell(ctx.wb, *ctx.sheet_idx, ctx.ec, ctx.sel.0, ctx.sel.1) else {
+            *ctx.error_badge_open = false;
+            return;
+        };
+        (kind, *ctx.error_badge_open)
+    };
+    let screen = egui_ctx.screen_rect();
+    let btn_pos = egui::pos2(
+        (anchor.x - 24.0).clamp(screen.left() + 6.0, (screen.right() - 28.0).max(6.0)),
+        anchor.y.clamp(screen.top() + 40.0, (screen.bottom() - 32.0).max(40.0)),
+    );
+    let mut toggle = false;
+    egui::Area::new(egui::Id::new("err_check_badge"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(btn_pos)
+        .show(egui_ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+            let fill = if resp.hovered() || is_open {
+                Color32::from_rgb(255, 243, 205)
+            } else {
+                Color32::from_rgb(255, 249, 224)
+            };
+            ui.painter().rect(
+                r,
+                4.0,
+                fill,
+                Stroke::new(1.0_f32, Color32::from_rgb(217, 155, 0)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "!",
+                FontId::proportional(13.0),
+                Color32::from_rgb(168, 96, 0),
+            );
+            if resp.on_hover_text(kind.detail()).clicked() {
+                toggle = true;
+            }
+        });
+    if toggle {
+        let ctx = host.ctx_mut();
+        *ctx.error_badge_open = !*ctx.error_badge_open;
+        return;
+    }
+    if !is_open {
+        return;
+    }
+    let pop_pos = egui::pos2(
+        btn_pos.x.min((screen.right() - 230.0).max(6.0)),
+        (btn_pos.y + 22.0).min((screen.bottom() - 140.0).max(40.0)),
+    );
+    let mut act: u8 = 0;
+    let area = egui::Area::new(egui::Id::new("err_check_badge_pop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pop_pos)
+        .show(egui_ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(216.0);
+                ui.label(
+                    egui::RichText::new(kind.detail())
+                        .size(11.0)
+                        .color(theme::palette().text_weak),
+                );
+                ui.separator();
+                if kind == sheetcore::errors::IssueKind::NumberAsText
+                    && ui_kit::popup_item(ui, "转换为数字", true, 210.0).clicked()
+                {
+                    act = 1;
+                }
+                if ui_kit::popup_item(ui, "忽略错误", true, 210.0).clicked() {
+                    act = 2;
+                }
+                if ui_kit::popup_item(ui, "错误检查选项…", true, 210.0).clicked() {
+                    act = 3;
+                }
+            });
+        });
+    match act {
+        1 => {
+            convert_selection_text_to_numbers(host);
+            *host.ctx_mut().error_badge_open = false;
+        }
+        2 => {
+            let rects = host.sel_rects();
+            let (si, sel, diffs) = {
+                let ctx = host.ctx_mut();
+                let si = *ctx.sheet_idx;
+                let sel = *ctx.sel;
+                let mut diffs = Vec::new();
+                for (r1, c1, r2, c2) in rects {
+                    if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
+                        continue;
+                    }
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            if ctx.caches.error_marks.contains(&(r, c)) || (r, c) == sel {
+                                if ctx.wb.sheet_mut(si).ignored_errors.insert((r, c)) {
+                                    diffs.push(((r, c), false, true));
+                                }
+                                if ctx.caches.error_marks.remove(&(r, c)) {
+                                    ctx.caches.error_marks_rev =
+                                        ctx.caches.error_marks_rev.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !diffs.is_empty() {
+                    ctx.wb.sheet_mut(si).ignored_errors_dirty = true;
+                }
+                (si, sel, diffs)
+            };
+            if !diffs.is_empty() {
+                let n = diffs.len();
+                host.commit_meta_tx(
+                    "忽略错误",
+                    (si, sel.0, sel.1),
+                    sheetcore::undo::MetaEdit {
+                        sheet: si,
+                        ignored_errors: diffs,
+                        ..Default::default()
+                    },
+                    sheetcore::tx::RecalcScope::None,
+                    false,
+                    Vec::new(),
+                );
+                *host.ctx_mut().status = format!("已忽略 {n} 处错误");
+            }
+            *host.ctx_mut().error_badge_open = false;
+        }
+        3 => {
+            let ctx = host.ctx_mut();
+            ctx.formula_dlg.ec_options = true;
+            *ctx.error_badge_open = false;
+        }
+        _ => {
+            if egui_ctx.input(|i| i.key_pressed(Key::Escape))
+                || (egui_ctx.input(|i| i.pointer.any_click())
+                    && egui_ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .is_some_and(|p| !area.response.rect.contains(p)))
+            {
+                *host.ctx_mut().error_badge_open = false;
+            }
+        }
+    }
+}
+
+/// 错误检查选项：背景检查开关、标记颜色、两条规则的开关（Excel「错误检查选项」那一页）。
+pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let ctx = host.ctx_mut();
+    if !ctx.formula_dlg.ec_options {
+        return;
+    }
+    let mut open = true;
+    let mut changed = false;
+    let mut reset_all = false;
+    ui_kit::window(egui_ctx, "错误检查选项", 470.0)
+        .open(&mut open)
+        .show(egui_ctx, |ui| {
+            if ui
+                .checkbox(
+                    &mut ctx.ec.background,
+                    "启用背景错误检查（在单元格左上角标出来）",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.add_sized([80.0, 20.0], egui::Label::new("标记颜色:"));
+                for (name, rgb) in [
+                    ("绿", [40u8, 160, 40]),
+                    ("红", [200, 40, 40]),
+                    ("蓝", [40, 80, 200]),
+                    ("橙", [210, 120, 20]),
+                ] {
+                    let on = ctx.ec.color == rgb;
+                    if ui.selectable_label(on, name).clicked() {
+                        ctx.ec.color = rgb;
+                        changed = true;
+                    }
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        r,
+                        2.0,
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("检查规则").font(ui_kit::bold(ui_kit::T_BODY)));
+            if ui
+                .checkbox(
+                    &mut ctx.ec.check_errors,
+                    "公式错误（#DIV/0!、#N/A、#NAME? 等）",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(&mut ctx.ec.check_text, "数字以文本形式存储")
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_space(6.0);
+            if ui.button("重置所有忽略的错误").clicked() {
+                reset_all = true;
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::primary_button(ui, "确定").clicked() {
+                    ctx.formula_dlg.ec_options = false;
+                }
+            });
+        });
+    if reset_all {
+        {
+            let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+            sh.ignored_errors.clear();
+            sh.ignored_errors_dirty = true;
+        }
+        ctx.wb.dirty = true;
+        changed = true;
+        *ctx.status = "已重置本表忽略的错误".into();
+    }
+    if changed {
+        ctx.ec.save();
+        ctx.caches.diagnostics.reset_marks();
+        if ctx.formula_dlg.error_dlg {
+            ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
+        }
+    }
+    if !open {
+        ctx.formula_dlg.ec_options = false;
+    }
+}
+
+// ============================================================================
+// 4. 工作表 / 工作簿保护对话框
+// ============================================================================
+
+/// 工作表保护：设置/撤销密码。
+pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let cur_rect = host.sel_rect();
+    let Some(mut d) = host.ctx_mut().security.protect_dlg.take() else {
+        return;
+    };
+    let scope_ok = {
+        let ctx = host.ctx_mut();
+        d.scope == (ctx.doc_uid, ctx.wb.sheet(*ctx.sheet_idx).identity)
+    };
+    if !scope_ok {
+        return;
+    }
+    let allowed_flags: Vec<bool> = if d.unprotect {
+        d.ranges
+            .iter()
+            .map(|pr| host.range_edit_allowed(d.scope.1, pr))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let ctx = host.ctx_mut();
+    let mut open = true;
+    let mut apply = false;
+    let title = if d.unprotect {
+        "撤销工作表保护"
+    } else {
+        "保护工作表"
+    };
+    ui_kit::window(egui_ctx, title, 320.0)
+        .open(&mut open)
+        .show(egui_ctx, |ui| {
+            ui.add_space(4.0);
+            ui.label(if d.unprotect {
+                "输入保护密码（没有密码直接确定）"
+            } else {
+                "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码"
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("密码");
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.pw)
+                        .password(true)
+                        .desired_width(180.0),
+                );
+            });
+            if !d.unprotect {
+                ui.horizontal(|ui| {
+                    ui.label("确认");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.confirm)
+                            .password(true)
+                            .desired_width(180.0),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("允许此工作表的所有用户进行：").strong());
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        use sheetcore::protection::ProtPerms as P;
+                        let row = |ui: &mut egui::Ui, label: &str, v: &mut bool| {
+                            ui.checkbox(v, label);
+                        };
+                        let P {
+                            select_locked,
+                            select_unlocked,
+                            format_cells,
+                            format_columns,
+                            format_rows,
+                            insert_columns,
+                            insert_rows,
+                            delete_columns,
+                            delete_rows,
+                            insert_links,
+                            sort,
+                            auto_filter,
+                            pivot_tables,
+                            edit_objects,
+                            edit_scenarios,
+                        } = &mut d.perms;
+                        row(ui, "选定锁定单元格", select_locked);
+                        row(ui, "选定未锁定的单元格", select_unlocked);
+                        row(ui, "设置单元格格式", format_cells);
+                        row(ui, "设置列格式", format_columns);
+                        row(ui, "设置行格式", format_rows);
+                        row(ui, "插入列", insert_columns);
+                        row(ui, "插入行", insert_rows);
+                        row(ui, "删除列", delete_columns);
+                        row(ui, "删除行", delete_rows);
+                        row(ui, "插入超链接", insert_links);
+                        row(ui, "排序", sort);
+                        row(ui, "使用自动筛选", auto_filter);
+                        row(ui, "使用数据透视表", pivot_tables);
+                        row(ui, "编辑对象", edit_objects);
+                        row(ui, "编辑方案", edit_scenarios);
+                    });
+                ui.separator();
+                ui.label(egui::RichText::new("允许编辑区域（ProtectedRanges）").strong());
+                let mut add_pr = false;
+                let mut del_pr: Option<usize> = None;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.new_range_title)
+                            .hint_text("区域名称（留空自动命名）")
+                            .desired_width(150.0),
+                    );
+                    if ui.small_button("添加当前选区").clicked() {
+                        add_pr = true;
+                    }
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.range_password)
+                        .password(true)
+                        .hint_text("区域密码（可选）"),
+                );
+                for (i, pr) in d.ranges.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}: {}", pr.title, pr.sqref_string()));
+                        if ui.small_button("删除").clicked() {
+                            del_pr = Some(i);
+                        }
+                    });
+                }
+                if add_pr {
+                    let title = if d.new_range_title.trim().is_empty() {
+                        format!("区域{}", d.ranges.len() + 1)
+                    } else {
+                        d.new_range_title.trim().to_string()
+                    };
+                    d.ranges.push(sheetcore::protection::ProtectedRange::new(
+                        title,
+                        vec![cur_rect],
+                        &d.range_password,
+                    ));
+                    d.new_range_title.clear();
+                    d.range_password.clear();
+                }
+                if let Some(i) = del_pr {
+                    d.ranges.remove(i);
+                }
+            } else if !d.ranges.is_empty() && !ctx.has_net && !ctx.room_lost {
+                ui.separator();
+                ui.label("允许编辑区域");
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.range_password)
+                        .password(true)
+                        .hint_text("区域密码"),
+                );
+                for (idx, pr) in d.ranges.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} ({})", pr.title, pr.sqref_string()));
+                        if allowed_flags.get(idx).copied().unwrap_or(false) {
+                            ui.label("已允许编辑");
+                        } else if ui.small_button("解锁此区域").clicked() {
+                            if pr.verify(&d.range_password) {
+                                ctx.range_grants.push((d.scope.0, d.scope.1, pr.clone()));
+                                *ctx.status = format!("已允许编辑区域「{}」", pr.title);
+                                d.err.clear();
+                                open = false;
+                            } else {
+                                d.err = "区域密码不正确或需要 Windows 身份授权".into();
+                            }
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            ui.checkbox(
+                &mut d.lock_wb_structure,
+                "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）",
+            );
+            if ctx.wb.protection.is_some() || d.lock_wb_structure {
+                ui.horizontal(|ui| {
+                    ui.label("工作簿密码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.wb_pw)
+                            .password(true)
+                            .hint_text("可选")
+                            .desired_width(150.0),
+                    );
+                });
+            }
+            if !d.err.is_empty() {
+                ui.colored_label(Color32::from_rgb(200, 60, 60), &d.err);
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::primary_button(ui, "确定").clicked() {
+                    apply = true;
+                }
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    open = false;
+                }
+            });
+        });
+    if apply {
+        if !d.unprotect && d.pw != d.confirm {
+            d.err = "两次输入的密码不一致".into();
+            ctx.security.protect_dlg = Some(d);
+            return;
+        }
+        if d.unprotect
+            && !ctx
+                .wb
+                .sheet(*ctx.sheet_idx)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.verify(&d.pw))
+        {
+            d.err = "工作表密码不正确".into();
+            ctx.security.protect_dlg = Some(d);
+            return;
+        }
+        let prior_lock = ctx.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
+        if d.lock_wb_structure != prior_lock {
+            if let Some(wp) = ctx.wb.protection.as_mut() {
+                if !wp.verify(&d.wb_pw) {
+                    d.err = "工作簿结构保护密码不正确".into();
+                    ctx.security.protect_dlg = Some(d);
+                    return;
+                }
+                wp.lock_structure = d.lock_wb_structure;
+                if !wp.lock_structure && !wp.lock_windows {
+                    ctx.wb.protection = None;
+                }
+            } else {
+                ctx.wb.protection = Some(
+                    sheetcore::protection::WorkbookProtection::new_with_password(
+                        &d.wb_pw, true, false,
+                    ),
+                );
+            }
+            ctx.wb.protection_dirty = true;
+            ctx.wb.dirty = true;
+        }
+        ctx.range_grants
+            .retain(|(doc, sheet, _)| (*doc, *sheet) != d.scope);
+        let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+        if !d.unprotect && d.ranges != sh.protected_ranges {
+            sh.protected_ranges = std::mem::take(&mut d.ranges);
+            sh.protected_ranges_dirty = true;
+        }
+        if d.unprotect {
+            sh.protection = None;
+            sh.protect_dirty = true;
+            ctx.wb.dirty = true;
+            *ctx.status = "已撤销工作表保护".into();
+        } else {
+            let mut p = sheetcore::protection::SheetProtection::new_with_password(&d.pw);
+            p.perms = d.perms;
+            // objects/scenarios 与「编辑对象/编辑方案」是同一件事的两种写法
+            p.objects = !d.perms.edit_objects;
+            p.scenarios = !d.perms.edit_scenarios;
+            sh.protection = Some(p);
+            sh.protect_dirty = true;
+            ctx.wb.dirty = true;
+            *ctx.status = "工作表已保护".into();
+        }
+        open = false;
+    }
+    if open {
+        ctx.security.protect_dlg = Some(d);
+    }
+}
+
+// ============================================================================
+// 5. 辅助功能检查器
+// ============================================================================
+
+pub(crate) fn a11y_scan<H: ReviewSecurityHost>(host: &mut H) {
+    let ctx = host.ctx_mut();
+    ctx.review.a11y_list = sheetcore::a11y::scan(ctx.wb);
+    *ctx.status = format!("辅助功能检查器：{} 项", ctx.review.a11y_list.len());
+}
+
+pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let list = {
+        let ctx = host.ctx_mut();
+        if !ctx.review.a11y_open {
+            return;
+        }
+        ctx.review.a11y_list.clone()
+    };
+    let mut open = true;
+    let mut jump: Option<(usize, (u32, u32))> = None;
+    let mut rescan = false;
+    ui_kit::window(egui_ctx, "辅助功能检查器", 560.0)
+        .open(&mut open)
+        .resizable(true)
+        .default_size([560.0, 380.0])
+        .show(egui_ctx, |ui| {
+            ui.horizontal(|ui| {
+                let n = list.len();
+                let a11y_pal = theme::palette();
+                let (text, color) = if n == 0 {
+                    (
+                        "一切就绪：没有发现辅助功能问题".to_string(),
+                        a11y_pal.accent,
+                    )
+                } else {
+                    (format!("发现 {n} 项需要处理"), a11y_pal.err_fg)
+                };
+                ui.label(egui::RichText::new(text).size(13.0).color(color));
+                if ui_kit::secondary_button(ui, "重新检查").clicked() {
+                    rescan = true;
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("a11y_grid")
+                        .num_columns(4)
+                        .spacing([10.0, 4.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("工作表").size(11.0).weak());
+                            ui.label(egui::RichText::new("位置").size(11.0).weak());
+                            ui.label(egui::RichText::new("问题").size(11.0).weak());
+                            ui.label(egui::RichText::new("建议").size(11.0).weak());
+                            ui.end_row();
+                            for it in &list {
+                                ui.label(egui::RichText::new(&it.sheet_name).size(11.0));
+                                match it.at {
+                                    Some((r, c)) => {
+                                        if ui.link(cell_name(r, c)).clicked() {
+                                            jump = Some((it.sheet, (r, c)));
+                                        }
+                                    }
+                                    None => {
+                                        ui.label("—");
+                                    }
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}：{}",
+                                        it.kind.label(),
+                                        it.detail
+                                    ))
+                                    .size(11.0),
+                                );
+                                ui.label(egui::RichText::new(it.kind.advice()).size(11.0).weak());
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+    if rescan {
+        a11y_scan(host);
+    }
+    if let Some((si, (r, c))) = jump {
+        let (target, cur_sheet) = {
+            let ctx = host.ctx_mut();
+            (si.min(ctx.wb.sheets.len() - 1), *ctx.sheet_idx)
+        };
+        if target != cur_sheet && !host.switch_sheet_view(target) {
+            host.ctx_mut().review.a11y_open = open;
+            return;
+        }
+        {
+            let ctx = host.ctx_mut();
+            *ctx.sel = (r, c);
+            *ctx.sel_end = (r, c);
+        }
+        host.ensure_visible();
+    }
+    host.ctx_mut().review.a11y_open = open;
+}
+
+// ============================================================================
+// 6. 编辑与防篡改记录窗口及单条撤回
+// ============================================================================
+
+/// 统一编辑与防篡改记录窗口：单页展示待保存修改与已签名不可篡改提交，支持动态用户下拉筛选、跳转单元格、撤回与导出。
+pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let mut open = {
+        let ctx = host.ctx_mut();
+        if !ctx.review.rev_open {
+            return;
+        }
+        ctx.review.rev_open
+    };
+    let mut jump: Option<(String, u32, u32)> = None;
+    let mut revert: Option<usize> = None;
+    ui_kit::window(egui_ctx, "编辑与防篡改记录", 820.0)
+        .open(&mut open)
+        .resizable(true)
+        .collapsible(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, -30.0])
+        .default_width(820.0)
+        .min_width(640.0)
+        .frame(
+            egui::Frame::window(&egui_ctx.style()).inner_margin(egui::Margin {
+                left: 14,
+                right: 14,
+                top: 8,
+                bottom: 10,
+            }),
+        )
+        .show(egui_ctx, |ui| {
+            ui.set_min_width(780.0);
+            host.draw_unified_audit_panel(ui, &mut jump, &mut revert);
+        });
+    if let Some((sheet, r, c)) = jump {
+        let target = {
+            let ctx = host.ctx_mut();
+            ctx.wb
+                .sheets
+                .iter()
+                .position(|s| s.name == sheet)
+                .map(|si| (si, *ctx.sheet_idx))
+        };
+        if let Some((si, cur_si)) = target {
+            if si != cur_si && !host.switch_sheet_view(si) {
+                return;
+            }
+            {
+                let ctx = host.ctx_mut();
+                *ctx.sel = (r, c);
+                *ctx.sel_end = (r, c);
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            }
+            host.ensure_visible();
+        }
+    }
+    if let Some(i) = revert {
+        revert_revision(host, i);
+    }
+    if !open {
+        host.ctx_mut().review.rev_open = false;
+    }
+}
+
+/// 撤回一条本地修订：先确认这些格子还是它改成的样子，再按 before 写回。
+pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
+    let (e, si, cur_si) = {
+        let ctx = host.ctx_mut();
+        let Some(e) = ctx.rev.get(idx).cloned() else {
+            ctx.review.rev_msg = "这条记录已经不在列表里了，点「重新读取」再看".into();
+            return;
+        };
+        let Some(si) = ctx.wb.sheets.iter().position(|s| s.name == e.sheet) else {
+            *ctx.status = "那张工作表已经不在了".into();
+            ctx.review.rev_msg = ctx.status.clone();
+            return;
+        };
+        if e.cells.is_empty() {
+            *ctx.status = "这条没有可撤回的格子".into();
+            ctx.review.rev_msg = ctx.status.clone();
+            return;
+        }
+        // 值和格式都要对得上：只看值会让“只改格式”的记录在文件重开后静默空转
+        let conflict = e
+            .cells
+            .iter()
+            .filter(|ch| {
+                let sheet = ctx.wb.sheet(si);
+                let cur = sheet.get(ch.r, ch.c);
+                if !ch.after.same(cur.as_deref()) {
+                    return true;
+                }
+                if let Some(after_style) = &ch.after_style {
+                    let sid = sheet.style_of(ch.r, ch.c);
+                    if !style_visual_eq(ctx.wb.styles.get(sid), after_style) {
+                        if std::env::var("SC_REV_DEBUG").is_ok() {
+                            eprintln!(
+                                "[rev] style mismatch current={:?} after={:?}",
+                                ctx.wb.styles.get(sid),
+                                after_style
+                            );
+                        }
+                        return true;
+                    }
+                }
+                false
+            })
+            .count();
+        if conflict > 0 {
+            *ctx.status = format!("有 {conflict} 格之后又被改过，不能整条撤回");
+            ctx.review.rev_msg = format!(
+                "这条不能撤回：有 {conflict} 格在它之后又被改过。先撤回更新的记录，或手动改回。"
+            );
+            return;
+        }
+        (e, si, *ctx.sheet_idx)
+    };
+    if si != cur_si && !host.switch_sheet_view(si) {
+        return;
+    }
+    let keys: Vec<(u32, u32)> = e.cells.iter().map(|c| (c.r, c.c)).collect();
+    let txn = host.txn_begin(&keys);
+    {
+        let ctx = host.ctx_mut();
+        for ch in &e.cells {
+            ctx.wb.sheet_mut(si).set(ch.r, ch.c, ch.before.to_cell());
+            if let Some(st) = ch.before_style.clone() {
+                let id = ctx.wb.styles.intern(st);
+                ctx.wb.sheet_mut(si).set_style(ch.r, ch.c, id);
+            }
+        }
+    }
+    host.txn_end("撤回修订", txn);
+    {
+        let ctx = host.ctx_mut();
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    }
+    let fkeys: Vec<(usize, u32, u32)> = keys.iter().map(|(r, c)| (si, *r, *c)).collect();
+    host.fast_recalc_cells(&fkeys);
+    {
+        let ctx = host.ctx_mut();
+        *ctx.status = format!("已撤回 {} 的「{}」", e.who, e.label);
+        ctx.review.rev_msg = format!("已撤回 {} 的「{}」（记录已刷新）", e.who, e.label);
+    }
+    host.reload_revisions();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    struct MockReviewHost {
+        wb: Workbook,
+        sheet_idx: usize,
+        doc_uid: u64,
+        doc_gen: u64,
+        sel: (u32, u32),
+        sel_end: (u32, u32),
+        status: String,
+        review: ReviewDialogsState,
+        formula_dlg: FormulaDialogsState,
+        security: SecurityDialogsState,
+        ec: ErrorCheckOptions,
+        prefs: ui_prefs::UiPrefs,
+        caches: RenderCacheState,
+        error_badge_open: bool,
+        last_edit: Option<Instant>,
+        range_grants: Vec<(u64, u64, sheetcore::protection::ProtectedRange)>,
+        rev: Vec<sheetcore::revision::Entry>,
+        txn_labels: Vec<String>,
+        meta_labels: Vec<String>,
+    }
+
+    impl MockReviewHost {
+        fn new() -> Self {
+            Self {
+                wb: Workbook::new_blank(),
+                sheet_idx: 0,
+                doc_uid: 1,
+                doc_gen: 0,
+                sel: (0, 0),
+                sel_end: (2, 0),
+                status: String::new(),
+                review: ReviewDialogsState {
+                    rev_open: false,
+                    rev_msg: String::new(),
+                    rev_filter_who: String::new(),
+                    rev_filter_kw: String::new(),
+                    audit_blame_popup: None,
+                    audit_archive_msg: None,
+                    zh_preview_dlg: false,
+                    zh_preview: Vec::new(),
+                    zh_preview_all_sheets: false,
+                    zh_preview_sheet: None,
+                    zh_preview_variant: sheetcore::zhconv::Variant::Generic,
+                    proof_dlg: false,
+                    proof_list: Vec::new(),
+                    proof_rules: sheetcore::proof::ProofRules::default(),
+                    proof_only_sel: false,
+                    a11y_open: false,
+                    a11y_list: Vec::new(),
+                },
+                formula_dlg: FormulaDialogsState {
+                    fn_wizard: None,
+                    eval_formula_dlg: None,
+                    name_mgr: false,
+                    name_new: String::new(),
+                    name_refers: String::new(),
+                    name_edit_idx: None,
+                    name_scope_local: false,
+                    name_err: String::new(),
+                    watch_open: false,
+                    error_dlg: false,
+                    error_list: Vec::new(),
+                    ec_options: false,
+                    link_dlg: None,
+                    link_err: String::new(),
+                    xlink_dlg: false,
+                    outline_set_dlg: false,
+                },
+                security: SecurityDialogsState {
+                    protect_dlg: None,
+                    pw_prompt: None,
+                    modify_password_prompt: None,
+                    resign_dialog: None,
+                    native_edit_dialog: None,
+                    enc_dlg: None,
+                },
+                ec: ErrorCheckOptions::default(),
+                prefs: ui_prefs::UiPrefs::default(),
+                caches: RenderCacheState {
+                    view_axes_cache: Default::default(),
+                    cf_stats: sheetcore::cf::CfStats::default(),
+                    cf_stats_gen: u64::MAX,
+                    paint_merges: Default::default(),
+                    normal_page_breaks: Default::default(),
+                    cf_inputs: Default::default(),
+                    outline_cache: None,
+                    page_geometry: None,
+                    cf_cache: None,
+                    stat_cache: None,
+                    diagnostics: Default::default(),
+                    error_marks: std::collections::HashSet::new(),
+                    error_marks_rev: 0,
+                    cycles: Vec::new(),
+                    dv_cache: Vec::new(),
+                    dv_source: None,
+                    dv_filtered: None,
+                    name_box_match_cache: std::cell::RefCell::new(None),
+                    page_scale_cache: std::cell::RefCell::new(None),
+                    invalid_cells: Default::default(),
+                    invalid_view: None,
+                    invalid_job: None,
+                    validation_cells: Vec::new(),
+                    validation_doc_gen: 0,
+                    validation_gen: 0,
+                    invalid_gen: u64::MAX,
+                    stats_job: None,
+                    stats_worker: None,
+                    img_cache: crate::ImgCache::default(),
+                    image_links: Default::default(),
+                },
+                error_badge_open: false,
+                last_edit: None,
+                range_grants: Vec::new(),
+                rev: Vec::new(),
+                txn_labels: Vec::new(),
+                meta_labels: Vec::new(),
+            }
+        }
+    }
+
+    impl ReviewSecurityHost for MockReviewHost {
+        fn ctx_mut(&mut self) -> ReviewSecurityCtx<'_> {
+            ReviewSecurityCtx {
+                wb: &mut self.wb,
+                sheet_idx: &mut self.sheet_idx,
+                doc_uid: self.doc_uid,
+                doc_gen: &mut self.doc_gen,
+                sel: &mut self.sel,
+                sel_end: &mut self.sel_end,
+                status: &mut self.status,
+                review: &mut self.review,
+                formula_dlg: &mut self.formula_dlg,
+                security: &mut self.security,
+                ec: &mut self.ec,
+                prefs: &mut self.prefs,
+                caches: &mut self.caches,
+                error_badge_open: &mut self.error_badge_open,
+                last_edit: &mut self.last_edit,
+                range_grants: &mut self.range_grants,
+                rev: &self.rev,
+                has_net: false,
+                room_lost: false,
+            }
+        }
+        fn sel_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.sel.0.min(self.sel_end.0),
+                self.sel.1.min(self.sel_end.1),
+                self.sel.0.max(self.sel_end.0),
+                self.sel.1.max(self.sel_end.1),
+            )
+        }
+        fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+            vec![self.sel_rect()]
+        }
+        fn visible_rects_for_filter(
+            &self,
+            rects: &[(u32, u32, u32, u32)],
+        ) -> Vec<(u32, u32, u32, u32)> {
+            rects.to_vec()
+        }
+        fn edit_blocked(&mut self) -> bool {
+            false
+        }
+        fn write_preflight(&mut self, _keys: &[(u32, u32)], _label: &str) -> bool {
+            true
+        }
+        fn keys_overlap_any_pivot(&self, _sheet: usize, _keys: &[(u32, u32)]) -> bool {
+            false
+        }
+        fn cell_in_any_pivot(&self, _sheet: usize, _r: u32, _c: u32) -> bool {
+            false
+        }
+        fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
+            sheetcore::undo::capture(self.wb.sheet(self.sheet_idx), self.sheet_idx, keys)
+        }
+        fn txn_end(&mut self, label: &str, _before: Vec<sheetcore::undo::CellDelta>) {
+            self.txn_labels.push(label.to_string());
+        }
+        fn commit_meta_tx(
+            &mut self,
+            label: &str,
+            _anchor: (usize, u32, u32),
+            _edit: sheetcore::undo::MetaEdit,
+            _recalc: sheetcore::tx::RecalcScope,
+            _clear_grid_press: bool,
+            _broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+        ) {
+            self.meta_labels.push(label.to_string());
+        }
+        fn broadcast_style(
+            &mut self,
+            _sheet: usize,
+            _items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        ) {
+        }
+        fn recalc_and_broadcast(&mut self, _keys: &[(usize, u32, u32)]) {}
+        fn fast_recalc_cells(&mut self, _keys: &[(usize, u32, u32)]) {}
+        fn ensure_visible(&mut self) {}
+        fn switch_sheet_view(&mut self, idx: usize) -> bool {
+            self.sheet_idx = idx;
+            true
+        }
+        fn range_edit_allowed(
+            &self,
+            _identity: u64,
+            pr: &sheetcore::protection::ProtectedRange,
+        ) -> bool {
+            !pr.has_password()
+        }
+        fn draw_unified_audit_panel(
+            &mut self,
+            _ui: &mut egui::Ui,
+            _jump: &mut Option<(String, u32, u32)>,
+            _revert: &mut Option<usize>,
+        ) {
+        }
+        fn reload_revisions(&mut self) {}
+    }
+
+    #[test]
+    fn zh_preview_and_apply_converts_simplified_text_without_sheet_app() {
+        let _env = TestEnv::new("review_sec_zh_preview");
+        let mut host = MockReviewHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("财务报表".into()),
+                formula: None,
+            },
+        );
+        host.review.zh_preview_dlg = true;
+        zh_preview_scan(&mut host);
+        assert_eq!(host.review.zh_preview.len(), 1);
+        zh_apply_preview(&mut host);
+        assert!(!host.review.zh_preview_dlg);
+        assert_eq!(host.txn_labels, vec!["简转繁"]);
+        let got = host.wb.sheet(0).get(0, 0).unwrap().value.clone();
+        assert_ne!(got, Value::Text("财务报表".into()));
+    }
+
+    #[test]
+    fn proof_and_text_number_conversion_work_on_mock_host() {
+        let _env = TestEnv::new("review_sec_proof_num");
+        let mut host = MockReviewHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("  前后空格 ".into()),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("1234.5".into()),
+                formula: None,
+            },
+        );
+
+        open_proof(&mut host);
+        assert!(!host.review.proof_list.is_empty());
+        proof_apply_fix(&mut host, false);
+        assert_eq!(
+            host.wb.sheet(0).get(0, 0).unwrap().value,
+            Value::Text("前后空格".into())
+        );
+
+        let converted = convert_selection_text_to_numbers(&mut host);
+        assert_eq!(converted, 1);
+        assert_eq!(
+            host.wb.sheet(0).get(1, 0).unwrap().value,
+            Value::Number(1234.5)
+        );
+    }
+
+    #[test]
+    fn headless_render_review_and_a11y_dialogs() {
+        let _env = TestEnv::new("review_sec_headless");
+        let mut host = MockReviewHost::new();
+        host.review.zh_preview_dlg = true;
+        host.review.proof_dlg = true;
+        host.formula_dlg.error_dlg = true;
+        host.formula_dlg.ec_options = true;
+        host.review.a11y_open = true;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            zh_preview_window(&mut host, ctx);
+            proof_window(&mut host, ctx);
+            error_window(&mut host, ctx);
+            ec_options_window(&mut host, ctx);
+            a11y_window(&mut host, ctx);
+        });
+        assert!(host.review.a11y_open);
+    }
+}

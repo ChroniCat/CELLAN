@@ -147,7 +147,7 @@ impl SheetApp {
     }
 
     pub(super) fn ai_calc_revision(&self) -> (u64, u64, u64) {
-        (self.doc_uid, self.doc_gen, self.wb_epoch)
+        (self.doc_uid, self.doc_gen, self.workspace.wb_epoch)
     }
 
     fn ai_values_calculated(&self) -> bool {
@@ -165,9 +165,9 @@ impl SheetApp {
 
     /// Whether cells written after `ai_calc_base` was calculated can be recalculated alone.
     fn ai_incremental_safe(&self) -> bool {
-        self.deps_built
-            && self.pending_dep_updates.is_empty()
-            && !self.deps.requires_full_recalc()
+        self.doc.calc.deps_built
+            && self.doc.calc.pending_dep_updates.is_empty()
+            && !self.doc.calc.deps.requires_full_recalc()
             && workbook_supports_incremental_ai_calc(&self.wb)
     }
 
@@ -215,7 +215,7 @@ impl SheetApp {
                     target.set_style(r, c, live.style_of(r, c));
                 }
                 let deps_source = if live_safe {
-                    (self.deps.clone(), false)
+                    (self.doc.calc.deps.clone(), false)
                 } else {
                     (base.deps?, true)
                 };
@@ -830,7 +830,7 @@ mod tests {
     fn manual_mode_verifies_writes_and_inspection_against_a_calculated_snapshot() {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.manual_calc = true;
+        app.doc.calc.manual_calc = true;
         app.wb.calc_manual = true;
         let output = app.execute_ai_tool(&tool("set_cells", json!({"edits": [
             {"cell":"A1","value":4}, {"cell":"B1","formula":"=A1*3"}, {"cell":"C1","formula":"=1/0"}

@@ -42,7 +42,7 @@ fn perf_wave_app_suite() {
     let t_boot = Instant::now();
     let mut app = SheetApp::new_with_context(&ctx, None);
     let cold_init_ms = ms(t_boot.elapsed());
-    app.show_start = false;
+    app.workspace.show_start = false;
 
     // Populate a realistic 500x20 grid so the viewport is dense
     {
@@ -129,7 +129,7 @@ fn perf_wave_app_suite() {
         ..Default::default()
     };
     app.wb.sheet_mut(0).charts = (0..5).map(|_| base_chart.clone()).collect();
-    app.chart_sel = Some(0);
+    app.interaction.chart_sel = Some(0);
 
     let mut chart_shapes_ms = 0.0;
     let mut chart_sel_ms = 0.0;
@@ -148,11 +148,11 @@ fn perf_wave_app_suite() {
                     let rect = egui::Rect::from_min_size(egui::pos2(80.0, y), egui::vec2(420.0, 240.0));
                     let sh = app.wb.sheet(0);
                     let ch = &sh.charts[ci];
-                    let shapes = app.cf_inputs.chart_shapes(
+                    let shapes = app.caches.cf_inputs.chart_shapes(
                         painter,
                         sh,
                         app.doc_gen,
-                        app.wb_epoch,
+                        app.workspace.wb_epoch,
                         fonts_gen,
                         ci,
                         rect,
@@ -173,7 +173,7 @@ fn perf_wave_app_suite() {
         });
     });
     app.wb.sheet_mut(0).charts.clear();
-    app.chart_sel = None;
+    app.interaction.chart_sel = None;
 
     emit(
         "app_chart_scroll_50frames",

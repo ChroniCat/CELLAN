@@ -558,7 +558,7 @@ mod tests {
                         pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
                     }]);
                 }
-                let popup = app.filter_popup.take().expect("clicked filter arrow");
+                let popup = app.dialogs.data.filter_popup.take().expect("clicked filter arrow");
                 assert_eq!(popup.source.3, range, "{freeze:?}");
                 assert!(popup.list.items.contains(&(format!("value{idx}"), true)));
             }
@@ -1005,7 +1005,7 @@ impl SheetApp {
     pub(super) fn handle_filter_arrow(&mut self, ctx: &egui::Context, surface: &GridSurface,
         headers: &FilterHeaders) {
         if headers.ranges.is_empty() { return; }
-        if surface.readonly || self.dialog_modal { return; }
+        if surface.readonly || self.chrome.dialog_modal { return; }
         let clicked = surface.response.clicked();
         let pos = if clicked {
             surface.response.interact_pointer_pos()
@@ -1018,7 +1018,7 @@ impl SheetApp {
         let view = surface.view;
         if pos.x < view.x.header_end || pos.y < view.y.header_end { return; }
         let (r, c) = (view.y.index_at(pos.y), view.x.index_at(pos.x));
-        let (r1, c1, r2, c2) = self.cf_inputs.merges.at(r, c).unwrap_or((r, c, r, c));
+        let (r1, c1, r2, c2) = self.caches.cf_inputs.merges.at(r, c).unwrap_or((r, c, r, c));
         let Some(range) = headers.in_merge(r1, c, r2) else { return };
         let header = range.0;
         let split_horiz = Self::filter_splits_horiz_merge(c1, c2, Some(range));
@@ -1046,7 +1046,7 @@ impl SheetApp {
         if button.contains(pos) {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             if clicked {
-                self.filter_popup = FilterPopup::open_for_range(
+                self.dialogs.data.filter_popup = FilterPopup::open_for_range(
                     self.wb.sheet(self.sheet_idx), &self.wb.styles, self.wb.date_system,self.doc_gen,
                     range, target_col,
                     egui::pos2(button.left(),button.bottom()+1.),Some(ctx.clone()),
@@ -1196,12 +1196,12 @@ impl SheetApp {
             let sh = self.wb.sheet(self.sheet_idx);
             (sh.outline_summary_below, sh.outline_summary_right, sh.outline_symbols)
         };
-        let outline_metrics = OutlineMetrics::from_sheet(self.show_headings, symbols_on, outline);
+        let outline_metrics = OutlineMetrics::from_sheet(self.doc.view.show_headings, symbols_on, outline);
         let col_hdr_top = view.col_header_top();
         let row_hdr_left = view.row_header_left();
         let col_hdr_h = (origin.y + hh - col_hdr_top).max(0.0);
         let row_hdr_w = (origin.x + head_w - row_hdr_left).max(0.0);
-        let size_scale = if view.page.is_some() { self.paint_scale } else { 1.0 };
+        let size_scale = if view.page.is_some() { self.interaction.paint_scale } else { 1.0 };
         let gutter_bg = if grid_pal.theme == theme::AppTheme::Light {
             grid_pal.header_bg.lerp_to_gamma(grid_pal.header_text, 0.04)
         } else {
@@ -1221,23 +1221,23 @@ impl SheetApp {
         } else {
             grid_pal.text
         };
-        let header_a11y = self.show_headings && ui_kit::is_accesskit_active(ctx);
+        let header_a11y = self.doc.view.show_headings && ui_kit::is_accesskit_active(ctx);
         // 合批网格线与表头分隔线进单一 Mesh，消除 ~120 个独立 line_segment 图元三角化开销
         let mut grid_mesh = egui::Mesh::default();
 
         // 分级大纲区交互探测（先于表头绘制，保证悬停任意组按钮/括号线时，对应成员列/行标头同帧高亮）
-        let outline_interactive = self.show_headings
-            && !self.dialog_modal
-            && !self.palette_open
-            && !self.file_menu_open
-            && self.ctx_menu.is_none()
-            && self.col_drag.is_none()
-            && self.row_drag.is_none()
-            && self.header_sel_drag.is_none()
-            && self.header_move.is_none();
+        let outline_interactive = self.doc.view.show_headings
+            && !self.chrome.dialog_modal
+            && !self.chrome.palette_open
+            && !self.chrome.file_menu_open
+            && self.interaction.ctx_menu.is_none()
+            && self.interaction.col_drag.is_none()
+            && self.interaction.row_drag.is_none()
+            && self.interaction.header_sel_drag.is_none()
+            && self.interaction.header_move.is_none();
         let pointer_valid = |p: egui::Pos2| -> bool {
             resp.rect.contains(p)
-                && !self.ctx_rects.iter().any(|r| r.contains(p))
+                && !self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                 && !ui_kit::pointer_over_floating_window(ctx, p)
                 && !ui
                     .ctx()
@@ -1413,12 +1413,12 @@ impl SheetApp {
             if selected { selected_head_fg } else { head_fg }
         };
 
-        self.cf_inputs
+        self.caches.cf_inputs
             .merges
-            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.wb_epoch);
+            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.workspace.wb_epoch);
         let head_font = FontId::new(12.0, family_named("latin"));
         let head_fonts_gen = system_fonts::generation();
-        let head_font_atlas = if self.show_headings {
+        let head_font_atlas = if self.doc.view.show_headings {
             grid_render_cache::FontAtlasId::current(ctx)
         } else {
             grid_render_cache::FontAtlasId::default()
@@ -1428,7 +1428,7 @@ impl SheetApp {
         let (mut sr1, mut sc1, mut sr2, mut sc2) = self.sel_rect();
         // 单格活动格落在合并区里时，Excel 会把整块合并区覆盖的行/列都高亮；多格/多行/多列选区不能被缩回单块合并区
         if sr1 == sr2 && sc1 == sc2 {
-            if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(self.sel.0, self.sel.1) {
+            if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(self.sel.0, self.sel.1) {
                 sr1 = mr1;
                 sc1 = mc1;
                 sr2 = mr2;
@@ -1453,11 +1453,11 @@ impl SheetApp {
             }
             out
         };
-        let extra_col_intervals: Vec<(u32, u32)> = if self.extra_sel.is_empty() {
+        let extra_col_intervals: Vec<(u32, u32)> = if self.doc.view.extra_sel.is_empty() {
             Vec::new()
         } else {
             merge_intervals(
-                self.extra_sel
+                self.doc.view.extra_sel
                     .iter()
                     .map(|&rect| {
                         let (_, c1, _, c2) = self.expand_single_merge_rect(rect);
@@ -1466,11 +1466,11 @@ impl SheetApp {
                     .collect(),
             )
         };
-        let extra_row_intervals: Vec<(u32, u32)> = if self.extra_sel.is_empty() {
+        let extra_row_intervals: Vec<(u32, u32)> = if self.doc.view.extra_sel.is_empty() {
             Vec::new()
         } else {
             merge_intervals(
-                self.extra_sel
+                self.doc.view.extra_sel
                     .iter()
                     .map(|&rect| {
                         let (r1, _, r2, _) = self.expand_single_merge_rect(rect);
@@ -1556,7 +1556,7 @@ impl SheetApp {
                     grid_pal.accent,
                 );
             }
-            if self.show_headings && w >= 6.0 {
+            if self.doc.view.show_headings && w >= 6.0 {
                 let label_painter = if w < 32.0 {
                     frozen_colhead.with_clip_rect(
                         frozen_colhead.clip_rect().intersect(Rect::from_min_size(
@@ -1568,7 +1568,7 @@ impl SheetApp {
                     frozen_colhead.clone()
                 };
                 let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                let g = self.cf_inputs.header_galley_with_atlas(
+                let g = self.caches.cf_inputs.header_galley_with_atlas(
                     &painter,
                     &head_font,
                     head_fonts_gen,
@@ -1587,7 +1587,7 @@ impl SheetApp {
             }
             if x >= origin.x + head_w {
                 lines.vertical(&mut grid_mesh, x, col_hdr_top, origin.y + hh, header_line);
-                if self.show_gridlines {
+                if self.doc.view.show_gridlines {
                     lines.vertical(
                         &mut grid_mesh,
                         x,
@@ -1610,7 +1610,7 @@ impl SheetApp {
             let is_col_sel = col_selected(c);
             if header_a11y {
                 let col_sel = is_col_sel;
-                let label = self.cf_inputs.header_a11y_label(true, c, col_sel);
+                let label = self.caches.cf_inputs.header_a11y_label(true, c, col_sel);
                 Self::publish_header_a11y_str(
                     ctx,
                     resp.id.with(("ch", c)),
@@ -1639,7 +1639,7 @@ impl SheetApp {
                         grid_pal.accent,
                     );
                 }
-                if self.show_headings && w >= 6.0 {
+                if self.doc.view.show_headings && w >= 6.0 {
                     let label_painter = if w < 32.0 {
                         colhead.with_clip_rect(
                             colhead.clip_rect().intersect(Rect::from_min_size(
@@ -1651,7 +1651,7 @@ impl SheetApp {
                         colhead.clone()
                     };
                     let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                    let g = self.cf_inputs.header_galley_with_atlas(
+                    let g = self.caches.cf_inputs.header_galley_with_atlas(
                         &painter,
                         &head_font,
                         head_fonts_gen,
@@ -1669,7 +1669,7 @@ impl SheetApp {
                     label_painter.galley(pos, g, fg);
                 }
                 lines.vertical(&mut grid_mesh, x, col_hdr_top, origin.y + hh, header_line);
-                if self.show_gridlines {
+                if self.doc.view.show_gridlines {
                     lines.vertical(
                         &mut grid_mesh,
                         x,
@@ -1712,7 +1712,7 @@ impl SheetApp {
                     grid_pal.accent,
                 );
             }
-            if self.show_headings && h >= 8.0 {
+            if self.doc.view.show_headings && h >= 8.0 {
                 let label_painter = if h < 14.0 {
                     frozen_rowhead.with_clip_rect(
                         frozen_rowhead.clip_rect().intersect(Rect::from_min_size(
@@ -1724,7 +1724,7 @@ impl SheetApp {
                     frozen_rowhead.clone()
                 };
                 let fg = row_num_fg(r, is_row_sel);
-                let g = self.cf_inputs.header_galley_with_atlas(
+                let g = self.caches.cf_inputs.header_galley_with_atlas(
                     &painter,
                     &head_font,
                     head_fonts_gen,
@@ -1743,7 +1743,7 @@ impl SheetApp {
             }
             if y >= origin.y + hh {
                 lines.horizontal(&mut grid_mesh, row_hdr_left, origin.x + head_w, y, header_line);
-                if self.show_gridlines {
+                if self.doc.view.show_gridlines {
                     lines.horizontal(
                         &mut grid_mesh,
                         origin.x + head_w,
@@ -1766,7 +1766,7 @@ impl SheetApp {
             let is_row_sel = row_selected(r);
             if header_a11y && h >= 1.0 {
                 let row_sel = is_row_sel;
-                let label = self.cf_inputs.header_a11y_label(false, r, row_sel);
+                let label = self.caches.cf_inputs.header_a11y_label(false, r, row_sel);
                 Self::publish_header_a11y_str(
                     ctx,
                     resp.id.with(("rh", r)),
@@ -1798,7 +1798,7 @@ impl SheetApp {
                         grid_pal.accent,
                     );
                 }
-                if self.show_headings && h >= 8.0 {
+                if self.doc.view.show_headings && h >= 8.0 {
                     let label_painter = if h < 14.0 {
                         gutter.with_clip_rect(
                             gutter.clip_rect().intersect(Rect::from_min_size(
@@ -1810,7 +1810,7 @@ impl SheetApp {
                         gutter.clone()
                     };
                     let fg = row_num_fg(r, is_row_sel);
-                    let g = self.cf_inputs.header_galley_with_atlas(
+                    let g = self.caches.cf_inputs.header_galley_with_atlas(
                         &painter,
                         &head_font,
                         head_fonts_gen,
@@ -1830,7 +1830,7 @@ impl SheetApp {
                 // 这一行被滚到冻结带里时，线要压在冻结带下沿，不能画进冻结行
                 let ly = y.max(origin.y + hh + frozen_h);
                 lines.horizontal(&mut grid_mesh, row_hdr_left, origin.x + head_w, ly, header_line);
-                if self.show_gridlines {
+                if self.doc.view.show_gridlines {
                     lines.horizontal(
                         &mut grid_mesh,
                         origin.x + head_w,
@@ -1868,7 +1868,7 @@ impl SheetApp {
         }
 
         // 左上角全选角标（始终位于纯列标与纯行号交汇处，不被分级按钮遮挡）
-        if self.show_headings && row_hdr_w > 0.0 && col_hdr_h > 0.0 {
+        if self.doc.view.show_headings && row_hdr_w > 0.0 && col_hdr_h > 0.0 {
             let x2 = origin.x + head_w - 4.0;
             let y2 = origin.y + hh - 4.0;
             painter.add(egui::Shape::convex_polygon(
@@ -2159,7 +2159,7 @@ impl SheetApp {
 
         // 隐藏行/列的表头双线与微箭头标记（WPS/Excel 视觉识别与悬停提示）
         let mut hidden_gaps = HiddenHeaderGaps::default();
-        if self.show_headings {
+        if self.doc.view.show_headings {
             if fx > 0 && frozen_colhead_clip.width() > 0.0 {
                 let pane_max = if is_split { 16_383 } else { fx - 1 };
                 hidden_gaps.frozen_cols = collect_hidden_header_gaps(
@@ -2218,20 +2218,20 @@ impl SheetApp {
             );
 
             let can_hover_tip = !dumping
-                && !self.dialog_modal
-                && !self.palette_open
-                && !self.file_menu_open
-                && self.ctx_menu.is_none()
-                && self.col_drag.is_none()
-                && self.row_drag.is_none()
-                && self.header_sel_drag.is_none()
-                && self.header_move.is_none()
+                && !self.chrome.dialog_modal
+                && !self.chrome.palette_open
+                && !self.chrome.file_menu_open
+                && self.interaction.ctx_menu.is_none()
+                && self.interaction.col_drag.is_none()
+                && self.interaction.row_drag.is_none()
+                && self.interaction.header_sel_drag.is_none()
+                && self.interaction.header_move.is_none()
                 && resp.hovered();
             let hover_pos = can_hover_tip
                 .then(|| ui.ctx().pointer_interact_pos())
                 .flatten()
                 .filter(|&p| {
-                    !self.ctx_rects.iter().any(|r| r.contains(p))
+                    !self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                         && !ui_kit::pointer_over_floating_window(ctx, p)
                 });
             let mut hovered_col_gap: Option<HiddenHeaderGap> = None;

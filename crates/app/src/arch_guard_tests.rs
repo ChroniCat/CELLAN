@@ -20,6 +20,10 @@
 //!    - `crates/app/src` 中 `tx_exec.rs` 外的裸 `.undo.push*(` 按文件设棘轮上限；
 //!    - `crates/app/src` 中 `tx_exec.rs` 外的裸 `wb.dirty = true` 按文件设棘轮上限；
 //!    - `crates/app/src` 中的 `wb.sheet_mut(` 按文件设棘轮上限，并明确豁免临时工作簿、后台快照与测试夹具。
+//! 3. **M2 文档会话与 `SheetApp` 生命周期收敛门禁**（全局 0 容忍 + 顶层字段与 `impl SheetApp` 文件棘轮）：
+//!    - 已退场的 `ParkedDoc` 符号全仓生产代码 0 容忍回流（统一走 `doc_session::{DocSession, DocCore, DocState}`）；
+//!    - `SheetApp` 顶层字段上限锁定 `<= 28`，冻结 9 个 `DocCore` 投影字段 1:1 对齐且禁止新增散装顶层字段；
+//!    - 锁定既有 85 个存量 `impl SheetApp` 文件，并禁止任何新文件及 `doc_session.rs`/`app_state.rs` 生产代码引用 `SheetApp`。
 //!
 //! ## 棘轮收紧机制（Ratchet）
 //! - 存量**只减不增**：未登记的新文件默认上限为 `0`，任意文件超上限立即失败并打印全部
@@ -1232,6 +1236,248 @@ fn find_wb_sheet_mut_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
     hits
 }
 
+fn find_matching_angle_close(tokens: &[Token<'_>], lt_idx: usize) -> Option<usize> {
+    if tokens.get(lt_idx).map(|t| t.kind) != Some(TokenKind::OtherPunct('<')) {
+        return None;
+    }
+    let mut delim_depth = 0usize;
+    let mut angle_depth = 1usize;
+    let mut i = lt_idx + 1;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Open(Delim::Brace) | TokenKind::Close(Delim::Brace) if delim_depth == 0 => {
+                return None;
+            }
+            TokenKind::Semi if delim_depth == 0 => return None,
+            TokenKind::Open(_) => delim_depth += 1,
+            TokenKind::Close(_) => {
+                if delim_depth == 0 {
+                    return None;
+                }
+                delim_depth -= 1;
+            }
+            TokenKind::OtherPunct('<') if delim_depth == 0 => angle_depth += 1,
+            TokenKind::OtherPunct('>') if delim_depth == 0 => {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 词法级提取 `struct <struct_name> { ... }` 的顶层生产字段名（自动跳过属性、可见性、
+/// 跨行泛型类型与已剔除的 `#[cfg(test)]` 字段）。
+fn extract_struct_field_names<'a>(
+    parsed: &ParsedSource<'a>,
+    struct_name: &str,
+) -> Option<Vec<&'a str>> {
+    let tokens = &parsed.tokens;
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if tokens[i].kind == TokenKind::Ident("struct")
+            && tokens[i + 1].kind == TokenKind::Ident(struct_name)
+        {
+            // Advance past optional generics `<...>` and `where ...` to `{`
+            let mut j = i + 2;
+            let mut delim_depth = 0usize;
+            let mut angle_depth = 0usize;
+            let mut open_brace = None;
+            while j < tokens.len() {
+                match tokens[j].kind {
+                    TokenKind::Open(Delim::Brace) if delim_depth == 0 && angle_depth == 0 => {
+                        open_brace = Some(j);
+                        break;
+                    }
+                    TokenKind::Semi if delim_depth == 0 && angle_depth == 0 => break,
+                    TokenKind::Open(Delim::Paren) if delim_depth == 0 && angle_depth == 0 => break,
+                    TokenKind::Open(_) => delim_depth += 1,
+                    TokenKind::Close(_) => delim_depth = delim_depth.saturating_sub(1),
+                    TokenKind::OtherPunct('<')
+                        if delim_depth == 0 && find_matching_angle_close(tokens, j).is_some() =>
+                    {
+                        angle_depth += 1;
+                    }
+                    TokenKind::OtherPunct('>') if delim_depth == 0 && angle_depth > 0 => {
+                        angle_depth -= 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let Some(open_idx) = open_brace else {
+                i += 2;
+                continue;
+            };
+            let close_idx = find_matching_close(tokens, open_idx)?;
+            let body = &tokens[open_idx + 1..close_idx];
+            let mut fields = Vec::new();
+            let mut k = 0usize;
+            while k < body.len() {
+                k = skip_outer_attributes(body, k);
+                if k >= body.len() {
+                    break;
+                }
+                let (after_vis, _) = skip_visibility_and_qualifiers(body, k);
+                k = after_vis;
+                if k + 1 < body.len() && body[k + 1].kind == TokenKind::Colon {
+                    if let TokenKind::Ident(name) = body[k].kind {
+                        fields.push(name);
+                    }
+                    k += 2;
+                }
+                // Skip field type until top-level comma or end of struct body.
+                let mut d = 0usize;
+                let mut a = 0usize;
+                while k < body.len() {
+                    match body[k].kind {
+                        TokenKind::Open(_) => d += 1,
+                        TokenKind::Close(_) => d = d.saturating_sub(1),
+                        TokenKind::OtherPunct('<') if d == 0 && has_matching_angle_gt(body, k) => {
+                            a += 1;
+                        }
+                        TokenKind::OtherPunct('>') if d == 0 && a > 0 => {
+                            a -= 1;
+                        }
+                        TokenKind::Comma if d == 0 && a == 0 => {
+                            k += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            return Some(fields);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 检出所有针对 `SheetApp` 的 `impl` 块（涵盖 `impl SheetApp {`、`impl crate::SheetApp {`、
+/// `impl eframe::App for SheetApp {` 及跨行写法；不误报 `impl Trait<SheetApp> for Other`）。
+fn find_impl_sheet_app_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind == TokenKind::Ident("impl") {
+            let mut j = i + 1;
+            let mut delim_depth = 0usize;
+            let mut angle_depth = 0usize;
+            let mut brace_idx = None;
+            while j < tokens.len() {
+                match tokens[j].kind {
+                    TokenKind::Open(Delim::Brace) if delim_depth == 0 && angle_depth == 0 => {
+                        brace_idx = Some(j);
+                        break;
+                    }
+                    TokenKind::Semi if delim_depth == 0 && angle_depth == 0 => break,
+                    TokenKind::Open(_) => delim_depth += 1,
+                    TokenKind::Close(_) => delim_depth = delim_depth.saturating_sub(1),
+                    TokenKind::OtherPunct('<')
+                        if delim_depth == 0 && find_matching_angle_close(tokens, j).is_some() =>
+                    {
+                        angle_depth += 1;
+                    }
+                    TokenKind::OtherPunct('>') if delim_depth == 0 && angle_depth > 0 => {
+                        angle_depth -= 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(b_idx) = brace_idx {
+                let header = &tokens[i + 1..b_idx];
+                // Trim optional `where ...` clause at top level
+                let mut d = 0usize;
+                let mut a = 0usize;
+                let mut header_end = header.len();
+                let mut for_pos = None;
+                for (h_idx, tok) in header.iter().enumerate() {
+                    match tok.kind {
+                        TokenKind::Open(_) => d += 1,
+                        TokenKind::Close(_) => d = d.saturating_sub(1),
+                        TokenKind::OtherPunct('<')
+                            if d == 0 && find_matching_angle_close(header, h_idx).is_some() =>
+                        {
+                            a += 1;
+                        }
+                        TokenKind::OtherPunct('>') if d == 0 && a > 0 => {
+                            a -= 1;
+                        }
+                        TokenKind::Ident("where") if d == 0 && a == 0 => {
+                            header_end = h_idx;
+                            break;
+                        }
+                        TokenKind::Ident("for") if d == 0 && a == 0 && for_pos.is_none() => {
+                            for_pos = Some(h_idx);
+                        }
+                        _ => {}
+                    }
+                }
+                let head = &header[..header_end];
+                let target = if let Some(fp) = for_pos {
+                    &head[fp + 1..]
+                } else if head.first().map(|t| t.kind) == Some(TokenKind::OtherPunct('<')) {
+                    if let Some(close_gt) = find_matching_angle_close(head, 0) {
+                        &head[close_gt + 1..]
+                    } else {
+                        head
+                    }
+                } else {
+                    head
+                };
+                if target
+                    .iter()
+                    .any(|t| t.kind == TokenKind::Ident("SheetApp"))
+                {
+                    hits.push(Hit {
+                        line: tokens[i].line,
+                        end_line: tokens[b_idx].line,
+                        detail: "impl ... SheetApp".to_owned(),
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+    hits
+}
+
+/// 检出生产代码中任意 `SheetApp` 标识符引用。
+fn find_sheet_app_ident_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    parsed
+        .tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Ident("SheetApp"))
+        .map(|t| Hit {
+            line: t.line,
+            end_line: t.line,
+            detail: "SheetApp".to_owned(),
+        })
+        .collect()
+}
+
+/// 检出生产代码中任意已退场的 `ParkedDoc` 标识符。
+fn find_parked_doc_ident_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    parsed
+        .tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Ident("ParkedDoc"))
+        .map(|t| Hit {
+            line: t.line,
+            end_line: t.line,
+            detail: "ParkedDoc".to_owned(),
+        })
+        .collect()
+}
+
 // ============================================================================
 // 4. Generic Ratchet Baseline Engine
 // ============================================================================
@@ -1466,9 +1712,11 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/column_clip.rs", 1),
     ("crates/app/src/csv_import.rs", 2),
     ("crates/app/src/data_reorder.rs", 2),
+    ("crates/app/src/fill_ops.rs", 9),
     ("crates/app/src/find_navigation.rs", 1),
-    ("crates/app/src/main.rs", 12),
+    ("crates/app/src/headless_probes.rs", 2),
     ("crates/app/src/rich_edit.rs", 1),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 2),
     ("crates/app/src/wps_tools.rs", 1),
@@ -1479,6 +1727,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/data.rs", 8),
     ("crates/app/src/app_dialogs/formulas.rs", 3),
     ("crates/app/src/cell_edit.rs", 2),
+    ("crates/app/src/cell_edit_ops.rs", 5),
     ("crates/app/src/chart_ui.rs", 1),
     ("crates/app/src/clipboard/office.rs", 1),
     ("crates/app/src/clipboard/paste.rs", 3),
@@ -1489,17 +1738,26 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/collaboration/rejoin.rs", 2),
     ("crates/app/src/column_clip.rs", 1),
     ("crates/app/src/csv_import.rs", 1),
+    ("crates/app/src/ctx_menu_ops.rs", 1),
     ("crates/app/src/data_reorder.rs", 4),
     ("crates/app/src/document_tasks.rs", 1),
+    ("crates/app/src/fill_ops.rs", 7),
     ("crates/app/src/find_navigation.rs", 1),
+    ("crates/app/src/find_replace.rs", 1),
+    ("crates/app/src/frame_pipeline.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
-    ("crates/app/src/main.rs", 69),
+    ("crates/app/src/headless_probes.rs", 3),
+    ("crates/app/src/main.rs", 9),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/print_studio.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
     ("crates/app/src/ribbon/actions.rs", 14),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 4),
+    ("crates/app/src/small_dialogs/review_security.rs", 12),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 8),
+    ("crates/app/src/structural_ops.rs", 18),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 6),
     ("crates/app/src/wps_tools.rs", 6),
@@ -1516,6 +1774,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/autofit.rs", 2),
     ("crates/app/src/canvas_objects.rs", 17),
     ("crates/app/src/cell_edit.rs", 12), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
+    ("crates/app/src/cell_edit_ops.rs", 15),
     ("crates/app/src/cell_images.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/cell_shift.rs", 2),
     ("crates/app/src/chart_ui.rs", 5),
@@ -1532,18 +1791,29 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/comments_panel.rs", 12),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 3), // 仅计在线 self.wb；draft 协作草稿已豁免
+    ("crates/app/src/doc_io/open.rs", 1),
+    ("crates/app/src/fill_ops.rs", 26),
     ("crates/app/src/find_navigation.rs", 2),
+    ("crates/app/src/find_replace.rs", 3),
+    ("crates/app/src/frame_pipeline.rs", 3),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
+    ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 145), // 含 1 处后台单变量求解闭包参数 |wb|（其余 144 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 14), // 仅在线 self.wb；preview/snapshot 已豁免
+    ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
     ("crates/app/src/print_studio.rs", 1),
+    ("crates/app/src/recalc_sched.rs", 1),
     ("crates/app/src/ribbon/actions.rs", 11),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 10),
+    ("crates/app/src/small_dialogs/review_security.rs", 15),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 8), // 含 1 处后台单变量求解闭包参数 |wb|
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
     ("crates/app/src/spark_edit.rs", 4),
+    ("crates/app/src/structural_ops.rs", 26),
     ("crates/app/src/validation.rs", 2),
     ("crates/app/src/workbook_views.rs", 1),
     ("crates/app/src/wps_menus.rs", 30),
@@ -1766,13 +2036,23 @@ fn ui_modules_must_not_call_bare_value_display() {
         "crates/app/src/pivot_desktop.rs",
         "crates/app/src/chart_ui.rs",
         "crates/app/src/comments_panel.rs",
+        "crates/app/src/command_palette.rs",
+        "crates/app/src/note_editor_dialog.rs",
+        "crates/app/src/members_ui.rs",
+        "crates/app/src/data_dialogs_ui.rs",
         "crates/app/src/version_history.rs",
         "crates/app/src/templates.rs",
         "crates/app/src/wps_dialogs.rs",
         "crates/app/src/document_sign_ui.rs",
         "crates/app/src/audit_ui.rs",
+        "crates/app/src/find_replace.rs",
         "crates/app/src/page_setup.rs",
         "crates/app/src/print_studio.rs",
+        "crates/app/src/home_page.rs",
+        "crates/app/src/backstage_ui.rs",
+        "crates/app/src/small_dialogs/",
+        "crates/app/src/doc_io/dialogs.rs",
+        "crates/app/src/ctx_menu_ops.rs",
     ];
 
     let app_src = root.join("crates/app/src");
@@ -2099,6 +2379,398 @@ fn app_wb_sheet_mut_prod_ratchet() {
     }
 
     enforce_ratchet("app_wb_sheet_mut_prod", APP_WB_SHEET_MUT_BASELINE, &observed);
+}
+
+// ============================================================================
+// 8b. M2 DocSession & SheetApp Lifecycle Convergence Guardrails
+// ============================================================================
+
+/// M2-1 冻结的 `SheetApp` 顶层字段上限（9 个 `DocCore` 投影 + `doc` + 8 个高频子域 + 10 个 `app_state` 域）。
+const SHEET_APP_TOP_LEVEL_FIELD_CAP: usize = 28;
+
+/// 冻结的 9 个高频单文档核心投影字段，必须与 `doc_session::DocCore` 1:1 对齐。
+const FROZEN_DOC_CORE_FIELDS: &[&str] = &[
+    "wb",
+    "undo",
+    "sheet_idx",
+    "sel",
+    "sel_end",
+    "doc_gen",
+    "doc_uid",
+    "tasks",
+    "net",
+];
+
+/// 允许驻留在 `SheetApp` 顶层的全部 28 个字段白名单（杜绝新增散装业务字段回流）。
+const ALLOWED_SHEET_APP_TOP_LEVEL_FIELDS: &[&str] = &[
+    // 9 frozen DocCore projection fields
+    "wb",
+    "undo",
+    "sheet_idx",
+    "sel",
+    "sel_end",
+    "doc_gen",
+    "doc_uid",
+    "tasks",
+    "net",
+    // 1 unified per-document state container
+    "doc",
+    // 8 hot UI/panel sub-domains
+    "status",
+    "editing",
+    "find",
+    "ai",
+    "pivot_ui",
+    "chart_studio",
+    "comments_panel",
+    "print_studio",
+    // 10 lifecycle-grouped app_state domains
+    "workspace",
+    "app",
+    "editor",
+    "clipboard",
+    "find_jobs",
+    "interaction",
+    "chrome",
+    "dialogs",
+    "caches",
+    "probes",
+];
+
+/// M2 窄接口状态域与业务模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
+const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
+    "crates/app/src/doc_session.rs",
+    "crates/app/src/app_state.rs",
+    "crates/app/src/find_replace.rs",
+    "crates/app/src/fill_ops.rs",
+    "crates/app/src/cell_edit_ops.rs",
+    "crates/app/src/home_page.rs",
+    "crates/app/src/backstage_ui.rs",
+    "crates/app/src/headless_probes.rs",
+    "crates/app/src/command_palette.rs",
+    "crates/app/src/note_editor_dialog.rs",
+    "crates/app/src/members_ui.rs",
+    "crates/app/src/data_dialogs_ui.rs",
+    "crates/app/src/key_dispatch.rs",
+    "crates/app/src/small_dialogs/mod.rs",
+    "crates/app/src/small_dialogs/workspace_info.rs",
+    "crates/app/src/small_dialogs/review_security.rs",
+    "crates/app/src/small_dialogs/what_if_formula.rs",
+    "crates/app/src/small_dialogs/cell_sheet.rs",
+    "crates/app/src/doc_io/mod.rs",
+    "crates/app/src/doc_io/open.rs",
+    "crates/app/src/doc_io/save.rs",
+    "crates/app/src/doc_io/export_import.rs",
+    "crates/app/src/doc_io/dialogs.rs",
+    "crates/app/src/doc_io/xlinks.rs",
+    "crates/app/src/doc_io/tabs.rs",
+    "crates/app/src/frame_pipeline.rs",
+    "crates/app/src/ctx_menu_ops.rs",
+    "crates/app/src/recalc_sched.rs",
+    "crates/app/src/structural_ops.rs",
+];
+
+/// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
+const IMPL_SHEET_APP_FILES_BASELINE: &[(&str, usize)] = &[
+    ("crates/app/src/ai_agent.rs", 1),
+    ("crates/app/src/ai_agent/confirmation.rs", 1),
+    ("crates/app/src/ai_agent/sheet_results.rs", 1),
+    ("crates/app/src/ai_agent/workbook_commands.rs", 1),
+    ("crates/app/src/ai_turn.rs", 1),
+    ("crates/app/src/app_dialogs/data.rs", 1),
+    ("crates/app/src/app_dialogs/formulas.rs", 1),
+    ("crates/app/src/app_dialogs/objects.rs", 1),
+    ("crates/app/src/audit_ui.rs", 1),
+    ("crates/app/src/autofit.rs", 1),
+    ("crates/app/src/border_brush.rs", 1),
+    ("crates/app/src/canvas_objects.rs", 1),
+    ("crates/app/src/cell_edit.rs", 1),
+    ("crates/app/src/cell_images.rs", 1),
+    ("crates/app/src/cell_shift.rs", 1),
+    ("crates/app/src/chart_ui.rs", 1),
+    ("crates/app/src/clipboard.rs", 1),
+    ("crates/app/src/clipboard/copy.rs", 1),
+    ("crates/app/src/clipboard/notes.rs", 1),
+    ("crates/app/src/clipboard/office.rs", 1),
+    ("crates/app/src/clipboard/paste.rs", 1),
+    ("crates/app/src/clipboard/room_paste.rs", 1),
+    ("crates/app/src/clipboard/rules.rs", 1),
+    ("crates/app/src/clipboard/sparse.rs", 1),
+    ("crates/app/src/clipboard/special.rs", 1),
+    ("crates/app/src/clipboard/validation_options.rs", 1),
+    ("crates/app/src/collaboration/events.rs", 1),
+    ("crates/app/src/collaboration/pivot_sync.rs", 1),
+    ("crates/app/src/collaboration/rejoin.rs", 1),
+    ("crates/app/src/collaboration/session.rs", 1),
+    ("crates/app/src/collaboration/table_filters.rs", 1),
+    ("crates/app/src/column_clip.rs", 1),
+    ("crates/app/src/command.rs", 1),
+    ("crates/app/src/comments_panel.rs", 1),
+    ("crates/app/src/context_menu.rs", 1),
+    ("crates/app/src/csv_import.rs", 1),
+    ("crates/app/src/data_reorder.rs", 1),
+    ("crates/app/src/diagnostic_cache.rs", 1),
+    ("crates/app/src/document_sign_ui.rs", 1),
+    ("crates/app/src/excel_multiselect_export.rs", 1),
+    ("crates/app/src/find_navigation.rs", 1),
+    ("crates/app/src/format_borders.rs", 1),
+    ("crates/app/src/grid/accessibility.rs", 1),
+    ("crates/app/src/grid/canvas.rs", 1),
+    ("crates/app/src/grid/cells.rs", 1),
+    ("crates/app/src/grid/comments.rs", 1),
+    ("crates/app/src/grid/editor.rs", 1),
+    ("crates/app/src/grid/frozen.rs", 1),
+    ("crates/app/src/grid/gestures.rs", 1),
+    ("crates/app/src/grid/headers.rs", 1),
+    ("crates/app/src/grid/mod.rs", 1),
+    ("crates/app/src/grid/overlays.rs", 1),
+    ("crates/app/src/grid/page_view.rs", 1),
+    ("crates/app/src/grid/retained.rs", 1),
+    ("crates/app/src/image_cache.rs", 1),
+    ("crates/app/src/layout_drag.rs", 1),
+    ("crates/app/src/main.rs", 1),
+    ("crates/app/src/native_edit_ui.rs", 1),
+    ("crates/app/src/page_setup.rs", 1),
+    ("crates/app/src/pivot_desktop.rs", 1),
+    ("crates/app/src/pivot_ui.rs", 1),
+    ("crates/app/src/pivot_ui/calc_dialogs.rs", 1),
+    ("crates/app/src/pivot_ui/filter_pages.rs", 1),
+    ("crates/app/src/pivot_ui/grid_filter.rs", 1),
+    ("crates/app/src/pivot_ui/options_dialog.rs", 1),
+    ("crates/app/src/pivot_ui/report_actions.rs", 1),
+    ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
+    ("crates/app/src/pivot_ui/wps_interact.rs", 1),
+    ("crates/app/src/print_studio.rs", 1),
+    ("crates/app/src/recovery/panel.rs", 1),
+    ("crates/app/src/ribbon/actions.rs", 1),
+    ("crates/app/src/rich_edit.rs", 1),
+    ("crates/app/src/selection_stats.rs", 1),
+    ("crates/app/src/solver.rs", 1),
+    ("crates/app/src/spark_edit.rs", 1),
+    ("crates/app/src/table_growth.rs", 1),
+    ("crates/app/src/tx_exec.rs", 1),
+    ("crates/app/src/validation.rs", 1),
+    ("crates/app/src/version_history.rs", 1),
+    ("crates/app/src/workbook_views.rs", 1),
+    ("crates/app/src/wps_chrome.rs", 1),
+    ("crates/app/src/wps_data_tools.rs", 1),
+    ("crates/app/src/wps_dialogs.rs", 1),
+    ("crates/app/src/wps_menus.rs", 1),
+    ("crates/app/src/wps_tools.rs", 1),
+];
+
+/// 既有存量仅按参数/路径引用 `SheetApp`（无 `impl SheetApp`）的生产文件清单（10 个文件，只减不增；
+/// 任何新建文件一律默认上限 0，彻底杜绝通过自由函数 `fn(&mut SheetApp)` 绕过 `impl SheetApp` 门禁）。
+const LEGACY_SHEET_APP_REF_ONLY_FILES: &[&str] = &[
+    "crates/app/src/ai_agent/comment_plan.rs",
+    "crates/app/src/ai_agent/workbook_commands/analysis_objects.rs",
+    "crates/app/src/ai_agent/workbook_commands/object_preparation.rs",
+    "crates/app/src/ai_agent/workbook_commands/rules.rs",
+    "crates/app/src/ai_sandbox/host_ops.rs",
+    "crates/app/src/clipboard/run_history.rs",
+    "crates/app/src/office_clipboard/delayed.rs",
+    "crates/app/src/palette.rs",
+    "crates/app/src/ribbon/ui.rs",
+    "crates/app/src/sheet_edit_target.rs",
+];
+
+#[test]
+fn legacy_parked_doc_must_not_reappear() {
+    let root = repo_root();
+    let doc_session_path = root.join("crates/app/src/doc_session.rs");
+    assert!(
+        doc_session_path.exists(),
+        "M2 统一文档会话模块 `crates/app/src/doc_session.rs` 缺失"
+    );
+    let doc_session_src = fs::read_to_string(&doc_session_path).expect("read doc_session.rs");
+    let doc_session_parsed = parse_production_source(&doc_session_src);
+    for required in ["DocSession", "DocCore", "DocState"] {
+        assert!(
+            extract_struct_field_names(&doc_session_parsed, required).is_some(),
+            "crates/app/src/doc_session.rs 必须定义 `struct {required}`"
+        );
+    }
+
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/core/src"), &mut files);
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        if !content.contains("ParkedDoc") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        for hit in find_parked_doc_ident_hits(&parsed) {
+            violations.push(format!(
+                "{rel}:{} [{}]: {}",
+                hit.line,
+                hit.detail,
+                parsed.snippet(hit.line)
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "检测到已退场的 `ParkedDoc` 符号回流（停放文档必须统一使用 `doc_session::DocSession`）：\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn sheet_app_top_level_field_ratchet() {
+    let root = repo_root();
+
+    // 1. Validate frozen 9-field `DocCore` in doc_session.rs
+    let doc_session_src =
+        fs::read_to_string(root.join("crates/app/src/doc_session.rs")).expect("read doc_session.rs");
+    let doc_session_parsed = parse_production_source(&doc_session_src);
+    let doc_core_fields = extract_struct_field_names(&doc_session_parsed, "DocCore")
+        .expect("crates/app/src/doc_session.rs must define `struct DocCore`");
+    assert_eq!(
+        doc_core_fields, FROZEN_DOC_CORE_FIELDS,
+        "`DocCore` 9 个高频核心字段已冻结，不得静默增删或改名（避免与 `SheetApp` 顶层投影及 M1 棘轮脱节）"
+    );
+
+    // 2. Validate `SheetApp` top-level fields in main.rs
+    let main_src =
+        fs::read_to_string(root.join("crates/app/src/main.rs")).expect("read main.rs");
+    let main_parsed = parse_production_source(&main_src);
+    let sheet_app_fields = extract_struct_field_names(&main_parsed, "SheetApp")
+        .expect("crates/app/src/main.rs must define `struct SheetApp`");
+
+    let field_set: HashSet<&str> = sheet_app_fields.iter().copied().collect();
+    let allowed_set: HashSet<&str> = ALLOWED_SHEET_APP_TOP_LEVEL_FIELDS.iter().copied().collect();
+
+    let missing_core: Vec<&str> = FROZEN_DOC_CORE_FIELDS
+        .iter()
+        .copied()
+        .filter(|f| !field_set.contains(f))
+        .collect();
+    assert!(
+        missing_core.is_empty(),
+        "`SheetApp` 顶层缺少冻结的 `DocCore` 投影字段：{missing_core:?}"
+    );
+
+    let unexpected: Vec<&str> = sheet_app_fields
+        .iter()
+        .copied()
+        .filter(|f| !allowed_set.contains(f))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "`SheetApp` 顶层出现未列入白名单的散装字段（请归属到 `doc_session::DocState` 或 `app_state::*` 子域）：{unexpected:?}"
+    );
+
+    let actual = sheet_app_fields.len();
+    assert!(
+        actual <= SHEET_APP_TOP_LEVEL_FIELD_CAP,
+        "`SheetApp` 顶层字段数超限：actual={actual} > cap={SHEET_APP_TOP_LEVEL_FIELD_CAP}（fields={sheet_app_fields:?}）"
+    );
+    if actual < SHEET_APP_TOP_LEVEL_FIELD_CAP {
+        if strict_ratchet_enabled() {
+            panic!(
+                "严格棘轮模式（CELLAN_ARCH_STRICT_RATCHET=1）检测到 `SheetApp` 顶层字段已进一步收敛（actual={actual} < cap={SHEET_APP_TOP_LEVEL_FIELD_CAP}），请同步收紧 `SHEET_APP_TOP_LEVEL_FIELD_CAP` 与白名单"
+            );
+        }
+        eprintln!(
+            "[arch-ratchet] `sheet_app_top_level_fields` 已低于上限（{actual} / {SHEET_APP_TOP_LEVEL_FIELD_CAP}），可及时收紧 `SHEET_APP_TOP_LEVEL_FIELD_CAP`"
+        );
+    }
+}
+
+#[test]
+fn no_new_impl_sheet_app_files_ratchet() {
+    let root = repo_root();
+
+    // 1. Strict 0 tolerance for `SheetApp` identifier in M2 narrow-interface state modules
+    let mut m2_module_violations = Vec::new();
+    for &rel in M2_ZERO_SHEET_APP_MODULES {
+        let path = root.join(rel);
+        assert!(path.exists(), "M2 状态域模块 `{rel}` 缺失");
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read `{rel}`: {e}"));
+        let parsed = parse_production_source(&content);
+        for hit in find_sheet_app_ident_hits(&parsed) {
+            m2_module_violations.push(format!(
+                "{rel}:{} [forbidden `SheetApp` in M2 state module]: {}",
+                hit.line,
+                parsed.snippet(hit.line)
+            ));
+        }
+    }
+    assert!(
+        m2_module_violations.is_empty(),
+        "M2 窄接口模块（M2_ZERO_SHEET_APP_MODULES）生产代码严禁出现 `SheetApp` 标识符（保持窄接口 0 反向耦合）：\n{}",
+        m2_module_violations.join("\n")
+    );
+
+    // 2. Scan all production files under crates/app/src
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut impl_observed = Vec::new();
+    let mut ident_observed = Vec::new();
+
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read app rs file");
+        if !content.contains("SheetApp") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+
+        let impl_hits = find_impl_sheet_app_hits(&parsed);
+        if let Some(first) = impl_hits.first() {
+            impl_observed.push(FileHits {
+                rel: rel.clone(),
+                entries: vec![(
+                    first.line,
+                    format!("impl ... SheetApp ({} block(s))", impl_hits.len()),
+                    parsed.snippet(first.line).to_owned(),
+                )],
+            });
+        }
+
+        let ident_hits = find_sheet_app_ident_hits(&parsed);
+        if let Some(first) = ident_hits.first() {
+            ident_observed.push(FileHits {
+                rel,
+                entries: vec![(
+                    first.line,
+                    format!("SheetApp ident ({} ref(s))", ident_hits.len()),
+                    parsed.snippet(first.line).to_owned(),
+                )],
+            });
+        }
+    }
+
+    enforce_ratchet(
+        "impl_sheet_app_prod_files",
+        IMPL_SHEET_APP_FILES_BASELINE,
+        &impl_observed,
+    );
+
+    let mut ident_baseline: Vec<(&str, usize)> =
+        Vec::with_capacity(IMPL_SHEET_APP_FILES_BASELINE.len() + LEGACY_SHEET_APP_REF_ONLY_FILES.len());
+    ident_baseline.extend_from_slice(IMPL_SHEET_APP_FILES_BASELINE);
+    for &rel in LEGACY_SHEET_APP_REF_ONLY_FILES {
+        ident_baseline.push((rel, 1));
+    }
+    enforce_ratchet(
+        "sheet_app_ident_prod_files",
+        &ident_baseline,
+        &ident_observed,
+    );
 }
 
 // ============================================================================
@@ -2430,4 +3102,87 @@ fn staging_and_exemptions(
         "temp identifiers & comment arch-allow must exempt, while string-spoofed arch-allow must NOT exempt: {hits:?}"
     );
     assert!(temp_parsed.snippet(hits[0].line).contains("app.wb.sheet_mut(0)"));
+}
+
+#[test]
+fn guard_engine_m2_doc_session_and_sheet_app_matchers() {
+    let struct_src = r#"
+// struct Fake { a: u8 }
+pub(crate) struct DemoApp<T: Copy>
+where
+    T: Default,
+{
+    pub(crate) wb: HashMap<u64, Vec<(String, Option<usize>)>>,
+    #[allow(dead_code)]
+    doc: DocState,
+    #[cfg(test)]
+    test_only_field: bool,
+    pub status: String,
+    cb: fn(u32, u32) -> Result<bool, String>,
+}
+"#;
+    let parsed_struct = parse_production_source(struct_src);
+    let fields = extract_struct_field_names(&parsed_struct, "DemoApp")
+        .expect("must parse generic struct with where clause and cfg(test) field");
+    assert_eq!(fields, vec!["wb", "doc", "status", "cb"]);
+
+    let impl_src = r#"
+// impl SheetApp {}  ParkedDoc
+const NOTE: &str = "impl SheetApp {} ParkedDoc";
+
+impl
+    SheetApp
+{
+    fn a(&self) {}
+}
+
+impl eframe::App for crate::SheetApp {
+    fn update(&mut self) {}
+}
+
+impl SomeTrait<SheetApp> for OtherType {
+    fn convert(&self) {}
+}
+
+impl<T: From<SheetApp>> OtherGeneric<T> {
+    fn wrap(&self) {}
+}
+
+impl<F: for<'a> Fn(&'a SheetApp)> HrtbOther<F> {
+    fn call(&self) {}
+}
+
+fn free_helper(_app: &mut SheetApp) {
+    let _legacy: ParkedDoc = todo!();
+}
+
+#[cfg(test)]
+mod tests {
+    impl SheetApp {
+        fn test_only(&self) {}
+    }
+    struct ParkedDoc;
+}
+"#;
+    let parsed_impl = parse_production_source(impl_src);
+    let impl_hits = find_impl_sheet_app_hits(&parsed_impl);
+    assert_eq!(
+        impl_hits.len(),
+        2,
+        "expected only inherent multiline `impl SheetApp` and `impl eframe::App for crate::SheetApp`, got {impl_hits:?}"
+    );
+
+    let ident_hits = find_sheet_app_ident_hits(&parsed_impl);
+    assert_eq!(
+        ident_hits.len(),
+        6,
+        "expected 6 production `SheetApp` identifiers (excluding comment, string, and #[cfg(test)]), got {ident_hits:?}"
+    );
+
+    let parked_hits = find_parked_doc_ident_hits(&parsed_impl);
+    assert_eq!(
+        parked_hits.len(),
+        1,
+        "expected 1 production `ParkedDoc` identifier (excluding comment, string, and #[cfg(test)]), got {parked_hits:?}"
+    );
 }

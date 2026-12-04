@@ -624,7 +624,7 @@ impl SheetApp {
         Ok(())
     }
     pub(super) fn solver_window(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.solver.take() else {
+        let Some(mut d) = self.dialogs.what_if.solver.take() else {
             return;
         };
         let rev = (
@@ -731,7 +731,7 @@ impl SheetApp {
                 }
             });
         if open {
-            self.solver = Some(d)
+            self.dialogs.what_if.solver = Some(d)
         }
     }
 }

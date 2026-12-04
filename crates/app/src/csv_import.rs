@@ -801,7 +801,7 @@ impl SheetApp {
             self.status = "目标工作表或协作状态已改变，请重新导入".into();
             return;
         }
-        self.csv_dlg = None;
+        self.dialogs.data.csv_dlg = None;
         let before = before.unwrap_or_else(|| self.wb.sheet(target.sheet).reorder_snapshot());
         let refreshing = matches!(&input, Input::Refresh);
         let link = if let Input::Link(src) = &input { Some(src) } else { None };
@@ -829,7 +829,7 @@ impl SheetApp {
         let worker_sources = sources.clone();
         let worker_target = target.clone();
         self.status = "正在准备外部数据…".into();
-        self.csv_job = Some(PendingImport {
+        self.app.csv_job = Some(PendingImport {
             target,
             gate,
             path,
@@ -920,7 +920,7 @@ impl SheetApp {
     pub(super) fn refresh_import(&mut self) {
         if !self.wb.sources.is_empty() {
             self.start_import(Input::Refresh, Target::current(self, self.sel));
-        } else if let Some((path, r, c)) = self.last_import.clone() {
+        } else if let Some((path, r, c)) = self.doc.analysis.last_import.clone() {
             self.start_import(
                 Input::Import {
                     path,
@@ -937,12 +937,12 @@ impl SheetApp {
     }
 
     fn cancel_csv_job(&mut self) {
-        self.csv_job = None;
+        self.app.csv_job = None;
         self.status = "已取消外部数据操作".into();
     }
 
     pub(super) fn poll_csv_job(&mut self) {
-        let Some(job) = &self.csv_job else { return };
+        let Some(job) = &self.app.csv_job else { return };
         let moved_source_base = job.refreshing
             && self.wb.path.as_deref().and_then(Path::parent)
                 != job.path.as_deref().and_then(Path::parent)
@@ -955,7 +955,7 @@ impl SheetApp {
             || moved_source_base
             || (job.refreshing && self.wb.sources != job.sources)
         {
-            self.csv_job = None;
+            self.app.csv_job = None;
             self.status = "工作簿、目标表或协作状态已改变，已取消外部数据操作".into();
             return;
         }
@@ -964,7 +964,7 @@ impl SheetApp {
         };
         let idx = job.target.sheet;
         let linking = job.linking;
-        self.csv_job = None;
+        self.app.csv_job = None;
         let mut update = match outcome {
             Ok(update) => update,
             Err(e) => {
@@ -1061,7 +1061,7 @@ impl SheetApp {
         }
         self.broadcast_cells(&update.broadcast);
         if update.changed != 0 {
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
         }
         self.status = update.status;
@@ -1070,7 +1070,7 @@ impl SheetApp {
     }
 
     pub(super) fn csv_job_ui(&mut self, ctx: &egui::Context) {
-        if let Some(hash) = self.tasks.poll_base_hash(&self.wb, &mut self.wb_base_hash) {
+        if let Some(hash) = self.tasks.poll_base_hash(&self.wb, &mut self.doc.collab.wb_base_hash) {
             if let Some(n) = &self.net {
                 if n.hosting && !self.wb.dirty {
                     n.set_base_hash(hash);
@@ -1079,7 +1079,7 @@ impl SheetApp {
         }
         self.tasks.poll_pdf_export(&mut self.status, ctx);
         self.poll_excel_multiselect_copy(ctx);
-        if self.csv_job.is_none() {
+        if self.app.csv_job.is_none() {
             return;
         }
         let mut open = true;
@@ -1097,7 +1097,7 @@ impl SheetApp {
             return;
         }
         self.poll_csv_job();
-        if self.csv_job.is_some() {
+        if self.app.csv_job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
         }
     }
@@ -1105,13 +1105,13 @@ impl SheetApp {
     // Used by the explicit synchronous command-line probe and integration tests.
     pub(super) fn finish_csv_probe(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while self.csv_job.is_some() && std::time::Instant::now() < deadline {
+        while self.app.csv_job.is_some() && std::time::Instant::now() < deadline {
             self.poll_csv_job();
-            if self.csv_job.is_some() {
+            if self.app.csv_job.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        if self.csv_job.is_some() {
+        if self.app.csv_job.is_some() {
             self.cancel_csv_job();
             self.status = "外部数据自检超时".into();
         }
@@ -1175,7 +1175,7 @@ mod tests {
             shown |= out.shapes.iter().any(|s| has_prompt(&s.shape));
         }
         assert!(shown, "the ribbon command must show the dialog on a normal application frame");
-        let (target, _) = app.link_dlg.take().unwrap();
+        let (target, _) = app.dialogs.formula.link_dlg.take().unwrap();
         app.start_sheet_link("'sales Q1'!$A$1", target.clone());
         app.finish_csv_probe();
         assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(11.));
@@ -1211,7 +1211,7 @@ mod tests {
         std::fs::write(&path, "1,2\n3,4\n").unwrap();
         app.open_csv_dialog(&path);
         let flag = app
-            .csv_dlg
+            .dialogs.data.csv_dlg
             .as_ref()
             .unwrap()
             .pending
@@ -1219,13 +1219,13 @@ mod tests {
             .unwrap()
             .cancelled
             .clone();
-        app.csv_dlg.as_mut().unwrap().reload();
+        app.dialogs.data.csv_dlg.as_mut().unwrap().reload();
         assert!(flag.load(Ordering::Relaxed));
-        let dlg = app.csv_dlg.as_mut().unwrap();
+        let dlg = app.dialogs.data.csv_dlg.as_mut().unwrap();
         dlg.wait_preview();
-        let dlg = app.csv_dlg.take().unwrap();
+        let dlg = app.dialogs.data.csv_dlg.take().unwrap();
         app.confirm_csv(dlg);
-        let flag = app.csv_job.as_ref().unwrap().worker.cancelled.clone();
+        let flag = app.app.csv_job.as_ref().unwrap().worker.cancelled.clone();
         app.cancel_csv_job();
         assert!(flag.load(Ordering::Relaxed));
         assert_eq!(app.undo.depth(), (0, 0));
@@ -1249,9 +1249,9 @@ mod tests {
         std::fs::write(&path, "7").unwrap();
         app.sel = (2, 3);
         app.open_csv_dialog(&path);
-        app.csv_dlg.as_mut().unwrap().wait_preview();
+        app.dialogs.data.csv_dlg.as_mut().unwrap().wait_preview();
         app.sel = (8, 8);
-        let dlg = app.csv_dlg.take().unwrap();
+        let dlg = app.dialogs.data.csv_dlg.take().unwrap();
         app.confirm_csv(dlg);
         app.finish_csv_probe();
         assert_eq!(app.wb.sheet(0).value(2, 3), Value::Number(7.));
@@ -1288,7 +1288,7 @@ mod tests {
         app.open_csv_dialog(&path);
         app.wb.sheet_mut(0).set(7, 8, number(-0.));
         app.wb.sheet_mut(0).set(1, 1, number(70.)); // the short row leaves B2 alone
-        let mut dlg = app.csv_dlg.take().unwrap();
+        let mut dlg = app.dialogs.data.csv_dlg.take().unwrap();
         assert!(dlg.valid(&app));
         dlg.wait_preview();
         app.confirm_csv(dlg);
@@ -1299,7 +1299,7 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(70.));
         app.open_csv_dialog(&path);
         app.wb.sheet_mut(0).set(1, 0, number(80.));
-        let mut dlg = app.csv_dlg.take().unwrap();
+        let mut dlg = app.dialogs.data.csv_dlg.take().unwrap();
         dlg.wait_preview();
         app.confirm_csv(dlg);
         app.finish_csv_probe();
@@ -1349,25 +1349,25 @@ mod tests {
         std::fs::write(&path, "7,8").unwrap();
         app.import_csv_from(&path);
         app.net = Some(crate::net::host_for_test(91, "test", "csv-room", "test").0);
-        app.peer = Some(sheetcore::sync::Peer::new(91));
+        app.doc.collab.peer = Some(sheetcore::sync::Peer::new(91));
         app.undo.set_site(91);
         app.finish_csv_probe();
         assert!(app.wb.sources.is_empty());
         app.import_csv_from(&path);
-        app.locks.request(0, 0, 1, 92, "other", 0);
+        app.doc.collab.locks.request(0, 0, 1, 92, "other", 0);
         app.finish_csv_probe();
         assert!(app.status.contains("other"), "{}", app.status);
         assert!(app.wb.sources.is_empty() && !app.wb.dirty);
-        app.locks.release(0, 0, 1, 92);
+        app.doc.collab.locks.release(0, 0, 1, 92);
         app.import_csv_from(&path);
         app.finish_csv_probe();
         assert_eq!(
-            app.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
+            app.doc.collab.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
             sheetcore::sync::ValueWire::Number(8.)
         );
         app.do_undo(false);
         assert_eq!(
-            app.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
+            app.doc.collab.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
             sheetcore::sync::ValueWire::Empty
         );
     }

@@ -369,13 +369,13 @@ mod tests {
         std::fs::write(store(), format!("{}\n", path.display())).unwrap();
         let (requests, pending) = std::sync::mpsc::sync_channel(1);
         let (answer, results) = std::sync::mpsc::channel();
-        app.recent_metadata.channels = Some((requests,results));
+        app.app.recent_metadata.channels = Some((requests,results));
         let rows = app.ensure_recent_cache();
         assert_eq!(rows[0].path, path);
         assert_eq!(rows[0].size_txt, "—");
         assert_eq!(pending.try_recv().unwrap(), path);
         answer.send((path, "共享盘".into(), String::new())).unwrap();
-        app.recent_metadata.poll(app.recent_cache.as_mut());
+        app.app.recent_metadata.poll(app.app.recent_cache.as_mut());
         assert_eq!(app.ensure_recent_cache()[0].size_txt, "共享盘");
     }
 

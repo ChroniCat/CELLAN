@@ -28,7 +28,7 @@ pub struct Popup {
 
 /// 第 2 排「文件 ▾」绿色下拉胶囊按钮（独立渲染以接入自动保存与快速访问栏）。
 pub fn tab_file(app: &mut SheetApp, ui: &mut egui::Ui) {
-    let Some(t) = app.ribbon.tabs.first() else { return };
+    let Some(t) = app.chrome.ribbon.tabs.first() else { return };
     let owned_label;
     let label: &str = if t.label == "文件" {
         "文件   "
@@ -36,14 +36,14 @@ pub fn tab_file(app: &mut SheetApp, ui: &mut egui::Ui) {
         owned_label = format!("{}   ", t.label);
         &owned_label
     };
-    let keytip_ch = if app.keytips && app.keytip_tab.is_none() {
+    let keytip_ch = if app.chrome.keytips && app.chrome.keytip_tab.is_none() {
         t.keytip.chars().next()
     } else {
         None
     };
     let layout = ui_kit::layout_tab(ui, label, true);
     let resp = ui_kit::tab_ex(ui, layout, false, true);
-    ui_kit::a11y_name(&resp, t.label.trim(), true, Some(app.file_menu_open));
+    ui_kit::a11y_name(&resp, t.label.trim(), true, Some(app.chrome.file_menu_open));
     ui_kit::focus_ring(ui, &resp, resp.rect, 4.0);
     ui_kit::caret(
         ui,
@@ -58,10 +58,10 @@ pub fn tab_file(app: &mut SheetApp, ui: &mut egui::Ui) {
         ui.painter().text(b.center(), Align2::CENTER_CENTER, ch.encode_utf8(&mut buf), FontId::proportional(11.0), Color32::WHITE);
     }
     if resp.clicked() {
-        app.file_menu_anchor = Some(resp.rect.left_bottom());
-        app.file_menu_open = !app.file_menu_open;
-        app.ribbon_popup = None;
-        app.ribbon_sub = None;
+        app.chrome.file_menu_anchor = Some(resp.rect.left_bottom());
+        app.chrome.file_menu_open = !app.chrome.file_menu_open;
+        app.chrome.ribbon_popup = None;
+        app.chrome.ribbon_sub = None;
     }
 }
 
@@ -75,7 +75,7 @@ struct RibbonGuard<'a> {
 impl<'a> RibbonGuard<'a> {
     #[inline]
     fn new(app: &'a mut SheetApp) -> Self {
-        let ribbon = std::mem::take(&mut app.ribbon);
+        let ribbon = std::mem::take(&mut app.chrome.ribbon);
         Self { app, ribbon }
     }
 }
@@ -83,7 +83,7 @@ impl<'a> RibbonGuard<'a> {
 impl Drop for RibbonGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.app.ribbon = std::mem::take(&mut self.ribbon);
+        self.app.chrome.ribbon = std::mem::take(&mut self.ribbon);
     }
 }
 
@@ -110,17 +110,17 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     }
 
     let layouts: Vec<_> = tabs.iter()
-        .map(|(index, tab)| ui_kit::layout_tab(ui, &tab.label, *index == app.ribbon_tab))
+        .map(|(index, tab)| ui_kit::layout_tab(ui, &tab.label, *index == app.chrome.ribbon_tab))
         .collect();
     let available = ui.available_width();
     let overflow = layouts.iter().map(|(_, width)| width).sum::<f32>() > available;
-    let active_width = tabs.iter().position(|(i, _)| *i == app.ribbon_tab).map_or(0.0, |i| layouts[i].1);
+    let active_width = tabs.iter().position(|(i, _)| *i == app.chrome.ribbon_tab).map_or(0.0, |i| layouts[i].1);
     let mut remaining = available - 28.0 - active_width;
     let mut hidden = Vec::new();
     let mut pivot_ctx_rect: Option<Rect> = None;
     for ((i, tab), layout) in tabs.into_iter().zip(layouts) {
         let (_, width) = &layout;
-        let active = i == app.ribbon_tab;
+        let active = i == app.chrome.ribbon_tab;
         if overflow && ((active && available < width + 28.0) || (!active && *width > remaining)) {
             hidden.push((i, tab));
             continue;
@@ -137,7 +137,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
         ui_kit::a11y_role(&resp, &tab.label, egui::accesskit::Role::Tab, Some(active));
         ui_kit::tab_focus_ring(ui, &resp, resp.rect.shrink2(Vec2::new(2.0, 3.0)), 5.0, active);
-        if app.keytips && app.keytip_tab.is_none() {
+        if app.chrome.keytips && app.chrome.keytip_tab.is_none() {
             if let Some(ch) = tab.keytip.chars().next() {
                 let b = Rect::from_center_size(egui::pos2(resp.rect.center().x, resp.rect.top() + 7.0), Vec2::new(15.0, 14.0));
                 ui.painter().rect_filled(b, 2.0, Color32::from_gray(68));
@@ -148,9 +148,9 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         if resp.clicked() {
             let prior = resp.id.with("collapsed_before_click");
             let collapse = if resp.double_clicked() {
-                !ui.data(|d| d.get_temp::<bool>(prior)).unwrap_or(app.ribbon_collapsed)
+                !ui.data(|d| d.get_temp::<bool>(prior)).unwrap_or(app.chrome.ribbon_collapsed)
             } else {
-                ui.data_mut(|d| d.insert_temp(prior, app.ribbon_collapsed));
+                ui.data_mut(|d| d.insert_temp(prior, app.chrome.ribbon_collapsed));
                 false
             };
             select_tab(app, i, collapse);
@@ -189,7 +189,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let (_, rect) = ui.allocate_space(Vec2::new(28.0, 24.0));
     let resp = ui.interact(rect, menu_id.with("button"), Sense::click());
     let pal = crate::theme::palette();
-    let active_hidden = hidden.iter().find(|(i, _)| *i == app.ribbon_tab);
+    let active_hidden = hidden.iter().find(|(i, _)| *i == app.chrome.ribbon_tab);
     let title = active_hidden.map(|(_, tab)| format!("更多选项卡，当前页为{}", tab.label));
     let title = title.as_deref().unwrap_or("更多选项卡");
     let resp = resp.on_hover_text(title);
@@ -219,7 +219,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         ui.visuals_mut().selection.bg_fill = popup_fill;
         ui.visuals_mut().selection.stroke.color = popup_ink;
         for (i, tab) in hidden {
-            let active = i == app.ribbon_tab;
+            let active = i == app.chrome.ribbon_tab;
             let mut label = egui::RichText::new(&tab.label);
             if active {
                 label = label.font(ui_kit::medium_in(ui.ctx(), 12.0)).color(popup_ink);
@@ -233,11 +233,11 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
 }
 
 fn select_tab(app: &mut SheetApp, index: usize, collapsed: bool) {
-    app.ribbon_tab = index;
-    app.ribbon_collapsed = collapsed;
-    app.file_menu_open = false;
-    app.ribbon_popup = None;
-    app.ribbon_sub = None;
+    app.chrome.ribbon_tab = index;
+    app.chrome.ribbon_collapsed = collapsed;
+    app.chrome.file_menu_open = false;
+    app.chrome.ribbon_popup = None;
+    app.chrome.ribbon_sub = None;
 }
 
 #[derive(Clone, Copy)]
@@ -257,7 +257,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     // 上下文页签的宿主对象没了就退回「开始」（和 Excel 一样）
     // 文件还在后台打开时，选区/表格都还没就位，先别把上下文页签踢掉
     if app.tasks.open_rx.is_none() {
-        if app.ribbon_tab == 100 && app.table_at_sel().is_none() {
+        if app.chrome.ribbon_tab == 100 && app.table_at_sel().is_none() {
             if crate::debug_flags::ribbon_log() {
                 eprintln!(
                     "[ribbon] 上下文页签退回开始 sel={:?} 表={}",
@@ -265,18 +265,18 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                     app.wb.sheet(app.sheet_idx).tables.len()
                 );
             }
-            app.ribbon_tab = 1;
+            app.chrome.ribbon_tab = 1;
         }
-        if app.ribbon_tab == 101 && app.chart_at_sel().is_none() {
-            app.ribbon_tab = 1;
+        if app.chrome.ribbon_tab == 101 && app.chart_at_sel().is_none() {
+            app.chrome.ribbon_tab = 1;
         }
-        if app.ribbon_tab == 102 && app.spark_at_sel().is_none() {
-            app.ribbon_tab = 1;
+        if app.chrome.ribbon_tab == 102 && app.spark_at_sel().is_none() {
+            app.chrome.ribbon_tab = 1;
         }
-        if (app.ribbon_tab == 103 && app.active_pivot().is_none() && app.external_pivot_at(app.sel).is_none())
-            || (app.ribbon_tab == 104 && app.active_pivot().is_none())
+        if (app.chrome.ribbon_tab == 103 && app.active_pivot().is_none() && app.external_pivot_at(app.sel).is_none())
+            || (app.chrome.ribbon_tab == 104 && app.active_pivot().is_none())
         {
-            app.ribbon_tab = 1;
+            app.chrome.ribbon_tab = 1;
         }
     }
     let cur_style = app.current_style();
@@ -284,7 +284,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     let guard = RibbonGuard::new(app);
     let ribbon = &guard.ribbon;
     let app = &mut *guard.app;
-    let tab = match app.ribbon_tab {
+    let tab = match app.chrome.ribbon_tab {
         100 => ribbon
             .context
             .iter()
@@ -316,7 +316,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     let tab = match tab {
         Some(t) => t,
         None => {
-            app.ribbon_tab = 1;
+            app.chrome.ribbon_tab = 1;
             match ribbon.tabs.get(1) {
                 Some(t) => t,
                 None => return,
@@ -332,13 +332,13 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     // - 1280..1720px（标准 1440px 屏）：折叠样式库、关键命令展示精简 2 字中文标签、保持全部 8 组可见
     // - < 1280px：纯图标紧凑模式
     let mid_tier = avail >= 1280.0 && avail < 1720.0;
-    app.ribbon_compact = avail < 1280.0;
+    app.chrome.ribbon_compact = avail < 1280.0;
     let rc = RibbonFrameCtx {
         cur: &cur_style,
         a11y: a11y_active,
         mid: mid_tier,
     };
-    ui_kit::set_group_pad(if mid_tier || app.ribbon_compact { 5.0 } else { 8.0 });
+    ui_kit::set_group_pad(if mid_tier || app.chrome.ribbon_compact { 5.0 } else { 8.0 });
     let panel_log = crate::debug_flags::panel_log();
     let mut used = 0.0f32;
     let mut collapsed_started = false;
@@ -346,14 +346,14 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     while i < tab.groups.len() {
         let g = &tab.groups[i];
         // 完整/中档/紧凑三种布局的组宽分开缓存，使用解析期预计算 key，零堆分配。
-        let cache_key: &str = if app.ribbon_compact {
+        let cache_key: &str = if app.chrome.ribbon_compact {
             &g.id_compact
         } else if mid_tier {
             &g.id_mid
         } else {
             &g.id
         };
-        let known = app.ribbon_group_w.get(cache_key).copied();
+        let known = app.chrome.ribbon_group_w.get(cache_key).copied();
         let w = known.unwrap_or(160.0);
         let compact_w = g.compact_w;
         // UI-13.2 二级压缩：整组放不下时，先把大按钮收成小图标网格；
@@ -430,14 +430,14 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         group(app, ui, rc, g, panel_log);
         let w = (ui.cursor().min.x - x0).max(24.0);
         if known != Some(w) {
-            app.ribbon_group_w.insert(cache_key.to_owned(), w);
+            app.chrome.ribbon_group_w.insert(cache_key.to_owned(), w);
         }
         used += w;
         i += 1;
     }
     // 原 group_l 的语义：点分组右下角斜箭头 → 打开单元格格式
-    if app.fmt_pending {
-        app.fmt_pending = false;
+    if app.dialogs.format.fmt_pending {
+        app.dialogs.format.fmt_pending = false;
         app.open_format_dialog();
     }
     popup(app, ui);
@@ -615,9 +615,9 @@ fn nodes(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, list: &[
 
 /// 功能区组专用：支持 full / mid(1280..1720 精简中文标签，零克隆预计算视图) / narrow(<1280 纯图标)
 fn nodes_auto(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, list: &[Node]) {
-    let mid = !app.ribbon_compact && rc.mid;
+    let mid = !app.chrome.ribbon_compact && rc.mid;
     for n in list {
-        if app.ribbon_compact {
+        if app.chrome.ribbon_compact {
             node_narrow(app, ui, rc, n);
         } else if mid {
             node_mid(app, ui, rc, n);
@@ -1095,15 +1095,15 @@ fn button_a11y(
             let _ = ui.ctx().accesskit_node_builder(resp.inner.id, |node| node.set_description(tip));
         }
     }
-    if app.keytips && app.keytip_tab.is_some() && enabled {
+    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
         if let Some(k) = &c.keytip {
-            if app.keytip_prefix.is_empty() || k.starts_with(&app.keytip_prefix) {
+            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
                 draw_keytip(ui, k, resp.inner.rect);
             }
         }
     }
     if resp.inner.double_clicked() && c.action() == "FormatPainter" {
-        app.painter_double = true;
+        app.clipboard.painter_double = true;
     }
     if resp.inner.clicked() {
         let action = c.action().to_string();
@@ -1237,9 +1237,9 @@ fn split_a11y(
         }
     }
 
-    if app.keytips && app.keytip_tab.is_some() && enabled {
+    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
         if let (Some(k), Some(r)) = (&ctl.keytip, keytip_rect) {
-            if app.keytip_prefix.is_empty() || k.starts_with(&app.keytip_prefix) {
+            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
                 draw_keytip(ui, k, r);
             }
         }
@@ -1249,14 +1249,14 @@ fn split_a11y(
         app.ribbon_action(&action, ui.ctx());
     }
     if open {
-        app.ribbon_sub = None;
+        app.chrome.ribbon_sub = None;
         if ctl.id == "FillColor" || ctl.id == "FontColor" {
             let want_font = ctl.id == "FontColor";
-            app.color_popup_pos = Some(pos);
-            app.color_popup = if app.color_popup == Some(want_font) { None } else { Some(want_font) };
-            app.ribbon_popup = None;
+            app.chrome.color_popup_pos = Some(pos);
+            app.chrome.color_popup = if app.chrome.color_popup == Some(want_font) { None } else { Some(want_font) };
+            app.chrome.ribbon_popup = None;
         } else {
-            app.ribbon_popup = Some(Popup {
+            app.chrome.ribbon_popup = Some(Popup {
                 kind: PopupKind::Menu(menu_def.clone()),
                 pos,
                 opened_at: ui.input(|i| i.time),
@@ -1301,8 +1301,8 @@ fn menu_a11y(
             ui_kit::a11y_name(&ar, &format!("{a11y_lbl} 选项"), enabled, None);
         }
         if (r.clicked() || ar.clicked()) && enabled {
-            app.ribbon_sub = None;
-            app.ribbon_popup = Some(Popup {
+            app.chrome.ribbon_sub = None;
+            app.chrome.ribbon_popup = Some(Popup {
                 kind: PopupKind::Menu(menu_def.clone()),
                 pos: egui::pos2(ar.rect.left(), ar.rect.bottom()),
                 opened_at: ui.input(|i| i.time),
@@ -1363,8 +1363,8 @@ fn menu_a11y(
     }
     ui_kit::focus_ring(ui, &clicked.inner, clicked.inner.rect, 4.0);
     if clicked.inner.clicked() {
-        app.ribbon_sub = None;
-        app.ribbon_popup = Some(Popup {
+        app.chrome.ribbon_sub = None;
+        app.chrome.ribbon_popup = Some(Popup {
             kind: PopupKind::Menu(menu_def.clone()),
             pos: clicked.inner.rect.left_bottom(),
             opened_at: ui.input(|i| i.time),
@@ -1424,7 +1424,7 @@ fn dropdown(
         let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
         let enabled = ui.is_enabled();
         let pal = crate::theme::palette();
-        paint_value_selector(ui, &r, app.ribbon_popup.as_ref());
+        paint_value_selector(ui, &r, app.chrome.ribbon_popup.as_ref());
         let pos = Align2::LEFT_CENTER
             .anchor_size(egui::pos2(rect.left() + 7.0, rect.center().y), galley.size())
             .min;
@@ -1453,8 +1453,8 @@ fn dropdown(
         ui_kit::a11y_name(&clicked.inner, &name, enabled, None);
     }
     if clicked.inner.clicked() {
-        app.ribbon_sub = None;
-        app.ribbon_popup = Some(Popup {
+        app.chrome.ribbon_sub = None;
+        app.chrome.ribbon_popup = Some(Popup {
             kind: PopupKind::Items(items.to_vec()),
             pos: clicked.inner.rect.left_bottom(),
             opened_at: ui.input(|i| i.time),
@@ -1490,7 +1490,7 @@ fn combo(
         let w = c.width.unwrap_or(width).max(52.0);
         let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
         let pal = crate::theme::palette();
-        paint_value_selector(ui, &r, app.ribbon_popup.as_ref());
+        paint_value_selector(ui, &r, app.chrome.ribbon_popup.as_ref());
         let dis = ui_kit::disabled_color(pal);
         ui.painter().text(
             egui::pos2(rect.left() + 7.0, rect.center().y),
@@ -1517,8 +1517,8 @@ fn combo(
         ui_kit::a11y_name(&clicked.inner, &name, enabled, None);
     }
     if clicked.inner.clicked() {
-        app.ribbon_sub = None;
-        app.ribbon_popup = Some(Popup {
+        app.chrome.ribbon_sub = None;
+        app.chrome.ribbon_popup = Some(Popup {
             kind: PopupKind::Items(items.to_vec()),
             pos: clicked.inner.rect.left_bottom(),
             opened_at: ui.input(|i| i.time),
@@ -1542,8 +1542,8 @@ fn edit(
     ui.add_enabled_ui(on_enabled(c, &st), |ui| {
         ui.spacing_mut().interact_size.y = 21.0;
         let buf: &mut String = match c.id.as_str() {
-            "JoinAddress" => &mut app.join_addr,
-            "RoomPassword" => &mut app.room_password,
+            "JoinAddress" => &mut app.dialogs.collab_chart_app.join_addr,
+            "RoomPassword" => &mut app.doc.collab.room_password,
             _ => return,
         };
         let resp = ui.add(
@@ -1943,7 +1943,7 @@ fn border_preset_icon(ui: &egui::Ui, row: Rect, action: &str) {
 
 fn activate_border_pen(app: &mut SheetApp) {
     use crate::BorderBrush::{Grid, Outline};
-    if !matches!(app.border_brush, Some(Grid | Outline)) {
+    if !matches!(app.clipboard.border_brush, Some(Grid | Outline)) {
         app.set_border_brush(Outline);
     }
 }
@@ -1964,10 +1964,10 @@ fn draw_menu_nodes(
     if menu_id == "BorderColorMenu" {
         let mut auto = false;
         let mut picked = None;
-        crate::wps_chrome::paint_wps_color_palette(ui, Some(app.last_border_color), &app.recent_colors,
+        crate::wps_chrome::paint_wps_color_palette(ui, Some(app.clipboard.last_border_color), &app.clipboard.recent_colors,
             Some("自动"), &mut auto, &mut picked);
         if let Some(color) = picked.or_else(|| auto.then_some([0; 3])) {
-            app.last_border_color = color;
+            app.clipboard.last_border_color = color;
             if !auto { app.push_recent_color(color); }
             activate_border_pen(app);
             *close = true;
@@ -1976,9 +1976,9 @@ fn draw_menu_nodes(
     }
     if menu_id == "BorderLineMenu" {
         let pal = crate::theme::palette();
-        let color = Color32::from_rgb(app.last_border_color[0], app.last_border_color[1], app.last_border_color[2]);
+        let color = Color32::from_rgb(app.clipboard.last_border_color[0], app.clipboard.last_border_color[1], app.clipboard.last_border_color[2]);
         for &(id, label) in crate::border_lines::STYLES {
-            let row = popup_menu_row(ui, label, None, None, "", false, id == app.border_brush_style, true, min_w, false);
+            let row = popup_menu_row(ui, label, None, None, "", false, id == app.clipboard.border_brush_style, true, min_w, false);
             let end = egui::pos2(row.rect.right() - 13.0, row.rect.center().y);
             let start = end - Vec2::new(62.0, 0.0);
             let preview = Rect::from_two_pos(start, end).expand2(Vec2::new(4.0, 6.0));
@@ -1990,7 +1990,7 @@ fn draw_menu_nodes(
             ui.painter().rect(preview, 2.0, background, egui::Stroke::new(1.0, pal.card_border), egui::StrokeKind::Inside);
             crate::border_lines::paint(ui.painter(), start, end, id, color, 1.0);
             if row.clicked() {
-                app.border_brush_style = id;
+                app.clipboard.border_brush_style = id;
                 activate_border_pen(app);
                 *close = true;
             }
@@ -2035,7 +2035,7 @@ fn draw_menu_nodes(
                 let icon = c.image.as_deref().and_then(icon_of);
                 let sw = menu_swatch(c.action());
                 let sc = menu_shortcut(c.action());
-                let checked = matches!((c.action(), app.border_brush),
+                let checked = matches!((c.action(), app.clipboard.border_brush),
                     ("BorderDraw", Some(crate::BorderBrush::Outline))
                     | ("BorderDrawGrid", Some(crate::BorderBrush::Grid))
                     | ("BorderErase", Some(crate::BorderBrush::Erase)));
@@ -2091,8 +2091,8 @@ fn draw_menu_nodes(
 }
 
 fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
-    let Some(p) = app.ribbon_popup.clone() else {
-        app.ribbon_sub = None;
+    let Some(p) = app.chrome.ribbon_popup.clone() else {
+        app.chrome.ribbon_sub = None;
         return;
     };
     let ctx = ui.ctx().clone();
@@ -2116,7 +2116,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
     let mut fire: Option<String> = None;
     let mut want_sub: Option<(String, Menu, egui::Pos2)> = None;
     let mut hover_non_sub = false;
-    let active_sub_id = app.ribbon_sub.as_ref().map(|(_, s, _)| s.ctl.id.clone());
+    let active_sub_id = app.chrome.ribbon_sub.as_ref().map(|(_, s, _)| s.ctl.id.clone());
 
     let pop_id = egui::Id::new("ribbon_popup");
     let enter = ui_kit::anim_enter(&ctx, pop_id);
@@ -2226,11 +2226,11 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
     let rect = area.response.rect;
 
     if let Some((pid, sub, spos)) = want_sub {
-        app.ribbon_sub = Some((pid, sub, spos));
+        app.chrome.ribbon_sub = Some((pid, sub, spos));
     }
 
     let mut sub_rect: Option<Rect> = None;
-    if let Some((pid, sub, mut spos)) = app.ribbon_sub.clone() {
+    if let Some((pid, sub, mut spos)) = app.chrome.ribbon_sub.clone() {
         let sub_gutter = menu_has_gutter(&sub);
         let width = if sub.ctl.id == "BorderColorMenu" { 218.0 } else {
             measure_menu_width(app, ui, &sub, if sub_gutter { 186.0 } else { 170.0 })
@@ -2289,7 +2289,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
             && !ptr_pos.is_some_and(|pt| sub_area.response.rect.contains(pt))
             && matches!(&p.kind, PopupKind::Menu(m) if m.ctl.id == pid)
         {
-            app.ribbon_sub = None;
+            app.chrome.ribbon_sub = None;
         }
     }
 
@@ -2306,8 +2306,8 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
         || ctx.input(|i| i.key_pressed(egui::Key::Escape))
         || (!fresh && ctx.input(|i| i.pointer.any_click()) && !in_popup)
     {
-        app.ribbon_popup = None;
-        app.ribbon_sub = None;
+        app.chrome.ribbon_popup = None;
+        app.chrome.ribbon_sub = None;
     }
 }
 
@@ -2324,9 +2324,9 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         cur.font.as_str()
     };
     let focused = ui.memory(|m| m.has_focus(fid));
-    if !focused && app.font_buf != shown_font {
-        app.font_buf.clear();
-        app.font_buf.push_str(shown_font);
+    if !focused && app.chrome.font_buf != shown_font {
+        app.chrome.font_buf.clear();
+        app.chrome.font_buf.push_str(shown_font);
     }
     let mut lost = false;
     let mut arrow_pos = egui::pos2(0.0, 0.0);
@@ -2335,7 +2335,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         let pal = crate::theme::palette();
         let (crect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
         let hovered = ui.rect_contains_pointer(crect);
-        let active = focused || app.font_menu;
+        let active = focused || app.chrome.font_menu;
         let hov_t = ui_kit::anim_hover(ui.ctx(), fid.with("combo_hov"), hovered && !active);
         let stroke_col = if active {
             pal.accent
@@ -2369,7 +2369,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         );
         let mut fr = child.add_sized(
             Vec2::new(text_rect.width(), 20.0),
-            egui::TextEdit::singleline(&mut app.font_buf)
+            egui::TextEdit::singleline(&mut app.chrome.font_buf)
                 .id(fid)
                 .frame(false)
                 // 空字体时不再用灰色 hint（Excel 框里永远是具体的字体名）
@@ -2378,7 +2378,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         if fr.hovered() || fr.contains_pointer() {
             fr = fr.on_hover_text("字体名，回车应用");
         }
-        if !focused && app.font_buf.is_empty() {
+        if !focused && app.chrome.font_buf.is_empty() {
             ui.painter().text(
                 egui::pos2(text_rect.left(), text_rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -2406,14 +2406,14 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         }
     }
     if arrow_clicked {
-        app.font_menu = !app.font_menu;
-        app.size_menu = false;
+        app.chrome.font_menu = !app.chrome.font_menu;
+        app.chrome.size_menu = false;
     }
     if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let pick = app.font_buf.trim().to_string();
+        let pick = app.chrome.font_buf.trim().to_string();
         app.apply_style(move |s| s.font = pick.clone());
     }
-    if app.font_menu {
+    if app.chrome.font_menu {
         let ctx = ui.ctx().clone();
         let mut pick: Option<String> = None;
         let mut close = false;
@@ -2459,7 +2459,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 .map(|p| area.response.rect.contains(p))
                 .unwrap_or(false);
         if close || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            app.font_menu = false;
+            app.chrome.font_menu = false;
         }
     }
 }
@@ -2470,9 +2470,9 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
     let sid = egui::Id::new("size_edit");
     if !ui.memory(|m| m.has_focus(sid)) {
         let want_i = cur.size.round() as i32;
-        if app.size_buf.parse::<i32>().ok() != Some(want_i) {
-            app.size_buf.clear();
-            let _ = std::fmt::Write::write_fmt(&mut app.size_buf, format_args!("{want_i}"));
+        if app.chrome.size_buf.parse::<i32>().ok() != Some(want_i) {
+            app.chrome.size_buf.clear();
+            let _ = std::fmt::Write::write_fmt(&mut app.chrome.size_buf, format_args!("{want_i}"));
         }
     }
     let mut lost = false;
@@ -2483,7 +2483,7 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         let (crect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
         let hovered = ui.rect_contains_pointer(crect);
         let size_focused = ui.memory(|m| m.has_focus(sid));
-        let active = size_focused || app.size_menu;
+        let active = size_focused || app.chrome.size_menu;
         let hov_t = ui_kit::anim_hover(ui.ctx(), sid.with("combo_hov"), hovered && !active);
         let stroke_col = if active {
             pal.accent
@@ -2517,7 +2517,7 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         );
         let mut sr = child.add_sized(
             Vec2::new(text_rect.width(), 20.0),
-            egui::TextEdit::singleline(&mut app.size_buf)
+            egui::TextEdit::singleline(&mut app.chrome.size_buf)
                 .id(sid)
                 .frame(false),
         );
@@ -2542,16 +2542,16 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         }
     }
     if arrow_clicked {
-        app.size_menu = !app.size_menu;
-        app.font_menu = false;
+        app.chrome.size_menu = !app.chrome.size_menu;
+        app.chrome.font_menu = false;
     }
     if lost && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        if let Ok(v) = app.size_buf.trim().parse::<f32>() {
+        if let Ok(v) = app.chrome.size_buf.trim().parse::<f32>() {
             let v = v.clamp(6.0, 72.0);
             app.apply_style(move |s| s.size = v);
         }
     }
-    if app.size_menu {
+    if app.chrome.size_menu {
         let ctx = ui.ctx().clone();
         let mut pick: Option<f32> = None;
         let mut close = false;
@@ -2596,7 +2596,7 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 .map(|p| area.response.rect.contains(p))
                 .unwrap_or(false);
         if close || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            app.size_menu = false;
+            app.chrome.size_menu = false;
         }
     }
 }
@@ -2613,7 +2613,7 @@ fn slider(
     if !st.visible {
         return;
     }
-    let mut z = app.zoom;
+    let mut z = app.doc.view.zoom;
     ui.spacing_mut().slider_width = c.width.unwrap_or(120.0);
     let r = ui.add_enabled(
         on_enabled(c, &st),
@@ -2717,8 +2717,8 @@ fn gallery(
         ui.visuals().text_color(),
     );
     if ar.clicked() && enabled {
-        app.ribbon_sub = None;
-        app.ribbon_popup = Some(Popup {
+        app.chrome.ribbon_sub = None;
+        app.chrome.ribbon_popup = Some(Popup {
             kind: PopupKind::Items(items.to_vec()),
             pos: egui::pos2(rect.right() - arrow_w, rect.top()),
             opened_at: ui.input(|i| i.time),
@@ -2793,8 +2793,8 @@ fn gallery_compact(
         ui_kit::a11y_name(&ar, &format!("{full_label} 展开"), enabled, None);
     }
     if (r.clicked() || ar.clicked()) && enabled {
-        app.ribbon_sub = None;
-        app.ribbon_popup = Some(Popup {
+        app.chrome.ribbon_sub = None;
+        app.chrome.ribbon_popup = Some(Popup {
             kind: PopupKind::Items(items.to_vec()),
             pos: egui::pos2(r.rect.left(), ar.rect.bottom()),
             opened_at: ui.input(|i| i.time),
@@ -3021,8 +3021,8 @@ mod compact_tests {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             let mut app = SheetApp::new_with_context(&ctx, None);
-            app.show_start = false;
-            app.ribbon_tab = tab;
+            app.workspace.show_start = false;
+            app.chrome.ribbon_tab = tab;
             if tab == 100 {
                 let sheet = app.wb.sheet_mut(0);
                 sheet.tables.push(sheetcore::table::Table {
@@ -3063,7 +3063,7 @@ mod compact_tests {
                     pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
                 }]);
             }
-            if tab == 4 { assert!(app.watch_open); }
+            if tab == 4 { assert!(app.dialogs.formula.watch_open); }
             else { assert_eq!(app.wb.sheet(0).formula_of(2, 0), Some("=1+2")); }
         }
     }
@@ -3077,23 +3077,23 @@ mod compact_tests {
             let target;
             let mut number_code = None;
             let kind = if items {
-                let options = app.ribbon.find_dropdown("NumberFormat").unwrap();
+                let options = app.chrome.ribbon.find_dropdown("NumberFormat").unwrap();
                 let last = options.last().unwrap();
                 target = last.label.clone();
                 number_code = Some(last.id.strip_prefix("fmt:").unwrap().to_owned());
                 PopupKind::Items(options)
             } else {
-                let menu = app.ribbon.find_menu("PasteMenu").unwrap();
+                let menu = app.chrome.ribbon.find_menu("PasteMenu").unwrap();
                 target = "选择性粘贴…".to_owned();
                 let cell = sheetcore::model::Cell { value: sheetcore::model::Value::Number(1.0), formula: None };
-                app.clip = Some(crate::Clip {
+                app.clipboard.clip = Some(crate::Clip {
                     deferred: None, sheet: 0, rect: (0, 0, 0, 0), cells: vec![vec![(cell, 0)]],
                     merges: vec![], cut: false, source_rows: None, source_cols: None,
                 });
                 PopupKind::Menu(menu)
             };
             let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(506.0, 320.0));
-            app.ribbon_popup = Some(Popup { kind, pos: screen.right_bottom(), opened_at: 0.0 });
+            app.chrome.ribbon_popup = Some(Popup { kind, pos: screen.right_bottom(), opened_at: 0.0 });
             let mut time = 0.0;
             let mut render = |app: &mut SheetApp, events| {
                 time += 1.0 / 30.0;
@@ -3123,11 +3123,11 @@ mod compact_tests {
                     pos: last, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
                 }]);
             }
-            assert!(app.ribbon_popup.is_none());
+            assert!(app.chrome.ribbon_popup.is_none());
             if let Some(code) = number_code {
                 assert_eq!(app.current_style().format, code);
             } else {
-                assert!(app.paste_special);
+                assert!(app.dialogs.cell_sheet.paste_special);
             }
         }
     }
@@ -3142,7 +3142,7 @@ mod compact_tests {
             ctx.enable_accesskit();
             let mut app = SheetApp::new_with_context(&ctx, None);
             app.apply_fill_color(Some(previous));
-            app.last_fill_color = chosen;
+            app.clipboard.last_fill_color = chosen;
             let ctl = Ctl {
                 id: "FillColor".into(), image: Some("Fill".into()),
                 screentip: Some("填充颜色".into()), arrow: Some(15.0), enabled,
@@ -3183,12 +3183,12 @@ mod compact_tests {
                 }
             };
             click(&mut app, arrow.center());
-            assert_eq!(app.color_popup, enabled.then_some(false));
+            assert_eq!(app.chrome.color_popup, enabled.then_some(false));
             assert_eq!(app.current_style().fill, Some(previous));
-            app.color_popup = None;
+            app.chrome.color_popup = None;
             click(&mut app, main.center());
             assert_eq!(app.current_style().fill, Some(if enabled { chosen } else { previous }));
-            assert!(app.color_popup.is_none());
+            assert!(app.chrome.color_popup.is_none());
         }
     }
 
@@ -3202,8 +3202,8 @@ mod compact_tests {
             name: "Sales".into(), display: "Sales".into(), range: (0, 0, 2, 0),
             columns: vec!["Total".into()], column_ids: vec![1], header_row: true, ..Default::default()
         });
-        app.ribbon_tab = 100;
-        let label = app.ribbon.context.iter().find(|c| c.set_id == "TabSetTableTools").unwrap().tab.label.clone();
+        app.chrome.ribbon_tab = 100;
+        let label = app.chrome.ribbon.context.iter().find(|c| c.set_id == "TabSetTableTools").unwrap().tab.label.clone();
         let overflow_name = format!("更多选项卡，当前页为{label}");
         for theme in crate::theme::AppTheme::ALL {
             crate::theme::apply_app_theme(&ctx, theme);
@@ -3240,9 +3240,9 @@ mod compact_tests {
         let _env = crate::test_env::TestEnv::new("ribbon-tab-overflow");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.ribbon_tab = 1;
-        let last = app.ribbon.tabs.len() - 1;
-        let last_label = app.ribbon.tabs[last].label.clone();
+        app.chrome.ribbon_tab = 1;
+        let last = app.chrome.ribbon.tabs.len() - 1;
+        let last_label = app.chrome.ribbon.tabs[last].label.clone();
         let mut menu_button = egui::Pos2::ZERO;
         let mut time = 0.0;
         let mut frame = |app: &mut SheetApp, click: Option<(egui::Pos2, bool)>| {
@@ -3286,13 +3286,13 @@ mod compact_tests {
         let target = target.expect("last tab is in the overflow popup");
         frame(&mut app, Some((target, true)));
         frame(&mut app, Some((target, false)));
-        assert_eq!(app.ribbon_tab, last);
+        assert_eq!(app.chrome.ribbon_tab, last);
         let (_, active) = frame(&mut app, None);
         let active = active.expect("selected tab is promoted into the visible strip");
         for pressed in [true, false, true, false] {
             frame(&mut app, Some((active, pressed)));
         }
-        assert!(app.ribbon_collapsed);
+        assert!(app.chrome.ribbon_collapsed);
     }
 
     #[test]
@@ -3307,9 +3307,9 @@ mod compact_tests {
         let pos = egui::pos2(25.0, 18.0);
         for menu in ["BorderLineMenu", "BorderColorMenu"] {
             for before in [None, Some(Erase), Some(Outline), Some(Grid)] {
-                app.border_brush = before;
-                app.border_brush_style = 3;
-                app.last_border_color = [96, 30, 40];
+                app.clipboard.border_brush = before;
+                app.clipboard.border_brush_style = 3;
+                app.clipboard.last_border_color = [96, 30, 40];
                 let mut close = false;
                 for press in [None, Some(true), Some(false)] {
                     let mut events = vec![Event::PointerMoved(pos)];
@@ -3328,12 +3328,12 @@ mod compact_tests {
                 }
                 assert!(close, "choosing a pen should close {menu}");
                 if menu == "BorderLineMenu" {
-                    assert_eq!(app.border_brush_style, crate::border_lines::STYLES[0].0);
+                    assert_eq!(app.clipboard.border_brush_style, crate::border_lines::STYLES[0].0);
                 } else {
-                    assert_eq!(app.last_border_color, [0; 3]);
+                    assert_eq!(app.clipboard.last_border_color, [0; 3]);
                 }
                 let expected = if before == Some(Grid) { Grid } else { Outline };
-                assert!(app.border_brush == Some(expected));
+                assert!(app.clipboard.border_brush == Some(expected));
                 let escape = Event::Key {
                     key: egui::Key::Escape, physical_key: None, pressed: true,
                     repeat: false, modifiers: Modifiers::NONE,
@@ -3342,7 +3342,7 @@ mod compact_tests {
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
                 });
-                assert!(app.border_brush.is_none());
+                assert!(app.clipboard.border_brush.is_none());
             }
         }
     }

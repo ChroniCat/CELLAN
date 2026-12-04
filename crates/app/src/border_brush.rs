@@ -17,11 +17,11 @@ pub(crate) struct BorderHit {
 
 impl SheetApp {
     pub(crate) fn set_border_brush(&mut self, mode: BorderBrush) {
-        self.border_brush = (self.border_brush != Some(mode)).then_some(mode);
-        self.border_brush_start = None;
+        self.clipboard.border_brush = (self.clipboard.border_brush != Some(mode)).then_some(mode);
+        self.clipboard.border_brush_start = None;
         self.clear_grid_press();
-        self.cell_move_armed = None;
-        self.format_painter = None;
+        self.interaction.cell_move_armed = None;
+        self.clipboard.format_painter = None;
     }
 
     pub(super) fn paint_border_drag(
@@ -48,8 +48,8 @@ impl SheetApp {
             Border::default()
         } else {
             Border {
-                style: self.border_brush_style,
-                color: self.last_border_color,
+                style: self.clipboard.border_brush_style,
+                color: self.clipboard.last_border_color,
             }
         };
         let left = c1.checked_sub(1);
@@ -60,8 +60,8 @@ impl SheetApp {
         let previous = (
             self.sel,
             self.sel_end,
-            self.nav_rect.take(),
-            std::mem::take(&mut self.extra_sel),
+            self.interaction.nav_rect.take(),
+            std::mem::take(&mut self.doc.view.extra_sel),
         );
         self.sel = (r1, c1);
         self.sel_end = (r2, c2);
@@ -83,7 +83,7 @@ impl SheetApp {
                     for c in left..=right {
                         let opposing = self.wb.styles.get(sh.style_of(r, c)).border[i ^ 1];
                         if opposing.style != 0 && opposing != pen {
-                            self.extra_sel.push((r, c, r, c));
+                            self.doc.view.extra_sel.push((r, c, r, c));
                         }
                     }
                 }
@@ -111,7 +111,7 @@ impl SheetApp {
                 }
             }
         });
-        (self.sel, self.sel_end, self.nav_rect, self.extra_sel) = previous;
+        (self.sel, self.sel_end, self.interaction.nav_rect, self.doc.view.extra_sel) = previous;
     }
 }
 
@@ -122,8 +122,8 @@ mod tests {
     fn drawn_grid_and_shared_edge_eraser_are_undoable() {
         let _env = crate::test_env::TestEnv::new("draw-borders-undo");
         let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
-        app.border_brush_style = 2;
-        app.last_border_color = [100, 20, 35];
+        app.clipboard.border_brush_style = 2;
+        app.clipboard.last_border_color = [100, 20, 35];
         let hit = |row, col, side| BorderHit { row, col, side };
         let borders =
             |app: &SheetApp, r, c| app.wb.styles.get(app.wb.sheet(0).style_of(r, c)).border;

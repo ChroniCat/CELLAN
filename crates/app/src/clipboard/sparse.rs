@@ -141,7 +141,7 @@ impl SheetApp {
         let (tx, result) = mpsc::channel();
         let gate = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, self.sheet_idx)
             .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
-        self.bg_paste = Some(BackgroundPaste {
+        self.clipboard.bg_paste = Some(BackgroundPaste {
             target: SheetEditTarget::current(self, self.sel),
             gate,
             values_only,
@@ -151,24 +151,24 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_background_paste(&mut self) {
-        let Some(paste) = &self.bg_paste else { return };
+        let Some(paste) = &self.clipboard.bg_paste else { return };
         let result = match paste.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.bg_paste = None;
+                self.clipboard.bg_paste = None;
                 self.status = "后台粘贴任务已中断".into();
                 return;
             }
         };
         // A room commit and a parser completion can arrive between two UI polls.
         // Consume queued coordinate changes before validating the saved anchor.
-        let paste = self.bg_paste.take().unwrap();
+        let paste = self.clipboard.bg_paste.take().unwrap();
         if self.net.is_some() { self.poll_net(); }
         let valid = paste.gate.matches_sheet(self.doc_uid, &self.wb) == Some(self.sheet_idx)
             && self.sheet_idx == paste.target.sheet
             && paste.target.valid(self)
-            && !self.in_snapshot
+            && !self.doc.collab.in_snapshot
             && self.net.as_ref().is_none_or(|net| net.is_live())
             && !self.net.as_ref().is_some_and(crate::net::Net::pending_structure);
         let anchor = paste.target.at;
@@ -181,10 +181,10 @@ impl SheetApp {
             Ok(sparse) => {
                 let saved = self.sel;
                 self.sel = anchor;
-                let prior_clock = self.peer.as_ref().map(|p| p.clock);
+                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
                 if !self.paste_sparse_xmlss_ext(&sparse, values_only) {
                     self.sel = saved;
-                } else if let (Some(first), Some(peer)) = (prior_clock, self.peer.as_ref()) {
+                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
                     self.track_deferred_paste(first, peer.clock);
                 }
             }
@@ -200,7 +200,7 @@ impl SheetApp {
         let (r, c) = self.sel;
         let si = self.sheet_idx;
         let (clip_sheet, clip_rect, clip_cut, clip_merges, clip_filtered, range) = {
-            let Some(clip) = self.clip.as_ref() else { return };
+            let Some(clip) = self.clipboard.clip.as_ref() else { return };
             let Some(range) = clip.deferred.clone() else { return };
             (
                 clip.sheet,
@@ -211,7 +211,7 @@ impl SheetApp {
                 range,
             )
         };
-        if clip_cut && self.clip.as_ref().is_none_or(|clip| !self.cut_source_matches(clip)) {
+        if clip_cut && self.clipboard.clip.as_ref().is_none_or(|clip| !self.cut_source_matches(clip)) {
             self.status = "剪切源已更改，请重新剪切".into();
             return;
         }
@@ -232,22 +232,22 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
-        let movement = self.clip.as_ref().filter(|clip| clip.cut)
+        let movement = self.clipboard.clip.as_ref().filter(|clip| clip.cut)
             .map(|clip| super::cut::CutRange::new(clip, &self.wb, si, (r,c),
                 dest_rows.filtered.then(|| (0..h).map(|i|dest_rows.at(i)).collect())));
         if !values_only && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
-            let carries_threads = self.clip.as_ref().is_some_and(|clip| !self.resolve_clip_notes_for_paste(clip).1.is_empty());
+            let carries_threads = self.clipboard.clip.as_ref().is_some_and(|clip| !self.resolve_clip_notes_for_paste(clip).1.is_empty());
             if !self.thread_change_allowed(carries_threads) || !dest_rows.rects(c, target_rect.3).all(|rect| self.thread_rects_allowed(si, &[rect]))
                 || (clip_cut && !self.thread_rects_allowed(clip_sheet, &[clip_rect])) { return; }
         }
-        let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,c,(h,w),(h,w),|i|dest_rows.at(i),false,None);
+        let carry_cf = !values_only && self.clipboard.clip_cf.touches(&self.wb.sheet(si).cf,c,(h,w),(h,w),|i|dest_rows.at(i),false,None);
         let at = |i| dest_rows.at(i);
         let size = (h, w);
-        let carry_dv = !values_only && self.clip_dv.touches(self.wb.sheet(si), c, size, size, at, false, None);
+        let carry_dv = !values_only && self.clipboard.clip_dv.touches(self.wb.sheet(si), c, size, size, at, false, None);
         if !self.can_move_validations(carry_dv, clip_cut.then_some(clip_sheet)) { return; }
         if carry_cf && !self.can_cut_rules(clip_cut.then_some(clip_sheet)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
-        let uncapped_cow = self.net.is_none() && !self.room_lost && !clip_cut;
+        let uncapped_cow = self.net.is_none() && !self.doc.collab.room_lost && !clip_cut;
         // Fast streaming CoW batch path for non-collab huge deferred pastes:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
@@ -503,7 +503,7 @@ impl SheetApp {
                         dst_sh.set_style_rect(r1, c1, r2, c2, sid);
                     }
                 }
-                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clip.as_ref().unwrap());
+                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(
                     si,
                     (r, c),
@@ -518,20 +518,20 @@ impl SheetApp {
                 );
             }
             if carry_cf {
-                self.clip_cf
+                self.clipboard.clip_cf
                     .paste(self.wb.sheet_mut(si), c, (h, w), (h, w), |i| dest_rows.at(i), false, None);
             }
             if carry_dv {
-                self.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
+                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
             }
             let label = if values_only { "粘贴数值" } else { "粘贴" };
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
-            self.last_paste = None;
+            self.editor.last_paste = None;
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             std::thread::spawn(move || drop(before_sheet));
@@ -628,24 +628,24 @@ impl SheetApp {
                 }
             }
             if !values_only {
-                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clip.as_ref().unwrap());
+                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(si, (r,c), Some(super::notes::NoteRows::Sparse(&dest_rows)),
                     h, w, h, w, &notes, &threads, None);
             }
             if carry_cf {
-                self.clip_cf.paste(self.wb.sheet_mut(si),c,(h,w),(h,w),|i| dest_rows.at(i),false,None);
+                self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),c,(h,w),(h,w),|i| dest_rows.at(i),false,None);
             }
             if carry_dv {
-                self.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
+                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
             }
             let label = if values_only { "粘贴数值" } else { "粘贴" };
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
-            self.last_paste = None;
+            self.editor.last_paste = None;
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             std::thread::spawn(move || drop(before_sheet));
@@ -734,7 +734,7 @@ impl SheetApp {
         let merge_edit = if values_only {
             None
         } else {
-            let cut_clip_ref = self.clip.as_ref().filter(|_| cut_keys.is_some());
+            let cut_clip_ref = self.clipboard.clip.as_ref().filter(|_| cut_keys.is_some());
             match self.paste_merge_edit(target_rect, &pasted_merges, cut_clip_ref, Some(&dest_rows)) {
                 Ok(edit) => edit,
                 Err(message) => {
@@ -853,7 +853,7 @@ impl SheetApp {
             self.paste_validations_with_history(c, size, size, at, movement.as_ref(), &mut move_refs);
         }
         let mut deferred_note_edit = if !values_only {
-            let (cn, ct, cut_rows) = if let Some(clip) = self.clip.as_ref() {
+            let (cn, ct, cut_rows) = if let Some(clip) = self.clipboard.clip.as_ref() {
                 let (cn, ct) = self.resolve_clip_notes_for_paste(clip);
                 (cn, ct, clip.source_rows.clone())
             } else {
@@ -899,7 +899,7 @@ impl SheetApp {
                 deltas.extend(changes);
             }
         }
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let styles: Vec<_> = deltas
                 .iter()
                 .filter(|d| d.before_style != d.after_style)
@@ -937,7 +937,7 @@ impl SheetApp {
         } else {
             self.recalc_and_broadcast(&touched);
         }
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
@@ -984,7 +984,7 @@ impl SheetApp {
             return true;
         }
         let max_keys = sheetcore::undo::MAX_DENSE_RECT_KEYS;
-        let use_cow = self.net.is_none() && !self.room_lost
+        let use_cow = self.net.is_none() && !self.doc.collab.room_lost
             && (block.cells.len() > sheetcore::undo::COW_BATCH_THRESHOLD
                 || u64::from(block.rows) * u64::from(block.cols)
                     > sheetcore::undo::COW_BATCH_THRESHOLD as u64);
@@ -1068,7 +1068,7 @@ impl SheetApp {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
                 return true;
             };
-            if self.net.is_some() || self.room_lost {
+            if self.net.is_some() || self.doc.collab.room_lost {
                 for (sheet, rect, on) in changes {
                     self.queue_or_broadcast_merge(sheet, rect, on);
                 }
@@ -1286,13 +1286,13 @@ impl SheetApp {
             }
         }
 
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
         if let Some(before_sheet) = before_cow {
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r0, c0));
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             std::thread::spawn(move || drop(before_sheet));
         } else {
@@ -1303,7 +1303,7 @@ impl SheetApp {
                 .map(|d| (d.sheet, d.row, d.col))
                 .collect();
             self.fast_recalc_cells(&touched);
-            if self.net.is_some() || self.room_lost {
+            if self.net.is_some() || self.doc.collab.room_lost {
                 let style_keys: Vec<_> = deltas
                     .iter()
                     .filter(|d| d.before_style != d.after_style)

@@ -108,7 +108,7 @@ impl SheetApp {
             .map(|s| s.identity)
             .collect();
         let left = self.wb.sheets[self.sheet_idx].identity;
-        self.wps_data_dialog = Some(ToolsDialog {
+        self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
             document: self.doc_uid,
             action: action.into(),
             left,
@@ -230,7 +230,7 @@ impl SheetApp {
                     }
                     extra.push((path.display().to_string(), book));
                 }
-                let title = self.tab_title(self.active_tab);
+                let title = self.tab_title(self.workspace.active_tab);
                 let mut assets = self.wb.cell_images.clone();
                 let mut inputs = Vec::new();
                 let mut current = std::borrow::Cow::Borrowed(&self.wb);
@@ -371,7 +371,7 @@ impl SheetApp {
     }
 
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.wps_data_dialog.take() else {
+        let Some(mut d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
         };
         if d.document != self.doc_uid {
@@ -523,7 +523,7 @@ impl SheetApp {
             }
         }
         if open {
-            self.wps_data_dialog = Some(d);
+            self.dialogs.data.wps_data_dialog = Some(d);
         }
     }
 }
@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(input.sheets[0].value(1, 3), Value::Number(0.0));
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.ribbon_action("MergeTables", &ctx);
-        let mut dialog = app.wps_data_dialog.take().unwrap();
+        let mut dialog = app.dialogs.data.wps_data_dialog.take().unwrap();
         dialog.sheets.clear();
         dialog.files.push(source.clone());
         app.run_data_dialog(&dialog).unwrap();
@@ -620,7 +620,7 @@ mod tests {
         sh.set(2, 2, wps_data::text_cell("13"));
         app.wb.sheets.push(sh);
         app.ribbon_action("ReconcileTables", &ctx);
-        let mut dlg = app.wps_data_dialog.take().unwrap();
+        let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
         dlg.key = 0;
         dlg.other_key = 0;
         app.run_data_dialog(&dlg).unwrap();
@@ -645,7 +645,7 @@ mod tests {
         };
         app.wb.cell_images.insert("001".into(), photo.clone());
         app.ribbon_action("MergeTables", &ctx);
-        let mut dlg = app.wps_data_dialog.take().unwrap();
+        let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
         let mut external = Workbook::new_blank();
         external.sheets[0].name = "外部采购".into();
         external.sheets[0].set(0, 0, wps_data::text_cell("金额"));
@@ -672,7 +672,7 @@ mod tests {
         );
         app.switch_sheet_view(0);
         app.ribbon_action("SplitTable", &ctx);
-        let mut dlg = app.wps_data_dialog.take().unwrap();
+        let mut dlg = app.dialogs.data.wps_data_dialog.take().unwrap();
         dlg.key = 1;
         dlg.split_files = true;
         dlg.folder = Some(env.root().to_owned());
@@ -704,7 +704,7 @@ mod tests {
             }
         }
         app.ribbon_action("ManageWorksheets", &ctx);
-        let mut manage = app.wps_data_dialog.take().unwrap();
+        let mut manage = app.dialogs.data.wps_data_dialog.take().unwrap();
         manage.sheets = vec![app.wb.sheets[0].identity, app.wb.sheets[1].identity];
         manage.prefix = "台账".into();
         manage.management = 2;

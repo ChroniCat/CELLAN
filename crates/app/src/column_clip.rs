@@ -354,7 +354,7 @@ impl SheetApp {
             .map(|(_, name, row, col)| (name, row, col))
             .or_else(|| {
                 let site = self.net.as_ref().map_or(0, |net| net.site);
-                self.locks
+                self.doc.collab.locks
                     .conflicts_rect(si, 0, dest, ROWS - 1, dest_last, site, self.lock_now())
                     .map(|((row, col), holder)| (holder.name.clone(), row, col))
             });
@@ -370,8 +370,8 @@ impl SheetApp {
             return;
         }
         let size = (ROWS,last-first+1);
-        let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,dest,size,size,|i|i,false,None);
-        let carry_dv = !values_only && self.clip_dv.touches(self.wb.sheet(si), dest, size, size, |i| i, false, None);
+        let carry_cf = !values_only && self.clipboard.clip_cf.touches(&self.wb.sheet(si).cf,dest,size,size,|i|i,false,None);
+        let carry_dv = !values_only && self.clipboard.clip_dv.touches(self.wb.sheet(si), dest, size, size, |i| i, false, None);
         if !self.can_paste_validations(carry_dv) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
         let changes = match plan(&self.wb, si, copied, first, last, dest, values_only) {
@@ -381,7 +381,7 @@ impl SheetApp {
                 return;
             }
         };
-        self.last_paste = None;
+        self.editor.last_paste = None;
         let count = changes.len();
         if count > 0 || carry_cf || carry_dv {
             let room_original = self.room_paste_original(carry_cf || carry_dv);
@@ -404,10 +404,10 @@ impl SheetApp {
                 }
             }
             if carry_cf {
-                self.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
+                self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
             }
             if carry_dv {
-                self.clip_dv.paste(self.wb.sheet_mut(si), dest, size, size, |i| i, false, None);
+                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), dest, size, size, |i| i, false, None);
             }
             if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
@@ -464,7 +464,7 @@ mod tests {
         .unwrap();
         wait_event(&remote, |e| matches!(e, net::NetEvent::SnapshotDone));
         app.net = Some(host);
-        app.peer = Some(Peer::new(88));
+        app.doc.collab.peer = Some(Peer::new(88));
         app.undo.set_site(88);
         remote
     }
@@ -515,7 +515,7 @@ mod tests {
         app.sel_end = (ROWS - 1, 2);
         app.clip_copy(false, &ctx);
         assert!(
-            app.clip.as_ref().is_some_and(|c| c.deferred.is_some()),
+            app.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_some()),
             "{}",
             app.status
         );
@@ -533,7 +533,7 @@ mod tests {
         assert!(dest.explicit_style_of(ROWS - 1, 4).is_none());
         assert_eq!(dest.value(ROWS - 1, 6), Value::Number(99.0));
         let remote_tail = |app: &SheetApp| {
-            app.peer.as_ref().unwrap().cells[&(1, ROWS - 1, 4)]
+            app.doc.collab.peer.as_ref().unwrap().cells[&(1, ROWS - 1, 4)]
                 .value
                 .clone()
         };
@@ -559,12 +559,12 @@ mod tests {
         app.wb.sheets[0].set(0, 0, num(4.0));
         let source = app.wb.clone();
         app.sel = (0, 4);
-        app.locks
+        app.doc.collab.locks
             .request(0, ROWS - 1, 6, 42, "peer", app.lock_now());
         app.paste_full_columns(&source, 0, 2, false);
         assert!(app.status.contains("peer"));
         assert!(app.wb.sheets[0].get(0, 4).is_none());
-        app.locks.release(0, ROWS - 1, 6, 42);
+        app.doc.collab.locks.release(0, ROWS - 1, 6, 42);
         app.wb.sheets[0].protection = Some(Default::default());
         app.paste_full_columns(&source, 0, 2, false);
         assert!(app.status.contains("受保护"));
@@ -585,7 +585,7 @@ mod tests {
             .push((sheetcore::CellRef::new(0, 0), (0, 0, 4, 1)));
         app.clip_copy(false, &ctx);
         assert!(app.status.contains("数组公式"));
-        assert!(app.clip.is_none());
+        assert!(app.clipboard.clip.is_none());
     }
 
     #[test]

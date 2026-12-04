@@ -83,7 +83,10 @@ try {
         "tx_guardrail_no_bypassed_forbidden_undo_or_defined_names",
         "raw_undo_push_outside_tx_exec_ratchet",
         "raw_wb_dirty_outside_tx_exec_ratchet",
-        "app_wb_sheet_mut_prod_ratchet")
+        "app_wb_sheet_mut_prod_ratchet",
+        "legacy_parked_doc_must_not_reappear",
+        "sheet_app_top_level_field_ratchet",
+        "no_new_impl_sheet_app_files_ratchet")
     Write-Host "[gate] All required data integrity regressions passed."
 } finally {
     foreach ($key in $prior.Keys) {

@@ -9,8 +9,8 @@ use sheetcore::{Cell, Value};
 
 fn new_app(ctx: &egui::Context) -> SheetApp {
     let mut app = SheetApp::new_with_context(ctx, None);
-    app.show_start = false;
-    app.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
     app
 }
 
@@ -154,7 +154,7 @@ fn audit_1_3_close_prompts_on_named_dirty_file_and_autorecover_handles_unnamed()
 
     // 关闭已命名脏文件必须先弹出保存/不保存/取消确认框，而不是静默覆写原文件
     app.request_close_tab(0);
-    assert_eq!(app.tab_close_confirm, Some(app.doc_uid));
+    assert_eq!(app.workspace.tab_close_confirm, Some(app.doc_uid));
     assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
 
     // 未命名工作簿也写入隔离的影子恢复快照，不碰原文件
@@ -210,9 +210,9 @@ fn audit_3_2_and_3_3_goto_blanks_ctrl_enter_and_cse_array() {
     app.wb.sheet_mut(0).set(1, 2, Cell { value: Value::Number(3.0), formula: None });
     app.sel = (0, 3);
     app.sel_end = (0, 3);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.begin_edit(Some("=SUM(C1:C2*10)".into()));
-    app.cse_pending = true;
+    app.editor.cse_pending = true;
     assert!(app.commit_edit(None));
     assert!(!app.wb.sheet(0).arrays.is_empty(), "CSE 应登记为数组公式");
     assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(50.0));
@@ -348,11 +348,11 @@ fn audit_3_10_and_3_11_cross_sheet_trace_eval_formula_and_date_color_filter() {
     app.sel = (0, 1);
     app.sel_end = (0, 1);
     app.trace_precedents();
-    assert!(!app.cross_sheet_traces.is_empty(), "应记录跨表引用追踪");
+    assert!(!app.doc.analysis.cross_sheet_traces.is_empty(), "应记录跨表引用追踪");
 
     // 公式求值步进至最终结果 50
     app.open_evaluate_formula();
-    let dlg = app.eval_formula_dlg.as_mut().expect("应打开公式求值对话框");
+    let dlg = app.dialogs.formula.eval_formula_dlg.as_mut().expect("应打开公式求值对话框");
     for _ in 0..8 {
         if dlg.evaluator.current(&app.wb).done {
             break;
@@ -407,15 +407,15 @@ fn audit_4_2_4_6_4_8_modeless_find_theme_switch_and_ai_grid_preview() {
     // 4.2 非模态查找替换打开时 dialog_modal 必须保持 false，允许边看边编辑表格
     app.find.open = true;
     run_frame(&mut app, &ctx);
-    assert!(!app.dialog_modal, "查找替换应为非模态悬浮窗，不得锁住主网格");
+    assert!(!app.chrome.dialog_modal, "查找替换应为非模态悬浮窗，不得锁住主网格");
     app.find.open = false;
 
     // 4.6 运行时主题切换到深色，调色板与全局主题同步生效，切回浅色恢复
-    app.prefs.theme = theme::AppTheme::Dark as u8;
+    app.app.prefs.theme = theme::AppTheme::Dark as u8;
     run_frame(&mut app, &ctx);
     assert_eq!(theme::current_theme(), theme::AppTheme::Dark);
     assert!(theme::palette().theme.is_dark());
-    app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
     run_frame(&mut app, &ctx);
     assert_eq!(theme::current_theme(), theme::AppTheme::Light);
 
@@ -509,8 +509,8 @@ fn reg_h3_grouped_sheets_undo_protection_recalc_and_tab_isolation() {
     let ctx = egui::Context::default();
     let mut app = new_app(&ctx);
     app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
-    app.selected_sheets.insert(0);
-    app.selected_sheets.insert(1);
+    app.interaction.selected_sheets.insert(0);
+    app.interaction.selected_sheets.insert(1);
 
     // 1) 成组编辑写入数值与公式：两张表都写入且公式重算，单次 Ctrl+Z 同步撤销两张表
     app.sel = (0, 0);
@@ -543,14 +543,14 @@ fn reg_h3_grouped_sheets_undo_protection_recalc_and_tab_isolation() {
 
     // 3) 切换工作簿标签必须清空成组状态，避免误写新工作簿
     app.open_in_new_tab(std::path::PathBuf::new());
-    assert!(app.selected_sheets.is_empty());
+    assert!(app.interaction.selected_sheets.is_empty());
 }
 
 #[test]
 fn reg_h4_modeless_collab_panel_enter_does_not_trigger_share() {
     let ctx = egui::Context::default();
     let mut app = new_app(&ctx);
-    app.members_open = true;
+    app.dialogs.collab_chart_app.members_open = true;
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -631,9 +631,9 @@ fn reg_h5_l1_l2_f2_arrows_point_ref_ime_and_autocomplete_case() {
         ed.caret = ed.buf.chars().count();
         ed.mode = EditMode::Enter;
     }
-    app.pick_span = None;
-    app.pick_anchor = None;
-    app.pick_rect = None;
+    app.editor.pick_span = None;
+    app.editor.pick_anchor = None;
+    app.editor.pick_rect = None;
     app.step_formula_point_ref(1, 0, false, false);
     assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=C2+C2"));
     app.cancel_edit();
@@ -735,7 +735,7 @@ fn reg_h6_h7_repeat_action_tracking_and_keyboard_zoom_disabled() {
     };
     let mut frame = eframe::Frame::_new_kittest();
     let _ = ctx.run(raw_minus, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
-    assert!(app.shift_cells_dlg.is_some());
+    assert!(app.dialogs.cell_sheet.shift_cells_dlg.is_some());
     assert_eq!(ctx.zoom_factor(), z_before);
 }
 
@@ -795,7 +795,7 @@ fn reg_m2_cf_edit_and_scroll_same_frame_clears_stale_overlay() {
     }
     run_frame(&mut app, &ctx);
     assert!(
-        app.cf_cache.as_ref().is_some_and(|(_, m, _)| m.contains_key(&(0, 0))),
+        app.caches.cf_cache.as_ref().is_some_and(|(_, m, _)| m.contains_key(&(0, 0))),
         "初始 50>10 应命中条件格式"
     );
 
@@ -803,10 +803,10 @@ fn reg_m2_cf_edit_and_scroll_same_frame_clears_stale_overlay() {
     app.wb.sheet_mut(0).freeze = Some((1, 0));
     app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
     app.doc_gen = app.doc_gen.wrapping_add(1);
-    app.scroll.y += 40.0;
+    app.doc.view.scroll.y += 40.0;
     run_frame(&mut app, &ctx);
     assert!(
-        app.cf_cache.as_ref().is_some_and(|(_, m, _)| !m.contains_key(&(0, 0))),
+        app.caches.cf_cache.as_ref().is_some_and(|(_, m, _)| !m.contains_key(&(0, 0))),
         "同帧改值并滚动视口后不得残留 A1 的旧条件格式底色"
     );
 }
@@ -831,10 +831,10 @@ fn reg_m3_m4_m5_m6_restart_session_notice_theme_and_window_bounds() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     assert!(app.restore_restart_session());
     assert!(!sess.exists(), "重启会话文件必须被消费并删除");
-    assert_eq!(app.tabs.len(), 2, "应恢复全部标签页且不重复");
-    assert!(app.has_open_workbook && !app.show_start, "恢复的标签不得被开始页遮挡");
+    assert_eq!(app.workspace.tabs.len(), 2, "应恢复全部标签页且不重复");
+    assert!(app.workspace.has_open_workbook && !app.workspace.show_start, "恢复的标签不得被开始页遮挡");
     app.open_in_new_tab(p1.clone());
-    assert_eq!(app.tabs.len(), 2, "重复打开已在会话中的文件不应新增重复标签");
+    assert_eq!(app.workspace.tabs.len(), 2, "重复打开已在会话中的文件不应新增重复标签");
 
     // M4: 提示条按 target_doc_uid 绑定到所属标签，切换标签时隔离不串台
     let mut app2 = new_app(&ctx);
@@ -850,10 +850,10 @@ fn reg_m3_m4_m5_m6_restart_session_notice_theme_and_window_bounds() {
     app2.open_in_new_tab(std::path::PathBuf::new());
     let uid_b = app2.doc_uid;
     assert_ne!(uid_a, uid_b);
-    assert!(app2.notice.is_none(), "切到新标签后不应继续把标签 A 的报错挂在标签 B 上");
+    assert!(app2.doc.load.notice.is_none(), "切到新标签后不应继续把标签 A 的报错挂在标签 B 上");
     app2.switch_tab(0);
     assert_eq!(
-        app2.notice.as_ref().and_then(|n| n.target_doc_uid),
+        app2.doc.load.notice.as_ref().and_then(|n| n.target_doc_uid),
         Some(uid_a)
     );
 
@@ -932,7 +932,7 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     // 切换为 Warning 数据验证时，Ctrl+Enter 必须弹出带 fill_selection=true 的告警框，确认后才填满选区
     app.wb.sheet_mut(0).dv[0].error_style = sheetcore::dv::DvStyle::Warning;
     assert!(!app.commit_edit_fill_selection());
-    assert!(app.dv_alert.as_ref().is_some_and(|a| a.fill_selection));
+    assert!(app.editor.dv_alert.as_ref().is_some_and(|a| a.fill_selection));
     app.resolve_dv_alert(DvAlertChoice::Primary);
     assert_eq!(app.wb.sheet(0).value(3, 0), Value::Number(999.0));
     assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(999.0));
@@ -944,7 +944,7 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     app.sel = (0, 5);
     app.sel_end = (0, 5);
     app.begin_edit(Some("=SUM(E1:E2*10)".into()));
-    app.cse_pending = true;
+    app.editor.cse_pending = true;
     assert!(app.commit_edit(None));
     assert_eq!(app.wb.sheet(0).arrays.len(), 1);
     assert_eq!(app.wb.sheet(0).value(0, 5), Value::Number(50.0));
@@ -960,10 +960,10 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     app.sel = (6, 0);
     app.sel_end = (6, 1);
     app.merge_across();
-    assert!(app.merge_pending.as_ref().is_some_and(|p| p.across));
+    assert!(app.editor.merge_pending.as_ref().is_some_and(|p| p.across));
     assert_eq!(app.wb.sheet(0).value(6, 1), Value::Text("将被删".into()));
     app.merge_across();
-    assert!(app.merge_pending.is_none());
+    assert!(app.editor.merge_pending.is_none());
     assert_eq!(app.wb.sheet(0).value(6, 1), Value::Empty);
 
     // M8: 插入图表前若存在未完成重算，不得写出过期的公式缓存与高 calcId
@@ -1014,8 +1014,8 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     assert_eq!(app.wb.sheet(0).value(21, 0), Value::Number(88.0));
 
     app.ribbon_action("Help", &ctx);
-    assert!(app.help_open && !app.about_open);
-    app.help_open = false;
+    assert!(app.dialogs.collab_chart_app.help_open && !app.dialogs.collab_chart_app.about_open);
+    app.dialogs.collab_chart_app.help_open = false;
 
     drop(env);
 }
@@ -1099,14 +1099,14 @@ fn p0_bleeding_fixes_app_regression_suite() {
     app.wb.sheet_mut(0).protection = Some(prot);
     app.ctx_menu_run(CtxAct::ProtectSheet, 0, &ctx);
     assert!(
-        app.protect_dlg.as_ref().is_some_and(|d| d.unprotect),
+        app.dialogs.security.protect_dlg.as_ref().is_some_and(|d| d.unprotect),
         "CtxAct::ProtectSheet on protected sheet must open unprotect verification dialog"
     );
-    app.protect_dlg = None;
+    app.dialogs.security.protect_dlg = None;
     app.sel = (4, 0);
     app.sel_end = (4, 0);
     app.open_evaluate_formula();
-    assert!(app.eval_formula_dlg.is_none(), "hidden formula must not open Evaluate Formula");
+    assert!(app.dialogs.formula.eval_formula_dlg.is_none(), "hidden formula must not open Evaluate Formula");
     app.begin_edit(None);
     assert_eq!(
         app.editing.as_ref().map(|e| e.buf.as_str()),
@@ -1177,15 +1177,15 @@ fn p0_bleeding_fixes_app_regression_suite() {
     app.sel = (30, 0);
     app.sel_end = (30, 0);
     app.clip_copy(false, &ctx);
-    app.ps_op = 1; // stale Add
+    app.dialogs.cell_sheet.ps_op = 1; // stale Add
     app.sel = (30, 2);
     app.sel_end = (30, 2);
     app.wb.sheet_mut(0).set(30, 2, Cell { value: Value::Number(100.0), formula: None });
     app.ctx_menu_run(CtxAct::PasteValues, 0, &ctx);
     assert_eq!(app.wb.sheet(0).value(30, 2), Value::Number(5.0), "CtxAct::PasteValues must clear stale ps_op");
     // Now explicit Paste Special Add onto formula cell B31 (=5+5) wraps formula -> =(5+5)+5 = 15
-    app.ps_kind = 1;
-    app.ps_op = 1;
+    app.dialogs.cell_sheet.ps_kind = 1;
+    app.dialogs.cell_sheet.ps_op = 1;
     app.sel = (30, 1);
     app.sel_end = (30, 1);
     app.paste_special_apply(&ctx);

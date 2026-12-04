@@ -838,7 +838,7 @@ impl SheetApp {
     }
 
     pub(crate) fn copy_selection_as_picture(&mut self, _ctx: &egui::Context) {
-        if let Some(i) = self.chart_sel {
+        if let Some(i) = self.interaction.chart_sel {
             self.copy_chart_as_picture(i);
             return;
         }
@@ -865,12 +865,12 @@ impl SheetApp {
 
     fn set_picture_clipboard(&mut self, w: u32, h: u32, rgba: Vec<u8>, png: Vec<u8>, label: &str) {
         self.retire_previous_clipboard();
-        self.clip_pic = Some((w, h, png));
-        self.clip = None;
-        self.clip_stamp = None;
-        self.clip_seq = None;
-        self.clip_seq_pending_sync = false;
-        self.clip_copied_at = None;
+        self.clipboard.clip_pic = Some((w, h, png));
+        self.clipboard.clip = None;
+        self.clipboard.clip_stamp = None;
+        self.clipboard.clip_seq = None;
+        self.clipboard.clip_seq_pending_sync = false;
+        self.clipboard.clip_copied_at = None;
         #[cfg(not(test))]
         {
             let img = arboard::ImageData {
@@ -924,13 +924,13 @@ impl SheetApp {
         if let Ok(mut cb) = arboard::Clipboard::new() {
             let _ = cb.set_text(tsv.clone());
         }
-        self.clip_pic = None;
-        self.clip_stamp = Some(tsv);
-        self.clip_seq = crate::current_os_clipboard_seq();
-        self.clip_seq_pending_sync = true;
-        self.clip_outline.set_source(self.doc_uid, self.wb.sheet(self.sheet_idx).identity);
-        self.clip_copied_at = Some(std::time::Instant::now());
-        self.clip = Some(Clip { deferred: None,
+        self.clipboard.clip_pic = None;
+        self.clipboard.clip_stamp = Some(tsv);
+        self.clipboard.clip_seq = crate::current_os_clipboard_seq();
+        self.clipboard.clip_seq_pending_sync = true;
+        self.clipboard.clip_outline.set_source(self.doc_uid, self.wb.sheet(self.sheet_idx).identity);
+        self.clipboard.clip_copied_at = Some(std::time::Instant::now());
+        self.clipboard.clip = Some(Clip { deferred: None,
             source_rows: None,
             source_cols: None,
             sheet: self.sheet_idx,
@@ -947,7 +947,7 @@ impl SheetApp {
             return;
         }
         let mut decoded: Option<(u32, u32, Vec<u8>)> = None;
-        if let Some((w, h, png)) = self.clip_pic.clone() {
+        if let Some((w, h, png)) = self.clipboard.clip_pic.clone() {
             decoded = Some((w, h, png));
         } else if let Some(clip) = self.internal_clip_for(self.system_paste_text().as_deref(), true) {
             if crate::office_clipboard::delayed::is_full_columns(clip.rect) {
@@ -1007,7 +1007,7 @@ impl SheetApp {
             ..Default::default()
         });
         self.pic_commit("粘贴为图片", before);
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.status = format!("已粘贴为图片（{w}×{h} px，可用 Delete 删除或 Ctrl+Z 撤销）");
     }
 
@@ -1027,14 +1027,14 @@ impl SheetApp {
             PasteMode::NoBorders => self.apply_wps_paste_variant(ctx, PasteMode::NoBorders),
             PasteMode::ColWidths => self.apply_wps_paste_variant(ctx, PasteMode::ColWidths),
             PasteMode::Transpose => {
-                self.ps_kind = 0;
-                self.ps_transpose = true;
-                self.ps_op = 0;
-                let prev_skip = self.ps_skip_blanks;
-                self.ps_skip_blanks = false;
+                self.dialogs.cell_sheet.ps_kind = 0;
+                self.dialogs.cell_sheet.ps_transpose = true;
+                self.dialogs.cell_sheet.ps_op = 0;
+                let prev_skip = self.dialogs.cell_sheet.ps_skip_blanks;
+                self.dialogs.cell_sheet.ps_skip_blanks = false;
                 self.paste_special_apply(ctx);
-                self.ps_transpose = false;
-                self.ps_skip_blanks = prev_skip;
+                self.dialogs.cell_sheet.ps_transpose = false;
+                self.dialogs.cell_sheet.ps_skip_blanks = prev_skip;
             }
             PasteMode::Link => self.paste_link(),
             PasteMode::AsPicture => self.paste_as_picture(ctx),
@@ -1068,7 +1068,7 @@ impl SheetApp {
         }
         let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
-        let internal = self.clip.as_ref().filter(|_| use_internal).cloned();
+        let internal = self.clipboard.clip.as_ref().filter(|_| use_internal).cloned();
         let deferred_remap = if self.is_cross_doc_clip() {
             internal.as_ref().and_then(|clip| clip.deferred.clone())
         } else {
@@ -1278,9 +1278,9 @@ impl SheetApp {
         let tile = (base_rows, base_cols);
         let size = (rows, cols);
         let carry_cf = coords.is_some() && matches!(mode,PasteMode::Formats | PasteMode::ValuesSourceFmt | PasteMode::NoBorders | PasteMode::ColWidths)
-            && self.clip_cf.touches(&self.wb.sheet(si).cf,c0,tile,size,|i|dst_rows.at(i),false,None);
-        let carry_dv = use_internal && self.clip_metadata_captured && matches!(mode, PasteMode::NoBorders | PasteMode::ColWidths)
-            && self.clip_dv.touches(self.wb.sheet(si), c0, tile, size, |i| dst_rows.at(i), false, None);
+            && self.clipboard.clip_cf.touches(&self.wb.sheet(si).cf,c0,tile,size,|i|dst_rows.at(i),false,None);
+        let carry_dv = use_internal && self.clipboard.clip_metadata_captured && matches!(mode, PasteMode::NoBorders | PasteMode::ColWidths)
+            && self.clipboard.clip_dv.touches(self.wb.sheet(si), c0, tile, size, |i| dst_rows.at(i), false, None);
         if !self.can_paste_rules(carry_cf) || !self.can_paste_validations_for_paste(carry_dv) { return; }
         let mut last_rules = self.last_paste_rules(coords.is_some(),tile);
         let mut last_dv = self.last_paste_validations(use_internal, tile);
@@ -1365,7 +1365,7 @@ impl SheetApp {
                 }
                 if let Some(nsid) = new_style_id {
                     self.wb.sheet_mut(si).set_style(r, c, nsid);
-                    if self.net.is_some() || self.room_lost {
+                    if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(nsid).clone()));
                         if !write_cell { touched_cells.push((si, r, c)); }
                     }
@@ -1393,11 +1393,11 @@ impl SheetApp {
             _ => "粘贴",
         };
         if carry_cf {
-            self.clip_cf.paste(self.wb.sheet_mut(si),c0,tile,size,|i|dst_rows.at(i),false,None);
+            self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),c0,tile,size,|i|dst_rows.at(i),false,None);
         }
         if carry_dv {
             let sh = self.wb.sheet_mut(si);
-            self.clip_dv.paste(sh, c0, tile, size, |i| dst_rows.at(i), false, None);
+            self.clipboard.clip_dv.paste(sh, c0, tile, size, |i| dst_rows.at(i), false, None);
             if let Some(dv) = &mut last_dv { dv.record_applied(sh); }
         }
         let badge_mode = match mode {
@@ -1443,7 +1443,7 @@ impl SheetApp {
         if !touched_cells.is_empty() {
             self.recalc_and_broadcast(&touched_cells);
         }
-        self.last_paste = badge;
+        self.editor.last_paste = badge;
         self.sel_end = (last_row, c0 + cols - 1);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -1546,7 +1546,7 @@ impl SheetApp {
             }
         }
         self.txn_end("粘贴链接", txn);
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.recalc_and_broadcast(&touched);
         self.sel_end = (dst_rows.at(total_rows - 1), c0 + total_cols - 1);
         self.wb.dirty = true;
@@ -1555,7 +1555,7 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_paste_special_wps(&mut self, ctx: &egui::Context) {
-        if !self.paste_special {
+        if !self.dialogs.cell_sheet.paste_special {
             return;
         }
         let mut open = true;
@@ -1574,7 +1574,7 @@ impl SheetApp {
                     (3, "格式"),
                     (8, "批注"),
                 ] {
-                    cols[0].radio_value(&mut self.ps_kind, v, lbl);
+                    cols[0].radio_value(&mut self.dialogs.cell_sheet.ps_kind, v, lbl);
                 }
                 for &(v, lbl) in &[
                     (9u8, "数据验证"),
@@ -1583,7 +1583,7 @@ impl SheetApp {
                     (6, "值和数字格式"),
                     (7, "公式和数字格式"),
                 ] {
-                    cols[1].radio_value(&mut self.ps_kind, v, lbl);
+                    cols[1].radio_value(&mut self.dialogs.cell_sheet.ps_kind, v, lbl);
                 }
             });
 
@@ -1591,15 +1591,15 @@ impl SheetApp {
             ui.label(RichText::new("运算").font(ui_kit::bold(ui_kit::T_BODY)));
             ui.horizontal_wrapped(|ui| {
                 for &(v, lbl) in &[(0u8, "无"), (1, "加"), (2, "减"), (3, "乘"), (4, "除")] {
-                    ui.radio_value(&mut self.ps_op, v, lbl);
+                    ui.radio_value(&mut self.dialogs.cell_sheet.ps_op, v, lbl);
                 }
             });
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.ps_skip_blanks, "跳过空单元格");
+                ui.checkbox(&mut self.dialogs.cell_sheet.ps_skip_blanks, "跳过空单元格");
                 ui.add_space(16.0);
-                ui.checkbox(&mut self.ps_transpose, "转置（行列互换）");
+                ui.checkbox(&mut self.dialogs.cell_sheet.ps_transpose, "转置（行列互换）");
             });
 
             ui.add_space(4.0);
@@ -1628,7 +1628,7 @@ impl SheetApp {
         if close {
             open = false;
         }
-        self.paste_special = open;
+        self.dialogs.cell_sheet.paste_special = open;
     }
 
     // ========================================================================
@@ -1771,8 +1771,8 @@ impl SheetApp {
                 if !sample.is_empty() {
                     self.record_revision_sample("向上填充", &sample, changed.max(1));
                 }
-                self.wb.calc_manual |= self.manual_calc;
-                let recalc = if has_formula || !self.deps.is_empty() {
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
+                let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -1879,7 +1879,7 @@ impl SheetApp {
                 None,
                 refs,
             );
-            self.invalid_gen = u64::MAX;
+            self.caches.invalid_gen = u64::MAX;
         } else {
             self.txn_end("向上填充", txn);
         }
@@ -2010,8 +2010,8 @@ impl SheetApp {
                 if !sample.is_empty() {
                     self.record_revision_sample("向左填充", &sample, changed.max(1));
                 }
-                self.wb.calc_manual |= self.manual_calc;
-                let recalc = if has_formula || !self.deps.is_empty() {
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
+                let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -2117,7 +2117,7 @@ impl SheetApp {
                 None,
                 refs,
             );
-            self.invalid_gen = u64::MAX;
+            self.caches.invalid_gen = u64::MAX;
         } else {
             self.txn_end("向左填充", txn);
         }
@@ -2131,7 +2131,7 @@ impl SheetApp {
     pub(crate) fn open_fill_series_dlg(&mut self) {
         let (r1, c1, r2, c2) = self.sel_rect();
         let by_row = c2 - c1 > r2 - r1;
-        self.fill_series_dlg = Some(FillSeriesDlgState {
+        self.dialogs.cell_sheet.fill_series_dlg = Some(FillSeriesDlgState {
             by_row,
             kind: 0,
             date_unit: 0,
@@ -2143,7 +2143,7 @@ impl SheetApp {
     pub(crate) fn fill_quick_series(&mut self, preset: SeriesPreset) {
         let (r1, c1, r2, c2) = self.sel_rect();
         if r1 == r2 && c1 == c2 {
-            self.fill_series_dlg = Some(FillSeriesDlgState {
+            self.dialogs.cell_sheet.fill_series_dlg = Some(FillSeriesDlgState {
                 by_row: false,
                 kind: match preset {
                     SeriesPreset::Linear => 0,
@@ -2466,8 +2466,8 @@ impl SheetApp {
             }
             if written > 0 {
                 self.record_revision_sample("序列填充", &sample, written);
-                self.wb.calc_manual |= self.manual_calc;
-                let recalc = if !self.deps.is_empty() {
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
+                let recalc = if !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -2591,7 +2591,7 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_fill_series_dlg(&mut self, ctx: &egui::Context) {
-        let Some(mut st) = self.fill_series_dlg.take() else { return };
+        let Some(mut st) = self.dialogs.cell_sheet.fill_series_dlg.take() else { return };
         let mut open = true;
         let mut apply = false;
         let mut close = false;
@@ -2643,7 +2643,7 @@ impl SheetApp {
             close = true;
         }
         if open && !close {
-            self.fill_series_dlg = Some(st);
+            self.dialogs.cell_sheet.fill_series_dlg = Some(st);
         }
     }
 
@@ -2676,7 +2676,7 @@ impl SheetApp {
     pub(crate) fn open_goto_dlg(&mut self, tab: u8) {
         // 优先预填最近一次跳转前位置（goto_history 栈顶），使 F5 / Ctrl+G 直接回车可返回原位
         let default_ref = self
-            .goto_history
+            .doc.analysis.goto_history
             .iter()
             .rev()
             .find_map(|&(hsi, hr, hc)| {
@@ -2687,7 +2687,7 @@ impl SheetApp {
                 }
             })
             .unwrap_or_else(|| cell_name(self.sel.0, self.sel.1));
-        self.goto_dlg = Some(GotoDlgState {
+        self.dialogs.cell_sheet.goto_dlg = Some(GotoDlgState {
             tab,
             target_ref: default_ref,
             special: SpecialTarget::Blanks,
@@ -2729,7 +2729,7 @@ impl SheetApp {
         opts: SpecialOptions,
     ) {
         self.commit_edit(None);
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         let si = self.sheet_idx;
         // 特殊快捷目标：直接求目标区域/对象，无需逐格扫描
         match target {
@@ -2738,7 +2738,7 @@ impl SheetApp {
                 self.push_goto_history(si, self.sel.0, self.sel.1);
                 self.sel = (r1, c1);
                 self.sel_end = (r2, c2);
-                self.extra_sel.clear();
+                self.doc.view.extra_sel.clear();
                 self.ensure_visible();
                 self.status = format!("已选中当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2));
                 return;
@@ -2757,7 +2757,7 @@ impl SheetApp {
                 self.push_goto_history(si, self.sel.0, self.sel.1);
                 self.sel = (mr, mc);
                 self.sel_end = (mr, mc);
-                self.extra_sel.clear();
+                self.doc.view.extra_sel.clear();
                 self.ensure_visible();
                 self.status = format!("已定位到最后一个单元格 {}", cell_name(mr, mc));
                 return;
@@ -2783,7 +2783,7 @@ impl SheetApp {
                     self.push_goto_history(si, ar, ac);
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);
-                    self.extra_sel.clear();
+                    self.doc.view.extra_sel.clear();
                     self.ensure_visible();
                     self.status = format!("已选中当前数组 {}:{}", cell_name(r1, c1), cell_name(r2, c2));
                 } else {
@@ -2801,17 +2801,17 @@ impl SheetApp {
                     self.status = "当前工作表未找到任何对象".into();
                     return;
                 }
-                self.pic_sel = None;
-                self.tb_sel = None;
-                self.chart_sel = None;
+                self.interaction.pic_sel = None;
+                self.interaction.tb_sel = None;
+                self.interaction.chart_sel = None;
                 let picked = if np > 0 {
-                    self.pic_sel = Some(0);
+                    self.interaction.pic_sel = Some(0);
                     "图片"
                 } else if nt > 0 {
-                    self.tb_sel = Some(0);
+                    self.interaction.tb_sel = Some(0);
                     "文本框"
                 } else {
-                    self.chart_sel = Some(0);
+                    self.interaction.chart_sel = Some(0);
                     "图表"
                 };
                 self.status = format!(
@@ -2970,7 +2970,7 @@ impl SheetApp {
             let first = rects.remove(0);
             self.sel = (first.0, first.1);
             self.sel_end = (first.2, first.3);
-            self.extra_sel = rects;
+            self.doc.view.extra_sel = rects;
             self.ensure_visible();
             self.status = format!("已选中 {merge_cnt} 个「合并单元格」区域");
             return;
@@ -3224,13 +3224,13 @@ impl SheetApp {
         let first = merged.remove(0);
         self.sel = (first.0, first.1);
         self.sel_end = (first.2, first.3);
-        self.extra_sel = merged;
+        self.doc.view.extra_sel = merged;
         self.ensure_visible();
         self.status = format!("已选中 {count} 个「{}」单元格", target.label());
     }
 
     pub(crate) fn draw_goto_dlg(&mut self, ctx: &egui::Context) {
-        let Some(mut st) = self.goto_dlg.take() else { return };
+        let Some(mut st) = self.dialogs.cell_sheet.goto_dlg.take() else { return };
         let mut open = true;
         let mut close = false;
         let mut exec_ref = false;
@@ -3252,7 +3252,7 @@ impl SheetApp {
 
         // 收集历史记录、已定义名称与表格名供一键点击/双击定位
         let mut quick_items: Vec<(String, String)> = Vec::new();
-        for &(hsi, hr, hc) in self.goto_history.iter().rev().take(8) {
+        for &(hsi, hr, hc) in self.doc.analysis.goto_history.iter().rev().take(8) {
             if let Some(rtxt) = self.format_goto_history_ref(hsi, hr, hc) {
                 if !quick_items.iter().any(|(v, _)| v == &rtxt) {
                     quick_items.push((rtxt.clone(), format!("[历史] {rtxt}")));
@@ -3485,7 +3485,7 @@ impl SheetApp {
             close = true;
         }
         if open && !close {
-            self.goto_dlg = Some(st);
+            self.dialogs.cell_sheet.goto_dlg = Some(st);
         } else {
             release_dlg_focus(ctx);
         }
@@ -3534,7 +3534,7 @@ impl SheetApp {
         } else {
             cur_txt
         };
-        self.cf_rule_dlg = Some(CfRuleDlgState {
+        self.dialogs.cell_sheet.cf_rule_dlg = Some(CfRuleDlgState {
             edit_target: None,
             sqref: self.sel_sqref_string(),
             op,
@@ -3683,11 +3683,11 @@ impl SheetApp {
                 st.icon_show_value = *show_value;
             }
         }
-        self.cf_rule_dlg = Some(st);
+        self.dialogs.cell_sheet.cf_rule_dlg = Some(st);
     }
 
     pub(crate) fn draw_cf_rule_dlg(&mut self, ctx: &egui::Context) {
-        let Some(mut st) = self.cf_rule_dlg.take() else { return };
+        let Some(mut st) = self.dialogs.cell_sheet.cf_rule_dlg.take() else { return };
         let mut open = true;
         let mut apply = false;
         let mut close = false;
@@ -3968,7 +3968,7 @@ impl SheetApp {
             close = true;
         }
         if open && !close {
-            self.cf_rule_dlg = Some(st);
+            self.dialogs.cell_sheet.cf_rule_dlg = Some(st);
         }
     }
 
@@ -4601,7 +4601,7 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
-        if self.deps_pending {
+        if self.doc.calc.deps_pending {
             self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
             return;
         }
@@ -4844,12 +4844,12 @@ impl SheetApp {
             }
         }
         if !removed_pic_indices.is_empty() {
-            self.pic_sel = None;
-            self.pic_crop_dlg = None;
+            self.interaction.pic_sel = None;
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
         if !removed_tb_indices.is_empty() {
-            self.tb_sel = None;
-            self.tb_dlg = None;
+            self.interaction.tb_sel = None;
+            self.dialogs.collab_chart_app.tb_dlg = None;
         }
         let after_pics = self.wb.sheet(si).pictures.clone();
         let after_tbs = self.wb.sheet(si).textboxes.clone();

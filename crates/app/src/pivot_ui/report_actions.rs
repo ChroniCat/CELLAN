@@ -344,7 +344,7 @@ impl SheetApp {
         self.load_sheet_view(dst);
         self.sel = anchor;
         self.sel_end = anchor;
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.ensure_visible();
         self.sync_pivot_sidebar_selection();
         self.status = format!("已将「{name}」移动到 {dst_name}!{}", cell_name(r, c));

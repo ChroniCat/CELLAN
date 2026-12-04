@@ -96,7 +96,7 @@ fn input_text(book: &Workbook, sheet: &Sheet, pos: (u32, u32)) -> String {
 
 impl SheetApp {
     pub(super) fn workbook_draft_window(&self, doc: Option<u64>) -> Option<egui::ViewportId> {
-        self.workbook_windows
+        self.workspace.workbook_windows
             .iter()
             .find(|w| {
                 doc.is_none_or(|id| id == w.doc)
@@ -111,11 +111,11 @@ impl SheetApp {
         let Some(slot) = self.find_tab_by_uid(doc) else {
             return;
         };
-        let (sheet, selected) = match &self.tabs[slot] {
+        let (sheet, selected) = match &self.workspace.tabs[slot] {
             TabSlot::Active => (self.wb.sheet(self.sheet_idx).identity, self.sel),
-            TabSlot::Parked(p) => (p.wb.sheet(p.sheet_idx).identity, p.sel),
+            TabSlot::Parked(p) => (p.core.wb.sheet(p.core.sheet_idx).identity, p.core.sel),
         };
-        self.workbook_windows.push(WorkbookWindow {
+        self.workspace.workbook_windows.push(WorkbookWindow {
             id: egui::ViewportId::from_hash_of(("workbook", crate::next_doc_uid())),
             doc,
             sheet,
@@ -128,15 +128,15 @@ impl SheetApp {
     }
 
     pub(super) fn show_workbook_windows(&mut self, ctx: &egui::Context) {
-        let mut windows = std::mem::take(&mut self.workbook_windows);
+        let mut windows = std::mem::take(&mut self.workspace.workbook_windows);
         windows.retain_mut(|w| {
             let Some(slot) = self.find_tab_by_uid(w.doc) else {
                 return w.show_unavailable_draft(ctx);
             };
             let title = format!("{} · 工作簿窗口", self.tab_title(slot));
-            let book = match &self.tabs[slot] {
+            let book = match &self.workspace.tabs[slot] {
                 TabSlot::Active => &self.wb,
-                TabSlot::Parked(p) => &p.wb,
+                TabSlot::Parked(p) => &p.core.wb,
             };
             let Some(first) = book.sheets.iter().find(|s| !s.hidden) else {
                 return w.show_unavailable_draft(ctx);
@@ -163,9 +163,9 @@ impl SheetApp {
                     .with_min_inner_size([360., 240.]),
                 |ctx, _| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let (book, generation) = match &mut self.tabs[slot] {
+                        let (book, generation) = match &mut self.workspace.tabs[slot] {
                             TabSlot::Active => (&mut self.wb, self.doc_gen),
-                            TabSlot::Parked(p) => (&mut p.wb, p.doc_gen),
+                            TabSlot::Parked(p) => (&mut p.core.wb, p.core.doc_gen),
                         };
                         let sheet_idx = book
                             .sheets
@@ -245,7 +245,7 @@ impl SheetApp {
                                 Box::new(SheetApp::new_with_prefs(
                                     ctx,
                                     None,
-                                    Some(self.prefs.clone()),
+                                    Some(self.app.prefs.clone()),
                                 ))
                             });
                             canvas.doc_gen = generation;
@@ -253,16 +253,16 @@ impl SheetApp {
                             canvas.sheet_idx = sheet_idx;
                             canvas.sel = w.selected;
                             canvas.sel_end = w.selected;
-                            canvas.detached_pick = None;
+                            canvas.workspace.detached_pick = None;
                             // All viewport state, input, image caches and paint geometry belong to this canvas.
                             // Borrow the live model just for drawing; writes use the owning document's transaction pipeline.
                             std::mem::swap(book, &mut canvas.wb);
-                            std::mem::swap(&mut self.image_links, &mut canvas.image_links);
+                            std::mem::swap(&mut self.caches.image_links, &mut canvas.caches.image_links);
                             canvas.draw_grid_contents(ui, ctx, true);
-                            std::mem::swap(&mut self.image_links, &mut canvas.image_links);
+                            std::mem::swap(&mut self.caches.image_links, &mut canvas.caches.image_links);
                             std::mem::swap(book, &mut canvas.wb);
                             if let Some((pos, edit)) =
-                                canvas.detached_pick.take().filter(|_| w.draft.is_none())
+                                canvas.workspace.detached_pick.take().filter(|_| w.draft.is_none())
                             {
                                 w.selected = pos;
                                 if edit {
@@ -290,14 +290,14 @@ impl SheetApp {
             );
             if let Some(redo) = undo {
                 let previous = self.doc_uid;
-                if self.editing.is_some() || self.dv_alert.is_some() {
+                if self.editing.is_some() || self.editor.dv_alert.is_some() {
                     w.notice = "请先完成主窗口中正在编辑的单元格".into();
                 } else {
                     self.switch_tab(slot);
                     if self.doc_uid == w.doc {
                         let main_sheet = self.wb.sheet(self.sheet_idx).identity;
                         self.remember_sheet_view_for(main_sheet);
-                        let main_view = self.sheet_views[&main_sheet].clone();
+                        let main_view = self.doc.view.sheet_views[&main_sheet].clone();
                         self.do_undo(redo);
                         w.notice.clone_from(&self.status);
                         if let Some(idx) = self
@@ -306,7 +306,7 @@ impl SheetApp {
                             .iter()
                             .position(|sh| sh.identity == main_sheet && !sh.hidden)
                         {
-                            self.sheet_views.insert(main_sheet, main_view);
+                            self.doc.view.sheet_views.insert(main_sheet, main_view);
                             self.load_sheet_view(idx);
                         }
                     }
@@ -328,7 +328,7 @@ impl SheetApp {
             }
             !close
         });
-        self.workbook_windows = windows;
+        self.workspace.workbook_windows = windows;
     }
 
     pub(super) fn commit_window_input(
@@ -339,7 +339,7 @@ impl SheetApp {
         old: &DraftSource,
         input: String,
     ) -> Result<(), String> {
-        if self.editing.is_some() || self.dv_alert.is_some() {
+        if self.editing.is_some() || self.editor.dv_alert.is_some() {
             return Err("请先完成主窗口中正在编辑的单元格".into());
         }
         let previous = self.doc_uid;
@@ -349,9 +349,9 @@ impl SheetApp {
             return Err(self.status.clone());
         }
         let previous_si = self.sheet_idx;
-        let previous_sel = (self.sel, self.sel_end, std::mem::take(&mut self.extra_sel));
-        let grouped = std::mem::take(&mut self.selected_sheets);
-        let scroll = (self.scroll, self.scroll_target);
+        let previous_sel = (self.sel, self.sel_end, std::mem::take(&mut self.doc.view.extra_sel));
+        let grouped = std::mem::take(&mut self.interaction.selected_sheets);
+        let scroll = (self.doc.view.scroll, self.interaction.scroll_target);
         let result = (|| {
             let si = self
                 .wb
@@ -378,18 +378,18 @@ impl SheetApp {
             ed.buf = input;
             if !self.commit_edit(None) {
                 // A validation confirmation stays attached to the document and cell that opened it.
-                if self.dv_alert.is_none() {
+                if self.editor.dv_alert.is_none() {
                     self.cancel_edit();
                 }
                 return Err(self.status.clone());
             }
             Ok(())
         })();
-        self.selected_sheets = grouped;
-        if self.dv_alert.is_none() {
+        self.interaction.selected_sheets = grouped;
+        if self.editor.dv_alert.is_none() {
             self.sheet_idx = previous_si;
-            (self.scroll, self.scroll_target) = scroll;
-            (self.sel, self.sel_end, self.extra_sel) = previous_sel;
+            (self.doc.view.scroll, self.interaction.scroll_target) = scroll;
+            (self.sel, self.sel_end, self.doc.view.extra_sel) = previous_sel;
             if let Some(slot) = self.find_tab_by_uid(previous) {
                 self.switch_tab(slot);
             }
@@ -452,22 +452,22 @@ impl SheetApp {
         let key = (self.doc_uid, self.wb.sheet(self.sheet_idx).identity);
         let (cols, rows) = self.view_axes();
         let mut panes = self
-            .split_grids
+            .workspace.split_grids
             .remove(&key)
             .map(|mut panes| {
-                panes.offsets[panes.active] = self.scroll;
+                panes.offsets[panes.active] = self.doc.view.scroll;
                 panes
             })
             .unwrap_or_else(|| {
                 let displacement = Vec2::new(
-                    (cols.pos(split.1) - self.scroll.x).clamp(0., rect.width().max(0.)),
-                    (rows.pos(split.0) - self.scroll.y).clamp(0., rect.height().max(0.)),
+                    (cols.pos(split.1) - self.doc.view.scroll.x).clamp(0., rect.width().max(0.)),
+                    (rows.pos(split.0) - self.doc.view.scroll.y).clamp(0., rect.height().max(0.)),
                 );
                 let offsets = [
-                    self.scroll,
-                    self.scroll + Vec2::new(displacement.x, 0.),
-                    self.scroll + Vec2::new(0., displacement.y),
-                    self.scroll + displacement,
+                    self.doc.view.scroll,
+                    self.doc.view.scroll + Vec2::new(displacement.x, 0.),
+                    self.doc.view.scroll + Vec2::new(0., displacement.y),
+                    self.doc.view.scroll + displacement,
                 ];
                 SplitGrid {
                     sizes: displacement + Vec2::new(crate::HEAD_W, crate::HEAD_H),
@@ -567,17 +567,17 @@ impl SheetApp {
             .editing
             .as_ref()
             .is_some_and(|ed| ed.buf.starts_with('='));
-        if !self.dialog_modal
-            && !self.palette_open
-            && !self.file_menu_open
-            && self.ctx_menu.is_none()
+        if !self.chrome.dialog_modal
+            && !self.chrome.palette_open
+            && !self.chrome.file_menu_open
+            && self.interaction.ctx_menu.is_none()
             && let Some(pos) = ctx.input(|i| {
                 i.pointer
                     .any_pressed()
                     .then(|| i.pointer.interact_pos())
                     .flatten()
             })
-            && !self.ctx_rects.iter().any(|r| r.contains(pos))
+            && !self.interaction.ctx_rects.iter().any(|r| r.contains(pos))
             && !crate::ui_kit::pointer_over_floating_window(ctx, pos)
             && ctx
                 .layer_id_at(pos)
@@ -591,8 +591,8 @@ impl SheetApp {
         // The active pane renders last so keyboard navigation and the formula editor retain its geometry.
         tiles.sort_by_key(|(i, _)| *i == panes.active);
         for (i, tile) in tiles {
-            self.scroll = panes.offsets[i];
-            self.scroll_target = None;
+            self.doc.view.scroll = panes.offsets[i];
+            self.interaction.scroll_target = None;
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("split_grid", key, i))
@@ -601,15 +601,15 @@ impl SheetApp {
             child.set_clip_rect(tile.intersect(ui.clip_rect()));
             self.draw_grid_contents(&mut child, ctx, i != panes.active);
             // Keep wheel scrolling responsive when another quadrant has keyboard focus.
-            panes.offsets[i] = self.scroll_target.take().unwrap_or(self.scroll);
+            panes.offsets[i] = self.interaction.scroll_target.take().unwrap_or(self.doc.view.scroll);
         }
         for bar in bars {
             ui.painter().rect_filled(bar, 0., Color32::from_gray(160));
         }
-        self.scroll = panes.offsets[panes.active];
-        self.split_scroll = panes.offsets[0];
-        self.split_grids.insert(key, panes);
-        self.split_panes = Some(split);
+        self.doc.view.scroll = panes.offsets[panes.active];
+        self.doc.view.split_scroll = panes.offsets[0];
+        self.workspace.split_grids.insert(key, panes);
+        self.doc.view.split_panes = Some(split);
     }
 }
 
@@ -627,7 +627,7 @@ mod window_and_object_review {
         let _env = crate::test_env::TestEnv::new("edit-detached-workbook");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.has_open_workbook = true;
+        app.workspace.has_open_workbook = true;
         app.open_workbook_window(app.doc_uid);
         let original = DraftSource::capture(&app.wb, &app.wb.sheets[0], (1, 1));
         let doc = app.doc_uid;
@@ -694,8 +694,8 @@ mod window_and_object_review {
 
         app.open_workbook_window(doc);
         let source = DraftSource::capture(&app.wb, &app.wb.sheets[0], pos);
-        app.workbook_windows[0].draft = Some((source, crate::EditState::new("未提交".into())));
-        let window = app.workbook_windows[0].id;
+        app.workspace.workbook_windows[0].draft = Some((source, crate::EditState::new("未提交".into())));
+        let window = app.workspace.workbook_windows[0].id;
         app.wb.sheets.push(Sheet::new("其它"));
         app.wb.sheets[0].hidden = true;
         let frame = |app: &mut SheetApp| {
@@ -708,7 +708,7 @@ mod window_and_object_review {
         app.wb.sheets.remove(0);
         frame(&mut app);
         assert_eq!(
-            app.workbook_windows[0].draft.as_ref().unwrap().1.buf,
+            app.workspace.workbook_windows[0].draft.as_ref().unwrap().1.buf,
             "未提交"
         );
         app.request_close_tab(0);
@@ -716,7 +716,7 @@ mod window_and_object_review {
         app.doc_uid = crate::next_doc_uid(); // Simulate an owner removed outside the tab UI.
         frame(&mut app);
         assert_eq!(
-            app.workbook_windows[0].draft.as_ref().unwrap().1.buf,
+            app.workspace.workbook_windows[0].draft.as_ref().unwrap().1.buf,
             "未提交"
         );
     }
@@ -765,7 +765,7 @@ mod window_and_object_review {
         };
         frame(&mut app, vec![key(egui::Key::F2, Default::default())]);
         frame(&mut app, vec![]);
-        assert!(app.workbook_windows[0].draft.is_some());
+        assert!(app.workspace.workbook_windows[0].draft.is_some());
         frame(
             &mut app,
             vec![
@@ -773,7 +773,7 @@ mod window_and_object_review {
                 key(egui::Key::Enter, Default::default()),
             ],
         );
-        assert!(app.workbook_windows[0].draft.is_some());
+        assert!(app.workspace.workbook_windows[0].draft.is_some());
         frame(
             &mut app,
             vec![
@@ -781,9 +781,9 @@ mod window_and_object_review {
                 key(egui::Key::Enter, Default::default()),
             ],
         );
-        assert!(app.workbook_windows[0].draft.is_some());
+        assert!(app.workspace.workbook_windows[0].draft.is_some());
         frame(&mut app, vec![key(egui::Key::Enter, Default::default())]);
-        assert!(app.workbook_windows[0].draft.is_none());
+        assert!(app.workspace.workbook_windows[0].draft.is_none());
         assert_eq!(app.sel, (8, 9));
         assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("金".into()));
         frame(&mut app, vec![key(egui::Key::Z, egui::Modifiers::COMMAND)]);
@@ -861,7 +861,7 @@ mod window_and_object_review {
             },
         );
         app.copy_selection_as_picture(&ctx);
-        let (w, h, bytes) = app.clip_pic.as_ref().expect("chart PNG");
+        let (w, h, bytes) = app.clipboard.clip_pic.as_ref().expect("chart PNG");
         assert!(*w > 100 && *h > 100 && bytes.starts_with(b"\x89PNG"));
         app.do_undo(false);
         assert_eq!(app.wb.sheets[0].charts[1].rotation, 0);
@@ -938,7 +938,7 @@ mod window_and_object_review {
             .collect::<Vec<_>>()
         };
         let original = edges(&app);
-        let origin = app.last_pane + Vec2::new(crate::HEAD_W, crate::HEAD_H);
+        let origin = app.interaction.last_pane + Vec2::new(crate::HEAD_W, crate::HEAD_H);
         let rect = Rect::from_min_max(
             origin + Vec2::new(original[0], original[1]),
             origin + Vec2::new(original[2], original[3]),
@@ -953,7 +953,7 @@ mod window_and_object_review {
             (rect.left_bottom(), [true, false, false, true]),
             (rect.left_center(), [true, false, false, false]),
         ] {
-            app.pic_sel = Some(0);
+            app.interaction.pic_sel = Some(0);
             frame(&mut app, vec![egui::Event::PointerMoved(handle)]);
             frame(&mut app, pointer(handle, true));
             let end = handle + Vec2::new(13., 11.);
@@ -976,8 +976,8 @@ mod window_and_object_review {
         let _env = crate::test_env::TestEnv::new("page-preview-edge-drag");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.view_mode = 2;
-        app.show_pages = false;
+        app.doc.view.view_mode = 2;
+        app.doc.view.show_pages = false;
         app.wb.sheets[0].page.print_area = Some((0, 0, 40, 8));
         app.wb.sheets[0].page.row_breaks = vec![10, 30];
         let draw = |app: &mut SheetApp, events: Vec<egui::Event>| {
@@ -991,14 +991,14 @@ mod window_and_object_review {
             });
         };
         draw(&mut app, vec![]);
-        let g = &app.page_geometry.as_ref().unwrap().2;
+        let g = &app.caches.page_geometry.as_ref().unwrap().2;
         let old = egui::pos2(
-            app.last_pane.x + 150.,
-            app.last_pane.y + crate::HEAD_H + 18. + g.paper_h,
+            app.interaction.last_pane.x + 150.,
+            app.interaction.last_pane.y + crate::HEAD_H + 18. + g.paper_h,
         );
         let target = egui::pos2(
             old.x,
-            app.last_pane.y + crate::HEAD_H + 18. + 6.3 * app.wb.sheets[0].rows.size(0) * g.scale,
+            app.interaction.last_pane.y + crate::HEAD_H + 18. + 6.3 * app.wb.sheets[0].rows.size(0) * g.scale,
         );
         draw(&mut app, pointer(old, true));
         draw(&mut app, vec![egui::Event::PointerMoved(target)]);
@@ -1013,8 +1013,8 @@ mod window_and_object_review {
         let _env = crate::test_env::TestEnv::new("tear-out-only-tab");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.has_open_workbook = true;
-        app.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
         let draw = |app: &mut SheetApp, events: Vec<egui::Event>| {
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 680.))),
@@ -1033,8 +1033,8 @@ mod window_and_object_review {
         draw(&mut app, pointer(center, true));
         draw(&mut app, vec![egui::Event::PointerMoved(dropped)]);
         draw(&mut app, pointer(dropped, false));
-        assert_eq!(app.workbook_windows.len(), 1);
-        assert_eq!(app.workbook_windows[0].doc, app.doc_uid);
+        assert_eq!(app.workspace.workbook_windows.len(), 1);
+        assert_eq!(app.workspace.workbook_windows[0].doc, app.doc_uid);
     }
 
     #[test]
@@ -1057,7 +1057,7 @@ mod window_and_object_review {
             });
         };
         draw(&mut app, vec![]);
-        let initial = app.split_grids[&key].offsets;
+        let initial = app.workspace.split_grids[&key].offsets;
         let pos = Pos2::new(112., 64.);
         draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
         draw(
@@ -1068,12 +1068,12 @@ mod window_and_object_review {
                 modifiers: Default::default(),
             }],
         );
-        let after = app.split_grids[&key].offsets;
+        let after = app.workspace.split_grids[&key].offsets;
         assert!(after[0].y > initial[0].y);
         assert_eq!(after[1..], initial[1..]);
         let top_right = Pos2::new(800., 64.);
         draw(&mut app, vec![egui::Event::PointerMoved(top_right)]);
-        let before = app.split_grids[&key].offsets;
+        let before = app.workspace.split_grids[&key].offsets;
         draw(
             &mut app,
             vec![egui::Event::MouseWheel {
@@ -1082,7 +1082,7 @@ mod window_and_object_review {
                 modifiers: Default::default(),
             }],
         );
-        let moved = app.split_grids[&key].offsets;
+        let moved = app.workspace.split_grids[&key].offsets;
         assert!(moved[1].x > before[1].x);
         assert_eq!(moved[0], before[0]);
         assert_eq!(moved[2..], before[2..]);

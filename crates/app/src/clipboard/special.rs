@@ -50,28 +50,28 @@ impl SheetApp {
         // 关键：内部 Clip 不能遮盖后复制到系统剪贴板的新内容——与普通粘贴同一判定。
         let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
-        let internal = self.clip.as_ref().filter(|_| use_internal);
-        if self.ps_kind == 5 {
+        let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
+        if self.dialogs.cell_sheet.ps_kind == 5 {
             let Some(clip) = internal else { self.status = "外部剪贴板不含源列宽信息".into(); return };
             let (first_row, first_col, last_row, last_col) = clip.rect;
             let source = if let Some(range) = &clip.deferred { range.book().sheet(0) }
                 else if let Some(sh) = self.wb.sheets.get(clip.sheet) { sh }
                 else { self.status = "找不到复制列宽的工作表".into(); return };
             let height = clip.source_rows.as_ref().map_or(last_row - first_row + 1, |rows| rows.len() as u32);
-            let width = if self.ps_transpose { height } else { last_col - first_col + 1 };
+            let width = if self.dialogs.cell_sheet.ps_transpose { height } else { last_col - first_col + 1 };
             if width == 0 || c0.saturating_add(width) > sheetcore::sync::MAX_COLS {
                 self.status = "选择性粘贴超出工作表行列边界".into(); return;
             }
             // Paste Widths changes the entire columns, independent of selected row
             // count. Check column-format permission and all leases on these columns.
-            let widths: Vec<_> = (0..width).map(|j| source.cols.size(if self.ps_transpose { first_col } else { first_col+j })).collect();
+            let widths: Vec<_> = (0..width).map(|j| source.cols.size(if self.dialogs.cell_sheet.ps_transpose { first_col } else { first_col+j })).collect();
             let si = self.sheet_idx;
             if !self.write_preflight_op(&[], "粘贴列宽", sheetcore::protection::ProtOp::FormatColumns) { return; }
             let rect = (0,c0,sheetcore::sync::MAX_ROWS-1,c0+width-1);
             let holder = self.net.as_ref().and_then(|n| n.host_lock_conflict_rect(si,rect))
                 .map(|(_,name,r,c)| (name,r,c)).or_else(|| {
                     let site = self.net.as_ref().map_or(0, |n| n.site);
-                    self.locks.conflicts_rect(si,rect.0,rect.1,rect.2,rect.3,site,self.lock_now())
+                    self.doc.collab.locks.conflicts_rect(si,rect.0,rect.1,rect.2,rect.3,site,self.lock_now())
                         .map(|((r,c),h)| (h.name.clone(),r,c))
                 });
             if let Some((name,r,c)) = holder { self.status = format!("{name} 正在编辑 {}，不能粘贴列宽",cell_name(r,c)); return; }
@@ -116,16 +116,16 @@ impl SheetApp {
                     Vec::new(),
                 );
                 if was_shared_only && self.is_delegated_collab_client() {
-                    self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
             }
-            self.last_paste = None;
+            self.editor.last_paste = None;
             self.status = format!("已粘贴 {width} 列宽");
             return;
         }
         if internal.is_some_and(|clip| office_clipboard::delayed::is_full_columns(clip.rect)) {
-            if self.ps_op == 0 && !self.ps_transpose && !self.ps_skip_blanks && matches!(self.ps_kind, 0 | 1) {
-                self.clip_paste(self.ps_kind == 1, ext_text);
+            if self.dialogs.cell_sheet.ps_op == 0 && !self.dialogs.cell_sheet.ps_transpose && !self.dialogs.cell_sheet.ps_skip_blanks && matches!(self.dialogs.cell_sheet.ps_kind, 0 | 1) {
+                self.clip_paste(self.dialogs.cell_sheet.ps_kind == 1, ext_text);
             } else {
                 self.status = "整列支持普通粘贴和粘贴数值，其他选项请先选中数据区域".into();
             }
@@ -155,7 +155,7 @@ impl SheetApp {
             // Excel / WPS 复制单元格时会同时写入 CF_UNICODETEXT 与 XML Spreadsheet / HTML Format，
             // 决不能因 ext_text 为 Some 就跳过富格式读取，否则“仅格式”等选择性粘贴会丢掉源样式。
             (allow_os_rich && !cfg!(test) && office_clipboard::has_rich_table_format())
-                .then(|| office_clipboard::read_rich_table_ext(self.ps_kind == 1))
+                .then(|| office_clipboard::read_rich_table_ext(self.dialogs.cell_sheet.ps_kind == 1))
                 .flatten()
         }) {
             xmlss_formulas = matches!(rich, office_clipboard::RichClipboard::Sparse(_));
@@ -186,7 +186,7 @@ impl SheetApp {
         if let Some(range) = deferred_remap {
             self.remap_deferred_matrix_styles(&mut matrix, &range);
         }
-        if self.ps_transpose {
+        if self.dialogs.cell_sheet.ps_transpose {
             let h = matrix.len();
             let w = matrix.iter().map(|r| r.len()).max().unwrap_or(0);
             let mut t = vec![
@@ -229,13 +229,13 @@ impl SheetApp {
         let sel_h = sel_r2 - sel_r1 + 1;
         let sel_w = sel_c2 - sel_c1 + 1;
         // 整列/超大选区（>50 万格）「选择性粘贴 → 数据验证」：仅改规则不物化百万单元格矩阵
-        if self.ps_kind == 9
+        if self.dialogs.cell_sheet.ps_kind == 9
             && use_internal
-            && self.clip_metadata_captured
-            && !self.ps_skip_blanks
+            && self.clipboard.clip_metadata_captured
+            && !self.dialogs.cell_sheet.ps_skip_blanks
             && base_rows == 1
             && base_cols > 0
-            && (!self.ps_transpose || base_cols == 1)
+            && (!self.dialogs.cell_sheet.ps_transpose || base_cols == 1)
             && sel_w % base_cols == 0
             && (sel_h > 1 || sel_w > base_cols)
             && u64::from(sel_h) * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
@@ -253,14 +253,14 @@ impl SheetApp {
             if !self.write_preflight(&[], "选择性粘贴") || !self.can_paste_validations_for_paste(true) {
                 return;
             }
-            let carry_dv = self.clip_dv.touches_row_intervals(
+            let carry_dv = self.clipboard.clip_dv.touches_row_intervals(
                 self.wb.sheet(si_cur),
                 sel_c1,
                 sel_w,
                 &vis_intervals,
             );
             if !carry_dv {
-                self.last_paste = None;
+                self.editor.last_paste = None;
                 self.status = "所选来源和目标均不包含数据验证".into();
                 return;
             }
@@ -274,7 +274,7 @@ impl SheetApp {
                     .and_then(|n| n.host_lock_conflict_rect(si_cur, rect))
                     .map(|(_, name, r, c)| (name, r, c))
                     .or_else(|| {
-                        self.locks
+                        self.doc.collab.locks
                             .conflicts_rect(si_cur, rect.0, rect.1, rect.2, rect.3, site, now)
                             .map(|((r, c), h)| (h.name.clone(), r, c))
                     });
@@ -285,7 +285,7 @@ impl SheetApp {
             }
             let room_original = self.room_paste_original(true);
             let before_dv = self.wb.sheet(si_cur).dv.clone();
-            self.clip_dv.paste_row_intervals(
+            self.clipboard.clip_dv.paste_row_intervals(
                 self.wb.sheet_mut(si_cur),
                 sel_c1,
                 base_cols,
@@ -311,7 +311,7 @@ impl SheetApp {
                     Vec::new(),
                 );
             }
-            self.last_paste = None;
+            self.editor.last_paste = None;
             self.status = format!("已选择性粘贴数据验证（{total_vis_rows} 行 × {sel_w} 列）");
             return;
         }
@@ -440,11 +440,11 @@ impl SheetApp {
         }
         let at = |i:u32| dst_rows.as_ref().map_or(r0+i,|v|v[i as usize]);
         let sh = self.wb.sheet(si_cur);
-        let source_cf = use_internal && matches!(self.ps_kind, 0 | 3 | 4)
-            && (!self.clip_cf.is_empty() || !sh.cf.blocks.is_empty());
-        let source_dv = use_internal && self.clip_metadata_captured && matches!(self.ps_kind, 0 | 4 | 9)
-            && (!self.clip_dv.is_empty() || !sh.dv.is_empty());
-        let mask = (self.ps_skip_blanks && (source_cf || source_dv)).then(|| {
+        let source_cf = use_internal && matches!(self.dialogs.cell_sheet.ps_kind, 0 | 3 | 4)
+            && (!self.clipboard.clip_cf.is_empty() || !sh.cf.blocks.is_empty());
+        let source_dv = use_internal && self.clipboard.clip_metadata_captured && matches!(self.dialogs.cell_sheet.ps_kind, 0 | 4 | 9)
+            && (!self.clipboard.clip_dv.is_empty() || !sh.dv.is_empty());
+        let mask = (self.dialogs.cell_sheet.ps_skip_blanks && (source_cf || source_dv)).then(|| {
             let mut ranges = Vec::new();
             for (i,row) in matrix.iter().enumerate() {
                 let r = at(i as u32);
@@ -460,11 +460,11 @@ impl SheetApp {
         });
         let tile = (base_rows, base_cols);
         let size = (rows, cols);
-        let carry_cf = source_cf && self.clip_cf.touches(&sh.cf, c0, tile, size, at, self.ps_transpose, mask.as_deref());
-        let carry_dv = source_dv && self.clip_dv.touches(sh, c0, tile, size, at, self.ps_transpose, mask.as_deref());
-        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations_for_paste(carry_dv || self.ps_kind == 9) { return; }
-        if self.ps_kind == 9 && !carry_dv {
-            self.last_paste = None;
+        let carry_cf = source_cf && self.clipboard.clip_cf.touches(&sh.cf, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
+        let carry_dv = source_dv && self.clipboard.clip_dv.touches(sh, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
+        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations_for_paste(carry_dv || self.dialogs.cell_sheet.ps_kind == 9) { return; }
+        if self.dialogs.cell_sheet.ps_kind == 9 && !carry_dv {
+            self.editor.last_paste = None;
             self.status = "所选来源和目标均不包含数据验证".into();
             return;
         }
@@ -472,7 +472,7 @@ impl SheetApp {
         let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si_cur).clone());
         // Snapshot comments before writing in case source and destination overlap.
         let src_notes_snap: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
-            if self.ps_kind == 8 {
+            if self.dialogs.cell_sheet.ps_kind == 8 {
                 if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
                     let src_sh = self.wb.sheet(ssi);
                     Some(
@@ -497,7 +497,7 @@ impl SheetApp {
                 None
             };
         let src_threads_snap: Option<Vec<Vec<Option<sheetcore::notes::ThreadedComment>>>> =
-            if self.ps_kind == 8 {
+            if self.dialogs.cell_sheet.ps_kind == 8 {
                 if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
                     let src_sh = self.wb.sheet(ssi);
                     Some(
@@ -521,10 +521,10 @@ impl SheetApp {
             } else {
                 None
             };
-        if self.ps_kind == 8 && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
+        if self.dialogs.cell_sheet.ps_kind == 8 && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
             let sh = self.wb.sheet(si_cur);
             let touches_thread = matrix.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, (cell, _))| {
-                if self.ps_skip_blanks && cell.is_blank() { return false; }
+                if self.dialogs.cell_sheet.ps_skip_blanks && cell.is_blank() { return false; }
                 if src_threads_snap.as_ref().is_some_and(|g| g.get(i).and_then(|row| row.get(j)).is_some_and(Option::is_some)) { return true; }
                 let r = dst_rows.as_ref().map_or(r0 + i as u32, |vr| vr[i]);
                 let c = c0 + j as u32;
@@ -535,7 +535,7 @@ impl SheetApp {
         }
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
-        let txn = if matches!(self.ps_kind, 8 | 9) { Vec::new() } else { self.txn_begin(&keys) };
+        let txn = if matches!(self.dialogs.cell_sheet.ps_kind, 8 | 9) { Vec::new() } else { self.txn_begin(&keys) };
         let before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
         let mut touched = Vec::new();
@@ -548,11 +548,11 @@ impl SheetApp {
                 .and_then(|vr| vr.get(i).copied())
                 .unwrap_or_else(|| r0 + i as u32);
             for (j, (src, sid)) in row.iter().enumerate() {
-                if self.ps_skip_blanks && src.is_blank() {
+                if self.dialogs.cell_sheet.ps_skip_blanks && src.is_blank() {
                     continue;
                 }
                 let c = c0 + j as u32;
-                if self.ps_kind == 8 {
+                if self.dialogs.cell_sheet.ps_kind == 8 {
                     let src_note = src_notes_snap
                         .as_ref()
                         .and_then(|g| g.get(i))
@@ -590,7 +590,7 @@ impl SheetApp {
                     }
                     continue;
                 }
-                if self.ps_kind == 9 {
+                if self.dialogs.cell_sheet.ps_kind == 9 {
                     continue;
                 }
                 let mut cell = self
@@ -621,7 +621,7 @@ impl SheetApp {
                         _ => f.to_string(),
                     }
                 };
-                match self.ps_kind {
+                match self.dialogs.cell_sheet.ps_kind {
                     1 => {
                         cell.value = src.value.without_character_formatting();
                         cell.formula = None;
@@ -684,7 +684,7 @@ impl SheetApp {
                         style = *sid;
                     }
                 }
-                if self.ps_op != 0 && self.ps_kind != 3 {
+                if self.dialogs.cell_sheet.ps_op != 0 && self.dialogs.cell_sheet.ps_kind != 3 {
                     // Excel 的“运算”语义：目标原值 op 剪贴板值；
                     // 目标已有公式时包裹原公式 `=(orig) op b` 保留动态公式；目标为空按 0 参与运算；文本目标保持不变。
                     let target_cell = self
@@ -698,7 +698,7 @@ impl SheetApp {
                         .unwrap_or(sheetcore::model::Value::Empty);
                     if let sheetcore::model::Value::Number(b) = src.value {
                         if let Some(orig_f) = target_cell.as_ref().and_then(|x| x.formula.as_deref()) {
-                            let op_ch = match self.ps_op {
+                            let op_ch = match self.dialogs.cell_sheet.ps_op {
                                 1 => "+",
                                 2 => "-",
                                 3 => "*",
@@ -715,7 +715,7 @@ impl SheetApp {
                                 _ => None,
                             };
                             if let Some(a) = a_opt {
-                                let v = match self.ps_op {
+                                let v = match self.dialogs.cell_sheet.ps_op {
                                     1 => Some(a + b),
                                     2 => Some(a - b),
                                     3 => Some(a * b),
@@ -747,10 +747,10 @@ impl SheetApp {
                     }
                 }
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
-                if self.ps_kind != 3 {
-                    let declared = if self.ps_op != 0 {
+                if self.dialogs.cell_sheet.ps_kind != 3 {
+                    let declared = if self.dialogs.cell_sheet.ps_op != 0 {
                         sheet.is_declared_dynamic_formula(r,c)
-                    } else if self.ps_transpose {
+                    } else if self.dialogs.cell_sheet.ps_transpose {
                         declarations.at(j,i)
                     } else {
                         declarations.at(i,j)
@@ -758,15 +758,15 @@ impl SheetApp {
                     sheet.set_with_dynamic_declaration(r, c, cell, declared);
                     touched.push((si_cur, r, c));
                 }
-                if matches!(self.ps_kind, 0 | 3 | 4 | 6 | 7) {
+                if matches!(self.dialogs.cell_sheet.ps_kind, 0 | 3 | 4 | 6 | 7) {
                     sheet.set_style(r, c, style);
-                    if self.net.is_some() || self.room_lost {
+                    if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(style).clone()));
                     }
                 }
             }
         }
-        if self.ps_kind == 8 {
+        if self.dialogs.cell_sheet.ps_kind == 8 {
             if !note_undo.is_empty() || !thread_undo.is_empty() {
                 self.broadcast_comment_diffs(si_cur, &note_undo, &thread_undo);
                 self.commit_meta_tx(
@@ -786,21 +786,21 @@ impl SheetApp {
         } else if let Some(before) = before_rules {
             let sh = self.wb.sheet_mut(si_cur);
             if carry_cf {
-                self.clip_cf.paste(sh, c0, tile, size, at, self.ps_transpose, mask.as_deref());
+                self.clipboard.clip_cf.paste(sh, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
             }
             if carry_dv {
-                self.clip_dv.paste(sh, c0, tile, size, at, self.ps_transpose, mask.as_deref());
+                self.clipboard.clip_dv.paste(sh, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
             }
             if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
                 return;
             }
             self.commit_cow_batch_tx("选择性粘贴", si_cur, &before, (si_cur, r0, c0), sheetcore::tx::RecalcScope::None, true);
-        } else if self.ps_kind != 9 {
+        } else if self.dialogs.cell_sheet.ps_kind != 9 {
             let changes = sheetcore::undo::finish(txn, self.wb.sheet(si_cur));
             before_runs.record(self, "选择性粘贴", changes);
         }
-        if self.ps_kind == 3 && !wire_styles.is_empty() {
+        if self.dialogs.cell_sheet.ps_kind == 3 && !wire_styles.is_empty() {
             // Per-cell undo ownership follows the cell operation, including format-only edits.
             let owners: Vec<_> = wire_styles.iter().map(|(r, c, _)| (si_cur, *r, *c)).collect();
             self.broadcast_cells(&owners);
@@ -809,7 +809,7 @@ impl SheetApp {
         if !touched.is_empty() {
             self.recalc_and_broadcast(&touched);
         }
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.sel_end = (target_last_row, c0 + cols - 1);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -850,8 +850,8 @@ mod tests {
         app.clip_copy(false, &ctx);
         app.sel = (5, 0);
         app.sel_end = app.sel;
-        app.ps_kind = 9;
-        app.ps_skip_blanks = true;
+        app.dialogs.cell_sheet.ps_kind = 9;
+        app.dialogs.cell_sheet.ps_skip_blanks = true;
         app.paste_special_apply_text(&ctx, None);
         let rules = &app.wb.sheet(0).dv;
         for (row, col) in [(5, 0), (5, 2), (6, 0), (6, 2), (8, 1)] {
@@ -879,7 +879,7 @@ mod tests {
         app.clip_copy(false, &ctx);
         app.sel = (10, 2);
         app.sel_end = (2009, 6);
-        app.ps_kind = 9;
+        app.dialogs.cell_sheet.ps_kind = 9;
         app.paste_special_apply_text(&ctx, None);
         let rules = &app.wb.sheet(0).dv;
         let pasted = sheetcore::dv::find(rules, 2009, 6).unwrap();

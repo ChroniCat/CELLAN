@@ -8,24 +8,24 @@ use std::sync::Arc;
 
 impl SheetApp {
     pub(super) fn bind_layout_drag(&mut self) {
-        self.layout_drag_target = Some(SheetEditTarget::current(self, self.sel));
+        self.interaction.layout_drag_target = Some(SheetEditTarget::current(self, self.sel));
     }
 
     pub(super) fn cancel_layout_drags(&mut self) {
-        self.layout_drag_target = None;
-        self.chart_drag = None;
-        self.pic_drag = None;
-        self.col_drag = None;
-        self.row_drag = None;
-        self.cell_move = None;
-        self.cell_move_armed = None;
-        self.fill_drag = None;
-        self.header_move = None;
+        self.interaction.layout_drag_target = None;
+        self.interaction.chart_drag = None;
+        self.interaction.pic_drag = None;
+        self.interaction.col_drag = None;
+        self.interaction.row_drag = None;
+        self.interaction.cell_move = None;
+        self.interaction.cell_move_armed = None;
+        self.interaction.fill_drag = None;
+        self.interaction.header_move = None;
         self.clear_grid_press();
     }
 
     fn finish_on_drag_sheet(&mut self) -> bool {
-        self.layout_drag_target
+        self.interaction.layout_drag_target
             .take()
             .is_some_and(|target| target.sheet == self.sheet_idx && target.valid(self))
     }
@@ -100,15 +100,15 @@ impl SheetApp {
     ) {
         let Some(pos) = pointer else { return };
         let drag = if columns {
-            &mut self.col_drag
+            &mut self.interaction.col_drag
         } else {
-            &mut self.row_drag
+            &mut self.interaction.row_drag
         };
         let Some(d) = drag else { return };
         let raw = if columns {
-            d.start_size + (pos.x - d.start_pos) / self.zoom
+            d.start_size + (pos.x - d.start_pos) / self.doc.view.zoom
         } else {
-            d.start_size + (pos.y - d.start_pos) / self.zoom
+            d.start_size + (pos.y - d.start_pos) / self.doc.view.zoom
         };
         // Dragging past 1 model px collapses the column/row to 0 (hidden), matching Excel/WPS.
         let size = if raw <= 1.0 {
@@ -127,7 +127,7 @@ impl SheetApp {
             d.targets
                 .iter()
                 .filter(|(i, _)| unhiding || base.size(*i) > 0.)
-                .map(|&(i, _)| (i, size * self.zoom)),
+                .map(|&(i, _)| (i, size * self.doc.view.zoom)),
         );
         d.preview = Some((size, Arc::new(preview)));
         self.status = if size <= 0.0 {
@@ -163,9 +163,9 @@ impl SheetApp {
 
     pub(super) fn finish_axis_drag(&mut self, columns: bool) {
         let drag = if columns {
-            self.col_drag.take()
+            self.interaction.col_drag.take()
         } else {
-            self.row_drag.take()
+            self.interaction.row_drag.take()
         };
         if !self.finish_on_drag_sheet() {
             return;
@@ -185,7 +185,7 @@ impl SheetApp {
         } else {
             ("调整行高", ProtOp::FormatRows)
         };
-        if self.room_lost {
+        if self.doc.collab.room_lost {
             self.status = format!("协作连接中断，重连后再{label}");
             return;
         }
@@ -299,7 +299,7 @@ impl SheetApp {
                 vec![],
             );
             if was_shared_only && self.is_delegated_collab_client() {
-                self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
             }
             self.status = if to_hide.len() == 1 {
                 if columns {
@@ -409,7 +409,7 @@ impl SheetApp {
             vec![],
         );
         if was_shared_only && self.is_delegated_collab_client() {
-            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
         }
         if unhiding {
             self.status = if columns {

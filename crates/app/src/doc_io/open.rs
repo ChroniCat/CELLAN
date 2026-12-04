@@ -1,0 +1,1896 @@
+//! 文档打开、拖放队列、加载诊断与后台打开/挂起标签轮询（M2-4b）。
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{self, Vec2};
+use sheetcore::Workbook;
+
+use crate::audit_ui;
+use crate::canvas_objects;
+use crate::debug_flags;
+use crate::doc_session::{TabSlot, default_auto_share, opening_zoom};
+use crate::document_tasks::{self, CalculatedSnapshot, DocumentTasks};
+use crate::open_formulas;
+use crate::recent;
+use crate::session_lock;
+use crate::single_instance;
+use crate::ui_prefs;
+use crate::win_chrome;
+use crate::{
+    NoticeAction, NoticeBanner, NoticeLevel, OpenMsg, PendingImageDrop,
+    drop_large_deps_and_collect, drop_large_workbook_and_collect, next_doc_uid, plain_path,
+    replace_deps, since_start,
+};
+
+use super::{DocIoHost, tabs, xlinks};
+
+pub(crate) fn open(host: &mut impl DocIoHost) {
+    open_dialog(host);
+}
+
+/// Ctrl+N / 开始页“新建”：冷启动没有已打开工作簿时直接进空白文档，否则在新标签里开一份空白（不丢失已开文档）。
+pub(crate) fn new_document(host: &mut impl DocIoHost) {
+    let has_open = host.io_mut().0.workspace.has_open_workbook;
+    if !has_open {
+        host.detach_session_for_navigation();
+        {
+            let (c, _) = host.io_mut();
+            c.workspace.show_start = false;
+            c.workspace.has_open_workbook = true;
+            c.workspace.tabs = vec![TabSlot::Active];
+            c.workspace.active_tab = 0;
+        }
+        tabs::install_blank_doc_state(host, Workbook::new_blank());
+        host.reset_editor_state();
+        let uid = {
+            let (c, _) = host.io_mut();
+            c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
+            *c.doc_uid = next_doc_uid();
+            *c.doc_uid
+        };
+        host.ai_sync_sandbox_mounts(uid);
+    } else {
+        host.io_mut().0.workspace.show_start = false;
+        tabs::open_in_new_tab(host, PathBuf::new());
+    }
+}
+
+/// OS 文件拖放期间读取实时鼠标逻辑坐标（Windows 原生 OLE 拖放不派发 `CursorMoved`，
+/// 优先用 `GetCursorPos + ScreenToClient`，测试或非 Windows 回退到 egui 指针坐标）。
+pub(crate) fn drop_pointer_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
+    win_chrome::live_cursor_client_pos(ctx.pixels_per_point()).or_else(|| {
+        ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+    })
+}
+
+/// OS 文件拖放期间读取实时 Shift 修饰键状态（按住 Shift 拖入图片直接嵌入单元格）。
+pub(crate) fn drop_shift_held(ctx: &egui::Context) -> bool {
+    win_chrome::shift_key_down() || ctx.input(|i| i.modifiers.shift)
+}
+
+pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        // Windows OLE DragOver 不派发 CursorMoved，悬停期间低频重绘以实时跟踪目标单元格与 Shift 状态
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+    if !dropped.is_empty() {
+        let drop_pos = drop_pointer_pos(ctx);
+        let embed_in_cell = drop_shift_held(ctx);
+        let mut dropped_dirs = Vec::new();
+        let mut dropped_images = Vec::new();
+        let mut dropped_files = Vec::new();
+        for file in dropped {
+            if let Some(path) = file.path {
+                if path.is_dir() {
+                    dropped_dirs.push(path);
+                } else if canvas_objects::is_supported_image_path(&path) {
+                    dropped_images.push(path);
+                } else {
+                    dropped_files.push(path);
+                }
+            }
+        }
+        if host.try_drop_on_ai_panel(drop_pos, &dropped_dirs, &dropped_images, &dropped_files) {
+            ctx.request_repaint();
+        } else {
+            if !dropped_dirs.is_empty() {
+                let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
+                if host.try_drop_dirs_to_ai(dropped_dirs.clone(), only_dirs) {
+                    ctx.request_repaint();
+                } else {
+                    let (c, _) = host.io_mut();
+                    for dir in dropped_dirs {
+                        *c.status = format!("无法作为工作簿打开 {}", dir.display());
+                    }
+                }
+            }
+            if !dropped_images.is_empty() {
+                let grid_active = {
+                    let (c, a) = host.io_mut();
+                    c.workspace.has_open_workbook && !c.workspace.show_start && !*a.backstage
+                };
+                let target = if grid_active {
+                    drop_pos.and_then(|p| host.grid_cell_at_pos(p))
+                } else {
+                    None
+                };
+                host.io_mut()
+                    .0
+                    .workspace
+                    .dropped_images
+                    .push_back(PendingImageDrop {
+                        paths: dropped_images,
+                        target,
+                        embed_in_cell,
+                    });
+            }
+            let (c, _) = host.io_mut();
+            for path in dropped_files {
+                let supported = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        [
+                            "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods",
+                            "csv", "tsv",
+                        ]
+                        .iter()
+                        .any(|kind| ext.eq_ignore_ascii_case(kind))
+                    });
+                if supported && path.is_file() {
+                    c.workspace.dropped_workbooks.push_back(path);
+                } else {
+                    *c.status = format!("无法作为工作簿打开 {}", path.display());
+                }
+            }
+        }
+    }
+    let modal_blocked = host.is_modal_blocking_open()
+        || host.has_sort_warn_dlg()
+        || host.io_mut().0.tasks.open_path.is_some();
+    let queues_empty = {
+        let (c, _) = host.io_mut();
+        c.workspace.dropped_images.is_empty() && c.workspace.dropped_workbooks.is_empty()
+    };
+    if modal_blocked || queues_empty {
+        return;
+    }
+    // Let the user finish an invalid cell entry before switching documents or inserting dropped images.
+    if host.io_mut().0.workspace.drop_waits_for_edit && host.is_editing() {
+        return;
+    }
+    if host.is_editing() && !host.finish_pending_edit() {
+        host.io_mut().0.workspace.drop_waits_for_edit = true;
+        return;
+    }
+    host.io_mut().0.workspace.drop_waits_for_edit = false;
+    let next_img = host.io_mut().0.workspace.dropped_images.pop_front();
+    if let Some(batch) = next_img {
+        if !host.io_mut().0.workspace.has_open_workbook {
+            new_document(host);
+        }
+        let anchor = {
+            let (c, a) = host.io_mut();
+            c.workspace.show_start = false;
+            *a.backstage = false;
+            batch.target.unwrap_or(*c.sel)
+        };
+        if batch.embed_in_cell {
+            host.insert_cell_image_files_at(&batch.paths, anchor);
+        } else {
+            host.insert_picture_files_at(&batch.paths, anchor);
+        }
+        ctx.request_repaint();
+    }
+    let next_wb = host.io_mut().0.workspace.dropped_workbooks.pop_front();
+    if let Some(path) = next_wb {
+        *host.io_mut().1.backstage = false;
+        open_any(host, path);
+        ctx.request_repaint();
+    }
+}
+
+/// Ctrl+O / 开始页“打开” / 文件菜单“打开”：支持多选工作簿并全部以多标签页在当前窗口打开。
+/// 无界面验收可用 SC_OPEN_PATH=路径 或 SC_OPEN_PATHS=路径1;路径2 替换系统对话框。
+pub(crate) fn open_dialog(host: &mut impl DocIoHost) {
+    let picked: Vec<PathBuf> = match std::env::var("SC_OPEN_PATHS") {
+        Ok(ps) if !ps.trim().is_empty() => std::env::split_paths(&ps)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect(),
+        _ => match std::env::var("SC_OPEN_PATH") {
+            Ok(p) if !p.trim().is_empty() => vec![PathBuf::from(p)],
+            _ => rfd::FileDialog::new()
+                .add_filter(
+                    "电子表格",
+                    &[
+                        "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods", "csv",
+                        "tsv",
+                    ],
+                )
+                .pick_files()
+                .unwrap_or_default(),
+        },
+    };
+    if !picked.is_empty() {
+        open_multiple_paths(host, picked);
+    }
+}
+
+/// 依次在当前窗口以多标签页打开多个工作簿（已打开文件自动去重切回；
+/// 若遇到密码/CSV 导入等模态弹窗或未通过校验的编辑草稿，则将剩余路径入队待其完成后继续打开）。
+pub(crate) fn open_multiple_paths(
+    host: &mut impl DocIoHost,
+    paths: impl IntoIterator<Item = PathBuf>,
+) {
+    let mut iter = paths.into_iter().filter(|p| !p.as_os_str().is_empty());
+    if host.is_modal_blocking_open() {
+        let (c, _) = host.io_mut();
+        for p in iter {
+            c.workspace.dropped_workbooks.push_back(p);
+        }
+        return;
+    }
+    if host.is_editing() && !host.finish_pending_edit() {
+        let (c, _) = host.io_mut();
+        c.workspace.drop_waits_for_edit = true;
+        for p in iter {
+            c.workspace.dropped_workbooks.push_back(p);
+        }
+        return;
+    }
+    host.io_mut().0.workspace.drop_waits_for_edit = false;
+    while let Some(path) = iter.next() {
+        {
+            let (c, a) = host.io_mut();
+            *a.backstage = false;
+            c.workspace.show_start = false;
+        }
+        host.clear_print_preview();
+        open_any(host, path);
+        if host.is_modal_blocking_open() {
+            let (c, _) = host.io_mut();
+            for rest in iter {
+                c.workspace.dropped_workbooks.push_back(rest);
+            }
+            break;
+        }
+    }
+}
+
+/// 若目标文件已在当前窗口某个标签页中打开，直接切换到该标签页并保留其中的未保存编辑，绝不重读磁盘旧文件覆盖内存改动。
+pub(crate) fn focus_existing_tab_by_path(host: &mut impl DocIoHost, path: &Path) -> bool {
+    let (has_open, active_hit, parked_idx) = {
+        let (c, _) = host.io_mut();
+        if !c.workspace.has_open_workbook || path.as_os_str().is_empty() {
+            return false;
+        }
+        let active_hit = c
+            .wb
+            .path
+            .as_ref()
+            .is_some_and(|p| single_instance::same_file_path(p, path))
+            || c.tasks
+                .open_path
+                .as_ref()
+                .is_some_and(|p| single_instance::same_file_path(p, path));
+        let parked_idx = if active_hit {
+            None
+        } else {
+            c.workspace.tabs.iter().position(|tab| match tab {
+                TabSlot::Parked(doc) => {
+                    doc.core
+                        .wb
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| single_instance::same_file_path(p, path))
+                        || doc
+                            .core
+                            .tasks
+                            .open_path
+                            .as_ref()
+                            .is_some_and(|p| single_instance::same_file_path(p, path))
+                }
+                TabSlot::Active => false,
+            })
+        };
+        (true, active_hit, parked_idx)
+    };
+    let _ = has_open;
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    if active_hit {
+        if !host.finish_pending_edit() {
+            return true;
+        }
+        let (c, a) = host.io_mut();
+        c.workspace.show_start = false;
+        *a.backstage = false;
+        *c.status = format!("已返回打开中的 {fname}");
+        return true;
+    }
+    if let Some(idx) = parked_idx {
+        if !host.finish_pending_edit() {
+            return true;
+        }
+        {
+            let (c, a) = host.io_mut();
+            c.workspace.show_start = false;
+            *a.backstage = false;
+        }
+        tabs::switch_tab(host, idx);
+        *host.io_mut().0.status = format!("已切换到打开中的 {fname}");
+        return true;
+    }
+    false
+}
+
+/// 打开文件：若文件已在某标签打开则直接切过去；若尚未打开工作簿或当前是「没动过且未在加载中的空白标签」则复用，否则开新标签（WPS 行为）
+pub(crate) fn open_any(host: &mut impl DocIoHost, path: PathBuf) {
+    if focus_existing_tab_by_path(host, &path) {
+        return;
+    }
+    let modal_or_editing = host.is_editing() || host.is_modal_blocking_open();
+    let untouched_blank = {
+        let (c, a) = host.io_mut();
+        !c.workspace.has_open_workbook
+            || (c.workspace.tabs.len() == 1
+                && c.wb.path.is_none()
+                && c.tasks.open_path.is_none()
+                && c.tasks.open_rx.is_none()
+                && c.tasks.saving.is_none()
+                && !modal_or_editing
+                && !a.has_csv_job
+                && c.net.is_none()
+                && !c.wb.dirty
+                && c.wb.sheets.len() == 1
+                && c.wb.sheet(0).used_bounds().is_none())
+    };
+    if untouched_blank {
+        {
+            let (c, _) = host.io_mut();
+            if c.workspace.tabs.is_empty() {
+                c.workspace.tabs = vec![TabSlot::Active];
+                c.workspace.active_tab = 0;
+            }
+        }
+        open_path(host, path);
+    } else {
+        tabs::open_in_new_tab(host, path);
+    }
+}
+
+pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
+    host.detach_session_for_navigation();
+    {
+        let (c, a) = host.io_mut();
+        c.doc.collab.room_password.clear();
+        c.doc.collab.auto_share = default_auto_share();
+        c.doc.collab.collab_ui_cache = None;
+        c.doc.collab.collab_ui_probe_rx = None;
+        c.doc.collab.collab_ui_probe_path = None;
+        c.workspace.has_open_workbook = true;
+        c.workspace.show_start = false;
+        *a.recent_cache = None;
+    }
+    // 加密探测（尤其 4–14 MB `.xls` 的 CFB FAT/DIFAT 解析）统一在后台打开线程完成，
+    // 若需要密码再通过 `OpenMsg::NeedsPassword` 唤起密码框，绝不在 UI 线程同步读盘卡顿。
+    open_path_plain(host, path);
+}
+
+pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
+    // Keep the saving document alive, including its result/error channel.
+    if host.io_mut().0.tasks.saving.is_some() {
+        tabs::open_in_new_tab(host, path);
+        return;
+    }
+    let is_delimited_text = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"))
+        && !sheetcore::crypto::has_magic(&path, b"PK")
+        && !sheetcore::crypto::has_magic(&path, &[0xD0, 0xCF, 0x11, 0xE0]);
+    if is_delimited_text {
+        host.reset_editor_state();
+        let uid = {
+            let (c, a) = host.io_mut();
+            *c.tasks = DocumentTasks::default();
+            *c.wb = Workbook::new_blank();
+            if let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                c.wb.sheet_mut(0).name = stem.chars().take(31).collect();
+            }
+            c.doc.audit.audit_state = audit_ui::DocAuditState::new_for_blank(c.wb);
+            c.doc.calc.manual_calc = false;
+            c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
+            *c.doc_uid = next_doc_uid();
+            recent::touch(&path);
+            *a.recent_cache = None;
+            *c.doc_uid
+        };
+        host.ai_sync_sandbox_mounts(uid);
+        host.open_csv_dialog(&path);
+        *host.io_mut().0.status = format!("请选择导入选项：{}", path.display());
+        return;
+    }
+    host.flush_revision_writer();
+    host.reset_editor_state();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (hash_tx, hash_rx) = std::sync::mpsc::channel();
+    let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
+    let ctrl_bg = ctrl.clone();
+    let (wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg) = {
+        let (c, a) = host.io_mut();
+        *c.tasks = DocumentTasks::default();
+        let wait_hash_for_share = c.doc.collab.auto_share;
+        let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
+        let cached_pubkey = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+        let aux_tx = if use_async_aux {
+            let (atx, arx) = std::sync::mpsc::channel();
+            c.tasks.open_aux_rx = Some(arx);
+            Some(atx)
+        } else {
+            c.tasks.open_aux_rx = None;
+            None
+        };
+        let xlink_flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let xlink_flag_bg = xlink_flag.clone();
+        c.tasks.open_rx = Some(rx);
+        c.tasks.open_aux_pending = use_async_aux;
+        c.tasks.open_untrusted_xlinks = Some(xlink_flag);
+        c.tasks.base_hash_rx = Some(hash_rx);
+        c.tasks.busy = true;
+        c.tasks.open_label = Some(path.display().to_string());
+        c.tasks.open_started = Some(std::time::Instant::now());
+        c.tasks.open_path = Some(path.clone());
+        c.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
+        *c.status = format!("正在打开 {}…", path.display());
+        (wait_hash_for_share, cached_pubkey, aux_tx, xlink_flag_bg)
+    };
+    open_formulas::spawn_calculation(tx.clone(), move || {
+        // 所有可预见的损坏文件 / IO / ZIP / XML 错误均通过 `load_diag` 的 `Result::Err`
+        // 传播为 `OpenMsg::Failed`；在 `panic = "unwind"` 下额外用 `catch_unwind` 收敛非预期 panic。
+        #[cfg(panic = "unwind")]
+        let tx2 = tx.clone();
+        let run_open = move || {
+            let prof = std::env::var("SC_LOAD_PROF").is_ok();
+            let t0 = std::time::Instant::now();
+            if sheetcore::crypto::needs_password(&path) {
+                if let Ok(pw) = std::env::var("SC_PASSWORD") {
+                    match sheetcore::xlsx::load_with_password_diag_with_control(
+                        &path,
+                        &pw,
+                        Some(ctrl_bg),
+                    ) {
+                        Ok((wb, diag)) => {
+                            let base_hash = if diag.is_complete() && !wb.load_incomplete {
+                                session_lock::file_base_hash(&path)
+                            } else {
+                                String::new()
+                            };
+                            let aux = aux_tx.map(|aux_tx| {
+                                let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
+                                let views_key = wb_path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                open_formulas::OpenAuxConfig {
+                                    aux_tx,
+                                    worker: None,
+                                    path: wb_path,
+                                    my_pubkey: cached_pubkey.clone(),
+                                    protected: wb.encryption.is_some()
+                                        || wb.source_encryption.is_some(),
+                                    views_key,
+                                    legacy_rev: false,
+                                }
+                            });
+                            open_formulas::finish_open_with_aux_xlinks(
+                                &tx,
+                                wb,
+                                diag,
+                                base_hash,
+                                aux,
+                                Some(xlink_flag_bg),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
+                        }
+                    }
+                    return;
+                }
+                let _ = tx.send(OpenMsg::NeedsPassword(path));
+                return;
+            }
+            let hash_path = path.clone();
+            let hash_job = open_formulas::OpenIoWorker::start(move || {
+                session_lock::file_base_hash(&hash_path)
+            });
+            match sheetcore::xlsx::load_diag_with_control(&path, Some(ctrl_bg)) {
+                Ok((wb, diag)) => {
+                    if prof {
+                        eprintln!("[open] load {:.2}s", t0.elapsed().as_secs_f64());
+                    }
+                    let need_hash = diag.is_complete() && !wb.load_incomplete;
+                    let (base_hash, aux_worker) =
+                        hash_job.resolve(need_hash, wait_hash_for_share, &path, hash_tx);
+                    let aux = aux_tx.map(|aux_tx| {
+                        let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
+                        let views_key = wb_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        open_formulas::OpenAuxConfig {
+                            aux_tx,
+                            worker: aux_worker,
+                            path: wb_path,
+                            my_pubkey: cached_pubkey.clone(),
+                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            views_key,
+                            legacy_rev: false,
+                        }
+                    });
+                    open_formulas::finish_open_with_aux_xlinks(
+                        &tx,
+                        wb,
+                        diag,
+                        base_hash,
+                        aux,
+                        Some(xlink_flag_bg),
+                    );
+                }
+                Err(e) => {
+                    let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
+                }
+            }
+        };
+        #[cfg(panic = "unwind")]
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_open)) {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|x| x.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知 panic".to_string());
+            let _ = tx2.send(OpenMsg::Failed(format!(
+                "打开失败：加载线程异常退出（panic）：{msg}"
+            )));
+        }
+        #[cfg(not(panic = "unwind"))]
+        run_open();
+    });
+}
+
+pub(crate) fn open_path_with_password_inner(
+    host: &mut impl DocIoHost,
+    path: PathBuf,
+    pw: String,
+    reprompt_on_err: bool,
+) {
+    host.flush_revision_writer();
+    host.reset_editor_state();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
+    let ctrl_bg = ctrl.clone();
+    let (cached_pubkey, aux_tx, xlink_flag_bg) = {
+        let (c, a) = host.io_mut();
+        *c.tasks = DocumentTasks::default();
+        let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
+        let cached_pubkey = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+        let aux_tx = if use_async_aux {
+            let (atx, arx) = std::sync::mpsc::channel();
+            c.tasks.open_aux_rx = Some(arx);
+            Some(atx)
+        } else {
+            c.tasks.open_aux_rx = None;
+            None
+        };
+        let xlink_flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let xlink_flag_bg = xlink_flag.clone();
+        c.tasks.open_rx = Some(rx);
+        c.tasks.open_aux_pending = use_async_aux;
+        c.tasks.open_untrusted_xlinks = Some(xlink_flag);
+        c.tasks.busy = true;
+        c.tasks.open_label = Some(path.display().to_string());
+        c.tasks.open_started = Some(std::time::Instant::now());
+        c.tasks.open_path = Some(path.clone());
+        c.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
+        *c.status = format!("正在解密 {}…", path.display());
+        (cached_pubkey, aux_tx, xlink_flag_bg)
+    };
+    open_formulas::spawn_calculation(tx.clone(), move || {
+        #[cfg(panic = "unwind")]
+        let tx2 = tx.clone();
+        let run_open = move || {
+            match sheetcore::xlsx::load_with_password_diag_with_control(&path, &pw, Some(ctrl_bg)) {
+                Ok((wb, diag)) => {
+                    let base_hash = if diag.is_complete() && !wb.load_incomplete {
+                        session_lock::file_base_hash(&path)
+                    } else {
+                        String::new()
+                    };
+                    let aux = aux_tx.map(|aux_tx| {
+                        let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
+                        let views_key = wb_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        open_formulas::OpenAuxConfig {
+                            aux_tx,
+                            worker: None,
+                            path: wb_path,
+                            my_pubkey: cached_pubkey.clone(),
+                            protected: wb.encryption.is_some() || wb.source_encryption.is_some(),
+                            views_key,
+                            legacy_rev: false,
+                        }
+                    });
+                    open_formulas::finish_open_with_aux_xlinks(
+                        &tx,
+                        wb,
+                        diag,
+                        base_hash,
+                        aux,
+                        Some(xlink_flag_bg),
+                    );
+                }
+                Err(e) => {
+                    if reprompt_on_err {
+                        let _ = tx.send(OpenMsg::PasswordFailed(path, format!("{e:#}")));
+                    } else {
+                        let _ = tx.send(OpenMsg::Failed(format!("打开失败: {e:#}")));
+                    }
+                }
+            }
+        };
+        #[cfg(panic = "unwind")]
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_open)) {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|x| x.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知 panic".to_string());
+            let _ = tx2.send(OpenMsg::Failed(format!(
+                "打开失败：解密线程异常退出（panic）：{msg}"
+            )));
+        }
+        #[cfg(not(panic = "unwind"))]
+        run_open();
+    });
+}
+
+pub(crate) fn is_biff8_compat_inplace_open(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+    wb.biff8_source.is_some()
+        && wb.document_signature_source.is_none()
+        && wb.source_encryption.is_none()
+        && wb.encryption.is_none()
+        && sheetcore::xlsx::can_save_compat_diagnostics(wb, diag)
+}
+
+pub(crate) fn is_compat_inplace_load(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+    if wb.biff8_source.is_some() {
+        is_biff8_compat_inplace_open(wb, diag)
+    } else {
+        sheetcore::xlsx::can_save_compat_diagnostics(wb, diag)
+    }
+}
+
+pub(crate) fn should_open_load_diag(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+    if diag.has_fatal() {
+        return !sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag)
+            && !is_biff8_compat_inplace_open(wb, diag);
+    }
+    diag.problems.iter().any(|p| p.what == "兼容提示")
+}
+
+pub(crate) fn build_load_incomplete_notice(
+    wb: &Workbook,
+    diag: &sheetcore::xlsx::LoadDiag,
+    doc_uid: u64,
+) -> Option<NoticeBanner> {
+    if !diag.has_fatal() || sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag) {
+        return None;
+    }
+    let compat_inplace = is_compat_inplace_load(wb, diag);
+    let (level, title, detail) = if compat_inplace {
+        let fatal = diag.problems.iter().filter(|p| p.fatal).count();
+        (
+            NoticeLevel::Warn,
+            "原格式受限兼容打开（复杂编辑需另存为）".into(),
+            format!(
+                "已保留原文件并支持受限原位保存，复杂编辑或结构修改请使用「另存为」导出 XLSX 副本（{} 处诊断，其中 {fatal} 处原生写入受限）。",
+                diag.problems.len()
+            ),
+        )
+    } else {
+        let summary = diag.summary();
+        (
+            NoticeLevel::Error,
+            "打开不完整，已禁止覆盖保存".into(),
+            format!("{summary}。请查看详情或使用「另存为」保存抢救副本。"),
+        )
+    };
+    Some(NoticeBanner {
+        level,
+        title,
+        detail,
+        actions: vec![
+            ("查看详情".into(), NoticeAction::OpenLoadDiag),
+            ("另存为".into(), NoticeAction::SaveAs),
+        ],
+        tag: Some("load_incomplete"),
+        target_doc_uid: Some(doc_uid),
+    })
+}
+
+/// 处理后台打开/重算的结果
+pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
+    let mut msgs: Vec<OpenMsg> = Vec::new();
+    let mut disconnected = false;
+    {
+        let (c, _) = host.io_mut();
+        if c.doc.collab.joined_doc || c.doc.collab.in_snapshot {
+            c.tasks.checking_open_formulas = false;
+        }
+        if let Some(rx) = &c.tasks.open_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let had_msgs = !msgs.is_empty();
+    let mut finished = false;
+    for msg in msgs {
+        match msg {
+            OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
+                if std::env::var("SC_LOAD_PROF").is_ok() {
+                    eprintln!("[open] editable {:.3}s", since_start());
+                }
+                // 文件缓存内容已到达前台：立即解除全屏「正在打开」点击遮罩，使双机瞬间可点选可编辑！
+                let (new_uid, reveal_probe, wb_path, aux_pending) = {
+                    let (c, _) = host.io_mut();
+                    c.tasks.busy = false;
+                    c.tasks.open_label = None;
+                    c.tasks.clear_open_ctrl();
+                    c.doc.calc.deps_pending = false;
+                    c.doc.calc.deps_built = false;
+                    c.doc.calc.bg_deps_rx = None;
+                    if let Some(cancel) = c.doc.calc.bg_recalc_cancel.take() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    c.doc.calc.bg_recalc_rx = None;
+                    c.doc.collab.wb_base_hash = base_hash;
+                    c.doc.load.show_load_diag = should_open_load_diag(&wb, &diag);
+                    c.doc.load.load_diag = if diag.is_complete() { None } else { Some(*diag) };
+                    let old_wb = std::mem::replace(c.wb, *wb);
+                    drop_large_workbook_and_collect(old_wb);
+                    c.tasks.open_recalc_revs =
+                        c.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+                    c.tasks.open_tracked_revs = c.tasks.open_recalc_revs.clone();
+                    c.tasks.open_baseline_fp =
+                        Some(document_tasks::OpenBaselineFingerprint::capture(c.wb));
+                    c.doc.view.sheet_views.clear();
+                    c.doc.calc.manual_calc = c.wb.calc_manual;
+                    // A save or an AI read must treat first-paint caches as pending until
+                    // the open worker certifies them or publishes its calculation.
+                    c.tasks.checking_open_formulas = checking_formulas;
+                    c.tasks.refresh_pivots_on_open = c
+                        .wb
+                        .pivots
+                        .iter()
+                        .filter(|p| p.options.refresh_on_load)
+                        .map(|p| p.id)
+                        .collect();
+                    c.workspace.wb_epoch += 1;
+                    *c.doc_uid = next_doc_uid();
+                    replace_deps(
+                        &mut c.doc.calc.deps,
+                        sheetcore::formula::deps::Deps::empty().into(),
+                    );
+                    c.doc.calc.pending_dep_updates.clear();
+                    c.doc.calc.open_edited_keys.clear();
+                    c.doc.calc.open_edited_keys_overflow = false;
+                    *c.sheet_idx = c.wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
+                    c.doc.view.zoom = opening_zoom(c.wb.sheet(*c.sheet_idx).zoom_scale);
+                    // 调试：SC_SEL=r,c 时保留启动时的选区，便于无界面验证
+                    let reveal_probe = if std::env::var("SC_SEL").is_err()
+                        && std::env::var("SC_SEL_STEP").is_err()
+                    {
+                        *c.sel = (0, 0);
+                        None
+                    } else {
+                        Some(std::env::var("SC_SCROLL_Y").is_err())
+                    };
+                    c.doc.view.scroll = Vec2::ZERO;
+                    *c.doc_gen = 0;
+                    c.doc.audit.rev.clear();
+                    c.doc.analysis.views.clear();
+                    c.doc.analysis.view_active = None;
+                    (
+                        *c.doc_uid,
+                        reveal_probe,
+                        c.wb.path.clone(),
+                        c.tasks.open_aux_pending,
+                    )
+                };
+                host.clear_notice_tag("load_incomplete");
+                host.ai_sync_sandbox_mounts(new_uid);
+                if let Some(reveal) = reveal_probe {
+                    host.set_reveal_probe_selection(reveal);
+                }
+                host.cancel_edit();
+                host.clear_audit_archive_msg();
+                if let Some(p) = wb_path.clone() {
+                    if !aux_pending {
+                        recent::touch(&p);
+                        *host.io_mut().1.recent_cache = None;
+                        host.tree_set_recent(recent::load());
+                    }
+                    // 命令行可能给的是相对路径，文件树要用绝对路径才能挂到盘符下面
+                    let abs = plain_path(&p);
+                    host.tree_locate_current(abs);
+                }
+                if aux_pending {
+                    let (c, _) = host.io_mut();
+                    let p = c.wb.path.clone();
+                    let fast_state = if open_formulas::is_non_ooxml_audit_unsupported(p.as_deref())
+                        && c.wb.audit.log.is_none()
+                        && !c.wb.audit.has_anomaly()
+                    {
+                        audit_ui::DocAuditState {
+                            auto_enable_disabled: true,
+                            ..audit_ui::DocAuditState::default()
+                        }
+                    } else {
+                        audit_ui::init_audit_state_fast(c.wb, p.as_deref())
+                    };
+                    if let Some(old_base) = c.doc.audit.audit_state.baseline.take() {
+                        audit_ui::drop_audit_baseline_arc(old_base);
+                    }
+                    c.doc.audit.audit_state = fast_state;
+                } else {
+                    host.reload_revisions();
+                    host.on_workbook_loaded_audit();
+                    // 工作表视图（存在本机，按文件路径分）
+                    let key = host.views_key();
+                    host.io_mut().0.doc.analysis.views = ui_prefs::load_views(&key);
+                }
+                let (n, sharing_notice, incomplete_notice, elapsed_ms) = {
+                    let (c, a) = host.io_mut();
+                    let n: usize = c.wb.sheets.iter().map(|s| s.len()).sum();
+                    *c.status = if c.doc.calc.manual_calc {
+                        format!("已打开（{n} 个非空格，手动计算：按 F9 重算）")
+                    } else if checking_formulas {
+                        format!("已打开（{n} 个非空格），正在更新公式…")
+                    } else {
+                        format!("已打开（{n} 个非空格）")
+                    };
+                    let sharing_notice = c.wb.file_sharing.as_ref().and_then(|sharing| {
+                        (sharing.requires_password() || sharing.read_only_recommended).then(|| {
+                            NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: if sharing.requires_password() {
+                                    "原文件设置了修改密码"
+                                } else {
+                                    "作者建议以只读方式打开"
+                                }
+                                .into(),
+                                detail: if sharing.requires_password() {
+                                    "保存到原路径时请输入修改密码，也可另存为副本。"
+                                } else {
+                                    "可将改动另存为副本，保留原文件。"
+                                }
+                                .into(),
+                                actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+                                tag: Some("file_sharing"),
+                                target_doc_uid: Some(*c.doc_uid),
+                            }
+                        })
+                    });
+                    // 不完整或原格式受限兼容时必须压过普通提示：挂上持久分级横幅，用户可随时点击「查看详情」
+                    let incomplete_notice = c
+                        .doc
+                        .load
+                        .load_diag
+                        .as_ref()
+                        .and_then(|d| build_load_incomplete_notice(c.wb, d, *c.doc_uid));
+                    (
+                        n,
+                        sharing_notice,
+                        incomplete_notice,
+                        a.t0.elapsed().as_millis(),
+                    )
+                };
+                if let Some(b) = sharing_notice {
+                    host.set_notice(b);
+                }
+                if let Some(banner) = incomplete_notice {
+                    host.set_notice(banner);
+                }
+                eprintln!("[open] 已显示缓存值 {n} 格，距启动 {elapsed_ms}ms");
+                if debug_flags::has_any_sc() {
+                    host.run_post_load_probes();
+                }
+                let post_collab = {
+                    let (c, _) = host.io_mut();
+                    if c.tasks.pending_host {
+                        c.tasks.pending_host = false;
+                        0u8
+                    } else if let Some(addr) = c.tasks.pending_join.take() {
+                        drop(c);
+                        host.set_join_addr(addr);
+                        1u8
+                    } else if c
+                        .wb
+                        .path
+                        .as_deref()
+                        .is_some_and(session_lock::is_unc_path)
+                    {
+                        // UNC 网络共享路径推迟至首帧渲染后的 SessionMonitor 异步发现，避免 SMB 元数据读取阻塞开表首帧
+                        c.doc.collab.auto_tick = None;
+                        2u8
+                    } else {
+                        3u8
+                    }
+                };
+                match post_collab {
+                    0 => host.start_host(),
+                    1 => host.join_shared_in_place(),
+                    3 => host.try_auto_join(),
+                    _ => {}
+                }
+            }
+            OpenMsg::RecalcCancelled => {
+                let (c, _) = host.io_mut();
+                c.doc.calc.deps_pending = false;
+                c.tasks.busy = false;
+                c.tasks.recalc_cancel = None;
+                c.tasks.recalc_done = None;
+                c.tasks.recalc_total = None;
+                *c.status = "已取消重算（未写回，保持原值）".into();
+                finished = true;
+                continue;
+            }
+            OpenMsg::RecalcedWb(wb, deps, epoch, doc_gen, full) => {
+                let adopted = {
+                    let (c, _) = host.io_mut();
+                    c.doc.calc.deps_pending = false;
+                    c.tasks.recalc_cancel = None;
+                    c.tasks.recalc_done = None;
+                    c.tasks.recalc_total = None;
+                    c.tasks.busy = false;
+                    let revs = std::mem::take(&mut c.tasks.open_recalc_revs);
+                    // 归属判定：若单元格内容未变（即使期间改了字体/填充/列宽等纯格式导致 doc_gen 递增），
+                    // 依然安全采纳 F9 重算结果并保留期间的新格式。
+                    if epoch == c.workspace.wb_epoch {
+                        if doc_gen == *c.doc_gen {
+                            H::apply_recalculated_workbook(c.wb, *wb);
+                            true
+                        } else if !revs.is_empty() {
+                            let snap = CalculatedSnapshot {
+                                revisions: revs,
+                                workbook: wb,
+                            };
+                            snap.apply(c.wb)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if adopted {
+                    host.cancel_silent_recalc();
+                    host.invalidate_cf_stats();
+                    let (c, _) = host.io_mut();
+                    c.wb.mark_recalc_synced();
+                    if full {
+                        c.tasks.needs_full = false;
+                        c.tasks.dirty_recalc_seeds.clear();
+                    }
+                    c.doc.calc.manual_calc = c.wb.calc_manual;
+                    c.workspace.wb_epoch += 1;
+                    c.doc.collab.history_last_epoch = c.workspace.wb_epoch;
+                    replace_deps(&mut c.doc.calc.deps, deps.into());
+                    c.doc.calc.pending_dep_updates.clear();
+                    c.doc.calc.deps_built = true;
+                    *c.doc_gen = c.doc_gen.wrapping_add(1);
+                    *c.status = if c.doc.calc.manual_calc {
+                        "重算完成（仍为手动计算模式）".into()
+                    } else {
+                        "重算全部完成".into()
+                    };
+                    eprintln!("[open] 手动重算完成");
+                } else {
+                    *host.io_mut().0.status = "重算结果已过期（期间有单元格值编辑），已丢弃".into();
+                }
+                finished = true;
+                continue;
+            }
+            OpenMsg::DepsReady(mut deps, links) => {
+                let (deps_to_install, need_silent_bg, xlink_hint) = {
+                    let (c, _) = host.io_mut();
+                    c.doc.calc.deps_pending = false;
+                    c.tasks.busy = false;
+                    let open_edits = std::mem::take(&mut c.doc.calc.open_edited_keys);
+                    let open_overflow = std::mem::take(&mut c.doc.calc.open_edited_keys_overflow);
+                    let baseline_fp = c.tasks.open_baseline_fp.take();
+                    let tracked_revs = std::mem::take(&mut c.tasks.open_tracked_revs);
+                    let invariants_ok = baseline_fp.as_ref().is_some_and(|fp| fp.matches(c.wb));
+                    let tracked_revs_ok = tracked_revs.len() == c.wb.sheets.len()
+                        && c.wb
+                            .sheets
+                            .iter()
+                            .zip(&tracked_revs)
+                            .all(|(sh, &rev)| sh.cell_revision() == rev);
+                    let mut deps_to_install = None;
+                    let mut need_silent_bg = false;
+                    if !c.doc.collab.joined_doc && !c.doc.collab.in_snapshot {
+                        if *c.doc_gen == 0 {
+                            c.wb.links = links;
+                            deps_to_install = Some(deps.into());
+                            c.doc.calc.deps_built = true;
+                            c.wb.mark_recalc_synced();
+                            if !c.doc.calc.manual_calc
+                                && c.wb.sheets.iter().any(|sh| sh.has_formulas())
+                            {
+                                *c.status = if c.wb.calc_pending
+                                    && c.doc.load.load_diag.as_ref().is_some_and(|d| {
+                                        sheetcore::xlsx::is_preserved_biff_reference_warning(
+                                            c.wb, d,
+                                        )
+                                    }) {
+                                    "已显示上次保存的结果，外部公式输入不全，尚未重算".into()
+                                } else {
+                                    "已打开，已复用公式缓存".into()
+                                };
+                            }
+                        } else {
+                            let same_sheet_count =
+                                c.tasks.open_recalc_revs.len() == c.wb.sheets.len();
+                            let no_cell_changes = invariants_ok
+                                && same_sheet_count
+                                && c.wb
+                                    .sheets
+                                    .iter()
+                                    .zip(&c.tasks.open_recalc_revs)
+                                    .all(|(sh, &rev)| sh.cell_revision() == rev);
+                            if no_cell_changes {
+                                // Only styles/layout changed during open — reuse deps & caches!
+                                c.wb.links = links;
+                                deps_to_install = Some(deps.into());
+                                c.doc.calc.deps_built = true;
+                                c.wb.mark_recalc_synced();
+                            } else if invariants_ok
+                                && tracked_revs_ok
+                                && !open_overflow
+                                && same_sheet_count
+                                && !open_edits.is_empty()
+                                && !deps.requires_full_recalc()
+                            {
+                                // Incrementally update loaded deps for the few user edits made during open
+                                // instead of discarding the entire graph and restarting full recalc.
+                                for &k in &open_edits {
+                                    if deps.cell_needs_update(c.wb, k) {
+                                        deps.update_cell(c.wb, k);
+                                    }
+                                }
+                                c.wb.links = links;
+                                deps_to_install = Some(deps.into());
+                                c.doc.calc.deps_built = true;
+                                if !c.doc.calc.manual_calc {
+                                    c.tasks.needs_full = false;
+                                    c.tasks.dirty_recalc_seeds.extend(open_edits);
+                                }
+                            } else {
+                                drop_large_deps_and_collect(deps.into());
+                                if !c.doc.calc.manual_calc {
+                                    // The graph describes the file as loaded, before structural/bulk/untracked edits.
+                                    need_silent_bg = true;
+                                }
+                            }
+                        }
+                    } else {
+                        drop_large_deps_and_collect(deps.into());
+                    }
+                    let xlink_hint = c
+                        .tasks
+                        .open_untrusted_xlinks
+                        .take()
+                        .map(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                        .unwrap_or(0);
+                    (deps_to_install, need_silent_bg, xlink_hint)
+                };
+                if let Some(d) = deps_to_install {
+                    host.set_deps(d);
+                }
+                if need_silent_bg {
+                    host.request_silent_bg_recalc();
+                }
+                xlinks::maybe_show_untrusted_xlink_banner_with_hint(host, xlink_hint);
+                finished = true;
+                continue;
+            }
+            OpenMsg::Recalced(wb, deps) => {
+                enum RecalcedOutcome {
+                    Skip,
+                    DiscardNeedSilentBg,
+                    Applied {
+                        partial_deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
+                        xlink_hint: u8,
+                        need_sc_filter: bool,
+                    },
+                }
+                let outcome = {
+                    let (c, a) = host.io_mut();
+                    let revs = std::mem::take(&mut c.tasks.open_recalc_revs);
+                    let open_edits = std::mem::take(&mut c.doc.calc.open_edited_keys);
+                    let open_overflow = std::mem::take(&mut c.doc.calc.open_edited_keys_overflow);
+                    let baseline_fp = c.tasks.open_baseline_fp.take();
+                    let tracked_revs = std::mem::take(&mut c.tasks.open_tracked_revs);
+                    let invariants_ok = baseline_fp.as_ref().is_some_and(|fp| fp.matches(c.wb));
+                    let tracked_revs_ok = tracked_revs.len() == c.wb.sheets.len()
+                        && c.wb
+                            .sheets
+                            .iter()
+                            .zip(&tracked_revs)
+                            .all(|(sh, &rev)| sh.cell_revision() == rev);
+                    c.doc.calc.deps_pending = false;
+                    if c.doc.collab.in_snapshot || c.doc.collab.joined_doc {
+                        // The room snapshot owns the values, graph and pending edits.
+                        drop_large_workbook_and_collect(*wb);
+                        drop_large_deps_and_collect(deps.into());
+                        c.tasks.busy = false;
+                        RecalcedOutcome::Skip
+                    } else {
+                        let mut deps_slot = Some(deps);
+                        c.workspace.wb_epoch += 1;
+                        let xlinks_auto_updated: Vec<String> = wb
+                            .links
+                            .iter()
+                            .filter(|l| l.refreshed)
+                            .map(sheetcore::xlinks::label)
+                            .collect();
+                        let mut adopted_partial_edits = false;
+                        let mut partial_deps = None;
+                        let mut discarded = false;
+                        if *c.doc_gen != 0 {
+                            let can_patch_open_edits =
+                                invariants_ok && tracked_revs_ok && !open_overflow;
+                            let apply_outcome = if invariants_ok && !revs.is_empty() {
+                                CalculatedSnapshot {
+                                    revisions: revs,
+                                    workbook: wb,
+                                }
+                                .apply_with_deps_and_edits(
+                                    c.wb,
+                                    can_patch_open_edits
+                                        .then(|| deps_slot.as_deref())
+                                        .flatten(),
+                                    &open_edits,
+                                )
+                            } else {
+                                drop_large_workbook_and_collect(*wb);
+                                document_tasks::ApplyOutcome::NeedsFullRecalc
+                            };
+                            match apply_outcome {
+                                document_tasks::ApplyOutcome::FullySynced => {}
+                                document_tasks::ApplyOutcome::PartialUntaintedAdopted
+                                    if can_patch_open_edits && !open_edits.is_empty() =>
+                                {
+                                    if let Some(mut d) = deps_slot.take() {
+                                        for &k in &open_edits {
+                                            if d.cell_needs_update(c.wb, k) {
+                                                d.update_cell(c.wb, k);
+                                            }
+                                        }
+                                        partial_deps = Some(d.into());
+                                    }
+                                    c.doc.calc.deps_built = true;
+                                    c.tasks.needs_full = false;
+                                    c.tasks.dirty_recalc_seeds.extend(open_edits);
+                                    c.wb.calc_pending = !c.tasks.dirty_recalc_seeds.is_empty();
+                                    c.tasks.busy = false;
+                                    adopted_partial_edits = true;
+                                }
+                                _ => {
+                                    if let Some(d) = deps_slot.take() {
+                                        drop_large_deps_and_collect(d.into());
+                                    }
+                                    c.tasks.busy = false;
+                                    c.doc.calc.deps_built = false;
+                                    *c.status = if c.doc.calc.manual_calc {
+                                        "已打开（手动计算：按 F9 重算）"
+                                    } else {
+                                        "已打开，正在更新公式…"
+                                    }
+                                    .into();
+                                    eprintln!("[open] 丢弃后台结果（期间有值编辑），等空闲补算");
+                                    discarded = true;
+                                }
+                            }
+                        } else {
+                            H::apply_recalculated_workbook(c.wb, *wb);
+                            if let Some(log) = c.wb.audit.log.clone() {
+                                log.bind_workbook_sheets(c.wb);
+                            }
+                            if !c.wb.dirty && c.doc.audit.audit_state.baseline.is_some() {
+                                audit_ui::replace_audit_baseline(
+                                    &mut c.doc.audit.audit_state.baseline,
+                                    Some(std::sync::Arc::new(c.wb.clone())),
+                                );
+                            }
+                        }
+                        if discarded {
+                            RecalcedOutcome::DiscardNeedSilentBg
+                        } else {
+                            if !adopted_partial_edits {
+                                c.wb.mark_recalc_synced();
+                                if let Some(d) = deps_slot.take() {
+                                    replace_deps(&mut c.doc.calc.deps, d.into());
+                                }
+                                c.doc.calc.pending_dep_updates.clear();
+                                c.doc.calc.deps_built = true;
+                                c.tasks.needs_full = false;
+                            }
+                            *a.xlink_last_check = None;
+                            let xlink_hint = c
+                                .tasks
+                                .open_untrusted_xlinks
+                                .take()
+                                .map(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                                .unwrap_or(0);
+                            c.doc.calc.manual_calc = c.wb.calc_manual;
+                            c.tasks.busy = false;
+                            let n: usize = c.wb.sheets.iter().map(|s| s.len()).sum();
+                            *c.status = if let Some(diag) = c.doc.load.load_diag.as_ref().filter(|d| {
+                                d.has_fatal()
+                                    && !sheetcore::xlsx::is_preserved_biff_reference_warning(
+                                        c.wb, d,
+                                    )
+                                    && !is_biff8_compat_inplace_open(c.wb, d)
+                            }) {
+                                diag.summary()
+                            } else if !xlinks_auto_updated.is_empty() {
+                                format!(
+                                    "已打开并自动同步外部链接：{}（共 {} 个非空格）",
+                                    xlinks_auto_updated.join("、"),
+                                    n
+                                )
+                            } else if c.doc.calc.manual_calc {
+                                format!("已打开（{n} 个非空格，手动计算：按 F9 重算）")
+                            } else {
+                                format!("已打开并重算完成（{n} 个非空格）")
+                            };
+                            eprintln!("[open] 后台重算完成 {n} 格");
+                            let need_sc_filter = std::env::var("SC_FILTER").is_ok()
+                                && c.wb.sheet(*c.sheet_idx).filters().next().is_none();
+                            RecalcedOutcome::Applied {
+                                partial_deps,
+                                xlink_hint,
+                                need_sc_filter,
+                            }
+                        }
+                    }
+                };
+                match outcome {
+                    RecalcedOutcome::Skip => {
+                        finished = true;
+                        continue;
+                    }
+                    RecalcedOutcome::DiscardNeedSilentBg => {
+                        host.invalidate_cf_stats();
+                        host.request_silent_bg_recalc();
+                        finished = true;
+                        continue;
+                    }
+                    RecalcedOutcome::Applied {
+                        partial_deps,
+                        xlink_hint,
+                        need_sc_filter,
+                    } => {
+                        host.invalidate_cf_stats();
+                        if let Some(d) = partial_deps {
+                            host.set_deps(d);
+                        }
+                        xlinks::maybe_show_untrusted_xlink_banner_with_hint(host, xlink_hint);
+                        finished = true;
+                        if need_sc_filter {
+                            host.start_filter();
+                        }
+                    }
+                }
+            }
+            OpenMsg::NeedsPassword(path) => {
+                {
+                    let (c, _) = host.io_mut();
+                    c.doc.calc.deps_pending = false;
+                    c.tasks.busy = false;
+                    c.tasks.open_label = None;
+                    c.tasks.open_started = None;
+                    c.tasks.open_path = None;
+                    c.tasks.open_ctrl = None;
+                    c.tasks.open_aux_rx = None;
+                    c.tasks.open_aux_pending = false;
+                    c.tasks.open_untrusted_xlinks = None;
+                    c.tasks.base_hash_rx = None;
+                    *c.status = "此文件受密码保护，请输入打开密码".into();
+                }
+                *host.security_dialogs_mut().1 = Some((path, String::new(), String::new()));
+                finished = true;
+            }
+            OpenMsg::PasswordFailed(path, err) => {
+                let rebuild_deps = {
+                    let (c, _) = host.io_mut();
+                    c.doc.calc.deps_pending = false;
+                    c.tasks.busy = false;
+                    *c.status = format!("密码验证失败：{err}");
+                    if !c.doc.calc.deps_built {
+                        c.doc.calc.deps_built = true;
+                        Some(sheetcore::formula::deps::Deps::build(c.wb).into())
+                    } else {
+                        None
+                    }
+                };
+                *host.security_dialogs_mut().1 = Some((path, String::new(), err));
+                if let Some(d) = rebuild_deps {
+                    host.set_deps(d);
+                }
+                finished = true;
+            }
+            OpenMsg::Failed(e) => {
+                let (need_silent_bg, rebuild_deps) = {
+                    let (c, _) = host.io_mut();
+                    let need_silent_bg = c.tasks.checking_open_formulas
+                        && !c.doc.collab.joined_doc
+                        && !c.doc.collab.in_snapshot;
+                    c.doc.calc.deps_pending = false;
+                    *c.status = if e.contains(sheetcore::xlsx::LOAD_CANCELLED_ERR) {
+                        "已取消打开".into()
+                    } else {
+                        e
+                    };
+                    c.tasks.busy = false;
+                    // A failed replacement leaves the previous workbook visible; only rebuild deps if missing.
+                    let rebuild_deps = if !c.doc.calc.deps_built {
+                        c.doc.calc.deps_built = true;
+                        Some(sheetcore::formula::deps::Deps::build(c.wb).into())
+                    } else {
+                        None
+                    };
+                    (need_silent_bg, rebuild_deps)
+                };
+                if need_silent_bg {
+                    host.request_silent_bg_recalc();
+                }
+                if let Some(d) = rebuild_deps {
+                    host.set_deps(d);
+                }
+                finished = true;
+            }
+        }
+    }
+
+    // Drain parallel post-open auxiliary data (audit verification, revision log, recent list,
+    // saved views) once `OpenMsg::Loaded` has installed the new workbook (`open_label.is_none()`).
+    let (recent_paths_update, audit_banner) = {
+        let (c, a) = host.io_mut();
+        let mut recent_paths_update = None;
+        let mut audit_banner = None;
+        if c.doc.collab.joined_doc || c.doc.collab.in_snapshot {
+            c.tasks.open_aux_rx = None;
+            c.tasks.open_aux_pending = false;
+        } else if c.tasks.open_label.is_none()
+            && let Some(rx) = &c.tasks.open_aux_rx
+        {
+            match rx.try_recv() {
+                Ok(aux) => {
+                    c.tasks.open_aux_rx = None;
+                    c.tasks.open_aux_pending = false;
+                    if let Some(paths) = aux.recent_paths {
+                        *a.recent_cache = None;
+                        recent_paths_update = Some(paths);
+                    }
+                    let live_new_len = c.doc.audit.rev.len();
+                    if !aux.revisions.is_empty() {
+                        let live_new = std::mem::take(&mut c.doc.audit.rev);
+                        let mut merged = aux.revisions;
+                        merged.extend(live_new);
+                        if merged.len() > 500 {
+                            let overflow = merged.len() - 500;
+                            merged.drain(0..overflow);
+                        }
+                        c.doc.audit.rev = merged;
+                    }
+                    if c.doc.analysis.views.is_empty() && !aux.views.is_empty() {
+                        c.doc.analysis.views = aux.views;
+                    }
+                    let path = c.wb.path.clone();
+                    let skip_audit_apply = aux.audit_verification.is_none()
+                        && open_formulas::is_non_ooxml_audit_unsupported(path.as_deref())
+                        && c.wb.audit.log.is_none()
+                        && !c.wb.audit.has_anomaly();
+                    if skip_audit_apply {
+                        c.doc.audit.audit_state.auto_enable_disabled = true;
+                        c.doc.audit.audit_state.verification = None;
+                    } else if let Some(b) = audit_ui::apply_loaded_audit_verification(
+                        &mut c.doc.audit.audit_state,
+                        c.wb,
+                        path.as_deref(),
+                        aux.audit_verification,
+                        *c.doc_uid,
+                    ) {
+                        audit_banner = Some(b);
+                    }
+                    c.doc.audit.audit_state.rev_count_at_last_save = if c.wb.audit.log.is_some() {
+                        c.doc.audit.rev.len().saturating_sub(live_new_len)
+                    } else {
+                        0
+                    };
+                    let _ = aux.device_pubkey;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    c.tasks.open_aux_rx = None;
+                    c.tasks.open_aux_pending = false;
+                }
+            }
+        }
+        (recent_paths_update, audit_banner)
+    };
+    if let Some(paths) = recent_paths_update {
+        host.tree_set_recent(paths);
+    }
+    if let Some(b) = audit_banner {
+        host.set_notice(b);
+    }
+
+    if finished || disconnected {
+        let need_silent_bg = {
+            let (c, _) = host.io_mut();
+            let mut need_silent_bg = false;
+            if disconnected && !finished {
+                if c.tasks.checking_open_formulas
+                    && !c.doc.collab.joined_doc
+                    && !c.doc.collab.in_snapshot
+                {
+                    need_silent_bg = true;
+                }
+                c.tasks.busy = false;
+                c.tasks.recalc_cancel = None;
+                c.tasks.recalc_done = None;
+                c.tasks.recalc_total = None;
+                if !had_msgs {
+                    *c.status = "后台打开/重算任务意外中止".into();
+                }
+            }
+            if c.tasks.open_label.is_some() {
+                // No Loaded message installed the workbook associated with this hash.
+                c.tasks.base_hash_rx = None;
+            }
+            c.tasks.open_rx = None;
+            c.tasks.open_aux_rx = None;
+            c.tasks.open_aux_pending = false;
+            c.tasks.open_baseline_fp = None;
+            c.tasks.open_tracked_revs.clear();
+            c.tasks.checking_open_formulas = false;
+            c.tasks.open_label = None;
+            c.tasks.open_started = None;
+            c.tasks.open_path = None;
+            c.tasks.clear_open_ctrl();
+            c.tasks.open_recalc_revs.clear();
+            need_silent_bg
+        };
+        if need_silent_bg {
+            host.request_silent_bg_recalc();
+        }
+    }
+    poll_parked_open_tabs(host);
+}
+
+/// 轮询后台挂起标签的打开/重算进度，避免切去别的标签页时加载停滞
+pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
+    let parked_needs_sync_audit_pk = host.io_mut().0.workspace.tabs.iter().any(|t| {
+        matches!(t, TabSlot::Parked(doc) if doc.core.tasks.open_rx.is_some() && !doc.core.tasks.open_aux_pending)
+    });
+    let parked_audit_pk = if parked_needs_sync_audit_pk {
+        host.ensure_audit_keypair().ok().map(|k| k.pubkey_hex)
+    } else {
+        None
+    };
+    let mut pw_prompts: Vec<PathBuf> = Vec::new();
+    let mut recent_updates: Vec<Vec<PathBuf>> = Vec::new();
+    {
+        let (c, a) = host.io_mut();
+        for tab in &mut c.workspace.tabs {
+            let TabSlot::Parked(doc) = tab else { continue };
+            let mut parked_msgs = Vec::new();
+            let mut parked_disconnected = false;
+            if let Some(rx) = &doc.core.tasks.open_rx {
+                loop {
+                    match rx.try_recv() {
+                        Ok(m) => parked_msgs.push(m),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            parked_disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if parked_msgs.is_empty()
+                && !parked_disconnected
+                && doc.core.tasks.open_aux_rx.is_none()
+            {
+                continue;
+            }
+            let mut parked_done = false;
+            for msg in parked_msgs {
+                match msg {
+                    OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
+                        doc.core.tasks.busy = false;
+                        doc.core.tasks.open_label = None;
+                        doc.core.tasks.clear_open_ctrl();
+                        doc.state.collab.wb_base_hash = base_hash;
+                        doc.state.load.show_load_diag = should_open_load_diag(&wb, &diag);
+                        if doc
+                            .state
+                            .load
+                            .notice
+                            .as_ref()
+                            .is_some_and(|n| n.tag == Some("load_incomplete"))
+                        {
+                            doc.state.load.notice = None;
+                        }
+                        doc.state.load.load_diag =
+                            if diag.is_complete() { None } else { Some(*diag) };
+                        let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
+                        drop_large_workbook_and_collect(old_wb);
+                        doc.core.sheet_idx = doc
+                            .core
+                            .wb
+                            .sheets
+                            .iter()
+                            .position(|s| !s.hidden)
+                            .unwrap_or(0);
+                        doc.state.view.zoom =
+                            opening_zoom(doc.core.wb.sheet(doc.core.sheet_idx).zoom_scale);
+                        doc.state.calc.deps_built = false;
+                        doc.core.tasks.checking_open_formulas = checking_formulas;
+                        doc.core.tasks.refresh_pivots_on_open = doc
+                            .core
+                            .wb
+                            .pivots
+                            .iter()
+                            .filter(|p| p.options.refresh_on_load)
+                            .map(|p| p.id)
+                            .collect();
+                        doc.core.tasks.open_recalc_revs = doc
+                            .core
+                            .wb
+                            .sheets
+                            .iter()
+                            .map(|s| s.cell_revision())
+                            .collect();
+                        doc.core.tasks.open_tracked_revs =
+                            doc.core.tasks.open_recalc_revs.clone();
+                        doc.core.tasks.open_baseline_fp =
+                            Some(document_tasks::OpenBaselineFingerprint::capture(&doc.core.wb));
+                        doc.title = doc
+                            .core
+                            .wb
+                            .path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "未命名".into());
+                        let p_path = doc.core.wb.path.clone();
+                        if doc.core.tasks.open_aux_pending {
+                            if let Some(old_base) = doc.state.audit.audit_state.baseline.take() {
+                                audit_ui::drop_audit_baseline_arc(old_base);
+                            }
+                            doc.state.audit.audit_state = if open_formulas::is_non_ooxml_audit_unsupported(
+                                p_path.as_deref(),
+                            ) && doc.core.wb.audit.log.is_none()
+                                && !doc.core.wb.audit.has_anomaly()
+                            {
+                                audit_ui::DocAuditState {
+                                    auto_enable_disabled: true,
+                                    ..audit_ui::DocAuditState::default()
+                                }
+                            } else {
+                                audit_ui::init_audit_state_fast(&mut doc.core.wb, p_path.as_deref())
+                            };
+                        } else {
+                            if let Some(p) = p_path.as_deref() {
+                                recent::touch(p);
+                            }
+                            let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
+                                &mut doc.core.wb,
+                                p_path.as_deref(),
+                                parked_audit_pk.as_deref(),
+                                doc.core.doc_uid,
+                            );
+                            if let Some(old_base) = doc.state.audit.audit_state.baseline.take() {
+                                audit_ui::drop_audit_baseline_arc(old_base);
+                            }
+                            doc.state.audit.audit_state = audit_st;
+                            doc.state.audit.audit_state.rev_count_at_last_save =
+                                if doc.core.wb.audit.log.is_some() {
+                                    doc.state.audit.rev.len()
+                                } else {
+                                    0
+                                };
+                            if let Some(b) = audit_banner {
+                                doc.state.load.notice = Some(b);
+                            }
+                        }
+                        if let Some(sharing) = &doc.core.wb.file_sharing {
+                            if sharing.requires_password() || sharing.read_only_recommended {
+                                doc.state.load.notice = Some(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: if sharing.requires_password() {
+                                        "原文件设置了修改密码"
+                                    } else {
+                                        "作者建议以只读方式打开"
+                                    }
+                                    .into(),
+                                    detail: if sharing.requires_password() {
+                                        "保存到原路径时请输入修改密码，也可另存为副本。"
+                                    } else {
+                                        "可将改动另存为副本，保留原文件。"
+                                    }
+                                    .into(),
+                                    actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+                                    tag: Some("file_sharing"),
+                                    target_doc_uid: Some(doc.core.doc_uid),
+                                });
+                            }
+                        }
+                        if let Some(banner) = doc.state.load.load_diag.as_ref().and_then(|d| {
+                            build_load_incomplete_notice(&doc.core.wb, d, doc.core.doc_uid)
+                        }) {
+                            doc.state.load.notice = Some(banner);
+                        }
+                    }
+                    OpenMsg::DepsReady(deps, links) => {
+                        doc.core.tasks.open_baseline_fp = None;
+                        doc.core.tasks.open_tracked_revs.clear();
+                        if !doc.state.collab.joined_doc && !doc.state.collab.in_snapshot {
+                            if doc.core.doc_gen == 0 {
+                                doc.core.wb.links = links;
+                                doc.state.calc.deps = deps.into();
+                                doc.state.calc.deps_built = true;
+                                doc.core.wb.mark_recalc_synced();
+                            } else if !doc.core.wb.calc_manual {
+                                doc.core.tasks.needs_full = true;
+                            }
+                        }
+                        doc.core.tasks.busy = false;
+                        parked_done = true;
+                    }
+                    OpenMsg::Recalced(wb, deps) => {
+                        let revs = std::mem::take(&mut doc.core.tasks.open_recalc_revs);
+                        let baseline_fp = doc.core.tasks.open_baseline_fp.take();
+                        doc.core.tasks.open_tracked_revs.clear();
+                        let invariants_ok = baseline_fp
+                            .as_ref()
+                            .is_some_and(|fp| fp.matches(&doc.core.wb));
+                        if doc.state.collab.joined_doc || doc.state.collab.in_snapshot {
+                            drop_large_workbook_and_collect(*wb);
+                            drop_large_deps_and_collect(deps.into());
+                            parked_done = true;
+                            continue;
+                        }
+                        let applied = if doc.core.doc_gen == 0 {
+                            H::apply_recalculated_workbook(&mut doc.core.wb, *wb);
+                            if let Some(log) = doc.core.wb.audit.log.clone() {
+                                log.bind_workbook_sheets(&mut doc.core.wb);
+                            }
+                            if doc.state.audit.audit_state.baseline.is_some() {
+                                audit_ui::replace_audit_baseline(
+                                    &mut doc.state.audit.audit_state.baseline,
+                                    Some(std::sync::Arc::new(doc.core.wb.clone())),
+                                );
+                            } else if !doc.state.audit.audit_state.auto_enable_disabled {
+                                let p_path = doc.core.wb.path.clone();
+                                let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
+                                    &mut doc.core.wb,
+                                    p_path.as_deref(),
+                                    parked_audit_pk.as_deref(),
+                                    doc.core.doc_uid,
+                                );
+                                doc.state.audit.audit_state = audit_st;
+                                doc.state.audit.audit_state.rev_count_at_last_save =
+                                    if doc.core.wb.audit.log.is_some() {
+                                        doc.state.audit.rev.len()
+                                    } else {
+                                        0
+                                    };
+                                if let Some(b) = audit_banner {
+                                    doc.state.load.notice = Some(b);
+                                }
+                            }
+                            true
+                        } else if invariants_ok && !revs.is_empty() {
+                            (CalculatedSnapshot {
+                                revisions: revs,
+                                workbook: wb,
+                            })
+                            .apply(&mut doc.core.wb)
+                        } else {
+                            drop_large_workbook_and_collect(*wb);
+                            false
+                        };
+                        if applied {
+                            doc.core.wb.mark_recalc_synced();
+                            doc.state.calc.deps = deps.into();
+                            doc.state.calc.deps_built = true;
+                            doc.core.tasks.needs_full = false;
+                        } else {
+                            doc.state.calc.deps_built = false;
+                            doc.core.tasks.needs_full = true;
+                        }
+                        doc.core.tasks.busy = false;
+                        parked_done = true;
+                    }
+                    OpenMsg::RecalcedWb(wb, deps, _, _, full) => {
+                        let revs = std::mem::take(&mut doc.core.tasks.open_recalc_revs);
+                        if !revs.is_empty()
+                            && (CalculatedSnapshot {
+                                revisions: revs,
+                                workbook: wb,
+                            })
+                            .apply(&mut doc.core.wb)
+                        {
+                            doc.core.wb.mark_recalc_synced();
+                            if full {
+                                doc.core.tasks.needs_full = false;
+                                doc.core.tasks.dirty_recalc_seeds.clear();
+                            }
+                            doc.state.calc.deps = deps.into();
+                            doc.state.calc.deps_built = true;
+                            doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
+                        }
+                        doc.core.tasks.busy = false;
+                        parked_done = true;
+                    }
+                    OpenMsg::NeedsPassword(path) => {
+                        doc.core.tasks.busy = false;
+                        doc.core.tasks.open_label = None;
+                        doc.core.tasks.open_started = None;
+                        doc.core.tasks.open_path = None;
+                        doc.core.tasks.open_ctrl = None;
+                        doc.core.tasks.open_aux_rx = None;
+                        doc.core.tasks.open_aux_pending = false;
+                        doc.core.tasks.open_untrusted_xlinks = None;
+                        doc.core.tasks.base_hash_rx = None;
+                        pw_prompts.push(path);
+                        parked_done = true;
+                    }
+                    OpenMsg::RecalcCancelled
+                    | OpenMsg::PasswordFailed(_, _)
+                    | OpenMsg::Failed(_) => {
+                        if doc.core.tasks.checking_open_formulas
+                            && !doc.state.collab.joined_doc
+                            && !doc.state.collab.in_snapshot
+                        {
+                            doc.core.tasks.needs_full = true;
+                        }
+                        doc.core.tasks.busy = false;
+                        parked_done = true;
+                    }
+                }
+            }
+            if doc.state.collab.joined_doc || doc.state.collab.in_snapshot {
+                doc.core.tasks.open_aux_rx = None;
+                doc.core.tasks.open_aux_pending = false;
+            } else if doc.core.tasks.open_label.is_none()
+                && let Some(rx) = &doc.core.tasks.open_aux_rx
+            {
+                match rx.try_recv() {
+                    Ok(aux) => {
+                        doc.core.tasks.open_aux_rx = None;
+                        doc.core.tasks.open_aux_pending = false;
+                        if let Some(paths) = aux.recent_paths {
+                            *a.recent_cache = None;
+                            recent_updates.push(paths);
+                        }
+                        let live_new_len = doc.state.audit.rev.len();
+                        if doc.state.analysis.views.is_empty() && !aux.views.is_empty() {
+                            doc.state.analysis.views = aux.views;
+                        }
+                        if !aux.revisions.is_empty() {
+                            let live_new = std::mem::take(&mut doc.state.audit.rev);
+                            let mut merged = aux.revisions;
+                            merged.extend(live_new);
+                            if merged.len() > 500 {
+                                let overflow = merged.len() - 500;
+                                merged.drain(0..overflow);
+                            }
+                            doc.state.audit.rev = merged;
+                        }
+                        let p_path = doc.core.wb.path.clone();
+                        let skip_audit_apply = aux.audit_verification.is_none()
+                            && open_formulas::is_non_ooxml_audit_unsupported(p_path.as_deref())
+                            && doc.core.wb.audit.log.is_none()
+                            && !doc.core.wb.audit.has_anomaly();
+                        let banner = if skip_audit_apply {
+                            doc.state.audit.audit_state.auto_enable_disabled = true;
+                            doc.state.audit.audit_state.verification = None;
+                            None
+                        } else {
+                            audit_ui::apply_loaded_audit_verification(
+                                &mut doc.state.audit.audit_state,
+                                &doc.core.wb,
+                                p_path.as_deref(),
+                                aux.audit_verification,
+                                doc.core.doc_uid,
+                            )
+                        };
+                        doc.state.audit.audit_state.rev_count_at_last_save =
+                            if doc.core.wb.audit.log.is_some() {
+                                doc.state.audit.rev.len().saturating_sub(live_new_len)
+                            } else {
+                                0
+                            };
+                        if let Some(b) = banner {
+                            doc.state.load.notice = Some(b);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        doc.core.tasks.open_aux_rx = None;
+                        doc.core.tasks.open_aux_pending = false;
+                    }
+                }
+            }
+            if parked_done || parked_disconnected {
+                if !parked_done
+                    && doc.core.tasks.checking_open_formulas
+                    && !doc.state.collab.joined_doc
+                    && !doc.state.collab.in_snapshot
+                {
+                    doc.core.tasks.needs_full = true;
+                }
+                doc.core.tasks.busy = false;
+                if doc.core.tasks.open_label.is_some() {
+                    doc.core.tasks.base_hash_rx = None;
+                }
+                doc.core.tasks.open_rx = None;
+                doc.core.tasks.open_aux_rx = None;
+                doc.core.tasks.open_aux_pending = false;
+                doc.core.tasks.checking_open_formulas = false;
+                doc.core.tasks.recalc_cancel = None;
+                doc.core.tasks.recalc_done = None;
+                doc.core.tasks.recalc_total = None;
+                doc.core.tasks.open_label = None;
+                doc.core.tasks.open_started = None;
+                doc.core.tasks.open_path = None;
+                doc.core.tasks.clear_open_ctrl();
+                doc.core.tasks.open_recalc_revs.clear();
+            }
+        }
+    }
+    for paths in recent_updates {
+        host.tree_set_recent(paths);
+    }
+    for path in pw_prompts {
+        let slot = host.security_dialogs_mut().1;
+        if slot.is_none() {
+            *slot = Some((path, String::new(), String::new()));
+        }
+    }
+}

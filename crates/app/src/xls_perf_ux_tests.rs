@@ -220,11 +220,11 @@ fn xls_open_skips_audit_baseline_clone_and_dpapi_identity_io() {
     assert!(app.tasks.open_rx.is_none() && app.tasks.open_aux_rx.is_none());
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(42.5));
     assert!(
-        app.audit_state.baseline.is_none(),
+        app.doc.audit.audit_state.baseline.is_none(),
         ".xls open must not hold an unused Workbook baseline clone"
     );
-    assert!(app.audit_state.auto_enable_disabled);
-    assert!(app.audit_state.verification.is_none());
+    assert!(app.doc.audit.audit_state.auto_enable_disabled);
+    assert!(app.doc.audit.audit_state.verification.is_none());
     assert!(
         !env.profile().join("CELLAN").join("audit_identity.dpapi").exists(),
         ".xls open must not touch DPAPI/CNG device keypair on disk"
@@ -258,12 +258,12 @@ fn non_ooxml_xlsb_and_ods_keep_audit_disabled_after_open_aux_drains() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(app.tasks.open_rx.is_none() && app.tasks.open_aux_rx.is_none());
-    assert!(app.audit_state.baseline.is_none());
+    assert!(app.doc.audit.audit_state.baseline.is_none());
     assert!(
-        app.audit_state.auto_enable_disabled && !app.audit_state.tracking_active(&app.wb),
+        app.doc.audit.audit_state.auto_enable_disabled && !app.doc.audit.audit_state.tracking_active(&app.wb),
         ".xlsb must keep auto_enable_disabled=true after OpenAuxData drains"
     );
-    assert!(app.audit_state.verification.is_none());
+    assert!(app.doc.audit.audit_state.verification.is_none());
 
     // 2. Parked tab opening .ods: open_aux_rx draining while parked must also keep it disabled.
     app.open_path(ods_path.clone());
@@ -271,16 +271,16 @@ fn non_ooxml_xlsb_and_ods_keep_audit_disabled_after_open_aux_drains() {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         app.poll_open();
-        let TabSlot::Parked(doc) = &app.tabs[0] else {
+        let TabSlot::Parked(doc) = &app.workspace.tabs[0] else {
             panic!("tab 0 should be parked");
         };
-        if doc.tasks.open_rx.is_none() && doc.tasks.open_aux_rx.is_none() {
-            assert!(doc.audit_state.baseline.is_none());
+        if doc.core.tasks.open_rx.is_none() && doc.core.tasks.open_aux_rx.is_none() {
+            assert!(doc.state.audit.audit_state.baseline.is_none());
             assert!(
-                doc.audit_state.auto_enable_disabled && !doc.audit_state.tracking_active(&doc.wb),
+                doc.state.audit.audit_state.auto_enable_disabled && !doc.state.audit.audit_state.tracking_active(&doc.core.wb),
                 "parked .ods must keep auto_enable_disabled=true after OpenAuxData drains"
             );
-            assert!(doc.audit_state.verification.is_none());
+            assert!(doc.state.audit.audit_state.verification.is_none());
             break;
         }
         assert!(Instant::now() < deadline, "parked .ods open timed out");

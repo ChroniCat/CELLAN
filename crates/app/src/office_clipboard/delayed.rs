@@ -1027,7 +1027,7 @@ mod tests {
         app.sel = (0, 3); // D1
         app.sel_end = app.sel;
         assert!(app.paste_sparse_xmlss(&sparse), "status={}", app.status);
-        assert!(app.last_paste.is_none(), "大范围稀疏粘贴不应驻留稠密 last_paste");
+        assert!(app.editor.last_paste.is_none(), "大范围稀疏粘贴不应驻留稠密 last_paste");
         assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(7.0));
         assert!(app.wb.styles.get(app.wb.sheets[0].style_of(0, 3)).bold);
         assert_eq!(
@@ -1075,7 +1075,7 @@ mod tests {
         app.sel_end = (99_999, 9);
         app.clip_copy(false, &ctx);
         let range = app
-            .clip
+            .clipboard.clip
             .as_ref()
             .and_then(|c| c.deferred.clone())
             .expect("100 万格选区应走延迟快照");
@@ -1086,7 +1086,7 @@ mod tests {
         app.clip_paste(false, None);
 
         assert!(range.cells.get().is_none(), "严禁物化 100 万格稠密 Matrix");
-        assert!(app.last_paste.is_none(), "严禁把百万空格塞进 last_paste");
+        assert!(app.editor.last_paste.is_none(), "严禁把百万空格塞进 last_paste");
         assert_eq!(app.wb.sheets[1].value(2, 1), Value::Number(5.0), "status={}", app.status);
         assert!(app.wb.styles.get(app.wb.sheets[1].style_of(2, 1)).bold);
         assert_eq!(
@@ -1105,7 +1105,7 @@ mod tests {
         app.sel = (0, 0);
         app.sel_end = (4_999, 9);
         app.clip_copy(true, &ctx);
-        let cut_range = app.clip.as_ref().and_then(|c| c.deferred.clone()).unwrap();
+        let cut_range = app.clipboard.clip.as_ref().and_then(|c| c.deferred.clone()).unwrap();
         app.sheet_idx = 1;
         app.sel = (10, 0);
         app.sel_end = app.sel;
@@ -1159,7 +1159,7 @@ mod tests {
         app.sel_end = (54_999, 9);
         app.clip_copy(false, &ctx);
         assert!(
-            app.clip.as_ref().and_then(|c| c.deferred.as_ref()).is_some(),
+            app.clipboard.clip.as_ref().and_then(|c| c.deferred.as_ref()).is_some(),
             "55 万非空格复制不应被 50 万上限拒绝: {}",
             app.status
         );

@@ -46,7 +46,7 @@ impl SheetApp {
         surface: &GridSurface<'_, '_>,
         active: (f32, f32, f32, f32),
     ) -> Option<Rect> {
-        if surface.readonly || !(self.is_on_edit_origin() || !self.show_formula_bar) {
+        if surface.readonly || !(self.is_on_edit_origin() || !self.app.show_formula_bar) {
             return None;
         }
         let ed = self.editing.as_ref().filter(|ed| ed.spot == EditSpot::Grid)?;
@@ -62,10 +62,10 @@ impl SheetApp {
             false,
         );
         let cell = self
-            .edit_sel
+            .editor.edit_sel
             .filter(|_| self.is_on_edit_origin())
             .unwrap_or(self.sel);
-        let scroll_bits = (self.scroll.x.to_bits(), self.scroll.y.to_bits());
+        let scroll_bits = (self.doc.view.scroll.x.to_bits(), self.doc.view.scroll.y.to_bits());
         let cur_pass = ctx.cumulative_pass_nr();
         let cached = ctx
             .data(|d| {
@@ -95,7 +95,7 @@ impl SheetApp {
         // TextEdit，不再 take 出去；提交/取消统一走 commit_edit / cancel_edit。
         // 在编辑栏里编辑时不画格内编辑框（Excel 同款，也避免两个 TextEdit 抢焦点）。
         if !readonly
-            && (self.is_on_edit_origin() || !self.show_formula_bar)
+            && (self.is_on_edit_origin() || !self.app.show_formula_bar)
             && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid)
         {
             self.ensure_recent_fns();
@@ -294,15 +294,15 @@ impl SheetApp {
             });
             let max_avail_w = (origin.x + avail.x - sx - 2.0).max(sw);
             let mut act = EditAct::Keep;
-            let ac_enabled = self.prefs.autocomplete;
+            let ac_enabled = self.app.prefs.autocomplete;
             let ac_sel = self.sel;
             let ac_sheet_idx = self.sheet_idx;
             let editor_cell = self
-                .edit_sel
+                .editor.edit_sel
                 .filter(|_| self.is_on_edit_origin())
                 .unwrap_or(self.sel);
             let editor_doc_uid = self.doc_uid;
-            let editor_scroll = self.scroll;
+            let editor_scroll = self.doc.view.scroll;
             let mut rendered_editor_rect = rect;
             if let Some(ed) = self.editing.as_mut() {
                 // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 纯白填充 + 0px 锐角 2px 主题绿内描边
@@ -592,7 +592,7 @@ impl SheetApp {
                     }
                     if ctrl && shift {
                         // Ctrl+Shift+Enter：实时登记数组公式
-                        self.cse_pending = true;
+                        self.editor.cse_pending = true;
                         act = EditAct::Commit(None);
                     } else if ctrl {
                         // Ctrl+Enter：填满所有选中区域并保持选区不变
@@ -741,8 +741,8 @@ impl SheetApp {
             }
             if !readonly
                 && self.editing.is_none()
-                && !self.dialog_modal
-                && !self.backstage
+                && !self.chrome.dialog_modal
+                && !self.app.backstage
                 && !ctx.wants_keyboard_input()
             {
                 // 保持系统输入法上下文持续跟随当前选中单元格，彻底消除回车切换下一格时微软拼音/搜狗输入法反复断连重挂造成的吞首字母与延迟！
@@ -798,11 +798,11 @@ impl SheetApp {
         };
         let mut toggle_list = false;
         let arrow_allowed = !readonly
-            && !self.dialog_modal
-            && !self.palette_open
-            && !self.file_menu_open
+            && !self.chrome.dialog_modal
+            && !self.chrome.palette_open
+            && !self.chrome.file_menu_open
             && !painter_was_active
-            && self.format_painter.is_none();
+            && self.clipboard.format_painter.is_none();
         if let Some(dv) = &sel_dv {
             if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown {
                 let bx = sx + sw - 16.0;
@@ -833,16 +833,16 @@ impl SheetApp {
         }
         let mut open_list = false;
         if toggle_list {
-            if self.dv_open == Some(self.sel) {
-                self.dv_open = None;
+            if self.interaction.dv_open == Some(self.sel) {
+                self.interaction.dv_open = None;
             } else {
                 self.dv_open_for_selection();
-                open_list = self.dv_open.is_some();
+                open_list = self.interaction.dv_open.is_some();
             }
         }
 
         // 序列下拉列表（同时支持序列验证和 Alt+↓ 同列快捷下拉）
-        if let Some((dr, dc)) = self.dv_open {
+        if let Some((dr, dc)) = self.interaction.dv_open {
             let active_dv = {
                 let sheet = self.wb.sheet(self.sheet_idx);
                 sheetcore::dv::find(&sheet.dv, dr, dc).cloned()
@@ -851,8 +851,8 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|d| d.kind == sheetcore::dv::DvKind::List && d.multi_select);
             self.refresh_dv_source(dr, dc);
-            let all_count = self.dv_cache.len();
-            if !self.dv_cache.is_empty() {
+            let all_count = self.caches.dv_cache.len();
+            if !self.caches.dv_cache.is_empty() {
                 let pos = egui::pos2(view.x.position(dc), view.y.end_position(dr));
                 let mut picked: Option<(usize, String)> = None;
                 let mut close = false;
@@ -874,18 +874,18 @@ impl SheetApp {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.set_min_width(180.0);
                             let te = ui.add(
-                                egui::TextEdit::singleline(&mut self.dv_query)
+                                egui::TextEdit::singleline(&mut self.interaction.dv_query)
                                     .hint_text("搜索序列项")
                                     .desired_width(f32::INFINITY),
                             );
                             if te.changed() {
-                                self.dv_hilite = 0;
+                                self.interaction.dv_hilite = 0;
                             }
                             self.refresh_dv_filter();
                             let count = self.dv_item_count();
                             ui.label(format!("{count}/{all_count} 项"));
                             if stale && count > 0 {
-                                let index=self.dv_hilite.min(count-1);
+                                let index=self.interaction.dv_hilite.min(count-1);
                                 let choice=self.dv_item_at(index).clone();
                                 if ui.button(format!("用「{choice}」替换失效项")).clicked() {
                                     picked=Some((index,choice)); replace_stale=true;
@@ -905,10 +905,10 @@ impl SheetApp {
                                     for i in range {
                                         let it = self.dv_item_at(i);
                                         let resp = ui.selectable_label(
-                                            i == self.dv_hilite,
+                                            i == self.interaction.dv_hilite,
                                             if multi_select { format!("{} {it}", if selection.contains(it) { "☑" } else { "☐" }) } else { it.to_string() },
                                         );
-                                        if i == self.dv_hilite {
+                                        if i == self.interaction.dv_hilite {
                                             resp.scroll_to_me(Some(egui::Align::Center));
                                         }
                                         if resp.clicked() {
@@ -919,7 +919,7 @@ impl SheetApp {
                         });
                     });
                 if let Some((i, v)) = picked {
-                    self.dv_hilite = i;
+                    self.interaction.dv_hilite = i;
                     if self.dv_apply_choice(dr, dc, &v, replace_stale) {
                         close = !multi_select;
                     }
@@ -928,10 +928,10 @@ impl SheetApp {
                     close = true;
                 }
                 if close {
-                    self.dv_open = None;
+                    self.interaction.dv_open = None;
                 }
             } else {
-                self.dv_open = None;
+                self.interaction.dv_open = None;
             }
         }
     }
@@ -942,10 +942,10 @@ impl SheetApp {
             .styles
             .get(self.wb.sheet(self.sheet_idx).style_of(self.sel.0, self.sel.1));
         let edit_fs = (if cell_st.size > 0.0 {
-            cell_st.size * 4.0 / 3.0 * self.paint_scale
+            cell_st.size * 4.0 / 3.0 * self.interaction.paint_scale
         } else {
             12.0
-        } * self.zoom)
+        } * self.doc.view.zoom)
             .clamp(10.0, 32.0);
         FontId::proportional(edit_fs)
     }

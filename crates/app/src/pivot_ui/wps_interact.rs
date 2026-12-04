@@ -939,7 +939,7 @@ impl SheetApp {
             }
         };
         let pos = self
-            .ctx_menu
+            .interaction.ctx_menu
             .as_ref()
             .map(|m| m.pos)
             .unwrap_or(egui::pos2(260.0, 220.0));
@@ -2039,7 +2039,7 @@ impl SheetApp {
     // =========================================================================
 
     pub(crate) fn build_getpivotdata_formula_at(&self, r: u32, c: u32) -> Option<String> {
-        if !self.prefs.generate_getpivotdata {
+        if !self.app.prefs.generate_getpivotdata {
             return None;
         }
         let pidx = self

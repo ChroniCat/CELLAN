@@ -1,0 +1,5718 @@
+//! 行列结构、行高列宽、隐藏行列、大纲分组、表格/筛选/排序结构、撤销回放、视图导航与工作表标签结构命令（独立窄接口模块）。
+//!
+//! 约束：
+//! - 本模块生产代码严禁出现 `SheetApp` 标识符，仅依赖窄状态视图 [`StructuralOpsCtx`] 与窄门面
+//!   [`StructuralOpsHost`]；
+//! - 所有写操作仅接收 `host: &mut impl StructuralOpsHost`，内部短生命周期调用 `host.ctx_mut()`
+//!   并在调用事务提交、重算或协作广播钩子前释放借用，避免双 `&mut self` split-borrow 冲突；
+//! - 保留原始 `wb` 与 `undo` 字段名，确保既有 `wb.sheet_mut(` 与 `wb.dirty = true` 计数与
+//!   `arch_guard_tests` 棘轮 1:1 严格对齐。
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use eframe::egui::Vec2;
+use sheetcore::layout::{Axis, HiddenIndices};
+use sheetcore::model::{cell_name, col_label, Cell, Sheet, Value, Workbook};
+use sheetcore::protection::ProtOp;
+use sheetcore::sort_filter::Filter;
+use sheetcore::structural::Structural;
+use sheetcore::sync::{SheetMetaKind, MAX_COLS, MAX_ROWS};
+use sheetcore::table::Table;
+use sheetcore::tx::{RecalcScope, SheetTabIntent, TxEffects, TxError, TxIntent};
+use sheetcore::undo::{CellDelta, MetaEdit, StructureSnapshot, UndoStack};
+
+use crate::doc_session::{DocCalcState, DocCollabState, DocViewState, SheetViewState, TabSlot};
+use crate::document_tasks::DocumentTasks;
+use crate::{
+    data_reorder, grid, native_edit_ui, net, protected_axis, recalc_sched, SortWarnAction,
+    SortWarnDlg, HEAD_H, HEAD_W,
+};
+
+// ============================================================================
+// 1. Outline Groups & Axis / Visible Interval Pure Helpers
+// ============================================================================
+
+#[derive(Default)]
+pub(crate) struct OutlineGroups {
+    pub(crate) rows: Vec<(u32, u32, u8)>,
+    pub(crate) cols: Vec<(u32, u32, u8)>,
+    row_buttons_below: HashMap<u32, Vec<(u32, u32, u8)>>,
+    row_buttons_above: HashMap<u32, Vec<(u32, u32, u8)>>,
+    col_buttons_right: HashMap<u32, Vec<(u32, u32, u8)>>,
+    col_buttons_left: HashMap<u32, Vec<(u32, u32, u8)>>,
+}
+
+impl OutlineGroups {
+    pub(crate) fn from_sheet(sheet: &Sheet) -> Self {
+        let rows = Self::axis(&sheet.row_levels);
+        let cols = Self::axis(&sheet.col_levels);
+        let mut row_buttons_below: HashMap<u32, Vec<(u32, u32, u8)>> = HashMap::new();
+        let mut row_buttons_above: HashMap<u32, Vec<(u32, u32, u8)>> = HashMap::new();
+        for &(gs, ge, glv) in &rows {
+            row_buttons_below
+                .entry(ge.saturating_add(1).min(MAX_ROWS - 1))
+                .or_default()
+                .push((gs, ge, glv));
+            row_buttons_above
+                .entry(gs.saturating_sub(1))
+                .or_default()
+                .push((gs, ge, glv));
+        }
+        let mut col_buttons_right: HashMap<u32, Vec<(u32, u32, u8)>> = HashMap::new();
+        let mut col_buttons_left: HashMap<u32, Vec<(u32, u32, u8)>> = HashMap::new();
+        for &(gs, ge, glv) in &cols {
+            col_buttons_right
+                .entry(ge.saturating_add(1).min(MAX_COLS - 1))
+                .or_default()
+                .push((gs, ge, glv));
+            col_buttons_left
+                .entry(gs.saturating_sub(1))
+                .or_default()
+                .push((gs, ge, glv));
+        }
+        Self {
+            rows,
+            cols,
+            row_buttons_below,
+            row_buttons_above,
+            col_buttons_right,
+            col_buttons_left,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_row_level(&self) -> u8 {
+        self.rows.last().map_or(0, |g| g.2)
+    }
+
+    #[inline]
+    pub(crate) fn max_col_level(&self) -> u8 {
+        self.cols.last().map_or(0, |g| g.2)
+    }
+
+    #[inline]
+    pub(crate) fn row_buttons_for(&self, r: u32, summary_below: bool) -> Option<&[(u32, u32, u8)]> {
+        let map = if summary_below {
+            &self.row_buttons_below
+        } else {
+            &self.row_buttons_above
+        };
+        map.get(&r).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn col_buttons_for(&self, c: u32, summary_right: bool) -> Option<&[(u32, u32, u8)]> {
+        let map = if summary_right {
+            &self.col_buttons_right
+        } else {
+            &self.col_buttons_left
+        };
+        map.get(&c).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn has_row_button_at(&self, r: u32, level: u8, summary_below: bool) -> bool {
+        self.row_buttons_for(r, summary_below)
+            .is_some_and(|btns| btns.iter().any(|&(_, _, lv)| lv == level))
+    }
+
+    #[inline]
+    pub(crate) fn has_col_button_at(&self, c: u32, level: u8, summary_right: bool) -> bool {
+        self.col_buttons_for(c, summary_right)
+            .is_some_and(|btns| btns.iter().any(|&(_, _, lv)| lv == level))
+    }
+
+    pub(crate) fn axis(levels: &HashMap<u32, u8>) -> Vec<(u32, u32, u8)> {
+        let mut occupied: Vec<_> = levels.iter().map(|(&i, &depth)| (i, depth)).collect();
+        occupied.sort_unstable();
+        let mut groups: Vec<(u32, u32, u8)> = Vec::new();
+        for k in 1..=levels.values().copied().max().unwrap_or(0) {
+            for &(i, _) in occupied.iter().filter(|(_, depth)| *depth >= k) {
+                if let Some((_, last, depth)) = groups.last_mut() {
+                    if *depth == k && last.checked_add(1) == Some(i) {
+                        *last = i;
+                        continue;
+                    }
+                }
+                groups.push((i, i, k));
+            }
+        }
+        groups
+    }
+}
+
+pub(crate) fn axis_has_zero_in_range(axis: &Axis, lo: u32, hi: u32) -> bool {
+    if lo > hi {
+        return false;
+    }
+    let spans = axis.spans();
+    let k = spans.partition_point(|s| s.end < lo);
+    if axis.default_size() > 0.0 {
+        for s in &spans[k..] {
+            if s.start > hi {
+                break;
+            }
+            if s.size <= 0.0 {
+                return true;
+            }
+        }
+        false
+    } else {
+        let mut cur = lo;
+        for s in &spans[k..] {
+            if s.start > hi {
+                break;
+            }
+            if s.start > cur || s.size <= 0.0 {
+                return true;
+            }
+            if s.end >= hi {
+                return false;
+            }
+            cur = s.end.saturating_add(1);
+        }
+        cur <= hi
+    }
+}
+
+/// O(log K + K_hit) 计算 `[r1..=r2]` 内未被自动筛选隐藏的可见行闭区间。
+pub(crate) fn visible_row_intervals_in_range(
+    hidden: &HiddenIndices,
+    r1: u32,
+    r2: u32,
+) -> Vec<(u32, u32)> {
+    if r1 > r2 {
+        return Vec::new();
+    }
+    if hidden.is_empty() || !hidden.intersects_range(r1, r2) {
+        return vec![(r1, r2)];
+    }
+    let ivs = hidden.intervals();
+    let start_idx = ivs.partition_point(|&(_, hi)| hi < r1);
+    let mut out = Vec::new();
+    let mut cur = r1;
+    for &(h_lo, h_hi) in &ivs[start_idx..] {
+        if h_lo > r2 {
+            break;
+        }
+        if h_lo > cur {
+            out.push((cur, h_lo - 1));
+        }
+        match h_hi.checked_add(1) {
+            Some(next) if next <= r2 => cur = next,
+            _ => return out,
+        }
+    }
+    if cur <= r2 {
+        out.push((cur, r2));
+    }
+    out
+}
+
+/// 按升序互不重叠的可见行闭区间 `intervals` 执行单遍 `O(affected_pages + K)` 删除。
+pub(crate) fn apply_delete_row_intervals_wb(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    intervals: &[(u32, u32)],
+) {
+    sheetcore::structural::delete_row_intervals_wb(wb, sheet_idx, intervals);
+}
+
+// ============================================================================
+// 2. Narrow State View & Host Trait
+// ============================================================================
+
+/// 结构命令、工作表管理、大纲、表格/筛选/排序、撤销回放与视图导航所需的最小可变状态视图。
+///
+/// 保留 `wb` 与 `undo` 字段名以便 `arch_guard_tests` 持续追踪存量裸写与撤销栈写入。
+pub(crate) struct StructuralOpsCtx<'a> {
+    pub(crate) wb: &'a mut Workbook,
+    pub(crate) undo: &'a mut UndoStack,
+    pub(crate) sheet_idx: &'a mut usize,
+    pub(crate) sel: &'a mut (u32, u32),
+    pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) doc_gen: &'a mut u64,
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) tasks: &'a mut DocumentTasks,
+    pub(crate) net: Option<&'a net::Net>,
+    pub(crate) view: &'a mut DocViewState,
+    pub(crate) calc: &'a mut DocCalcState,
+    pub(crate) collab: &'a mut DocCollabState,
+    pub(crate) status: &'a mut String,
+    pub(crate) is_editing: bool,
+    pub(crate) editing_starts_with_eq: bool,
+    pub(crate) wiz_pick_active: bool,
+    pub(crate) tabs: &'a mut Vec<TabSlot>,
+    pub(crate) active_tab: usize,
+    pub(crate) selected_sheets: &'a mut BTreeSet<usize>,
+    pub(crate) nav_rect: &'a mut Option<(u32, u32, u32, u32)>,
+    pub(crate) dv_open: &'a mut Option<(u32, u32)>,
+    pub(crate) last_view: Vec2,
+    pub(crate) scroll_target: &'a mut Option<Vec2>,
+    pub(crate) cf_stats_gen: &'a mut u64,
+    pub(crate) invalid_gen: &'a mut u64,
+    pub(crate) outline_cache: &'a mut Option<((u64, u64, u64), Arc<OutlineGroups>)>,
+    pub(crate) sort_warn_dlg: &'a mut Option<SortWarnDlg>,
+}
+
+/// 结构命令与工作表/导航操作对应用宿主的窄回调门面。
+pub(crate) trait StructuralOpsHost {
+    fn ctx_mut(&mut self) -> StructuralOpsCtx<'_>;
+
+    // 选区、合并与视口轴查询
+    fn sel_rect(&self) -> (u32, u32, u32, u32);
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
+    fn view_axes(&self) -> (Arc<Axis>, Arc<Axis>);
+    fn cf_merge_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)>;
+    fn merge_rect_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)>;
+    fn merge_anchor_at(&self, r: u32, c: u32) -> (u32, u32);
+    fn clamp_rect_to_used(&self, rect: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)>;
+    fn selected_table_sort_range(&self) -> Option<grid::CellRect>;
+
+    // 编辑门禁、保护、选择限制与透视表重叠检查
+    fn edit_blocked(&mut self) -> bool;
+    fn waiting_for_shared_snapshot(&mut self) -> bool;
+    fn prot_denied(&mut self, op: ProtOp, what: &str) -> bool;
+    fn sel_blocked_at(&self, r: u32, c: u32) -> bool;
+    fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool;
+    fn block_selection(&mut self);
+    fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool;
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool;
+    fn block_unsynced_guest_edit(&mut self, what: &str) -> bool;
+    fn finish_pending_edit(&mut self) -> bool;
+    fn commit_edit(&mut self);
+    fn switch_sheet_for_ref(&mut self, idx: usize) -> bool;
+    fn drop_merge_confirmation(&mut self);
+    fn cancel_layout_drags(&mut self);
+    fn clear_internal_clip(&mut self);
+    fn clear_notice_tag(&mut self, tag: &str);
+
+    fn pivot_at_sel(&self) -> Option<usize>;
+    fn cell_in_any_pivot(&self, sheet_idx: usize, r: u32, c: u32) -> bool;
+    fn rect_overlaps_any_pivot(&self, sheet_idx: usize, rect: (u32, u32, u32, u32)) -> bool;
+    fn structural_partially_slices_pivot(&self, sheet_idx: usize, op: &Structural) -> bool;
+    fn structural_lease_conflict(&self, sheet: usize, op: &Structural)
+        -> Option<(String, u32, u32)>;
+    fn confirm_native_edit(&mut self, action: native_edit_ui::AxisEdit) -> bool;
+
+    // 协作同步与事务提交钩子
+    fn only_shared_cell_edits(&self) -> bool;
+    fn only_shared_or_pending_pivot_edits(&self) -> bool;
+    fn is_delegated_collab_client(&self) -> bool;
+    fn sheet_layout_is_synced(&self, sh: &Sheet) -> bool;
+    fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool);
+    fn mark_table_filter_synced(&mut self, sheet: usize, name: &str, range: (u32, u32, u32, u32));
+    fn shift_collab_coordinates(&mut self, sheet: usize, op: &Structural);
+
+    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<CellDelta>;
+    fn txn_end(&mut self, label: &str, before: Vec<CellDelta>);
+    fn execute_local_tx(
+        &mut self,
+        intent: TxIntent,
+        label: Option<String>,
+        focus: (usize, u32, u32),
+    ) -> Result<(u64, TxEffects), TxError>;
+    fn execute_local_tx_with_recalc(
+        &mut self,
+        intent: TxIntent,
+        label: Option<String>,
+        focus: (usize, u32, u32),
+        structural_recalc: Option<recalc_sched::StructuralRecalc>,
+    ) -> Result<(u64, TxEffects), TxError>;
+    fn apply_tx_effects(&mut self, label: &str, effects: &TxEffects);
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit: MetaEdit,
+        recalc: RecalcScope,
+        invalidate_render_caches: bool,
+        sync_kinds: Vec<(usize, SheetMetaKind)>,
+    ) -> u64;
+    fn commit_structure_tx(
+        &mut self,
+        label: String,
+        focus: (usize, u32, u32),
+        before: StructureSnapshot,
+        after: StructureSnapshot,
+        effects: TxEffects,
+    ) -> u64;
+    fn finish_post_mutation_effects(
+        &mut self,
+        recalc: &RecalcScope,
+        invalidate_deps: bool,
+        invalidate_render_caches: bool,
+        clear_transient_pivot_ui: bool,
+        structural_recalc: Option<recalc_sched::StructuralRecalc>,
+    );
+    fn record_table_edit(
+        &mut self,
+        label: &str,
+        deltas: Vec<CellDelta>,
+        rich: Vec<sheetcore::tx::CellRichDelta>,
+        before: Table,
+        after: Table,
+        filter: bool,
+    );
+
+    // 房间回放、审计、广播与跨工作簿辅助
+    fn replay_local_image_in_room(&mut self) -> Option<bool>;
+    fn request_room_shift_replay(
+        &mut self,
+        id: u64,
+        patch: Arc<sheetcore::cell_shift_patch::CellShiftPatch>,
+        redo: bool,
+    ) -> bool;
+    fn request_room_tx_replay(
+        &mut self,
+        id: u64,
+        patch: Arc<sheetcore::tx::RoomTxPatch>,
+        redo: bool,
+    ) -> bool;
+    fn request_room_axis_permute(
+        &mut self,
+        sheet: usize,
+        axis: sheetcore::refs::Axis,
+        from: u32,
+        n: u32,
+        drop: u32,
+    ) -> Result<bool, String>;
+    fn broadcast_line_permutation(
+        &mut self,
+        sheet: usize,
+        order: sheetcore::data_tools::LinePermutation,
+        cells: Vec<(u32, u32, bool)>,
+    ) -> Option<u64>;
+    fn broadcast_pivot_sync(
+        &mut self,
+        patch: sheetcore::pivot_sync::PivotSyncPatch,
+        base_sheet_names: Vec<String>,
+        was_shared_only: bool,
+    );
+    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]);
+    fn broadcast_cell_styles(&mut self, keys: &[(usize, u32, u32)]);
+    fn audit_on_undo(&mut self, undone_id: u64);
+    fn audit_on_redo(&mut self, redone_id: u64);
+    fn audit_note_structural(
+        &mut self,
+        site: Option<u32>,
+        sheet_idx: usize,
+        op: &Structural,
+        undo_id: Option<u64>,
+    );
+
+    // 重算、排序与工作表复制辅助
+    fn structural_updates(&self, sheet: usize, op: &Structural) -> recalc_sched::StructuralRecalc;
+    fn recalc_all_and_deps_adaptive(&mut self);
+    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
+    fn recalc_filter_hidden(&mut self);
+    fn recalc_filter_hidden_on(&mut self, sheet_idx: usize);
+    fn recalc_after_filter_visibility_change(&mut self, sheet_idx: usize);
+    fn run_reorder(&mut self, rect: (u32, u32, u32, u32), operation: data_reorder::Operation);
+    fn open_data_dlg_with_col(&mut self, tab: u8, preferred_col: Option<u32>);
+    fn prepare_cloned_sheet_objects(&self, wb: &Workbook, sheet: &mut Sheet, orig_name: &str);
+    fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook);
+}
+
+// ============================================================================
+// 3. Structural History Sync (Collab)
+// ============================================================================
+
+pub(crate) fn retire_struct_history(host: &mut impl StructuralOpsHost) {
+    let ctx = host.ctx_mut();
+    ctx.collab.history_planted = ctx.collab.struct_history.len();
+    ctx.collab.history_last_epoch = ctx.wb_epoch;
+}
+
+pub(crate) fn reset_struct_history(host: &mut impl StructuralOpsHost) {
+    let ctx = host.ctx_mut();
+    ctx.collab.struct_history.clear();
+    ctx.collab.history_planted = 0;
+    ctx.collab.history_last_epoch = ctx.wb_epoch;
+}
+
+/// 把远端做过的结构改动套到当前工作簿上。
+/// 文件每次重新读入（Loaded/Recalced）都会得到「未改结构」的版本，
+/// 所以换过一次就要从头再套一遍。
+/// 快照接收期间（`collab.in_snapshot`）暂不执行，交由 `SnapshotDone` 统一按权威边界结算。
+pub(crate) fn sync_history(host: &mut impl StructuralOpsHost) {
+    let ctx = host.ctx_mut();
+    if ctx.collab.in_snapshot || ctx.collab.struct_history.is_empty() {
+        return;
+    }
+    if ctx.wb_epoch != ctx.collab.history_last_epoch {
+        ctx.collab.history_planted = 0;
+        ctx.collab.history_last_epoch = ctx.wb_epoch;
+    }
+    if ctx.collab.history_planted >= ctx.collab.struct_history.len() {
+        return;
+    }
+    let items: Vec<(usize, Structural)> =
+        ctx.collab.struct_history[ctx.collab.history_planted..].to_vec();
+    for (sheet, op) in items.iter() {
+        if *sheet < ctx.wb.sheets.len() {
+            // 格子由快照给（已经是新坐标），这里只搬合并/条件格式等结构
+            ctx.wb
+                .sheet_mut(*sheet)
+                .apply_structural_structure_only(op);
+        }
+    }
+    for sheet in items.iter().map(|(sheet, _)| *sheet).collect::<HashSet<_>>() {
+        ctx.wb.refresh_table_filter_rows(sheet);
+    }
+    ctx.collab.history_planted = ctx.collab.struct_history.len();
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+}
+
+// ============================================================================
+// 4. Column Width & Row Height Undoable Commands
+// ============================================================================
+
+pub(crate) fn apply_col_widths_undoable(
+    host: &mut impl StructuralOpsHost,
+    updates: Vec<(u32, f32)>,
+    status_msg: String,
+) {
+    if host.prot_denied(ProtOp::FormatColumns, "调整列宽") {
+        return;
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let (idx, changed_updates, meta_diffs, layout_ok_before) = {
+        let ctx = host.ctx_mut();
+        let idx = *ctx.sheet_idx;
+        let has_net = ctx.net.is_some();
+        let mut changed_updates: Vec<(u32, f32)> = Vec::new();
+        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        let sh = ctx.wb.sheet(idx);
+        for (c, w) in updates {
+            let before = sh.cols.size(c);
+            if (before - w).abs() > 0.01 {
+                changed_updates.push((c, w));
+                if !has_net {
+                    meta_diffs.push((c, Some(before), Some(w)));
+                }
+            }
+        }
+        if changed_updates.is_empty() {
+            *ctx.status = status_msg;
+            return;
+        }
+        let layout_dirty = sh.layout_dirty;
+        (idx, changed_updates, meta_diffs, !layout_dirty)
+    };
+    let layout_ok_before = layout_ok_before || {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(idx).clone();
+        drop(ctx);
+        host.sheet_layout_is_synced(&sh)
+    };
+    let was_shared_only = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    let (sel, net_synced) = {
+        let ctx = host.ctx_mut();
+        {
+            let sh = ctx.wb.sheet_mut(idx);
+            sh.cols.set_many(changed_updates.iter().copied());
+            sh.layout_dirty = true;
+        }
+        let sel = *ctx.sel;
+        let net_synced = ctx.net.map(|net| {
+            net.broadcast_sheet_meta(idx, SheetMetaKind::ColWidths(changed_updates))
+        });
+        (sel, net_synced)
+    };
+    if let Some(synced) = net_synced {
+        host.mark_sheet_layout_synced(idx, synced && layout_ok_before);
+        let effects = TxEffects {
+            touched_sheets: vec![idx],
+            ..Default::default()
+        };
+        host.apply_tx_effects("自动调整列宽", &effects);
+    } else {
+        let edit = MetaEdit {
+            sheet: idx,
+            col_widths: meta_diffs,
+            ..Default::default()
+        };
+        host.commit_meta_tx(
+            "自动调整列宽",
+            (idx, sel.0, sel.1),
+            edit,
+            RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+    }
+    let ctx = host.ctx_mut();
+    if was_shared_only && delegated {
+        ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+    }
+    *ctx.status = status_msg;
+}
+
+pub(crate) fn apply_row_heights_undoable(
+    host: &mut impl StructuralOpsHost,
+    updates: Vec<(u32, f32)>,
+    status_msg: String,
+) {
+    if host.prot_denied(ProtOp::FormatRows, "调整行高") {
+        return;
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let (idx, filtered_updates, meta_diffs, layout_clean) = {
+        let ctx = host.ctx_mut();
+        let idx = *ctx.sheet_idx;
+        let has_net = ctx.net.is_some();
+        let mut filtered_updates: Vec<(u32, f32)> = Vec::new();
+        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+        let sh = ctx.wb.sheet(idx);
+        for (r, h) in updates {
+            let before = sh.rows.size(r);
+            if (before - h).abs() > 0.01 {
+                filtered_updates.push((r, h));
+                if !has_net {
+                    meta_diffs.push((r, Some(before), Some(h)));
+                }
+            }
+        }
+        if filtered_updates.is_empty() {
+            *ctx.status = status_msg;
+            return;
+        }
+        if has_net && filtered_updates.len() > 100_000 {
+            *ctx.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
+            return;
+        }
+        (idx, filtered_updates, meta_diffs, !sh.layout_dirty)
+    };
+    let layout_ok_before = layout_clean || {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(idx).clone();
+        drop(ctx);
+        host.sheet_layout_is_synced(&sh)
+    };
+    let was_shared_only = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    let (sel, net_synced) = {
+        let ctx = host.ctx_mut();
+        {
+            let sh = ctx.wb.sheet_mut(idx);
+            sh.rows.set_many(filtered_updates.iter().copied());
+            sh.layout_dirty = true;
+        }
+        let sel = *ctx.sel;
+        let net_synced = ctx.net.map(|net| {
+            net.broadcast_sheet_meta(idx, SheetMetaKind::RowHeights(filtered_updates))
+        });
+        (sel, net_synced)
+    };
+    if let Some(synced) = net_synced {
+        host.mark_sheet_layout_synced(idx, synced && layout_ok_before);
+        let effects = TxEffects {
+            touched_sheets: vec![idx],
+            ..Default::default()
+        };
+        host.apply_tx_effects("自动调整行高", &effects);
+    } else {
+        let edit = MetaEdit {
+            sheet: idx,
+            row_heights: meta_diffs,
+            ..Default::default()
+        };
+        host.commit_meta_tx(
+            "自动调整行高",
+            (idx, sel.0, sel.1),
+            edit,
+            RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+    }
+    let ctx = host.ctx_mut();
+    if was_shared_only && delegated {
+        ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+    }
+    *ctx.status = status_msg;
+}
+
+// ============================================================================
+// 5. Hidden Rows / Columns Undoable Commands
+// ============================================================================
+
+/// 可撤销的隐藏 / 取消隐藏行（记录 `MetaEdit`，支持 Ctrl+Z 恢复并实时协同同步）
+pub(crate) fn set_rows_hidden_undoable(
+    host: &mut impl StructuralOpsHost,
+    r1: u32,
+    r2: u32,
+    hide: bool,
+) {
+    if host.edit_blocked() {
+        return;
+    }
+    if host.prot_denied(ProtOp::FormatRows, "隐藏或取消隐藏行") {
+        return;
+    }
+    let was_shared_only = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    if hide {
+        let (si, candidate, diffs, layout_clean) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            if r1 == 0 && r2 >= 1_048_575 {
+                *ctx.status = "不能隐藏工作表中的所有行".into();
+                return;
+            }
+            let prev_len = ctx.wb.sheet(si).hidden_rows_user.len();
+            let mut candidate = ctx.wb.sheet(si).hidden_rows_user.clone();
+            candidate.insert_range(r1, r2);
+            if candidate.len() >= 1_048_576 {
+                *ctx.status = "不能隐藏工作表中的所有行".into();
+                return;
+            }
+            if candidate.len() == prev_len {
+                *ctx.status = "所选行已处于隐藏状态".into();
+                return;
+            }
+            let mut diffs = Vec::new();
+            if r2.saturating_sub(r1) <= 200_000 {
+                let cur = &ctx.wb.sheet(si).hidden_rows_user;
+                for r in r1..=r2 {
+                    if !cur.contains(&r) {
+                        diffs.push((r, false, true));
+                    }
+                }
+            }
+            if ctx.net.is_some() && (diffs.len() > 100_000 || r2.saturating_sub(r1) >= 200_000) {
+                *ctx.status = "协作模式下单次最多隐藏 100,000 行，请缩小选区后分批操作".into();
+                return;
+            }
+            let layout_clean = !ctx.wb.sheet(si).layout_dirty;
+            (si, candidate, diffs, layout_clean)
+        };
+        let layout_ok_before = layout_clean || {
+            let sh = host.ctx_mut().wb.sheet(si).clone();
+            host.sheet_layout_is_synced(&sh)
+        };
+        let (sel, net_synced) = {
+            let ctx = host.ctx_mut();
+            {
+                let sh = ctx.wb.sheet_mut(si);
+                sh.hidden_rows_user = candidate;
+                sh.layout_dirty = true;
+            }
+            let net_synced = ctx.net.and_then(|net| {
+                (!diffs.is_empty()).then(|| {
+                    net.broadcast_sheet_meta(
+                        si,
+                        SheetMetaKind::HiddenRows(
+                            diffs.iter().map(|&(r, _, _)| (r, true)).collect(),
+                        ),
+                    )
+                })
+            });
+            (*ctx.sel, net_synced)
+        };
+        if let Some(synced) = net_synced {
+            host.mark_sheet_layout_synced(si, synced && layout_ok_before);
+        }
+        if !diffs.is_empty() {
+            host.commit_meta_tx(
+                "隐藏行",
+                (si, sel.0, sel.1),
+                MetaEdit {
+                    sheet: si,
+                    hidden_rows_user: diffs,
+                    ..Default::default()
+                },
+                RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+        } else {
+            let ctx = host.ctx_mut();
+            ctx.wb.dirty = true;
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            ctx.tasks.last_edit = Some(Instant::now());
+        }
+        let ctx = host.ctx_mut();
+        if was_shared_only && delegated {
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+        *ctx.status = format!("已隐藏 {} 行", r2 - r1 + 1);
+    } else {
+        let (si, layout_clean) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            (si, !ctx.wb.sheet(si).layout_dirty)
+        };
+        let layout_ok_before = layout_clean || {
+            let sh = host.ctx_mut().wb.sheet(si).clone();
+            host.sheet_layout_is_synced(&sh)
+        };
+        let (sel, removed_rows, restored_heights, total, net_synced) = {
+            let ctx = host.ctx_mut();
+            let has_net = ctx.net.is_some();
+            let (removed_rows, restored_heights, fallback_h, total) = {
+                let sh = ctx.wb.sheet_mut(si);
+                let fallback_h = if sh.rows.default_size() > 0.0 {
+                    sh.rows.default_size()
+                } else {
+                    sheetcore::layout::DEFAULT_ROW_H
+                };
+                let count_in = |lo: u32, hi: u32, sh: &Sheet| -> (usize, usize) {
+                    let mut hid_n = 0usize;
+                    for &(a, b) in sh.hidden_rows_user.intervals() {
+                        if b < lo {
+                            continue;
+                        }
+                        if a > hi {
+                            break;
+                        }
+                        hid_n += (b.min(hi) - a.max(lo)) as usize + 1;
+                    }
+                    let mut zero_n = 0usize;
+                    for sp in sh.rows.spans() {
+                        if sp.size > 0.0 || sp.end < lo {
+                            continue;
+                        }
+                        if sp.start > hi {
+                            break;
+                        }
+                        let s = sp.start.max(lo);
+                        let e = sp.end.min(hi);
+                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
+                            zero_n += (c_hi - c_lo) as usize + 1;
+                        }
+                    }
+                    (hid_n, zero_n)
+                };
+                let mut ranges: Vec<(u32, u32)> = Vec::new();
+                let (h0, z0) = count_in(r1, r2, sh);
+                if h0 > 0 || z0 > 0 {
+                    ranges.push((r1, r2));
+                } else {
+                    let is_manual_or_zero = |r: u32| -> bool {
+                        sh.hidden_rows_user.contains(&r)
+                            || (sh.rows.size(r) <= 0.0 && !sh.hidden_rows.contains(&r))
+                    };
+                    let mut rr = r1;
+                    while rr > 0 && is_manual_or_zero(rr - 1) {
+                        rr -= 1;
+                    }
+                    if rr < r1 {
+                        ranges.push((rr, r1 - 1));
+                    }
+                    let mut rr2 = r2;
+                    while rr2 < 1_048_575 && is_manual_or_zero(rr2 + 1) {
+                        rr2 += 1;
+                    }
+                    if rr2 > r2 {
+                        ranges.push((r2 + 1, rr2));
+                    }
+                }
+                let mut total_hid = 0usize;
+                let mut total_zero = 0usize;
+                for &(lo, hi) in &ranges {
+                    let (h, z) = count_in(lo, hi, sh);
+                    total_hid += h;
+                    total_zero += z;
+                }
+                if total_hid == 0 && total_zero == 0 {
+                    *ctx.status = "所选区域没有隐藏行".into();
+                    return;
+                }
+                let est_total = total_hid.saturating_add(total_zero);
+                if has_net && est_total > 100_000 {
+                    *ctx.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
+                    return;
+                }
+                let mut hid_rows: Vec<u32> = Vec::new();
+                let mut zero_rows: Vec<u32> = Vec::new();
+                let track_detail = est_total <= 200_000;
+                for &(lo, hi) in &ranges {
+                    if track_detail {
+                        for &(a, b) in sh.hidden_rows_user.intervals() {
+                            if b < lo {
+                                continue;
+                            }
+                            if a > hi {
+                                break;
+                            }
+                            hid_rows.extend(a.max(lo)..=b.min(hi));
+                        }
+                    }
+                    for sp in sh.rows.spans() {
+                        if sp.size > 0.0 || sp.end < lo {
+                            continue;
+                        }
+                        if sp.start > hi {
+                            break;
+                        }
+                        let s = sp.start.max(lo);
+                        let e = sp.end.min(hi);
+                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
+                            zero_rows.extend(c_lo..=c_hi);
+                        }
+                    }
+                }
+                for &(lo, hi) in &ranges {
+                    sh.hidden_rows_user.remove_range(lo, hi);
+                }
+                zero_rows.sort_unstable();
+                zero_rows.dedup();
+                let mut restored_heights: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+                for &r in &zero_rows {
+                    let cur = sh.rows.size(r);
+                    if cur <= 0.0 {
+                        restored_heights.push((r, Some(cur), Some(fallback_h)));
+                    }
+                }
+                if !restored_heights.is_empty() {
+                    sh.rows
+                        .set_many(restored_heights.iter().map(|&(r, _, _)| (r, fallback_h)));
+                }
+                sh.layout_dirty = true;
+                let total = if track_detail {
+                    let mut uniq: Vec<u32> = hid_rows
+                        .iter()
+                        .copied()
+                        .chain(zero_rows.iter().copied())
+                        .collect();
+                    uniq.sort_unstable();
+                    uniq.dedup();
+                    uniq.len()
+                } else {
+                    total_hid.max(total_zero)
+                };
+                (hid_rows, restored_heights, fallback_h, total)
+            };
+            let net_synced = ctx.net.map(|net| {
+                let mut synced = layout_ok_before;
+                if !removed_rows.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        SheetMetaKind::HiddenRows(removed_rows.iter().map(|&r| (r, false)).collect()),
+                    );
+                }
+                if !restored_heights.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        SheetMetaKind::RowHeights(
+                            restored_heights
+                                .iter()
+                                .map(|&(r, _, _)| (r, fallback_h))
+                                .collect(),
+                        ),
+                    );
+                }
+                synced
+            });
+            (*ctx.sel, removed_rows, restored_heights, total, net_synced)
+        };
+        if let Some(synced) = net_synced {
+            host.mark_sheet_layout_synced(si, synced);
+        }
+        if total <= 200_000 && (!removed_rows.is_empty() || !restored_heights.is_empty()) {
+            host.commit_meta_tx(
+                "取消隐藏行",
+                (si, sel.0, sel.1),
+                MetaEdit {
+                    sheet: si,
+                    hidden_rows_user: removed_rows.into_iter().map(|r| (r, true, false)).collect(),
+                    row_heights: restored_heights,
+                    ..Default::default()
+                },
+                RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+        } else {
+            let ctx = host.ctx_mut();
+            ctx.wb.dirty = true;
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            ctx.tasks.last_edit = Some(Instant::now());
+        }
+        let ctx = host.ctx_mut();
+        if was_shared_only && delegated {
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+        *ctx.status = format!("已取消隐藏 {total} 行");
+    }
+}
+
+/// 可撤销的隐藏 / 取消隐藏列（记录 `MetaEdit`，支持 Ctrl+Z 恢复并实时协同同步）
+pub(crate) fn set_cols_hidden_undoable(
+    host: &mut impl StructuralOpsHost,
+    c1: u32,
+    c2: u32,
+    hide: bool,
+) {
+    if host.edit_blocked() {
+        return;
+    }
+    if host.prot_denied(ProtOp::FormatColumns, "隐藏或取消隐藏列") {
+        return;
+    }
+    let was_shared_only = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    if hide {
+        let (si, candidate, diffs, layout_clean) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            if c1 == 0 && c2 >= 16_383 {
+                *ctx.status = "不能隐藏工作表中的所有列".into();
+                return;
+            }
+            let prev_len = ctx.wb.sheet(si).hidden_cols.len();
+            let mut candidate = ctx.wb.sheet(si).hidden_cols.clone();
+            candidate.insert_range(c1, c2);
+            if candidate.len() >= 16_384 {
+                *ctx.status = "不能隐藏工作表中的所有列".into();
+                return;
+            }
+            if candidate.len() == prev_len {
+                *ctx.status = "所选列已处于隐藏状态".into();
+                return;
+            }
+            let mut diffs = Vec::new();
+            {
+                let cur = &ctx.wb.sheet(si).hidden_cols;
+                for c in c1..=c2 {
+                    if !cur.contains(&c) {
+                        diffs.push((c, false, true));
+                    }
+                }
+            }
+            (si, candidate, diffs, !ctx.wb.sheet(si).layout_dirty)
+        };
+        let layout_ok_before = layout_clean || {
+            let sh = host.ctx_mut().wb.sheet(si).clone();
+            host.sheet_layout_is_synced(&sh)
+        };
+        let (sel, net_synced) = {
+            let ctx = host.ctx_mut();
+            {
+                let sh = ctx.wb.sheet_mut(si);
+                sh.hidden_cols = candidate;
+                sh.layout_dirty = true;
+            }
+            let net_synced = ctx.net.and_then(|net| {
+                (!diffs.is_empty()).then(|| {
+                    net.broadcast_sheet_meta(
+                        si,
+                        SheetMetaKind::HiddenCols(
+                            diffs.iter().map(|&(c, _, _)| (c, true)).collect(),
+                        ),
+                    )
+                })
+            });
+            (*ctx.sel, net_synced)
+        };
+        if let Some(synced) = net_synced {
+            host.mark_sheet_layout_synced(si, synced && layout_ok_before);
+        }
+        if !diffs.is_empty() {
+            host.commit_meta_tx(
+                "隐藏列",
+                (si, sel.0, sel.1),
+                MetaEdit {
+                    sheet: si,
+                    hidden_cols: diffs,
+                    ..Default::default()
+                },
+                RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+        } else {
+            let ctx = host.ctx_mut();
+            ctx.wb.dirty = true;
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            ctx.tasks.last_edit = Some(Instant::now());
+        }
+        let ctx = host.ctx_mut();
+        if was_shared_only && delegated {
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+        *ctx.status = format!("已隐藏 {} 列", c2 - c1 + 1);
+    } else {
+        let (si, layout_clean) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            (si, !ctx.wb.sheet(si).layout_dirty)
+        };
+        let layout_ok_before = layout_clean || {
+            let sh = host.ctx_mut().wb.sheet(si).clone();
+            host.sheet_layout_is_synced(&sh)
+        };
+        let (sel, removed_cols, restored_widths, total, net_synced) = {
+            let ctx = host.ctx_mut();
+            let (removed_cols, restored_widths, fallback_w, total) = {
+                let sh = ctx.wb.sheet_mut(si);
+                let fallback_w = if sh.cols.default_size() > 0.0 {
+                    sh.cols.default_size()
+                } else {
+                    sheetcore::layout::DEFAULT_COL_W
+                };
+                let collect_in = |lo: u32, hi: u32, sh: &Sheet| -> (Vec<u32>, Vec<u32>) {
+                    let mut hid = Vec::new();
+                    for &(a, b) in sh.hidden_cols.intervals() {
+                        if b < lo {
+                            continue;
+                        }
+                        if a > hi {
+                            break;
+                        }
+                        hid.extend(a.max(lo)..=b.min(hi));
+                    }
+                    let mut zeros = Vec::new();
+                    for sp in sh.cols.spans() {
+                        if sp.size > 0.0 || sp.end < lo {
+                            continue;
+                        }
+                        if sp.start > hi {
+                            break;
+                        }
+                        zeros.extend(sp.start.max(lo)..=sp.end.min(hi));
+                    }
+                    (hid, zeros)
+                };
+                let (mut hid_cols, mut zero_cols) = collect_in(c1, c2, sh);
+                if hid_cols.is_empty() && zero_cols.is_empty() {
+                    let is_hidden_or_zero = |c: u32| -> bool {
+                        sh.hidden_cols.contains(&c) || sh.cols.size(c) <= 0.0
+                    };
+                    let mut cc = c1;
+                    while cc > 0 && is_hidden_or_zero(cc - 1) {
+                        cc -= 1;
+                    }
+                    if cc < c1 {
+                        let (h, z) = collect_in(cc, c1 - 1, sh);
+                        hid_cols.extend(h);
+                        zero_cols.extend(z);
+                    }
+                    let mut cc2 = c2;
+                    while cc2 < 16_383 && is_hidden_or_zero(cc2 + 1) {
+                        cc2 += 1;
+                    }
+                    if cc2 > c2 {
+                        let (h, z) = collect_in(c2 + 1, cc2, sh);
+                        hid_cols.extend(h);
+                        zero_cols.extend(z);
+                    }
+                }
+                if hid_cols.is_empty() && zero_cols.is_empty() {
+                    *ctx.status = "所选区域没有隐藏列".into();
+                    return;
+                }
+                let mut all_unhidden: Vec<u32> = hid_cols
+                    .iter()
+                    .copied()
+                    .chain(zero_cols.iter().copied())
+                    .collect();
+                all_unhidden.sort_unstable();
+                all_unhidden.dedup();
+                for &(lo, hi) in &[(c1, c2)] {
+                    sh.hidden_cols.remove_range(lo, hi);
+                }
+                if hid_cols.iter().any(|&c| c < c1 || c > c2) {
+                    let lo = hid_cols.iter().copied().min().unwrap_or(c1);
+                    let hi = hid_cols.iter().copied().max().unwrap_or(c2);
+                    sh.hidden_cols.remove_range(lo, hi);
+                }
+                let mut restored_widths: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
+                for &c in &all_unhidden {
+                    let cur = sh.cols.size(c);
+                    if cur <= 0.0 {
+                        restored_widths.push((c, Some(cur), Some(fallback_w)));
+                    }
+                }
+                if !restored_widths.is_empty() {
+                    sh.cols
+                        .set_many(restored_widths.iter().map(|&(c, _, _)| (c, fallback_w)));
+                }
+                sh.layout_dirty = true;
+                (hid_cols, restored_widths, fallback_w, all_unhidden.len())
+            };
+            let net_synced = ctx.net.map(|net| {
+                let mut synced = layout_ok_before;
+                if !removed_cols.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        SheetMetaKind::HiddenCols(removed_cols.iter().map(|&c| (c, false)).collect()),
+                    );
+                }
+                if !restored_widths.is_empty() {
+                    synced &= net.broadcast_sheet_meta(
+                        si,
+                        SheetMetaKind::ColWidths(
+                            restored_widths
+                                .iter()
+                                .map(|&(c, _, _)| (c, fallback_w))
+                                .collect(),
+                        ),
+                    );
+                }
+                synced
+            });
+            (*ctx.sel, removed_cols, restored_widths, total, net_synced)
+        };
+        if let Some(synced) = net_synced {
+            host.mark_sheet_layout_synced(si, synced);
+        }
+        host.commit_meta_tx(
+            "取消隐藏列",
+            (si, sel.0, sel.1),
+            MetaEdit {
+                sheet: si,
+                hidden_cols: removed_cols.into_iter().map(|c| (c, true, false)).collect(),
+                col_widths: restored_widths,
+                ..Default::default()
+            },
+            RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+        let ctx = host.ctx_mut();
+        if was_shared_only && delegated {
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+        *ctx.status = format!("已取消隐藏 {total} 列");
+    }
+}
+
+/// 双击表头隐藏双线标记：一键展开该隐藏区间内的所有手动隐藏/零尺寸行列（筛选隐藏行保持不变并给出明确提示）。
+pub(crate) fn unhide_header_gap(
+    host: &mut impl StructuralOpsHost,
+    columns: bool,
+    start: u32,
+    end: u32,
+) {
+    if start > end {
+        return;
+    }
+    if columns {
+        set_cols_hidden_undoable(host, start, end, false);
+    } else {
+        let should_unhide = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            let sh = ctx.wb.sheet(si);
+            let has_manual_or_zero = sh.hidden_rows_user.intersects_range(start, end)
+                || axis_has_zero_in_range(&sh.rows, start, end);
+            if !has_manual_or_zero {
+                if sh.hidden_rows.intersects_range(start, end) {
+                    *ctx.status = "这些行由筛选隐藏，请通过筛选按钮恢复".into();
+                }
+                false
+            } else {
+                true
+            }
+        };
+        if should_unhide {
+            set_rows_hidden_undoable(host, start, end, false);
+        }
+    }
+}
+
+// ============================================================================
+// 6. Row / Column Insert / Delete / Move Structural Commands
+// ============================================================================
+
+/// 插入/删除行列：结构 + 撤销 + 协作广播
+pub(crate) fn structural(host: &mut impl StructuralOpsHost, op: Structural) {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.calc.deps_pending {
+            *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
+    }
+    {
+        let need = match &op {
+            Structural::InsertRows { .. } => Some((ProtOp::InsertRows, "插入行")),
+            Structural::InsertCols { .. } => Some((ProtOp::InsertColumns, "插入列")),
+            Structural::DeleteRows { .. } => Some((ProtOp::DeleteRows, "删除行")),
+            Structural::DeleteCols { .. } => Some((ProtOp::DeleteColumns, "删除列")),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
+        if let Some((perm, label)) = need {
+            if host.prot_denied(perm, label) {
+                return;
+            }
+        } else if host.edit_blocked() {
+            return;
+        }
+    }
+    if !host.finish_pending_edit() {
+        return;
+    }
+    let idx = *host.ctx_mut().sheet_idx;
+    if host.structural_partially_slices_pivot(idx, &op) {
+        *host.ctx_mut().status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+        return;
+    }
+    {
+        let ctx = host.ctx_mut();
+        if let Err(err) =
+            sheetcore::tx::WorkbookTx::preflight(ctx.wb, &TxIntent::from_structural(idx, &op))
+        {
+            *ctx.status = err.message().into();
+            return;
+        }
+    }
+    if let Some((holder, r, c)) = host.structural_lease_conflict(idx, &op) {
+        *host.ctx_mut().status = format!(
+            "{holder} 正在编辑受影响区域的 {}，请待其完成后再{}",
+            cell_name(r, c),
+            op.label()
+        );
+        return;
+    }
+    if host.confirm_native_edit(native_edit_ui::AxisEdit::Structural(op.clone())) {
+        return;
+    }
+    let proceed_local = {
+        let ctx = host.ctx_mut();
+        if let Some(net) = ctx.net {
+            if let Err(message) = net.broadcast_structural(idx, &op) {
+                *ctx.status = message;
+                return;
+            }
+            if !net.hosting {
+                *ctx.status = format!("等待宿主确认{}", op.label());
+                return;
+            }
+        }
+        true
+    };
+    if proceed_local {
+        apply_local_structural(host, idx, op);
+    }
+}
+
+pub(crate) fn apply_local_structural(
+    host: &mut impl StructuralOpsHost,
+    idx: usize,
+    op: Structural,
+) {
+    let updates = host.structural_updates(idx, &op);
+    let (pivots_before, sel) = {
+        let ctx = host.ctx_mut();
+        (ctx.wb.pivots.len(), *ctx.sel)
+    };
+    let label = op.label();
+    let intent = TxIntent::from_structural(idx, &op);
+    let (entry_id, effects) = match host.execute_local_tx_with_recalc(
+        intent,
+        Some(label.clone()),
+        (idx, sel.0, sel.1),
+        Some(updates),
+    ) {
+        Ok(ok) => ok,
+        Err(TxError::NoOp) => return,
+        Err(err) => {
+            *host.ctx_mut().status = err.message().into();
+            return;
+        }
+    };
+    let removed_pivots = pivots_before.saturating_sub(host.ctx_mut().wb.pivots.len());
+    host.shift_collab_coordinates(idx, &op);
+    {
+        let ctx = host.ctx_mut();
+        if let Some(net) = ctx.net {
+            ctx.collab.shift_intro.sync_struct_rev(net.structure_seen());
+        }
+    }
+    host.audit_note_structural(None, idx, &op, (entry_id != 0).then_some(entry_id));
+    let ctx = host.ctx_mut();
+    *ctx.status = if ctx.net.is_some() {
+        format!("{label}（已提交协作队列）")
+    } else {
+        format!("{label}（可 Ctrl+Z 撤销）")
+    };
+    if removed_pivots > 0 {
+        ctx.status
+            .push_str(&format!("；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"));
+    }
+    if effects.detached_sources {
+        ctx.status
+            .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
+    }
+}
+
+/// 删除工作表行区间 `[r1..=r2]`：当存在自动筛选隐藏行（`!sh.hidden_rows.is_empty()`）且与选区相交时，
+/// 仅删除可见行闭区间并保留中间被筛选隐藏的行，在单人模式下合并为单条 Undo 记录。
+pub(crate) fn delete_rows_range(host: &mut impl StructuralOpsHost, r1: u32, r2: u32) {
+    if r1 > r2 {
+        return;
+    }
+    let (idx, has_filter_hidden, intervals) = {
+        let ctx = host.ctx_mut();
+        let idx = *ctx.sheet_idx;
+        let sh = ctx.wb.sheet(idx);
+        let has_filter_hidden =
+            !sh.hidden_rows.is_empty() && sh.hidden_rows.intersects_range(r1, r2);
+        let intervals = if has_filter_hidden {
+            visible_row_intervals_in_range(&sh.hidden_rows, r1, r2)
+        } else {
+            Vec::new()
+        };
+        (idx, has_filter_hidden, intervals)
+    };
+    if !has_filter_hidden {
+        structural(
+            host,
+            Structural::DeleteRows {
+                at: r1,
+                n: r2 - r1 + 1,
+            },
+        );
+        return;
+    }
+    if intervals.is_empty() {
+        *host.ctx_mut().status = "选区内没有可删除的可见行（筛选隐藏行已保留）".into();
+        return;
+    }
+    if intervals.len() == 1 {
+        let (lo, hi) = intervals[0];
+        structural(
+            host,
+            Structural::DeleteRows {
+                at: lo,
+                n: hi - lo + 1,
+            },
+        );
+        return;
+    }
+    if host.ctx_mut().calc.deps_pending {
+        *host.ctx_mut().status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+        return;
+    }
+    if host.prot_denied(ProtOp::DeleteRows, "删除行") {
+        return;
+    }
+    if !host.finish_pending_edit() {
+        return;
+    }
+    for &(lo, hi) in &intervals {
+        let op = Structural::DeleteRows {
+            at: lo,
+            n: hi - lo + 1,
+        };
+        if host.structural_partially_slices_pivot(idx, &op) {
+            *host.ctx_mut().status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
+            return;
+        }
+        if let Some((holder, r, c)) = host.structural_lease_conflict(idx, &op) {
+            *host.ctx_mut().status = format!(
+                "{holder} 正在编辑受影响区域的 {}，请待其完成后再删除行",
+                cell_name(r, c)
+            );
+            return;
+        }
+    }
+    if host.confirm_native_edit(native_edit_ui::AxisEdit::DeleteVisibleRows(r1, r2)) {
+        return;
+    }
+    let net_mode = {
+        let ctx = host.ctx_mut();
+        ctx.net.map(|n| n.hosting)
+    };
+    if let Some(hosting) = net_mode {
+        if !hosting && intervals.len() > 1 {
+            *host.ctx_mut().status =
+                "协作访客暂不支持在筛选状态下一次删除多段不连续行，请逐段删除或取消筛选后操作"
+                    .into();
+            return;
+        }
+        for &(lo, hi) in intervals.iter().rev() {
+            structural(
+                host,
+                Structural::DeleteRows {
+                    at: lo,
+                    n: hi - lo + 1,
+                },
+            );
+        }
+        return;
+    }
+    let first_lo = intervals[0].0;
+    let total_deleted: u32 = intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+    let summary_op = Structural::DeleteRows {
+        at: first_lo,
+        n: total_deleted,
+    };
+    let label = summary_op.label();
+    let (sel, before, after, removed_pivots) = {
+        let ctx = host.ctx_mut();
+        let before = sheetcore::undo::snapshot_structure(ctx.wb, idx, &summary_op);
+        let pivots_before = ctx.wb.pivots.len();
+        apply_delete_row_intervals_wb(ctx.wb, idx, &intervals);
+        let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
+        let after = before.capture_after(ctx.wb);
+        (*ctx.sel, before, after, removed_pivots)
+    };
+    let effects = TxEffects {
+        recalc: RecalcScope::Full,
+        invalidate_deps: true,
+        invalidate_render_caches: true,
+        coord_changed: true,
+        structural: true,
+        detached_sources: false,
+        revision_deltas: Vec::new(),
+        touched_sheets: vec![idx],
+        new_focus: None,
+    };
+    host.commit_structure_tx(label.clone(), (idx, sel.0, sel.1), before, after, effects);
+    host.shift_collab_coordinates(idx, &summary_op);
+    let ctx = host.ctx_mut();
+    *ctx.status = format!("{label}（已保留筛选隐藏行，可 Ctrl+Z 撤销）");
+    if removed_pivots > 0 {
+        ctx.status.push_str(&format!(
+            "；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"
+        ));
+    }
+}
+
+/// 整行/整列拖拽移动（统一走结构快照、全簿重算与渲染/验证缓存失效）。
+pub(crate) fn move_axis_headers(
+    host: &mut impl StructuralOpsHost,
+    is_rows: bool,
+    from: u32,
+    n: u32,
+    drop: u32,
+) -> bool {
+    if host.edit_blocked() {
+        return false;
+    }
+    if host.ctx_mut().calc.deps_pending {
+        *host.ctx_mut().status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+        return false;
+    }
+    if !host.finish_pending_edit() {
+        return false;
+    }
+    let (idx, has_net, pivots_before, sel) = {
+        let ctx = host.ctx_mut();
+        (*ctx.sheet_idx, ctx.net.is_some(), ctx.wb.pivots.len(), *ctx.sel)
+    };
+    let axis = if is_rows {
+        sheetcore::refs::Axis::Row
+    } else {
+        sheetcore::refs::Axis::Col
+    };
+    let Some(intent) = TxIntent::from_axis_move(idx, axis, from, n, drop) else {
+        return false;
+    };
+    if has_net {
+        match host.request_room_axis_permute(idx, axis, from, n, drop) {
+            Ok(submitted) => return submitted,
+            Err(reason) => {
+                *host.ctx_mut().status = reason;
+                return false;
+            }
+        }
+    }
+    let label = if is_rows { "移动行" } else { "移动列" };
+    let (_entry_id, effects) =
+        match host.execute_local_tx(intent, Some(label.to_string()), (idx, sel.0, sel.1)) {
+            Ok(ok) => ok,
+            Err(TxError::NoOp) => return false,
+            Err(err) => {
+                *host.ctx_mut().status = err.message().into();
+                return false;
+            }
+        };
+    let ctx = host.ctx_mut();
+    let removed_pivots = pivots_before.saturating_sub(ctx.wb.pivots.len());
+    *ctx.status = if is_rows {
+        format!("已把第 {}–{} 行移动到第 {} 行前", from + 1, from + n, drop + 1)
+    } else {
+        format!(
+            "已把 {}–{} 列移动到 {} 列前",
+            col_label(from),
+            col_label(from + n - 1),
+            col_label(drop)
+        )
+    };
+    if removed_pivots > 0 {
+        ctx.status.push_str(&format!(
+            "；已移除 {removed_pivots} 个源字段或区域被破坏的透视表定义"
+        ));
+    }
+    if effects.detached_sources {
+        ctx.status
+            .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
+    }
+    true
+}
+
+// ============================================================================
+// 7. Outline Grouping & Detail Collapse / Expand Commands
+// ============================================================================
+
+pub(crate) fn outline_groups(host: &mut impl StructuralOpsHost) -> Arc<OutlineGroups> {
+    let ctx = host.ctx_mut();
+    let sheet = ctx.wb.sheet(*ctx.sheet_idx);
+    let key = (sheet.identity, ctx.wb_epoch, *ctx.doc_gen);
+    if let Some((_, groups)) = ctx.outline_cache.as_ref().filter(|(k, _)| *k == key) {
+        return groups.clone();
+    }
+    let groups = Arc::new(OutlineGroups::from_sheet(sheet));
+    *ctx.outline_cache = Some((key, groups.clone()));
+    groups
+}
+
+/// 选区是不是「整列」（点列标选出来的：从第 1 行贯穿到末行且非全表）
+pub(crate) fn selection_is_columns(host: &impl StructuralOpsHost) -> bool {
+    let (r1, c1, r2, c2) = host.sel_rect();
+    r1 == 0 && r2 >= 1_048_000 && !(c1 == 0 && c2 >= 16_380)
+}
+
+pub(crate) fn record_outline_undo(
+    host: &mut impl StructuralOpsHost,
+    label: &str,
+    before_rows: HashMap<u32, u8>,
+    before_cols: HashMap<u32, u8>,
+) {
+    let (si, sel, after_rows, after_cols) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let sh = ctx.wb.sheet(si);
+        (si, *ctx.sel, sh.row_levels.clone(), sh.col_levels.clone())
+    };
+    if before_rows != after_rows || before_cols != after_cols {
+        host.commit_meta_tx(
+            label,
+            (si, sel.0, sel.1),
+            MetaEdit {
+                sheet: si,
+                outline: Some((before_rows, after_rows, before_cols, after_cols)),
+                ..Default::default()
+            },
+            RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+    }
+}
+
+/// 自动分级显示：扫描当前区域内的 SUBTOTAL/SUM 汇总行与汇总列，自动建立行/列分级大纲。
+pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (before_rows, before_cols, groups_added) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let before_rows = ctx.wb.sheet(si).row_levels.clone();
+        let before_cols = ctx.wb.sheet(si).col_levels.clone();
+        let Some((r1, c1, r2, c2)) = ctx.wb.sheet(si).used_bounds() else {
+            *ctx.status = "当前工作表没有可分级的数据".into();
+            return;
+        };
+        let r2 = r2.min(r1 + 50_000);
+        let c2 = c2.min(c1 + 500);
+        let mut new_rows = ctx.wb.sheet(si).row_levels.clone();
+        let mut new_cols = ctx.wb.sheet(si).col_levels.clone();
+        let mut groups_added = 0usize;
+        {
+            let sh = ctx.wb.sheet(si);
+            let mut detail_start: Option<u32> = None;
+            for r in r1..=r2 {
+                let is_sum_row = (c1..=c2).any(|c| {
+                    sh.formula_of(r, c).is_some_and(|f| {
+                        let u = f.to_ascii_uppercase();
+                        u.contains("SUBTOTAL(") || u.contains("SUM(")
+                    })
+                });
+                if is_sum_row {
+                    if let Some(s) = detail_start.take() {
+                        if r > s {
+                            for rr in s..r {
+                                let lv = new_rows
+                                    .get(&rr)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_add(1)
+                                    .min(7);
+                                new_rows.insert(rr, lv);
+                            }
+                            groups_added += 1;
+                        }
+                    }
+                } else if (c1..=c2).any(|c| !matches!(sh.value(r, c), Value::Empty))
+                    && detail_start.is_none()
+                {
+                    detail_start = Some(r);
+                }
+            }
+            let mut col_start: Option<u32> = None;
+            for c in c1..=c2 {
+                let is_sum_col = (r1..=r2).any(|r| {
+                    sh.formula_of(r, c).is_some_and(|f| {
+                        let u = f.to_ascii_uppercase();
+                        u.contains("SUBTOTAL(") || u.contains("SUM(")
+                    })
+                });
+                if is_sum_col {
+                    if let Some(s) = col_start.take() {
+                        if c > s {
+                            for cc in s..c {
+                                let lv = new_cols
+                                    .get(&cc)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_add(1)
+                                    .min(7);
+                                new_cols.insert(cc, lv);
+                            }
+                            groups_added += 1;
+                        }
+                    }
+                } else if (r1..=r2).any(|r| !matches!(sh.value(r, c), Value::Empty))
+                    && col_start.is_none()
+                {
+                    col_start = Some(c);
+                }
+            }
+        }
+        if groups_added == 0 {
+            *ctx.status = "未检测到包含 SUM / SUBTOTAL 的汇总行或汇总列，无法自动分级".into();
+            return;
+        }
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            sh.row_levels = new_rows;
+            sh.col_levels = new_cols;
+            sh.layout_dirty = true;
+        }
+        (before_rows, before_cols, groups_added)
+    };
+    record_outline_undo(host, "自动分级显示", before_rows, before_cols);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = format!("已自动建立 {groups_added} 组分级显示");
+}
+
+/// 清除工作表全部分级显示（支持 Ctrl+Z 撤销）
+pub(crate) fn clear_outline(host: &mut impl StructuralOpsHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (before_rows, before_cols) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let before_rows = ctx.wb.sheet(si).row_levels.clone();
+        let before_cols = ctx.wb.sheet(si).col_levels.clone();
+        if before_rows.is_empty() && before_cols.is_empty() {
+            *ctx.status = "当前工作表没有分级显示".into();
+            return;
+        }
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            for r in before_rows.keys() {
+                sh.hidden_rows_user.remove(r);
+            }
+            for c in before_cols.keys() {
+                sh.hidden_cols.remove(c);
+            }
+            sh.row_levels.clear();
+            sh.col_levels.clear();
+            sh.layout_dirty = true;
+        }
+        (before_rows, before_cols)
+    };
+    record_outline_undo(host, "清除分级显示", before_rows, before_cols);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = "已清除全部分级显示".into();
+}
+
+/// 组合：整列选区组合列，其余组合行
+pub(crate) fn group_selection(host: &mut impl StructuralOpsHost) {
+    if selection_is_columns(host) {
+        group_cols(host);
+    } else {
+        group_rows(host);
+    }
+}
+
+pub(crate) fn ungroup_selection(host: &mut impl StructuralOpsHost) {
+    if selection_is_columns(host) {
+        ungroup_cols(host);
+    } else {
+        ungroup_rows(host);
+    }
+}
+
+pub(crate) fn group_cols(host: &mut impl StructuralOpsHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (_r1, c1, _r2, c2) = host.sel_rect();
+    let (before_rows, before_cols) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let before_rows = ctx.wb.sheet(si).row_levels.clone();
+        let before_cols = ctx.wb.sheet(si).col_levels.clone();
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            for c in c1..=c2 {
+                let next = sh
+                    .col_levels
+                    .get(&c)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .min(7);
+                sh.col_levels.insert(c, next);
+            }
+            sh.layout_dirty = true;
+        }
+        (before_rows, before_cols)
+    };
+    record_outline_undo(host, "组合列", before_rows, before_cols);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = format!("已组合 {}~{} 列", col_label(c1), col_label(c2));
+}
+
+pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (_r1, c1, _r2, c2) = host.sel_rect();
+    let (before_rows, before_cols) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let before_rows = ctx.wb.sheet(si).row_levels.clone();
+        let before_cols = ctx.wb.sheet(si).col_levels.clone();
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            for c in c1..=c2 {
+                if let Some(l) = sh.col_levels.get(&c).copied() {
+                    if l <= 1 {
+                        sh.col_levels.remove(&c);
+                    } else {
+                        sh.col_levels.insert(c, l - 1);
+                    }
+                }
+            }
+            sh.layout_dirty = true;
+        }
+        (before_rows, before_cols)
+    };
+    record_outline_undo(host, "取消组合列", before_rows, before_cols);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = format!("已取消组合 {}~{} 列", col_label(c1), col_label(c2));
+}
+
+/// 组合：把选区整体升一级（Excel 的「组合」）
+pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (r1, _c1, r2, _c2) = host.sel_rect();
+    if r2 - r1 > 100_000 {
+        *host.ctx_mut().status = "单次组合行数上限为 10 万行，请缩小选区范围".into();
+        return;
+    }
+    let (before_rows, before_cols) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let before_rows = ctx.wb.sheet(si).row_levels.clone();
+        let before_cols = ctx.wb.sheet(si).col_levels.clone();
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            for r in r1..=r2 {
+                let next = sh
+                    .row_levels
+                    .get(&r)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .min(7);
+                sh.row_levels.insert(r, next);
+            }
+            sh.layout_dirty = true;
+        }
+        (before_rows, before_cols)
+    };
+    record_outline_undo(host, "组合行", before_rows, before_cols);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = format!("已组合第 {}~{} 行", r1 + 1, r2 + 1);
+}
+
+/// 取消组合：选区降一级，级别归零就从表里删掉
+pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (r1, _c1, r2, _c2) = host.sel_rect();
+    let (before_rows, before_cols) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let before_rows = ctx.wb.sheet(si).row_levels.clone();
+        let before_cols = ctx.wb.sheet(si).col_levels.clone();
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            for r in r1..=r2 {
+                if let Some(l) = sh.row_levels.get(&r).copied() {
+                    if l <= 1 {
+                        sh.row_levels.remove(&r);
+                    } else {
+                        sh.row_levels.insert(r, l - 1);
+                    }
+                }
+            }
+            sh.layout_dirty = true;
+        }
+        (before_rows, before_cols)
+    };
+    record_outline_undo(host, "取消组合行", before_rows, before_cols);
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = format!("已取消组合第 {}~{} 行", r1 + 1, r2 + 1);
+}
+
+/// 隐藏/显示明细：选区落在哪个分级区域里，就收起/展开那个区域的明细行
+pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
+    // 整列选区走列的分级
+    if selection_is_columns(host) {
+        let (_r1, c1, _r2, c2) = host.sel_rect();
+        let groups: Vec<(u32, u32, u8)> = outline_groups(host)
+            .cols
+            .iter()
+            .copied()
+            .filter(|(a, b, _)| !(*b < c1 || *a > c2))
+            .collect();
+        let ctx = host.ctx_mut();
+        if groups.is_empty() {
+            *ctx.status = "选区不在任何列分级区域里".into();
+            return;
+        }
+        {
+            let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+            for (a, b, _lv) in groups {
+                for c in a..=b {
+                    if hide {
+                        sh.hidden_cols.insert(c);
+                    } else {
+                        sh.hidden_cols.remove(&c);
+                    }
+                }
+            }
+            sh.layout_dirty = true;
+        }
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        *ctx.status = if hide {
+            "已隐藏列的明细".to_string()
+        } else {
+            "已显示列的明细".to_string()
+        };
+        return;
+    }
+    let (r1, _c1, r2, _c2) = host.sel_rect();
+    let groups: Vec<(u32, u32, u8)> = outline_groups(host)
+        .rows
+        .iter()
+        .copied()
+        .filter(|(a, b, _)| !(*b < r1 || *a > r2))
+        .collect();
+    let ctx = host.ctx_mut();
+    if groups.is_empty() {
+        *ctx.status = "选区不在任何分级区域里".into();
+        return;
+    }
+    {
+        let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+        for (a, b, _lv) in groups {
+            for r in a..=b {
+                if hide {
+                    sh.hidden_rows_user.insert(r);
+                } else {
+                    sh.hidden_rows_user.remove(&r);
+                }
+            }
+        }
+        sh.layout_dirty = true;
+    }
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = if hide {
+        "已隐藏明细".to_string()
+    } else {
+        "已显示明细".to_string()
+    };
+}
+
+// ============================================================================
+// 8. Sheet Tab Structural Commands
+// ============================================================================
+
+pub(crate) fn sheet_structure_unavailable_reason(
+    wb: &Workbook,
+    has_net: bool,
+    open_rx_active: bool,
+) -> Option<&'static str> {
+    if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+        Some("工作簿结构已受保护，无法增删、改名、移动或隐藏工作表")
+    } else if has_net {
+        Some("协作期间暂不支持增删、改名或移动工作表，请先断开协作")
+    } else if open_rx_active {
+        Some("正在加载或重算，完成后再调整工作表")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn pivot_new_sheet_unavailable_reason(
+    wb: &Workbook,
+    open_rx_active: bool,
+) -> Option<&'static str> {
+    if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+        Some("工作簿结构已受保护，无法新建透视报表工作表")
+    } else if open_rx_active {
+        Some("正在加载或重算，完成后再新建工作表")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn can_change_sheets(host: &mut impl StructuralOpsHost) -> bool {
+    {
+        let ctx = host.ctx_mut();
+        if let Some(reason) = sheet_structure_unavailable_reason(
+            ctx.wb,
+            ctx.net.is_some(),
+            ctx.tasks.open_rx.is_some(),
+        ) {
+            *ctx.status = reason.into();
+            return false;
+        }
+    }
+    host.finish_pending_edit()
+}
+
+pub(crate) fn finish_sheet_change(host: &mut impl StructuralOpsHost) {
+    {
+        let ctx = host.ctx_mut();
+        // Operations without an inverse can invalidate indices and old formula qualifiers.
+        ctx.selected_sheets.clear();
+        *ctx.undo = UndoStack::new();
+    }
+    refresh_after_sheet_change(host);
+}
+
+pub(crate) fn refresh_after_sheet_change(host: &mut impl StructuralOpsHost) {
+    {
+        let ctx = host.ctx_mut();
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        ctx.tasks.last_edit = Some(Instant::now());
+    }
+    host.clear_internal_clip();
+    host.recalc_all_and_deps_adaptive();
+    let ctx = host.ctx_mut();
+    *ctx.cf_stats_gen = u64::MAX;
+    *ctx.invalid_gen = u64::MAX;
+}
+
+pub(crate) fn set_sheet_name(host: &mut impl StructuralOpsHost, idx: usize, name: &str) -> bool {
+    if !can_change_sheets(host) {
+        return false;
+    }
+    let trimmed = name.trim();
+    let focus = {
+        let ctx = host.ctx_mut();
+        if ctx.wb.sheets.get(idx).is_some_and(|sheet| sheet.name == trimmed) {
+            return true;
+        }
+        (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1)
+    };
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Rename {
+        index: idx,
+        name: name.to_string(),
+    });
+    match host.execute_local_tx(intent, None, focus) {
+        Ok(_) => {
+            *host.ctx_mut().status = format!("已重命名为 {trimmed}");
+            true
+        }
+        Err(TxError::NoOp) => true,
+        Err(_) => {
+            *host.ctx_mut().status = "工作表名称无效或已存在".into();
+            false
+        }
+    }
+}
+
+pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
+    if !can_change_sheets(host) {
+        return;
+    }
+    let (prev_focus, name) = {
+        let ctx = host.ctx_mut();
+        let prev_focus = (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1);
+        let n = ctx.wb.sheets.len() + 1;
+        let mut name = format!("Sheet{n}");
+        let mut k = n;
+        while ctx.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+            k += 1;
+            name = format!("Sheet{k}");
+        }
+        (prev_focus, name)
+    };
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
+        sheet: Sheet::new(&name),
+    });
+    if host.execute_local_tx(intent, None, prev_focus).is_err() {
+        *host.ctx_mut().status = "无法创建工作表：名称无效或已存在".into();
+        return;
+    }
+    *host.ctx_mut().status = format!("已新建 {name}");
+}
+
+pub(crate) fn delete_sheet(host: &mut impl StructuralOpsHost, idx: usize) {
+    if idx >= host.ctx_mut().wb.sheets.len() || !can_change_sheets(host) {
+        return;
+    }
+    let (name, prev_focus) = {
+        let ctx = host.ctx_mut();
+        if ctx.wb.sheets.len() <= 1 {
+            *ctx.status = "至少保留一张工作表".into();
+            return;
+        }
+        (
+            ctx.wb.sheets[idx].name.clone(),
+            (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1),
+        )
+    };
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Delete { index: idx });
+    if host.execute_local_tx(intent, None, prev_focus).is_err() {
+        return;
+    }
+    *host.ctx_mut().status = format!("已删除 {name}（可 Ctrl+Z 撤销）");
+}
+
+pub(crate) fn move_sheet(host: &mut impl StructuralOpsHost, idx: usize, delta: i32) {
+    let to = idx as i32 + delta;
+    if to < 0 || to as usize >= host.ctx_mut().wb.sheets.len() {
+        return;
+    }
+    if swap_sheet_positions(host, idx, to as usize) {
+        *host.ctx_mut().sheet_idx = to as usize;
+    }
+}
+
+pub(crate) fn swap_sheet_positions(
+    host: &mut impl StructuralOpsHost,
+    from: usize,
+    to: usize,
+) -> bool {
+    let len = host.ctx_mut().wb.sheets.len();
+    if from == to || from >= len || to >= len || !can_change_sheets(host) {
+        return false;
+    }
+    let prev_focus = {
+        let ctx = host.ctx_mut();
+        (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1)
+    };
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Move { from, to });
+    host.execute_local_tx(intent, None, prev_focus).is_ok()
+}
+
+/// 复制工作表：插到原表后面，名字自动去重
+pub(crate) fn duplicate_sheet(host: &mut impl StructuralOpsHost, i: usize) {
+    if i >= host.ctx_mut().wb.sheets.len() || !can_change_sheets(host) {
+        return;
+    }
+    let (mut copy, base, wb_snapshot) = {
+        let ctx = host.ctx_mut();
+        let mut copy = ctx.wb.sheets[i].clone();
+        let base = copy.name.clone();
+        let copy_name = |n| {
+            let suffix = format!(" ({n})");
+            let prefix: String = base
+                .chars()
+                .take(31usize.saturating_sub(suffix.chars().count()))
+                .collect();
+            format!("{prefix}{suffix}")
+        };
+        let mut n = 2;
+        let mut name = copy_name(n);
+        while ctx.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+            n += 1;
+            name = copy_name(n);
+        }
+        copy.name = name;
+        (copy, base, ctx.wb.clone())
+    };
+    host.prepare_cloned_sheet_objects(&wb_snapshot, &mut copy, &base);
+    // Keep spill ownership so the next recalc clears and rebuilds its tail.
+    let inserted = sheetcore::sheet_ops::insert_sheet(host.ctx_mut().wb, i + 1, copy);
+    if inserted {
+        switch_sheet_view(host, i + 1);
+        finish_sheet_change(host);
+    }
+}
+
+/// UI-16：把工作表移到指定插入位置（0..=len，len 为末尾），可 Ctrl+Z 撤销。
+pub(crate) fn move_sheet_to(
+    host: &mut impl StructuralOpsHost,
+    from: usize,
+    target: usize,
+) -> bool {
+    let len = host.ctx_mut().wb.sheets.len();
+    if from >= len || target > len || from == target || from + 1 == target {
+        return false;
+    }
+    if !can_change_sheets(host) {
+        return false;
+    }
+    let prev_focus = {
+        let ctx = host.ctx_mut();
+        (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1)
+    };
+    let mut dest = if target > from { target - 1 } else { target };
+    dest = dest.min(len - 1);
+    if dest == from {
+        return false;
+    }
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Move { from, to: dest });
+    if host.execute_local_tx(intent, None, prev_focus).is_err() {
+        return false;
+    }
+    let ctx = host.ctx_mut();
+    *ctx.status = format!(
+        "已移动「{}」到第 {} 位（可 Ctrl+Z 撤销）",
+        ctx.wb.sheet(dest).name,
+        dest + 1
+    );
+    true
+}
+
+/// UI-16：复制工作表到指定插入位置（0..=len，len 为末尾），可 Ctrl+Z 撤销。
+pub(crate) fn copy_sheet_to(
+    host: &mut impl StructuralOpsHost,
+    from: usize,
+    target: usize,
+) -> bool {
+    let len = host.ctx_mut().wb.sheets.len();
+    if from >= len {
+        return false;
+    }
+    if !can_change_sheets(host) {
+        return false;
+    }
+    let (prev_focus, mut copy, base, name, at, wb_snapshot) = {
+        let ctx = host.ctx_mut();
+        let prev_focus = (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1);
+        let mut copy = ctx.wb.sheets[from].clone();
+        let base = copy.name.clone();
+        let mut n = 2;
+        let suffix = format!(" ({n})");
+        let mut name = format!(
+            "{}{suffix}",
+            base.chars()
+                .take(31usize.saturating_sub(suffix.chars().count()))
+                .collect::<String>()
+        );
+        while ctx.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+            n += 1;
+            let suffix = format!(" ({n})");
+            name = format!(
+                "{}{suffix}",
+                base.chars()
+                    .take(31usize.saturating_sub(suffix.chars().count()))
+                    .collect::<String>()
+            );
+        }
+        copy.name = name.clone();
+        copy.hidden = false;
+        copy.very_hidden = false;
+        let at = target.min(ctx.wb.sheets.len());
+        (prev_focus, copy, base, name, at, ctx.wb.clone())
+    };
+    host.prepare_cloned_sheet_objects(&wb_snapshot, &mut copy, &base);
+    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Insert {
+        index: at,
+        sheet: copy,
+    });
+    if host
+        .execute_local_tx(intent, Some("复制工作表".into()), prev_focus)
+        .is_err()
+    {
+        *host.ctx_mut().status = "复制工作表失败：名称无效或已存在".into();
+        return false;
+    }
+    *host.ctx_mut().status = format!("已复制为「{name}」（可 Ctrl+Z 撤销）");
+    true
+}
+
+/// 跨工作簿移动或复制工作表（目标可为另一个已打开标签或新建工作簿；完整重映射样式并克隆图表/表格）
+pub(crate) fn transfer_sheet_to_workbook(
+    host: &mut impl StructuralOpsHost,
+    from: usize,
+    target_doc: usize,
+    copy: bool,
+) -> bool {
+    let sheet_len = host.ctx_mut().wb.sheets.len();
+    if from >= sheet_len {
+        return false;
+    }
+    if !copy {
+        if sheet_len <= 1 {
+            *host.ctx_mut().status =
+                "无法移出最后一张工作表（至少保留一张，或勾选「建立副本」）".into();
+            return false;
+        }
+        if !can_change_sheets(host) {
+            return false;
+        }
+    }
+    let (src_sheet, src_styles) = {
+        let ctx = host.ctx_mut();
+        (ctx.wb.sheets[from].clone(), ctx.wb.styles.clone())
+    };
+    let orig_name = src_sheet.name.clone();
+    let build_remapped_sheet = |dst_wb: &mut Workbook| -> (Sheet, String) {
+        let mut sh = src_sheet.clone();
+        let mut style_map: HashMap<u16, u16> = HashMap::new();
+        let mut map_sid = |styles: &mut sheetcore::style::StyleTable, sid: u16| -> u16 {
+            if sid == 0 {
+                return 0;
+            }
+            *style_map
+                .entry(sid)
+                .or_insert_with(|| styles.copy_from(&src_styles, sid))
+        };
+        let cell_styles: Vec<(sheetcore::CellRef, u16)> = sh
+            .styles
+            .iter()
+            .map(|(k, &sid)| (k, map_sid(&mut dst_wb.styles, sid)))
+            .collect();
+        sh.styles = Default::default();
+        for (k, sid) in cell_styles {
+            if sid != 0 {
+                sh.styles.insert(k, sid);
+            }
+        }
+        let row_st: Vec<(u32, u16)> = sh
+            .row_styles
+            .iter()
+            .map(|(&r, &sid)| (r, map_sid(&mut dst_wb.styles, sid)))
+            .collect();
+        sh.row_styles.clear();
+        for (r, sid) in row_st {
+            if sid != 0 {
+                sh.row_styles.insert(r, sid);
+            }
+        }
+        let col_st: Vec<(u32, u16)> = sh
+            .col_styles
+            .iter()
+            .map(|(&c, &sid)| (c, map_sid(&mut dst_wb.styles, sid)))
+            .collect();
+        sh.col_styles.clear();
+        for (c, sid) in col_st {
+            if sid != 0 {
+                sh.col_styles.insert(c, sid);
+            }
+        }
+        let mut name = orig_name.clone();
+        let mut n = 2usize;
+        while dst_wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+            let suffix = format!(" ({n})");
+            name = format!(
+                "{}{suffix}",
+                orig_name
+                    .chars()
+                    .take(31usize.saturating_sub(suffix.chars().count()))
+                    .collect::<String>()
+            );
+            n += 1;
+        }
+        sh.name = name.clone();
+        sh.hidden = false;
+        sh.very_hidden = false;
+        (sh, name)
+    };
+
+    if target_doc == usize::MAX {
+        // 移入新工作簿
+        let mut new_wb = Workbook::new_blank();
+        new_wb.sheets.clear();
+        let (mut sh, placed) = build_remapped_sheet(&mut new_wb);
+        host.prepare_cloned_sheet_objects(&new_wb, &mut sh, &orig_name);
+        let idx = new_wb.sheets.len();
+        sheetcore::sheet_ops::insert_sheet(&mut new_wb, idx, sh);
+        new_wb.dirty = true;
+        if !copy {
+            delete_sheet(host, from);
+        }
+        host.open_transferred_workbook_in_new_tab(new_wb);
+        *host.ctx_mut().status = format!(
+            "已将「{placed}」{}到新工作簿",
+            if copy { "复制" } else { "移动" }
+        );
+        return true;
+    }
+
+    let prepared = {
+        let ctx = host.ctx_mut();
+        if target_doc >= ctx.tabs.len() || target_doc == ctx.active_tab {
+            return false;
+        }
+        match &mut ctx.tabs[target_doc] {
+            TabSlot::Parked(doc) => {
+                if doc.core.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+                    *ctx.status = format!("目标工作簿「{}」结构已受保护，无法写入工作表", doc.title);
+                    return false;
+                }
+                let (sh, placed) = build_remapped_sheet(&mut doc.core.wb);
+                let dst_snapshot = doc.core.wb.clone();
+                Some((sh, placed, dst_snapshot))
+            }
+            TabSlot::Active => None,
+        }
+    };
+    let Some((mut sh, placed, dst_snapshot)) = prepared else {
+        return false;
+    };
+    host.prepare_cloned_sheet_objects(&dst_snapshot, &mut sh, &orig_name);
+    let dst_title = {
+        let ctx = host.ctx_mut();
+        let TabSlot::Parked(doc) = &mut ctx.tabs[target_doc] else {
+            return false;
+        };
+        let idx = doc.core.wb.sheets.len();
+        sheetcore::sheet_ops::insert_sheet(&mut doc.core.wb, idx, sh);
+        doc.core.wb.dirty = true;
+        doc.state.calc.deps_built = false;
+        doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
+        doc.title.clone()
+    };
+    if !copy {
+        delete_sheet(host, from);
+    }
+    *host.ctx_mut().status = format!(
+        "已将「{placed}」{}到「{dst_title}」",
+        if copy { "复制" } else { "移动" }
+    );
+    true
+}
+
+/// 标签栏和列表共用的单选行为。公式编辑与向导拾取保留原位置以便跨表取引用。
+pub(crate) fn activate_sheet_tab(host: &mut impl StructuralOpsHost, idx: usize) -> bool {
+    let (wiz_pick_active, editing_starts_with_eq, cur_sheet_idx) = {
+        let ctx = host.ctx_mut();
+        if ctx.wb.sheets.get(idx).is_none_or(|sheet| sheet.hidden) {
+            return false;
+        }
+        (ctx.wiz_pick_active, ctx.editing_starts_with_eq, *ctx.sheet_idx)
+    };
+    if wiz_pick_active {
+        if idx != cur_sheet_idx {
+            remember_sheet_view(host);
+            load_sheet_view(host, idx);
+        }
+        return true;
+    }
+    if editing_starts_with_eq {
+        return host.switch_sheet_for_ref(idx);
+    }
+    if !host.finish_pending_edit() || !switch_sheet_view(host, idx) {
+        return false;
+    }
+    let ctx = host.ctx_mut();
+    if !ctx.selected_sheets.contains(&idx) {
+        ctx.selected_sheets.clear();
+    }
+    true
+}
+
+/// UI-16：工作表列表的搜索过滤（隐藏表不参与）。
+pub(crate) fn sheet_list_matches(wb: &Workbook, query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    wb.sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.hidden)
+        .filter(|(_, s)| q.is_empty() || s.name.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 隐藏当前工作表（至少留一张可见）
+pub(crate) fn hide_current_sheet(host: &mut impl StructuralOpsHost) {
+    if !can_change_sheets(host) {
+        return;
+    }
+    // 隐藏会切表，必须先提交正在编辑的内容；验证拒绝时保留原表、编辑文本、选区。
+    if !host.finish_pending_edit() {
+        return;
+    }
+    {
+        let ctx = host.ctx_mut();
+        let visible = ctx.wb.sheets.iter().filter(|s| !s.is_hidden()).count();
+        if visible <= 1 {
+            *ctx.status = "至少要留一张可见的工作表".into();
+            return;
+        }
+    }
+    remember_sheet_view(host);
+    let (name, next_visible) = {
+        let ctx = host.ctx_mut();
+        let i = *ctx.sheet_idx;
+        let name = ctx.wb.sheet(i).name.clone();
+        let sh = ctx.wb.sheet_mut(i);
+        sh.set_visibility(sheetcore::model::SheetVisibility::Hidden);
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        if let Some(net) = ctx.net {
+            net.broadcast_sheet_meta(
+                i,
+                SheetMetaKind::SheetTab(sheetcore::sync::SheetTabSync::Visibility {
+                    name: name.clone(),
+                    hidden: true,
+                    very_hidden: false,
+                }),
+            );
+        }
+        let next = ctx
+            .wb
+            .sheets
+            .iter()
+            .enumerate()
+            .position(|(k, s)| k != i && !s.is_hidden());
+        (name, next)
+    };
+    // 切到下一张可见表，走统一入口（提交/清格式刷/加载视图）。
+    if let Some(next) = next_visible {
+        let _ = switch_sheet_view(host, next);
+    }
+    *host.ctx_mut().status = format!("已隐藏「{name}」；视图 → 取消隐藏 可以恢复");
+}
+
+// ============================================================================
+// 9. Table Structure Commands
+// ============================================================================
+
+/// 把选区转成 Excel 表格对象（ListObject），首行当列名
+pub(crate) fn make_table(host: &mut impl StructuralOpsHost) {
+    if host.prot_denied(ProtOp::FormatCells, "创建表格")
+        || host.block_unsynced_guest_edit("创建表格")
+    {
+        return;
+    }
+    let raw = host.sel_rect();
+    let (r1, c1, r2, c2) = host
+        .clamp_rect_to_used(raw)
+        .unwrap_or((raw.0, raw.1, raw.2.min(raw.0 + 1), raw.3.min(raw.1 + 1)));
+    let (si, sel, name, before_tables, after_tables, before_filter, after_filter, before_hidden, after_hidden) = {
+        let ctx = host.ctx_mut();
+        if r2 - r1 < 1 || c2 == c1 {
+            *ctx.status = "表格至少要两行两列（首行是列名）".into();
+            return;
+        }
+        if c2 - c1 + 1 > 512 {
+            *ctx.status = "表格列数过多（最多支持 512 列），请缩小选区".into();
+            return;
+        }
+        let si = *ctx.sheet_idx;
+        let mut names: Vec<String> = Vec::new();
+        for c in c1..=c2 {
+            let v = ctx.wb.display_cell(si, r1, c);
+            names.push(if v.trim().is_empty() {
+                format!("列{}", c - c1 + 1)
+            } else {
+                v
+            });
+        }
+        // 名字不能重复，Excel 也不允许
+        let mut seen: HashSet<String> = HashSet::new();
+        for item in &mut names {
+            let orig = item.clone();
+            let mut base = orig.clone();
+            let mut k = 2;
+            while seen.contains(&base.to_lowercase()) {
+                base = format!("{orig}_{k}");
+                k += 1;
+            }
+            seen.insert(base.to_lowercase());
+            *item = base;
+        }
+        let sh = ctx.wb.sheet(si);
+        let overlaps = |(a, b, d, e)| a <= r2 && b <= c2 && d >= r1 && e >= c1;
+        if sh.tables.iter().any(|t| overlaps(t.range))
+            || sh
+                .filter
+                .as_ref()
+                .is_some_and(|f| overlaps(f.range) && f.range != (r1, c1, r2, c2))
+        {
+            *ctx.status = "新表格不能与现有表格或其他筛选区域重叠".into();
+            return;
+        }
+        let existing: HashSet<String> = ctx
+            .wb
+            .sheets
+            .iter()
+            .flat_map(|sh| sh.tables.iter())
+            .flat_map(|t| [t.name.to_lowercase(), t.display.to_lowercase()])
+            .collect();
+        let mut n = 1usize;
+        while existing.contains(&format!("table{n}")) {
+            n += 1;
+        }
+        let name = format!("Table{n}");
+        let t = Table {
+            column_ids: (1..=names.len() as u32).collect(),
+            name: name.clone(),
+            display: name.clone(),
+            range: (r1, c1, r2, c2),
+            columns: names,
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            totals_fns: Vec::new(),
+            calculated_columns: Default::default(),
+            filter: None,
+        };
+        let before_tables = ctx.wb.sheet(si).tables.clone();
+        let before_filter = ctx.wb.sheet(si).filter.clone();
+        let before_hidden = ctx.wb.sheet(si).hidden_rows.clone();
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            sh.separate_table_filter();
+            sh.tables.push(t);
+            sh.tables_dirty = true;
+            let range = (r1, c1, r2, c2);
+            if sh.filter_for_range(range).is_none() {
+                sh.set_table_filter(&name, range, Some(Filter::new(r1, c1, r2, c2)));
+            }
+            sh.filter_dirty = true;
+            sh.bump_display_style_revision();
+        }
+        let after_tables = ctx.wb.sheet(si).tables.clone();
+        let after_filter = ctx.wb.sheet(si).filter.clone();
+        let after_hidden = ctx.wb.sheet(si).hidden_rows.clone();
+        (
+            si,
+            *ctx.sel,
+            name,
+            before_tables,
+            after_tables,
+            before_filter,
+            after_filter,
+            before_hidden,
+            after_hidden,
+        )
+    };
+    host.commit_meta_tx(
+        "创建表格",
+        (si, sel.0, sel.1),
+        MetaEdit {
+            sheet: si,
+            tables: Some((before_tables, after_tables)),
+            filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
+            ..Default::default()
+        },
+        RecalcScope::None,
+        false,
+        Vec::new(),
+    );
+    *host.ctx_mut().status = format!("已创建表格 {}（{}）", name, sheetcore::table::a1((r1, c1, r2, c2)));
+}
+
+/// 当前选区所在的表格（用于上下文“表设计”页签）
+pub(crate) fn table_at_sel(wb: &Workbook, sheet_idx: usize, sel: (u32, u32)) -> Option<Table> {
+    let (r, c) = sel;
+    wb.sheet(sheet_idx)
+        .tables
+        .iter()
+        .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
+        .cloned()
+}
+
+/// 表格汇总行：加一行 SUBTOTAL(109,…)，再点一次去掉
+pub(crate) fn toggle_totals_row(host: &mut impl StructuralOpsHost, table_name: &str) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (si, t) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let Some(t) = ctx
+            .wb
+            .sheet(si)
+            .tables
+            .iter()
+            .find(|t| t.name == table_name)
+            .cloned()
+        else {
+            return;
+        };
+        (si, t)
+    };
+    let (r1, c1, r2, c2) = t.range;
+    if !t.totals_row && r2 >= 1_048_575 {
+        *host.ctx_mut().status = "表格已触及工作表最后一行，无法追加汇总行".into();
+        return;
+    }
+    let target_row = if t.totals_row { r2 } else { r2 + 1 };
+    let keys = sheetcore::undo::rect_keys(target_row, c1, target_row, c2);
+    if !host.write_preflight_on(si, &keys, "表格汇总行") {
+        return;
+    }
+    let txn = host.txn_begin(&keys);
+    let before = t.clone();
+    {
+        let ctx = host.ctx_mut();
+        if t.totals_row {
+            // 去掉：清掉汇总行，范围收回
+            {
+                let sh = ctx.wb.sheet_mut(si);
+                for c in c1..=c2 {
+                    sh.remove(r2, c);
+                }
+                if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == table_name) {
+                    tb.totals_row = false;
+                    tb.range.2 = r2.saturating_sub(1);
+                }
+                sh.tables_dirty = true;
+                sh.bump_display_style_revision();
+                if let Some(f) = sh.filter.as_mut() {
+                    if f.range.0 == r1 && f.range.1 == c1 {
+                        f.range.2 = r2.saturating_sub(1);
+                    }
+                }
+            }
+            *ctx.status = "已去掉汇总行".into();
+        } else {
+            let row = r2 + 1;
+            let data_r1 = if t.header_row { r1 + 1 } else { r1 };
+            {
+                let sh = ctx.wb.sheet_mut(si);
+                sh.set(
+                    row,
+                    c1,
+                    Cell {
+                        value: Value::Text("总计".into()),
+                        formula: None,
+                    },
+                );
+                let width = (c2 - c1 + 1) as usize;
+                let mut fns = vec!["none".to_string(); width];
+                for c in (c1 + 1)..=c2 {
+                    let col_i = (c - c1) as usize;
+                    let fn_name = t
+                        .totals_fns
+                        .get(col_i)
+                        .filter(|s| !s.is_empty() && s.as_str() != "none")
+                        .map(|s| s.as_str())
+                        .unwrap_or("sum");
+                    fns[col_i] = fn_name.to_string();
+                    if let Some(code) = sheetcore::table::totals_fn_code(fn_name) {
+                        let a = cell_name(data_r1, c);
+                        let b = cell_name(r2, c);
+                        sh.set(
+                            row,
+                            c,
+                            Cell {
+                                value: Value::Empty,
+                                formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
+                            },
+                        );
+                    }
+                }
+                if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == table_name) {
+                    tb.totals_row = true;
+                    tb.range.2 = row;
+                    tb.totals_fns = fns;
+                }
+                sh.tables_dirty = true;
+                sh.bump_display_style_revision();
+                if let Some(f) = sh.filter.as_mut() {
+                    if f.range.0 == r1 && f.range.1 == c1 {
+                        f.range.2 = r2;
+                    }
+                }
+            }
+            *ctx.status = "已加汇总行（SUBTOTAL 109，忽略筛选掉的行）".into();
+        }
+    }
+    host.recalc_all_and_deps_adaptive();
+    let (deltas, after) = {
+        let ctx = host.ctx_mut();
+        let deltas = sheetcore::undo::finish(txn, ctx.wb.sheet(si));
+        let after = ctx
+            .wb
+            .sheet(si)
+            .tables
+            .iter()
+            .find(|tb| tb.name == table_name)
+            .cloned();
+        (deltas, after)
+    };
+    if let Some(after) = after {
+        host.record_table_edit("表格汇总行", deltas, Vec::new(), before, after, false);
+    } else {
+        let ctx = host.ctx_mut();
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        ctx.wb.dirty = true;
+    }
+}
+
+/// 切换表格汇总行当前列的 SUBTOTAL 聚合函数（sum / average / count / countNums / max / min / stdDev / var / none）
+pub(crate) fn set_table_totals_fn(host: &mut impl StructuralOpsHost, fn_name: &str) {
+    if host.edit_blocked() {
+        return;
+    }
+    let first_table = {
+        let ctx = host.ctx_mut();
+        table_at_sel(ctx.wb, *ctx.sheet_idx, *ctx.sel)
+    };
+    let Some(t) = first_table else {
+        *host.ctx_mut().status = "请先将光标放在表格内".into();
+        return;
+    };
+    if !t.totals_row {
+        toggle_totals_row(host, &t.name);
+    }
+    let (si, sel, t) = {
+        let ctx = host.ctx_mut();
+        let Some(t) = table_at_sel(ctx.wb, *ctx.sheet_idx, *ctx.sel) else {
+            return;
+        };
+        (*ctx.sheet_idx, *ctx.sel, t)
+    };
+    let (r1, c1, r2, c2) = t.range;
+    let col = sel.1.clamp(c1, c2);
+    let col_i = (col - c1) as usize;
+    let data_r1 = if t.header_row { r1 + 1 } else { r1 };
+    let data_r2 = r2.saturating_sub(1);
+    if data_r2 < data_r1 {
+        return;
+    }
+    if !host.write_preflight_on(si, &[(r2, col)], "更改表格汇总函数") {
+        return;
+    }
+    if !sheetcore::table::TOTALS_FN_OPTIONS
+        .iter()
+        .any(|(id, _)| *id == fn_name)
+    {
+        return;
+    }
+    let before = t.clone();
+    let txn = host.txn_begin(&[(r2, col)]);
+    let (after, deltas) = {
+        let ctx = host.ctx_mut();
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            if fn_name == "none" {
+                sh.remove(r2, col);
+            } else if let Some(code) = sheetcore::table::totals_fn_code(fn_name) {
+                let a = cell_name(data_r1, col);
+                let b = cell_name(data_r2, col);
+                sh.set(
+                    r2,
+                    col,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
+                    },
+                );
+            }
+            if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == t.name) {
+                let width = (c2 - c1 + 1) as usize;
+                if tb.totals_fns.len() < width {
+                    tb.totals_fns.resize(width, "none".into());
+                }
+                tb.totals_fns[col_i] = fn_name.to_string();
+            }
+            sh.tables_dirty = true;
+        }
+        let after = ctx
+            .wb
+            .sheet(si)
+            .tables
+            .iter()
+            .find(|tb| tb.name == before.name)
+            .cloned()
+            .unwrap();
+        let deltas = sheetcore::undo::finish(txn, ctx.wb.sheet(si));
+        (after, deltas)
+    };
+    host.record_table_edit("更改表格汇总函数", deltas, Vec::new(), before, after, false);
+    host.recalc_all_and_deps_adaptive();
+    let lbl = sheetcore::table::TOTALS_FN_OPTIONS
+        .iter()
+        .find(|(k, _)| *k == fn_name)
+        .map(|(_, l)| *l)
+        .unwrap_or(fn_name);
+    *host.ctx_mut().status = format!("{} 列汇总行已切换为「{lbl}」", col_label(col));
+}
+
+/// 表设计页的“填充计算列”：把当前选区所在列已有的计算列公式
+/// 填到该表其余数据行。是明确的生产入口，不是只有测试调用。
+pub(crate) fn fill_table_calculated_column(host: &mut impl StructuralOpsHost) {
+    host.commit_edit();
+    let (si, sel, t) = {
+        let ctx = host.ctx_mut();
+        let Some(t) = table_at_sel(ctx.wb, *ctx.sheet_idx, *ctx.sel) else {
+            *ctx.status = "先把光标放在表格里".into();
+            return;
+        };
+        (*ctx.sheet_idx, *ctx.sel, t)
+    };
+    let Some(ci) = sel.1.checked_sub(t.range.1).map(|c| c as usize) else {
+        *host.ctx_mut().status = "当前列不在表格中".into();
+        return;
+    };
+    let Some(col_name) = t.columns.get(ci).cloned() else {
+        *host.ctx_mut().status = "当前列不在表格中".into();
+        return;
+    };
+    let data_start = if t.header_row { t.range.0 + 1 } else { t.range.0 };
+    let data_end = if t.totals_row {
+        t.range.2.saturating_sub(1)
+    } else {
+        t.range.2
+    };
+    if data_start > data_end {
+        *host.ctx_mut().status = "表格没有数据行".into();
+        return;
+    }
+    let keys: Vec<(u32, u32)> = (data_start..=data_end)
+        .map(|r| (r, t.range.1 + ci as u32))
+        .collect();
+    if !host.write_preflight(&keys, "填充计算列") {
+        return;
+    }
+    let txn = host.txn_begin(&keys);
+    let n = {
+        let ctx = host.ctx_mut();
+        sheetcore::table::fill_calculated_column(
+            ctx.wb.sheet_mut(*ctx.sheet_idx),
+            &t.name,
+            &col_name,
+        )
+    };
+    if n == 0 {
+        host.txn_end("填充计算列", txn);
+        *host.ctx_mut().status = format!("列 {col_name} 没有可复制的公式");
+        return;
+    }
+    host.txn_end("填充计算列", txn);
+    {
+        let ctx = host.ctx_mut();
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        *ctx.status = format!("已填充 {n} 个计算列单元格");
+    }
+    let keys: Vec<(usize, u32, u32)> = keys.into_iter().map(|(r, c)| (si, r, c)).collect();
+    host.recalc_and_broadcast(&keys);
+}
+
+// ============================================================================
+// 10. Sort & AutoFilter Structure Commands
+// ============================================================================
+
+pub(crate) fn sort_expand_candidate(
+    wb: &Workbook,
+    sheet_idx: usize,
+    current_rect: (u32, u32, u32, u32),
+    seed_cell: (u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let sheet = wb.sheet(sheet_idx);
+    let (r1, c1, r2, c2) = current_rect;
+    let is_nonempty = |rr: u32, cc: u32| {
+        sheet.get_view(rr, cc).is_some_and(|v| {
+            v.formula().is_some()
+                || match v.value().as_ref() {
+                    Value::Empty => false,
+                    Value::Text(s) => !s.trim().is_empty(),
+                    _ => true,
+                }
+        })
+    };
+    let seed = if is_nonempty(seed_cell.0, seed_cell.1) {
+        seed_cell
+    } else {
+        let seed_r =
+            sheetcore::sort_filter::first_nonempty_row_in_cols(sheet, r1, r2, c1, c2).unwrap_or(r1);
+        (seed_r, c1)
+    };
+    let reg = sheetcore::sort_filter::current_region(sheet, seed.0, seed.1);
+    let expanded = (
+        reg.0.min(r1),
+        reg.1.min(c1),
+        reg.2.max(r2),
+        reg.3.max(c2),
+    );
+    (expanded.1 < c1 || expanded.3 > c2).then_some(expanded)
+}
+
+pub(crate) fn sort_warn_candidates(
+    wb: &Workbook,
+    sheet_idx: usize,
+    sel: (u32, u32),
+    raw: (u32, u32, u32, u32),
+) -> Option<((u32, u32, u32, u32), (u32, u32, u32, u32))> {
+    let sheet = wb.sheet(sheet_idx);
+    let single_merged = sheet
+        .merges
+        .iter()
+        .any(|&(mr1, mc1, mr2, mc2)| mr1 == raw.0 && mc1 == raw.1 && mr2 == raw.2 && mc2 == raw.3);
+    if (raw.0 == raw.2 && raw.1 == raw.3) || single_merged {
+        return None;
+    }
+    let current_rect = sheetcore::data_tools::record_move_bounds(sheet, raw)?;
+    let expanded_rect = sort_expand_candidate(wb, sheet_idx, current_rect, sel)?;
+    Some((current_rect, expanded_rect))
+}
+
+pub(crate) fn apply_sort_warn(host: &mut impl StructuralOpsHost, dlg: SortWarnDlg) {
+    let target = if dlg.expand {
+        dlg.expanded_rect
+    } else {
+        dlg.current_rect
+    };
+    if dlg.expand {
+        let ctx = host.ctx_mut();
+        *ctx.sel = (target.0, target.1);
+        *ctx.sel_end = (target.2, target.3);
+    }
+    match dlg.action {
+        SortWarnAction::Quick { col, asc } => {
+            sort_region(host, target, col, asc);
+        }
+        SortWarnAction::Multi { orig_col } => {
+            host.open_data_dlg_with_col(0, Some(orig_col));
+        }
+        SortWarnAction::FilterDrop {
+            header_row,
+            col,
+            asc,
+        } => {
+            if dlg.expand {
+                let data_top = {
+                    let ctx = host.ctx_mut();
+                    let sheet = ctx.wb.sheet(*ctx.sheet_idx);
+                    let auto_top = target
+                        .0
+                        .saturating_add(sheetcore::sort_filter::sort_header_rows(sheet, target));
+                    (header_row + 1).max(auto_top)
+                };
+                sort_region_data_only(host, (data_top, target.1, target.2, target.3), col, asc);
+            } else {
+                sort_region_data_only(
+                    host,
+                    (header_row + 1, target.1, target.2, target.3),
+                    col,
+                    asc,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn check_sort_outside_pivots(
+    host: &mut impl StructuralOpsHost,
+    sheet: usize,
+    rect: (u32, u32, u32, u32),
+) -> bool {
+    if host.rect_overlaps_any_pivot(sheet, rect) {
+        *host.ctx_mut().status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
+        return false;
+    }
+    true
+}
+
+/// UI 入口（功能区/右键菜单）：局部列周围有相邻数据时按 WPS 弹出「排序提醒」，否则直接排序。
+pub(crate) fn request_sort(host: &mut impl StructuralOpsHost, col: u32, asc: bool) {
+    if host.selected_table_sort_range().is_some() {
+        do_sort(host, col, asc);
+        return;
+    }
+    let raw = host.sel_rect();
+    let cand = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        sort_warn_candidates(ctx.wb, si, *ctx.sel, raw).map(|(c, e)| (si, c, e))
+    };
+    if let Some((si, current_rect, expanded_rect)) = cand {
+        if !check_sort_outside_pivots(host, si, current_rect) {
+            return;
+        }
+        let ctx = host.ctx_mut();
+        *ctx.sort_warn_dlg = Some(SortWarnDlg {
+            owner: (ctx.doc_uid, ctx.wb.sheet(si).identity),
+            current_rect,
+            expanded_rect,
+            action: SortWarnAction::Quick { col, asc },
+            expand: true,
+        });
+        return;
+    }
+    do_sort(host, col, asc);
+}
+
+/// UI 入口（功能区/右键菜单「自定义排序…」）：局部列周围有相邻数据时先弹 WPS「排序提醒」。
+pub(crate) fn request_multi_sort(host: &mut impl StructuralOpsHost) {
+    let orig_col = host.ctx_mut().sel.1;
+    if host.selected_table_sort_range().is_some() {
+        host.open_data_dlg_with_col(0, Some(orig_col));
+        return;
+    }
+    let raw = host.sel_rect();
+    let cand = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        sort_warn_candidates(ctx.wb, si, *ctx.sel, raw).map(|(c, e)| (si, c, e))
+    };
+    if let Some((si, current_rect, expanded_rect)) = cand {
+        if !check_sort_outside_pivots(host, si, current_rect) {
+            return;
+        }
+        let ctx = host.ctx_mut();
+        *ctx.sort_warn_dlg = Some(SortWarnDlg {
+            owner: (ctx.doc_uid, ctx.wb.sheet(si).identity),
+            current_rect,
+            expanded_rect,
+            action: SortWarnAction::Multi { orig_col },
+            expand: true,
+        });
+        return;
+    }
+    host.open_data_dlg_with_col(0, Some(orig_col));
+}
+
+pub(crate) fn do_sort(host: &mut impl StructuralOpsHost, col: u32, asc: bool) {
+    if let Some((top, left, bottom, right)) = host.selected_table_sort_range() {
+        if (left..=right).contains(&col) {
+            sort_region_data_only(host, (top + 1, left, bottom, right), col, asc);
+        }
+        return;
+    }
+    let raw = host.sel_rect();
+    let region = {
+        let ctx = host.ctx_mut();
+        let (r, c) = *ctx.sel;
+        let sheet = ctx.wb.sheet(*ctx.sheet_idx);
+        let bounded = (*ctx.sel != *ctx.sel_end)
+            .then(|| sheetcore::data_tools::record_move_bounds(sheet, raw))
+            .flatten();
+        let (seed_r, seed_c) = if sheet.get_view(r, c).is_some_and(|v| {
+            v.formula().is_some()
+                || match v.value().as_ref() {
+                    Value::Empty => false,
+                    Value::Text(s) => !s.trim().is_empty(),
+                    _ => true,
+                }
+        }) {
+            (r, c)
+        } else if let Some((br1, bc1, br2, bc2)) = bounded {
+            let sr = sheetcore::sort_filter::first_nonempty_row_in_cols(sheet, br1, br2, bc1, bc2)
+                .unwrap_or(r);
+            (sr, c.clamp(bc1, bc2))
+        } else {
+            (r, c)
+        };
+        let mut region = sheetcore::sort_filter::current_region(sheet, seed_r, seed_c);
+        if let Some((r1, c1, r2, c2)) = bounded {
+            region = (
+                region.0.min(r1),
+                region.1.min(c1),
+                region.2.max(r2),
+                region.3.max(c2),
+            );
+        }
+        region
+    };
+    sort_region(host, region, col, asc);
+}
+
+pub(crate) fn sort_region(
+    host: &mut impl StructuralOpsHost,
+    region: (u32, u32, u32, u32),
+    col: u32,
+    asc: bool,
+) {
+    host.run_reorder(
+        region,
+        data_reorder::Operation::Rows {
+            col,
+            asc,
+            detect_header: true,
+        },
+    );
+}
+
+pub(crate) fn sort_region_data_only(
+    host: &mut impl StructuralOpsHost,
+    data_region: (u32, u32, u32, u32),
+    col: u32,
+    asc: bool,
+) {
+    host.run_reorder(
+        data_region,
+        data_reorder::Operation::Rows {
+            col,
+            asc,
+            detect_header: false,
+        },
+    );
+}
+
+pub(crate) fn selected_filter(wb: &Workbook, sheet_idx: usize, sel: (u32, u32)) -> Option<&Filter> {
+    let sh = wb.sheet(sheet_idx);
+    sh.filter_at(sel.0, sel.1)
+        .or_else(|| {
+            let table = sh
+                .tables
+                .iter()
+                .find(|t| grid::rect_contains_cell(t.range, sel))?;
+            sh.filter_for_range(table.filter_range()?)
+        })
+        .or_else(|| {
+            // Keep worksheet commands available outside a regular range. Never
+            // clear an unrelated ListObject just because it occupies the legacy slot.
+            sh.filter.as_ref().filter(|f| {
+                !sh.tables.iter().any(|t| {
+                    t.filter_range() == Some(f.range) || grid::rect_contains_cell(t.range, sel)
+                })
+            })
+        })
+}
+
+pub(crate) fn table_filter_sync_unavailable(host: &mut impl StructuralOpsHost) -> bool {
+    let ctx = host.ctx_mut();
+    if ctx.collab.room_lost
+        || ctx.collab.in_snapshot
+        || ctx.net.is_some_and(|n| !n.is_live())
+    {
+        *ctx.status = "请等待协作连接和快照同步完成后再修改表格筛选".into();
+        return true;
+    }
+    if ctx.net.is_some_and(|n| !n.supports_table_filters()) {
+        *ctx.status = "当前协作房间版本不支持同步表格筛选，请升级后再试".into();
+        return true;
+    }
+    false
+}
+
+pub(crate) fn block_unsynced_filter_edit(
+    host: &mut impl StructuralOpsHost,
+    range: grid::CellRect,
+    label: &str,
+) -> bool {
+    let is_table_filter = {
+        let ctx = host.ctx_mut();
+        ctx.wb
+            .sheet(*ctx.sheet_idx)
+            .tables
+            .iter()
+            .any(|t| t.filter_range() == Some(range))
+    };
+    if is_table_filter {
+        return table_filter_sync_unavailable(host);
+    }
+    host.block_unsynced_guest_edit(label)
+}
+
+pub(crate) fn clear_filter_criteria(host: &mut impl StructuralOpsHost) -> bool {
+    let (si, range) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let Some(f) = selected_filter(ctx.wb, si, *ctx.sel) else {
+            *ctx.status = "请选择需要清除筛选条件的区域".into();
+            return false;
+        };
+        if !f.has_any_active() {
+            *ctx.status = "当前没有活动的筛选条件".into();
+            return false;
+        }
+        (si, f.range)
+    };
+    if block_unsynced_filter_edit(host, range, "清除筛选条件") {
+        return false;
+    }
+    let (before_hidden, before_filter) = {
+        let ctx = host.ctx_mut();
+        let before_hidden = ctx.wb.sheet(si).hidden_rows.clone();
+        let Some(filter) = ctx.wb.sheet_mut(si).filter_for_range_mut(range) else {
+            return false;
+        };
+        let before_filter = filter.clone();
+        filter.clear_all_criteria();
+        (before_hidden, before_filter)
+    };
+    host.recalc_filter_hidden();
+    if !record_filter_undo_for_range(host, "清除筛选条件", Some(before_filter), before_hidden, range)
+    {
+        return false;
+    }
+    *host.ctx_mut().status = "已清除筛选条件（筛选箭头保留）".into();
+    true
+}
+
+pub(crate) fn record_filter_undo_for_range(
+    host: &mut impl StructuralOpsHost,
+    label: &str,
+    before: Option<Filter>,
+    before_hidden: HiddenIndices,
+    range: grid::CellRect,
+) -> bool {
+    let table_info = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let sh = ctx.wb.sheet(si);
+        sh.tables
+            .iter()
+            .find(|t| t.filter_range() == Some(range))
+            .map(|table| {
+                (
+                    si,
+                    table.name.clone(),
+                    sh.filter_for_range(range).cloned(),
+                    sh.hidden_rows.clone(),
+                )
+            })
+    };
+    let Some((si, name, after, after_hidden)) = table_info else {
+        record_filter_undo(host, label, before, before_hidden);
+        return true;
+    };
+    if before == after {
+        return true;
+    }
+    let shared = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    // Queue the operation before adding it to history. A failed queue (for
+    // example an oversized list) must not create an unsynced guest edit.
+    let broadcast_failed = {
+        let ctx = host.ctx_mut();
+        if let Some(net) = ctx.net {
+            let change = SheetMetaKind::table_filter(&name, range, before.as_ref(), after.as_ref());
+            if !net.broadcast_sheet_meta(si, change) {
+                let sh = ctx.wb.sheet_mut(si);
+                sh.set_table_filter(&name, range, before.clone());
+                sh.hidden_rows = before_hidden.clone();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if broadcast_failed {
+        host.recalc_after_filter_visibility_change(si);
+        *host.ctx_mut().status = "表格筛选未能同步，已保留原条件。请检查连接或缩小筛选列表".into();
+        return false;
+    }
+    host.commit_meta_tx(
+        label,
+        (si, range.0, range.1),
+        MetaEdit {
+            sheet: si,
+            filter_table: Some((name.clone(), range)),
+            filter: Some((before, after, before_hidden, after_hidden)),
+            ..Default::default()
+        },
+        RecalcScope::None,
+        false,
+        Vec::new(),
+    );
+    let has_net = host.ctx_mut().net.is_some();
+    if has_net {
+        host.mark_table_filter_synced(si, &name, range);
+        if shared && delegated {
+            let ctx = host.ctx_mut();
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
+    }
+    true
+}
+
+/// 统一可撤销筛选事务：记录 `MetaEdit::filter` 供 Ctrl+Z 恢复筛选条件与隐藏行。
+pub(crate) fn record_filter_undo(
+    host: &mut impl StructuralOpsHost,
+    label: &str,
+    before_filter: Option<Filter>,
+    before_hidden: HiddenIndices,
+) {
+    let (si, sel, after_filter, after_hidden) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let sh = ctx.wb.sheet(si);
+        (si, *ctx.sel, sh.filter.clone(), sh.hidden_rows.clone())
+    };
+    if before_filter != after_filter || before_hidden != after_hidden {
+        host.commit_meta_tx(
+            label,
+            (si, sel.0, sel.1),
+            MetaEdit {
+                sheet: si,
+                filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
+                ..Default::default()
+            },
+            RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+    }
+}
+
+/// 格式化当前筛选统计：「已筛选：找到 X / Y 条记录」
+pub(crate) fn filter_match_summary_for_range(
+    wb: &Workbook,
+    sheet_idx: usize,
+    range: grid::CellRect,
+) -> Option<String> {
+    let sh = wb.sheet(sheet_idx);
+    let f = sh.filter_for_range(range)?;
+    if !f.has_any_active() {
+        return None;
+    }
+    let (r1, _, r2, _) = f.range;
+    let used_r2 = sh.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(r1);
+    let eff_r2 = if r2 > used_r2.saturating_add(64) {
+        used_r2.min(r2)
+    } else {
+        r2
+    };
+    if eff_r2 <= r1 {
+        return None;
+    }
+    let total = (eff_r2 - r1) as usize;
+    let hidden = ((r1 + 1)..=eff_r2)
+        .filter(|r| sh.hidden_rows.contains(r))
+        .count();
+    let shown = total.saturating_sub(hidden);
+    Some(format!("已筛选：找到 {shown} / {total} 条记录"))
+}
+
+/// 关闭筛选：移除筛选器和箭头，只恢复筛选隐藏行，不动手动隐藏行。
+pub(crate) fn disable_filter(host: &mut impl StructuralOpsHost) -> bool {
+    let before = {
+        let ctx = host.ctx_mut();
+        match selected_filter(ctx.wb, *ctx.sheet_idx, *ctx.sel).cloned() {
+            Some(f) => f,
+            None => {
+                *ctx.status = "请选择需要关闭筛选的区域".into();
+                return false;
+            }
+        }
+    };
+    let range = before.range;
+    if block_unsynced_filter_edit(host, range, "关闭筛选") {
+        return false;
+    }
+    let before_hidden = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+        let before_hidden = sh.hidden_rows.clone();
+        if let Some(name) = sh
+            .tables
+            .iter()
+            .find(|t| t.filter_range() == Some(range))
+            .map(|t| t.name.clone())
+        {
+            sh.set_table_filter(&name, range, None);
+        } else {
+            sh.filter = None;
+            sh.filter_dirty = true;
+        }
+        before_hidden
+    };
+    host.recalc_filter_hidden();
+    if !record_filter_undo_for_range(host, "关闭筛选", Some(before), before_hidden, range) {
+        return false;
+    }
+    *host.ctx_mut().status = "已关闭筛选（箭头已移除）".into();
+    true
+}
+
+/// 按当前条件重新计算筛选隐藏行，不动手动隐藏行。
+pub(crate) fn reapply_filter(host: &mut impl StructuralOpsHost) -> bool {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.wb.sheet(*ctx.sheet_idx).filters().next().is_none() {
+            *ctx.status = "当前工作表没有筛选".into();
+            return false;
+        }
+    }
+    host.recalc_filter_hidden();
+    let ctx = host.ctx_mut();
+    let n = ctx.wb.sheet(*ctx.sheet_idx).hidden_rows.len();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    *ctx.status = format!("已重新应用筛选：隐藏 {n} 行");
+    true
+}
+
+pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
+    if host.prot_denied(ProtOp::AutoFilter, "使用自动筛选") {
+        return;
+    }
+    let (sr1, sc1, sr2, sc2) = host.sel_rect();
+    enum StartKind {
+        Disable,
+        EnableTable(String, grid::CellRect),
+        EnableSheet(usize, (u32, u32), (u32, u32)),
+    }
+    let kind = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let (r, c) = *ctx.sel;
+        let sh = ctx.wb.sheet(si);
+        if sh.filter_at(r, c).is_some()
+            || sh.tables.iter().any(|t| {
+                grid::rect_contains_cell(t.range, (r, c))
+                    && t.filter_range()
+                        .is_some_and(|range| sh.filter_for_range(range).is_some())
+            })
+        {
+            StartKind::Disable
+        } else if let Some((name, range)) = sh
+            .tables
+            .iter()
+            .find(|t| grid::rect_contains_cell(t.range, (r, c)))
+            .and_then(|t| Some((t.name.clone(), t.filter_range()?)))
+        {
+            StartKind::EnableTable(name, range)
+        } else if selected_filter(ctx.wb, si, (r, c)).is_some_and(|f| {
+            let (fr1, fc1, fr2, fc2) = f.range;
+            sr2 >= fr1 && sr1 <= fr2 && sc2 >= fc1 && sc1 <= fc2
+        }) {
+            StartKind::Disable
+        } else {
+            StartKind::EnableSheet(si, *ctx.sel, *ctx.sel_end)
+        }
+    };
+
+    match kind {
+        StartKind::Disable => {
+            disable_filter(host);
+        }
+        StartKind::EnableTable(name, range) => {
+            if block_unsynced_filter_edit(host, range, "启用表格筛选") {
+                return;
+            }
+            let before_hidden = {
+                let ctx = host.ctx_mut();
+                let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+                let before_hidden = sh.hidden_rows.clone();
+                let f = Filter::new(range.0, range.1, range.2, range.3);
+                sh.set_table_filter(&name, range, Some(f));
+                before_hidden
+            };
+            if !record_filter_undo_for_range(host, "启用表格筛选", None, before_hidden, range) {
+                return;
+            }
+            *host.ctx_mut().status = format!("已启用表格 {name} 的筛选");
+        }
+        StartKind::EnableSheet(si, sel, sel_end) => {
+            if host.block_unsynced_guest_edit("自动筛选") {
+                return;
+            }
+            if host.cell_in_any_pivot(si, sel.0, sel.1) {
+                *host.ctx_mut().status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
+                return;
+            }
+            let inferred = {
+                let ctx = host.ctx_mut();
+                sheetcore::sort_filter::infer_autofilter_range(ctx.wb.sheet(si), sel, sel_end)
+            };
+            let Some((r1, c1, r2, c2)) = inferred else {
+                *host.ctx_mut().status = "区域太小，无法筛选".into();
+                return;
+            };
+            if host.rect_overlaps_any_pivot(si, (r1, c1, r2, c2)) {
+                *host.ctx_mut().status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
+                return;
+            }
+            if r2 <= r1 {
+                *host.ctx_mut().status = "区域太小，无法筛选".into();
+                return;
+            }
+            let (before_filter, before_hidden) = {
+                let ctx = host.ctx_mut();
+                let sheet = ctx.wb.sheet_mut(*ctx.sheet_idx);
+                if sheet.tables.iter().any(|t| {
+                    let (a, b, d, e) = t.range;
+                    a <= r2 && b <= c2 && d >= r1 && e >= c1
+                }) {
+                    *ctx.status = "普通筛选区域不能与已有表格重叠".into();
+                    return;
+                }
+                sheet.separate_table_filter();
+                let before_filter = sheet.filter.clone();
+                let before_hidden = sheet.hidden_rows.clone();
+                sheet.filter = Some(Filter::new(r1, c1, r2, c2));
+                sheet.filter_dirty = true;
+                (before_filter, before_hidden)
+            };
+            host.recalc_filter_hidden();
+            record_filter_undo(host, "启用自动筛选", before_filter, before_hidden);
+            host.clear_notice_tag("filter_err");
+            let ctx = host.ctx_mut();
+            ctx.wb.dirty = true;
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            *ctx.status = "已启用筛选：点表头的箭头选择要显示的值".into();
+        }
+    }
+}
+
+// ============================================================================
+// 11. Undo / Redo Transaction Replay
+// ============================================================================
+
+pub(crate) fn do_undo(host: &mut impl StructuralOpsHost, redo: bool) {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.tasks.open_rx.is_some() {
+            ctx.calc.open_edited_keys_overflow = true;
+        }
+    }
+    apply_undo(host, redo);
+}
+
+/// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
+pub(crate) fn apply_undo_steps(
+    host: &mut impl StructuralOpsHost,
+    redo: bool,
+    count: usize,
+) -> usize {
+    let mut done = 0usize;
+    for _ in 0..count {
+        if !apply_undo(host, redo) {
+            break;
+        }
+        done += 1;
+    }
+    if done > 1 {
+        *host.ctx_mut().status = if redo {
+            format!("已重做 {done} 步操作")
+        } else {
+            format!("已撤销 {done} 步操作")
+        };
+    }
+    done
+}
+
+/// True when the complete entry was applied without a conflict.
+pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool {
+    if host.ctx_mut().is_editing || host.waiting_for_shared_snapshot() {
+        return false;
+    }
+    let next_changes_table_filter = host.ctx_mut().undo.next_changes_table_filter(redo);
+    if next_changes_table_filter && table_filter_sync_unavailable(host) {
+        return false;
+    }
+    if redo {
+        let in_collab_or_lost = {
+            let ctx = host.ctx_mut();
+            ctx.net.is_some() || ctx.collab.room_lost
+        };
+        if in_collab_or_lost {
+            if let Some(submitted) = host.replay_local_image_in_room() {
+                return submitted;
+            }
+        }
+    }
+    let room_patch = {
+        let ctx = host.ctx_mut();
+        let next_label = if redo {
+            ctx.undo.redo_label()
+        } else {
+            ctx.undo.undo_label()
+        };
+        if (ctx.net.is_some() || ctx.collab.room_lost)
+            && next_label == Some(protected_axis::UNDO_LABEL)
+        {
+            *ctx.status = "协作期间无法同步撤销或重做受保护行生成的交点格式，请先退出共享".into();
+            return false;
+        }
+        if let Some(net) = ctx.net
+            && let Some(reason) = ctx
+                .undo
+                .next_thread_sync_error(redo, net.supports_thread_changes())
+        {
+            *ctx.status = reason.into();
+            return false;
+        }
+        if ctx.net.is_some_and(net::Net::pending_structure) {
+            *ctx.status = "正在等待宿主确认上一项插删操作".into();
+            return false;
+        }
+        ctx.undo.next_room_tx_patch(redo)
+    };
+    if let Some((id, patch)) = room_patch {
+        return match patch.as_ref() {
+            sheetcore::tx::TxPatch::CellShift(cs) => {
+                host.request_room_shift_replay(id, Arc::new(cs.clone()), redo)
+            }
+            other => host.request_room_tx_replay(
+                id,
+                Arc::new(sheetcore::tx::RoomTxPatch::from(other.clone())),
+                redo,
+            ),
+        };
+    }
+
+    let was_shared_only = host.only_shared_or_pending_pivot_edits();
+    let delegated = host.is_delegated_collab_client();
+
+    let (
+        applied,
+        undo_entry_id,
+        prev_sheet_id,
+        meta_sync,
+        meta_recalc,
+        permutation,
+        pivot_undo_snapshot,
+    ) = {
+        let ctx = host.ctx_mut();
+        let changes_dv = ctx.undo.next_changes_pasted_validation(redo);
+        if changes_dv && (ctx.net.is_some() || ctx.collab.room_lost) {
+            *ctx.status = "协作房间暂不支持同步数据验证，请在本地副本中撤销或重做".into();
+            return false;
+        }
+        let changes_cf = ctx.undo.next_changes_conditional_formats(redo);
+        if changes_cf && (ctx.net.is_some() || ctx.collab.room_lost) {
+            *ctx.status =
+                "此条条件格式历史来自本地编辑，尚无宿主事务记录，请在本地副本中撤销或重做".into();
+            return false;
+        }
+        let moves_references = ctx.undo.next_moves_references(redo);
+        if moves_references && ctx.net.is_some() {
+            *ctx.status =
+                "此条名称或图表引用历史来自本地剪切，尚无宿主事务记录，请在本地副本中撤销或重做"
+                    .into();
+            return false;
+        }
+        let structural_flag = if redo {
+            ctx.undo.redo_is_structure()
+        } else {
+            ctx.undo.undo_is_structure()
+        };
+        let cell_shift = ctx.undo.next_is_cell_shift(redo);
+        let is_pivot = ctx.undo.next_is_pivot(redo);
+        if ctx.net.is_some() && structural_flag && !is_pivot {
+            *ctx.status = "协作期间不能撤销或重做整表结构，请先断开协作".into();
+            return false;
+        }
+        let pivot_undo_snapshot = (is_pivot && (ctx.net.is_some() || ctx.collab.room_lost))
+            .then(|| {
+                let (lbl, edit) = ctx.undo.peek_pivot_undo(redo)?;
+                let base_sheets: Vec<String> =
+                    ctx.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                Some((lbl.to_string(), edit.clone(), base_sheets))
+            })
+            .flatten();
+        // Multi-peer / offline safety: `PivotUndoEdit::apply` replaces whole `wb.pivots`
+        // and `wb.pivots_removed_parts` lists and removes/inserts sheets by index.
+        // Pre-validate that current workbook pivot state & sheet layout still match the
+        // undo/redo precondition before mutating `wb` or popping undo history.
+        if let Some((_, ref edit, _)) = pivot_undo_snapshot {
+            let expected_models = if redo {
+                &edit.pivots_before
+            } else {
+                &edit.pivots_after
+            };
+            let expected_removed = if redo {
+                &edit.removed_before
+            } else {
+                &edit.removed_after
+            };
+            let expected_digest = sheetcore::pivot_sync::pivots_digest_parts(
+                expected_models,
+                expected_removed,
+                &ctx.wb.pivot_calc_fields,
+                &ctx.wb.pivot_shifts,
+                ctx.wb,
+                &edit.inserted_sheets,
+            );
+            let digest_ok = expected_digest == sheetcore::pivot_sync::pivots_digest(ctx.wb);
+            let sheets_ok = if !edit.inserted_sheets.is_empty() {
+                let structure_locked = ctx
+                    .wb
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.lock_structure);
+                if structure_locked {
+                    false
+                } else if !redo {
+                    edit.inserted_sheets.len() < ctx.wb.sheets.len()
+                        && edit.inserted_sheets.iter().all(|(idx, sh)| {
+                            ctx.wb.sheets.get(*idx).is_some_and(|cur| {
+                                use sheetcore::pivot_sync::pivot_sheet_removal_digest;
+                                cur.identity == sh.identity
+                                    && pivot_sheet_removal_digest(ctx.wb, *idx, sh).is_some_and(
+                                        |expected| {
+                                            pivot_sheet_removal_digest(ctx.wb, *idx, cur)
+                                                == Some(expected)
+                                        },
+                                    )
+                            })
+                        })
+                } else {
+                    let mut sim: Vec<String> = ctx
+                        .wb
+                        .sheets
+                        .iter()
+                        .map(|s| s.name.to_ascii_lowercase())
+                        .collect();
+                    let mut ok = true;
+                    for (idx, sh) in &edit.inserted_sheets {
+                        let lower = sh.name.to_ascii_lowercase();
+                        if *idx > sim.len() || sim.contains(&lower) {
+                            ok = false;
+                            break;
+                        }
+                        sim.insert(*idx, lower);
+                    }
+                    ok
+                }
+            } else {
+                edit.target_sheet < ctx.wb.sheets.len()
+                    && edit.deltas.iter().all(|d| d.sheet < ctx.wb.sheets.len())
+            };
+            let prot_ok = if edit.inserted_sheets.is_empty() {
+                let mut touched_sheets = BTreeSet::new();
+                touched_sheets.insert(edit.target_sheet);
+                for d in &edit.deltas {
+                    touched_sheets.insert(d.sheet);
+                }
+                touched_sheets.into_iter().all(|si| {
+                    ctx.wb.sheets.get(si).is_none_or(|sh| {
+                        sh.protection
+                            .as_ref()
+                            .is_none_or(|p| p.can(ProtOp::PivotTables))
+                    })
+                })
+            } else {
+                true
+            };
+            if !digest_ok || !sheets_ok || !prot_ok {
+                *ctx.status = format!(
+                    "无法{}透视表操作：工作表或透视表已由其他成员更新，已保留当前内容和历史记录",
+                    if redo { "重做" } else { "撤销" }
+                );
+                return false;
+            }
+        }
+        // 协作时：只回退仍然是我改成的样子的格子
+        let site = ctx.net.map(|n| n.site);
+        let owner = ctx.collab.peer.as_ref();
+        let permutation = site.and_then(|_| ctx.undo.next_sort_permutation(redo));
+        let my_site = site.unwrap_or(0);
+        let locks = &ctx.collab.locks;
+        let net_ref = ctx.net;
+        let guard = |sheet: usize, row: u32, col: u32, _cur: &Cell| {
+            if locks.is_locked_by_other(sheet, row, col, my_site) {
+                return false;
+            }
+            if let Some(n) = net_ref {
+                if n.host_lock_conflict_cells(sheet, &[(row, col)]).is_some() {
+                    return false;
+                }
+            }
+            site.is_none()
+                || owner
+                    .and_then(|p| p.cells.get(&(sheet, row, col)))
+                    .is_some_and(|op| op.site == my_site)
+        };
+        let undo_entry_id = if redo {
+            ctx.undo.top_redo_id()
+        } else {
+            ctx.undo.top_undo_id()
+        };
+        let prev_sheet_id = ctx.wb.sheets.get(*ctx.sheet_idx).map(|s| s.identity);
+        let applied = if redo {
+            ctx.undo.redo_workbook(ctx.wb, guard)
+        } else {
+            ctx.undo.undo_workbook(ctx.wb, guard)
+        };
+        let Some(applied) = applied else {
+            *ctx.status = if changes_dv {
+                "粘贴涉及的单元格或数据验证已变更，已保留历史记录".into()
+            } else if changes_cf {
+                "粘贴涉及的单元格或条件格式已变更，已保留历史记录".into()
+            } else if moves_references {
+                "剪切涉及的单元格、名称或图表引用已变更，已保留历史记录".into()
+            } else if structural_flag {
+                format!(
+                    "无法{}结构操作：工作表或相关引用已变更，已保留当前内容和历史记录",
+                    if redo { "重做" } else { "撤销" }
+                )
+            } else if redo {
+                "没有可重做的操作".into()
+            } else {
+                "没有可撤销的操作".into()
+            };
+            return false;
+        };
+        if applied.merge_conflict {
+            *ctx.status = format!(
+                "{}：合并结构与当前表冲突或区域内有他人改动，已整体放弃（结构、内容和广播均未改动）",
+                if redo { "重做" } else { "撤销" }
+            );
+            return false;
+        }
+        if applied.skipped > 0 && applied.touched_count() == 0 && applied.refresh_sizes.is_none() {
+            *ctx.status = if cell_shift {
+                format!(
+                    "关联单元格已更改或被锁定，无法整体{}，已保留历史记录",
+                    if redo { "重做" } else { "撤销" }
+                )
+            } else {
+                format!("{}：{} 格已被其他用户修改，已跳过", applied.label, applied.skipped)
+            };
+            return false;
+        }
+        // 刷新类动作撤销/重做时把外源源尺寸一起还原
+        if let Some(sizes) = &applied.refresh_sizes {
+            for (name, rows, cols) in sizes {
+                if let Some(src) = ctx.wb.sources.iter_mut().find(|s| &s.name == name) {
+                    src.rows = *rows;
+                    src.cols = *cols;
+                }
+            }
+        }
+        let meta_sync = ctx.undo.take_meta_sync();
+        let meta_recalc = ctx.undo.take_needs_recalc();
+        (
+            applied,
+            undo_entry_id,
+            prev_sheet_id,
+            meta_sync,
+            meta_recalc,
+            permutation,
+            pivot_undo_snapshot,
+        )
+    };
+
+    if let Some(eid) = undo_entry_id {
+        if redo {
+            host.audit_on_redo(eid);
+        } else {
+            host.audit_on_undo(eid);
+        }
+    }
+
+    // 回到出事的格（先恢复工作表索引与选区，再由共享后处理统一刷新透视侧栏与缓存）
+    let (sheet, row, col) = applied.focus;
+    enum FocusSwitch {
+        Switch(usize),
+        SameIdentity(usize),
+        Reload {
+            target: usize,
+            save_prev_id: Option<u64>,
+        },
+        None,
+    }
+    let switch = {
+        let ctx = host.ctx_mut();
+        let target = sheet.min(ctx.wb.sheets.len().saturating_sub(1));
+        let cur_sheet_id = ctx.wb.sheets.get(target).map(|s| s.identity);
+        let idx_still_prev = prev_sheet_id.is_some()
+            && ctx.wb.sheets.get(*ctx.sheet_idx).map(|s| s.identity) == prev_sheet_id;
+        if idx_still_prev {
+            if target != *ctx.sheet_idx {
+                FocusSwitch::Switch(target)
+            } else {
+                FocusSwitch::None
+            }
+        } else if prev_sheet_id.is_some() && cur_sheet_id == prev_sheet_id {
+            FocusSwitch::SameIdentity(target)
+        } else {
+            let save_prev_id = prev_sheet_id
+                .filter(|&prev_id| ctx.wb.sheets.iter().any(|s| s.identity == prev_id));
+            FocusSwitch::Reload {
+                target,
+                save_prev_id,
+            }
+        }
+    };
+    match switch {
+        FocusSwitch::Switch(target) => {
+            switch_sheet_view(host, target);
+        }
+        FocusSwitch::SameIdentity(target) => {
+            *host.ctx_mut().sheet_idx = target;
+        }
+        FocusSwitch::Reload {
+            target,
+            save_prev_id,
+        } => {
+            if let Some(prev_id) = save_prev_id {
+                remember_sheet_view_for(host, prev_id);
+            }
+            host.drop_merge_confirmation();
+            load_sheet_view(host, target);
+        }
+        FocusSwitch::None => {}
+    }
+
+    let need_filter_recalc = {
+        let ctx = host.ctx_mut();
+        // 目标表自己的多选区不能带进这次撤销的落点；否则后续清除/格式会误伤远端区域。
+        ctx.view.extra_sel.clear();
+        *ctx.sel = (row, col);
+        *ctx.sel_end = (row, col);
+        *ctx.nav_rect = None;
+        applied.touched_count() > 0
+            && ctx.wb.sheets.get(sheet).is_some_and(|sh| {
+                !sh.tables.is_empty() && sh.filters().any(|f| f.has_any_active())
+            })
+    };
+    if need_filter_recalc {
+        host.recalc_filter_hidden_on(sheet);
+    }
+
+    // 重算受影响格子（纯行高/列宽调整无公式与数值变化，无需重算整簿）并走统一后处理
+    let pure_size_undo = applied.structural
+        && applied.touched_count() == 0
+        && !meta_recalc
+        && (applied.label == "自动调整列宽" || applied.label == "自动调整行高");
+    let (recalc_scope, invalidate_deps) = if pure_size_undo {
+        (RecalcScope::None, false)
+    } else if applied.structural || meta_recalc || applied.touched_count() > 2_000 {
+        (RecalcScope::Full, true)
+    } else {
+        let mut keys = applied.touched.clone();
+        keys.sort_unstable();
+        keys.dedup();
+        (RecalcScope::Cells(keys), false)
+    };
+    host.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
+
+    // 协作广播
+    if let Some((pivot_label, pivot_edit, base_sheets)) = pivot_undo_snapshot {
+        let patch = {
+            let ctx = host.ctx_mut();
+            sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+                &pivot_label,
+                &pivot_edit,
+                ctx.wb,
+                redo,
+            )
+        };
+        host.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+    } else {
+        if applied.skipped == 0
+            && let Some(order) = permutation
+        {
+            let sheet = applied.focus.0;
+            let styles: HashSet<_> = applied.style_changes.iter().copied().collect();
+            let mut keys = applied.touched.clone();
+            if order.1 {
+                keys.sort_unstable_by_key(|&(_, r, c)| (c, r));
+            } else {
+                keys.sort_unstable();
+            }
+            let cells: Vec<(u32, u32, bool)> = keys
+                .iter()
+                .map(|k| (k.1, k.2, styles.contains(k)))
+                .collect();
+            if let Some(ts) = host.broadcast_line_permutation(sheet, order, cells) {
+                host.ctx_mut().undo.track_sort(ts, Some(redo));
+            }
+        } else {
+            host.broadcast_cells(&applied.touched);
+            let changed_styles = if applied.structural {
+                &applied.touched
+            } else {
+                &applied.style_changes
+            };
+            host.broadcast_cell_styles(changed_styles);
+        }
+        {
+            let ctx = host.ctx_mut();
+            if let Some(net) = ctx.net {
+                // 合并结构与工作表元数据撤销也要同步；避免对端留下旧轮廓或旧列宽/批注/筛选。
+                for (sheet, rect, on) in applied.merge_changes.iter() {
+                    net.broadcast_merge(*sheet, *rect, *on);
+                }
+            }
+        }
+        for (sheet, kind) in meta_sync {
+            let table = match &kind {
+                SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
+                _ => None,
+            };
+            let sent = host
+                .ctx_mut()
+                .net
+                .is_some_and(|n| n.broadcast_sheet_meta(sheet, kind));
+            if sent && let Some((name, range)) = table {
+                host.mark_table_filter_synced(sheet, &name, range);
+                if was_shared_only && delegated {
+                    let ctx = host.ctx_mut();
+                    ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+                }
+            }
+        }
+    }
+    ensure_visible(host);
+    let ctx = host.ctx_mut();
+    *ctx.status = if redo {
+        format!("重做：{}", applied.label)
+    } else {
+        format!("撤销：{}", applied.label)
+    };
+    if applied.skipped > 0 {
+        ctx.status.push_str(&format!(
+            "（{} 格已被其他用户修改，已跳过）",
+            applied.skipped
+        ));
+    }
+    applied.skipped == 0
+}
+
+// ============================================================================
+// 12. Sheet View Switching, Axis/Header Selection & Grid Navigation
+// ============================================================================
+
+/// 已用区域的右下角
+pub(crate) fn used_end(wb: &Workbook, sheet_idx: usize) -> (u32, u32) {
+    wb.sheet(sheet_idx)
+        .used_bounds()
+        .map_or((0, 0), |(_, _, last_row, last_col)| (last_row, last_col))
+}
+
+/// 从任意起点 `(r, c)` 执行 Ctrl+方向跳边（支持 Ctrl+Shift+方向从 `sel_end` 扩选）。
+pub(crate) fn jump_edge_from(
+    wb: &Workbook,
+    sheet_idx: usize,
+    cols: &Axis,
+    rows: &Axis,
+    from: (u32, u32),
+    dr: i64,
+    dc: i64,
+) -> (u32, u32) {
+    let sheet = wb.sheet(sheet_idx);
+    let (mut r, mut c) = from;
+    let occupied =
+        |rr: u32, cc: u32| -> bool { sheet.get(rr, cc).is_some_and(|x| !x.is_blank()) };
+
+    if dr != 0 {
+        let down = dr > 0;
+        let next1 = if down {
+            (r < 1_048_575)
+                .then(|| rows.next_visible(r + 1).filter(|&i| i <= 1_048_575))
+                .flatten()
+        } else {
+            axis_prev_visible(rows, r)
+        };
+        if let Some(n1) = next1 {
+            if occupied(r, c) && occupied(n1, c) {
+                if down {
+                    let mut cells = sheet
+                        .iter_rect((n1, c, 1_048_575, c))
+                        .filter(|(_, cell)| !cell.is_blank())
+                        .peekable();
+                    let mut last = n1;
+                    for vr in rows.visible_indices(n1..1_048_576) {
+                        while cells.peek().is_some_and(|(k, _)| k.row < vr) {
+                            cells.next();
+                        }
+                        if cells.peek().is_some_and(|(k, _)| k.row == vr) {
+                            last = vr;
+                            cells.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    r = last;
+                } else {
+                    let mut cur = n1;
+                    while let Some(prev) = axis_prev_visible(rows, cur) {
+                        if occupied(prev, c) {
+                            cur = prev;
+                        } else {
+                            break;
+                        }
+                    }
+                    r = cur;
+                }
+            } else if down {
+                r = sheet
+                    .iter_rect((n1, c, 1_048_575, c))
+                    .find(|(k, cell)| !cell.is_blank() && rows.size(k.row) > 0.0)
+                    .map(|(k, _)| k.row)
+                    .unwrap_or_else(|| axis_prev_visible(rows, 1_048_576).unwrap_or(r));
+            } else {
+                let mut found = None;
+                let mut hi = n1;
+                let mut span = 256u32;
+                loop {
+                    let lo = hi.saturating_sub(span - 1);
+                    for (k, cell) in sheet.iter_rect((lo, c, hi, c)) {
+                        if !cell.is_blank() && rows.size(k.row) > 0.0 {
+                            found = Some(k.row);
+                        }
+                    }
+                    if found.is_some() || lo == 0 {
+                        break;
+                    }
+                    hi = lo - 1;
+                    span = span.saturating_mul(8);
+                }
+                r = found.unwrap_or_else(|| {
+                    rows.next_visible(0)
+                        .filter(|&i| i <= 1_048_575)
+                        .unwrap_or(r)
+                });
+            }
+        } else {
+            r = axis_step_visible(rows, r, 1_048_575, down);
+        }
+    }
+
+    if dc != 0 {
+        let right = dc > 0;
+        let next1 = if right {
+            (c < 16_383)
+                .then(|| cols.next_visible(c + 1).filter(|&i| i <= 16_383))
+                .flatten()
+        } else {
+            axis_prev_visible(cols, c)
+        };
+        if let Some(n1) = next1 {
+            if occupied(r, c) && occupied(r, n1) {
+                if right {
+                    let mut cells = sheet
+                        .iter_rect((r, n1, r, 16_383))
+                        .filter(|(_, cell)| !cell.is_blank())
+                        .peekable();
+                    let mut last = n1;
+                    for vc in cols.visible_indices(n1..16_384) {
+                        while cells.peek().is_some_and(|(k, _)| k.col < vc) {
+                            cells.next();
+                        }
+                        if cells.peek().is_some_and(|(k, _)| k.col == vc) {
+                            last = vc;
+                            cells.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    c = last;
+                } else {
+                    let mut cur = n1;
+                    while let Some(prev) = axis_prev_visible(cols, cur) {
+                        if occupied(r, prev) {
+                            cur = prev;
+                        } else {
+                            break;
+                        }
+                    }
+                    c = cur;
+                }
+            } else if right {
+                c = sheet
+                    .iter_rect((r, n1, r, 16_383))
+                    .find(|(k, cell)| !cell.is_blank() && cols.size(k.col) > 0.0)
+                    .map(|(k, _)| k.col)
+                    .unwrap_or_else(|| axis_prev_visible(cols, 16_384).unwrap_or(c));
+            } else {
+                let mut found = None;
+                for (k, cell) in sheet.iter_rect((r, 0, r, n1)) {
+                    if !cell.is_blank() && cols.size(k.col) > 0.0 {
+                        found = Some(k.col);
+                    }
+                }
+                c = found.unwrap_or_else(|| {
+                    cols.next_visible(0)
+                        .filter(|&i| i <= 16_383)
+                        .unwrap_or(c)
+                });
+            }
+        } else {
+            c = axis_step_visible(cols, c, 16_383, right);
+        }
+    }
+
+    (r, c)
+}
+
+/// O(log spans) 查找 `< from` 的最近可见行/列（直接调用区间段表 `Axis::prev_visible`）。
+#[inline]
+pub(crate) fn axis_prev_visible(axis: &Axis, from: u32) -> Option<u32> {
+    if from == 0 {
+        None
+    } else {
+        axis.prev_visible(from - 1)
+    }
+}
+
+#[inline]
+pub(crate) fn axis_step_visible(axis: &Axis, from: u32, max_idx: u32, forward: bool) -> u32 {
+    let clamped = from.min(max_idx);
+    if forward {
+        if clamped < max_idx {
+            if let Some(n) = axis.next_visible(clamped + 1).filter(|&i| i <= max_idx) {
+                return n;
+            }
+        }
+        if axis.size(clamped) > 0.0 {
+            return clamped;
+        }
+        if let Some(p) = axis_prev_visible(axis, clamped) {
+            return p;
+        }
+    } else {
+        if let Some(p) = axis_prev_visible(axis, clamped) {
+            return p;
+        }
+        if axis.size(clamped) > 0.0 {
+            return clamped;
+        }
+        if clamped < max_idx {
+            if let Some(n) = axis.next_visible(clamped + 1).filter(|&i| i <= max_idx) {
+                return n;
+            }
+        }
+    }
+    from
+}
+
+/// 让活动格留在可视范围内（列宽行高不统一，只能按实际位置算）
+pub(crate) fn ensure_visible(host: &mut impl StructuralOpsHost) {
+    let (r, c) = *host.ctx_mut().sel;
+    ensure_cell_visible(host, r, c);
+}
+
+/// 让指定单元格 `(r, c)` 留在可视范围内（Shift+方向扩选时追踪 `sel_end`）。
+pub(crate) fn ensure_cell_visible(host: &mut impl StructuralOpsHost, r: u32, c: u32) {
+    ensure_row_visible(host, r);
+    ensure_col_visible(host, c);
+}
+
+/// 仅在纵向滚动使第 `r` 行留在可视范围内（整行 Shift 扩选时不碰水平滚动，防止跳到 XFD 列）。
+pub(crate) fn ensure_row_visible(host: &mut impl StructuralOpsHost, r: u32) {
+    let (_, rows) = host.view_axes();
+    let ctx = host.ctx_mut();
+    *ctx.scroll_target = None;
+    let view_h = (ctx.last_view.y - HEAD_H).max(44.0);
+    let top = rows.pos(r);
+    let bot = top + rows.size(r);
+    if top < ctx.view.scroll.y {
+        ctx.view.scroll.y = top;
+    } else if bot > ctx.view.scroll.y + view_h {
+        ctx.view.scroll.y = bot - view_h;
+    }
+}
+
+/// 仅在横向滚动使第 `c` 列留在可视范围内（整列 Shift 扩选时不碰纵向滚动，防止跳到 1048576 行）。
+pub(crate) fn ensure_col_visible(host: &mut impl StructuralOpsHost, c: u32) {
+    let (cols, _) = host.view_axes();
+    let ctx = host.ctx_mut();
+    *ctx.scroll_target = None;
+    let view_w = (ctx.last_view.x - HEAD_W).max(64.0);
+    let left = cols.pos(c);
+    let right = left + cols.size(c);
+    if left < ctx.view.scroll.x {
+        ctx.view.scroll.x = left;
+    } else if right > ctx.view.scroll.x + view_w {
+        ctx.view.scroll.x = right - view_w;
+    }
+}
+
+/// 当前视口实际可见的数据行数（跳过隐藏行；含底部部分可见行）。
+pub(crate) fn visible_page_rows(rows: &Axis, last_view_y: f32, scroll_y: f32) -> u32 {
+    let view_h = (last_view_y - HEAD_H).max(44.0);
+    let start = rows.index_at(scroll_y);
+    let n = rows
+        .visible_indices(start..1_048_576)
+        .take_while(|&r| rows.pos(r) < scroll_y + view_h)
+        .take(8192)
+        .count() as u32;
+    n.max(1)
+}
+
+/// 当前视口首/末可见数据行；和活动格无关，用来按原视口边界翻页。
+pub(crate) fn visible_page_bounds(
+    rows: &Axis,
+    last_view_y: f32,
+    scroll_y: f32,
+    fallback_row: u32,
+) -> (u32, u32) {
+    let view_h = (last_view_y - HEAD_H).max(44.0);
+    let start = rows.index_at(scroll_y);
+    let mut first = None;
+    let mut last = fallback_row;
+    for r in rows
+        .visible_indices(start..1_048_576)
+        .take_while(|&r| rows.pos(r) < scroll_y + view_h)
+        .take(8192)
+    {
+        first.get_or_insert(r);
+        last = r;
+    }
+    (first.unwrap_or(fallback_row), last)
+}
+
+/// PageUp/PageDown：按原视口边界翻页（保留一行重叠），同时保持活动格
+/// 在页内的相对位置；按住 Shift 时从 `sel_end` 沿纵向扩选（支持整行选区）。
+pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: bool) {
+    let (_, rows) = host.view_axes();
+    let (sel, sel_end, last_view_y, scroll_y) = {
+        let ctx = host.ctx_mut();
+        (*ctx.sel, *ctx.sel_end, ctx.last_view.y, ctx.view.scroll.y)
+    };
+    let whole_cols = extend && sel.0 == 0 && sel_end.0 == MAX_ROWS - 1;
+    if whole_cols {
+        return;
+    }
+    let whole_rows = extend && sel.1 == 0 && sel_end.1 == MAX_COLS - 1;
+    let step = visible_page_rows(&rows, last_view_y, scroll_y)
+        .saturating_sub(1)
+        .max(1);
+    let (first, _last) = visible_page_bounds(&rows, last_view_y, scroll_y, sel.0);
+    let (mut r, c) = if extend { sel_end } else { sel };
+    let mut moved = 0u32;
+    for _ in 0..step {
+        let nr = axis_step_visible(&rows, r, 1_048_575, down);
+        if nr == r {
+            break;
+        }
+        r = nr;
+        moved += 1;
+    }
+    if extend {
+        if host.rect_sel_blocked(sel, (r, c)) {
+            host.block_selection();
+            return;
+        }
+    } else if host.sel_blocked_at(r, c) {
+        host.block_selection();
+        return;
+    }
+    {
+        let ctx = host.ctx_mut();
+        if moved > 0 {
+            // 视口首行跟着移动同样的可见行数，而不是贴着新活动格。
+            let mut top = first;
+            for _ in 0..moved {
+                let nt = axis_step_visible(&rows, top, 1_048_575, down);
+                if nt == top {
+                    break;
+                }
+                top = nt;
+            }
+            ctx.view.scroll.y = rows.pos(top);
+        }
+        *ctx.nav_rect = None;
+        if extend {
+            *ctx.sel_end = (r, c);
+        } else {
+            *ctx.sel = (r, c);
+            *ctx.sel_end = (r, c);
+            ctx.view.extra_sel.clear();
+        }
+    }
+    if extend {
+        if whole_rows {
+            ensure_row_visible(host, r);
+        } else {
+            ensure_cell_visible(host, r, c);
+        }
+    } else {
+        ensure_visible(host);
+    }
+}
+
+/// UI-16：把当前表的选区/滚动/缩放存到该表的 identity 下。
+pub(crate) fn remember_sheet_view(host: &mut impl StructuralOpsHost) {
+    let id = {
+        let ctx = host.ctx_mut();
+        ctx.wb.sheets.get(*ctx.sheet_idx).map(|sh| sh.identity)
+    };
+    if let Some(id) = id {
+        remember_sheet_view_for(host, id);
+    }
+}
+
+pub(crate) fn remember_sheet_view_for(host: &mut impl StructuralOpsHost, id: u64) {
+    let ctx = host.ctx_mut();
+    ctx.view.sheet_views.insert(
+        id,
+        SheetViewState {
+            sel: *ctx.sel,
+            sel_end: *ctx.sel_end,
+            extra_sel: ctx.view.extra_sel.clone(),
+            scroll: ctx.view.scroll,
+            zoom: ctx.view.zoom,
+            view_mode: ctx.view.view_mode,
+            split_panes: ctx.view.split_panes,
+            split_scroll: ctx.view.split_scroll,
+        },
+    );
+}
+
+/// UI-16：切到 idx 前先保存当前表视图；目标表没有记录时用新表默认视图。
+pub(crate) fn switch_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) -> bool {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.wb.sheets.get(idx).is_none_or(|sh| sh.hidden) {
+            return false;
+        }
+        if idx == *ctx.sheet_idx {
+            return true;
+        }
+    }
+    if !host.finish_pending_edit() {
+        return false;
+    }
+    remember_sheet_view(host);
+    host.drop_merge_confirmation();
+    // 保留跨表格式刷（同工作簿内切换页签不应取消格式刷；切换文档时由 wb_epoch 自动失效）
+    load_sheet_view(host, idx);
+    true
+}
+
+/// 把目标表自己的视图装回活动字段；调用方负责 sheet_idx 边界。
+pub(crate) fn load_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
+    if idx != *host.ctx_mut().sheet_idx {
+        host.cancel_layout_drags();
+    }
+    let ctx = host.ctx_mut();
+    *ctx.sheet_idx = idx;
+    let (id, persisted_zoom, persisted_grid, persisted_head) = {
+        let sh = ctx.wb.sheet(idx);
+        (
+            sh.identity,
+            (sh.zoom_scale.clamp(10, 400) as f32) / 100.0,
+            sh.show_gridlines,
+            sh.show_headings,
+        )
+    };
+    let view = ctx
+        .view
+        .sheet_views
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| SheetViewState {
+            zoom: persisted_zoom,
+            ..Default::default()
+        });
+    *ctx.sel = view.sel;
+    *ctx.sel_end = view.sel_end;
+    ctx.view.extra_sel = view.extra_sel;
+    ctx.view.scroll = view.scroll;
+    ctx.view.zoom = view.zoom.clamp(0.1, 4.0);
+    ctx.view.view_mode = view.view_mode;
+    ctx.view.split_panes = view.split_panes;
+    ctx.view.split_scroll = view.split_scroll;
+    ctx.view.show_gridlines = persisted_grid;
+    ctx.view.show_headings = persisted_head;
+    *ctx.nav_rect = None;
+    *ctx.dv_open = None;
+}
+
+/// Ctrl+PageUp/PageDown：在当前文档内切换可见工作表，跳过隐藏表。
+pub(crate) fn switch_sheet_relative(host: &mut impl StructuralOpsHost, delta: i32) {
+    let n = host.ctx_mut().wb.sheets.len();
+    if n < 2 {
+        return;
+    }
+    host.commit_edit();
+    let target = {
+        let ctx = host.ctx_mut();
+        let mut i = *ctx.sheet_idx as i32;
+        let mut found = None;
+        for _ in 0..n {
+            i = (i + delta).rem_euclid(n as i32);
+            if !ctx.wb.sheets[i as usize].hidden {
+                found = Some(i as usize);
+                break;
+            }
+        }
+        found
+    };
+    if let Some(target_idx) = target
+        && switch_sheet_view(host, target_idx)
+    {
+        let ctx = host.ctx_mut();
+        *ctx.status = format!("当前工作表：{}", ctx.wb.sheet(*ctx.sheet_idx).name);
+    }
+}
+
+/// 开始区域的 Tab/Enter 循环：多格选区记下原始矩形，单格不启用。
+pub(crate) fn begin_nav_rect(host: &mut impl StructuralOpsHost) {
+    let rect = host.sel_rect();
+    let ctx = host.ctx_mut();
+    if let Some((r1, c1, r2, c2)) = *ctx.nav_rect {
+        if ctx.sel.0 < r1 || ctx.sel.0 > r2 || ctx.sel.1 < c1 || ctx.sel.1 > c2 {
+            *ctx.nav_rect = None;
+        }
+    }
+    if ctx.nav_rect.is_none() && (rect.0 < rect.2 || rect.1 < rect.3) {
+        *ctx.nav_rect = Some(rect);
+    }
+}
+
+/// Enter/Tab 的活动格推进：多格选区在区域内循环，单格跳到下一个可见行/列。
+pub(crate) fn advance_active(host: &mut impl StructuralOpsHost, dr: i32, dc: i32) {
+    begin_nav_rect(host);
+    let nav_rect = *host.ctx_mut().nav_rect;
+    if let Some((r1, c1, r2, c2)) = nav_rect {
+        if dr == 0 && dc == 0 {
+            return;
+        }
+        let (cols, rows) = host.view_axes();
+        let Some(first_vis_r) = rows.next_visible(r1).filter(|&r| r <= r2) else {
+            return;
+        };
+        let Some(first_vis_c) = cols.next_visible(c1).filter(|&c| c <= c2) else {
+            return;
+        };
+        let last_vis_r = axis_prev_visible(&rows, r2 + 1)
+            .filter(|&r| r >= r1)
+            .unwrap_or(first_vis_r);
+        let last_vis_c = axis_prev_visible(&cols, c2 + 1)
+            .filter(|&c| c >= c1)
+            .unwrap_or(first_vis_c);
+        let (mut r, mut c) = *host.ctx_mut().sel;
+        if r < r1 || r > r2 || c < c1 || c > c2 {
+            r = r1;
+            c = c1;
+        }
+        let start = (r, c);
+        for guard in 0..20_000usize {
+            if dc > 0 {
+                if rows.size(r) <= 0.0 {
+                    r = rows
+                        .next_visible(r)
+                        .filter(|&nr| nr <= r2)
+                        .unwrap_or(first_vis_r);
+                    c = first_vis_c;
+                } else if let Some(nc) = (c < c2)
+                    .then(|| cols.next_visible(c + 1).filter(|&nc| nc <= c2))
+                    .flatten()
+                {
+                    c = nc;
+                } else {
+                    r = (r < r2)
+                        .then(|| rows.next_visible(r + 1).filter(|&nr| nr <= r2))
+                        .flatten()
+                        .unwrap_or(first_vis_r);
+                    c = first_vis_c;
+                }
+            } else if dc < 0 {
+                if rows.size(r) <= 0.0 {
+                    r = axis_prev_visible(&rows, r)
+                        .filter(|&nr| nr >= r1)
+                        .unwrap_or(last_vis_r);
+                    c = last_vis_c;
+                } else if let Some(nc) = axis_prev_visible(&cols, c).filter(|&nc| nc >= c1) {
+                    c = nc;
+                } else {
+                    r = axis_prev_visible(&rows, r)
+                        .filter(|&nr| nr >= r1)
+                        .unwrap_or(last_vis_r);
+                    c = last_vis_c;
+                }
+            } else if dr > 0 {
+                if cols.size(c) <= 0.0 {
+                    c = cols
+                        .next_visible(c)
+                        .filter(|&nc| nc <= c2)
+                        .unwrap_or(first_vis_c);
+                    r = first_vis_r;
+                } else if let Some(nr) = (r < r2)
+                    .then(|| rows.next_visible(r + 1).filter(|&nr| nr <= r2))
+                    .flatten()
+                {
+                    r = nr;
+                } else {
+                    c = (c < c2)
+                        .then(|| cols.next_visible(c + 1).filter(|&nc| nc <= c2))
+                        .flatten()
+                        .unwrap_or(first_vis_c);
+                    r = first_vis_r;
+                }
+            } else if cols.size(c) <= 0.0 {
+                c = axis_prev_visible(&cols, c)
+                    .filter(|&nc| nc >= c1)
+                    .unwrap_or(last_vis_c);
+                r = last_vis_r;
+            } else if let Some(nr) = axis_prev_visible(&rows, r).filter(|&nr| nr >= r1) {
+                r = nr;
+            } else {
+                c = axis_prev_visible(&cols, c)
+                    .filter(|&nc| nc >= c1)
+                    .unwrap_or(last_vis_c);
+                r = last_vis_r;
+            }
+            if !host.sel_blocked_at(r, c) && host.merge_anchor_at(r, c) == (r, c) {
+                *host.ctx_mut().sel = (r, c);
+                ensure_visible(host);
+                return;
+            }
+            if guard > 0 && (r, c) == start {
+                return;
+            }
+        }
+        return;
+    }
+    let (cols, rows) = host.view_axes();
+    let sel = *host.ctx_mut().sel;
+    let cur_merge = host.merge_rect_at(sel.0, sel.1);
+    let (mut nr, mut nc) = if dr != 0 {
+        let base_r = match (cur_merge, dr > 0) {
+            (Some((_, _, mr2, _)), true) => mr2,
+            (Some((mr1, _, _, _)), false) => mr1,
+            (None, _) => sel.0,
+        };
+        (axis_step_visible(&rows, base_r, 1_048_575, dr > 0), sel.1)
+    } else if dc != 0 {
+        let base_c = match (cur_merge, dc > 0) {
+            (Some((_, _, _, mc2)), true) => mc2,
+            (Some((_, mc1, _, _)), false) => mc1,
+            (None, _) => sel.1,
+        };
+        (sel.0, axis_step_visible(&cols, base_c, 16_383, dc > 0))
+    } else {
+        return;
+    };
+    (nr, nc) = host.merge_anchor_at(nr, nc);
+    let start = sel;
+    let mut guard = 0;
+    while host.sel_blocked_at(nr, nc) {
+        let m = host.merge_rect_at(nr, nc);
+        let next = if dr != 0 {
+            let br = match (m, dr > 0) {
+                (Some((_, _, mr2, _)), true) => mr2,
+                (Some((mr1, _, _, _)), false) => mr1,
+                (None, _) => nr,
+            };
+            (axis_step_visible(&rows, br, 1_048_575, dr > 0), nc)
+        } else {
+            let bc = match (m, dc > 0) {
+                (Some((_, _, _, mc2)), true) => mc2,
+                (Some((_, mc1, _, _)), false) => mc1,
+                (None, _) => nc,
+            };
+            (nr, axis_step_visible(&cols, bc, 16_383, dc > 0))
+        };
+        let next = host.merge_anchor_at(next.0, next.1);
+        if next == (nr, nc) || next == start || guard > 20_000 {
+            host.block_selection();
+            return;
+        }
+        nr = next.0;
+        nc = next.1;
+        guard += 1;
+    }
+    {
+        let ctx = host.ctx_mut();
+        *ctx.sel = (nr, nc);
+        *ctx.sel_end = (nr, nc);
+        ctx.view.extra_sel.clear();
+    }
+    ensure_visible(host);
+}
+
+/// Ctrl+A：第一次选当前数据区域（落在透视表内时精准选中该透视表完整区域），第二次在已选整块时选全表（Excel 的两段行为）。
+pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
+    host.commit_edit();
+    let pivot_idx = host.pivot_at_sel();
+    let cur = host.sel_rect();
+    let need_visible = {
+        let ctx = host.ctx_mut();
+        let pivot_rect = pivot_idx
+            .map(|pi| ctx.wb.pivots[pi].rect)
+            .or_else(|| {
+                let sid = ctx.wb.sheet(*ctx.sheet_idx).identity;
+                let (r, c) = *ctx.sel;
+                ctx.wb
+                    .external_pivots
+                    .iter()
+                    .find(|ep| {
+                        ep.sheet_id == sid
+                            && r >= ep.rect.0
+                            && r <= ep.rect.2
+                            && c >= ep.rect.1
+                            && c <= ep.rect.3
+                    })
+                    .map(|ep| ep.rect)
+            });
+        let (r1, c1, r2, c2) = pivot_rect.unwrap_or_else(|| {
+            sheetcore::sort_filter::current_region(ctx.wb.sheet(*ctx.sheet_idx), ctx.sel.0, ctx.sel.1)
+        });
+        let already = cur == (r1, c1, r2, c2);
+        ctx.view.extra_sel.clear();
+        *ctx.nav_rect = None;
+        if already {
+            *ctx.sel = (0, 0);
+            *ctx.sel_end = (1_048_575, 16_383);
+            ctx.view.scroll = Vec2::ZERO;
+            *ctx.status = "已选择整个工作表".into();
+            false
+        } else {
+            *ctx.sel = (r1, c1);
+            *ctx.sel_end = (r2, c2);
+            *ctx.status = if pivot_rect.is_some() {
+                format!("已选择整个透视表 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+            } else {
+                format!("已选择当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+            };
+            true
+        }
+    };
+    if need_visible {
+        ensure_visible(host);
+    }
+}
+
+pub(crate) fn select_whole_row(host: &mut impl StructuralOpsHost) {
+    let (r1, _, r2, _) = host.sel_rect();
+    {
+        let ctx = host.ctx_mut();
+        ctx.view.extra_sel.clear();
+        *ctx.nav_rect = None;
+        *ctx.sel = (r1, 0);
+        *ctx.sel_end = (r2, 16_383);
+        *ctx.status = if r1 == r2 {
+            format!("已选择第 {} 行", r1 + 1)
+        } else {
+            format!("已选择第 {}–{} 行", r1 + 1, r2 + 1)
+        };
+    }
+    ensure_visible(host);
+}
+
+pub(crate) fn select_whole_col(host: &mut impl StructuralOpsHost) {
+    let (_, c1, _, c2) = host.sel_rect();
+    {
+        let ctx = host.ctx_mut();
+        ctx.view.extra_sel.clear();
+        *ctx.nav_rect = None;
+        *ctx.sel = (0, c1);
+        *ctx.sel_end = (1_048_575, c2);
+        *ctx.status = if c1 == c2 {
+            format!("已选择 {} 列", col_label(c1))
+        } else {
+            format!("已选择 {}–{} 列", col_label(c1), col_label(c2))
+        };
+    }
+    ensure_visible(host);
+}
+
+pub(crate) fn expand_single_merge_rect(
+    host: &impl StructuralOpsHost,
+    wb: &Workbook,
+    sheet_idx: usize,
+    rect: grid::CellRect,
+) -> grid::CellRect {
+    if rect.0 == rect.2 && rect.1 == rect.3 {
+        host.cf_merge_at(rect.0, rect.1)
+            .or_else(|| wb.sheet(sheet_idx).merge_at(rect.0, rect.1))
+            .unwrap_or(rect)
+    } else {
+        rect
+    }
+}
+
+pub(crate) fn expanded_sel_rects(
+    host: &impl StructuralOpsHost,
+    wb: &Workbook,
+    sheet_idx: usize,
+) -> Vec<grid::CellRect> {
+    host.sel_rects()
+        .into_iter()
+        .map(|r| expand_single_merge_rect(host, wb, sheet_idx, r))
+        .collect()
+}
+
+/// 从多选区快照中扣除 `cut`；若扣除后为空则保持原选区不变，确保选区永不为空。
+pub(crate) fn apply_deselect_from_snapshot(
+    host: &mut impl StructuralOpsHost,
+    before_rects: &[grid::CellRect],
+    cut: grid::CellRect,
+    before_sel: (u32, u32),
+    before_sel_end: (u32, u32),
+    before_nav_rect: Option<grid::CellRect>,
+    before_extra: &[grid::CellRect],
+) {
+    let ctx = host.ctx_mut();
+    let mut remaining = grid::subtract_rect_from_all(before_rects, cut);
+    if remaining.is_empty() {
+        *ctx.nav_rect = before_nav_rect;
+        *ctx.sel = before_sel;
+        *ctx.sel_end = before_sel_end;
+        ctx.view.extra_sel = before_extra.to_vec();
+        return;
+    }
+    if remaining.len() <= 64 {
+        let mut pruned = Vec::with_capacity(remaining.len());
+        for (i, &r) in remaining.iter().enumerate() {
+            let redundant = remaining.iter().enumerate().any(|(j, &o)| {
+                if i == j {
+                    return false;
+                }
+                let contained = o.0 <= r.0 && o.1 <= r.1 && o.2 >= r.2 && o.3 >= r.3;
+                contained && (o != r || j < i)
+            });
+            if !redundant {
+                pruned.push(r);
+            }
+        }
+        if !pruned.is_empty() {
+            remaining = pruned;
+        }
+    }
+    let active_idx = remaining
+        .iter()
+        .rposition(|&(r1, c1, r2, c2)| before_sel == (r1, c1) || before_sel == (r2, c2))
+        .unwrap_or(remaining.len() - 1);
+    let (r1, c1, r2, c2) = remaining.remove(active_idx);
+    *ctx.nav_rect = None;
+    if before_sel == (r2, c2) {
+        *ctx.sel = (r2, c2);
+        *ctx.sel_end = (r1, c1);
+    } else {
+        *ctx.sel = (r1, c1);
+        *ctx.sel_end = (r2, c2);
+    }
+    ctx.view.extra_sel = remaining;
+    if !ctx.view.extra_sel.is_empty() {
+        *ctx.status = format!("已选 {} 块区域", ctx.view.extra_sel.len() + 1);
+    }
+}
+
+/// 表头整行/整列选择：支持普通点击、Shift 连续扩选、Ctrl 追加与反选扣除。
+pub(crate) fn select_axis_header(
+    host: &mut impl StructuralOpsHost,
+    index: u32,
+    columns: bool,
+    add: bool,
+    extend: bool,
+) -> bool {
+    let cur_sel = *host.ctx_mut().sel;
+    let (new_sel, new_end) = if extend {
+        if columns {
+            ((0, cur_sel.1), (MAX_ROWS - 1, index))
+        } else {
+            ((cur_sel.0, 0), (index, MAX_COLS - 1))
+        }
+    } else if columns {
+        ((0, index), (MAX_ROWS - 1, index))
+    } else {
+        ((index, 0), (index, MAX_COLS - 1))
+    };
+    if host.rect_sel_blocked(new_sel, new_end) {
+        host.block_selection();
+        return false;
+    }
+    if add && !extend {
+        let target = grid::normalize_cell_rect(new_sel, new_end);
+        let sel_rects = host.sel_rects();
+        let sel_rect = host.sel_rect();
+        let (before_rects, before_sel, before_sel_end, before_nav, before_extra, previous) = {
+            let ctx = host.ctx_mut();
+            let si = *ctx.sheet_idx;
+            let sh = ctx.wb.sheet(si);
+            let expand = |rect: grid::CellRect| -> grid::CellRect {
+                if rect.0 == rect.2 && rect.1 == rect.3 {
+                    sh.merge_at(rect.0, rect.1).unwrap_or(rect)
+                } else {
+                    rect
+                }
+            };
+            let mut before_rects = Vec::with_capacity(sel_rects.len());
+            for r in sel_rects {
+                before_rects.push(expand(r));
+            }
+            (
+                before_rects,
+                *ctx.sel,
+                *ctx.sel_end,
+                *ctx.nav_rect,
+                ctx.view.extra_sel.clone(),
+                expand(sel_rect),
+            )
+        };
+        // Check cf_merge_at fallback for single-cell rects if sheet had merge cached.
+        let before_rects: Vec<grid::CellRect> = before_rects
+            .into_iter()
+            .map(|r| {
+                if r.0 == r.2 && r.1 == r.3 {
+                    host.cf_merge_at(r.0, r.1).unwrap_or(r)
+                } else {
+                    r
+                }
+            })
+            .collect();
+        let previous = if previous.0 == previous.2 && previous.1 == previous.3 {
+            host.cf_merge_at(previous.0, previous.1).unwrap_or(previous)
+        } else {
+            previous
+        };
+        if grid::rect_fully_covered_by(target, &before_rects) {
+            apply_deselect_from_snapshot(
+                host,
+                &before_rects,
+                target,
+                before_sel,
+                before_sel_end,
+                before_nav,
+                &before_extra,
+            );
+            return true;
+        }
+        let ctx = host.ctx_mut();
+        if !ctx.view.extra_sel.contains(&previous) {
+            ctx.view.extra_sel.push(previous);
+        }
+    } else if !add {
+        host.ctx_mut().view.extra_sel.clear();
+    }
+    let ctx = host.ctx_mut();
+    *ctx.nav_rect = None;
+    *ctx.sel = new_sel;
+    *ctx.sel_end = new_end;
+    *ctx.status = if columns {
+        let (c1, c2) = (new_sel.1.min(new_end.1), new_sel.1.max(new_end.1));
+        if c1 == c2 {
+            format!("已选中 {} 列", col_label(c1))
+        } else {
+            format!("已选中 {}–{} 列", col_label(c1), col_label(c2))
+        }
+    } else {
+        let (r1, r2) = (new_sel.0.min(new_end.0), new_sel.0.max(new_end.0));
+        if r1 == r2 {
+            format!("已选中第 {} 行", r1 + 1)
+        } else {
+            format!("已选中第 {}–{} 行", r1 + 1, r2 + 1)
+        }
+    };
+    true
+}
+
+pub(crate) fn axis_drag_targets(
+    host: &mut impl StructuralOpsHost,
+    anchor: u32,
+    columns: bool,
+) -> Option<Arc<[(u32, f32)]>> {
+    let (op, label) = if columns {
+        (ProtOp::FormatColumns, "调整列宽")
+    } else {
+        (ProtOp::FormatRows, "调整行高")
+    };
+    if host.prot_denied(op, label) {
+        return None;
+    }
+    let mut intervals = HiddenIndices::from_intervals(
+        host.sel_rects()
+            .into_iter()
+            .filter_map(|(r1, c1, r2, c2)| {
+                if columns && r1 == 0 && r2 == MAX_ROWS - 1 {
+                    Some((c1, c2))
+                } else if !columns && c1 == 0 && c2 == MAX_COLS - 1 {
+                    Some((r1, r2))
+                } else {
+                    None
+                }
+            }),
+    );
+    if !intervals.contains(&anchor) {
+        if !select_axis_header(host, anchor, columns, false, false) {
+            return None;
+        }
+        intervals = Default::default();
+        intervals.insert_range(anchor, anchor);
+    }
+    let ctx = host.ctx_mut();
+    if ctx.net.is_some() && intervals.len() > 100_000 {
+        *ctx.status = "协作模式下单次最多调整 100,000 行，请缩小选区后分批操作".into();
+        return None;
+    }
+    let sheet = ctx.wb.sheet(*ctx.sheet_idx);
+    let axis = if columns { &sheet.cols } else { &sheet.rows };
+    Some(
+        intervals
+            .intervals()
+            .iter()
+            .flat_map(|&(lo, hi)| lo..=hi)
+            .map(|i| (i, axis.size(i)))
+            .collect(),
+    )
+}
+
+// ============================================================================
+// 13. Standalone Unit Tests (MockHost, Zero SheetApp Dependency)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::tx::WorkbookTx;
+
+    struct MockStructuralHost {
+        wb: Workbook,
+        undo: UndoStack,
+        sheet_idx: usize,
+        sel: (u32, u32),
+        sel_end: (u32, u32),
+        doc_gen: u64,
+        doc_uid: u64,
+        wb_epoch: u64,
+        tasks: DocumentTasks,
+        view: DocViewState,
+        calc: DocCalcState,
+        collab: DocCollabState,
+        status: String,
+        tabs: Vec<TabSlot>,
+        active_tab: usize,
+        selected_sheets: BTreeSet<usize>,
+        nav_rect: Option<(u32, u32, u32, u32)>,
+        dv_open: Option<(u32, u32)>,
+        last_view: Vec2,
+        scroll_target: Option<Vec2>,
+        cf_stats_gen: u64,
+        invalid_gen: u64,
+        outline_cache: Option<((u64, u64, u64), Arc<OutlineGroups>)>,
+        sort_warn_dlg: Option<SortWarnDlg>,
+        denied_ops: Vec<ProtOp>,
+        meta_commits: Vec<String>,
+        structure_commits: Vec<String>,
+        recalc_all_count: usize,
+        transferred_wbs: Vec<Workbook>,
+    }
+
+    impl MockStructuralHost {
+        fn new() -> Self {
+            let mut wb = Workbook::new_blank();
+            wb.sheets.push(Sheet::new("Sheet2"));
+            Self {
+                wb,
+                undo: UndoStack::new(),
+                sheet_idx: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                doc_gen: 1,
+                doc_uid: 11,
+                wb_epoch: 1,
+                tasks: DocumentTasks::default(),
+                view: DocViewState::new_blank(),
+                calc: DocCalcState::new_blank(),
+                collab: DocCollabState::new_blank(),
+                status: String::new(),
+                tabs: vec![TabSlot::Active],
+                active_tab: 0,
+                selected_sheets: BTreeSet::new(),
+                nav_rect: None,
+                dv_open: None,
+                last_view: Vec2::new(800.0, 600.0),
+                scroll_target: None,
+                cf_stats_gen: 0,
+                invalid_gen: 0,
+                outline_cache: None,
+                sort_warn_dlg: None,
+                denied_ops: Vec::new(),
+                meta_commits: Vec::new(),
+                structure_commits: Vec::new(),
+                recalc_all_count: 0,
+                transferred_wbs: Vec::new(),
+            }
+        }
+    }
+
+    impl StructuralOpsHost for MockStructuralHost {
+        fn ctx_mut(&mut self) -> StructuralOpsCtx<'_> {
+            StructuralOpsCtx {
+                wb: &mut self.wb,
+                undo: &mut self.undo,
+                sheet_idx: &mut self.sheet_idx,
+                sel: &mut self.sel,
+                sel_end: &mut self.sel_end,
+                doc_gen: &mut self.doc_gen,
+                doc_uid: self.doc_uid,
+                wb_epoch: self.wb_epoch,
+                tasks: &mut self.tasks,
+                net: None,
+                view: &mut self.view,
+                calc: &mut self.calc,
+                collab: &mut self.collab,
+                status: &mut self.status,
+                is_editing: false,
+                editing_starts_with_eq: false,
+                wiz_pick_active: false,
+                tabs: &mut self.tabs,
+                active_tab: self.active_tab,
+                selected_sheets: &mut self.selected_sheets,
+                nav_rect: &mut self.nav_rect,
+                dv_open: &mut self.dv_open,
+                last_view: self.last_view,
+                scroll_target: &mut self.scroll_target,
+                cf_stats_gen: &mut self.cf_stats_gen,
+                invalid_gen: &mut self.invalid_gen,
+                outline_cache: &mut self.outline_cache,
+                sort_warn_dlg: &mut self.sort_warn_dlg,
+            }
+        }
+
+        fn sel_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.sel.0.min(self.sel_end.0),
+                self.sel.1.min(self.sel_end.1),
+                self.sel.0.max(self.sel_end.0),
+                self.sel.1.max(self.sel_end.1),
+            )
+        }
+
+        fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+            let mut v = self.view.extra_sel.clone();
+            v.push(self.sel_rect());
+            v
+        }
+
+        fn view_axes(&self) -> (Arc<Axis>, Arc<Axis>) {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let mut cols = sh.cols.clone();
+            for &(lo, hi) in sh.hidden_cols.intervals() {
+                cols.set_many((lo..=hi).map(|i| (i, 0.0)));
+            }
+            let mut rows = sh.rows.clone();
+            for &(lo, hi) in sh.hidden_rows.intervals() {
+                rows.set_many((lo..=hi).map(|i| (i, 0.0)));
+            }
+            for &(lo, hi) in sh.hidden_rows_user.intervals() {
+                rows.set_many((lo..=hi).map(|i| (i, 0.0)));
+            }
+            (Arc::new(cols), Arc::new(rows))
+        }
+
+        fn cf_merge_at(&self, _r: u32, _c: u32) -> Option<(u32, u32, u32, u32)> {
+            None
+        }
+
+        fn merge_rect_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
+            self.wb.sheet(self.sheet_idx).merge_at(r, c)
+        }
+
+        fn merge_anchor_at(&self, r: u32, c: u32) -> (u32, u32) {
+            self.merge_rect_at(r, c).map_or((r, c), |(r1, c1, _, _)| (r1, c1))
+        }
+
+        fn clamp_rect_to_used(&self, rect: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+            Some(rect)
+        }
+
+        fn selected_table_sort_range(&self) -> Option<grid::CellRect> {
+            None
+        }
+
+        fn edit_blocked(&mut self) -> bool {
+            false
+        }
+
+        fn waiting_for_shared_snapshot(&mut self) -> bool {
+            false
+        }
+
+        fn prot_denied(&mut self, op: ProtOp, what: &str) -> bool {
+            if self.denied_ops.contains(&op) {
+                self.status = format!("拒绝：{what}");
+                true
+            } else {
+                false
+            }
+        }
+
+        fn sel_blocked_at(&self, _r: u32, _c: u32) -> bool {
+            false
+        }
+
+        fn rect_sel_blocked(&self, _a: (u32, u32), _b: (u32, u32)) -> bool {
+            false
+        }
+
+        fn block_selection(&mut self) {}
+
+        fn write_preflight(&mut self, _keys: &[(u32, u32)], _what: &str) -> bool {
+            true
+        }
+
+        fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _what: &str) -> bool {
+            true
+        }
+
+        fn block_unsynced_guest_edit(&mut self, _what: &str) -> bool {
+            false
+        }
+
+        fn finish_pending_edit(&mut self) -> bool {
+            true
+        }
+
+        fn commit_edit(&mut self) {}
+
+        fn switch_sheet_for_ref(&mut self, idx: usize) -> bool {
+            self.sheet_idx = idx;
+            true
+        }
+
+        fn drop_merge_confirmation(&mut self) {}
+        fn cancel_layout_drags(&mut self) {}
+        fn clear_internal_clip(&mut self) {}
+        fn clear_notice_tag(&mut self, _tag: &str) {}
+
+        fn pivot_at_sel(&self) -> Option<usize> {
+            None
+        }
+
+        fn cell_in_any_pivot(&self, _sheet_idx: usize, _r: u32, _c: u32) -> bool {
+            false
+        }
+
+        fn rect_overlaps_any_pivot(&self, _sheet_idx: usize, _rect: (u32, u32, u32, u32)) -> bool {
+            false
+        }
+
+        fn structural_partially_slices_pivot(&self, _sheet_idx: usize, _op: &Structural) -> bool {
+            false
+        }
+
+        fn structural_lease_conflict(
+            &self,
+            _sheet: usize,
+            _op: &Structural,
+        ) -> Option<(String, u32, u32)> {
+            None
+        }
+
+        fn confirm_native_edit(&mut self, _action: native_edit_ui::AxisEdit) -> bool {
+            false
+        }
+
+        fn only_shared_cell_edits(&self) -> bool {
+            false
+        }
+
+        fn only_shared_or_pending_pivot_edits(&self) -> bool {
+            false
+        }
+
+        fn is_delegated_collab_client(&self) -> bool {
+            false
+        }
+
+        fn sheet_layout_is_synced(&self, _sh: &Sheet) -> bool {
+            true
+        }
+
+        fn mark_sheet_layout_synced(&mut self, _si: usize, _ok: bool) {}
+        fn mark_table_filter_synced(&mut self, _sheet: usize, _name: &str, _range: (u32, u32, u32, u32)) {}
+        fn shift_collab_coordinates(&mut self, _sheet: usize, _op: &Structural) {}
+
+        fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<CellDelta> {
+            sheetcore::undo::capture(self.wb.sheet(self.sheet_idx), self.sheet_idx, keys)
+        }
+
+        fn txn_end(&mut self, label: &str, before: Vec<CellDelta>) {
+            let deltas = sheetcore::undo::finish(before, self.wb.sheet(self.sheet_idx));
+            if !deltas.is_empty() {
+                self.undo.push(sheetcore::undo::Action {
+                    label: label.to_string(),
+                    merges: None,
+                    deltas,
+                    focus: (self.sheet_idx, self.sel.0, self.sel.1),
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    pictures: None,
+                    shapes: None,
+                    refresh_sizes: None,
+                });
+            }
+        }
+
+        fn execute_local_tx(
+            &mut self,
+            intent: TxIntent,
+            label: Option<String>,
+            focus: (usize, u32, u32),
+        ) -> Result<(u64, TxEffects), TxError> {
+            self.execute_local_tx_with_recalc(intent, label, focus, None)
+        }
+
+        fn execute_local_tx_with_recalc(
+            &mut self,
+            intent: TxIntent,
+            label: Option<String>,
+            focus: (usize, u32, u32),
+            _structural_recalc: Option<recalc_sched::StructuralRecalc>,
+        ) -> Result<(u64, TxEffects), TxError> {
+            let commit = WorkbookTx::execute_with_label(&mut self.wb, intent, label, focus)?;
+            let effects = commit.effects.clone();
+            let entry_id = self.undo.push_tx(commit);
+            if let Some((sh, r, c)) = effects.new_focus {
+                self.sheet_idx = sh.min(self.wb.sheets.len().saturating_sub(1));
+                self.sel = (r, c);
+                self.sel_end = (r, c);
+            }
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            Ok((entry_id, effects))
+        }
+
+        fn apply_tx_effects(&mut self, _label: &str, _effects: &TxEffects) {
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+        }
+
+        fn commit_meta_tx(
+            &mut self,
+            label: &str,
+            focus: (usize, u32, u32),
+            edit: MetaEdit,
+            _recalc: RecalcScope,
+            _invalidate_render_caches: bool,
+            _sync_kinds: Vec<(usize, SheetMetaKind)>,
+        ) -> u64 {
+            self.meta_commits.push(label.to_string());
+            self.undo.push_meta(label, focus, edit);
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.doc_gen
+        }
+
+        fn commit_structure_tx(
+            &mut self,
+            label: String,
+            focus: (usize, u32, u32),
+            before: StructureSnapshot,
+            after: StructureSnapshot,
+            _effects: TxEffects,
+        ) -> u64 {
+            self.structure_commits.push(label.clone());
+            self.undo.push_structure(label, before, after, focus);
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.doc_gen
+        }
+
+        fn finish_post_mutation_effects(
+            &mut self,
+            _recalc: &RecalcScope,
+            _invalidate_deps: bool,
+            _invalidate_render_caches: bool,
+            _clear_transient_pivot_ui: bool,
+            _structural_recalc: Option<recalc_sched::StructuralRecalc>,
+        ) {
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+        }
+
+        fn record_table_edit(
+            &mut self,
+            label: &str,
+            _deltas: Vec<CellDelta>,
+            _rich: Vec<sheetcore::tx::CellRichDelta>,
+            _before: Table,
+            _after: Table,
+            _filter: bool,
+        ) {
+            self.meta_commits.push(label.to_string());
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+        }
+
+        fn replay_local_image_in_room(&mut self) -> Option<bool> {
+            None
+        }
+
+        fn request_room_shift_replay(
+            &mut self,
+            _id: u64,
+            _patch: Arc<sheetcore::cell_shift_patch::CellShiftPatch>,
+            _redo: bool,
+        ) -> bool {
+            false
+        }
+
+        fn request_room_tx_replay(
+            &mut self,
+            _id: u64,
+            _patch: Arc<sheetcore::tx::RoomTxPatch>,
+            _redo: bool,
+        ) -> bool {
+            false
+        }
+
+        fn request_room_axis_permute(
+            &mut self,
+            _sheet: usize,
+            _axis: sheetcore::refs::Axis,
+            _from: u32,
+            _n: u32,
+            _drop: u32,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn broadcast_line_permutation(
+            &mut self,
+            _sheet: usize,
+            _order: sheetcore::data_tools::LinePermutation,
+            _cells: Vec<(u32, u32, bool)>,
+        ) -> Option<u64> {
+            None
+        }
+
+        fn broadcast_pivot_sync(
+            &mut self,
+            _patch: sheetcore::pivot_sync::PivotSyncPatch,
+            _base_sheet_names: Vec<String>,
+            _was_shared_only: bool,
+        ) {
+        }
+
+        fn broadcast_cells(&mut self, _keys: &[(usize, u32, u32)]) {}
+        fn broadcast_cell_styles(&mut self, _keys: &[(usize, u32, u32)]) {}
+        fn audit_on_undo(&mut self, _undone_id: u64) {}
+        fn audit_on_redo(&mut self, _redone_id: u64) {}
+        fn audit_note_structural(
+            &mut self,
+            _site: Option<u32>,
+            _sheet_idx: usize,
+            _op: &Structural,
+            _undo_id: Option<u64>,
+        ) {
+        }
+
+        fn structural_updates(
+            &self,
+            _sheet: usize,
+            _op: &Structural,
+        ) -> recalc_sched::StructuralRecalc {
+            recalc_sched::StructuralRecalc::Full
+        }
+
+        fn recalc_all_and_deps_adaptive(&mut self) {
+            self.recalc_all_count += 1;
+            sheetcore::formula::recalc_all(&mut self.wb);
+        }
+
+        fn recalc_and_broadcast(&mut self, _keys: &[(usize, u32, u32)]) {
+            sheetcore::formula::recalc_all(&mut self.wb);
+        }
+
+        fn recalc_filter_hidden(&mut self) {}
+        fn recalc_filter_hidden_on(&mut self, _sheet_idx: usize) {}
+        fn recalc_after_filter_visibility_change(&mut self, _sheet_idx: usize) {}
+        fn run_reorder(&mut self, _rect: (u32, u32, u32, u32), _op: data_reorder::Operation) {}
+        fn open_data_dlg_with_col(&mut self, _tab: u8, _preferred_col: Option<u32>) {}
+
+        fn prepare_cloned_sheet_objects(&self, _wb: &Workbook, sheet: &mut Sheet, _orig_name: &str) {
+            sheet.renew_identity();
+            sheet.edited = true;
+        }
+
+        fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook) {
+            self.transferred_wbs.push(new_wb);
+        }
+    }
+
+    #[test]
+    fn hide_unhide_rows_and_cols_support_undo_and_filter_gap_guard() {
+        let mut host = MockStructuralHost::new();
+        set_rows_hidden_undoable(&mut host, 2, 4, true);
+        assert!(host.wb.sheet(0).hidden_rows_user.contains(&3));
+        assert!(host.meta_commits.contains(&"隐藏行".to_string()));
+
+        // Undo hides
+        assert!(apply_undo(&mut host, false));
+        assert!(!host.wb.sheet(0).hidden_rows_user.contains(&3));
+
+        // Redo hides, then unhide via header gap
+        assert!(apply_undo(&mut host, true));
+        assert!(host.wb.sheet(0).hidden_rows_user.contains(&3));
+        unhide_header_gap(&mut host, false, 2, 4);
+        assert!(!host.wb.sheet(0).hidden_rows_user.contains(&3));
+
+        // Filter-hidden gap refuses manual unhide and gives clear message
+        host.wb.sheet_mut(0).hidden_rows.insert_range(6, 7);
+        unhide_header_gap(&mut host, false, 6, 7);
+        assert!(host.wb.sheet(0).hidden_rows.contains(&6));
+        assert!(host.status.contains("筛选隐藏"));
+
+        // Column hide & unhide
+        set_cols_hidden_undoable(&mut host, 1, 2, true);
+        assert!(host.wb.sheet(0).hidden_cols.contains(&1));
+        set_cols_hidden_undoable(&mut host, 1, 2, false);
+        assert!(!host.wb.sheet(0).hidden_cols.contains(&1));
+    }
+
+    #[test]
+    fn col_widths_and_row_heights_respect_protection_and_commit_meta() {
+        let mut host = MockStructuralHost::new();
+        apply_col_widths_undoable(&mut host, vec![(0, 140.0), (2, 200.0)], "列宽已更新".into());
+        assert!((host.wb.sheet(0).cols.size(0) - 140.0).abs() < 0.01);
+        assert!((host.wb.sheet(0).cols.size(2) - 200.0).abs() < 0.01);
+        assert_eq!(host.status, "列宽已更新");
+
+        host.denied_ops.push(ProtOp::FormatRows);
+        apply_row_heights_undoable(&mut host, vec![(0, 48.0)], "行高已更新".into());
+        assert!(host.status.contains("拒绝"));
+        assert!((host.wb.sheet(0).rows.size(0) - 48.0).abs() > 1.0);
+    }
+
+    #[test]
+    fn outline_group_ungroup_auto_and_toggle_detail_work_without_sheet_app() {
+        let mut host = MockStructuralHost::new();
+        host.sel = (1, 0);
+        host.sel_end = (3, 0);
+        group_selection(&mut host);
+        assert_eq!(host.wb.sheet(0).row_levels.get(&2), Some(&1));
+        assert_eq!(outline_groups(&mut host).max_row_level(), 1);
+
+        toggle_detail(&mut host, true);
+        assert!(host.wb.sheet(0).hidden_rows_user.contains(&2));
+        toggle_detail(&mut host, false);
+        assert!(!host.wb.sheet(0).hidden_rows_user.contains(&2));
+
+        ungroup_selection(&mut host);
+        assert!(host.wb.sheet(0).row_levels.is_empty());
+
+        // Auto-outline on SUM row
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(3.0), formula: Some("=SUM(A1:A2)".into()) });
+        }
+        auto_outline(&mut host);
+        assert_eq!(host.wb.sheet(0).row_levels.get(&0), Some(&1));
+        assert_eq!(host.wb.sheet(0).row_levels.get(&1), Some(&1));
+        clear_outline(&mut host);
+        assert!(host.wb.sheet(0).row_levels.is_empty());
+    }
+
+    #[test]
+    fn sheet_tab_crud_hide_move_copy_and_undo_work_end_to_end() {
+        let mut host = MockStructuralHost::new();
+        assert_eq!(host.wb.sheets.len(), 2);
+
+        add_sheet(&mut host);
+        assert_eq!(host.wb.sheets.len(), 3);
+        assert_eq!(host.wb.sheets[2].name, "Sheet3");
+
+        assert!(set_sheet_name(&mut host, 2, "Summary"));
+        assert_eq!(host.wb.sheets[2].name, "Summary");
+
+        assert!(move_sheet_to(&mut host, 2, 0));
+        assert_eq!(host.wb.sheets[0].name, "Summary");
+
+        assert!(copy_sheet_to(&mut host, 0, 1));
+        assert_eq!(host.wb.sheets.len(), 4);
+        assert_eq!(host.wb.sheets[1].name, "Summary (2)");
+
+        // Hide active sheet switches to next visible sheet
+        host.sheet_idx = 0;
+        hide_current_sheet(&mut host);
+        assert!(host.wb.sheets[0].is_hidden());
+        assert_ne!(host.sheet_idx, 0);
+        assert_eq!(sheet_list_matches(&host.wb, "Summary"), vec![1]);
+
+        delete_sheet(&mut host, 1);
+        assert_eq!(host.wb.sheets.len(), 3);
+        assert!(apply_undo(&mut host, false));
+        assert_eq!(host.wb.sheets.len(), 4);
+    }
+
+    #[test]
+    fn structural_insert_delete_and_filtered_row_deletion_preserve_hidden_rows() {
+        let mut host = MockStructuralHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            for r in 0..5u32 {
+                sh.set(r, 0, Cell { value: Value::Number(f64::from(r + 1)), formula: None });
+            }
+            sh.hidden_rows.insert(1);
+            sh.hidden_rows.insert(3);
+        }
+        delete_rows_range(&mut host, 0, 4);
+        // Visible rows 0, 2, 4 were deleted; hidden rows 1 (val 2) and 3 (val 4) remain!
+        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(2.0));
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(4.0));
+        assert_eq!(host.structure_commits.len(), 1);
+
+        // Undo restores all 5 rows in a single step
+        assert!(apply_undo(&mut host, false));
+        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(host.wb.sheet(0).value(4, 0), Value::Number(5.0));
+    }
+
+    #[test]
+    fn sheet_view_switching_and_axis_navigation_skip_hidden_rows() {
+        let mut host = MockStructuralHost::new();
+        host.sel = (5, 2);
+        host.sel_end = (5, 2);
+        host.view.zoom = 1.25;
+        assert!(switch_sheet_view(&mut host, 1));
+        assert_eq!(host.sheet_idx, 1);
+        assert_eq!(host.sel, (0, 0));
+
+        assert!(switch_sheet_view(&mut host, 0));
+        assert_eq!(host.sel, (5, 2));
+        assert!((host.view.zoom - 1.25).abs() < 0.001);
+
+        // Hide row 6, advance_active down from (5, 2) should land on (7, 2)
+        host.wb.sheet_mut(0).hidden_rows_user.insert(6);
+        advance_active(&mut host, 1, 0);
+        assert_eq!(host.sel, (7, 2));
+    }
+
+    #[test]
+    fn make_table_and_toggle_totals_row_update_sheet_structure() {
+        let mut host = MockStructuralHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Item".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Amt".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("B".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(25.0), formula: None });
+        }
+        host.sel = (0, 0);
+        host.sel_end = (2, 1);
+        make_table(&mut host);
+        assert_eq!(host.wb.sheet(0).tables.len(), 1);
+        assert_eq!(host.wb.sheet(0).tables[0].name, "Table1");
+
+        toggle_totals_row(&mut host, "Table1");
+        assert!(host.wb.sheet(0).tables[0].totals_row);
+        assert_eq!(host.wb.sheet(0).value(3, 1), Value::Number(35.0));
+    }
+}

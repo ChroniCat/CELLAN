@@ -53,7 +53,7 @@ impl SheetApp {
             if k_range.is_empty() || j_range.is_empty() {
                 return;
             }
-            let hctx = (self.view_mode == 1).then(|| print_studio::make_header_ctx(&self.wb, self.sheet_idx));
+            let hctx = (self.doc.view.view_mode == 1).then(|| print_studio::make_header_ctx(&self.wb, self.sheet_idx));
             let hf_col = Color32::from_rgb(100, 116, 139);
             let hf_font = FontId::proportional(11.0);
             for k in k_range {
@@ -82,7 +82,7 @@ impl SheetApp {
                         Stroke::new(1.0, Color32::from_rgb(196, 196, 196)),
                         egui::StrokeKind::Inside,
                     );
-                    if self.view_mode == 2 {
+                    if self.doc.view.view_mode == 2 {
                         pp.rect_stroke(
                             r,
                             0.0,
@@ -232,7 +232,7 @@ impl SheetApp {
                     gray,
                 );
             }
-            if self.view_mode == 2 {
+            if self.doc.view.view_mode == 2 {
                 let over_then_down = self.wb.sheet(self.sheet_idx).page.page_order_over_then_down;
                 let first_no = self.wb.sheet(self.sheet_idx).page.first_page_number;
                 let k_range = visible_page_index_range(

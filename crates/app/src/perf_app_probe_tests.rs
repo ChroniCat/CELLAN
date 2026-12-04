@@ -87,12 +87,12 @@ fn settle_diagnostics(app: &mut SheetApp, ctx: &egui::Context, timeout_s: u64) -
     let deadline = Instant::now() + Duration::from_secs(timeout_s);
     while Instant::now() < deadline {
         app.refresh_diagnostics(ctx);
-        if !app.diagnostics.is_busy() {
+        if !app.caches.diagnostics.is_busy() {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    (ui_spawn_ms, ms(t_start.elapsed()), app.error_marks.len(), app.cycles.len())
+    (ui_spawn_ms, ms(t_start.elapsed()), app.caches.error_marks.len(), app.caches.cycles.len())
 }
 
 fn ensure_probe_temp_dir() -> PathBuf {
@@ -304,8 +304,8 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
     // ------------------------------------------------------------------
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = false;
-    app.autosave = false; // prevent stray autosave during read-only probes
+    app.workspace.show_start = false;
+    app.app.autosave = false; // prevent stray autosave during read-only probes
 
     let t_open_start = Instant::now();
     app.open_path(path.to_path_buf());
@@ -326,7 +326,7 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         let had_label = app.tasks.open_label.is_some();
         let had_aux = app.tasks.open_aux_rx.is_some();
         let had_rx = app.tasks.open_rx.is_some();
-        let prev_epoch = app.wb_epoch;
+        let prev_epoch = app.workspace.wb_epoch;
         let t_p = Instant::now();
         app.poll_open();
         let p_ms = ms(t_p.elapsed());
@@ -343,7 +343,7 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         if had_rx && app.tasks.open_rx.is_none() {
             final_wall_ms = ms(t_open_start.elapsed());
             final_ui_ms = p_ms;
-            final_kind = if app.wb_epoch > prev_epoch { "Recalced" } else { "DepsReady" };
+            final_kind = if app.workspace.wb_epoch > prev_epoch { "Recalced" } else { "DepsReady" };
         }
         if app.tasks.open_rx.is_some() || app.tasks.open_aux_rx.is_some() {
             std::thread::sleep(Duration::from_millis(1));
@@ -464,9 +464,9 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
 
     for &si in &stress_sheets {
         app.switch_sheet_view(si);
-        app.scroll = Vec2::ZERO;
-        app.zoom = 1.0;
-        app.view_mode = 0;
+        app.doc.view.scroll = Vec2::ZERO;
+        app.doc.view.zoom = 1.0;
+        app.doc.view.view_mode = 0;
         let sh_name = app.wb.sheets[si].name.clone();
         let bounds = app.wb.sheets[si].used_bounds().unwrap_or((0, 0, 100, 10));
         let (cols_ax, rows_ax) = app.view_axes();
@@ -486,19 +486,19 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
             ("bot", 0.0, max_used_y),
             ("right", max_used_x * 0.5, max_used_y * 0.25),
         ] {
-            app.scroll = Vec2::new(sx, sy);
+            app.doc.view.scroll = Vec2::new(sx, sy);
             let (u, t, shc, mc, _) = run_full_frame(&mut app, &ctx);
             pos_reports.push(format!("{pname}={u:.2}ms(t={t:.2},s={shc},m={mc})"));
         }
         println!("  [SCROLL-POS sheet[{si}] {sh_name}] {}", pos_reports.join(" | "));
 
         // Rapid vertical scroll: 40 steps x +60px (full update vs grid-only)
-        app.scroll = Vec2::ZERO;
+        app.doc.view.scroll = Vec2::ZERO;
         let _ = run_full_frame(&mut app, &ctx);
         let mut vscroll_u = Vec::new();
         let mut vscroll_t = Vec::new();
         for _ in 0..40 {
-            app.scroll.y += 60.0;
+            app.doc.view.scroll.y += 60.0;
             let (u, t, _, _, _) = run_full_frame(&mut app, &ctx);
             vscroll_u.push(u);
             vscroll_t.push(t);
@@ -507,29 +507,29 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         let (_, vtp50, _, vtmax, _) = stats(&vscroll_t);
 
         // Grid-only rapid scroll (40 steps from mid)
-        app.scroll = Vec2::new(0.0, (max_used_y * 0.3).min(5000.0));
+        app.doc.view.scroll = Vec2::new(0.0, (max_used_y * 0.3).min(5000.0));
         let _ = run_grid_only_frame(&mut app, &ctx);
         let mut gscroll_u = Vec::new();
         for _ in 0..40 {
-            app.scroll.y += 60.0;
+            app.doc.view.scroll.y += 60.0;
             let (u, _, _) = run_grid_only_frame(&mut app, &ctx);
             gscroll_u.push(u);
         }
         let (_, gp50, gp95, gmax, ggt16) = stats(&gscroll_u);
 
         // Rapid horizontal scroll: 20 steps x +80px
-        app.scroll = Vec2::ZERO;
+        app.doc.view.scroll = Vec2::ZERO;
         let _ = run_full_frame(&mut app, &ctx);
         let mut hscroll_u = Vec::new();
         for _ in 0..20 {
-            app.scroll.x += 80.0;
+            app.doc.view.scroll.x += 80.0;
             let (u, _, _, _, _) = run_full_frame(&mut app, &ctx);
             hscroll_u.push(u);
         }
         let (_, hp50, hp95, hmax, hgt16) = stats(&hscroll_u);
 
         // Zoom sweep
-        app.scroll = Vec2::ZERO;
+        app.doc.view.scroll = Vec2::ZERO;
         let mut zoom_steps = Vec::new();
         for z in [0.8f32, 0.6, 1.25, 1.5, 1.0] {
             let tz = Instant::now();
@@ -540,29 +540,29 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         }
 
         // Page Layout (view_mode=1) & Page Break Preview (view_mode=2)
-        app.scroll = Vec2::ZERO;
-        app.view_mode = 1;
+        app.doc.view.scroll = Vec2::ZERO;
+        app.doc.view.view_mode = 1;
         let (pl_f1, pl_t1, _, _, _) = run_full_frame(&mut app, &ctx);
         let mut pl_scroll = Vec::new();
         for _ in 0..10 {
-            app.scroll.y += 120.0;
+            app.doc.view.scroll.y += 120.0;
             let (u, _, _, _, _) = run_full_frame(&mut app, &ctx);
             pl_scroll.push(u);
         }
         let (_, pl_p50, _, pl_max, _) = stats(&pl_scroll);
 
-        app.scroll = Vec2::ZERO;
-        app.view_mode = 2;
+        app.doc.view.scroll = Vec2::ZERO;
+        app.doc.view.view_mode = 2;
         let (pb_f1, pb_t1, _, _, _) = run_full_frame(&mut app, &ctx);
         let mut pb_scroll = Vec::new();
         for _ in 0..10 {
-            app.scroll.y += 120.0;
+            app.doc.view.scroll.y += 120.0;
             let (u, _, _, _, _) = run_full_frame(&mut app, &ctx);
             pb_scroll.push(u);
         }
         let (_, pb_p50, _, pb_max, _) = stats(&pb_scroll);
-        app.view_mode = 0;
-        app.scroll = Vec2::ZERO;
+        app.doc.view.view_mode = 0;
+        app.doc.view.scroll = Vec2::ZERO;
 
         println!(
             "  [SCROLL-40V sheet[{si}]] full: mean={vm:.2} p50={vp50:.2} p95={vp95:.2} max={vmax:.2} >16ms={vgt16}/40 (tess p50={vtp50:.2} max={vtmax:.2}) | grid_only: p50={gp50:.2} p95={gp95:.2} max={gmax:.2} >16ms={ggt16}/40"
@@ -580,9 +580,9 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
     // 5) Interactive Operations on Densest Sheet
     // ------------------------------------------------------------------
     app.switch_sheet_view(densest_sheet);
-    app.scroll = Vec2::ZERO;
-    app.zoom = 1.0;
-    app.view_mode = 0;
+    app.doc.view.scroll = Vec2::ZERO;
+    app.doc.view.zoom = 1.0;
+    app.doc.view.view_mode = 0;
     let _ = run_full_frame(&mut app, &ctx);
     let bounds = app.wb.sheets[densest_sheet].used_bounds().unwrap_or((0, 0, 50, 10));
     let (ur1, uc1, ur2, uc2) = bounds;
@@ -711,7 +711,7 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
             scope: scope_val,
             ..Default::default()
         };
-        app.find_navigation = None;
+        app.find_jobs.find_navigation = None;
         app.sel = (0, 0);
         app.sel_end = (0, 0);
         let t_f1 = Instant::now();
@@ -736,7 +736,7 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
             "  [FIND {scope_label}] needle={sample_needle:?} hits={hits} | first_ui={f1_ui_ms:.2}ms total_index={f1_total_ms:.2}ms | cached_next_avg={next5_avg:.3}ms | find_all={fall_ms:.2}ms"
         );
     }
-    app.find_navigation = None;
+    app.find_jobs.find_navigation = None;
     app.find.find_all_open = false;
 
     // 5d. Selection Stats (whole column & Ctrl+A region)
@@ -745,7 +745,7 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
     let (sel_col_f1, _, _, _, _) = run_full_frame(&mut app, &ctx);
     let t_stat_wait = Instant::now();
     let stat_deadline = Instant::now() + Duration::from_secs(15);
-    while app.stats_job.is_some() && Instant::now() < stat_deadline {
+    while app.caches.stats_job.is_some() && Instant::now() < stat_deadline {
         let _ = run_full_frame(&mut app, &ctx);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -840,18 +840,18 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
     // Mark dirty and measure UI-thread audit prep + start_save + background completion
     app.wb.dirty = true;
     let t_audit_prep = Instant::now();
-    let my_name = app.my_name.clone();
-    let mut kp_cache = app.audit_keypair.clone();
+    let my_name = app.app.my_name.clone();
+    let mut kp_cache = app.app.audit_keypair.clone();
     SheetApp::prepare_audit_save_ctx_for(
         &app.wb,
-        &app.audit_state,
+        &app.doc.audit.audit_state,
         &mut app.tasks,
         app.net.as_ref(),
         &my_name,
         &mut kp_cache,
-        app.rev.len(),
+        app.doc.audit.rev.len(),
     );
-    app.audit_keypair = kp_cache;
+    app.app.audit_keypair = kp_cache;
     let audit_prep_ui_ms = ms(t_audit_prep.elapsed());
 
     let t_start_save = Instant::now();
@@ -935,8 +935,8 @@ fn perf_app_probe() {
 fn open_and_settle(path: &Path) -> (egui::Context, SheetApp) {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = false;
-    app.autosave = false;
+    app.workspace.show_start = false;
+    app.app.autosave = false;
     app.open_path(path.to_path_buf());
     let deadline = Instant::now() + Duration::from_secs(120);
     while (app.tasks.open_rx.is_some() || app.tasks.open_aux_rx.is_some())
@@ -1005,7 +1005,7 @@ fn perf_app_probe_drilldown() {
         // 1d. Full SheetApp first frame AFTER fonts already initialized vs brand-new ctx
         let ctx_pre = egui::Context::default();
         let mut app_pre = SheetApp::new_with_context(&ctx_pre, None);
-        app_pre.show_start = false;
+        app_pre.workspace.show_start = false;
         let _ = ctx_pre.run(raw(), |_| {}); // warm epaint::Fonts BEFORE SheetApp::update
         let (pre_u0, pre_t0, _, _, _) = run_full_frame(&mut app_pre, &ctx_pre);
         let (pre_u1, pre_t1, _, _, _) = run_full_frame(&mut app_pre, &ctx_pre);
@@ -1168,7 +1168,7 @@ fn perf_app_probe_drilldown() {
 
         // Micro-time each worker step directly!
         let mut snap = app.wb.clone();
-        let base_opt = app.audit_state.baseline.as_deref().cloned();
+        let base_opt = app.doc.audit.audit_state.baseline.as_deref().cloned();
         let kp = crate::audit_store::load_or_create_device_keypair().unwrap();
         let author = crate::audit_store::current_author("tester", &kp);
 
@@ -1234,19 +1234,19 @@ fn perf_app_probe_drilldown() {
         // Now run real App Save #1 (auto-enable audit) and Save #2 (steady-state incremental audit)
         let run_app_save = |app: &mut SheetApp, dst: &Path| -> (f64, f64, f64, u64) {
             app.wb.dirty = true;
-            let my_name = app.my_name.clone();
-            let mut kpc = app.audit_keypair.clone();
+            let my_name = app.app.my_name.clone();
+            let mut kpc = app.app.audit_keypair.clone();
             let t_ap = Instant::now();
             SheetApp::prepare_audit_save_ctx_for(
                 &app.wb,
-                &app.audit_state,
+                &app.doc.audit.audit_state,
                 &mut app.tasks,
                 app.net.as_ref(),
                 &my_name,
                 &mut kpc,
-                app.rev.len(),
+                app.doc.audit.rev.len(),
             );
-            app.audit_keypair = kpc;
+            app.app.audit_keypair = kpc;
             let ap_ms = ms(t_ap.elapsed());
             let t_ss = Instant::now();
             app.tasks.start_save(&mut app.wb, dst.to_path_buf());
@@ -1371,13 +1371,13 @@ fn perf_app_probe_drilldown() {
         for si in [78usize, cf_sheets.first().map(|x| x.0).unwrap_or(10)] {
             if si >= app.wb.sheets.len() { continue; }
             app.switch_sheet_view(si);
-            app.scroll = Vec2::ZERO;
+            app.doc.view.scroll = Vec2::ZERO;
             let (f1, t1, _, _, _) = run_full_frame(&mut app, &ctx);
             let (f2, t2, _, _, _) = run_full_frame(&mut app, &ctx);
             let (f3, _, _, _, _) = run_full_frame(&mut app, &ctx);
             let mut scr = Vec::new();
             for _ in 0..20 {
-                app.scroll.y += 60.0;
+                app.doc.view.scroll.y += 60.0;
                 let (u, _, _, _, _) = run_full_frame(&mut app, &ctx);
                 scr.push(u);
             }
@@ -1404,19 +1404,19 @@ fn perf_app_probe_drilldown() {
         app.wb.sheet_mut(2).hidden_rows.clear();
         app.wb.sheet_mut(2).hidden_rows_user.clear();
         app.doc_gen += 1;
-        app.cf_stats_gen = u64::MAX;
-        app.scroll = Vec2::ZERO;
+        app.caches.cf_stats_gen = u64::MAX;
+        app.doc.view.scroll = Vec2::ZERO;
         let (f1, t1, s1, _, _) = run_full_frame(&mut app, &ctx);
         let (f2, _, _, _, _) = run_full_frame(&mut app, &ctx);
         let mut scr = Vec::new();
         for _ in 0..40 {
-            app.scroll.y += 60.0;
+            app.doc.view.scroll.y += 60.0;
             let (u, _, _, _, _) = run_full_frame(&mut app, &ctx);
             scr.push(u);
         }
         let (_, sp50, sp95, smax, sgt16) = stats(&scr);
         // Single-cell edit on CF-heavy unfiltered sheet!
-        app.scroll = Vec2::ZERO;
+        app.doc.view.scroll = Vec2::ZERO;
         let _ = run_full_frame(&mut app, &ctx);
         app.sel = (5, 2);
         app.sel_end = (5, 2);
@@ -1487,13 +1487,13 @@ fn perf_app_probe_drilldown() {
         let _ = run_full_frame(&mut app, &ctx);
         for si in [2usize, 4, 10, 13, 15, 16, 18] {
             app.switch_sheet_view(si);
-            app.scroll = Vec2::ZERO;
+            app.doc.view.scroll = Vec2::ZERO;
             let (f1, t1, s1, m1, tr1) = run_full_frame(&mut app, &ctx);
             let (f2, t2, _, _, _) = run_full_frame(&mut app, &ctx);
             let mut scr = Vec::new();
             let mut scr_t = Vec::new();
             for _ in 0..20 {
-                app.scroll.y += 40.0;
+                app.doc.view.scroll.y += 40.0;
                 let (u, t, _, _, _) = run_full_frame(&mut app, &ctx);
                 scr.push(u);
                 scr_t.push(t);
@@ -1530,22 +1530,22 @@ fn perf_app_probe_drilldown() {
 
         // Page Layout & Page Break Preview with exact PageGeo page counts and shape explosion check
         for (vm, vname) in [(1u8, "PageLayout"), (2u8, "PageBreakPreview")] {
-            app.view_mode = vm;
-            app.scroll = Vec2::ZERO;
+            app.doc.view.view_mode = vm;
+            app.doc.view.scroll = Vec2::ZERO;
             let (f1, t1, s1, m1, tr1) = run_full_frame(&mut app, &ctx);
-            let (px, py) = app.page_geometry.as_ref().map(|(_, _, g)| (g.pages_x, g.pages_y)).unwrap_or((0, 0));
-            let max_y = app.page_geometry.as_ref().map(|(_, _, g)| g.total_h).unwrap_or(0.0);
-            app.scroll.y = max_y * 0.5;
+            let (px, py) = app.caches.page_geometry.as_ref().map(|(_, _, g)| (g.pages_x, g.pages_y)).unwrap_or((0, 0));
+            let max_y = app.caches.page_geometry.as_ref().map(|(_, _, g)| g.total_h).unwrap_or(0.0);
+            app.doc.view.scroll.y = max_y * 0.5;
             let (fm, tm, sm, _, _) = run_full_frame(&mut app, &ctx);
-            app.scroll.y = (max_y - 900.0).max(0.0);
+            app.doc.view.scroll.y = (max_y - 900.0).max(0.0);
             let (fb, tb, sb, _, _) = run_full_frame(&mut app, &ctx);
             println!(
                 "  [PAGE-DD {vname} sh16] pages={px}x{py}={} | top={f1:.2}ms(t={t1:.2},sh={s1},m={m1},tri={tr1}) | mid={fm:.2}ms(t={tm:.2},sh={sm}) | bot={fb:.2}ms(t={tb:.2},sh={sb})",
                 px * py
             );
         }
-        app.view_mode = 0;
-        app.scroll = Vec2::ZERO;
+        app.doc.view.view_mode = 0;
+        app.doc.view.scroll = Vec2::ZERO;
         let _ = run_full_frame(&mut app, &ctx);
 
         // Rapid arrow-key nav (40 steps inside viewport = pure Tier-2 viewport_hit!)
@@ -1615,17 +1615,17 @@ fn perf_app_probe_drilldown() {
             fc_items = p.list.items.len();
         }
         // Attach open popup and render frames + search typing!
-        app.filter_popup = pop0;
+        app.dialogs.data.filter_popup = pop0;
         let (fp_f1, fp_t1, _, _, _) = run_full_frame(&mut app, &ctx);
-        if let Some(p) = app.filter_popup.as_mut() {
+        if let Some(p) = app.dialogs.data.filter_popup.as_mut() {
             p.search = "00".into();
         }
         let (fp_search1, _, _, _, _) = run_full_frame(&mut app, &ctx);
-        if let Some(p) = app.filter_popup.as_mut() {
+        if let Some(p) = app.dialogs.data.filter_popup.as_mut() {
             p.search = "001".into();
         }
         let (fp_search2, _, _, _, _) = run_full_frame(&mut app, &ctx);
-        app.filter_popup = None;
+        app.dialogs.data.filter_popup = None;
         if let Some(f) = app.wb.sheet_mut(16).filter.as_mut() {
             f.allows.clear();
         }
@@ -1760,43 +1760,43 @@ fn phase2_per_sheet_render_lru_retains_caches_across_tab_switches() {
     }
     app.sheet_idx = 0;
     let _ = run_full_frame(&mut app, &ctx);
-    let cells_sh0 = app.cf_inputs.grid.cells.len();
+    let cells_sh0 = app.caches.cf_inputs.grid.cells.len();
     assert!(cells_sh0 > 0, "Sheet 0 should populate PreparedCell cache");
-    assert!(app.cf_cache.is_some(), "Sheet 0 should populate cf_cache");
+    assert!(app.caches.cf_cache.is_some(), "Sheet 0 should populate cf_cache");
 
     app.sheet_idx = 1;
     let _ = run_full_frame(&mut app, &ctx);
-    assert!(app.cf_inputs.grid.cells.len() > 0, "Sheet 1 should populate PreparedCell cache");
+    assert!(app.caches.cf_inputs.grid.cells.len() > 0, "Sheet 1 should populate PreparedCell cache");
 
     // Switch back to Sheet 0: LRU should restore Sheet 0's caches immediately.
     app.sheet_idx = 0;
     let cur_id = app.wb.sheet(0).identity;
-    app.cf_inputs.activate_sheet(
+    app.caches.cf_inputs.activate_sheet(
         cur_id,
-        app.wb_epoch,
-        &mut app.cf_stats,
-        &mut app.cf_cache,
-        &mut app.cf_stats_gen,
+        app.workspace.wb_epoch,
+        &mut app.caches.cf_stats,
+        &mut app.caches.cf_cache,
+        &mut app.caches.cf_stats_gen,
     );
     assert_eq!(
-        app.cf_inputs.grid.cells.len(),
+        app.caches.cf_inputs.grid.cells.len(),
         cells_sh0,
         "returning to Sheet 0 must restore cached PreparedCells from LRU"
     );
-    assert!(app.cf_cache.is_some(), "returning to Sheet 0 must restore cf_cache from LRU");
+    assert!(app.caches.cf_cache.is_some(), "returning to Sheet 0 must restore cf_cache from LRU");
 
     // Invalidation must clear the LRU so stale caches cannot leak after mutations.
     app.invalidate_render_and_layout_caches();
     app.sheet_idx = 1;
     let id1 = app.wb.sheet(1).identity;
-    app.cf_inputs.activate_sheet(
+    app.caches.cf_inputs.activate_sheet(
         id1,
-        app.wb_epoch,
-        &mut app.cf_stats,
-        &mut app.cf_cache,
-        &mut app.cf_stats_gen,
+        app.workspace.wb_epoch,
+        &mut app.caches.cf_stats,
+        &mut app.caches.cf_cache,
+        &mut app.caches.cf_stats_gen,
     );
-    assert!(app.cf_inputs.grid.cells.is_empty(), "invalidate_render_and_layout_caches must clear sheet LRU");
+    assert!(app.caches.cf_inputs.grid.cells.is_empty(), "invalidate_render_and_layout_caches must clear sheet LRU");
 }
 
 #[test]
@@ -1898,18 +1898,18 @@ fn phase2_async_encrypted_open_emits_needs_password_without_ui_block() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.open_path(enc_path.clone());
     assert!(
-        app.pw_prompt.is_none(),
+        app.dialogs.security.pw_prompt.is_none(),
         "open_path must not synchronously parse CFB / set pw_prompt on UI thread"
     );
     assert!(app.tasks.open_rx.is_some());
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while app.pw_prompt.is_none() && Instant::now() < deadline {
+    while app.dialogs.security.pw_prompt.is_none() && Instant::now() < deadline {
         app.poll_open();
         std::thread::sleep(Duration::from_millis(2));
     }
     let prompt = app
-        .pw_prompt
+        .dialogs.security.pw_prompt
         .as_ref()
         .expect("background open worker must emit OpenMsg::NeedsPassword");
     assert_eq!(prompt.0, enc_path);
@@ -1936,18 +1936,18 @@ fn phase2_clean_save_fast_audit_verification_preserves_chain_and_rollback_detect
 
     let save_once = |app: &mut SheetApp, dst: &Path| {
         app.wb.dirty = true;
-        let my_name = app.my_name.clone();
-        let mut kpc = app.audit_keypair.clone();
+        let my_name = app.app.my_name.clone();
+        let mut kpc = app.app.audit_keypair.clone();
         SheetApp::prepare_audit_save_ctx_for(
             &app.wb,
-            &app.audit_state,
+            &app.doc.audit.audit_state,
             &mut app.tasks,
             app.net.as_ref(),
             &my_name,
             &mut kpc,
-            app.rev.len(),
+            app.doc.audit.rev.len(),
         );
-        app.audit_keypair = kpc;
+        app.app.audit_keypair = kpc;
         app.tasks.start_save(&mut app.wb, dst.to_path_buf());
         let deadline = Instant::now() + Duration::from_secs(20);
         while app.tasks.saving.is_some() {
@@ -1962,7 +1962,7 @@ fn phase2_clean_save_fast_audit_verification_preserves_chain_and_rollback_detect
     // Save #1: auto-enables genesis + commit #2 (parallel state hashes + verify_after_clean_save).
     save_once(&mut app, &path);
     let ver1 = app
-        .audit_state
+        .doc.audit.audit_state
         .verification
         .as_ref()
         .expect("Save #1 must produce audit verification");
@@ -1982,7 +1982,7 @@ fn phase2_clean_save_fast_audit_verification_preserves_chain_and_rollback_detect
     );
     save_once(&mut app, &path);
     let ver2 = app
-        .audit_state
+        .doc.audit.audit_state
         .verification
         .as_ref()
         .expect("Save #2 must produce audit verification");
@@ -1991,7 +1991,7 @@ fn phase2_clean_save_fast_audit_verification_preserves_chain_and_rollback_detect
     assert_eq!(ver2.head_seq, 3);
 
     // Independent full verification of reloaded file must agree 100%.
-    let pk = app.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+    let pk = app.app.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
     let reloaded = sheetcore::xlsx::load(&path).unwrap();
     let full_ver = audit_store::verify_workbook_full(Some(&path), &reloaded, pk.as_deref())
         .expect("reloaded file must have audit log");
