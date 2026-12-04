@@ -1745,13 +1745,14 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/find_replace.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 53),
+    ("crates/app/src/main.rs", 35),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/print_studio.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
     ("crates/app/src/ribbon/actions.rs", 14),
+    ("crates/app/src/structural_ops.rs", 18),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 6),
     ("crates/app/src/wps_tools.rs", 6),
@@ -1792,15 +1793,17 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 78), // 含 1 处后台单变量求解闭包参数 |wb|（其余 77 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 51), // 含 1 处后台单变量求解闭包参数 |wb|（其余 50 处为 self.wb）；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
     ("crates/app/src/print_studio.rs", 1),
+    ("crates/app/src/recalc_sched.rs", 1),
     ("crates/app/src/ribbon/actions.rs", 11),
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
     ("crates/app/src/spark_edit.rs", 4),
+    ("crates/app/src/structural_ops.rs", 26),
     ("crates/app/src/validation.rs", 2),
     ("crates/app/src/workbook_views.rs", 1),
     ("crates/app/src/wps_menus.rs", 30),
@@ -2436,6 +2439,8 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/members_ui.rs",
     "crates/app/src/data_dialogs_ui.rs",
     "crates/app/src/key_dispatch.rs",
+    "crates/app/src/recalc_sched.rs",
+    "crates/app/src/structural_ops.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。

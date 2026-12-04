@@ -36,6 +36,18 @@ use border_brush::{BorderBrush, BorderHit};
 mod data_reorder;
 mod cell_shift;
 mod tx_exec;
+mod recalc_sched;
+mod structural_ops;
+pub(crate) use recalc_sched::{
+    StructuralRecalc, disposal_worker, drop_large_deps_and_collect,
+    drop_large_workbook_and_collect, replace_deps,
+};
+#[cfg(test)]
+pub(crate) use recalc_sched::bulk_edit_touches_spill_or_array_footprint;
+pub(crate) use structural_ops::{
+    OutlineGroups, apply_delete_row_intervals_wb, axis_has_zero_in_range,
+    visible_row_intervals_in_range,
+};
 mod validation;
 mod find_navigation;
 mod find_replace;
@@ -1055,105 +1067,6 @@ pub(crate) struct PicDrag {
     preview: Option<((u32, u32, u32, u32), [i64; 4])>,
 }
 
-#[derive(Default)]
-pub(crate) struct OutlineGroups {
-    rows: Vec<(u32, u32, u8)>,
-    cols: Vec<(u32, u32, u8)>,
-    row_buttons_below: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
-    row_buttons_above: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
-    col_buttons_right: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
-    col_buttons_left: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
-}
-
-impl OutlineGroups {
-    fn from_sheet(sheet: &sheetcore::model::Sheet) -> Self {
-        let rows = Self::axis(&sheet.row_levels);
-        let cols = Self::axis(&sheet.col_levels);
-        let mut row_buttons_below: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
-            std::collections::HashMap::new();
-        let mut row_buttons_above: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
-            std::collections::HashMap::new();
-        for &(gs, ge, glv) in &rows {
-            row_buttons_below
-                .entry(ge.saturating_add(1).min(sheetcore::sync::MAX_ROWS - 1))
-                .or_default()
-                .push((gs, ge, glv));
-            row_buttons_above.entry(gs.saturating_sub(1)).or_default().push((gs, ge, glv));
-        }
-        let mut col_buttons_right: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
-            std::collections::HashMap::new();
-        let mut col_buttons_left: std::collections::HashMap<u32, Vec<(u32, u32, u8)>> =
-            std::collections::HashMap::new();
-        for &(gs, ge, glv) in &cols {
-            col_buttons_right
-                .entry(ge.saturating_add(1).min(sheetcore::sync::MAX_COLS - 1))
-                .or_default()
-                .push((gs, ge, glv));
-            col_buttons_left.entry(gs.saturating_sub(1)).or_default().push((gs, ge, glv));
-        }
-        Self {
-            rows,
-            cols,
-            row_buttons_below,
-            row_buttons_above,
-            col_buttons_right,
-            col_buttons_left,
-        }
-    }
-
-    #[inline]
-    fn max_row_level(&self) -> u8 {
-        self.rows.last().map_or(0, |g| g.2)
-    }
-
-    #[inline]
-    fn max_col_level(&self) -> u8 {
-        self.cols.last().map_or(0, |g| g.2)
-    }
-
-    #[inline]
-    fn row_buttons_for(&self, r: u32, summary_below: bool) -> Option<&[(u32, u32, u8)]> {
-        let map = if summary_below { &self.row_buttons_below } else { &self.row_buttons_above };
-        map.get(&r).map(Vec::as_slice)
-    }
-
-    #[inline]
-    fn col_buttons_for(&self, c: u32, summary_right: bool) -> Option<&[(u32, u32, u8)]> {
-        let map = if summary_right { &self.col_buttons_right } else { &self.col_buttons_left };
-        map.get(&c).map(Vec::as_slice)
-    }
-
-    #[inline]
-    fn has_row_button_at(&self, r: u32, level: u8, summary_below: bool) -> bool {
-        self.row_buttons_for(r, summary_below)
-            .is_some_and(|btns| btns.iter().any(|&(_, _, lv)| lv == level))
-    }
-
-    #[inline]
-    fn has_col_button_at(&self, c: u32, level: u8, summary_right: bool) -> bool {
-        self.col_buttons_for(c, summary_right)
-            .is_some_and(|btns| btns.iter().any(|&(_, _, lv)| lv == level))
-    }
-
-    fn axis(levels: &std::collections::HashMap<u32, u8>) -> Vec<(u32, u32, u8)> {
-        let mut occupied: Vec<_> = levels.iter().map(|(&i, &depth)| (i, depth)).collect();
-        occupied.sort_unstable();
-        let mut groups: Vec<(u32, u32, u8)> = Vec::new();
-        for k in 1..=levels.values().copied().max().unwrap_or(0) {
-            for &(i, _) in occupied.iter().filter(|(_, depth)| *depth >= k) {
-                if let Some((_, last, depth)) = groups.last_mut() {
-                    if *depth == k && last.checked_add(1) == Some(i) {
-                        *last = i;
-                        continue;
-                    }
-                }
-                groups.push((i, i, k));
-            }
-        }
-        groups
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PageScaleCacheKey {
     pub sheet_identity: u64,
@@ -1243,40 +1156,6 @@ pub(crate) struct FilterPopup {
     use_cascading: bool,
 }
 
-pub(crate) fn axis_has_zero_in_range(axis: &sheetcore::layout::Axis, lo: u32, hi: u32) -> bool {
-    if lo > hi {
-        return false;
-    }
-    let spans = axis.spans();
-    let k = spans.partition_point(|s| s.end < lo);
-    if axis.default_size() > 0.0 {
-        for s in &spans[k..] {
-            if s.start > hi {
-                break;
-            }
-            if s.size <= 0.0 {
-                return true;
-            }
-        }
-        false
-    } else {
-        let mut cur = lo;
-        for s in &spans[k..] {
-            if s.start > hi {
-                break;
-            }
-            if s.start > cur || s.size <= 0.0 {
-                return true;
-            }
-            if s.end >= hi {
-                return false;
-            }
-            cur = s.end.saturating_add(1);
-        }
-        cur <= hi
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct AxisDrag {
     anchor: u32,
@@ -1329,12 +1208,6 @@ pub(crate) struct UpdateUiState {
     error: Option<String>,
     dialog_open: bool,
     dismissed_version: Option<String>,
-}
-
-enum StructuralRecalc {
-    Full,
-    Local(Vec<sheetcore::formula::deps::CellKey>),
-    Background(usize, sheetcore::structural::Structural, bool),
 }
 
 /// `CentralPanel` 前后用于同帧同步顶部编辑栏/功能区/浮窗/对话框状态的紧凑快照键（避免超过 12 元组限制）。
@@ -1397,6 +1270,488 @@ struct SheetApp {
     pub(crate) dialogs: DialogsState,
     pub(crate) caches: RenderCacheState,
     pub(crate) probes: ProbeState,
+}
+
+impl structural_ops::StructuralOpsHost for SheetApp {
+    fn ctx_mut(&mut self) -> structural_ops::StructuralOpsCtx<'_> {
+        structural_ops::StructuralOpsCtx {
+            wb: &mut self.wb,
+            undo: &mut self.undo,
+            sheet_idx: &mut self.sheet_idx,
+            sel: &mut self.sel,
+            sel_end: &mut self.sel_end,
+            doc_gen: &mut self.doc_gen,
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            tasks: &mut self.tasks,
+            net: self.net.as_ref(),
+            view: &mut self.doc.view,
+            calc: &mut self.doc.calc,
+            collab: &mut self.doc.collab,
+            status: &mut self.status,
+            is_editing: self.editing.is_some(),
+            editing_starts_with_eq: self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')),
+            wiz_pick_active: self.editor.wiz_pick.is_some(),
+            tabs: &mut self.workspace.tabs,
+            active_tab: self.workspace.active_tab,
+            selected_sheets: &mut self.interaction.selected_sheets,
+            nav_rect: &mut self.interaction.nav_rect,
+            dv_open: &mut self.interaction.dv_open,
+            last_view: self.interaction.last_view,
+            scroll_target: &mut self.interaction.scroll_target,
+            cf_stats_gen: &mut self.caches.cf_stats_gen,
+            invalid_gen: &mut self.caches.invalid_gen,
+            outline_cache: &mut self.caches.outline_cache,
+            sort_warn_dlg: &mut self.dialogs.data.sort_warn_dlg,
+        }
+    }
+
+    fn sel_rect(&self) -> (u32, u32, u32, u32) {
+        SheetApp::sel_rect(self)
+    }
+
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::sel_rects(self)
+    }
+
+    fn view_axes(&self) -> (std::sync::Arc<sheetcore::layout::Axis>, std::sync::Arc<sheetcore::layout::Axis>) {
+        SheetApp::view_axes(self)
+    }
+
+    fn cf_merge_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
+        self.caches.cf_inputs.merges.at(r, c)
+    }
+
+    fn merge_rect_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
+        SheetApp::merge_rect_at(self, r, c)
+    }
+
+    fn merge_anchor_at(&self, r: u32, c: u32) -> (u32, u32) {
+        SheetApp::merge_anchor_at(self, r, c)
+    }
+
+    fn clamp_rect_to_used(&self, rect: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+        SheetApp::clamp_rect_to_used(self, rect)
+    }
+
+    fn selected_table_sort_range(&self) -> Option<grid::CellRect> {
+        SheetApp::selected_table_sort_range(self)
+    }
+
+    fn edit_blocked(&mut self) -> bool {
+        SheetApp::edit_blocked(self)
+    }
+
+    fn waiting_for_shared_snapshot(&mut self) -> bool {
+        SheetApp::waiting_for_shared_snapshot(self)
+    }
+
+    fn prot_denied(&mut self, op: sheetcore::protection::ProtOp, what: &str) -> bool {
+        SheetApp::prot_denied(self, op, what)
+    }
+
+    fn sel_blocked_at(&self, r: u32, c: u32) -> bool {
+        SheetApp::sel_blocked_at(self, r, c)
+    }
+
+    fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool {
+        SheetApp::rect_sel_blocked(self, a, b)
+    }
+
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
+    }
+
+    fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool {
+        SheetApp::write_preflight(self, keys, what)
+    }
+
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
+        SheetApp::write_preflight_on(self, sheet, keys, what)
+    }
+
+    fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
+        SheetApp::block_unsynced_guest_edit(self, what)
+    }
+
+    fn finish_pending_edit(&mut self) -> bool {
+        SheetApp::finish_pending_edit(self)
+    }
+
+    fn commit_edit(&mut self) {
+        SheetApp::commit_edit(self, None);
+    }
+
+    fn switch_sheet_for_ref(&mut self, idx: usize) -> bool {
+        SheetApp::switch_sheet_for_ref(self, idx)
+    }
+
+    fn drop_merge_confirmation(&mut self) {
+        SheetApp::drop_merge_confirmation(self);
+    }
+
+    fn cancel_layout_drags(&mut self) {
+        SheetApp::cancel_layout_drags(self);
+    }
+
+    fn clear_internal_clip(&mut self) {
+        SheetApp::clear_internal_clip(self);
+    }
+
+    fn clear_notice_tag(&mut self, tag: &str) {
+        SheetApp::clear_notice_tag(self, tag);
+    }
+
+    fn pivot_at_sel(&self) -> Option<usize> {
+        SheetApp::pivot_at_sel(self)
+    }
+
+    fn cell_in_any_pivot(&self, sheet_idx: usize, r: u32, c: u32) -> bool {
+        SheetApp::cell_in_any_pivot(self, sheet_idx, r, c)
+    }
+
+    fn rect_overlaps_any_pivot(&self, sheet_idx: usize, rect: (u32, u32, u32, u32)) -> bool {
+        SheetApp::rect_overlaps_any_pivot(self, sheet_idx, rect)
+    }
+
+    fn structural_partially_slices_pivot(
+        &self,
+        sheet_idx: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> bool {
+        SheetApp::structural_partially_slices_pivot(self, sheet_idx, op)
+    }
+
+    fn structural_lease_conflict(
+        &self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> Option<(String, u32, u32)> {
+        SheetApp::structural_lease_conflict(self, sheet, op)
+    }
+
+    fn confirm_native_edit(&mut self, action: native_edit_ui::AxisEdit) -> bool {
+        SheetApp::confirm_native_edit(self, action)
+    }
+
+    fn only_shared_cell_edits(&self) -> bool {
+        SheetApp::only_shared_cell_edits(self)
+    }
+
+    fn only_shared_or_pending_pivot_edits(&self) -> bool {
+        SheetApp::only_shared_or_pending_pivot_edits(self)
+    }
+
+    fn is_delegated_collab_client(&self) -> bool {
+        SheetApp::is_delegated_collab_client(self)
+    }
+
+    fn sheet_layout_is_synced(&self, sh: &sheetcore::model::Sheet) -> bool {
+        SheetApp::sheet_layout_is_synced(self, sh)
+    }
+
+    fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool) {
+        SheetApp::mark_sheet_layout_synced(self, si, layout_was_clean_or_synced);
+    }
+
+    fn mark_table_filter_synced(&mut self, sheet: usize, name: &str, range: (u32, u32, u32, u32)) {
+        SheetApp::mark_table_filter_synced(self, sheet, name, range);
+    }
+
+    fn shift_collab_coordinates(&mut self, sheet: usize, op: &sheetcore::structural::Structural) {
+        SheetApp::shift_collab_coordinates(self, sheet, op);
+    }
+
+    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
+        SheetApp::txn_begin(self, keys)
+    }
+
+    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
+        SheetApp::txn_end(self, label, before);
+    }
+
+    fn execute_local_tx(
+        &mut self,
+        intent: sheetcore::tx::TxIntent,
+        label: Option<String>,
+        focus: (usize, u32, u32),
+    ) -> Result<(u64, sheetcore::tx::TxEffects), sheetcore::tx::TxError> {
+        SheetApp::execute_local_tx(self, intent, label, focus)
+    }
+
+    fn execute_local_tx_with_recalc(
+        &mut self,
+        intent: sheetcore::tx::TxIntent,
+        label: Option<String>,
+        focus: (usize, u32, u32),
+        structural_recalc: Option<StructuralRecalc>,
+    ) -> Result<(u64, sheetcore::tx::TxEffects), sheetcore::tx::TxError> {
+        SheetApp::execute_local_tx_with_recalc(self, intent, label, focus, structural_recalc)
+    }
+
+    fn apply_tx_effects(&mut self, label: &str, effects: &sheetcore::tx::TxEffects) {
+        SheetApp::apply_tx_effects(self, label, effects);
+    }
+
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit: sheetcore::undo::MetaEdit,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+    ) -> u64 {
+        SheetApp::commit_meta_tx(self, label, focus, edit, recalc, invalidate_render_caches, sync_kinds)
+    }
+
+    fn commit_structure_tx(
+        &mut self,
+        label: String,
+        focus: (usize, u32, u32),
+        before: sheetcore::undo::StructureSnapshot,
+        after: sheetcore::undo::StructureSnapshot,
+        effects: sheetcore::tx::TxEffects,
+    ) -> u64 {
+        SheetApp::commit_structure_tx(self, label, focus, before, after, effects)
+    }
+
+    fn finish_post_mutation_effects(
+        &mut self,
+        recalc: &sheetcore::tx::RecalcScope,
+        invalidate_deps: bool,
+        invalidate_render_caches: bool,
+        clear_transient_pivot_ui: bool,
+        structural_recalc: Option<StructuralRecalc>,
+    ) {
+        SheetApp::finish_post_mutation_effects(
+            self,
+            recalc,
+            invalidate_deps,
+            invalidate_render_caches,
+            clear_transient_pivot_ui,
+            structural_recalc,
+        );
+    }
+
+    fn record_table_edit(
+        &mut self,
+        label: &str,
+        deltas: Vec<sheetcore::undo::CellDelta>,
+        rich: Vec<sheetcore::tx::CellRichDelta>,
+        before: sheetcore::table::Table,
+        after: sheetcore::table::Table,
+        filter: bool,
+    ) {
+        SheetApp::record_table_edit(self, label, deltas, rich, before, after, filter);
+    }
+
+    fn replay_local_image_in_room(&mut self) -> Option<bool> {
+        SheetApp::replay_local_image_in_room(self)
+    }
+
+    fn request_room_shift_replay(
+        &mut self,
+        id: u64,
+        patch: std::sync::Arc<sheetcore::cell_shift_patch::CellShiftPatch>,
+        redo: bool,
+    ) -> bool {
+        SheetApp::request_room_shift_replay(self, id, patch, redo)
+    }
+
+    fn request_room_tx_replay(
+        &mut self,
+        id: u64,
+        patch: std::sync::Arc<sheetcore::tx::RoomTxPatch>,
+        redo: bool,
+    ) -> bool {
+        SheetApp::request_room_tx_replay(self, id, patch, redo)
+    }
+
+    fn request_room_axis_permute(
+        &mut self,
+        sheet: usize,
+        axis: sheetcore::refs::Axis,
+        from: u32,
+        n: u32,
+        drop: u32,
+    ) -> Result<bool, String> {
+        SheetApp::request_room_axis_permute(self, sheet, axis, from, n, drop)
+    }
+
+    fn broadcast_line_permutation(
+        &mut self,
+        sheet: usize,
+        order: sheetcore::data_tools::LinePermutation,
+        cells: Vec<(u32, u32, bool)>,
+    ) -> Option<u64> {
+        SheetApp::broadcast_line_permutation(self, sheet, order, cells.into_iter())
+    }
+
+    fn broadcast_pivot_sync(
+        &mut self,
+        patch: sheetcore::pivot_sync::PivotSyncPatch,
+        base_sheet_names: Vec<String>,
+        was_shared_only: bool,
+    ) {
+        SheetApp::broadcast_pivot_sync(self, patch, base_sheet_names, was_shared_only);
+    }
+
+    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::broadcast_cells(self, keys);
+    }
+
+    fn broadcast_cell_styles(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::broadcast_cell_styles(self, keys);
+    }
+
+    fn audit_on_undo(&mut self, undone_id: u64) {
+        SheetApp::audit_on_undo(self, undone_id);
+    }
+
+    fn audit_on_redo(&mut self, redone_id: u64) {
+        SheetApp::audit_on_redo(self, redone_id);
+    }
+
+    fn audit_note_structural(
+        &mut self,
+        site: Option<u32>,
+        sheet_idx: usize,
+        op: &sheetcore::structural::Structural,
+        undo_id: Option<u64>,
+    ) {
+        SheetApp::audit_note_structural(self, site, sheet_idx, op, undo_id);
+    }
+
+    fn structural_updates(
+        &self,
+        sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) -> StructuralRecalc {
+        SheetApp::structural_updates(self, sheet, op)
+    }
+
+    fn recalc_all_and_deps_adaptive(&mut self) {
+        SheetApp::recalc_all_and_deps_adaptive(self);
+    }
+
+    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::recalc_and_broadcast(self, keys);
+    }
+
+    fn recalc_filter_hidden(&mut self) {
+        SheetApp::recalc_filter_hidden(self);
+    }
+
+    fn recalc_filter_hidden_on(&mut self, sheet_idx: usize) {
+        SheetApp::recalc_filter_hidden_on(self, sheet_idx);
+    }
+
+    fn recalc_after_filter_visibility_change(&mut self, sheet_idx: usize) {
+        SheetApp::recalc_after_filter_visibility_change(self, sheet_idx);
+    }
+
+    fn run_reorder(
+        &mut self,
+        rect: (u32, u32, u32, u32),
+        operation: data_reorder::Operation,
+    ) {
+        SheetApp::run_reorder(self, rect, operation);
+    }
+
+    fn open_data_dlg_with_col(&mut self, tab: u8, preferred_col: Option<u32>) {
+        SheetApp::open_data_dlg_with_col(self, tab, preferred_col);
+    }
+
+    fn prepare_cloned_sheet_objects(
+        &self,
+        wb: &Workbook,
+        sheet: &mut sheetcore::Sheet,
+        orig_name: &str,
+    ) {
+        SheetApp::prepare_cloned_sheet_objects(wb, sheet, orig_name);
+    }
+
+    fn open_transferred_workbook_in_new_tab(&mut self, new_wb: Workbook) {
+        self.release_lock();
+        self.cancel_bg_recalc_on_switch();
+        let parked = self.park_current();
+        self.workspace.tabs[self.workspace.active_tab] = TabSlot::Parked(parked);
+        self.workspace.tabs.push(TabSlot::Active);
+        self.workspace.active_tab = self.workspace.tabs.len() - 1;
+        self.install_blank_doc_state(new_wb);
+        self.reset_editor_state();
+        self.doc_uid = next_doc_uid();
+        self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
+        self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
+        self.load_sheet_view(0);
+        self.recalc_all_and_deps_adaptive();
+    }
+}
+
+impl recalc_sched::RecalcSchedHost for SheetApp {
+    fn ctx_mut(&mut self) -> recalc_sched::RecalcSchedCtx<'_> {
+        recalc_sched::RecalcSchedCtx {
+            wb: &mut self.wb,
+            sheet_idx: self.sheet_idx,
+            sel: &mut self.sel,
+            sel_end: &mut self.sel_end,
+            extra_sel: &mut self.doc.view.extra_sel,
+            nav_rect: &mut self.interaction.nav_rect,
+            doc_gen: &mut self.doc_gen,
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            tasks: &mut self.tasks,
+            calc: &mut self.doc.calc,
+            analysis: &mut self.doc.analysis,
+            cf_stats_gen: &mut self.caches.cf_stats_gen,
+            status: &mut self.status,
+            joined_doc: self.doc.collab.joined_doc,
+            in_snapshot: self.doc.collab.in_snapshot,
+            room_lost: self.doc.collab.room_lost,
+            shared_cell_generation: &mut self.doc.collab.shared_cell_generation,
+        }
+    }
+
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::sel_rects(self)
+    }
+
+    fn sel_rect(&self) -> (u32, u32, u32, u32) {
+        SheetApp::sel_rect(self)
+    }
+
+    fn only_shared_cell_edits(&self) -> bool {
+        SheetApp::only_shared_cell_edits(self)
+    }
+
+    fn is_delegated_collab_client(&self) -> bool {
+        SheetApp::is_delegated_collab_client(self)
+    }
+
+    fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String> {
+        SheetApp::sync_xlinks_from_open_tabs_inline(self)
+    }
+
+    fn ai_recalculated(&mut self, gen_at: u64) {
+        SheetApp::ai_recalculated(self, gen_at);
+    }
+
+    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::broadcast_cells(self, keys);
+    }
+
+    fn push_goto_history(&mut self, si: usize, r: u32, c: u32) {
+        SheetApp::push_goto_history(self, si, r, c);
+    }
+
+    fn switch_sheet_view(&mut self, idx: usize) -> bool {
+        SheetApp::switch_sheet_view(self, idx)
+    }
+
+    fn ensure_visible(&mut self) {
+        SheetApp::ensure_visible(self);
+    }
 }
 
 impl fill_ops::FillOpHost for SheetApp {
@@ -3819,82 +4174,16 @@ impl SheetApp {
     /// 手动全量重算：复制一份到后台算，界面不冻结。
     /// 显式 F9/“开始计算”必须绕过 calcMode=manual；算完仍保留手动模式标记。
     fn recalc_all_async(&mut self) {
-        self.recalc_async(None);
+        recalc_sched::recalc_all_async(self);
     }
 
     /// “计算工作表”：只把当前表及其下游拉进重算范围。
     fn recalc_sheet_async(&mut self, sheet: usize) {
-        self.recalc_async(Some(sheet));
+        recalc_sched::recalc_sheet_async(self, sheet);
     }
 
     fn recalc_async(&mut self, sheet: Option<usize>) {
-        if self.tasks.open_rx.is_some() || self.tasks.busy {
-            self.status = "正在加载或重算，稍后再试".into();
-            return;
-        }
-        let wb = self.wb.clone();
-        self.tasks.open_recalc_revs = wb.sheets.iter().map(|s| s.cell_revision()).collect();
-        let epoch = self.workspace.wb_epoch;
-        let doc_gen = self.doc_gen;
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.tasks.open_rx = Some(rx);
-        self.tasks.busy = true;
-        self.status = match sheet {
-            Some(_) => "正在后台重算当前工作表…".into(),
-            None => "正在后台重算全部公式…".into(),
-        };
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        self.tasks.recalc_cancel = Some(cancel.clone());
-        self.tasks.recalc_done = Some(done.clone());
-        self.tasks.recalc_total = Some(total.clone());
-        open_formulas::spawn_calculation(tx.clone(), move || {
-            #[cfg(panic = "unwind")]
-            let tx2 = tx.clone();
-            let run_recalc = move || {
-            use std::sync::atomic::Ordering;
-            let mut wb = wb;
-            let manual = wb.calc_manual;
-            wb.calc_manual = false;
-            let finished_all = match sheet {
-                Some(si) => sheetcore::formula::recalc_sheet_with_progress(
-                    &mut wb,
-                    si,
-                    Some(&cancel),
-                    Some((&done, &total)),
-                )
-                .is_some(),
-                None => sheetcore::formula::recalc_all_force_impl(
-                    &mut wb,
-                    Some(&cancel),
-                    Some((&done, &total)),
-                ),
-            };
-            if !finished_all || cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(OpenMsg::RecalcCancelled);
-                return;
-            }
-            wb.calc_manual = manual;
-            // 单表重算只清该表；全量重算由 recalc_all_force 清空。
-            let deps = if sheet.is_none() { sheetcore::formula::deps::Deps::build_after_recalc(&wb) }
-                else { sheetcore::formula::deps::Deps::build(&wb) };
-            let _ = tx.send(OpenMsg::RecalcedWb(Box::new(wb), Box::new(deps), epoch, doc_gen, sheet.is_none()));
-            };
-            #[cfg(panic = "unwind")]
-            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_recalc)) {
-                let msg = p
-                    .downcast_ref::<&str>()
-                    .map(|x| x.to_string())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "未知 panic".to_string());
-                let _ = tx2.send(OpenMsg::Failed(format!(
-                    "后台重算异常退出（panic）：{msg}"
-                )));
-            }
-            #[cfg(not(panic = "unwind"))]
-            run_recalc();
-        });
+        recalc_sched::recalc_async(self, sheet);
     }
 
     fn is_biff8_compat_inplace_open(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
@@ -6625,46 +6914,16 @@ impl SheetApp {
     }
 
     fn retire_struct_history(&mut self) {
-        self.doc.collab.history_planted = self.doc.collab.struct_history.len();
-        self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
+        structural_ops::retire_struct_history(self);
     }
 
     fn reset_struct_history(&mut self) {
-        self.doc.collab.struct_history.clear();
-        self.doc.collab.history_planted = 0;
-        self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
+        structural_ops::reset_struct_history(self);
     }
 
     /// 把远端做过的结构改动套到当前工作簿上。
-    /// 文件每次重新读入（Loaded/Recalced）都会得到「未改结构」的版本，
-    /// 所以换过一次就要从头再套一遍。
-    /// 快照接收期间（`self.in_snapshot`）暂不执行，交由 `SnapshotDone` 统一按权威边界结算。
     fn sync_history(&mut self) {
-        if self.doc.collab.in_snapshot || self.doc.collab.struct_history.is_empty() {
-            return;
-        }
-        if self.workspace.wb_epoch != self.doc.collab.history_last_epoch {
-            self.doc.collab.history_planted = 0;
-            self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
-        }
-        if self.doc.collab.history_planted >= self.doc.collab.struct_history.len() {
-            return;
-        }
-        let items: Vec<(usize, sheetcore::structural::Structural)> =
-            self.doc.collab.struct_history[self.doc.collab.history_planted..].to_vec();
-        for (sheet, op) in items.iter() {
-            if *sheet < self.wb.sheets.len() {
-                // 格子由快照给（已经是新坐标），这里只搬合并/条件格式等结构
-                self.wb
-                    .sheet_mut(*sheet)
-                    .apply_structural_structure_only(op);
-            }
-        }
-        for sheet in items.iter().map(|(sheet, _)| *sheet).collect::<std::collections::HashSet<_>>() {
-            self.wb.refresh_table_filter_rows(sheet);
-        }
-        self.doc.collab.history_planted = self.doc.collab.struct_history.len();
-        self.doc_gen = self.doc_gen.wrapping_add(1);
+        structural_ops::sync_history(self);
     }
 
     fn lock_now(&self) -> u64 {
@@ -7090,20 +7349,8 @@ impl SheetApp {
         self.wb.encryption.is_some() || self.wb.source_encryption.is_some()
     }
 
-    fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Workbook) {
-        // The callers have checked the document generation. A save can still
-        // acknowledge sheet edits and adopt a new path during that generation.
-        for (live, result) in wb.sheets.iter_mut().zip(&mut calculated.sheets) {
-            if live.identity == result.identity {
-                live.take_calculation(result);
-                std::mem::swap(live, result);
-            }
-        }
-        wb.sheets = calculated.sheets;
-        // The open worker also refreshes external link caches before evaluation.
-        wb.links = calculated.links;
-        wb.calc_pending = calculated.calc_pending;
-        wb.calc_pending_sheets = calculated.calc_pending_sheets;
+    fn apply_recalculated_workbook(wb: &mut Workbook, calculated: Workbook) {
+        recalc_sched::apply_recalculated_workbook(wb, calculated);
     }
 
     fn set_workbook_open_password(&mut self, password: String) {
@@ -7291,469 +7538,54 @@ impl SheetApp {
     }
 
     fn ensure_deps_ready_or_bg(&mut self) {
-        let total_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
-        if total_cells <= 1_200 {
-            if !self.doc.calc.deps_built || self.doc.calc.deps.is_empty() {
-                let has_formula = self
-                    .wb
-                    .sheets
-                    .iter()
-                    .any(|s| s.has_formulas());
-                if has_formula {
-                    self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
-                }
-                self.doc.calc.deps_built = true;
-                self.doc.calc.bg_deps_rx = None;
-            }
-            return;
-        }
-        if self.doc.calc.deps_built {
-            return;
-        }
-        // The open worker is already building the dependency graph in the background;
-        // never spawn a second redundant full-workbook `Deps::build` competing for CPU/RAM.
-        if self.tasks.open_rx.is_some() && !self.doc.collab.joined_doc && !self.doc.collab.in_snapshot {
-            return;
-        }
-        let has_any_formula = self
-            .wb
-            .sheets
-            .iter()
-            .any(|s| s.has_formulas());
-        if !has_any_formula {
-            self.set_deps(sheetcore::formula::deps::Deps::empty().into());
-            self.doc.calc.deps_built = true;
-            self.doc.calc.bg_deps_rx = None;
-            return;
-        }
-        if self.doc.calc.bg_deps_rx.is_none() {
-            let sk = self.wb.clone();
-            let uid = self.doc_uid;
-            let epoch = self.workspace.wb_epoch;
-            let generation = self.doc_gen;
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.doc.calc.bg_deps_rx = Some(rx);
-            std::thread::spawn(move || {
-                let deps = sheetcore::formula::deps::Deps::build(&sk);
-                let _ = tx.send((uid, epoch, generation, Box::new(deps)));
-            });
-        }
+        recalc_sched::ensure_deps_ready_or_bg(self);
     }
 
     pub(crate) fn set_deps(&mut self, new_deps: std::sync::Arc<sheetcore::formula::deps::Deps>) {
-        replace_deps(&mut self.doc.calc.deps, new_deps);
-        self.doc.calc.pending_dep_updates.clear();
+        recalc_sched::set_deps(self, new_deps);
     }
 
-    /// Return `Some(Arc<Deps>)` for a save/AI background worker ONLY when `deps_built` is true and
-    /// all queued `pending_dep_updates` have been flushed into `self.deps`. Returns `None` if an
-    /// active worker still holds an `Arc<Deps>` while formula edits are pending so saves/AI never
-    /// compute with a stale dependency graph.
     pub(crate) fn fresh_deps_for_worker(
         &mut self,
     ) -> Option<std::sync::Arc<sheetcore::formula::deps::Deps>> {
-        (self.doc.calc.deps_built && self.flush_pending_dep_updates()).then(|| self.doc.calc.deps.clone())
+        recalc_sched::fresh_deps_for_worker(self)
     }
 
     fn request_silent_bg_recalc(&mut self) {
-        if self.tasks.open_rx.is_some() {
-            self.doc.calc.open_edited_keys_overflow = true;
-        }
-        self.tasks.structural_recalc = None;
-        self.tasks.needs_full = true;
-        self.tasks.dirty_recalc_seeds.clear();
-        self.cancel_silent_recalc();
+        recalc_sched::request_silent_bg_recalc(self);
     }
 
     fn update_dependency(&mut self, key: sheetcore::formula::deps::CellKey) {
-        if !self.doc.calc.deps.cell_needs_update(&self.wb, key) {
-            return;
-        }
-        if std::sync::Arc::strong_count(&self.doc.calc.deps) > 1 {
-            self.doc.calc.pending_dep_updates.push(key);
-        } else {
-            std::sync::Arc::make_mut(&mut self.doc.calc.deps).update_cell(&self.wb, key);
-        }
+        recalc_sched::update_dependency(self, key);
     }
 
-    /// Flush queued incremental dependency updates once no background worker shares `Arc<Deps>`.
-    /// Returns `true` when `self.deps` is fully up to date (or empty), `false` if a worker still holds it.
     fn flush_pending_dep_updates(&mut self) -> bool {
-        if self.doc.calc.pending_dep_updates.is_empty() {
-            return true;
-        }
-        if !self.doc.calc.deps_built {
-            self.doc.calc.pending_dep_updates.clear();
-            return true;
-        }
-        if std::sync::Arc::strong_count(&self.doc.calc.deps) > 1 {
-            return false;
-        }
-        let mut pending = std::mem::take(&mut self.doc.calc.pending_dep_updates);
-        pending.sort_unstable();
-        pending.dedup();
-        let deps = std::sync::Arc::make_mut(&mut self.doc.calc.deps);
-        for key in pending {
-            if deps.cell_needs_update(&self.wb, key) {
-                deps.update_cell(&self.wb, key);
-            }
-            let has_spill = self
-                .wb
-                .sheets
-                .get(key.0)
-                .is_some_and(|sh| {
-                    sh.spill_shapes
-                        .contains_key(&sheetcore::model::CellRef::new(key.1, key.2))
-                });
-            if has_spill || deps.tracks_spill(key) {
-                deps.refresh_spill_watch(&self.wb, key);
-            }
-        }
-        true
+        recalc_sched::flush_pending_dep_updates(self)
     }
 
     fn cancel_silent_recalc(&mut self) {
-        if let Some(c) = self.doc.calc.bg_recalc_cancel.take() {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.doc.calc.bg_recalc_rx = None;
+        recalc_sched::cancel_silent_recalc(self);
     }
 
     fn poll_silent_recalc(&mut self) {
-        self.flush_pending_dep_updates();
-        if self.tasks.saving.is_some() && self.tasks.recalc_pending() {
-            self.cancel_silent_recalc();
-        }
-        if let Some(rx) = &self.doc.calc.bg_deps_rx {
-            match rx.try_recv() {
-                Ok((uid, epoch, _generation, mut deps)) => {
-                    if uid == self.doc_uid && epoch == self.workspace.wb_epoch {
-                        // 即使期间有小批量编辑或改格式，只增量更新并发改动过的单元，绝不丢弃整份依赖图
-                        for &k in &self.doc.calc.bg_recalc_concurrent_edits {
-                            if deps.cell_needs_update(&self.wb, k) {
-                                deps.update_cell(&self.wb, k);
-                            }
-                        }
-                        for k in std::mem::take(&mut self.doc.calc.pending_dep_updates) {
-                            if deps.cell_needs_update(&self.wb, k) {
-                                deps.update_cell(&self.wb, k);
-                            }
-                        }
-                        replace_deps(&mut self.doc.calc.deps, deps.into());
-                        self.doc.calc.deps_built = true;
-                    } else {
-                        drop_large_deps_and_collect(deps.into());
-                    }
-                    self.doc.calc.bg_deps_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.doc.calc.bg_deps_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.doc.calc.bg_recalc_rx {
-            match rx.try_recv() {
-                Ok((uid, epoch, gen_at, calculated, d)) => {
-                    self.doc.calc.bg_recalc_rx = None;
-                    self.doc.calc.bg_recalc_cancel = None;
-                    let concurrent = std::mem::take(&mut self.doc.calc.bg_recalc_concurrent_edits);
-                    // 按单元版本与依赖闭包增量采纳：纯格式变更与无关单元格的并发编辑不再丢弃整份后台重算结果！
-                    if uid == self.doc_uid && epoch == self.workspace.wb_epoch {
-                        let graph_ref = d.as_deref().or_else(|| self.doc.calc.deps_built.then_some(self.doc.calc.deps.as_ref()));
-                        let outcome = calculated.apply_with_deps_and_edits(
-                            &mut self.wb,
-                            graph_ref,
-                            &concurrent,
-                        );
-                        if let Some(mut d) = d {
-                            for &k in &concurrent {
-                                if d.cell_needs_update(&self.wb, k) {
-                                    d.update_cell(&self.wb, k);
-                                }
-                            }
-                            for k in std::mem::take(&mut self.doc.calc.pending_dep_updates) {
-                                if d.cell_needs_update(&self.wb, k) {
-                                    d.update_cell(&self.wb, k);
-                                }
-                            }
-                            replace_deps(&mut self.doc.calc.deps, d.into());
-                            self.doc.calc.deps_built = true;
-                        } else {
-                            self.flush_pending_dep_updates();
-                        }
-                        match outcome {
-                            document_tasks::ApplyOutcome::FullySynced => {
-                                self.tasks.needs_full = false;
-                                self.tasks.structural_recalc = None;
-                                self.tasks.dirty_recalc_seeds.clear();
-                                self.doc.calc.bg_recalc_first_dirty = None;
-                                self.doc.calc.deps_built = true;
-                                self.caches.cf_stats_gen = u64::MAX;
-                                let same_gen = gen_at == self.doc_gen;
-                                self.doc_gen = self.doc_gen.wrapping_add(1);
-                                if same_gen {
-                                    self.ai_recalculated(gen_at);
-                                }
-                            }
-                            document_tasks::ApplyOutcome::PartialUntaintedAdopted
-                                if !concurrent.is_empty() && self.doc.calc.deps_built =>
-                            {
-                                // 其余工作表与无关单元格已完成写回，仅对并发编辑过的种子运行带时间预算的
-                                // `recalc_interactive_plan`；超预算或闭包过大时立刻派发后台增量重算，绝不在 UI 线程卡死。
-                                let mut seeds = concurrent;
-                                seeds.extend(self.tasks.dirty_recalc_seeds.iter().copied());
-                                seeds.sort_unstable();
-                                seeds.dedup();
-                                let deps_fresh = self.flush_pending_dep_updates();
-                                if self.doc.calc.manual_calc || self.wb.calc_manual {
-                                    self.wb.calc_manual = true;
-                                    self.tasks.needs_full = !deps_fresh;
-                                    self.tasks.structural_recalc = None;
-                                    self.tasks.dirty_recalc_seeds.clear();
-                                    self.doc.calc.bg_recalc_first_dirty = None;
-                                    if deps_fresh {
-                                        sheetcore::formula::mark_pending(
-                                            &mut self.wb,
-                                            &self.doc.calc.deps,
-                                            &seeds,
-                                        );
-                                    } else {
-                                        self.wb.calc_pending = true;
-                                        self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
-                                    }
-                                } else {
-                                    let plan = if deps_fresh {
-                                        sheetcore::formula::recalc_interactive_plan(
-                                            &mut self.wb,
-                                            &self.doc.calc.deps,
-                                            &seeds,
-                                            true,
-                                        )
-                                    } else {
-                                        sheetcore::formula::InteractiveRecalc::BackgroundDirty
-                                    };
-                                    match plan {
-                                        sheetcore::formula::InteractiveRecalc::Complete => {
-                                            self.tasks.needs_full = false;
-                                            self.tasks.structural_recalc = None;
-                                            self.tasks.dirty_recalc_seeds.clear();
-                                            self.doc.calc.bg_recalc_first_dirty = None;
-                                            self.wb.calc_pending = false;
-                                            self.wb.calc_pending_sheets.clear();
-                                            self.wb.mark_recalc_synced();
-                                        }
-                                        sheetcore::formula::InteractiveRecalc::BackgroundDirty => {
-                                            self.tasks.needs_full = false;
-                                            self.tasks.structural_recalc = None;
-                                            self.tasks.dirty_recalc_seeds.extend(seeds);
-                                            self.wb.calc_pending = true;
-                                            self.doc.calc.bg_recalc_first_dirty = Some(std::time::Instant::now());
-                                            if self.doc.calc.bg_recalc_rx.is_none()
-                                                && !self.tasks.busy
-                                                && self.tasks.saving.is_none()
-                                                && !self.doc.calc.manual_calc
-                                                && !self.wb.calc_manual
-                                                && self.flush_pending_dep_updates()
-                                            {
-                                                let wake = self.doc.calc.bg_recalc_wake.clone();
-                                                self.spawn_silent_recalc_worker(wake);
-                                            }
-                                        }
-                                        sheetcore::formula::InteractiveRecalc::BackgroundFull => {
-                                            self.tasks.needs_full = true;
-                                            self.tasks.structural_recalc = None;
-                                            self.wb.calc_pending = true;
-                                            self.doc.calc.bg_recalc_first_dirty = Some(std::time::Instant::now());
-                                            if self.doc.calc.bg_recalc_rx.is_none()
-                                                && !self.tasks.busy
-                                                && self.tasks.saving.is_none()
-                                                && !self.doc.calc.manual_calc
-                                                && !self.wb.calc_manual
-                                            {
-                                                let wake = self.doc.calc.bg_recalc_wake.clone();
-                                                self.spawn_silent_recalc_worker(wake);
-                                            }
-                                        }
-                                    }
-                                }
-                                self.caches.cf_stats_gen = u64::MAX;
-                                self.doc_gen = self.doc_gen.wrapping_add(1);
-                            }
-                            _ => {
-                                // 未能覆盖全部工作表（含动态数组溢出/迭代计算/未知动态依赖或并发结构变更）：
-                                // 绝不清掉 needs_full，确保继续后台全算且期间保存仍写 fullCalcOnLoad="1"。
-                                self.tasks.needs_full = true;
-                                self.wb.calc_pending = true;
-                                self.doc.calc.bg_recalc_first_dirty = Some(std::time::Instant::now());
-                                if gen_at == self.doc_gen {
-                                    self.doc.calc.deps_built = false;
-                                    self.request_silent_bg_recalc();
-                                }
-                                self.caches.cf_stats_gen = u64::MAX;
-                                self.doc_gen = self.doc_gen.wrapping_add(1);
-                            }
-                        }
-                    } else {
-                        drop_large_workbook_and_collect(*calculated.workbook);
-                        if let Some(d) = d {
-                            drop_large_deps_and_collect(d.into());
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.doc.calc.bg_recalc_rx = None;
-                    self.doc.calc.bg_recalc_cancel = None;
-                    self.doc.calc.bg_recalc_concurrent_edits.clear();
-                }
-            }
-        }
+        recalc_sched::poll_silent_recalc(self);
     }
 
     /// Formulas done / total of the running full background recalculation, if known.
     fn silent_recalc_progress(&self) -> Option<(usize, usize)> {
-        use std::sync::atomic::Ordering;
-        let total = self.doc.calc.bg_recalc_progress.1.load(Ordering::Relaxed);
-        (self.doc.calc.bg_recalc_rx.is_some() && total > 0)
-            .then(|| (self.doc.calc.bg_recalc_progress.0.load(Ordering::Relaxed), total))
+        recalc_sched::silent_recalc_progress(&self.doc.calc)
     }
 
     fn spawn_silent_recalc_worker(&mut self, wake: Option<egui::Context>) {
-        self.doc.calc.bg_recalc_concurrent_edits.clear();
-        self.doc.calc.bg_recalc_first_dirty = None;
-        let wb_now = self.wb.clone();
-        let revisions = wb_now.sheets.iter().map(|sh| sh.cell_revision()).collect();
-        let incremental = (!self.tasks.needs_full && self.doc.calc.deps_built).then(|| {
-            let seeds: Vec<_> = self.tasks.dirty_recalc_seeds.iter().copied().collect();
-            (self.doc.calc.deps.clone(), seeds)
-        });
-        let structure = self
-            .tasks
-            .structural_recalc
-            .as_ref()
-            .filter(|s| s.generation == self.doc_gen)
-            .cloned();
-        let uid = self.doc_uid;
-        let epoch = self.workspace.wb_epoch;
-        let doc_gen = self.doc_gen;
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.doc.calc.bg_recalc_cancel = Some(cancel.clone());
-        let progress: std::sync::Arc<(
-            std::sync::atomic::AtomicUsize,
-            std::sync::atomic::AtomicUsize,
-        )> = Default::default();
-        self.doc.calc.bg_recalc_progress = progress.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.doc.calc.bg_recalc_rx = Some(rx);
-        std::thread::spawn(move || {
-            use std::sync::atomic::Ordering;
-            let mut wb2 = wb_now;
-            let rebuilt = if let Some((deps, seeds)) = incremental {
-                if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
-                    return;
-                }
-                None
-            } else if let Some(structure) = structure {
-                match structure.apply(&mut wb2, &cancel) {
-                    Some(index) => Some(Box::new(index)),
-                    None if cancel.load(Ordering::Relaxed) => return,
-                    None => {
-                        let (done, total): &(
-                            std::sync::atomic::AtomicUsize,
-                            std::sync::atomic::AtomicUsize,
-                        ) = &progress;
-                        if !sheetcore::formula::recalc_all_force_impl(
-                            &mut wb2,
-                            Some(&cancel),
-                            Some((done, total)),
-                        ) {
-                            return;
-                        }
-                        Some(Box::new(sheetcore::formula::deps::Deps::build_after_recalc(
-                            &wb2,
-                        )))
-                    }
-                }
-            } else {
-                let (done, total): &(
-                    std::sync::atomic::AtomicUsize,
-                    std::sync::atomic::AtomicUsize,
-                ) = &progress;
-                if !sheetcore::formula::recalc_all_force_impl(
-                    &mut wb2,
-                    Some(&cancel),
-                    Some((done, total)),
-                ) || cancel.load(Ordering::Relaxed)
-                {
-                    return;
-                }
-                Some(Box::new(sheetcore::formula::deps::Deps::build_after_recalc(
-                    &wb2,
-                )))
-            };
-            if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send((
-                    uid,
-                    epoch,
-                    doc_gen,
-                    CalculatedSnapshot {
-                        revisions,
-                        workbook: Box::new(wb2),
-                    },
-                    rebuilt,
-                ));
-                if let Some(wake) = wake {
-                    wake.request_repaint();
-                }
-            }
-        });
+        recalc_sched::spawn_silent_recalc_worker(self, wake);
     }
 
     fn start_silent_recalc(&mut self, ctx: &egui::Context) {
-        self.doc.calc.bg_recalc_wake = Some(ctx.clone());
-        // The open worker owns the first calculation. Edits made meanwhile remain pending.
-        if self.tasks.open_path.is_some() && !self.doc.collab.joined_doc && !self.doc.collab.in_snapshot {
-            return;
-        }
-        // The assistant waits for this job instead of calculating its own copy.
-        let pending_recalc = !self.doc.calc.manual_calc && !self.wb.calc_manual && self.tasks.recalc_pending();
-        if pending_recalc && self.doc.calc.bg_recalc_first_dirty.is_none() {
-            self.doc.calc.bg_recalc_first_dirty = Some(std::time::Instant::now());
-        }
-        let debounce_ready = self
-            .tasks
-            .last_edit
-            .map(|t| t.elapsed().as_millis() >= 250)
-            .unwrap_or(true)
-            || self
-                .doc.calc.bg_recalc_first_dirty
-                .is_some_and(|t| t.elapsed().as_millis() >= 1_500);
-        if pending_recalc
-            && self.doc.calc.bg_recalc_rx.is_none()
-            && !self.tasks.busy
-            && self.tasks.saving.is_none()
-            && debounce_ready
-        {
-            if !self.tasks.needs_full && self.doc.calc.deps_built && !self.flush_pending_dep_updates() {
-                // Previous cancelled worker is still unwinding its `Arc<Deps>`; wait briefly so
-                // pending incremental updates apply in-place without cloning `Deps` on UI thread.
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                return;
-            }
-            self.spawn_silent_recalc_worker(Some(ctx.clone()));
-        } else if pending_recalc && self.doc.calc.bg_recalc_rx.is_none() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(260));
-        }
+        recalc_sched::start_silent_recalc(self, ctx);
     }
 
     fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]) {
-        self.fast_recalc_cells_with_deadline(
-            keys,
-            std::time::Instant::now() + sheetcore::formula::INTERACTIVE_FRAME_BUDGET,
-            false,
-            false,
-        );
+        recalc_sched::fast_recalc_cells(self, keys);
     }
 
     pub(crate) fn fast_recalc_cells_with_deadline(
@@ -7763,164 +7595,13 @@ impl SheetApp {
         seeds_already_evaluated: bool,
         deps_already_updated: bool,
     ) {
-        if keys.is_empty() {
-            return;
-        }
-        if !self.wb.links.is_empty() {
-            let _ = self.sync_xlinks_from_open_tabs_inline();
-        }
-        if self.tasks.open_rx.is_some() && !self.doc.calc.deps_built && !self.doc.collab.joined_doc && !self.doc.collab.in_snapshot {
-            if !self.doc.calc.open_edited_keys_overflow {
-                // Verify no untracked mutation occurred on any sheet outside `keys`, then advance
-                // `open_tracked_revs` for the sheets touched by this `fast_recalc_cells` call.
-                let mut touched_sheets = Vec::new();
-                for &(si, _, _) in keys {
-                    if !touched_sheets.contains(&si) {
-                        touched_sheets.push(si);
-                    }
-                }
-                let other_sheets_clean = self.tasks.open_tracked_revs.len() == self.wb.sheets.len()
-                    && self.wb.sheets.iter().enumerate().all(|(si, sh)| {
-                        touched_sheets.contains(&si)
-                            || sh.cell_revision() == self.tasks.open_tracked_revs[si]
-                    });
-                if !other_sheets_clean
-                    || self.doc.calc.open_edited_keys.len().saturating_add(keys.len()) > 2_048
-                {
-                    self.doc.calc.open_edited_keys.clear();
-                    self.doc.calc.open_edited_keys_overflow = true;
-                } else {
-                    self.doc.calc.open_edited_keys.extend(keys.iter().copied());
-                    for si in touched_sheets {
-                        if let Some(sh) = self.wb.sheets.get(si) {
-                            self.tasks.open_tracked_revs[si] = sh.cell_revision();
-                        }
-                    }
-                }
-            }
-        }
-        self.flush_pending_dep_updates();
-        // Bulk edits (> 2,000 cells): batch-update dependencies and dispatch incremental dirty recalc
-        // instead of throwing away the graph and degrading to a full-workbook recalculation.
-        if keys.len() > 2_000 {
-            let needs_full_for_spills_or_formulas = !self.doc.calc.deps_built
-                || self.doc.calc.deps.requires_full_recalc()
-                || bulk_edit_touches_spill_or_array_footprint(&self.wb, keys)
-                || keys
-                    .iter()
-                    .filter(|&&k| self.doc.calc.deps.cell_needs_update(&self.wb, k))
-                    .take(513)
-                    .count()
-                    > 512;
-            if self.doc.calc.manual_calc || self.wb.calc_manual || needs_full_for_spills_or_formulas {
-                self.wb.calc_manual |= self.doc.calc.manual_calc;
-                self.recalc_all_and_deps_adaptive();
-            } else {
-                for &k in keys {
-                    self.update_dependency(k);
-                }
-                if !self.doc.calc.deps.is_empty() && !self.tasks.needs_full {
-                    self.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
-                    self.cancel_silent_recalc();
-                }
-            }
-            return;
-        }
-        if !deps_already_updated {
-            self.ensure_deps_ready_or_bg();
-            if self.doc.calc.deps_built {
-                for k in keys {
-                    self.update_dependency(*k);
-                }
-            }
-        }
-        if self.doc.calc.manual_calc {
-            self.wb.calc_manual = true;
-            if self.doc.calc.deps_built && self.doc.calc.pending_dep_updates.is_empty() {
-                sheetcore::formula::mark_pending(&mut self.wb, &self.doc.calc.deps, keys);
-            } else {
-                self.wb.calc_pending = true;
-                self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
-            }
-            self.status = "手动计算：已标记待计算（按 F9 或“开始计算”重算）".into();
-            return;
-        }
-        // If a background worker still holds `Arc<Deps>` and formula dependencies are queued in
-        // `pending_dep_updates`, avoid mutating/cloning `Deps` on UI thread: defer to incremental BG dirty recalc.
-        if !self.doc.calc.pending_dep_updates.is_empty() {
-            if self.doc.calc.bg_recalc_rx.is_some() && keys.len() <= 64 {
-                self.doc.calc.bg_recalc_concurrent_edits.extend(keys.iter().copied());
-            } else {
-                self.cancel_silent_recalc();
-            }
-            if !self.tasks.needs_full {
-                self.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
-                self.wb.calc_pending = true;
-            }
-            return;
-        }
-        // Guard UI thread when pasting many complex formula seeds into a large workbook:
-        // `recalc_interactive_plan` evaluates all edited formula seeds synchronously before budgeting.
-        let total_cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
-        if total_cells > 1_200
-            && self.doc.calc.deps_built
-            && !self.tasks.needs_full
-            && !self.wb.calc_manual
-        {
-            let formula_seeds = keys
-                .iter()
-                .filter(|&&(si, r, c)| {
-                    self.wb
-                        .sheets
-                        .get(si)
-                        .and_then(|s| s.get(r, c))
-                        .is_some_and(|cell| cell.formula.is_some())
-                })
-                .take(65)
-                .count();
-            if formula_seeds > 64 {
-                self.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
-                self.cancel_silent_recalc();
-                return;
-            }
-        }
-        // 后台重算进行中遇到小批量编辑：记录并发编辑坐标以供返回时增量部分采纳，不再立刻取消并浪费已有进度
-        if self.doc.calc.bg_recalc_rx.is_some() && keys.len() <= 64 {
-            self.doc.calc.bg_recalc_concurrent_edits.extend(keys.iter().copied());
-        }
-        let plan = sheetcore::formula::recalc_interactive_plan_with_deadline(
-            &mut self.wb,
-            &self.doc.calc.deps,
+        recalc_sched::fast_recalc_cells_with_deadline(
+            self,
             keys,
-            self.doc.calc.deps_built,
             deadline,
             seeds_already_evaluated,
+            deps_already_updated,
         );
-        use sheetcore::formula::InteractiveRecalc;
-        match plan {
-            InteractiveRecalc::BackgroundFull => {
-                if self.tasks.open_rx.is_some() && !self.doc.calc.deps_built && !self.doc.calc.open_edited_keys_overflow {
-                    // `keys` were already tracked in `open_edited_keys` / `open_tracked_revs`;
-                    // keep `open_edited_keys_overflow = false` so `OpenMsg::DepsReady`/`Recalced`
-                    // can still patch loaded `Deps` incrementally once the open worker returns.
-                    self.tasks.structural_recalc = None;
-                    self.tasks.needs_full = true;
-                    self.tasks.dirty_recalc_seeds.clear();
-                    self.cancel_silent_recalc();
-                } else if self.doc.calc.bg_recalc_rx.is_none() || keys.len() > 64 {
-                    self.request_silent_bg_recalc();
-                } else {
-                    self.tasks.needs_full = true;
-                }
-            }
-            InteractiveRecalc::BackgroundDirty if !self.tasks.needs_full => {
-                self.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
-                if self.doc.calc.bg_recalc_rx.is_none() || keys.len() > 64 {
-                    self.cancel_silent_recalc();
-                }
-            }
-            _ => {}
-        }
     }
 
     fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
@@ -8035,8 +7716,7 @@ impl SheetApp {
     }
 
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
-        self.fast_recalc_cells(keys);
-        self.broadcast_cells(keys);
+        recalc_sched::recalc_and_broadcast(self, keys);
     }
 
     /// 双击填充柄时的终点：看左右相邻列谁有连续数据（自动跳过筛选隐藏行）
@@ -8337,143 +8017,11 @@ impl SheetApp {
     }
 
     pub(crate) fn apply_col_widths_undoable(&mut self, updates: Vec<(u32, f32)>, status_msg: String) {
-        if self.prot_denied(sheetcore::protection::ProtOp::FormatColumns, "调整列宽") {
-            return;
-        }
-        if updates.is_empty() {
-            return;
-        }
-        let idx = self.sheet_idx;
-        let mut changed_updates: Vec<(u32, f32)> = Vec::new();
-        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
-        {
-            let sh = self.wb.sheet(idx);
-            for (c, w) in updates {
-                let before = sh.cols.size(c);
-                if (before - w).abs() > 0.01 {
-                    changed_updates.push((c, w));
-                    if self.net.is_none() {
-                        meta_diffs.push((c, Some(before), Some(w)));
-                    }
-                }
-            }
-        }
-        if changed_updates.is_empty() {
-            self.status = status_msg;
-            return;
-        }
-        let layout_ok_before = {
-            let sh = self.wb.sheet(idx);
-            !sh.layout_dirty || self.sheet_layout_is_synced(sh)
-        };
-        {
-            let sh = self.wb.sheet_mut(idx);
-            sh.cols.set_many(changed_updates.iter().copied());
-            sh.layout_dirty = true;
-        }
-        let was_shared_only = self.only_shared_cell_edits();
-        if let Some(net) = self.net.as_ref() {
-            let synced = net.broadcast_sheet_meta(
-                idx,
-                sheetcore::sync::SheetMetaKind::ColWidths(changed_updates),
-            );
-            self.mark_sheet_layout_synced(idx, synced && layout_ok_before);
-            let effects = sheetcore::tx::TxEffects {
-                touched_sheets: vec![idx],
-                ..Default::default()
-            };
-            self.apply_tx_effects("自动调整列宽", &effects);
-        } else {
-            let edit = sheetcore::undo::MetaEdit {
-                sheet: idx,
-                col_widths: meta_diffs,
-                ..Default::default()
-            };
-            self.commit_meta_tx(
-                "自动调整列宽",
-                (idx, self.sel.0, self.sel.1),
-                edit,
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-        }
-        if was_shared_only && self.is_delegated_collab_client() {
-            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-        }
-        self.status = status_msg;
+        structural_ops::apply_col_widths_undoable(self, updates, status_msg);
     }
 
     pub(crate) fn apply_row_heights_undoable(&mut self, updates: Vec<(u32, f32)>, status_msg: String) {
-        if self.prot_denied(sheetcore::protection::ProtOp::FormatRows, "调整行高") {
-            return;
-        }
-        if updates.is_empty() {
-            return;
-        }
-        let idx = self.sheet_idx;
-        let mut filtered_updates: Vec<(u32, f32)> = Vec::new();
-        let mut meta_diffs: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
-        {
-            let sh = self.wb.sheet(idx);
-            for (r, h) in updates {
-                let before = sh.rows.size(r);
-                if (before - h).abs() > 0.01 {
-                    filtered_updates.push((r, h));
-                    if self.net.is_none() {
-                        meta_diffs.push((r, Some(before), Some(h)));
-                    }
-                }
-            }
-        }
-        if filtered_updates.is_empty() {
-            self.status = status_msg;
-            return;
-        }
-        if self.net.is_some() && filtered_updates.len() > 100_000 {
-            self.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
-            return;
-        }
-        let layout_ok_before = {
-            let sh = self.wb.sheet(idx);
-            !sh.layout_dirty || self.sheet_layout_is_synced(sh)
-        };
-        {
-            let sh = self.wb.sheet_mut(idx);
-            sh.rows.set_many(filtered_updates.iter().copied());
-            sh.layout_dirty = true;
-        }
-        let was_shared_only = self.only_shared_cell_edits();
-        if let Some(net) = self.net.as_ref() {
-            let synced = net.broadcast_sheet_meta(
-                idx,
-                sheetcore::sync::SheetMetaKind::RowHeights(filtered_updates),
-            );
-            self.mark_sheet_layout_synced(idx, synced && layout_ok_before);
-            let effects = sheetcore::tx::TxEffects {
-                touched_sheets: vec![idx],
-                ..Default::default()
-            };
-            self.apply_tx_effects("自动调整行高", &effects);
-        } else {
-            let edit = sheetcore::undo::MetaEdit {
-                sheet: idx,
-                row_heights: meta_diffs,
-                ..Default::default()
-            };
-            self.commit_meta_tx(
-                "自动调整行高",
-                (idx, self.sel.0, self.sel.1),
-                edit,
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-        }
-        if was_shared_only && self.is_delegated_collab_client() {
-            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-        }
-        self.status = status_msg;
+        structural_ops::apply_row_heights_undoable(self, updates, status_msg);
     }
 
     // ===== 数据工具 =====
@@ -9459,108 +9007,7 @@ impl SheetApp {
 
     /// 把选区转成 Excel 表格对象（ListObject），首行当列名
     fn make_table(&mut self) {
-        if self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "创建表格")
-            || self.block_unsynced_guest_edit("创建表格")
-        {
-            return;
-        }
-        let raw = self.sel_rect();
-        let (r1, c1, r2, c2) = self
-            .clamp_rect_to_used(raw)
-            .unwrap_or((raw.0, raw.1, raw.2.min(raw.0 + 1), raw.3.min(raw.1 + 1)));
-        if r2 - r1 < 1 || c2 == c1 {
-            self.status = "表格至少要两行两列（首行是列名）".into();
-            return;
-        }
-        if c2 - c1 + 1 > 512 {
-            self.status = "表格列数过多（最多支持 512 列），请缩小选区".into();
-            return;
-        }
-        let mut names: Vec<String> = Vec::new();
-        for c in c1..=c2 {
-            let v = self.wb.display_cell(self.sheet_idx, r1, c);
-            names.push(if v.trim().is_empty() {
-                format!("列{}", c - c1 + 1)
-            } else {
-                v
-            });
-        }
-        // 名字不能重复，Excel 也不允许
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for i in 0..names.len() {
-            let mut base = names[i].clone();
-            let mut k = 2;
-            while seen.contains(&base.to_lowercase()) {
-                base = format!("{}_{k}", names[i]);
-                k += 1;
-            }
-            seen.insert(base.to_lowercase());
-            names[i] = base;
-        }
-        let sh = self.wb.sheet(self.sheet_idx);
-        let overlaps = |(a, b, d, e)| a <= r2 && b <= c2 && d >= r1 && e >= c1;
-        if sh.tables.iter().any(|t| overlaps(t.range))
-            || sh.filter.as_ref().is_some_and(|f| overlaps(f.range) && f.range != (r1, c1, r2, c2))
-        {
-            self.status = "新表格不能与现有表格或其他筛选区域重叠".into();
-            return;
-        }
-        let existing: std::collections::HashSet<String> = self
-            .wb.sheets.iter()
-            .flat_map(|sh| sh.tables.iter())
-            .flat_map(|t| [t.name.to_lowercase(), t.display.to_lowercase()])
-            .collect();
-        let mut n = 1usize;
-        while existing.contains(&format!("table{n}")) {
-            n += 1;
-        }
-        let name = format!("Table{n}");
-        let t = sheetcore::table::Table {
-            column_ids: (1..=names.len() as u32).collect(),
-            name: name.clone(),
-            display: name.clone(),
-            range: (r1, c1, r2, c2),
-            columns: names,
-            header_row: true,
-            totals_row: false,
-            style_name: "TableStyleMedium2".into(),
-            totals_fns: Vec::new(),
-            calculated_columns: Default::default(),
-            filter: None,
-        };
-        let si = self.sheet_idx;
-        let before_tables = self.wb.sheet(si).tables.clone();
-        let before_filter = self.wb.sheet(si).filter.clone();
-        let before_hidden = self.wb.sheet(si).hidden_rows.clone();
-        {
-            let sh = self.wb.sheet_mut(si);
-            sh.separate_table_filter();
-            sh.tables.push(t);
-            sh.tables_dirty = true;
-            let range = (r1, c1, r2, c2);
-            if sh.filter_for_range(range).is_none() {
-                sh.set_table_filter(&name, range, Some(sheetcore::sort_filter::Filter::new(r1, c1, r2, c2)));
-            }
-            sh.filter_dirty = true;
-            sh.bump_display_style_revision();
-        }
-        let after_tables = self.wb.sheet(si).tables.clone();
-        let after_filter = self.wb.sheet(si).filter.clone();
-        let after_hidden = self.wb.sheet(si).hidden_rows.clone();
-        self.commit_meta_tx(
-            "创建表格",
-            (si, self.sel.0, self.sel.1),
-            sheetcore::undo::MetaEdit {
-                sheet: si,
-                tables: Some((before_tables, after_tables)),
-                filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
-                ..Default::default()
-            },
-            sheetcore::tx::RecalcScope::None,
-            false,
-            Vec::new(),
-        );
-        self.status = format!("已创建表格 {}（{}）", name, sheetcore::table::a1((r1, c1, r2, c2)));
+        structural_ops::make_table(self);
     }
 
     fn active_share_addr_and_secret(&self) -> (Option<String>, String) {
@@ -10116,251 +9563,60 @@ impl SheetApp {
 
     // ===== 工作表 =====
     fn sheet_structure_unavailable_reason(&self) -> Option<&'static str> {
-        if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
-            Some("工作簿结构已受保护，无法增删、改名、移动或隐藏工作表")
-        } else if self.net.is_some() {
-            Some("协作期间暂不支持增删、改名或移动工作表，请先断开协作")
-        } else if self.tasks.open_rx.is_some() {
-            Some("正在加载或重算，完成后再调整工作表")
-        } else {
-            None
-        }
+        structural_ops::sheet_structure_unavailable_reason(
+            &self.wb,
+            self.net.is_some(),
+            self.tasks.open_rx.is_some(),
+        )
     }
 
     pub(crate) fn pivot_new_sheet_unavailable_reason(&self) -> Option<&'static str> {
-        if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
-            Some("工作簿结构已受保护，无法新建透视报表工作表")
-        } else if self.tasks.open_rx.is_some() {
-            Some("正在加载或重算，完成后再新建工作表")
-        } else {
-            None
-        }
+        structural_ops::pivot_new_sheet_unavailable_reason(&self.wb, self.tasks.open_rx.is_some())
     }
 
     fn can_change_sheets(&mut self) -> bool {
-        if let Some(reason) = self.sheet_structure_unavailable_reason() {
-            self.status = reason.into();
-            return false;
-        }
-        self.finish_pending_edit()
+        structural_ops::can_change_sheets(self)
     }
 
     fn structural_updates(&self, sheet: usize, op: &sheetcore::structural::Structural) -> StructuralRecalc {
-        if !self.doc.calc.deps_built || self.doc.calc.deps_pending || self.tasks.recalc_pending() || self.wb.calc_pending
-            || !self.doc.calc.deps.can_reuse_calculated_sheets(&self.wb) {
-            return StructuralRecalc::Full;
-        }
-        if !self.doc.calc.deps.supports_structural(&self.wb) {
-            return StructuralRecalc::Background(sheet,op.clone(),true);
-        }
-        match self.doc.calc.deps.structural_updates(&self.wb,sheet,op,2_000) {
-            Some(keys) => StructuralRecalc::Local(keys),
-            None if self.wb.calc_manual || self.doc.calc.manual_calc => StructuralRecalc::Full,
-            None => StructuralRecalc::Background(sheet,op.clone(),false),
-        }
+        recalc_sched::structural_updates(&self.wb, &self.doc.calc, &self.tasks, sheet, op)
     }
 
     fn recalc_after_structural(&mut self, updates: StructuralRecalc) {
-        if self.tasks.open_rx.is_some() {
-            self.doc.calc.open_edited_keys_overflow = true;
-        }
-        let keys = match updates {
-            StructuralRecalc::Local(keys) => keys,
-            StructuralRecalc::Full => { self.recalc_all_and_deps_adaptive(); return; }
-            StructuralRecalc::Background(sheet, op, complex) => {
-                let deps_fresh = self.doc.calc.deps_built && self.flush_pending_dep_updates();
-                if deps_fresh && complex && self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 2_000 {
-                    if let Some(graph) = self.doc.calc.deps.recalc_structural_sheets(&mut self.wb,sheet,&false.into()) {
-                        self.set_deps(graph.into());
-                        return;
-                    }
-                }
-                self.request_silent_bg_recalc();
-                if deps_fresh {
-                    self.tasks.structural_recalc = Some(document_tasks::StructuralCalculation {
-                        generation:self.doc_gen, sheet, op, complex, graph:self.doc.calc.deps.clone(),
-                    });
-                }
-                self.doc.calc.deps_built = false;
-                return;
-            }
-        };
-        if keys.is_empty() { return; }
-        for &key in &keys { self.update_dependency(key); }
-        let deps_fresh = self.doc.calc.deps_built && self.flush_pending_dep_updates();
-        if self.wb.calc_manual || self.doc.calc.manual_calc {
-            self.wb.calc_manual = true;
-            if deps_fresh {
-                sheetcore::formula::mark_pending(&mut self.wb, &self.doc.calc.deps, &keys);
-            } else {
-                self.wb.calc_pending = true;
-                self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
-            }
-        } else if deps_fresh && self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 2_000 {
-            sheetcore::formula::recalc_dirty(&mut self.wb, &self.doc.calc.deps, &keys);
-            for &key in &keys {
-                let has_spill = self
-                    .wb
-                    .sheets
-                    .get(key.0)
-                    .is_some_and(|sh| sh.spill_shapes.contains_key(&sheetcore::model::CellRef::new(key.1, key.2)));
-                if has_spill || self.doc.calc.deps.tracks_spill(key) {
-                    if std::sync::Arc::strong_count(&self.doc.calc.deps) > 1 {
-                        self.doc.calc.pending_dep_updates.push(key);
-                    } else {
-                        std::sync::Arc::make_mut(&mut self.doc.calc.deps).refresh_spill_watch(&self.wb, key);
-                    }
-                }
-            }
-            self.wb.mark_recalc_synced();
-        } else {
-            self.tasks.dirty_recalc_seeds.extend(keys);
-            self.wb.calc_pending = true;
-            self.cancel_silent_recalc();
-        }
+        recalc_sched::recalc_after_structural(self, updates);
     }
 
     /// Choosing synchronous or background recalculation only reads per-sheet counts.
     fn recalc_all_and_deps_adaptive(&mut self) {
-        if self.tasks.open_rx.is_some() {
-            self.doc.calc.open_edited_keys_overflow = true;
-        }
-        self.tasks.structural_recalc = None;
-        self.cancel_silent_recalc();
-        self.doc.calc.bg_deps_rx = None;
-        self.doc.calc.pending_dep_updates.clear();
-        self.tasks.dirty_recalc_seeds.clear();
-        self.tasks.needs_full = false;
-        if self.wb.sheets.iter().all(|s| !s.has_formulas() && s.arrays.is_empty()
-            && s.spilled.is_empty() && s.spill_shapes.is_empty()) {
-            self.wb.calc_pending = false;
-            self.wb.calc_pending_sheets.clear();
-            self.set_deps(Default::default());
-            self.doc.calc.deps_built = true;
-            return;
-        }
-        if self.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= 2_000 {
-            sheetcore::formula::recalc_all(&mut self.wb);
-            self.set_deps(sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into());
-            self.doc.calc.deps_built = true;
-        } else if self.wb.calc_manual {
-            sheetcore::formula::recalc_all(&mut self.wb); // Manual mode only marks sheets that contain formulas.
-            self.doc.calc.deps_built = false;
-        } else {
-            self.doc.calc.deps_built = false;
-            self.request_silent_bg_recalc();
-        }
+        recalc_sched::recalc_all_and_deps_adaptive(self);
     }
 
     fn finish_sheet_change(&mut self) {
-        // Operations without an inverse can invalidate indices and old formula qualifiers.
-        self.interaction.selected_sheets.clear();
-        self.undo = sheetcore::undo::UndoStack::new();
-        self.refresh_after_sheet_change();
+        structural_ops::finish_sheet_change(self);
     }
 
     fn refresh_after_sheet_change(&mut self) {
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.tasks.last_edit = Some(std::time::Instant::now());
-        self.clear_internal_clip();
-        self.recalc_all_and_deps_adaptive();
-        self.caches.cf_stats_gen = u64::MAX;
-        self.caches.invalid_gen = u64::MAX;
+        structural_ops::refresh_after_sheet_change(self);
     }
 
     fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool {
-        if !self.can_change_sheets() {
-            return false;
-        }
-        let trimmed = name.trim();
-        if self.wb.sheets.get(idx).is_some_and(|sheet| sheet.name == trimmed) {
-            return true;
-        }
-        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Rename {
-                index: idx,
-                name: name.to_string(),
-            },
-        );
-        match self.execute_local_tx(intent, None, focus) {
-            Ok(_) => {
-                self.status = format!("已重命名为 {trimmed}");
-                true
-            }
-            Err(sheetcore::tx::TxError::NoOp) => true,
-            Err(_) => {
-                self.status = "工作表名称无效或已存在".into();
-                false
-            }
-        }
+        structural_ops::set_sheet_name(self, idx, name)
     }
 
     fn add_sheet(&mut self) {
-        if !self.can_change_sheets() {
-            return;
-        }
-        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let n = self.wb.sheets.len() + 1;
-        let mut name = format!("Sheet{n}");
-        let mut k = n;
-        while self.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-            k += 1;
-            name = format!("Sheet{k}");
-        }
-        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Append {
-                sheet: sheetcore::model::Sheet::new(&name),
-            },
-        );
-        if self.execute_local_tx(intent, None, prev_focus).is_err() {
-            self.status = "无法创建工作表：名称无效或已存在".into();
-            return;
-        }
-        self.status = format!("已新建 {name}");
+        structural_ops::add_sheet(self);
     }
 
     fn delete_sheet(&mut self, idx: usize) {
-        if idx >= self.wb.sheets.len() || !self.can_change_sheets() {
-            return;
-        }
-        if self.wb.sheets.len() <= 1 {
-            self.status = "至少保留一张工作表".into();
-            return;
-        }
-        let name = self.wb.sheets[idx].name.clone();
-        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Delete { index: idx },
-        );
-        if self.execute_local_tx(intent, None, prev_focus).is_err() {
-            return;
-        }
-        self.status = format!("已删除 {name}（可 Ctrl+Z 撤销）");
+        structural_ops::delete_sheet(self, idx);
     }
 
     fn move_sheet(&mut self, idx: usize, delta: i32) {
-        let to = idx as i32 + delta;
-        if to < 0 || to as usize >= self.wb.sheets.len() {
-            return;
-        }
-        if self.swap_sheet_positions(idx, to as usize) {
-            self.sheet_idx = to as usize;
-        }
+        structural_ops::move_sheet(self, idx, delta);
     }
 
     fn swap_sheet_positions(&mut self, from: usize, to: usize) -> bool {
-        if from == to || from >= self.wb.sheets.len() || to >= self.wb.sheets.len()
-            || !self.can_change_sheets()
-        {
-            return false;
-        }
-        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Move { from, to },
-        );
-        self.execute_local_tx(intent, None, prev_focus).is_ok()
+        structural_ops::swap_sheet_positions(self, from, to)
     }
 
     /// 撤销 / 重做
@@ -10481,407 +9737,27 @@ impl SheetApp {
     }
 
     fn do_undo(&mut self, redo: bool) {
-        if self.tasks.open_rx.is_some() {
-            self.doc.calc.open_edited_keys_overflow = true;
-        }
-        self.apply_undo(redo);
+        structural_ops::do_undo(self, redo);
     }
 
     /// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
     fn apply_undo_steps(&mut self, redo: bool, count: usize) -> usize {
-        let mut done = 0usize;
-        for _ in 0..count {
-            if !self.apply_undo(redo) {
-                break;
-            }
-            done += 1;
-        }
-        if done > 1 {
-            self.status = if redo {
-                format!("已重做 {done} 步操作")
-            } else {
-                format!("已撤销 {done} 步操作")
-            };
-        }
-        done
+        structural_ops::apply_undo_steps(self, redo, count)
     }
 
     /// True when the complete entry was applied without a conflict.
     fn apply_undo(&mut self, redo: bool) -> bool {
-        if self.editing.is_some() || self.waiting_for_shared_snapshot() {
-            return false;
-        }
-        if self.undo.next_changes_table_filter(redo) && self.table_filter_sync_unavailable() {
-            return false;
-        }
-        if redo && (self.net.is_some() || self.doc.collab.room_lost) {
-            if let Some(submitted) = self.replay_local_image_in_room() { return submitted; }
-        }
-        let next_label = if redo { self.undo.redo_label() } else { self.undo.undo_label() };
-        if (self.net.is_some() || self.doc.collab.room_lost) && next_label == Some(protected_axis::UNDO_LABEL) {
-            self.status = "协作期间无法同步撤销或重做受保护行生成的交点格式，请先退出共享".into();
-            return false;
-        }
-        if let Some(net) = &self.net
-            && let Some(reason) = self.undo.next_thread_sync_error(redo, net.supports_thread_changes()) {
-            self.status = reason.into();
-            return false;
-        }
-        if self.net.as_ref().is_some_and(net::Net::pending_structure) {
-            self.status = "正在等待宿主确认上一项插删操作".into();
-            return false;
-        }
-        if let Some((id, patch)) = self.undo.next_room_tx_patch(redo) {
-            return match patch.as_ref() {
-                sheetcore::tx::TxPatch::CellShift(cs) => {
-                    self.request_room_shift_replay(id, std::sync::Arc::new(cs.clone()), redo)
-                }
-                other => self.request_room_tx_replay(
-                    id,
-                    std::sync::Arc::new(sheetcore::tx::RoomTxPatch::from(other.clone())),
-                    redo,
-                ),
-            };
-        }
-        let changes_dv = self.undo.next_changes_pasted_validation(redo);
-        if changes_dv && (self.net.is_some() || self.doc.collab.room_lost) {
-            self.status = "协作房间暂不支持同步数据验证，请在本地副本中撤销或重做".into();
-            return false;
-        }
-        let changes_cf = self.undo.next_changes_conditional_formats(redo);
-        if changes_cf && (self.net.is_some() || self.doc.collab.room_lost) {
-            self.status = "此条条件格式历史来自本地编辑，尚无宿主事务记录，请在本地副本中撤销或重做".into();
-            return false;
-        }
-        let moves_references = self.undo.next_moves_references(redo);
-        if moves_references && self.net.is_some() {
-            self.status = "此条名称或图表引用历史来自本地剪切，尚无宿主事务记录，请在本地副本中撤销或重做".into();
-            return false;
-        }
-        let structural = if redo { self.undo.redo_is_structure() } else { self.undo.undo_is_structure() };
-        let cell_shift = self.undo.next_is_cell_shift(redo);
-        let is_pivot = self.undo.next_is_pivot(redo);
-        if self.net.is_some() && structural && !is_pivot {
-            self.status = "协作期间不能撤销或重做整表结构，请先断开协作".into();
-            return false;
-        }
-        let was_shared_only = self.only_shared_or_pending_pivot_edits();
-        let pivot_undo_snapshot = (is_pivot && (self.net.is_some() || self.doc.collab.room_lost))
-            .then(|| {
-                let (lbl, edit) = self.undo.peek_pivot_undo(redo)?;
-                let base_sheets: Vec<String> =
-                    self.wb.sheets.iter().map(|s| s.name.clone()).collect();
-                Some((lbl.to_string(), edit.clone(), base_sheets))
-            })
-            .flatten();
-        // Multi-peer / offline safety: `PivotUndoEdit::apply` replaces whole `wb.pivots`
-        // and `wb.pivots_removed_parts` lists and removes/inserts sheets by index.
-        // Pre-validate that current workbook pivot state & sheet layout still match the
-        // undo/redo precondition before mutating `self.wb` or popping undo history.
-        if let Some((_, ref edit, _)) = pivot_undo_snapshot {
-            let expected_models = if redo {
-                &edit.pivots_before
-            } else {
-                &edit.pivots_after
-            };
-            let expected_removed = if redo {
-                &edit.removed_before
-            } else {
-                &edit.removed_after
-            };
-            let expected_digest = sheetcore::pivot_sync::pivots_digest_parts(
-                expected_models,
-                expected_removed,
-                &self.wb.pivot_calc_fields,
-                &self.wb.pivot_shifts,
-                &self.wb,
-                &edit.inserted_sheets,
-            );
-            let digest_ok = expected_digest == sheetcore::pivot_sync::pivots_digest(&self.wb);
-            let sheets_ok = if !edit.inserted_sheets.is_empty() {
-                let structure_locked = self
-                    .wb
-                    .protection
-                    .as_ref()
-                    .is_some_and(|p| p.lock_structure);
-                if structure_locked {
-                    false
-                } else if !redo {
-                    edit.inserted_sheets.len() < self.wb.sheets.len()
-                        && edit.inserted_sheets.iter().all(|(idx, sh)| {
-                            self.wb
-                                .sheets
-                                .get(*idx)
-                                .is_some_and(|cur| {
-                                    use sheetcore::pivot_sync::pivot_sheet_removal_digest;
-                                    cur.identity == sh.identity
-                                        && pivot_sheet_removal_digest(&self.wb, *idx, sh)
-                                            .is_some_and(|expected| {
-                                                pivot_sheet_removal_digest(&self.wb, *idx, cur)
-                                                    == Some(expected)
-                                            })
-                                })
-                        })
-                } else {
-                    let mut sim: Vec<String> = self
-                        .wb
-                        .sheets
-                        .iter()
-                        .map(|s| s.name.to_ascii_lowercase())
-                        .collect();
-                    let mut ok = true;
-                    for (idx, sh) in &edit.inserted_sheets {
-                        let lower = sh.name.to_ascii_lowercase();
-                        if *idx > sim.len() || sim.contains(&lower) {
-                            ok = false;
-                            break;
-                        }
-                        sim.insert(*idx, lower);
-                    }
-                    ok
-                }
-            } else {
-                edit.target_sheet < self.wb.sheets.len()
-                    && edit.deltas.iter().all(|d| d.sheet < self.wb.sheets.len())
-            };
-            let prot_ok = if edit.inserted_sheets.is_empty() {
-                let mut touched_sheets = std::collections::BTreeSet::new();
-                touched_sheets.insert(edit.target_sheet);
-                for d in &edit.deltas {
-                    touched_sheets.insert(d.sheet);
-                }
-                touched_sheets.into_iter().all(|si| {
-                    self.wb.sheets.get(si).is_none_or(|sh| {
-                        sh.protection
-                            .as_ref()
-                            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::PivotTables))
-                    })
-                })
-            } else {
-                true
-            };
-            if !digest_ok || !sheets_ok || !prot_ok {
-                self.status = format!(
-                    "无法{}透视表操作：工作表或透视表已由其他成员更新，已保留当前内容和历史记录",
-                    if redo { "重做" } else { "撤销" }
-                );
-                return false;
-            }
-        }
-        // 协作时：只回退仍然是我改成的样子的格子
-        let site = self.net.as_ref().map(|n| n.site);
-        let owner = self.doc.collab.peer.as_ref();
-        let permutation = site.and_then(|_| self.undo.next_sort_permutation(redo));
-        let my_site = site.unwrap_or(0);
-        let locks = &self.doc.collab.locks;
-        let net_ref = self.net.as_ref();
-        let guard = |sheet: usize, row: u32, col: u32, _cur: &sheetcore::model::Cell| {
-            if locks.is_locked_by_other(sheet, row, col, my_site) {
-                return false;
-            }
-            if let Some(n) = net_ref {
-                if n.host_lock_conflict_cells(sheet, &[(row, col)]).is_some() {
-                    return false;
-                }
-            }
-            site.is_none() || owner.and_then(|p| p.cells.get(&(sheet,row,col))).is_some_and(|op| op.site == my_site)
-        };
-        let undo_entry_id = if redo {
-            self.undo.top_redo_id()
-        } else {
-            self.undo.top_undo_id()
-        };
-        let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
-        let applied = if redo {
-            self.undo.redo_workbook(&mut self.wb, guard)
-        } else {
-            self.undo.undo_workbook(&mut self.wb, guard)
-        };
-        let Some(applied) = applied else {
-            self.status = if changes_dv {
-                "粘贴涉及的单元格或数据验证已变更，已保留历史记录".into()
-            } else if changes_cf {
-                "粘贴涉及的单元格或条件格式已变更，已保留历史记录".into()
-            } else if moves_references {
-                "剪切涉及的单元格、名称或图表引用已变更，已保留历史记录".into()
-            } else if structural {
-                format!("无法{}结构操作：工作表或相关引用已变更，已保留当前内容和历史记录",
-                    if redo { "重做" } else { "撤销" })
-            } else if redo { "没有可重做的操作".into() } else { "没有可撤销的操作".into() };
-            return false;
-        };
-        if applied.merge_conflict {
-            self.status = format!(
-                "{}：合并结构与当前表冲突或区域内有他人改动，已整体放弃（结构、内容和广播均未改动）",
-                if redo { "重做" } else { "撤销" }
-            );
-            return false;
-        }
-        if applied.skipped > 0 && applied.touched_count() == 0 && applied.refresh_sizes.is_none() {
-            self.status = if cell_shift {
-                format!("关联单元格已更改或被锁定，无法整体{}，已保留历史记录", if redo { "重做" } else { "撤销" })
-            } else {
-                format!("{}：{} 格已被其他用户修改，已跳过", applied.label, applied.skipped)
-            };
-            return false;
-        }
-        if let Some(eid) = undo_entry_id {
-            if redo {
-                self.audit_on_redo(eid);
-            } else {
-                self.audit_on_undo(eid);
-            }
-        }
-        // 刷新类动作撤销/重做时把外源源尺寸一起还原
-        if let Some(sizes) = &applied.refresh_sizes {
-            for (name, rows, cols) in sizes {
-                if let Some(src) = self.wb.sources.iter_mut().find(|s| &s.name == name) {
-                    src.rows = *rows;
-                    src.cols = *cols;
-                }
-            }
-        };
-        let meta_sync = self.undo.take_meta_sync();
-        let meta_recalc = self.undo.take_needs_recalc();
-        // 回到出事的格（先恢复工作表索引与选区，再由共享后处理统一刷新透视侧栏与缓存）
-        let (sheet, row, col) = applied.focus;
-        let target = sheet.min(self.wb.sheets.len().saturating_sub(1));
-        let cur_sheet_id = self.wb.sheets.get(target).map(|s| s.identity);
-        let idx_still_prev = prev_sheet_id.is_some()
-            && self.wb.sheets.get(self.sheet_idx).map(|s| s.identity) == prev_sheet_id;
-        if idx_still_prev {
-            if target != self.sheet_idx {
-                self.switch_sheet_view(target);
-            }
-        } else if prev_sheet_id.is_some() && cur_sheet_id == prev_sheet_id {
-            // 原活动表因撤销/重做移动了索引但仍是同一张表：保留其活动视图，仅同步索引。
-            self.sheet_idx = target;
-        } else {
-            // 当前 `self.sheet_idx` 上已换成了其他表或越界：若原活动表仍在工作簿中，
-            // 必须按其自身 `prev_sheet_id` 保存视图，不能借 `switch_sheet_view` 误写到新占位的表上。
-            if let Some(prev_id) = prev_sheet_id {
-                if self.wb.sheets.iter().any(|s| s.identity == prev_id) {
-                    self.remember_sheet_view_for(prev_id);
-                }
-            }
-            self.drop_merge_confirmation();
-            self.load_sheet_view(target);
-        }
-        // 目标表自己的多选区不能带进这次撤销的落点；否则后续清除/格式会误伤远端区域。
-        self.doc.view.extra_sel.clear();
-        self.sel = (row, col);
-        self.sel_end = (row, col);
-        self.interaction.nav_rect = None;
-
-        if applied.touched_count() > 0 && self.wb.sheets.get(sheet).is_some_and(|sh| {
-            !sh.tables.is_empty() && sh.filters().any(|f| f.has_any_active())
-        }) {
-            self.recalc_filter_hidden_on(sheet);
-        }
-        // 重算受影响格子（纯行高/列宽调整无公式与数值变化，无需重算整簿）并走统一后处理
-        let pure_size_undo = applied.structural
-            && applied.touched_count() == 0
-            && !meta_recalc
-            && (applied.label == "自动调整列宽" || applied.label == "自动调整行高");
-        let (recalc_scope, invalidate_deps) = if pure_size_undo {
-            (sheetcore::tx::RecalcScope::None, false)
-        } else if applied.structural || meta_recalc || applied.touched_count() > 2_000 {
-            (sheetcore::tx::RecalcScope::Full, true)
-        } else {
-            let mut keys = applied.touched.clone();
-            keys.sort_unstable();
-            keys.dedup();
-            (sheetcore::tx::RecalcScope::Cells(keys), false)
-        };
-        self.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
-
-        // 协作广播
-        if let Some((pivot_label, pivot_edit, base_sheets)) = pivot_undo_snapshot {
-            let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
-                &pivot_label,
-                &pivot_edit,
-                &self.wb,
-                redo,
-            );
-            self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
-        } else {
-            if applied.skipped == 0 && let Some(order) = permutation {
-                let sheet = applied.focus.0;
-                let styles: std::collections::HashSet<_> = applied.style_changes.iter().copied().collect();
-                let mut keys = applied.touched.clone();
-                if order.1 { keys.sort_unstable_by_key(|&(_,r,c)| (c,r)); } else { keys.sort_unstable(); }
-                if let Some(ts) = self.broadcast_line_permutation(sheet,order,keys.iter().map(|k| (k.1,k.2,styles.contains(k)))) {
-                    self.undo.track_sort(ts,Some(redo));
-                }
-            } else {
-                self.broadcast_cells(&applied.touched);
-                let changed_styles = if applied.structural { &applied.touched } else { &applied.style_changes };
-                self.broadcast_cell_styles(changed_styles);
-            }
-            if let Some(net) = &self.net {
-                // 合并结构与工作表元数据撤销也要同步；避免对端留下旧轮廓或旧列宽/批注/筛选。
-                for (sheet, rect, on) in applied.merge_changes.iter() {
-                    net.broadcast_merge(*sheet, *rect, *on);
-                }
-            }
-            for (sheet, kind) in meta_sync {
-                let table = match &kind {
-                    sheetcore::sync::SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
-                    _ => None,
-                };
-                if self.net.as_ref().is_some_and(|n| n.broadcast_sheet_meta(sheet, kind))
-                    && let Some((name, range)) = table
-                {
-                    self.mark_table_filter_synced(sheet, &name, range);
-                    if was_shared_only && self.is_delegated_collab_client() {
-                        self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-                    }
-                }
-            }
-        }
-        self.ensure_visible();
-        self.status = if redo {
-            format!("重做：{}", applied.label)
-        } else {
-            format!("撤销：{}", applied.label)
-        };
-        if applied.skipped > 0 {
-            self.status.push_str(&format!("（{} 格已被其他用户修改，已跳过）", applied.skipped));
-        }
-        applied.skipped == 0
+        structural_ops::apply_undo(self, redo)
     }
 
     /// 复制工作表：插到原表后面，名字自动去重
     fn duplicate_sheet(&mut self, i: usize) {
-        if i >= self.wb.sheets.len() || !self.can_change_sheets() {
-            return;
-        }
-        let mut copy = self.wb.sheets[i].clone();
-        let base = copy.name.clone();
-        let copy_name = |n| {
-            let suffix = format!(" ({n})");
-            let prefix: String = base.chars().take(31usize.saturating_sub(suffix.chars().count())).collect();
-            format!("{prefix}{suffix}")
-        };
-        let mut n = 2;
-        let mut name = copy_name(n);
-        while self.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-            n += 1;
-            name = copy_name(n);
-        }
-        copy.name = name;
-        Self::prepare_cloned_sheet_objects(&self.wb, &mut copy, &base);
-        // Keep spill ownership so the next recalc clears and rebuilds its tail.
-        if sheetcore::sheet_ops::insert_sheet(&mut self.wb, i + 1, copy) {
-            self.switch_sheet_view(i + 1);
-            self.finish_sheet_change();
-        }
+        structural_ops::duplicate_sheet(self, i);
     }
 
     /// 已用区域的右下角
     fn used_end(&self) -> (u32, u32) {
-        self.wb.sheet(self.sheet_idx).used_bounds()
-            .map_or((0, 0), |(_, _, last_row, last_col)| (last_row, last_col))
+        structural_ops::used_end(&self.wb, self.sheet_idx)
     }
 
     /// Ctrl+方向：沿方向跳过空白，停在连续数据块的边缘（Excel 语义，跳过隐藏行列且无 4096 行截断）
@@ -10891,148 +9767,8 @@ impl SheetApp {
 
     /// 从任意起点 `(r, c)` 执行 Ctrl+方向跳边（支持 Ctrl+Shift+方向从 `sel_end` 扩选）。
     fn jump_edge_from(&self, from: (u32, u32), dr: i64, dc: i64) -> (u32, u32) {
-        let sheet = self.wb.sheet(self.sheet_idx);
         let (cols, rows) = self.view_axes();
-        let (mut r, mut c) = from;
-        let occupied = |rr: u32, cc: u32| -> bool {
-            sheet.get(rr, cc).is_some_and(|x| !x.is_blank())
-        };
-
-        if dr != 0 {
-            let down = dr > 0;
-            let next1 = if down {
-                (r < 1_048_575)
-                    .then(|| rows.next_visible(r + 1).filter(|&i| i <= 1_048_575))
-                    .flatten()
-            } else {
-                Self::axis_prev_visible(&rows, r)
-            };
-            if let Some(n1) = next1 {
-                if occupied(r, c) && occupied(n1, c) {
-                    if down {
-                        let mut cells = sheet
-                            .iter_rect((n1, c, 1_048_575, c))
-                            .filter(|(_, cell)| !cell.is_blank())
-                            .peekable();
-                        let mut last = n1;
-                        for vr in rows.visible_indices(n1..1_048_576) {
-                            while cells.peek().is_some_and(|(k, _)| k.row < vr) {
-                                cells.next();
-                            }
-                            if cells.peek().is_some_and(|(k, _)| k.row == vr) {
-                                last = vr;
-                                cells.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        r = last;
-                    } else {
-                        let mut cur = n1;
-                        while let Some(prev) = Self::axis_prev_visible(&rows, cur) {
-                            if occupied(prev, c) {
-                                cur = prev;
-                            } else {
-                                break;
-                            }
-                        }
-                        r = cur;
-                    }
-                } else if down {
-                    r = sheet
-                        .iter_rect((n1, c, 1_048_575, c))
-                        .find(|(k, cell)| !cell.is_blank() && rows.size(k.row) > 0.0)
-                        .map(|(k, _)| k.row)
-                        .unwrap_or_else(|| Self::axis_prev_visible(&rows, 1_048_576).unwrap_or(r));
-                } else {
-                    let mut found = None;
-                    let mut hi = n1;
-                    let mut span = 256u32;
-                    loop {
-                        let lo = hi.saturating_sub(span - 1);
-                        for (k, cell) in sheet.iter_rect((lo, c, hi, c)) {
-                            if !cell.is_blank() && rows.size(k.row) > 0.0 {
-                                found = Some(k.row);
-                            }
-                        }
-                        if found.is_some() || lo == 0 {
-                            break;
-                        }
-                        hi = lo - 1;
-                        span = span.saturating_mul(8);
-                    }
-                    r = found.unwrap_or_else(|| {
-                        rows.next_visible(0).filter(|&i| i <= 1_048_575).unwrap_or(r)
-                    });
-                }
-            } else {
-                r = Self::axis_step_visible(&rows, r, 1_048_575, down);
-            }
-        }
-
-        if dc != 0 {
-            let right = dc > 0;
-            let next1 = if right {
-                (c < 16_383)
-                    .then(|| cols.next_visible(c + 1).filter(|&i| i <= 16_383))
-                    .flatten()
-            } else {
-                Self::axis_prev_visible(&cols, c)
-            };
-            if let Some(n1) = next1 {
-                if occupied(r, c) && occupied(r, n1) {
-                    if right {
-                        let mut cells = sheet
-                            .iter_rect((r, n1, r, 16_383))
-                            .filter(|(_, cell)| !cell.is_blank())
-                            .peekable();
-                        let mut last = n1;
-                        for vc in cols.visible_indices(n1..16_384) {
-                            while cells.peek().is_some_and(|(k, _)| k.col < vc) {
-                                cells.next();
-                            }
-                            if cells.peek().is_some_and(|(k, _)| k.col == vc) {
-                                last = vc;
-                                cells.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        c = last;
-                    } else {
-                        let mut cur = n1;
-                        while let Some(prev) = Self::axis_prev_visible(&cols, cur) {
-                            if occupied(r, prev) {
-                                cur = prev;
-                            } else {
-                                break;
-                            }
-                        }
-                        c = cur;
-                    }
-                } else if right {
-                    c = sheet
-                        .iter_rect((r, n1, r, 16_383))
-                        .find(|(k, cell)| !cell.is_blank() && cols.size(k.col) > 0.0)
-                        .map(|(k, _)| k.col)
-                        .unwrap_or_else(|| Self::axis_prev_visible(&cols, 16_384).unwrap_or(c));
-                } else {
-                    let mut found = None;
-                    for (k, cell) in sheet.iter_rect((r, 0, r, n1)) {
-                        if !cell.is_blank() && cols.size(k.col) > 0.0 {
-                            found = Some(k.col);
-                        }
-                    }
-                    c = found.unwrap_or_else(|| {
-                        cols.next_visible(0).filter(|&i| i <= 16_383).unwrap_or(c)
-                    });
-                }
-            } else {
-                c = Self::axis_step_visible(&cols, c, 16_383, right);
-            }
-        }
-
-        (r, c)
+        structural_ops::jump_edge_from(&self.wb, self.sheet_idx, &cols, &rows, from, dr, dc)
     }
 
     /// 打开单元格格式对话框，先读选区左上角的样式
@@ -11992,246 +10728,33 @@ impl SheetApp {
     /// Ctrl+[ / Ctrl+]（含 Ctrl+Shift+[ / ]）及定位条件「引用/从属单元格」：
     /// 支持单格或多格选区，追踪直接或所有级别引用/从属（支持跨表并写入返回栈）。
     pub(crate) fn jump_precedents_or_dependents(&mut self, precedents: bool, all_levels: bool) {
-        let si = self.sheet_idx;
-        let (ar, ac) = self.sel;
-        // 收集当前选区内所有种子单元格（单格时即 self.sel，多格时上限 4096 格防整列卡死）
-        let mut seeds: Vec<(u32, u32)> = Vec::new();
-        let rects = self.sel_rects();
-        let sh_used = self.wb.sheet(si).used_bounds();
-        'seed_loop: for (mut r1, mut c1, mut r2, mut c2) in rects {
-            if (r1 == 0 && r2 >= 1_048_000) || (c1 == 0 && c2 >= 16_000) {
-                if let Some((ur1, uc1, ur2, uc2)) = sh_used {
-                    r1 = r1.max(ur1);
-                    c1 = c1.max(uc1);
-                    r2 = r2.min(ur2);
-                    c2 = c2.min(uc2);
-                    if r1 > r2 || c1 > c2 {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            }
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    seeds.push((r, c));
-                    if seeds.len() >= 4096 {
-                        break 'seed_loop;
-                    }
-                }
-            }
-        }
-        if seeds.is_empty() {
-            seeds.push((ar, ac));
-        }
-        let mut targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
-        if precedents {
-            let mut formulas_found = 0usize;
-            let push_refs = |wb: &Workbook,
-                             src_si: usize,
-                             formula: &str,
-                             out: &mut Vec<(usize, u32, u32, u32, u32)>| {
-                for rr in sheetcore::formula::deps::refs_of(wb, src_si, formula) {
-                    if rr.r1 < 0 || rr.c1 < 0 {
-                        continue;
-                    }
-                    let t = (
-                        rr.sheet,
-                        rr.r1 as u32,
-                        rr.c1 as u32,
-                        rr.r2.max(rr.r1) as u32,
-                        rr.c2.max(rr.c1) as u32,
-                    );
-                    if !out.contains(&t) {
-                        out.push(t);
-                    }
-                }
-            };
-            for &(sr, sc) in &seeds {
-                if let Some(f) = self.wb.sheet(si).get(sr, sc).and_then(|x| x.formula.clone()) {
-                    formulas_found += 1;
-                    push_refs(&self.wb, si, &f, &mut targets);
-                    if targets.len() > 4096 {
-                        break;
-                    }
-                }
-            }
-            if formulas_found == 0 {
-                self.status = "选中单元格没有公式".into();
-                return;
-            }
-            if all_levels {
-                let mut seen: std::collections::HashSet<(usize, u32, u32)> =
-                    std::collections::HashSet::new();
-                let mut queue: std::collections::VecDeque<(usize, u32, u32)> =
-                    std::collections::VecDeque::new();
-                for &(tsi, r1, c1, r2, c2) in &targets {
-                    if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= 256 {
-                        for rr in r1..=r2 {
-                            for cc in c1..=c2 {
-                                if seen.insert((tsi, rr, cc)) {
-                                    queue.push_back((tsi, rr, cc));
-                                }
-                            }
-                        }
-                    }
-                }
-                while let Some((qsi, qr, qc)) = queue.pop_front() {
-                    if targets.len() > 4096 {
-                        break;
-                    }
-                    if let Some(qf) = self
-                        .wb
-                        .sheets
-                        .get(qsi)
-                        .and_then(|s| s.get(qr, qc))
-                        .and_then(|x| x.formula.clone())
-                    {
-                        let prev_len = targets.len();
-                        push_refs(&self.wb, qsi, &qf, &mut targets);
-                        for t in targets[prev_len..].to_vec() {
-                            if u64::from(t.3 - t.1 + 1) * u64::from(t.4 - t.2 + 1) <= 64 {
-                                for rr in t.1..=t.3 {
-                                    for cc in t.2..=t.4 {
-                                        if seen.insert((t.0, rr, cc)) {
-                                            queue.push_back((t.0, rr, cc));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            if !self.doc.calc.deps_built {
-                self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
-                self.doc.calc.deps_built = true;
-            } else {
-                let _ = self.flush_pending_dep_updates();
-            }
-            let seed_keys: Vec<(usize, u32, u32)> = seeds.iter().map(|&(r, c)| (si, r, c)).collect();
-            let seed_set: std::collections::HashSet<(usize, u32, u32)> =
-                seed_keys.iter().copied().collect();
-            let dep_cells = self.doc.calc.deps.edit_closure(&seed_keys);
-            for (tsi, tr, tc) in dep_cells {
-                if seed_set.contains(&(tsi, tr, tc)) {
-                    continue;
-                }
-                if !all_levels {
-                    let is_direct = self
-                        .wb
-                        .sheets
-                        .get(tsi)
-                        .and_then(|s| s.get(tr, tc))
-                        .and_then(|x| x.formula.clone())
-                        .is_some_and(|f| {
-                            sheetcore::formula::deps::refs_of(&self.wb, tsi, &f)
-                                .iter()
-                                .any(|rr| {
-                                    rr.sheet == si
-                                        && seeds.iter().any(|&(sr, sc)| {
-                                            rr.r1 <= sr as i64
-                                                && rr.r2 >= sr as i64
-                                                && rr.c1 <= sc as i64
-                                                && rr.c2 >= sc as i64
-                                        })
-                                })
-                        });
-                    if !is_direct {
-                        continue;
-                    }
-                }
-                targets.push((tsi, tr, tc, tr, tc));
-                if targets.len() > 4096 {
-                    break;
-                }
-            }
-        }
-        if targets.is_empty() {
-            self.status = if precedents {
-                "选中的单元格未引用其他单元格".into()
-            } else {
-                "没有其他单元格引用选中的单元格".into()
-            };
-            return;
-        }
-        self.push_goto_history(si, ar, ac);
-        let target_sheet = targets
-            .iter()
-            .find(|t| t.0 == si)
-            .map(|t| t.0)
-            .unwrap_or(targets[0].0);
-        if target_sheet != self.sheet_idx {
-            self.switch_sheet_view(target_sheet);
-        }
-        let on_sheet: Vec<(u32, u32, u32, u32)> = targets
-            .iter()
-            .filter(|t| t.0 == target_sheet)
-            .map(|&(_, a, b, c2, d)| (a, b, c2, d))
-            .collect();
-        let first = on_sheet[0];
-        self.sel = (first.0, first.1);
-        self.sel_end = (first.2, first.3);
-        self.doc.view.extra_sel = on_sheet.into_iter().skip(1).take(1024).collect();
-        self.interaction.nav_rect = None;
-        self.ensure_visible();
-        self.status = format!(
-            "已跳转到{}{} {}（按 Ctrl+G / F5 回车可返回原位）",
-            if all_levels { "所有级别" } else { "直接" },
-            if precedents { "引用单元格" } else { "从属单元格" },
-            cell_name(first.0, first.1)
-        );
+        recalc_sched::jump_precedents_or_dependents(self, precedents, all_levels);
     }
 
     /// 让活动格留在可视范围内（列宽行高不统一，只能按实际位置算）
     fn ensure_visible(&mut self) {
-        let (r, c) = self.sel;
-        self.ensure_cell_visible(r, c);
+        structural_ops::ensure_visible(self);
     }
 
     /// 让指定单元格 `(r, c)` 留在可视范围内（Shift+方向扩选时追踪 `sel_end`）。
     fn ensure_cell_visible(&mut self, r: u32, c: u32) {
-        self.ensure_row_visible(r);
-        self.ensure_col_visible(c);
+        structural_ops::ensure_cell_visible(self, r, c);
     }
 
     /// 仅在纵向滚动使第 `r` 行留在可视范围内（整行 Shift 扩选时不碰水平滚动，防止跳到 XFD 列）。
     fn ensure_row_visible(&mut self, r: u32) {
-        self.interaction.scroll_target = None;
-        let (_, rows) = self.view_axes();
-        let view_h = (self.interaction.last_view.y - HEAD_H).max(44.0);
-        let top = rows.pos(r);
-        let bot = top + rows.size(r);
-        if top < self.doc.view.scroll.y {
-            self.doc.view.scroll.y = top;
-        } else if bot > self.doc.view.scroll.y + view_h {
-            self.doc.view.scroll.y = bot - view_h;
-        }
+        structural_ops::ensure_row_visible(self, r);
     }
 
     /// 仅在横向滚动使第 `c` 列留在可视范围内（整列 Shift 扩选时不碰纵向滚动，防止跳到 1048576 行）。
     fn ensure_col_visible(&mut self, c: u32) {
-        self.interaction.scroll_target = None;
-        let (cols, _) = self.view_axes();
-        let view_w = (self.interaction.last_view.x - HEAD_W).max(64.0);
-        let left = cols.pos(c);
-        let right = left + cols.size(c);
-        if left < self.doc.view.scroll.x {
-            self.doc.view.scroll.x = left;
-        } else if right > self.doc.view.scroll.x + view_w {
-            self.doc.view.scroll.x = right - view_w;
-        }
+        structural_ops::ensure_col_visible(self, c);
     }
 
     /// O(log spans) 查找 `< from` 的最近可见行/列（直接调用区间段表 `Axis::prev_visible`）。
     #[inline]
     pub(crate) fn axis_prev_visible(axis: &sheetcore::layout::Axis, from: u32) -> Option<u32> {
-        if from == 0 {
-            None
-        } else {
-            axis.prev_visible(from - 1)
-        }
+        structural_ops::axis_prev_visible(axis, from)
     }
 
     #[inline]
@@ -12241,477 +10764,90 @@ impl SheetApp {
         max_idx: u32,
         forward: bool,
     ) -> u32 {
-        let clamped = from.min(max_idx);
-        if forward {
-            if clamped < max_idx {
-                if let Some(n) = axis.next_visible(clamped + 1).filter(|&i| i <= max_idx) {
-                    return n;
-                }
-            }
-            if axis.size(clamped) > 0.0 {
-                return clamped;
-            }
-            if let Some(p) = Self::axis_prev_visible(axis, clamped) {
-                return p;
-            }
-        } else {
-            if let Some(p) = Self::axis_prev_visible(axis, clamped) {
-                return p;
-            }
-            if axis.size(clamped) > 0.0 {
-                return clamped;
-            }
-            if clamped < max_idx {
-                if let Some(n) = axis.next_visible(clamped + 1).filter(|&i| i <= max_idx) {
-                    return n;
-                }
-            }
-        }
-        from
+        structural_ops::axis_step_visible(axis, from, max_idx, forward)
     }
 
     /// 当前视口实际可见的数据行数（跳过隐藏行；含底部部分可见行）。
     fn visible_page_rows(&self) -> u32 {
         let (_, rows) = self.view_axes();
-        let view_h = (self.interaction.last_view.y - HEAD_H).max(44.0);
-        let top = self.doc.view.scroll.y;
-        let start = rows.index_at(top);
-        let n = rows
-            .visible_indices(start..1_048_576)
-            .take_while(|&r| rows.pos(r) < top + view_h)
-            .take(8192)
-            .count() as u32;
-        n.max(1)
+        structural_ops::visible_page_rows(&rows, self.interaction.last_view.y, self.doc.view.scroll.y)
     }
 
     /// 下一个可见行/列，跳过隐藏（尺寸为 0）的行/列。
     /// 到首/末边界且边界本身隐藏时，停在该方向最近的可见行；只有全表都隐藏才返回原值。
     fn next_visible_row(&self, from: u32, down: bool) -> u32 {
         let (_, rows) = self.view_axes();
-        Self::axis_step_visible(&rows, from, 1_048_575, down)
+        structural_ops::axis_step_visible(&rows, from, 1_048_575, down)
     }
 
     /// 当前视口首/末可见数据行；和活动格无关，用来按原视口边界翻页。
     fn visible_page_bounds(&self) -> (u32, u32) {
         let (_, rows) = self.view_axes();
-        let view_h = (self.interaction.last_view.y - HEAD_H).max(44.0);
-        let top = self.doc.view.scroll.y;
-        let start = rows.index_at(top);
-        let mut first = None;
-        let mut last = self.sel.0;
-        for r in rows
-            .visible_indices(start..1_048_576)
-            .take_while(|&r| rows.pos(r) < top + view_h)
-            .take(8192)
-        {
-            first.get_or_insert(r);
-            last = r;
-        }
-        (first.unwrap_or(self.sel.0), last)
+        structural_ops::visible_page_bounds(
+            &rows,
+            self.interaction.last_view.y,
+            self.doc.view.scroll.y,
+            self.sel.0,
+        )
     }
 
     /// PageUp/PageDown：按原视口边界翻页（保留一行重叠），同时保持活动格
     /// 在页内的相对位置；按住 Shift 时从 `sel_end` 沿纵向扩选（支持整行选区）。
     fn page_move(&mut self, down: bool, extend: bool) {
-        let whole_cols = extend
-            && self.sel.0 == 0
-            && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
-        if whole_cols {
-            return;
-        }
-        let whole_rows = extend
-            && self.sel.1 == 0
-            && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
-        let step = self.visible_page_rows().saturating_sub(1).max(1);
-        let (first, _last) = self.visible_page_bounds();
-        let (_, rows) = self.view_axes();
-        let (mut r, c) = if extend { self.sel_end } else { self.sel };
-        let mut moved = 0u32;
-        for _ in 0..step {
-            let nr = Self::axis_step_visible(&rows, r, 1_048_575, down);
-            if nr == r {
-                break;
-            }
-            r = nr;
-            moved += 1;
-        }
-        if extend {
-            if self.rect_sel_blocked(self.sel, (r, c)) {
-                self.block_selection();
-                return;
-            }
-        } else if self.sel_blocked_at(r, c) {
-            self.block_selection();
-            return;
-        }
-        if moved > 0 {
-            // 视口首行跟着移动同样的可见行数，而不是贴着新活动格。
-            let mut top = first;
-            for _ in 0..moved {
-                let nt = Self::axis_step_visible(&rows, top, 1_048_575, down);
-                if nt == top {
-                    break;
-                }
-                top = nt;
-            }
-            self.doc.view.scroll.y = rows.pos(top);
-        }
-        self.interaction.nav_rect = None;
-        if extend {
-            self.sel_end = (r, c);
-            if whole_rows {
-                self.ensure_row_visible(r);
-            } else {
-                self.ensure_cell_visible(r, c);
-            }
-        } else {
-            self.sel = (r, c);
-            self.sel_end = (r, c);
-            self.doc.view.extra_sel.clear();
-            self.ensure_visible();
-        }
+        structural_ops::page_move(self, down, extend);
     }
 
     /// UI-16：把当前表的选区/滚动/缩放存到该表的 identity 下。
     fn remember_sheet_view(&mut self) {
-        let Some(id) = self.wb.sheets.get(self.sheet_idx).map(|sh| sh.identity) else {
-            return;
-        };
-        self.remember_sheet_view_for(id);
+        structural_ops::remember_sheet_view(self);
     }
 
     fn remember_sheet_view_for(&mut self, id: u64) {
-        self.doc.view.sheet_views.insert(
-            id,
-            SheetViewState {
-                sel: self.sel,
-                sel_end: self.sel_end,
-                extra_sel: self.doc.view.extra_sel.clone(),
-                scroll: self.doc.view.scroll,
-                zoom: self.doc.view.zoom,
-                view_mode: self.doc.view.view_mode,
-                split_panes: self.doc.view.split_panes,
-                split_scroll: self.doc.view.split_scroll,
-            },
-        );
+        structural_ops::remember_sheet_view_for(self, id);
     }
 
     /// UI-16：切到 idx 前先保存当前表视图；目标表没有记录时用新表默认视图。
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
-        if self.wb.sheets.get(idx).is_none_or(|sh| sh.hidden) {
-            return false;
-        }
-        if idx == self.sheet_idx {
-            return true;
-        }
-        if !self.finish_pending_edit() {
-            return false;
-        }
-        self.remember_sheet_view();
-        self.drop_merge_confirmation();
-        // 保留跨表格式刷（同工作簿内切换页签不应取消格式刷；切换文档时由 wb_epoch 自动失效）
-        self.load_sheet_view(idx);
-        true
+        structural_ops::switch_sheet_view(self, idx)
     }
 
     /// 把目标表自己的视图装回活动字段；调用方负责 sheet_idx 边界。
     fn load_sheet_view(&mut self, idx: usize) {
-        if idx != self.sheet_idx { self.cancel_layout_drags(); }
-        self.sheet_idx = idx;
-        let (id, persisted_zoom, persisted_grid, persisted_head) = {
-            let sh = self.wb.sheet(idx);
-            (
-                sh.identity,
-                (sh.zoom_scale.clamp(10, 400) as f32) / 100.0,
-                sh.show_gridlines,
-                sh.show_headings,
-            )
-        };
-        let view = self
-            .doc.view.sheet_views
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| SheetViewState {
-                zoom: persisted_zoom,
-                ..Default::default()
-            });
-        self.sel = view.sel;
-        self.sel_end = view.sel_end;
-        self.doc.view.extra_sel = view.extra_sel;
-        self.doc.view.scroll = view.scroll;
-        self.doc.view.zoom = view.zoom.clamp(0.1, 4.0);
-        self.doc.view.view_mode = view.view_mode;
-        self.doc.view.split_panes = view.split_panes;
-        self.doc.view.split_scroll = view.split_scroll;
-        self.doc.view.show_gridlines = persisted_grid;
-        self.doc.view.show_headings = persisted_head;
-        self.interaction.nav_rect = None;
-        self.interaction.dv_open = None;
+        structural_ops::load_sheet_view(self, idx);
     }
 
     /// Ctrl+PageUp/PageDown：在当前文档内切换可见工作表，跳过隐藏表。
     fn switch_sheet_relative(&mut self, delta: i32) {
-        let n = self.wb.sheets.len();
-        if n < 2 {
-            return;
-        }
-        self.commit_edit(None);
-        let mut i = self.sheet_idx as i32;
-        for _ in 0..n {
-            i = (i + delta).rem_euclid(n as i32);
-            if !self.wb.sheets[i as usize].hidden {
-                if self.switch_sheet_view(i as usize) {
-                    self.status = format!("当前工作表：{}", self.wb.sheet(self.sheet_idx).name);
-                }
-                return;
-            }
-        }
+        structural_ops::switch_sheet_relative(self, delta);
     }
 
     /// 开始区域的 Tab/Enter 循环：多格选区记下原始矩形，单格不启用。
     fn begin_nav_rect(&mut self) {
-        if let Some((r1, c1, r2, c2)) = self.interaction.nav_rect {
-            if self.sel.0 < r1 || self.sel.0 > r2 || self.sel.1 < c1 || self.sel.1 > c2 {
-                self.interaction.nav_rect = None;
-            }
-        }
-        if self.interaction.nav_rect.is_none() {
-            let rect = self.sel_rect();
-            if rect.0 < rect.2 || rect.1 < rect.3 {
-                self.interaction.nav_rect = Some(rect);
-            }
-        }
+        structural_ops::begin_nav_rect(self);
     }
 
     /// 列方向的下一个可见列：与 next_visible_row 相同的边界回退语义。
     fn next_visible_col(&self, from: u32, right: bool) -> u32 {
         let (cols, _) = self.view_axes();
-        Self::axis_step_visible(&cols, from, 16_383, right)
+        structural_ops::axis_step_visible(&cols, from, 16_383, right)
     }
 
     /// Enter/Tab 的活动格推进：多格选区在区域内循环，单格跳到下一个可见行/列。
     fn advance_active(&mut self, dr: i32, dc: i32) {
-        self.begin_nav_rect();
-        if let Some((r1, c1, r2, c2)) = self.interaction.nav_rect {
-            if dr == 0 && dc == 0 {
-                return;
-            }
-            let (cols, rows) = self.view_axes();
-            let Some(first_vis_r) = rows.next_visible(r1).filter(|&r| r <= r2) else {
-                return;
-            };
-            let Some(first_vis_c) = cols.next_visible(c1).filter(|&c| c <= c2) else {
-                return;
-            };
-            let last_vis_r = Self::axis_prev_visible(&rows, r2 + 1)
-                .filter(|&r| r >= r1)
-                .unwrap_or(first_vis_r);
-            let last_vis_c = Self::axis_prev_visible(&cols, c2 + 1)
-                .filter(|&c| c >= c1)
-                .unwrap_or(first_vis_c);
-            let (mut r, mut c) = self.sel;
-            if r < r1 || r > r2 || c < c1 || c > c2 {
-                r = r1;
-                c = c1;
-            }
-            let start = (r, c);
-            for guard in 0..20_000usize {
-                if dc > 0 {
-                    if rows.size(r) <= 0.0 {
-                        r = rows.next_visible(r).filter(|&nr| nr <= r2).unwrap_or(first_vis_r);
-                        c = first_vis_c;
-                    } else if let Some(nc) = (c < c2)
-                        .then(|| cols.next_visible(c + 1).filter(|&nc| nc <= c2))
-                        .flatten()
-                    {
-                        c = nc;
-                    } else {
-                        r = (r < r2)
-                            .then(|| rows.next_visible(r + 1).filter(|&nr| nr <= r2))
-                            .flatten()
-                            .unwrap_or(first_vis_r);
-                        c = first_vis_c;
-                    }
-                } else if dc < 0 {
-                    if rows.size(r) <= 0.0 {
-                        r = Self::axis_prev_visible(&rows, r)
-                            .filter(|&nr| nr >= r1)
-                            .unwrap_or(last_vis_r);
-                        c = last_vis_c;
-                    } else if let Some(nc) = Self::axis_prev_visible(&cols, c).filter(|&nc| nc >= c1) {
-                        c = nc;
-                    } else {
-                        r = Self::axis_prev_visible(&rows, r)
-                            .filter(|&nr| nr >= r1)
-                            .unwrap_or(last_vis_r);
-                        c = last_vis_c;
-                    }
-                } else if dr > 0 {
-                    if cols.size(c) <= 0.0 {
-                        c = cols.next_visible(c).filter(|&nc| nc <= c2).unwrap_or(first_vis_c);
-                        r = first_vis_r;
-                    } else if let Some(nr) = (r < r2)
-                        .then(|| rows.next_visible(r + 1).filter(|&nr| nr <= r2))
-                        .flatten()
-                    {
-                        r = nr;
-                    } else {
-                        c = (c < c2)
-                            .then(|| cols.next_visible(c + 1).filter(|&nc| nc <= c2))
-                            .flatten()
-                            .unwrap_or(first_vis_c);
-                        r = first_vis_r;
-                    }
-                } else {
-                    if cols.size(c) <= 0.0 {
-                        c = Self::axis_prev_visible(&cols, c)
-                            .filter(|&nc| nc >= c1)
-                            .unwrap_or(last_vis_c);
-                        r = last_vis_r;
-                    } else if let Some(nr) = Self::axis_prev_visible(&rows, r).filter(|&nr| nr >= r1) {
-                        r = nr;
-                    } else {
-                        c = Self::axis_prev_visible(&cols, c)
-                            .filter(|&nc| nc >= c1)
-                            .unwrap_or(last_vis_c);
-                        r = last_vis_r;
-                    }
-                }
-                if !self.sel_blocked_at(r, c) && self.merge_anchor_at(r, c) == (r, c) {
-                    self.sel = (r, c);
-                    self.ensure_visible();
-                    return;
-                }
-                if guard > 0 && (r, c) == start {
-                    return;
-                }
-            }
-            return;
-        }
-        let cur_merge = self.merge_rect_at(self.sel.0, self.sel.1);
-        let (mut nr, mut nc) = if dr != 0 {
-            let base_r = match (cur_merge, dr > 0) {
-                (Some((_, _, mr2, _)), true) => mr2,
-                (Some((mr1, _, _, _)), false) => mr1,
-                (None, _) => self.sel.0,
-            };
-            (self.next_visible_row(base_r, dr > 0), self.sel.1)
-        } else if dc != 0 {
-            let base_c = match (cur_merge, dc > 0) {
-                (Some((_, _, _, mc2)), true) => mc2,
-                (Some((_, mc1, _, _)), false) => mc1,
-                (None, _) => self.sel.1,
-            };
-            (self.sel.0, self.next_visible_col(base_c, dc > 0))
-        } else {
-            return;
-        };
-        (nr, nc) = self.merge_anchor_at(nr, nc);
-        let start = self.sel;
-        let mut guard = 0;
-        while self.sel_blocked_at(nr, nc) {
-            let m = self.merge_rect_at(nr, nc);
-            let next = if dr != 0 {
-                let br = match (m, dr > 0) {
-                    (Some((_, _, mr2, _)), true) => mr2,
-                    (Some((mr1, _, _, _)), false) => mr1,
-                    (None, _) => nr,
-                };
-                (self.next_visible_row(br, dr > 0), nc)
-            } else {
-                let bc = match (m, dc > 0) {
-                    (Some((_, _, _, mc2)), true) => mc2,
-                    (Some((_, mc1, _, _)), false) => mc1,
-                    (None, _) => nc,
-                };
-                (nr, self.next_visible_col(bc, dc > 0))
-            };
-            let next = self.merge_anchor_at(next.0, next.1);
-            if next == (nr, nc) || next == start || guard > 20_000 {
-                self.block_selection();
-                return;
-            }
-            nr = next.0;
-            nc = next.1;
-            guard += 1;
-        }
-        self.sel = (nr, nc);
-        self.sel_end = (nr, nc);
-        self.doc.view.extra_sel.clear();
-        self.ensure_visible();
+        structural_ops::advance_active(self, dr, dc);
     }
 
     /// Ctrl+A：第一次选当前数据区域（落在透视表内时精准选中该透视表完整区域），第二次在已选整块时选全表（Excel 的两段行为）。
     fn select_region_or_all(&mut self) {
-        self.commit_edit(None);
-        let pivot_rect = self
-            .pivot_at_sel()
-            .map(|pi| self.wb.pivots[pi].rect)
-            .or_else(|| {
-                let sid = self.wb.sheet(self.sheet_idx).identity;
-                let (r, c) = self.sel;
-                self.wb
-                    .external_pivots
-                    .iter()
-                    .find(|ep| {
-                        ep.sheet_id == sid
-                            && r >= ep.rect.0
-                            && r <= ep.rect.2
-                            && c >= ep.rect.1
-                            && c <= ep.rect.3
-                    })
-                    .map(|ep| ep.rect)
-            });
-        let (r1, c1, r2, c2) = pivot_rect.unwrap_or_else(|| {
-            Self::current_region_fast(self.wb.sheet(self.sheet_idx), self.sel.0, self.sel.1)
-        });
-        let cur = self.sel_rect();
-        let already = cur == (r1, c1, r2, c2);
-        self.doc.view.extra_sel.clear();
-        self.interaction.nav_rect = None;
-        if already {
-            self.sel = (0, 0);
-            self.sel_end = (1_048_575, 16_383);
-            self.doc.view.scroll = Vec2::ZERO;
-            self.status = "已选择整个工作表".into();
-        } else {
-            self.sel = (r1, c1);
-            self.sel_end = (r2, c2);
-            self.ensure_visible();
-            self.status = if pivot_rect.is_some() {
-                format!("已选择整个透视表 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
-            } else {
-                format!("已选择当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
-            };
-        }
+        structural_ops::select_region_or_all(self);
     }
 
     fn select_whole_row(&mut self) {
-        let (r1, _, r2, _) = self.sel_rect();
-        self.doc.view.extra_sel.clear();
-        self.interaction.nav_rect = None;
-        self.sel = (r1, 0);
-        self.sel_end = (r2, 16_383);
-        self.ensure_visible();
-        self.status = if r1 == r2 {
-            format!("已选择第 {} 行", r1 + 1)
-        } else {
-            format!("已选择第 {}–{} 行", r1 + 1, r2 + 1)
-        };
+        structural_ops::select_whole_row(self);
     }
 
     fn select_whole_col(&mut self) {
-        let (_, c1, _, c2) = self.sel_rect();
-        self.doc.view.extra_sel.clear();
-        self.interaction.nav_rect = None;
-        self.sel = (0, c1);
-        self.sel_end = (1_048_575, c2);
-        self.ensure_visible();
-        self.status = if c1 == c2 {
-            format!("已选择 {} 列", col_label(c1))
-        } else {
-            format!("已选择 {}–{} 列", col_label(c1), col_label(c2))
-        };
+        structural_ops::select_whole_col(self);
     }
 
     /// 当前 KeyTips 页签下所有带 keytip 的可见命令（序列 → onAction）。
@@ -13566,65 +11702,7 @@ impl SheetApp {
     /// - Ctrl+点击：未完全选中时追加目标行/列；已完全选中时反选扣除（保留至少 1 格）；
     /// - Ctrl+Shift+点击：保留 `extra_sel`，并从当前锚点连续扩选到目标行/列。
     fn select_axis_header(&mut self, index: u32, columns: bool, add: bool, extend: bool) -> bool {
-        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
-        let (new_sel, new_end) = if extend {
-            if columns {
-                ((0, self.sel.1), (MAX_ROWS - 1, index))
-            } else {
-                ((self.sel.0, 0), (index, MAX_COLS - 1))
-            }
-        } else if columns {
-            ((0, index), (MAX_ROWS - 1, index))
-        } else {
-            ((index, 0), (index, MAX_COLS - 1))
-        };
-        if self.rect_sel_blocked(new_sel, new_end) {
-            self.block_selection();
-            return false;
-        }
-        if add && !extend {
-            let target = grid::normalize_cell_rect(new_sel, new_end);
-            let before_rects = self.expanded_sel_rects();
-            if grid::rect_fully_covered_by(target, &before_rects) {
-                let before_sel = self.sel;
-                let before_sel_end = self.sel_end;
-                let before_extra = self.doc.view.extra_sel.clone();
-                self.apply_deselect_from_snapshot(
-                    &before_rects,
-                    target,
-                    before_sel,
-                    before_sel_end,
-                    self.interaction.nav_rect,
-                    &before_extra,
-                );
-                return true;
-            }
-            let previous = self.expand_single_merge_rect(self.sel_rect());
-            if !self.doc.view.extra_sel.contains(&previous) {
-                self.doc.view.extra_sel.push(previous);
-            }
-        } else if !add {
-            self.doc.view.extra_sel.clear();
-        }
-        self.interaction.nav_rect = None;
-        self.sel = new_sel;
-        self.sel_end = new_end;
-        self.status = if columns {
-            let (c1, c2) = (new_sel.1.min(new_end.1), new_sel.1.max(new_end.1));
-            if c1 == c2 {
-                format!("已选中 {} 列", col_label(c1))
-            } else {
-                format!("已选中 {}–{} 列", col_label(c1), col_label(c2))
-            }
-        } else {
-            let (r1, r2) = (new_sel.0.min(new_end.0), new_sel.0.max(new_end.0));
-            if r1 == r2 {
-                format!("已选中第 {} 行", r1 + 1)
-            } else {
-                format!("已选中第 {}–{} 行", r1 + 1, r2 + 1)
-            }
-        };
-        true
+        structural_ops::select_axis_header(self, index, columns, add, extend)
     }
 
     pub(crate) fn clear_grid_press(&mut self) {
@@ -13633,22 +11711,11 @@ impl SheetApp {
     }
 
     pub(crate) fn expand_single_merge_rect(&self, rect: grid::CellRect) -> grid::CellRect {
-        if rect.0 == rect.2 && rect.1 == rect.3 {
-            self.caches.cf_inputs
-                .merges
-                .at(rect.0, rect.1)
-                .or_else(|| self.wb.sheet(self.sheet_idx).merge_at(rect.0, rect.1))
-                .unwrap_or(rect)
-        } else {
-            rect
-        }
+        structural_ops::expand_single_merge_rect(self, &self.wb, self.sheet_idx, rect)
     }
 
     pub(crate) fn expanded_sel_rects(&self) -> Vec<grid::CellRect> {
-        self.sel_rects()
-            .into_iter()
-            .map(|r| self.expand_single_merge_rect(r))
-            .collect()
+        structural_ops::expanded_sel_rects(self, &self.wb, self.sheet_idx)
     }
 
     /// 从多选区快照中扣除 `cut`；若扣除后为空则保持原选区不变，确保选区永不为空。
@@ -13661,49 +11728,15 @@ impl SheetApp {
         before_nav_rect: Option<grid::CellRect>,
         before_extra: &[grid::CellRect],
     ) {
-        let mut remaining = grid::subtract_rect_from_all(before_rects, cut);
-        if remaining.is_empty() {
-            self.interaction.nav_rect = before_nav_rect;
-            self.sel = before_sel;
-            self.sel_end = before_sel_end;
-            self.doc.view.extra_sel = before_extra.to_vec();
-            return;
-        }
-        if remaining.len() <= 64 {
-            let mut pruned = Vec::with_capacity(remaining.len());
-            for (i, &r) in remaining.iter().enumerate() {
-                let redundant = remaining.iter().enumerate().any(|(j, &o)| {
-                    if i == j {
-                        return false;
-                    }
-                    let contained = o.0 <= r.0 && o.1 <= r.1 && o.2 >= r.2 && o.3 >= r.3;
-                    contained && (o != r || j < i)
-                });
-                if !redundant {
-                    pruned.push(r);
-                }
-            }
-            if !pruned.is_empty() {
-                remaining = pruned;
-            }
-        }
-        let active_idx = remaining
-            .iter()
-            .rposition(|&(r1, c1, r2, c2)| before_sel == (r1, c1) || before_sel == (r2, c2))
-            .unwrap_or(remaining.len() - 1);
-        let (r1, c1, r2, c2) = remaining.remove(active_idx);
-        self.interaction.nav_rect = None;
-        if before_sel == (r2, c2) {
-            self.sel = (r2, c2);
-            self.sel_end = (r1, c1);
-        } else {
-            self.sel = (r1, c1);
-            self.sel_end = (r2, c2);
-        }
-        self.doc.view.extra_sel = remaining;
-        if !self.doc.view.extra_sel.is_empty() {
-            self.status = format!("已选 {} 块区域", self.doc.view.extra_sel.len() + 1);
-        }
+        structural_ops::apply_deselect_from_snapshot(
+            self,
+            before_rects,
+            cut,
+            before_sel,
+            before_sel_end,
+            before_nav_rect,
+            before_extra,
+        );
     }
 
     fn axis_drag_targets(
@@ -13711,50 +11744,7 @@ impl SheetApp {
         anchor: u32,
         columns: bool,
     ) -> Option<std::sync::Arc<[(u32, f32)]>> {
-        use sheetcore::{
-            protection::ProtOp,
-            sync::{MAX_COLS, MAX_ROWS},
-        };
-        let (op, label) = if columns {
-            (ProtOp::FormatColumns, "调整列宽")
-        } else {
-            (ProtOp::FormatRows, "调整行高")
-        };
-        if self.prot_denied(op, label) {
-            return None;
-        }
-        let mut intervals = sheetcore::layout::HiddenIndices::from_intervals(
-            self.sel_rects().into_iter().filter_map(|(r1, c1, r2, c2)| {
-                if columns && r1 == 0 && r2 == MAX_ROWS - 1 {
-                    Some((c1, c2))
-                } else if !columns && c1 == 0 && c2 == MAX_COLS - 1 {
-                    Some((r1, r2))
-                } else {
-                    None
-                }
-            }),
-        );
-        if !intervals.contains(&anchor) {
-            if !self.select_axis_header(anchor, columns, false, false) {
-                return None;
-            }
-            intervals = Default::default();
-            intervals.insert_range(anchor, anchor);
-        }
-        if self.net.is_some() && intervals.len() > 100_000 {
-            self.status = "协作模式下单次最多调整 100,000 行，请缩小选区后分批操作".into();
-            return None;
-        }
-        let sheet = self.wb.sheet(self.sheet_idx);
-        let axis = if columns { &sheet.cols } else { &sheet.rows };
-        Some(
-            intervals
-                .intervals()
-                .iter()
-                .flat_map(|&(lo, hi)| lo..=hi)
-                .map(|i| (i, axis.size(i)))
-                .collect(),
-        )
+        structural_ops::axis_drag_targets(self, anchor, columns)
     }
 
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
@@ -13836,184 +11826,12 @@ impl SheetApp {
     }
     /// 表格汇总行：加一行 SUBTOTAL(109,…)，再点一次去掉
     fn toggle_totals_row(&mut self, table_name: &str) {
-        if self.edit_blocked() {
-            return;
-        }
-        let Some(t) = self
-            .wb
-            .sheet(self.sheet_idx)
-            .tables
-            .iter()
-            .find(|t| t.name == table_name)
-            .cloned()
-        else {
-            return;
-        };
-        let (r1, c1, r2, c2) = t.range;
-        if !t.totals_row && r2 >= 1_048_575 {
-            self.status = "表格已触及工作表最后一行，无法追加汇总行".into();
-            return;
-        }
-        let target_row = if t.totals_row { r2 } else { r2 + 1 };
-        let keys = sheetcore::undo::rect_keys(target_row, c1, target_row, c2);
-        let si = self.sheet_idx;
-        if !self.write_preflight_on(si, &keys, "表格汇总行") {
-            return;
-        }
-        let txn = self.txn_begin(&keys);
-        let before = t.clone();
-        if t.totals_row {
-            // 去掉：清掉汇总行，范围收回
-            {
-                let sh = self.wb.sheet_mut(si);
-                for c in c1..=c2 {
-                    sh.remove(r2, c);
-                }
-                if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == table_name) {
-                    tb.totals_row = false;
-                    tb.range.2 = r2.saturating_sub(1);
-                }
-                sh.tables_dirty = true;
-                sh.bump_display_style_revision();
-                if let Some(f) = sh.filter.as_mut() {
-                    if f.range.0 == r1 && f.range.1 == c1 {
-                        f.range.2 = r2.saturating_sub(1);
-                    }
-                }
-            }
-            self.status = "已去掉汇总行".into();
-        } else {
-            let row = r2 + 1;
-            let data_r1 = if t.header_row { r1 + 1 } else { r1 };
-            {
-                let sh = self.wb.sheet_mut(si);
-                sh.set(
-                    row,
-                    c1,
-                    sheetcore::model::Cell {
-                        value: sheetcore::model::Value::Text("总计".into()),
-                        formula: None,
-                    },
-                );
-                let width = (c2 - c1 + 1) as usize;
-                let mut fns = vec!["none".to_string(); width];
-                for c in (c1 + 1)..=c2 {
-                    let col_i = (c - c1) as usize;
-                    let fn_name = t
-                        .totals_fns
-                        .get(col_i)
-                        .filter(|s| !s.is_empty() && s.as_str() != "none")
-                        .map(|s| s.as_str())
-                        .unwrap_or("sum");
-                    fns[col_i] = fn_name.to_string();
-                    if let Some(code) = sheetcore::table::totals_fn_code(fn_name) {
-                        let a = sheetcore::model::cell_name(data_r1, c);
-                        let b = sheetcore::model::cell_name(r2, c);
-                        sh.set(
-                            row,
-                            c,
-                            sheetcore::model::Cell {
-                                value: sheetcore::model::Value::Empty,
-                                formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
-                            },
-                        );
-                    }
-                }
-                if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == table_name) {
-                    tb.totals_row = true;
-                    tb.range.2 = row;
-                    tb.totals_fns = fns;
-                }
-                sh.tables_dirty = true;
-                sh.bump_display_style_revision();
-                if let Some(f) = sh.filter.as_mut() {
-                    if f.range.0 == r1 && f.range.1 == c1 {
-                        f.range.2 = r2;
-                    }
-                }
-            }
-            self.status = "已加汇总行（SUBTOTAL 109，忽略筛选掉的行）".into();
-        }
-        self.recalc_all_and_deps_adaptive();
-        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-        if let Some(after) = self
-            .wb
-            .sheet(si)
-            .tables
-            .iter()
-            .find(|tb| tb.name == table_name)
-            .cloned()
-        {
-            self.record_table_edit("表格汇总行", deltas, Vec::new(), before, after, false);
-        } else {
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.wb.dirty = true;
-        }
+        structural_ops::toggle_totals_row(self, table_name);
     }
 
     /// 切换表格汇总行当前列的 SUBTOTAL 聚合函数（sum / average / count / countNums / max / min / stdDev / var / none）
     fn set_table_totals_fn(&mut self, fn_name: &str) {
-        if self.edit_blocked() {
-            return;
-        }
-        let Some(t) = self.table_at_sel() else {
-            self.status = "请先将光标放在表格内".into();
-            return;
-        };
-        if !t.totals_row {
-            self.toggle_totals_row(&t.name);
-        }
-        let Some(t) = self.table_at_sel() else {
-            return;
-        };
-        let (r1, c1, r2, c2) = t.range;
-        let col = self.sel.1.clamp(c1, c2);
-        let col_i = (col - c1) as usize;
-        let data_r1 = if t.header_row { r1 + 1 } else { r1 };
-        let data_r2 = r2.saturating_sub(1);
-        if data_r2 < data_r1 {
-            return;
-        }
-        let si = self.sheet_idx;
-        if !self.write_preflight_on(si, &[(r2,col)], "更改表格汇总函数") { return; }
-        if !sheetcore::table::TOTALS_FN_OPTIONS.iter().any(|(id,_)| *id == fn_name) {return;}
-        let before = t.clone();
-        let txn = self.txn_begin(&[(r2, col)]);
-        {
-            let sh = self.wb.sheet_mut(si);
-            if fn_name == "none" {
-                sh.remove(r2, col);
-            } else if let Some(code) = sheetcore::table::totals_fn_code(fn_name) {
-                let a = sheetcore::model::cell_name(data_r1, col);
-                let b = sheetcore::model::cell_name(data_r2, col);
-                sh.set(
-                    r2,
-                    col,
-                    sheetcore::model::Cell {
-                        value: sheetcore::model::Value::Empty,
-                        formula: Some(format!("=SUBTOTAL({code},{a}:{b})").into()),
-                    },
-                );
-            }
-            if let Some(tb) = sh.tables.iter_mut().find(|x| x.name == t.name) {
-                let width = (c2 - c1 + 1) as usize;
-                if tb.totals_fns.len() < width {
-                    tb.totals_fns.resize(width, "none".into());
-                }
-                tb.totals_fns[col_i] = fn_name.to_string();
-            }
-            sh.tables_dirty = true;
-        }
-        let after = self.wb.sheet(si).tables.iter().find(|tb| tb.name == before.name).cloned().unwrap();
-        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-        self.record_table_edit("更改表格汇总函数", deltas, Vec::new(), before, after, false);
-        self.recalc_all_and_deps_adaptive();
-        let lbl = sheetcore::table::TOTALS_FN_OPTIONS
-            .iter()
-            .find(|(k, _)| *k == fn_name)
-            .map(|(_, l)| *l)
-            .unwrap_or(fn_name);
-        self.status = format!("{} 列汇总行已切换为「{lbl}」", col_label(col));
+        structural_ops::set_table_totals_fn(self, fn_name);
     }
 
     /// 拖动选区移动（dr/dc 可正可负）：值、样式、批注、富文本、超链接一起搬
@@ -16289,494 +14107,17 @@ impl SheetApp {
 
     /// 可撤销的隐藏 / 取消隐藏行（记录 `MetaEdit`，支持 Ctrl+Z 恢复并实时协同同步）
     fn set_rows_hidden_undoable(&mut self, r1: u32, r2: u32, hide: bool) {
-        if self.edit_blocked() {
-            return;
-        }
-        if self.prot_denied(sheetcore::protection::ProtOp::FormatRows, "隐藏或取消隐藏行") {
-            return;
-        }
-        let si = self.sheet_idx;
-        let was_shared_only = self.only_shared_cell_edits();
-        if hide {
-            if r1 == 0 && r2 >= 1_048_575 {
-                self.status = "不能隐藏工作表中的所有行".into();
-                return;
-            }
-            let prev_len = self.wb.sheet(si).hidden_rows_user.len();
-            let mut candidate = self.wb.sheet(si).hidden_rows_user.clone();
-            candidate.insert_range(r1, r2);
-            if candidate.len() >= 1_048_576 {
-                self.status = "不能隐藏工作表中的所有行".into();
-                return;
-            }
-            if candidate.len() == prev_len {
-                self.status = "所选行已处于隐藏状态".into();
-                return;
-            }
-            let mut diffs = Vec::new();
-            if r2.saturating_sub(r1) <= 200_000 {
-                let cur = &self.wb.sheet(si).hidden_rows_user;
-                for r in r1..=r2 {
-                    if !cur.contains(&r) {
-                        diffs.push((r, false, true));
-                    }
-                }
-            }
-            if self.net.is_some() && (diffs.len() > 100_000 || r2.saturating_sub(r1) >= 200_000) {
-                self.status = "协作模式下单次最多隐藏 100,000 行，请缩小选区后分批操作".into();
-                return;
-            }
-            let layout_ok_before = {
-                let sh = self.wb.sheet(si);
-                !sh.layout_dirty || self.sheet_layout_is_synced(sh)
-            };
-            {
-                let sh = self.wb.sheet_mut(si);
-                sh.hidden_rows_user = candidate;
-                sh.layout_dirty = true;
-            }
-            if let Some(net) = self.net.as_ref() {
-                if !diffs.is_empty() {
-                    let synced = net.broadcast_sheet_meta(
-                        si,
-                        sheetcore::sync::SheetMetaKind::HiddenRows(
-                            diffs.iter().map(|&(r, _, _)| (r, true)).collect(),
-                        ),
-                    );
-                    self.mark_sheet_layout_synced(si, synced && layout_ok_before);
-                }
-            }
-            if !diffs.is_empty() {
-                self.commit_meta_tx(
-                    "隐藏行",
-                    (si, self.sel.0, self.sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        hidden_rows_user: diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            } else {
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.tasks.last_edit = Some(std::time::Instant::now());
-            }
-            if was_shared_only && self.is_delegated_collab_client() {
-                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-            }
-            self.status = format!("已隐藏 {} 行", r2 - r1 + 1);
-        } else {
-            let layout_ok_before = {
-                let sh = self.wb.sheet(si);
-                !sh.layout_dirty || self.sheet_layout_is_synced(sh)
-            };
-            let (removed_rows, restored_heights, fallback_h, total) = {
-                let sh = self.wb.sheet_mut(si);
-                let fallback_h = if sh.rows.default_size() > 0.0 {
-                    sh.rows.default_size()
-                } else {
-                    sheetcore::layout::DEFAULT_ROW_H
-                };
-                let count_in = |lo: u32, hi: u32, sh: &sheetcore::Sheet| -> (usize, usize) {
-                    let mut hid_n = 0usize;
-                    for &(a, b) in sh.hidden_rows_user.intervals() {
-                        if b < lo {
-                            continue;
-                        }
-                        if a > hi {
-                            break;
-                        }
-                        hid_n += (b.min(hi) - a.max(lo)) as usize + 1;
-                    }
-                    let mut zero_n = 0usize;
-                    for sp in sh.rows.spans() {
-                        if sp.size > 0.0 || sp.end < lo {
-                            continue;
-                        }
-                        if sp.start > hi {
-                            break;
-                        }
-                        let s = sp.start.max(lo);
-                        let e = sp.end.min(hi);
-                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
-                            zero_n += (c_hi - c_lo) as usize + 1;
-                        }
-                    }
-                    (hid_n, zero_n)
-                };
-                let mut ranges: Vec<(u32, u32)> = Vec::new();
-                let (h0, z0) = count_in(r1, r2, sh);
-                if h0 > 0 || z0 > 0 {
-                    ranges.push((r1, r2));
-                } else {
-                    let is_manual_or_zero = |r: u32| -> bool {
-                        sh.hidden_rows_user.contains(&r)
-                            || (sh.rows.size(r) <= 0.0 && !sh.hidden_rows.contains(&r))
-                    };
-                    let mut rr = r1;
-                    while rr > 0 && is_manual_or_zero(rr - 1) {
-                        rr -= 1;
-                    }
-                    if rr < r1 {
-                        ranges.push((rr, r1 - 1));
-                    }
-                    let mut rr2 = r2;
-                    while rr2 < 1_048_575 && is_manual_or_zero(rr2 + 1) {
-                        rr2 += 1;
-                    }
-                    if rr2 > r2 {
-                        ranges.push((r2 + 1, rr2));
-                    }
-                }
-                let mut total_hid = 0usize;
-                let mut total_zero = 0usize;
-                for &(lo, hi) in &ranges {
-                    let (h, z) = count_in(lo, hi, sh);
-                    total_hid += h;
-                    total_zero += z;
-                }
-                if total_hid == 0 && total_zero == 0 {
-                    self.status = "所选区域没有隐藏行".into();
-                    return;
-                }
-                let est_total = total_hid.saturating_add(total_zero);
-                if self.net.is_some() && est_total > 100_000 {
-                    self.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
-                    return;
-                }
-                let mut hid_rows: Vec<u32> = Vec::new();
-                let mut zero_rows: Vec<u32> = Vec::new();
-                let track_detail = est_total <= 200_000;
-                for &(lo, hi) in &ranges {
-                    if track_detail {
-                        for &(a, b) in sh.hidden_rows_user.intervals() {
-                            if b < lo {
-                                continue;
-                            }
-                            if a > hi {
-                                break;
-                            }
-                            hid_rows.extend(a.max(lo)..=b.min(hi));
-                        }
-                    }
-                    for sp in sh.rows.spans() {
-                        if sp.size > 0.0 || sp.end < lo {
-                            continue;
-                        }
-                        if sp.start > hi {
-                            break;
-                        }
-                        let s = sp.start.max(lo);
-                        let e = sp.end.min(hi);
-                        for (c_lo, c_hi) in sh.hidden_rows.complement_in(s, e) {
-                            zero_rows.extend(c_lo..=c_hi);
-                        }
-                    }
-                }
-                for &(lo, hi) in &ranges {
-                    sh.hidden_rows_user.remove_range(lo, hi);
-                }
-                zero_rows.sort_unstable();
-                zero_rows.dedup();
-                let mut restored_heights: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
-                for &r in &zero_rows {
-                    let cur = sh.rows.size(r);
-                    if cur <= 0.0 {
-                        restored_heights.push((r, Some(cur), Some(fallback_h)));
-                    }
-                }
-                if !restored_heights.is_empty() {
-                    sh.rows
-                        .set_many(restored_heights.iter().map(|&(r, _, _)| (r, fallback_h)));
-                }
-                sh.layout_dirty = true;
-                let total = if track_detail {
-                    let mut uniq: Vec<u32> =
-                        hid_rows.iter().copied().chain(zero_rows.iter().copied()).collect();
-                    uniq.sort_unstable();
-                    uniq.dedup();
-                    uniq.len()
-                } else {
-                    total_hid.max(total_zero)
-                };
-                (hid_rows, restored_heights, fallback_h, total)
-            };
-            if let Some(net) = self.net.as_ref() {
-                let mut synced = layout_ok_before;
-                if !removed_rows.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
-                        si,
-                        sheetcore::sync::SheetMetaKind::HiddenRows(
-                            removed_rows.iter().map(|&r| (r, false)).collect(),
-                        ),
-                    );
-                }
-                if !restored_heights.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
-                        si,
-                        sheetcore::sync::SheetMetaKind::RowHeights(
-                            restored_heights.iter().map(|&(r, _, _)| (r, fallback_h)).collect(),
-                        ),
-                    );
-                }
-                self.mark_sheet_layout_synced(si, synced);
-            }
-            if total <= 200_000 && (!removed_rows.is_empty() || !restored_heights.is_empty()) {
-                self.commit_meta_tx(
-                    "取消隐藏行",
-                    (si, self.sel.0, self.sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        hidden_rows_user: removed_rows.into_iter().map(|r| (r, true, false)).collect(),
-                        row_heights: restored_heights,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            } else {
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.tasks.last_edit = Some(std::time::Instant::now());
-            }
-            if was_shared_only && self.is_delegated_collab_client() {
-                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-            }
-            self.status = format!("已取消隐藏 {total} 行");
-        }
+        structural_ops::set_rows_hidden_undoable(self, r1, r2, hide);
     }
 
     /// 可撤销的隐藏 / 取消隐藏列（记录 `MetaEdit`，支持 Ctrl+Z 恢复并实时协同同步）
     fn set_cols_hidden_undoable(&mut self, c1: u32, c2: u32, hide: bool) {
-        if self.edit_blocked() {
-            return;
-        }
-        if self.prot_denied(sheetcore::protection::ProtOp::FormatColumns, "隐藏或取消隐藏列") {
-            return;
-        }
-        let si = self.sheet_idx;
-        let was_shared_only = self.only_shared_cell_edits();
-        if hide {
-            if c1 == 0 && c2 >= 16_383 {
-                self.status = "不能隐藏工作表中的所有列".into();
-                return;
-            }
-            let prev_len = self.wb.sheet(si).hidden_cols.len();
-            let mut candidate = self.wb.sheet(si).hidden_cols.clone();
-            candidate.insert_range(c1, c2);
-            if candidate.len() >= 16_384 {
-                self.status = "不能隐藏工作表中的所有列".into();
-                return;
-            }
-            if candidate.len() == prev_len {
-                self.status = "所选列已处于隐藏状态".into();
-                return;
-            }
-            let mut diffs = Vec::new();
-            {
-                let cur = &self.wb.sheet(si).hidden_cols;
-                for c in c1..=c2 {
-                    if !cur.contains(&c) {
-                        diffs.push((c, false, true));
-                    }
-                }
-            }
-            let layout_ok_before = {
-                let sh = self.wb.sheet(si);
-                !sh.layout_dirty || self.sheet_layout_is_synced(sh)
-            };
-            {
-                let sh = self.wb.sheet_mut(si);
-                sh.hidden_cols = candidate;
-                sh.layout_dirty = true;
-            }
-            if let Some(net) = self.net.as_ref() {
-                if !diffs.is_empty() {
-                    let synced = net.broadcast_sheet_meta(
-                        si,
-                        sheetcore::sync::SheetMetaKind::HiddenCols(
-                            diffs.iter().map(|&(c, _, _)| (c, true)).collect(),
-                        ),
-                    );
-                    self.mark_sheet_layout_synced(si, synced && layout_ok_before);
-                }
-            }
-            if !diffs.is_empty() {
-                self.commit_meta_tx(
-                    "隐藏列",
-                    (si, self.sel.0, self.sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        hidden_cols: diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            } else {
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.tasks.last_edit = Some(std::time::Instant::now());
-            }
-            if was_shared_only && self.is_delegated_collab_client() {
-                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-            }
-            self.status = format!("已隐藏 {} 列", c2 - c1 + 1);
-        } else {
-            let layout_ok_before = {
-                let sh = self.wb.sheet(si);
-                !sh.layout_dirty || self.sheet_layout_is_synced(sh)
-            };
-            let (removed_cols, restored_widths, fallback_w, total) = {
-                let sh = self.wb.sheet_mut(si);
-                let fallback_w = if sh.cols.default_size() > 0.0 {
-                    sh.cols.default_size()
-                } else {
-                    sheetcore::layout::DEFAULT_COL_W
-                };
-                let collect_in = |lo: u32, hi: u32, sh: &sheetcore::Sheet| -> (Vec<u32>, Vec<u32>) {
-                    let mut hid = Vec::new();
-                    for &(a, b) in sh.hidden_cols.intervals() {
-                        if b < lo {
-                            continue;
-                        }
-                        if a > hi {
-                            break;
-                        }
-                        hid.extend(a.max(lo)..=b.min(hi));
-                    }
-                    let mut zeros = Vec::new();
-                    for sp in sh.cols.spans() {
-                        if sp.size > 0.0 || sp.end < lo {
-                            continue;
-                        }
-                        if sp.start > hi {
-                            break;
-                        }
-                        zeros.extend(sp.start.max(lo)..=sp.end.min(hi));
-                    }
-                    (hid, zeros)
-                };
-                let (mut hid_cols, mut zero_cols) = collect_in(c1, c2, sh);
-                if hid_cols.is_empty() && zero_cols.is_empty() {
-                    let is_hidden_or_zero =
-                        |c: u32| -> bool { sh.hidden_cols.contains(&c) || sh.cols.size(c) <= 0.0 };
-                    let mut cc = c1;
-                    while cc > 0 && is_hidden_or_zero(cc - 1) {
-                        cc -= 1;
-                    }
-                    if cc < c1 {
-                        let (h, z) = collect_in(cc, c1 - 1, sh);
-                        hid_cols.extend(h);
-                        zero_cols.extend(z);
-                    }
-                    let mut cc2 = c2;
-                    while cc2 < 16_383 && is_hidden_or_zero(cc2 + 1) {
-                        cc2 += 1;
-                    }
-                    if cc2 > c2 {
-                        let (h, z) = collect_in(c2 + 1, cc2, sh);
-                        hid_cols.extend(h);
-                        zero_cols.extend(z);
-                    }
-                }
-                if hid_cols.is_empty() && zero_cols.is_empty() {
-                    self.status = "所选区域没有隐藏列".into();
-                    return;
-                }
-                let mut all_unhidden: Vec<u32> =
-                    hid_cols.iter().copied().chain(zero_cols.iter().copied()).collect();
-                all_unhidden.sort_unstable();
-                all_unhidden.dedup();
-                for &(lo, hi) in &[(c1, c2)] {
-                    sh.hidden_cols.remove_range(lo, hi);
-                }
-                if hid_cols.iter().any(|&c| c < c1 || c > c2) {
-                    let lo = hid_cols.iter().copied().min().unwrap_or(c1);
-                    let hi = hid_cols.iter().copied().max().unwrap_or(c2);
-                    sh.hidden_cols.remove_range(lo, hi);
-                }
-                let mut restored_widths: Vec<(u32, Option<f32>, Option<f32>)> = Vec::new();
-                for &c in &all_unhidden {
-                    let cur = sh.cols.size(c);
-                    if cur <= 0.0 {
-                        restored_widths.push((c, Some(cur), Some(fallback_w)));
-                    }
-                }
-                if !restored_widths.is_empty() {
-                    sh.cols
-                        .set_many(restored_widths.iter().map(|&(c, _, _)| (c, fallback_w)));
-                }
-                sh.layout_dirty = true;
-                (hid_cols, restored_widths, fallback_w, all_unhidden.len())
-            };
-            if let Some(net) = self.net.as_ref() {
-                let mut synced = layout_ok_before;
-                if !removed_cols.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
-                        si,
-                        sheetcore::sync::SheetMetaKind::HiddenCols(
-                            removed_cols.iter().map(|&c| (c, false)).collect(),
-                        ),
-                    );
-                }
-                if !restored_widths.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
-                        si,
-                        sheetcore::sync::SheetMetaKind::ColWidths(
-                            restored_widths.iter().map(|&(c, _, _)| (c, fallback_w)).collect(),
-                        ),
-                    );
-                }
-                self.mark_sheet_layout_synced(si, synced);
-            }
-            self.commit_meta_tx(
-                "取消隐藏列",
-                (si, self.sel.0, self.sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    hidden_cols: removed_cols.into_iter().map(|c| (c, true, false)).collect(),
-                    col_widths: restored_widths,
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-            if was_shared_only && self.is_delegated_collab_client() {
-                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-            }
-            self.status = format!("已取消隐藏 {total} 列");
-        }
+        structural_ops::set_cols_hidden_undoable(self, c1, c2, hide);
     }
 
     /// 双击表头隐藏双线标记：一键展开该隐藏区间内的所有手动隐藏/零尺寸行列（筛选隐藏行保持不变并给出明确提示）。
     pub(crate) fn unhide_header_gap(&mut self, columns: bool, start: u32, end: u32) {
-        if start > end {
-            return;
-        }
-        if columns {
-            self.set_cols_hidden_undoable(start, end, false);
-        } else {
-            let si = self.sheet_idx;
-            let has_manual_or_zero = {
-                let sh = self.wb.sheet(si);
-                sh.hidden_rows_user.intersects_range(start, end)
-                    || axis_has_zero_in_range(&sh.rows, start, end)
-            };
-            if !has_manual_or_zero {
-                if self.wb.sheet(si).hidden_rows.intersects_range(start, end) {
-                    self.status = "这些行由筛选隐藏，请通过筛选按钮恢复".into();
-                }
-                return;
-            }
-            self.set_rows_hidden_undoable(start, end, false);
-        }
+        structural_ops::unhide_header_gap(self, columns, start, end);
     }
 
     /// QAT 撤销 / 重做历史列表弹出窗
@@ -19024,79 +16365,12 @@ impl SheetApp {
 
     /// UI-16：把工作表移到指定插入位置（0..=len，len 为末尾），可 Ctrl+Z 撤销。
     fn move_sheet_to(&mut self, from: usize, target: usize) -> bool {
-        let len = self.wb.sheets.len();
-        if from >= len || target > len || from == target || from + 1 == target {
-            return false;
-        }
-        if !self.can_change_sheets() {
-            return false;
-        }
-        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let mut dest = if target > from { target - 1 } else { target };
-        dest = dest.min(len - 1);
-        if dest == from {
-            return false;
-        }
-        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Move { from, to: dest },
-        );
-        if self.execute_local_tx(intent, None, prev_focus).is_err() {
-            return false;
-        }
-        self.status = format!(
-            "已移动「{}」到第 {} 位（可 Ctrl+Z 撤销）",
-            self.wb.sheet(dest).name,
-            dest + 1
-        );
-        true
+        structural_ops::move_sheet_to(self, from, target)
     }
 
     /// UI-16：复制工作表到指定插入位置（0..=len，len 为末尾），可 Ctrl+Z 撤销。
     fn copy_sheet_to(&mut self, from: usize, target: usize) -> bool {
-        let len = self.wb.sheets.len();
-        if from >= len {
-            return false;
-        }
-        if !self.can_change_sheets() {
-            return false;
-        }
-        let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
-        let mut copy = self.wb.sheets[from].clone();
-        let base = copy.name.clone();
-        let mut n = 2;
-        let suffix = format!(" ({n})");
-        let mut name = format!(
-            "{}{suffix}",
-            base.chars().take(31usize.saturating_sub(suffix.chars().count())).collect::<String>()
-        );
-        while self.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-            n += 1;
-            let suffix = format!(" ({n})");
-            name = format!(
-                "{}{suffix}",
-                base.chars().take(31usize.saturating_sub(suffix.chars().count())).collect::<String>()
-            );
-        }
-        copy.name = name.clone();
-        Self::prepare_cloned_sheet_objects(&self.wb, &mut copy, &base);
-        copy.hidden = false;
-        copy.very_hidden = false;
-        let at = target.min(self.wb.sheets.len());
-        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Insert {
-                index: at,
-                sheet: copy,
-            },
-        );
-        if self
-            .execute_local_tx(intent, Some("复制工作表".into()), prev_focus)
-            .is_err()
-        {
-            self.status = "复制工作表失败：名称无效或已存在".into();
-            return false;
-        }
-        self.status = format!("已复制为「{name}」（可 Ctrl+Z 撤销）");
-        true
+        structural_ops::copy_sheet_to(self, from, target)
     }
 
     /// 跨工作簿移动或复制工作表（目标可为另一个已打开标签或新建工作簿；完整重映射样式并克隆图表/表格）
@@ -19106,135 +16380,7 @@ impl SheetApp {
         target_doc: usize,
         copy: bool,
     ) -> bool {
-        if from >= self.wb.sheets.len() {
-            return false;
-        }
-        if !copy {
-            if self.wb.sheets.len() <= 1 {
-                self.status = "无法移出最后一张工作表（至少保留一张，或勾选「建立副本」）".into();
-                return false;
-            }
-            if !self.can_change_sheets() {
-                return false;
-            }
-        }
-        let src_sheet = self.wb.sheets[from].clone();
-        let src_styles = self.wb.styles.clone();
-        let orig_name = src_sheet.name.clone();
-        let clone_into = |dst_wb: &mut Workbook| -> String {
-            let mut sh = src_sheet.clone();
-            let mut style_map: HashMap<u16, u16> = HashMap::new();
-            let mut map_sid = |styles: &mut sheetcore::style::StyleTable, sid: u16| -> u16 {
-                if sid == 0 {
-                    return 0;
-                }
-                *style_map
-                    .entry(sid)
-                    .or_insert_with(|| styles.copy_from(&src_styles, sid))
-            };
-            let cell_styles: Vec<(sheetcore::CellRef, u16)> = sh
-                .styles
-                .iter()
-                .map(|(k, &sid)| (k, map_sid(&mut dst_wb.styles, sid)))
-                .collect();
-            sh.styles = Default::default();
-            for (k, sid) in cell_styles {
-                if sid != 0 {
-                    sh.styles.insert(k, sid);
-                }
-            }
-            let row_st: Vec<(u32, u16)> = sh
-                .row_styles
-                .iter()
-                .map(|(&r, &sid)| (r, map_sid(&mut dst_wb.styles, sid)))
-                .collect();
-            sh.row_styles.clear();
-            for (r, sid) in row_st {
-                if sid != 0 {
-                    sh.row_styles.insert(r, sid);
-                }
-            }
-            let col_st: Vec<(u32, u16)> = sh
-                .col_styles
-                .iter()
-                .map(|(&c, &sid)| (c, map_sid(&mut dst_wb.styles, sid)))
-                .collect();
-            sh.col_styles.clear();
-            for (c, sid) in col_st {
-                if sid != 0 {
-                    sh.col_styles.insert(c, sid);
-                }
-            }
-            let mut name = orig_name.clone();
-            let mut n = 2usize;
-            while dst_wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-                let suffix = format!(" ({n})");
-                name = format!(
-                    "{}{suffix}",
-                    orig_name
-                        .chars()
-                        .take(31usize.saturating_sub(suffix.chars().count()))
-                        .collect::<String>()
-                );
-                n += 1;
-            }
-            sh.name = name.clone();
-            Self::prepare_cloned_sheet_objects(dst_wb, &mut sh, &orig_name);
-            sh.hidden = false;
-            sh.very_hidden = false;
-            let idx = dst_wb.sheets.len();
-            sheetcore::sheet_ops::insert_sheet(dst_wb, idx, sh);
-            name
-        };
-
-        if target_doc == usize::MAX {
-            // 移入新工作簿
-            let mut new_wb = Workbook::new_blank();
-            new_wb.sheets.clear();
-            let placed = clone_into(&mut new_wb);
-            new_wb.dirty = true;
-            if !copy {
-                self.delete_sheet(from);
-            }
-            self.release_lock();
-            self.cancel_bg_recalc_on_switch();
-            let parked = self.park_current();
-            self.workspace.tabs[self.workspace.active_tab] = TabSlot::Parked(parked);
-            self.workspace.tabs.push(TabSlot::Active);
-            self.workspace.active_tab = self.workspace.tabs.len() - 1;
-            self.install_blank_doc_state(new_wb);
-            self.reset_editor_state();
-            self.doc_uid = next_doc_uid();
-            self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
-            self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
-            self.load_sheet_view(0);
-            self.recalc_all_and_deps_adaptive();
-            self.status = format!("已将「{placed}」{}到新工作簿", if copy { "复制" } else { "移动" });
-            return true;
-        }
-        if target_doc >= self.workspace.tabs.len() || target_doc == self.workspace.active_tab {
-            return false;
-        }
-        if let TabSlot::Parked(doc) = &mut self.workspace.tabs[target_doc] {
-            if doc.core.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
-                self.status = format!("目标工作簿「{}」结构已受保护，无法写入工作表", doc.title);
-                return false;
-            }
-            let placed = clone_into(&mut doc.core.wb);
-            doc.core.wb.dirty = true;
-            doc.state.calc.deps_built = false;
-            doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
-            let dst_title = doc.title.clone();
-            if !copy {
-                self.delete_sheet(from);
-            }
-            self.status = format!(
-                "已将「{placed}」{}到「{dst_title}」",
-                if copy { "复制" } else { "移动" }
-            );
-            return true;
-        }
-        false
+        structural_ops::transfer_sheet_to_workbook(self, from, target_doc, copy)
     }
 
     /// UI-16：移动或复制工作表的对话框（支持当前工作簿、其他已打开工作簿及新工作簿）。
@@ -19326,39 +16472,12 @@ impl SheetApp {
 
     /// 标签栏和列表共用的单选行为。公式编辑与向导拾取保留原位置以便跨表取引用。
     fn activate_sheet_tab(&mut self, idx: usize) -> bool {
-        if self.wb.sheets.get(idx).is_none_or(|sheet| sheet.hidden) {
-            return false;
-        }
-        if self.editor.wiz_pick.is_some() {
-            if idx != self.sheet_idx {
-                self.remember_sheet_view();
-                self.load_sheet_view(idx);
-            }
-            return true;
-        }
-        if self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')) {
-            return self.switch_sheet_for_ref(idx);
-        }
-        if !self.finish_pending_edit() || !self.switch_sheet_view(idx) {
-            return false;
-        }
-        if !self.interaction.selected_sheets.contains(&idx) {
-            self.interaction.selected_sheets.clear();
-        }
-        true
+        structural_ops::activate_sheet_tab(self, idx)
     }
 
     /// UI-16：工作表列表的搜索过滤（隐藏表不参与）。
     fn sheet_list_matches(&self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_lowercase();
-        self.wb
-            .sheets
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.hidden)
-            .filter(|(_, s)| q.is_empty() || s.name.to_lowercase().contains(&q))
-            .map(|(i, _)| i)
-            .collect()
+        structural_ops::sheet_list_matches(&self.wb, query)
     }
 
     /// UI-16：工作表列表，带搜索定位；大量工作表时不用横向找标签。
@@ -19428,48 +16547,7 @@ impl SheetApp {
 
     /// 隐藏当前工作表（至少留一张可见）
     fn hide_current_sheet(&mut self) {
-        if !self.can_change_sheets() {
-            return;
-        }
-        // 隐藏会切表，必须先提交正在编辑的内容；验证拒绝时保留原表、编辑文本、选区。
-        if !self.finish_pending_edit() {
-            return;
-        }
-        let visible = self.wb.sheets.iter().filter(|s| !s.is_hidden()).count();
-        if visible <= 1 {
-            self.status = "至少要留一张可见的工作表".into();
-            return;
-        }
-        let i = self.sheet_idx;
-        let name = self.wb.sheet(i).name.clone();
-        self.remember_sheet_view();
-        let sh = self.wb.sheet_mut(i);
-        sh.set_visibility(sheetcore::model::SheetVisibility::Hidden);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        if let Some(net) = self.net.as_ref() {
-            net.broadcast_sheet_meta(
-                i,
-                sheetcore::sync::SheetMetaKind::SheetTab(
-                    sheetcore::sync::SheetTabSync::Visibility {
-                        name: name.clone(),
-                        hidden: true,
-                        very_hidden: false,
-                    },
-                ),
-            );
-        }
-        // 切到下一张可见表，走统一入口（提交/清格式刷/加载视图）。
-        if let Some(next) = self
-            .wb
-            .sheets
-            .iter()
-            .enumerate()
-            .position(|(k, s)| k != i && !s.is_hidden())
-        {
-            let _ = self.switch_sheet_view(next);
-        }
-        self.status = format!("已隐藏「{name}」；视图 → 取消隐藏 可以恢复");
+        structural_ops::hide_current_sheet(self);
     }
 
     // ---------------------------------------------------------------- 辅助功能 / 批注导航
@@ -21039,203 +18117,24 @@ impl SheetApp {
 
     /// 追踪引用单元格：给选区里的公式格画「来源 → 本格」的箭头（含跨工作表虚线箭头与可跳转图标）
     fn trace_precedents(&mut self) {
-        let (r1, c1, r2, c2) = self.sel_rect();
-        let used = self.wb.sheet(self.sheet_idx).used_bounds();
-        let mut arrows: Vec<((u32, u32, u32, u32), (u32, u32))> = Vec::new();
-        let mut cross_map: std::collections::BTreeMap<(u32, u32), Vec<(usize, u32, u32, u32, u32)>> =
-            std::collections::BTreeMap::new();
-        for r in r1..=r2.min(r1 + 20) {
-            for c in c1..=c2.min(c1 + 20) {
-                let Some(f) = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .get(r, c)
-                    .and_then(|x| x.formula.clone())
-                else {
-                    continue;
-                };
-                for rect in sheetcore::formula::deps::refs_of(&self.wb, self.sheet_idx, &f) {
-                    if rect.r1 < 0 || rect.c1 < 0 {
-                        continue;
-                    }
-                    let (mut fr1, mut fc1) = (rect.r1 as u32, rect.c1 as u32);
-                    let (mut fr2, mut fc2) = (rect.r2.max(0) as u32, rect.c2.max(0) as u32);
-                    if rect.sheet != self.sheet_idx {
-                        if let Some(target_sh) = self.wb.sheets.get(rect.sheet) {
-                            if let Some((_, _, ur2, uc2)) = target_sh.used_bounds() {
-                                fr2 = fr2.min(ur2);
-                                fc2 = fc2.min(uc2);
-                                if fr1 > fr2 {
-                                    fr1 = fr2;
-                                }
-                                if fc1 > fc2 {
-                                    fc1 = fc2;
-                                }
-                            }
-                            let list = cross_map.entry((r, c)).or_default();
-                            let item = (rect.sheet, fr1, fc1, fr2, fc2);
-                            if !list.contains(&item) && list.len() < 64 {
-                                list.push(item);
-                            }
-                        }
-                        continue;
-                    }
-                    // 整列/整行引用会是巨大区域：裁到已用范围，否则箭头算到几千列外去
-                    if let Some((_ur1, _uc1, ur2, uc2)) = used {
-                        fr2 = fr2.min(ur2);
-                        fc2 = fc2.min(uc2);
-                        if fr1 > fr2 {
-                            fr1 = fr2;
-                        }
-                        if fc1 > fc2 {
-                            fc1 = fc2;
-                        }
-                    }
-                    arrows.push(((fr1, fc1, fr2, fc2), (r, c)));
-                    if arrows.len() >= 64 {
-                        break;
-                    }
-                }
-                if arrows.len() >= 64 {
-                    break;
-                }
-            }
-        }
-        let cross: Vec<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> =
-            cross_map.into_iter().collect();
-        let cross_total: usize = cross.iter().map(|(_, v)| v.len()).sum();
-        if arrows.is_empty() && cross.is_empty() {
-            self.status = "选中的单元格没有公式引用".into();
-        } else {
-            let n = arrows.len();
-            self.doc.analysis.trace_sheet_idx = self.sheet_idx;
-            self.doc.analysis.trace_arrows = arrows;
-            self.doc.analysis.cross_sheet_traces = cross;
-            self.doc.analysis.cross_trace_popup = None;
-            self.status = if cross_total > 0 {
-                format!("已标出 {n} 条本表引用、{cross_total} 条跨表引用（点击虚线表图标可跳转，移去箭头可清除）")
-            } else {
-                format!("已标出 {n} 条引用（移去箭头可清除）")
-            };
-        }
+        recalc_sched::trace_precedents(self);
     }
 
     /// 追踪从属单元格：找出本表及其他工作表中哪些公式引用了选区，画「本格 → 它们」的箭头（含跨表虚线图标）
     fn trace_dependents(&mut self) {
-        let (r1, c1, r2, c2) = self.sel_rect();
-        let mut arrows: Vec<((u32, u32, u32, u32), (u32, u32))> = Vec::new();
-        let mut cross_targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
-        for si in 0..self.wb.sheets.len() {
-            let keys: Vec<(u32, u32, String)> = self
-                .wb
-                .sheet(si)
-                .formula_cells()
-                .filter_map(|(k, cell)| cell.formula.as_deref().map(|f| (k.row, k.col, f.to_string())))
-                .collect();
-            for (r, c, f) in keys {
-                let refs = sheetcore::formula::deps::refs_of(&self.wb, si, &f);
-                let hit = refs.iter().any(|x| {
-                    x.sheet == self.sheet_idx
-                        && x.r1 <= r2 as i64
-                        && x.r2 >= r1 as i64
-                        && x.c1 <= c2 as i64
-                        && x.c2 >= c1 as i64
-                });
-                if hit {
-                    if si == self.sheet_idx {
-                        if arrows.len() < 64 {
-                            arrows.push(((r1, c1, r2, c2), (r, c)));
-                        }
-                    } else if cross_targets.len() < 64 {
-                        cross_targets.push((si, r, c, r, c));
-                    }
-                }
-            }
-        }
-        let cross = if cross_targets.is_empty() {
-            Vec::new()
-        } else {
-            vec![((r1, c1), cross_targets)]
-        };
-        let cross_total: usize = cross.iter().map(|(_, v)| v.len()).sum();
-        if arrows.is_empty() && cross.is_empty() {
-            self.status = "没有公式引用选中的单元格".into();
-        } else {
-            let n = arrows.len();
-            self.doc.analysis.trace_sheet_idx = self.sheet_idx;
-            self.doc.analysis.trace_arrows = arrows;
-            self.doc.analysis.cross_sheet_traces = cross;
-            self.doc.analysis.cross_trace_popup = None;
-            self.status = if cross_total > 0 {
-                format!("已标出 {n} 个本表从属、{cross_total} 个跨表从属单元格（点击虚线表图标可跳转）")
-            } else {
-                format!("已标出 {n} 个从属单元格")
-            };
-        }
+        recalc_sched::trace_dependents(self);
     }
 
     /// 取（或新建）一个 dxf 索引；所有表保持同一份 dxfs，保证索引一致
     /// 当前选区所在的表格（用于上下文“表设计”页签）
     fn table_at_sel(&self) -> Option<sheetcore::table::Table> {
-        let (r, c) = self.sel;
-        self.wb
-            .sheet(self.sheet_idx)
-            .tables
-            .iter()
-            .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
-            .cloned()
+        structural_ops::table_at_sel(&self.wb, self.sheet_idx, self.sel)
     }
 
     /// 表设计页的“填充计算列”：把当前选区所在列已有的计算列公式
     /// 填到该表其余数据行。是明确的生产入口，不是只有测试调用。
     fn fill_table_calculated_column(&mut self) {
-        self.commit_edit(None);
-        let Some(t) = self.table_at_sel() else {
-            self.status = "先把光标放在表格里".into();
-            return;
-        };
-        let Some(ci) = self.sel.1.checked_sub(t.range.1).map(|c| c as usize) else {
-            self.status = "当前列不在表格中".into();
-            return;
-        };
-        let Some(col_name) = t.columns.get(ci).cloned() else {
-            self.status = "当前列不在表格中".into();
-            return;
-        };
-        let data_start = if t.header_row { t.range.0 + 1 } else { t.range.0 };
-        let data_end = if t.totals_row {
-            t.range.2.saturating_sub(1)
-        } else {
-            t.range.2
-        };
-        if data_start > data_end {
-            self.status = "表格没有数据行".into();
-            return;
-        }
-        let keys: Vec<(u32, u32)> = (data_start..=data_end)
-            .map(|r| (r, t.range.1 + ci as u32))
-            .collect();
-        if !self.write_preflight(&keys, "填充计算列") {
-            return;
-        }
-        let txn = self.txn_begin(&keys);
-        let n = sheetcore::table::fill_calculated_column(
-            self.wb.sheet_mut(self.sheet_idx),
-            &t.name,
-            &col_name,
-        );
-        if n == 0 {
-            self.txn_end("填充计算列", txn);
-            self.status = format!("列 {col_name} 没有可复制的公式");
-            return;
-        }
-        self.txn_end("填充计算列", txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已填充 {n} 个计算列单元格");
-        let keys: Vec<(usize, u32, u32)> =
-            keys.into_iter().map(|(r, c)| (self.sheet_idx, r, c)).collect();
-        self.recalc_and_broadcast(&keys);
+        structural_ops::fill_table_calculated_column(self);
     }
 
 
@@ -22409,227 +19308,57 @@ impl SheetApp {
         current_rect: (u32, u32, u32, u32),
         seed_cell: (u32, u32),
     ) -> Option<(u32, u32, u32, u32)> {
-        let sheet = self.wb.sheet(self.sheet_idx);
-        let (r1, c1, r2, c2) = current_rect;
-        let is_nonempty = |rr: u32, cc: u32| {
-            sheet.get_view(rr, cc).is_some_and(|v| {
-                v.formula().is_some()
-                    || match v.value().as_ref() {
-                        sheetcore::Value::Empty => false,
-                        sheetcore::Value::Text(s) => !s.trim().is_empty(),
-                        _ => true,
-                    }
-            })
-        };
-        let seed = if is_nonempty(seed_cell.0, seed_cell.1) {
-            seed_cell
-        } else {
-            let seed_r = sheetcore::sort_filter::first_nonempty_row_in_cols(sheet, r1, r2, c1, c2)
-                .unwrap_or(r1);
-            (seed_r, c1)
-        };
-        let reg = Self::current_region_fast(sheet, seed.0, seed.1);
-        let expanded = (
-            reg.0.min(r1),
-            reg.1.min(c1),
-            reg.2.max(r2),
-            reg.3.max(c2),
-        );
-        (expanded.1 < c1 || expanded.3 > c2).then_some(expanded)
+        structural_ops::sort_expand_candidate(&self.wb, self.sheet_idx, current_rect, seed_cell)
     }
 
     fn sort_warn_candidates(&self) -> Option<((u32, u32, u32, u32), (u32, u32, u32, u32))> {
-        let raw = self.sel_rect();
-        let sheet = self.wb.sheet(self.sheet_idx);
-        let single_merged = sheet
-            .merges
-            .iter()
-            .any(|&(mr1, mc1, mr2, mc2)| mr1 == raw.0 && mc1 == raw.1 && mr2 == raw.2 && mc2 == raw.3);
-        if (raw.0 == raw.2 && raw.1 == raw.3) || single_merged {
-            return None;
-        }
-        let current_rect = sheetcore::data_tools::record_move_bounds(sheet, raw)?;
-        let expanded_rect = self.sort_expand_candidate(current_rect, self.sel)?;
-        Some((current_rect, expanded_rect))
+        structural_ops::sort_warn_candidates(&self.wb, self.sheet_idx, self.sel, self.sel_rect())
     }
 
     pub(crate) fn apply_sort_warn(&mut self, dlg: SortWarnDlg) {
-        let target = if dlg.expand { dlg.expanded_rect } else { dlg.current_rect };
-        if dlg.expand {
-            self.sel = (target.0, target.1);
-            self.sel_end = (target.2, target.3);
-        }
-        match dlg.action {
-            SortWarnAction::Quick { col, asc } => {
-                self.sort_region(target, col, asc);
-            }
-            SortWarnAction::Multi { orig_col } => {
-                self.open_data_dlg_with_col(0, Some(orig_col));
-            }
-            SortWarnAction::FilterDrop { header_row, col, asc } => {
-                if dlg.expand {
-                    let sheet = self.wb.sheet(self.sheet_idx);
-                    let auto_top = target
-                        .0
-                        .saturating_add(sheetcore::sort_filter::sort_header_rows(sheet, target));
-                    let data_top = (header_row + 1).max(auto_top);
-                    self.sort_region_data_only((data_top, target.1, target.2, target.3), col, asc);
-                } else {
-                    self.sort_region_data_only((header_row + 1, target.1, target.2, target.3), col, asc);
-                }
-            }
-        }
+        structural_ops::apply_sort_warn(self, dlg);
     }
 
     fn check_sort_outside_pivots(&mut self, sheet: usize, rect: (u32, u32, u32, u32)) -> bool {
-        if self.rect_overlaps_any_pivot(sheet, rect) {
-            self.status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
-            return false;
-        }
-        true
+        structural_ops::check_sort_outside_pivots(self, sheet, rect)
     }
 
     /// UI 入口（功能区/右键菜单）：局部列周围有相邻数据时按 WPS 弹出「排序提醒」，否则直接排序。
     pub(crate) fn request_sort(&mut self, col: u32, asc: bool) {
-        if self.selected_table_sort_range().is_some() {
-            self.do_sort(col, asc);
-            return;
-        }
-        if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
-            if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
-                return;
-            }
-            self.dialogs.data.sort_warn_dlg = Some(SortWarnDlg {
-                owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
-                current_rect,
-                expanded_rect,
-                action: SortWarnAction::Quick { col, asc },
-                expand: true,
-            });
-            return;
-        }
-        self.do_sort(col, asc);
+        structural_ops::request_sort(self, col, asc);
     }
 
     /// UI 入口（功能区/右键菜单「自定义排序…」）：局部列周围有相邻数据时先弹 WPS「排序提醒」。
     pub(crate) fn request_multi_sort(&mut self) {
-        let orig_col = self.sel.1;
-        if self.selected_table_sort_range().is_some() {
-            self.open_data_dlg_with_col(0, Some(orig_col));
-            return;
-        }
-        if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
-            if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
-                return;
-            }
-            self.dialogs.data.sort_warn_dlg = Some(SortWarnDlg {
-                owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
-                current_rect,
-                expanded_rect,
-                action: SortWarnAction::Multi { orig_col },
-                expand: true,
-            });
-            return;
-        }
-        self.open_data_dlg_with_col(0, Some(orig_col));
+        structural_ops::request_multi_sort(self);
     }
 
     fn do_sort(&mut self, col: u32, asc: bool) {
-        if let Some((top, left, bottom, right)) = self.selected_table_sort_range() {
-            if (left..=right).contains(&col) {
-                self.sort_region_data_only((top + 1, left, bottom, right), col, asc);
-            }
-            return;
-        }
-        let (r, c) = self.sel;
-        let sheet = self.wb.sheet(self.sheet_idx);
-        let bounded = (self.sel != self.sel_end)
-            .then(|| sheetcore::data_tools::record_move_bounds(sheet, self.sel_rect()))
-            .flatten();
-        let (seed_r, seed_c) = if sheet.get_view(r, c).is_some_and(|v| {
-            v.formula().is_some()
-                || match v.value().as_ref() {
-                    sheetcore::Value::Empty => false,
-                    sheetcore::Value::Text(s) => !s.trim().is_empty(),
-                    _ => true,
-                }
-        }) {
-            (r, c)
-        } else if let Some((br1, bc1, br2, bc2)) = bounded {
-            let sr = sheetcore::sort_filter::first_nonempty_row_in_cols(sheet, br1, br2, bc1, bc2)
-                .unwrap_or(r);
-            (sr, c.clamp(bc1, bc2))
-        } else {
-            (r, c)
-        };
-        let mut region = Self::current_region_fast(sheet, seed_r, seed_c);
-        if let Some((r1, c1, r2, c2)) = bounded {
-            region = (region.0.min(r1), region.1.min(c1), region.2.max(r2), region.3.max(c2));
-        }
-        self.sort_region(region, col, asc);
+        structural_ops::do_sort(self, col, asc);
     }
 
     fn sort_region(&mut self, region: (u32, u32, u32, u32), col: u32, asc: bool) {
-        self.run_reorder(region, data_reorder::Operation::Rows { col, asc, detect_header: true });
+        structural_ops::sort_region(self, region, col, asc);
     }
 
     pub(crate) fn sort_region_data_only(&mut self, data_region: (u32, u32, u32, u32), col: u32, asc: bool) {
-        self.run_reorder(data_region, data_reorder::Operation::Rows { col, asc, detect_header: false });
+        structural_ops::sort_region_data_only(self, data_region, col, asc);
     }
 
     fn selected_filter(&self) -> Option<&sheetcore::sort_filter::Filter> {
-        let sh = self.wb.sheet(self.sheet_idx);
-        sh.filter_at(self.sel.0, self.sel.1).or_else(|| {
-            let table = sh.tables.iter().find(|t| grid::rect_contains_cell(t.range, self.sel))?;
-            sh.filter_for_range(table.filter_range()?)
-        }).or_else(|| {
-            // Keep worksheet commands available outside a regular range. Never
-            // clear an unrelated ListObject just because it occupies the legacy slot.
-            sh.filter.as_ref().filter(|f| !sh.tables.iter().any(|t| {
-                t.filter_range() == Some(f.range) || grid::rect_contains_cell(t.range, self.sel)
-            }))
-        })
+        structural_ops::selected_filter(&self.wb, self.sheet_idx, self.sel)
     }
 
     fn table_filter_sync_unavailable(&mut self) -> bool {
-        if self.doc.collab.room_lost || self.doc.collab.in_snapshot || self.net.as_ref().is_some_and(|n| !n.is_live()) {
-            self.status = "请等待协作连接和快照同步完成后再修改表格筛选".into();
-            return true;
-        }
-        if self.net.as_ref().is_some_and(|n| !n.supports_table_filters()) {
-            self.status = "当前协作房间版本不支持同步表格筛选，请升级后再试".into();
-            return true;
-        }
-        false
+        structural_ops::table_filter_sync_unavailable(self)
     }
 
     fn block_unsynced_filter_edit(&mut self, range: grid::CellRect, label: &str) -> bool {
-        if self.wb.sheet(self.sheet_idx).tables.iter().any(|t| t.filter_range() == Some(range)) {
-            return self.table_filter_sync_unavailable();
-        }
-        self.block_unsynced_guest_edit(label)
+        structural_ops::block_unsynced_filter_edit(self, range, label)
     }
 
     fn clear_filter_criteria(&mut self) -> bool {
-        let si = self.sheet_idx;
-        let Some(f) = self.selected_filter() else {
-            self.status = "请选择需要清除筛选条件的区域".into();
-            return false;
-        };
-        if !f.has_any_active() {
-            self.status = "当前没有活动的筛选条件".into();
-            return false;
-        }
-        let range = f.range;
-        if self.block_unsynced_filter_edit(range, "清除筛选条件") { return false; }
-        let before_hidden = self.wb.sheet(si).hidden_rows.clone();
-        let Some(filter) = self.wb.sheet_mut(si).filter_for_range_mut(range) else { return false };
-        let before_filter = filter.clone();
-        filter.clear_all_criteria();
-        self.recalc_filter_hidden();
-        if !self.record_filter_undo_for_range("清除筛选条件", Some(before_filter), before_hidden, range) { return false; }
-        self.status = "已清除筛选条件（筛选箭头保留）".into();
-        true
+        structural_ops::clear_filter_criteria(self)
     }
 
     fn record_filter_undo_for_range(
@@ -22639,52 +19368,7 @@ impl SheetApp {
         before_hidden: sheetcore::layout::HiddenIndices,
         range: grid::CellRect,
     ) -> bool {
-        let si = self.sheet_idx;
-        let sh = self.wb.sheet(si);
-        let Some(table) = sh.tables.iter().find(|t| t.filter_range() == Some(range)) else {
-            self.record_filter_undo(label, before, before_hidden);
-            return true;
-        };
-        let name = table.name.clone();
-        let after = sh.filter_for_range(range).cloned();
-        if before == after { return true; }
-        let after_hidden = sh.hidden_rows.clone();
-        let shared = self.only_shared_cell_edits();
-        // Queue the operation before adding it to history. A failed queue (for
-        // example an oversized list) must not create an unsynced guest edit.
-        if let Some(net) = &self.net {
-            let change = sheetcore::sync::SheetMetaKind::table_filter(
-                &name, range, before.as_ref(), after.as_ref(),
-            );
-            if !net.broadcast_sheet_meta(si, change) {
-                let sh = self.wb.sheet_mut(si);
-                sh.set_table_filter(&name, range, before);
-                sh.hidden_rows = before_hidden;
-                self.recalc_after_filter_visibility_change(si);
-                self.status = "表格筛选未能同步，已保留原条件。请检查连接或缩小筛选列表".into();
-                return false;
-            }
-        }
-        self.commit_meta_tx(
-            label,
-            (si, range.0, range.1),
-            sheetcore::undo::MetaEdit {
-                sheet: si,
-                filter_table: Some((name.clone(), range)),
-                filter: Some((before, after, before_hidden, after_hidden)),
-                ..Default::default()
-            },
-            sheetcore::tx::RecalcScope::None,
-            false,
-            Vec::new(),
-        );
-        if self.net.is_some() {
-            self.mark_table_filter_synced(si, &name, range);
-            if shared && self.is_delegated_collab_client() {
-                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-            }
-        }
-        true
+        structural_ops::record_filter_undo_for_range(self, label, before, before_hidden, range)
     }
 
     /// 统一可撤销筛选事务：记录 `MetaEdit::filter` 供 Ctrl+Z 恢复筛选条件与隐藏行。
@@ -22694,243 +19378,40 @@ impl SheetApp {
         before_filter: Option<sheetcore::sort_filter::Filter>,
         before_hidden: sheetcore::layout::HiddenIndices,
     ) {
-        let si = self.sheet_idx;
-        let after_filter = self.wb.sheet(si).filter.clone();
-        let after_hidden = self.wb.sheet(si).hidden_rows.clone();
-        if before_filter != after_filter || before_hidden != after_hidden {
-            self.commit_meta_tx(
-                label,
-                (si, self.sel.0, self.sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-        }
+        structural_ops::record_filter_undo(self, label, before_filter, before_hidden);
     }
 
     /// 格式化当前筛选统计：「已筛选：找到 X / Y 条记录」
     fn filter_match_summary_for_range(&self, range: grid::CellRect) -> Option<String> {
-        let sh = self.wb.sheet(self.sheet_idx);
-        let f = sh.filter_for_range(range)?;
-        if !f.has_any_active() {
-            return None;
-        }
-        let (r1, _, r2, _) = f.range;
-        let used_r2 = sh.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(r1);
-        let eff_r2 = if r2 > used_r2.saturating_add(64) {
-            used_r2.min(r2)
-        } else {
-            r2
-        };
-        if eff_r2 <= r1 {
-            return None;
-        }
-        let total = (eff_r2 - r1) as usize;
-        let hidden = ((r1 + 1)..=eff_r2)
-            .filter(|r| sh.hidden_rows.contains(r))
-            .count();
-        let shown = total.saturating_sub(hidden);
-        Some(format!("已筛选：找到 {shown} / {total} 条记录"))
+        structural_ops::filter_match_summary_for_range(&self.wb, self.sheet_idx, range)
     }
 
     /// 关闭筛选：移除筛选器和箭头，只恢复筛选隐藏行，不动手动隐藏行。
     fn disable_filter(&mut self) -> bool {
-        let Some(before) = self.selected_filter().cloned() else {
-            self.status = "请选择需要关闭筛选的区域".into();
-            return false;
-        };
-        let range = before.range;
-        if self.block_unsynced_filter_edit(range, "关闭筛选") { return false; }
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        let before_hidden = sh.hidden_rows.clone();
-        if let Some(name) = sh.tables.iter().find(|t| t.filter_range() == Some(range)).map(|t| t.name.clone()) {
-            sh.set_table_filter(&name, range, None);
-        } else {
-            sh.filter = None;
-            sh.filter_dirty = true;
-        }
-        self.recalc_filter_hidden();
-        if !self.record_filter_undo_for_range("关闭筛选", Some(before), before_hidden, range) { return false; }
-        self.status = "已关闭筛选（箭头已移除）".into();
-        true
+        structural_ops::disable_filter(self)
     }
 
     /// 按当前条件重新计算筛选隐藏行，不动手动隐藏行。
     fn reapply_filter(&mut self) -> bool {
-        if self.wb.sheet(self.sheet_idx).filters().next().is_none() {
-            self.status = "当前工作表没有筛选".into();
-            return false;
-        }
-        self.recalc_filter_hidden();
-        let n = self.wb.sheet(self.sheet_idx).hidden_rows.len();
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已重新应用筛选：隐藏 {n} 行");
-        true
+        structural_ops::reapply_filter(self)
     }
 
     fn start_filter(&mut self) {
-        if self.prot_denied(sheetcore::protection::ProtOp::AutoFilter, "使用自动筛选") {
-            return;
-        }
-        let (r, c) = self.sel;
-        let sh = self.wb.sheet(self.sheet_idx);
-        if sh.filter_at(r, c).is_some() || sh.tables.iter().any(|t| {
-            grid::rect_contains_cell(t.range, (r, c)) &&
-                t.filter_range().is_some_and(|range| sh.filter_for_range(range).is_some())
-        }) {
-            self.disable_filter();
-            return;
-        }
-        if let Some((name, range)) = sh.tables.iter()
-            .find(|t| grid::rect_contains_cell(t.range, (r, c)))
-            .and_then(|t| Some((t.name.clone(), t.filter_range()?)))
-        {
-            if self.block_unsynced_filter_edit(range, "启用表格筛选") { return; }
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            let before_hidden = sh.hidden_rows.clone();
-            let f = sheetcore::sort_filter::Filter::new(range.0, range.1, range.2, range.3);
-            sh.set_table_filter(&name, range, Some(f));
-            if !self.record_filter_undo_for_range("启用表格筛选", None, before_hidden, range) { return; }
-            self.status = format!("已启用表格 {name} 的筛选");
-            return;
-        }
-        let (sr1, sc1, sr2, sc2) = self.sel_rect();
-        if self.selected_filter().is_some_and(|f| {
-            let (fr1, fc1, fr2, fc2) = f.range;
-            sr2 >= fr1 && sr1 <= fr2 && sc2 >= fc1 && sc1 <= fc2
-        }) {
-            self.disable_filter();
-            return;
-        }
-        if self.block_unsynced_guest_edit("自动筛选") { return; }
-        if self.cell_in_any_pivot(self.sheet_idx, r, c) {
-            self.status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
-            return;
-        }
-        let Some((r1, c1, r2, c2)) = sheetcore::sort_filter::infer_autofilter_range(
-            self.wb.sheet(self.sheet_idx),
-            self.sel,
-            self.sel_end,
-        ) else {
-            self.status = "区域太小，无法筛选".into();
-            return;
-        };
-        if self.rect_overlaps_any_pivot(self.sheet_idx, (r1, c1, r2, c2)) {
-            self.status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
-            return;
-        }
-        if r2 <= r1 {
-            self.status = "区域太小，无法筛选".into();
-            return;
-        }
-        let sheet = self.wb.sheet_mut(self.sheet_idx);
-        if sheet.tables.iter().any(|t| {
-            let (a,b,d,e) = t.range;
-            a <= r2 && b <= c2 && d >= r1 && e >= c1
-        }) {
-            self.status = "普通筛选区域不能与已有表格重叠".into();
-            return;
-        }
-        sheet.separate_table_filter();
-        let before_filter = sheet.filter.clone();
-        let before_hidden = sheet.hidden_rows.clone();
-        sheet.filter = Some(sheetcore::sort_filter::Filter::new(r1, c1, r2, c2));
-        sheet.filter_dirty = true;
-        self.recalc_filter_hidden();
-        self.record_filter_undo("启用自动筛选", before_filter, before_hidden);
-        self.clear_notice_tag("filter_err");
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = "已启用筛选：点表头的箭头选择要显示的值".into();
+        structural_ops::start_filter(self);
     }
 
     /// 按当前规则重算筛选隐藏的行（使用零分配原生 `Value` 匹配与多核分块求值，消除百万行 `display()` 阻塞；含日期分组或颜色筛选时自动走样式感知路径）
     fn recalc_filter_hidden(&mut self) {
-        self.recalc_filter_hidden_on(self.sheet_idx);
+        recalc_sched::recalc_filter_hidden(self);
     }
 
     pub(crate) fn recalc_filter_hidden_on(&mut self, sheet_idx: usize) {
-        let Some(sheet) = self.wb.sheets.get(sheet_idx) else {
-            return;
-        };
-        if sheet.filters().next().is_none() && sheet.hidden_rows.is_empty() {
-            return;
-        }
-        let shared = self.only_shared_cell_edits();
-        let hidden = if sheet.tables.iter().any(|t| t.filter.is_some()) {
-            sheet.filtered_rows(&self.wb.styles, self.wb.date_system)
-        } else {
-            sheet.filter.as_ref().map(|f| {
-                let needs_rich = !f.date_groups.is_empty()
-                    || !f.color_filters.is_empty()
-                    || !f.multi_color_filters.is_empty()
-                    || !f.top_filters.is_empty()
-                    || !f.dynamic_filters.is_empty()
-                    || sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
-                        mr1 > f.range.0 && mr2 > mr1 && mc1 <= f.range.3 && mc2 >= f.range.1
-                    })
-                    || f.criteria.values().any(|c| {
-                        c.second.is_some()
-                            || c.val.contains('*')
-                            || c.val.contains('?')
-                            || c.val.contains('~')
-                    });
-                if !needs_rich {
-                    filter_choices::compute_filter_hidden_fast(sheet, f)
-                } else {
-                    f.hidden_row_intervals_with_styles(
-                        sheet,
-                        &self.wb.styles,
-                        self.wb.date_system,
-                    )
-                }
-            })
-            .unwrap_or_default()
-        };
-        let sh = self.wb.sheet_mut(sheet_idx);
-        let visibility_changed = sh.hidden_rows != hidden;
-        if visibility_changed {
-            sh.hidden_rows = hidden;
-        }
-        sh.filter_dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        if visibility_changed {
-            self.recalc_after_filter_visibility_change(sheet_idx);
-        }
-        if shared && self.is_delegated_collab_client() && !self.doc.collab.room_lost {
-            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-        }
+        recalc_sched::recalc_filter_hidden_on(self, sheet_idx);
     }
 
     /// 筛选隐藏行集合变化后立即重算 `SUBTOTAL` / `AGGREGATE` 等可见性敏感公式（自动筛选与高级筛选共用）。
     fn recalc_after_filter_visibility_change(&mut self, sheet_idx: usize) {
-        if self.doc.calc.deps.is_empty() && self.wb.sheets.iter().any(|sheet| sheet.has_formulas()) {
-            self.doc.calc.deps_built = false;
-        }
-        let seeds = (self.doc.calc.deps_built && self.flush_pending_dep_updates())
-            .then(|| self.doc.calc.deps.visibility_seeds(sheet_idx))
-            .flatten();
-        let Some(seeds) = seeds else {
-            self.recalc_all_and_deps_adaptive();
-            return;
-        };
-        if seeds.is_empty() {
-            return;
-        }
-        if self.wb.calc_manual || self.doc.calc.manual_calc {
-            sheetcore::formula::mark_pending(&mut self.wb, &self.doc.calc.deps, &seeds);
-        } else if self.wb.sheets.iter().map(|sheet| sheet.len()).sum::<usize>() <= 2_000 {
-            sheetcore::formula::recalc_dirty(&mut self.wb, &self.doc.calc.deps, &seeds);
-        } else if !self.tasks.needs_full {
-            self.tasks.dirty_recalc_seeds.extend(seeds);
-            self.cancel_silent_recalc();
-        }
+        recalc_sched::recalc_after_filter_visibility_change(self, sheet_idx);
     }
 
 
@@ -23178,214 +19659,17 @@ impl SheetApp {
 
     /// 插入/删除行列：结构 + 撤销 + 协作广播
     fn structural(&mut self, op: sheetcore::structural::Structural) {
-        if self.doc.calc.deps_pending {
-            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
-            return;
-        }
-        {
-            use sheetcore::protection::ProtOp as P;
-            let need = match &op {
-                sheetcore::structural::Structural::InsertRows { .. } => Some((P::InsertRows, "插入行")),
-                sheetcore::structural::Structural::InsertCols { .. } => {
-                    Some((P::InsertColumns, "插入列"))
-                }
-                sheetcore::structural::Structural::DeleteRows { .. } => Some((P::DeleteRows, "删除行")),
-                sheetcore::structural::Structural::DeleteCols { .. } => {
-                    Some((P::DeleteColumns, "删除列"))
-                }
-                _ => None,
-            };
-            if let Some((perm, label)) = need {
-                if self.prot_denied(perm, label) {
-                    return;
-                }
-            } else if self.edit_blocked() {
-                return;
-            }
-        }
-        if !self.finish_pending_edit() {
-            return;
-        }
-        let idx = self.sheet_idx;
-        if self.structural_partially_slices_pivot(idx, &op) {
-            self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
-            return;
-        }
-        if let Err(err) = sheetcore::tx::WorkbookTx::preflight(
-            &self.wb,
-            &sheetcore::tx::TxIntent::from_structural(idx, &op),
-        ) {
-            self.status = err.message().into();
-            return;
-        }
-        if let Some((holder, r, c)) = self.structural_lease_conflict(idx, &op) {
-            self.status = format!(
-                "{holder} 正在编辑受影响区域的 {}，请待其完成后再{}",
-                cell_name(r, c),
-                op.label()
-            );
-            return;
-        }
-        if self.confirm_native_edit(native_edit_ui::AxisEdit::Structural(op.clone())) { return; }
-        if let Some(net) = &self.net {
-            if let Err(message) = net.broadcast_structural(idx, &op) {
-                self.status = message;
-                return;
-            }
-            if !net.hosting {
-                self.status = format!("等待宿主确认{}",op.label());
-                return;
-            }
-        }
-        self.apply_local_structural(idx, op);
+        structural_ops::structural(self, op);
     }
 
     fn apply_local_structural(&mut self, idx: usize, op: sheetcore::structural::Structural) {
-        let updates = self.structural_updates(idx, &op);
-        let pivots_before = self.wb.pivots.len();
-        let label = op.label();
-        let intent = sheetcore::tx::TxIntent::from_structural(idx, &op);
-        let (entry_id, effects) = match self.execute_local_tx_with_recalc(
-            intent,
-            Some(label.clone()),
-            (idx, self.sel.0, self.sel.1),
-            Some(updates),
-        ) {
-            Ok(ok) => ok,
-            Err(sheetcore::tx::TxError::NoOp) => return,
-            Err(err) => {
-                self.status = err.message().into();
-                return;
-            }
-        };
-        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
-        self.shift_collab_coordinates(idx, &op);
-        if let Some(net) = &self.net {
-            self.doc.collab.shift_intro.sync_struct_rev(net.structure_seen());
-        }
-        self.audit_note_structural(None, idx, &op, (entry_id != 0).then_some(entry_id));
-        self.status = if self.net.is_some() {
-            format!("{label}（已提交协作队列）")
-        } else {
-            format!("{label}（可 Ctrl+Z 撤销）")
-        };
-        if removed_pivots > 0 {
-            self.status.push_str(&format!("；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"));
-        }
-        if effects.detached_sources {
-            self.status.push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
-        }
+        structural_ops::apply_local_structural(self, idx, op);
     }
 
     /// 删除工作表行区间 `[r1..=r2]`：当存在自动筛选隐藏行（`!sh.hidden_rows.is_empty()`）且与选区相交时，
     /// 仅删除可见行闭区间并保留中间被筛选隐藏的行，在单人模式下合并为单条 Undo 记录。
     pub(crate) fn delete_rows_range(&mut self, r1: u32, r2: u32) {
-        if r1 > r2 {
-            return;
-        }
-        let idx = self.sheet_idx;
-        let has_filter_hidden = {
-            let sh = self.wb.sheet(idx);
-            !sh.hidden_rows.is_empty() && sh.hidden_rows.intersects_range(r1, r2)
-        };
-        if !has_filter_hidden {
-            self.structural(sheetcore::structural::Structural::DeleteRows {
-                at: r1,
-                n: r2 - r1 + 1,
-            });
-            return;
-        }
-        let intervals = visible_row_intervals_in_range(&self.wb.sheet(idx).hidden_rows, r1, r2);
-        if intervals.is_empty() {
-            self.status = "选区内没有可删除的可见行（筛选隐藏行已保留）".into();
-            return;
-        }
-        if intervals.len() == 1 {
-            let (lo, hi) = intervals[0];
-            self.structural(sheetcore::structural::Structural::DeleteRows {
-                at: lo,
-                n: hi - lo + 1,
-            });
-            return;
-        }
-        if self.doc.calc.deps_pending {
-            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
-            return;
-        }
-        if self.prot_denied(sheetcore::protection::ProtOp::DeleteRows, "删除行") {
-            return;
-        }
-        if !self.finish_pending_edit() {
-            return;
-        }
-        for &(lo, hi) in &intervals {
-            let op = sheetcore::structural::Structural::DeleteRows {
-                at: lo,
-                n: hi - lo + 1,
-            };
-            if self.structural_partially_slices_pivot(idx, &op) {
-                self.status = "不能更改数据透视表的该部分（请整体移动或删除透视表）".into();
-                return;
-            }
-            if let Some((holder, r, c)) = self.structural_lease_conflict(idx, &op) {
-                self.status = format!(
-                    "{holder} 正在编辑受影响区域的 {}，请待其完成后再删除行",
-                    cell_name(r, c)
-                );
-                return;
-            }
-        }
-        if self.confirm_native_edit(native_edit_ui::AxisEdit::DeleteVisibleRows(r1, r2)) { return; }
-        if let Some(net) = &self.net {
-            if !net.hosting && intervals.len() > 1 {
-                self.status = "协作访客暂不支持在筛选状态下一次删除多段不连续行，请逐段删除或取消筛选后操作".into();
-                return;
-            }
-            for &(lo, hi) in intervals.iter().rev() {
-                self.structural(sheetcore::structural::Structural::DeleteRows {
-                    at: lo,
-                    n: hi - lo + 1,
-                });
-            }
-            return;
-        }
-        let first_lo = intervals[0].0;
-        let total_deleted: u32 = intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
-        let summary_op = sheetcore::structural::Structural::DeleteRows {
-            at: first_lo,
-            n: total_deleted,
-        };
-        let before = sheetcore::undo::snapshot_structure(&self.wb, idx, &summary_op);
-        let pivots_before = self.wb.pivots.len();
-        apply_delete_row_intervals_wb(&mut self.wb, idx, &intervals);
-        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
-        let after = before.capture_after(&self.wb);
-        let label = summary_op.label();
-        let effects = sheetcore::tx::TxEffects {
-            recalc: sheetcore::tx::RecalcScope::Full,
-            invalidate_deps: true,
-            invalidate_render_caches: true,
-            coord_changed: true,
-            structural: true,
-            detached_sources: false,
-            revision_deltas: Vec::new(),
-            touched_sheets: vec![idx],
-            new_focus: None,
-        };
-        self.commit_structure_tx(
-            label.clone(),
-            (idx, self.sel.0, self.sel.1),
-            before,
-            after,
-            effects,
-        );
-        self.shift_collab_coordinates(idx, &summary_op);
-        self.status = format!("{label}（已保留筛选隐藏行，可 Ctrl+Z 撤销）");
-        if removed_pivots > 0 {
-            self.status.push_str(&format!(
-                "；已移除 {removed_pivots} 个源字段或区域被删除的透视表定义"
-            ));
-        }
+        structural_ops::delete_rows_range(self, r1, r2);
     }
 
     /// 整行/整列拖拽移动（统一走结构快照、全簿重算与渲染/验证缓存失效）。
@@ -23396,69 +19680,7 @@ impl SheetApp {
         n: u32,
         drop: u32,
     ) -> bool {
-        if self.edit_blocked() {
-            return false;
-        }
-        if self.doc.calc.deps_pending {
-            self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
-            return false;
-        }
-        if !self.finish_pending_edit() {
-            return false;
-        }
-        let idx = self.sheet_idx;
-        let axis = if is_rows {
-            sheetcore::refs::Axis::Row
-        } else {
-            sheetcore::refs::Axis::Col
-        };
-        let Some(intent) = sheetcore::tx::TxIntent::from_axis_move(idx, axis, from, n, drop) else {
-            return false;
-        };
-        if self.net.is_some() {
-            match self.request_room_axis_permute(idx, axis, from, n, drop) {
-                Ok(submitted) => return submitted,
-                Err(reason) => {
-                    self.status = reason;
-                    return false;
-                }
-            }
-        }
-        let label = if is_rows { "移动行" } else { "移动列" };
-        let pivots_before = self.wb.pivots.len();
-        let (_entry_id, effects) = match self.execute_local_tx(
-            intent,
-            Some(label.to_string()),
-            (idx, self.sel.0, self.sel.1),
-        ) {
-            Ok(ok) => ok,
-            Err(sheetcore::tx::TxError::NoOp) => return false,
-            Err(err) => {
-                self.status = err.message().into();
-                return false;
-            }
-        };
-        let removed_pivots = pivots_before.saturating_sub(self.wb.pivots.len());
-        self.status = if is_rows {
-            format!("已把第 {}–{} 行移动到第 {} 行前", from + 1, from + n, drop + 1)
-        } else {
-            format!(
-                "已把 {}–{} 列移动到 {} 列前",
-                sheetcore::model::col_label(from),
-                sheetcore::model::col_label(from + n - 1),
-                sheetcore::model::col_label(drop)
-            )
-        };
-        if removed_pivots > 0 {
-            self.status.push_str(&format!(
-                "；已移除 {removed_pivots} 个源字段或区域被破坏的透视表定义"
-            ));
-        }
-        if effects.detached_sources {
-            self.status
-                .push_str("；部分数据源的绑定区域已失效，请重新选择区域并导入");
-        }
-        true
+        structural_ops::move_axis_headers(self, is_rows, from, n, drop)
     }
 
     /// 读宏代码，开窗口
@@ -24636,20 +20858,12 @@ impl SheetApp {
     }
 
     fn outline_groups(&mut self) -> std::sync::Arc<OutlineGroups> {
-        let sheet = self.wb.sheet(self.sheet_idx);
-        let key = (sheet.identity, self.workspace.wb_epoch, self.doc_gen);
-        if let Some((_, groups)) = self.caches.outline_cache.as_ref().filter(|(k, _)| *k == key) {
-            return groups.clone();
-        }
-        let groups = std::sync::Arc::new(OutlineGroups::from_sheet(sheet));
-        self.caches.outline_cache = Some((key, groups.clone()));
-        groups
+        structural_ops::outline_groups(self)
     }
 
     /// 选区是不是「整列」（点列标选出来的：从第 1 行贯穿到末行且非全表）
     fn selection_is_columns(&self) -> bool {
-        let (r1, c1, r2, c2) = self.sel_rect();
-        r1 == 0 && r2 >= 1_048_000 && !(c1 == 0 && c2 >= 16_380)
+        structural_ops::selection_is_columns(self)
     }
 
     fn record_outline_undo(
@@ -24658,324 +20872,49 @@ impl SheetApp {
         before_rows: std::collections::HashMap<u32, u8>,
         before_cols: std::collections::HashMap<u32, u8>,
     ) {
-        let si = self.sheet_idx;
-        let after_rows = self.wb.sheet(si).row_levels.clone();
-        let after_cols = self.wb.sheet(si).col_levels.clone();
-        if before_rows != after_rows || before_cols != after_cols {
-            self.commit_meta_tx(
-                label,
-                (si, self.sel.0, self.sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    outline: Some((before_rows, after_rows, before_cols, after_cols)),
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-        }
+        structural_ops::record_outline_undo(self, label, before_rows, before_cols);
     }
 
     /// 自动分级显示：扫描当前区域内的 SUBTOTAL/SUM 汇总行与汇总列，自动建立行/列分级大纲。
     fn auto_outline(&mut self) {
-        if self.edit_blocked() {
-            return;
-        }
-        let si = self.sheet_idx;
-        let before_rows = self.wb.sheet(si).row_levels.clone();
-        let before_cols = self.wb.sheet(si).col_levels.clone();
-        let Some((r1, c1, r2, c2)) = self.wb.sheet(si).used_bounds() else {
-            self.status = "当前工作表没有可分级的数据".into();
-            return;
-        };
-        let r2 = r2.min(r1 + 50_000);
-        let c2 = c2.min(c1 + 500);
-        let mut new_rows = self.wb.sheet(si).row_levels.clone();
-        let mut new_cols = self.wb.sheet(si).col_levels.clone();
-        let mut groups_added = 0usize;
-        {
-            let sh = self.wb.sheet(si);
-            let mut detail_start: Option<u32> = None;
-            for r in r1..=r2 {
-                let is_sum_row = (c1..=c2).any(|c| {
-                    sh.formula_of(r, c).is_some_and(|f| {
-                        let u = f.to_ascii_uppercase();
-                        u.contains("SUBTOTAL(") || u.contains("SUM(")
-                    })
-                });
-                if is_sum_row {
-                    if let Some(s) = detail_start.take() {
-                        if r > s {
-                            for rr in s..r {
-                                let lv = new_rows.get(&rr).copied().unwrap_or(0).saturating_add(1).min(7);
-                                new_rows.insert(rr, lv);
-                            }
-                            groups_added += 1;
-                        }
-                    }
-                } else if (c1..=c2).any(|c| !matches!(sh.value(r, c), Value::Empty)) {
-                    if detail_start.is_none() {
-                        detail_start = Some(r);
-                    }
-                }
-            }
-            let mut col_start: Option<u32> = None;
-            for c in c1..=c2 {
-                let is_sum_col = (r1..=r2).any(|r| {
-                    sh.formula_of(r, c).is_some_and(|f| {
-                        let u = f.to_ascii_uppercase();
-                        u.contains("SUBTOTAL(") || u.contains("SUM(")
-                    })
-                });
-                if is_sum_col {
-                    if let Some(s) = col_start.take() {
-                        if c > s {
-                            for cc in s..c {
-                                let lv = new_cols.get(&cc).copied().unwrap_or(0).saturating_add(1).min(7);
-                                new_cols.insert(cc, lv);
-                            }
-                            groups_added += 1;
-                        }
-                    }
-                } else if (r1..=r2).any(|r| !matches!(sh.value(r, c), Value::Empty)) {
-                    if col_start.is_none() {
-                        col_start = Some(c);
-                    }
-                }
-            }
-        }
-        if groups_added == 0 {
-            self.status = "未检测到包含 SUM / SUBTOTAL 的汇总行或汇总列，无法自动分级".into();
-            return;
-        }
-        {
-            let sh = self.wb.sheet_mut(si);
-            sh.row_levels = new_rows;
-            sh.col_levels = new_cols;
-            sh.layout_dirty = true;
-        }
-        self.record_outline_undo("自动分级显示", before_rows, before_cols);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已自动建立 {groups_added} 组分级显示");
+        structural_ops::auto_outline(self);
     }
 
     /// 清除工作表全部分级显示（支持 Ctrl+Z 撤销）
     fn clear_outline(&mut self) {
-        if self.edit_blocked() {
-            return;
-        }
-        let si = self.sheet_idx;
-        let before_rows = self.wb.sheet(si).row_levels.clone();
-        let before_cols = self.wb.sheet(si).col_levels.clone();
-        if before_rows.is_empty() && before_cols.is_empty() {
-            self.status = "当前工作表没有分级显示".into();
-            return;
-        }
-        {
-            let sh = self.wb.sheet_mut(si);
-            for r in before_rows.keys() {
-                sh.hidden_rows_user.remove(r);
-            }
-            for c in before_cols.keys() {
-                sh.hidden_cols.remove(c);
-            }
-            sh.row_levels.clear();
-            sh.col_levels.clear();
-            sh.layout_dirty = true;
-        }
-        self.record_outline_undo("清除分级显示", before_rows, before_cols);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = "已清除全部分级显示".into();
+        structural_ops::clear_outline(self);
     }
 
     /// 组合：整列选区组合列，其余组合行
     fn group_selection(&mut self) {
-        if self.selection_is_columns() {
-            self.group_cols();
-        } else {
-            self.group_rows();
-        }
+        structural_ops::group_selection(self);
     }
 
     fn ungroup_selection(&mut self) {
-        if self.selection_is_columns() {
-            self.ungroup_cols();
-        } else {
-            self.ungroup_rows();
-        }
+        structural_ops::ungroup_selection(self);
     }
 
     fn group_cols(&mut self) {
-        if self.edit_blocked() {
-            return;
-        }
-        let (_r1, c1, _r2, c2) = self.sel_rect();
-        let si = self.sheet_idx;
-        let before_rows = self.wb.sheet(si).row_levels.clone();
-        let before_cols = self.wb.sheet(si).col_levels.clone();
-        {
-            let sh = self.wb.sheet_mut(si);
-            for c in c1..=c2 {
-                let next = sh.col_levels.get(&c).copied().unwrap_or(0).saturating_add(1).min(7);
-                sh.col_levels.insert(c, next);
-            }
-            sh.layout_dirty = true;
-        }
-        self.record_outline_undo("组合列", before_rows, before_cols);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已组合 {}~{} 列", col_label(c1), col_label(c2));
+        structural_ops::group_cols(self);
     }
 
     fn ungroup_cols(&mut self) {
-        if self.edit_blocked() {
-            return;
-        }
-        let (_r1, c1, _r2, c2) = self.sel_rect();
-        let si = self.sheet_idx;
-        let before_rows = self.wb.sheet(si).row_levels.clone();
-        let before_cols = self.wb.sheet(si).col_levels.clone();
-        {
-            let sh = self.wb.sheet_mut(si);
-            for c in c1..=c2 {
-                if let Some(l) = sh.col_levels.get(&c).copied() {
-                    if l <= 1 {
-                        sh.col_levels.remove(&c);
-                    } else {
-                        sh.col_levels.insert(c, l - 1);
-                    }
-                }
-            }
-            sh.layout_dirty = true;
-        }
-        self.record_outline_undo("取消组合列", before_rows, before_cols);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已取消组合 {}~{} 列", col_label(c1), col_label(c2));
+        structural_ops::ungroup_cols(self);
     }
 
     /// 组合：把选区整体升一级（Excel 的「组合」）
     fn group_rows(&mut self) {
-        if self.edit_blocked() {
-            return;
-        }
-        let (r1, _c1, r2, _c2) = self.sel_rect();
-        if r2 - r1 > 100_000 {
-            self.status = "单次组合行数上限为 10 万行，请缩小选区范围".into();
-            return;
-        }
-        let si = self.sheet_idx;
-        let before_rows = self.wb.sheet(si).row_levels.clone();
-        let before_cols = self.wb.sheet(si).col_levels.clone();
-        {
-            let sh = self.wb.sheet_mut(si);
-            for r in r1..=r2 {
-                let next = sh.row_levels.get(&r).copied().unwrap_or(0).saturating_add(1).min(7);
-                sh.row_levels.insert(r, next);
-            }
-            sh.layout_dirty = true;
-        }
-        self.record_outline_undo("组合行", before_rows, before_cols);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已组合第 {}~{} 行", r1 + 1, r2 + 1);
+        structural_ops::group_rows(self);
     }
 
     /// 取消组合：选区降一级，级别归零就从表里删掉
     fn ungroup_rows(&mut self) {
-        if self.edit_blocked() {
-            return;
-        }
-        let (r1, _c1, r2, _c2) = self.sel_rect();
-        let si = self.sheet_idx;
-        let before_rows = self.wb.sheet(si).row_levels.clone();
-        let before_cols = self.wb.sheet(si).col_levels.clone();
-        {
-            let sh = self.wb.sheet_mut(si);
-            for r in r1..=r2 {
-                if let Some(l) = sh.row_levels.get(&r).copied() {
-                    if l <= 1 {
-                        sh.row_levels.remove(&r);
-                    } else {
-                        sh.row_levels.insert(r, l - 1);
-                    }
-                }
-            }
-            sh.layout_dirty = true;
-        }
-        self.record_outline_undo("取消组合行", before_rows, before_cols);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已取消组合第 {}~{} 行", r1 + 1, r2 + 1);
+        structural_ops::ungroup_rows(self);
     }
 
     /// 隐藏/显示明细：选区落在哪个分级区域里，就收起/展开那个区域的明细行
     fn toggle_detail(&mut self, hide: bool) {
-        // 整列选区走列的分级
-        if self.selection_is_columns() {
-            let (_r1, c1, _r2, c2) = self.sel_rect();
-            let groups: Vec<(u32, u32, u8)> = self
-                .outline_groups().cols.iter().copied()
-                .filter(|(a, b, _)| !(*b < c1 || *a > c2))
-                .collect();
-            if groups.is_empty() {
-                self.status = "选区不在任何列分级区域里".into();
-                return;
-            }
-            {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                for (a, b, _lv) in groups {
-                    for c in a..=b {
-                        if hide {
-                            sh.hidden_cols.insert(c);
-                        } else {
-                            sh.hidden_cols.remove(&c);
-                        }
-                    }
-                }
-                sh.layout_dirty = true;
-            }
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.status = if hide {
-                "已隐藏列的明细".to_string()
-            } else {
-                "已显示列的明细".to_string()
-            };
-            return;
-        }
-        let (r1, _c1, r2, _c2) = self.sel_rect();
-        let groups: Vec<(u32, u32, u8)> = self
-            .outline_groups().rows.iter().copied()
-            .filter(|(a, b, _)| !(*b < r1 || *a > r2))
-            .collect();
-        if groups.is_empty() {
-            self.status = "选区不在任何分级区域里".into();
-            return;
-        }
-        {
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            for (a, b, _lv) in groups {
-                for r in a..=b {
-                    if hide {
-                        sh.hidden_rows_user.insert(r);
-                    } else {
-                        sh.hidden_rows_user.remove(&r);
-                    }
-                }
-            }
-            sh.layout_dirty = true;
-        }
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = if hide {
-            "已隐藏明细".to_string()
-        } else {
-            "已显示明细".to_string()
-        };
+        structural_ops::toggle_detail(self, hide);
     }
 
     /// 动态计算单元格右键菜单各行灰态（保留 Excel 365 固定顺序与高度，不可用项置灰禁用而非隐藏）
@@ -32019,186 +27958,6 @@ fn zoom_bar(ui: &mut egui::Ui, zoom: &mut f32) -> bool {
         *zoom = percent as f32 / 100.0;
     }
     changed
-}
-
-#[cfg(all(windows, not(debug_assertions)))]
-unsafe extern "C" {
-    fn mi_collect(force: bool);
-}
-
-fn dispose_and_collect(value: Box<dyn Send>) {
-    drop(value);
-    #[cfg(all(windows, not(debug_assertions)))]
-    unsafe {
-        mi_collect(true);
-    }
-}
-
-// Cached formula results can replace a large audit snapshot during first paint.
-// Keep the UI nonblocking without retaining an unbounded queue of old workbooks.
-fn disposal_worker() -> &'static std::sync::mpsc::SyncSender<Box<dyn Send>> {
-    static WORKER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
-        std::sync::OnceLock::new();
-    WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        std::thread::spawn(move || {
-            for value in rx {
-                dispose_and_collect(value);
-            }
-        });
-        tx
-    })
-}
-
-fn dispose_large(value: Box<dyn Send>) {
-    use std::sync::mpsc::TrySendError;
-    match disposal_worker().try_send(value) {
-        Ok(()) => {}
-        Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => {
-            std::thread::spawn(move || dispose_and_collect(value));
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
-    let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-    if total_cells >= 32_768 {
-        dispose_large(Box::new(wb));
-    }
-}
-
-#[inline]
-pub(crate) fn drop_large_deps_and_collect(deps: std::sync::Arc<sheetcore::formula::deps::Deps>) {
-    if std::sync::Arc::strong_count(&deps) == 1 && !deps.is_empty() {
-        dispose_large(Box::new(deps));
-    }
-}
-
-#[inline]
-pub(crate) fn replace_deps(
-    slot: &mut std::sync::Arc<sheetcore::formula::deps::Deps>,
-    next: std::sync::Arc<sheetcore::formula::deps::Deps>,
-) {
-    let old = std::mem::replace(slot, next);
-    drop_large_deps_and_collect(old);
-}
-
-/// O(log K + K_hit) 计算 `[r1..=r2]` 内未被自动筛选隐藏的可见行闭区间。
-pub(crate) fn visible_row_intervals_in_range(
-    hidden: &sheetcore::layout::HiddenIndices,
-    r1: u32,
-    r2: u32,
-) -> Vec<(u32, u32)> {
-    if r1 > r2 {
-        return Vec::new();
-    }
-    if hidden.is_empty() || !hidden.intersects_range(r1, r2) {
-        return vec![(r1, r2)];
-    }
-    let ivs = hidden.intervals();
-    let start_idx = ivs.partition_point(|&(_, hi)| hi < r1);
-    let mut out = Vec::new();
-    let mut cur = r1;
-    for &(h_lo, h_hi) in &ivs[start_idx..] {
-        if h_lo > r2 {
-            break;
-        }
-        if h_lo > cur {
-            out.push((cur, h_lo - 1));
-        }
-        match h_hi.checked_add(1) {
-            Some(next) if next <= r2 => cur = next,
-            _ => return out,
-        }
-    }
-    if cur <= r2 {
-        out.push((cur, r2));
-    }
-    out
-}
-
-/// 按升序互不重叠的可见行闭区间 `intervals` 执行单遍 `O(affected_pages + K)` 删除。
-pub(crate) fn apply_delete_row_intervals_wb(
-    wb: &mut Workbook,
-    sheet_idx: usize,
-    intervals: &[(u32, u32)],
-) {
-    sheetcore::structural::delete_row_intervals_wb(wb, sheet_idx, intervals);
-}
-
-/// 批量粘贴/写入守卫：仅当编辑区域实际覆盖某张表的动态数组溢出区 / CSE 数组公式区（或存在迭代/未对齐旧数组）时才回退全簿重算。
-pub(crate) fn bulk_edit_touches_spill_or_array_footprint(
-    wb: &Workbook,
-    keys: &[(usize, u32, u32)],
-) -> bool {
-    let any_spill_or_array = wb
-        .sheets
-        .iter()
-        .any(|s| !s.spill_shapes.is_empty() || !s.spilled.is_empty() || !s.arrays.is_empty());
-    if !any_spill_or_array {
-        return false;
-    }
-    if wb.calc_iterate && wb.sheets.iter().any(|s| !s.spill_shapes.is_empty()) {
-        return true;
-    }
-    for s in &wb.sheets {
-        if s.spill_shapes.is_empty() && !s.spilled.is_empty() {
-            return true;
-        }
-        for &(anchor, (r1, c1, r2, c2)) in &s.arrays {
-            if (anchor.row, anchor.col) == (r1, c1)
-                && (r1, c1) == (r2, c2)
-                && !s.spill_shapes.contains_key(&anchor)
-                && s.get(r1, c1).is_some_and(|c| c.formula.is_some())
-            {
-                continue;
-            }
-            if anchor.row != r1
-                || anchor.col != c1
-                || r2 < r1
-                || c2 < c1
-                || s.spill_shapes.get(&anchor)
-                    != Some(&(
-                        r2.saturating_sub(r1).saturating_add(1),
-                        c2.saturating_sub(c1).saturating_add(1),
-                    ))
-            {
-                return true;
-            }
-        }
-    }
-    let mut sheet_bbox: Vec<Option<(u32, u32, u32, u32)>> = vec![None; wb.sheets.len()];
-    for &(si, r, c) in keys {
-        if let Some(slot) = sheet_bbox.get_mut(si) {
-            *slot = Some(match *slot {
-                Some((r1, c1, r2, c2)) => (r1.min(r), c1.min(c), r2.max(r), c2.max(c)),
-                None => (r, c, r, c),
-            });
-        }
-    }
-    for (si, bbox) in sheet_bbox.into_iter().enumerate() {
-        let Some((br1, bc1, br2, bc2)) = bbox else {
-            continue;
-        };
-        let sh = &wb.sheets[si];
-        if sh.spill_shapes.is_empty() && sh.arrays.is_empty() {
-            continue;
-        }
-        for (anchor, &(rows, cols)) in &sh.spill_shapes {
-            let sr2 = anchor.row.saturating_add(rows.max(1).saturating_sub(1));
-            let sc2 = anchor.col.saturating_add(cols.max(1).saturating_sub(1));
-            if anchor.row <= br2 && sr2 >= br1 && anchor.col <= bc2 && sc2 >= bc1 {
-                return true;
-            }
-        }
-        for &(_, (ar1, ac1, ar2, ac2)) in &sh.arrays {
-            if ar1 <= br2 && ar2 >= br1 && ac1 <= bc2 && ac2 >= bc1 {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// 绝对路径，并且去掉 Windows 的 `\?\` 前缀（`canonicalize` 会加，加了就和盘符根对不上）
