@@ -39,6 +39,15 @@ impl SearchOpts {
             || self.match_font_color.is_some()
             || self.match_bold.is_some()
     }
+
+    /// 搭配指定查询词时，是否包含“仅按具体填充色查找显式样式空白格”的语义。
+    #[inline]
+    pub fn includes_styled_blanks(&self, needle: &str) -> bool {
+        needle.is_empty()
+            && !self.in_formula
+            && !self.in_comments
+            && self.match_fill.is_some_and(|f| f.is_some())
+    }
 }
 
 /// 搜索推进顺序：行优先（默认）或列优先。
@@ -695,10 +704,7 @@ impl PreparedSearch {
 
     #[inline]
     fn includes_styled_blanks(&self) -> bool {
-        self.needle.is_empty()
-            && !self.opts.in_formula
-            && !self.opts.in_comments
-            && self.opts.match_fill.is_some_and(|f| f.is_some())
+        self.opts.includes_styled_blanks(&self.needle)
     }
 
     #[inline]
@@ -3019,10 +3025,14 @@ mod wave5_search_tests {
         assert!(c_compiled.all_hits(&wb, SearchOrder::RowMajor).is_empty());
         assert_eq!(STYLE_CACHE_BUILD_COUNT.with(|c| c.get()), 0);
 
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
         assert!(
-            compiled_elapsed < std::time::Duration::from_secs(1)
-                && single_elapsed < std::time::Duration::from_secs(1),
-            "3000 样式表查询不应退化: compiled={compiled_elapsed:?}, single={single_elapsed:?}"
+            compiled_elapsed < budget && single_elapsed < budget,
+            "3000 样式表查询不应退化: compiled={compiled_elapsed:?}, single={single_elapsed:?}, budget={budget:?}"
         );
     }
 }

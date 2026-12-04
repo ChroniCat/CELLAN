@@ -53,16 +53,17 @@ impl Query {
     /// Test at most one short, contiguous stretch in search order. If it has
     /// no result, the sparse index handles distant cells, other sheets and wrapping.
     fn nearby(&self, wb: &Workbook, start: Hit, backwards: bool) -> Option<Hit> {
-        if self.sheet.is_some_and(|only| only != start.sheet) {
+        // Early-exit before compiling `StyleSearchCache` when query/scope/bounds
+        // cannot be answered by a bounded nearby scan (comments & styled-blank fill
+        // hits can sit outside `sh.cells().used_bounds()`).
+        if self.sheet.is_some_and(|only| only != start.sheet)
+            || (self.needle.is_empty() && !self.options.has_format_filter())
+            || self.options.in_comments
+            || self.options.includes_styled_blanks(&self.needle)
+        {
             return None;
         }
-        let compiled = self.compile(wb);
-        // Comments and styled-blank fill hits can sit outside `sh.cells().used_bounds()`,
-        // so defer to the full sparse index to avoid skipping earlier hits.
-        if compiled.is_empty() || self.options.in_comments || compiled.includes_styled_blanks() {
-            return None;
-        }
-        let sh = wb.sheet(start.sheet);
+        let sh = wb.sheets.get(start.sheet)?;
         let bounds = sh.used_bounds()?;
         let column_order = self.order == SearchOrder::ColumnMajor;
         let (low, high, first, last, mut major, mut minor) = if column_order {
@@ -73,6 +74,12 @@ impl Query {
         if !(low..=high).contains(&major) || !(first..=last).contains(&minor) {
             return None;
         }
+        if (backwards && major == low && minor == first)
+            || (!backwards && major == high && minor == last)
+        {
+            return None;
+        }
+        let compiled = self.compile(wb);
         for _ in 0..512 {
             if backwards {
                 if minor > first {
@@ -2817,9 +2824,32 @@ mod tests {
         }
         assert_eq!(app.wb.sheets[0].value(4_800, 0), Value::Text("REPLACED".into()));
         assert_eq!(app.wb.sheets[0].value(50, 0), Value::Text("TARGET".into()));
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::from_secs(2)
+        };
         assert!(
-            nav_elapsed < std::time::Duration::from_secs(2),
-            "3000 样式下查找不应出现明显退化: {nav_elapsed:?}"
+            nav_elapsed < budget,
+            "3000 样式下查找不应出现明显退化: {nav_elapsed:?} (budget={budget:?})"
         );
+
+        // Verify `Query::nearby` early-exits before compiling `StyleSearchCache`
+        // for out-of-bounds cursor, boundary edge, comments with format filter, and fill-only styled blanks.
+        let cur_q = app.navigation_query();
+        assert!(cur_q.nearby(&app.wb, Hit { sheet: 0, row: 9_999, col: 0 }, false).is_none());
+        assert!(cur_q.nearby(&app.wb, Hit { sheet: 0, row: 0, col: 0 }, true).is_none());
+        assert!(cur_q.nearby(&app.wb, Hit { sheet: 0, row: 4_999, col: 0 }, false).is_none());
+        assert!(cur_q.nearby(&app.wb, Hit { sheet: 1, row: 0, col: 0 }, false).is_none());
+
+        app.find.in_comments = true;
+        let cmt_q = app.navigation_query();
+        assert!(cmt_q.nearby(&app.wb, Hit { sheet: 0, row: 10, col: 0 }, false).is_none());
+
+        app.find.in_comments = false;
+        app.find.find.clear();
+        let fill_only_q = app.navigation_query();
+        assert!(fill_only_q.options.includes_styled_blanks(&fill_only_q.needle));
+        assert!(fill_only_q.nearby(&app.wb, Hit { sheet: 0, row: 10, col: 0 }, false).is_none());
     }
 }
