@@ -1,7 +1,7 @@
 # CELLAN M0 架构与性能实测基线报告
 
-> **采集基线提交**：`0ff7ad5ee6ed82fcf544fd2df945c4bcbdaf9fab`（`origin/main`，v1.99）  
-> **采集时间（UTC）**：`2026-12-04T08:13:57Z`  
+> **采集基线提交**：`5ab1f87859c8b8e87fdabf5b9480fdbeb571feab`（`origin/main`，结构指标与 Gate 门禁均在此提交实测通过；Release 性能基准采集于紧邻前序提交 `0ff7ad5e`）  
+> **采集时间（UTC）**：`2026-12-04T08:21:14Z`  
 > **采集环境**：`rustc 1.99.1 (58cf8f9c3 2026-10-13)` · `Microsoft Windows NT 10.0.26200.0` · `24 logical CPUs`  
 > **机器可读快照**：[architecture-baseline-m0.json](./architecture-baseline-m0.json)  
 > **复现命令**：
@@ -17,17 +17,17 @@
 
 | 指标 | M0 基线值 | 归属治理阶段 | 说明 |
 |---|---:|---|---|
-| `main.rs` 总行数 | **46,327** | M2 | 其中生产代码 **44,612 行（96.3%）**，内联测试 1,715 行 |
-| `struct SheetApp` 顶层字段数 | **526** | M2 | 定义区间 `L1454–L2285`（832 行） |
-| `struct ParkedDoc` 顶层字段数 | **42** | M2-1 | 定义区间 `L2311–L2357`（47 行），M2 首刀直接升级为 `DocSession` |
-| 近 30 次非合并提交 `main.rs` 触碰率 | **76.7%**（23/30） | M2（滚动观测） | 剔除 `chore/docs/style/ci` 后为 **80.0%**（24/30） |
-| 近 50 次非合并提交 `main.rs` 触碰率 | **66.0%**（33/50） | M2（滚动观测） | 剔除 `chore/docs/style/ci` 后为 **68.0%**（34/50） |
+| `main.rs` 总行数 | **46,383** | M2 | 其中生产代码 **44,668 行（96.3%）**，内联测试 1,715 行 |
+| `struct SheetApp` 顶层字段数 | **528** | M2 | 定义区间 `L1454–L2289`（836 行） |
+| `struct ParkedDoc` 顶层字段数 | **42** | M2-1 | M2 首刀直接升级为 `DocSession` |
+| 近 30 次非合并提交 `main.rs` 触碰率 | **73.3%**（22/30） | M2（滚动观测） | 剔除 `chore/docs/style/ci` 后为 **80.0%**（24/30） |
+| 近 50 次非合并提交 `main.rs` 触碰率 | **68.0%**（34/50） | M2（滚动观测） | 剔除 `chore/docs/style/ci` 后为 **68.0%**（34/50） |
 | 生产代码 `Sheet::get_mut(r, c)` 调用数 | **3** | M1（目标清零） | 见下方清单，全部位于文件装载路径 |
-| `app` 生产代码 `wb.sheet_mut(` 调用数 | **420** | M1 锁基线 / M3 收口 | 其中 `main.rs` 占 **143** 处 |
+| `app` 生产代码 `wb.sheet_mut(` 调用数 | **422** | M1 锁基线 / M3 收口 | 其中 `main.rs` 占 **143** 处 |
 | `tx_exec.rs` 外裸 `.undo.push*(` 调用数 | **30** | M1 锁基线 / M3 收口 | 其中 `main.rs` 占 **12** 处 |
 | `tx_exec.rs` 外裸 `wb.dirty = true` 调用数 | **144** | M1 锁基线 / M3 收口 | 其中 `main.rs` 占 **69** 处 |
 | `app` 事务执行调用（`execute_*_tx*`） | **21** | M3b（目标上升） | 完整 `WorkbookTx::preflight + execute` 路径 |
-| `app` 事后补录壳调用（`commit_*_tx`） | **103** | M3b（逐步收敛） | 先改数据再补录 Undo/副作用的过渡封装 |
+| `app` 事后补录壳调用（`commit_*_tx`） | **104** | M3b（逐步收敛） | 先改数据再补录 Undo/副作用的过渡封装 |
 | `sync.rs` `Msg::Hello` 布尔能力开关数 | **14** | M3c（代际清理） | 见下方清单 |
 | `sync.rs` `SheetMetaKind` 变体数 | **14** | M3b / M3c | 独立元信息同步通道 |
 

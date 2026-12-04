@@ -1,6 +1,6 @@
 # CELLAN 架构治理路线图（M0 → M4）
 
-> **定稿基线**：`origin/main` `0ff7ad5ee6ed82fcf544fd2df945c4bcbdaf9fab`（v1.99）  
+> **定稿基线**：`origin/main` `5ab1f87859c8b8e87fdabf5b9480fdbeb571feab`（v1.99 + `drag-drop-images`）  
 > **定位**：分阶段架构巩固路线图（保留现有核心引擎与持续发版能力，不推倒重写）  
 > **配套工具**：[scripts/arch-baseline.ps1](../scripts/arch-baseline.ps1)（结构指标、快速门禁与性能基准）  
 > **实测基线**：[docs/architecture-baseline-m0.md](./architecture-baseline-m0.md) 与 [docs/architecture-baseline-m0.json](./architecture-baseline-m0.json)
@@ -12,7 +12,7 @@
 CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高速扩张的速度超过了底层统一机制的覆盖速度**：
 
 - **保留并强化**：`sheetcore` / `app` 双 crate 分层、列式分页稀疏存储 `Store`、`WorkbookTx` / `TxEffects`、16 类 `CoordParticipant`、原生 GPU 渲染、大表稀疏/批量优化、以及现有的状态机/不变量回归测试体系。
-- **重点治理**：`main.rs` 高度集中（4.6 万行 / 96% 为生产代码）与 `SheetApp` 526 字段的生命周期混杂、`Sheet::get_mut()` 裸暴露导致的延迟元数据补丁、粘贴/填充/扩表规则分散、本地事务与协作广播脱节、协作协议历史开关堆积、以及 BIFF8/OOXML 往返保真契约。
+- **重点治理**：`main.rs` 高度集中（4.6 万行 / 96% 为生产代码）与 `SheetApp` 528 字段的生命周期混杂、`Sheet::get_mut()` 裸暴露导致的延迟元数据补丁、粘贴/填充/扩表规则分散、本地事务与协作广播脱节、协作协议历史开关堆积、以及 BIFF8/OOXML 往返保真契约。
 - **横向硬约束**：
   1. **不以架构纯粹性牺牲大表性能**：保留稀疏存储、区间操作、后台计算与 CoW 批处理路径；关键性能场景耗时退化 >10% 或内存增长 >15% 作为需排查预警线（最终阈值可随硬件波动校准）。
   2. **多 AI / 多 worktree 协同纪律**：重构按小步可回退的边界分批合入 `main`；在进入 M2 拆分 `SheetApp` / `main.rs` 前，先收敛已有并行分支，避免大面积合并冲突。
@@ -51,7 +51,7 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
 
 ### M0 — 建立最小测试基线、性能基线与结构度量（本阶段落盘）
 
-**目标**：在任何大规模重构前冻结当前稳定提交（`0ff7ad5e`）的正确性、结构健康度与性能基准，让后续每个里程碑都有可量化、可自动化比对的参照物。
+**目标**：在任何大规模重构前冻结当前稳定提交（`5ab1f878`）的正确性、结构健康度与性能基准，让后续每个里程碑都有可量化、可自动化比对的参照物。
 
 **交付物**：
 - `docs/architecture-roadmap.md`：本定稿路线图与协作规范。
@@ -60,7 +60,7 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
   - `-Mode Gate`：运行核心不变量/状态机/BIFF8/多表筛选套件 + App 架构守卫与核心回归套件 + 正式发版必跑的 `scripts/test-data-integrity.ps1`。
   - `-Mode Perf`：运行 `--release --locked --offline` 核心 19 项 `perf_wave_bench`、5 组核心性能回归测试与 App 端 `perf_wave_app_suite`（启动、1440px 帧率、连续单格编辑、图表滚动、AI footprint、协作广播）。
   - `-OutJson` / `-CompareJson`：自动落盘快照并与历史基线对比，提示结构反弹或性能退化预警。
-- `docs/architecture-baseline-m0.json` 与 `docs/architecture-baseline-m0.md`：在 `0ff7ad5e` 上实测跑通的基线数据记录。
+- `docs/architecture-baseline-m0.json` 与 `docs/architecture-baseline-m0.md`：在 `5ab1f878`（Release 性能基准采集于 `0ff7ad5e`）上实测跑通的基线数据记录。
 
 **完成判据**：
 - [x] `scripts/arch-baseline.ps1 -Mode All` 在干净 worktree 中 `--locked --offline` 零失败跑通。
