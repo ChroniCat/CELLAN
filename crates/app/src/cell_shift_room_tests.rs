@@ -3421,6 +3421,7 @@ fn phase7_r3_app_ai_rich_only_cell_batch_remote_edit_leave_session_undo_skips_cl
             tool_logs: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         });
 
         // 1) AI set_cells duplicate-coordinate write strips RichRuns with zero net input/style diff.
@@ -3502,6 +3503,7 @@ fn phase7_r3_app_ai_rich_only_cell_batch_remote_edit_leave_session_undo_skips_cl
         tool_logs: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
+        exported_files: Vec::new(),
     });
     let tc = crate::ai_agent::ToolCallSpec {
         name: "set_cells".into(),

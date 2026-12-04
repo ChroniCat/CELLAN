@@ -619,6 +619,7 @@ fn e2e_scenario2_multi_file_xlsx_csv_decimal_aggregation_and_formula_recalc() {
         tool_logs: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
+        exported_files: Vec::new(),
     });
 
     let mounts = mount_specs_from_paths(&[data_dir.clone()]);
@@ -1492,6 +1493,7 @@ fn security_file_symlinks_open_builtin_decompression_bomb_and_quotas() {
         max_file_bytes: 20 * 1024,
         max_total_bytes: 30 * 1024,
         max_files: 2,
+        create_if_missing: false,
     };
     let wb = Workbook::new_blank();
     let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, Some(out_spec.clone())).unwrap();
@@ -2318,7 +2320,11 @@ fn polish_drag_drop_folder_mount_quick_chips_tool_schema_and_no_host_leak() {
     let _ = chat.ctx.run(drop_dir_in, |ctx| chat.app.open_dropped_workbooks(ctx));
     assert!(chat.app.ai.open, "dropping folder should open AI panel");
     assert_eq!(chat.app.ai.sandbox_mounts, vec![img_dir.clone()]);
-    assert!(chat.app.ai.status_hint.contains("/input"), "{}", chat.app.ai.status_hint);
+    assert!(
+        chat.app.ai.status_hint.contains("内部机密产品图"),
+        "{}",
+        chat.app.ai.status_hint
+    );
     assert!(chat.app.dropped_workbooks.is_empty());
     assert_eq!(chat.app.ai.mount_hint_stats.image_count, 2);
     assert_eq!(chat.app.ai.mount_hint_stats.table_count, 0);
@@ -2900,13 +2906,15 @@ fn execution_mode_config_persistence_and_policy_matrix() {
         json!({"sheet": sheet_name, "range": "A2:A2", "operation": "delete_rows"}),
     );
 
-    // Without /output mounted: Auto allows in-workbook & even export-string scripts (sandbox blocks /output anyway)
+    // Default sibling/isolated CELLAN_导出 export dir is ready out of the box:
+    // Auto auto-runs in-workbook scripts, confirms disk-exporting scripts; Turbo runs both.
     assert!(app.ai_call_requires_confirmation_in_mode(&py_in_wb, AiExecutionMode::Confirm));
     assert!(!app.ai_call_requires_confirmation_in_mode(&py_in_wb, AiExecutionMode::Auto));
     assert!(!app.ai_call_requires_confirmation_in_mode(&py_in_wb, AiExecutionMode::Turbo));
-    assert!(!app.ai_call_requires_confirmation_in_mode(&py_export, AiExecutionMode::Auto));
+    assert!(app.ai_call_requires_confirmation_in_mode(&py_export, AiExecutionMode::Auto));
+    assert!(!app.ai_call_requires_confirmation_in_mode(&py_export, AiExecutionMode::Turbo));
 
-    // With /output mounted: Auto confirms export scripts, still auto-runs non-export scripts; Turbo runs both
+    // With explicit custom /output override: policy remains identical (Auto confirms export, Turbo runs both)
     let out_dir = env.path("out_policy");
     std::fs::create_dir_all(&out_dir).unwrap();
     app.ai.set_sandbox_output_dir(app.doc_uid, Some(out_dir));
@@ -3121,4 +3129,376 @@ wb_set_cell(1, 3, "TURBO_CELL")
         (max_w - min_w) <= 1.0,
         "AI panel width drifted across execution modes: {widths:?}"
     );
+}
+
+/// Verifies single-file read-only attachments (`/files/<name>`):
+/// - `list_files()` defaults to `/files` when only single files are attached
+/// - `read_table`, `image_info`, `wb_insert_image`, and `pathlib.Path` work on attached files
+/// - Unattached sibling files in the same host folder are 100% invisible and inaccessible
+/// - Zero host parent directory path leaks in sandbox stdout/errors or LLM context prompt.
+#[test]
+fn single_file_readonly_mount_and_sibling_isolation() {
+    let env = TestEnv::new("sbx_single_file_mount");
+    let host_dir = env.path("secret_parent_vault");
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    let xlsx_file = host_dir.join("sales.xlsx");
+    let png_file = host_dir.join("photo.png");
+    let sibling_secret = host_dir.join("sibling_secret.txt");
+
+    let mut src_wb = Workbook::new_blank();
+    src_wb.sheets[0].name = "明细".into();
+    src_wb.sheets[0].set(0, 0, Cell { value: Value::Text("品名".into()), formula: None });
+    src_wb.sheets[0].set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+    src_wb.sheets[0].set(1, 0, Cell { value: Value::Text("红茶".into()), formula: None });
+    src_wb.sheets[0].set(1, 1, Cell { value: Value::Number(320.5), formula: None });
+    sheetcore::xlsx::save_atomic(&xlsx_file, &src_wb).unwrap();
+    std::fs::write(&png_file, make_png(64, 48, [30, 140, 210])).unwrap();
+    std::fs::write(&sibling_secret, "TOP_SECRET_SIBLING_DATA").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.ai.add_sandbox_mount(app.doc_uid, xlsx_file.clone());
+    app.ai.add_sandbox_mount(app.doc_uid, png_file.clone());
+    assert_eq!(app.ai.mount_hint_stats.table_count, 1);
+    assert_eq!(app.ai.mount_hint_stats.image_count, 1);
+
+    let ctx_prompt = app.ai.sandbox_context_prompt();
+    assert!(ctx_prompt.contains("/files/sales.xlsx"), "{ctx_prompt}");
+    assert!(ctx_prompt.contains("/files/photo.png"), "{ctx_prompt}");
+    assert_no_host_path_leak(
+        &ctx_prompt,
+        &[&host_dir.to_string_lossy(), "secret_parent_vault", "sibling_secret"],
+        "sandbox_context_prompt for single files",
+    );
+
+    let mounts = mount_specs_from_paths(&app.ai.sandbox_mounts);
+    let mut bridge = WorkbookBridge::from_app(&app, &mounts, None).unwrap();
+    let mut cfg = SandboxConfig::new(
+        r##"
+from pathlib import Path
+
+default_list = list_files()
+root_list = list_files('/', include_dirs=True)
+tbl = read_table('/files/sales.xlsx')
+info = image_info('/files/photo.png')
+wb_set_cell(1, 1, tbl['rows'][1][0])
+wb_set_cell(1, 2, tbl['rows'][1][1])
+wb_insert_image(2, 2, '/files/photo.png')
+
+# Sibling file in the same host directory must NOT exist or be readable
+sib_exists = Path('/files/sibling_secret.txt').exists()
+sib_err = None
+try:
+    read_text('/files/sibling_secret.txt')
+except Exception as e:
+    sib_err = type(e).__name__ + ': ' + str(e)
+
+# Treating single file as a directory must fail cleanly
+child_err = None
+try:
+    list_files('/files/sales.xlsx')
+except Exception as e:
+    child_err = type(e).__name__
+
+# Attempting write on read-only file must fail
+write_err = None
+try:
+    Path('/files/sales.xlsx').write_text('hack')
+except Exception as e:
+    write_err = type(e).__name__
+
+{
+    'default_names': [f['name'] for f in default_list],
+    'root_paths': [f['path'] for f in root_list],
+    'img_w': info['width'],
+    'sib_exists': sib_exists,
+    'sib_err': sib_err,
+    'child_err': child_err,
+    'write_err': write_err,
+}
+"##,
+    );
+    cfg.input_mounts = mounts;
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+    let names: Vec<&str> = res.value["default_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["photo.png", "sales.xlsx"]);
+    assert_eq!(res.value["img_w"], 64);
+    assert_eq!(res.value["sib_exists"], false);
+    assert!(res.value["sib_err"].is_string(), "{:?}", res.value);
+    assert!(res.value["child_err"].is_string(), "{:?}", res.value);
+    assert!(res.value["write_err"].is_string(), "{:?}", res.value);
+    assert_no_host_path_leak(
+        &res.value.to_string(),
+        &[&host_dir.to_string_lossy(), "secret_parent_vault"],
+        "single-file sandbox output",
+    );
+
+    bridge.into_patch().commit_to_app(&mut app).unwrap();
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("红茶".into()));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(320.5));
+    assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+}
+
+/// Verifies pasting local Windows paths directly into chat (quoted, unquoted with spaces,
+/// CJK-glued, and explicit export cues) automatically attaches read-only inputs / custom export
+/// dir and rewrites the outgoing LLM wire prompt & history so ZERO host paths leak remotely,
+/// while leaving Excel column ranges (`A:C`), URLs, and non-existent typos untouched.
+#[test]
+fn pasted_paths_auto_attach_export_cue_and_zero_host_leak_in_llm_request() {
+    let final_text_event = |text: &str| {
+        json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})
+    };
+
+    let mut chat = MockAiSession::new("ai_pasted_paths_e2e");
+    let root = chat.env.path("private_paste_root");
+    let dir_a = root.join("1");
+    let dir_b = root.join("图库B");
+    let dir_spaced = root.join("2026 Q1 报表");
+    let file_xlsx = dir_spaced.join("销售 明细.xlsx");
+    let custom_out = root.join("新导出目录"); // intentionally does NOT exist yet (parent exists!)
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&dir_spaced).unwrap();
+    sheetcore::xlsx::save_atomic(&file_xlsx, &Workbook::new_blank()).unwrap();
+    std::fs::write(dir_a.join("p1.png"), make_png(20, 20, [200, 50, 50])).unwrap();
+
+    // Non-existent sibling `123` right next to existing `1` must NOT falsely match `1`.
+    let fake_123 = root.join("123");
+    let user_prompt = format!(
+        "请读取 \"{}\" 和 {} 的内容，再把{}里的图插入 A:C 列（参考 https://example.com/a，忽略 {}），最后导出到 \"{}\"",
+        dir_a.display(),
+        file_xlsx.display(),
+        dir_b.display(),
+        fake_123.display(),
+        custom_out.display(),
+    );
+
+    chat.app.start_ai_prompt(user_prompt.clone());
+    let (stream1, body1) = chat.next_request_no_auto_confirm(10);
+
+    // 1. Visible user bubble preserves what the user typed
+    assert_eq!(chat.app.ai.messages[0].content, user_prompt);
+
+    // 2. Host automatically attached both dirs + single file, and set custom output dir
+    assert_eq!(chat.app.ai.sandbox_mounts.len(), 3);
+    assert_eq!(chat.app.ai.sandbox_output_dir.as_ref(), Some(&custom_out));
+
+    // 3. Outgoing LLM prompt rewrote all real paths to virtual paths & preserved A:C / URL / fake_123 untouched
+    let msgs1 = body1["messages"].as_array().unwrap();
+    let wire_user = msgs1.last().unwrap()["content"].as_str().unwrap();
+    assert!(wire_user.contains("/input"), "{wire_user}");
+    assert!(wire_user.contains("/files/销售 明细.xlsx"), "{wire_user}");
+    assert!(wire_user.contains("/input_2"), "{wire_user}");
+    assert!(wire_user.contains("/output"), "{wire_user}");
+    assert!(wire_user.contains("A:C"), "{wire_user}");
+    assert!(wire_user.contains("https://example.com/a"), "{wire_user}");
+    let fake_123_str = fake_123.to_string_lossy().to_string();
+    assert!(
+        wire_user.contains(&fake_123_str),
+        "non-existent typo must not be truncated to existing `1`: {wire_user}"
+    );
+    let wire_without_fake = wire_user.replace(&fake_123_str, "");
+
+    // None of the matched real host roots/paths leak in the outgoing user prompt or system prompt
+    let system_str = msgs1[0]["content"].as_str().unwrap();
+    assert_no_host_path_leak(
+        system_str,
+        &[
+            &root.to_string_lossy(),
+            &dir_a.to_string_lossy(),
+            &dir_b.to_string_lossy(),
+            &dir_spaced.to_string_lossy(),
+            &custom_out.to_string_lossy(),
+            "private_paste_root",
+            "新导出目录",
+        ],
+        "system prompt after pasted path ingest",
+    );
+    for matched_real in [
+        root.to_string_lossy().to_string(),
+        dir_a.to_string_lossy().to_string(),
+        dir_b.to_string_lossy().to_string(),
+        file_xlsx.to_string_lossy().to_string(),
+        custom_out.to_string_lossy().to_string(),
+    ] {
+        assert!(
+            !wire_without_fake.contains(&matched_real),
+            "wire prompt leaked matched host path `{matched_real}`: {wire_user}"
+        );
+    }
+
+    respond_sse(stream1, final_text_event("已收到并完成分析。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+
+    // 4. Follow-up turn's wire_history also keeps virtual paths, never raw host paths
+    chat.app.start_ai_prompt("继续下一步".into());
+    let (stream2, body2) = chat.next_request_no_auto_confirm(10);
+    let hist_user = body2["messages"].as_array().unwrap()[1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(hist_user.contains("/input") && hist_user.contains("/output"), "{hist_user}");
+    assert!(
+        !hist_user.replace(&fake_123_str, "").contains(&dir_a.to_string_lossy().to_string()),
+        "{hist_user}"
+    );
+    respond_sse(stream2, final_text_event("好的。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+}
+
+/// Verifies default sibling `CELLAN_导出` folder end-to-end:
+/// - Lazily created: in-workbook scripts do NOT create an empty `CELLAN_导出` folder
+/// - First `export_new_xlsx` in `Auto` mode asks for confirmation (showing sibling `CELLAN_导出`)
+/// - Upon confirmation, lazily creates `<wb_dir>/CELLAN_导出/<file>.xlsx` and attaches an exported-file card
+/// - Re-exporting the same filename in `Turbo` mode is still blocked by Create-Only (`FileExistsError`).
+#[test]
+fn default_sibling_export_dir_lazy_creation_create_only_and_exported_file_card() {
+    use crate::ai_agent::AiExecutionMode;
+
+    fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                _ => {}
+            }
+        }
+    }
+
+    let final_text_event = |text: &str| {
+        json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})
+    };
+
+    let mut chat = MockAiSession::new("ai_default_sibling_export");
+    let proj_dir = chat.env.path("财务季度项目");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let wb_path = proj_dir.join("Q1预算.xlsx");
+    sheetcore::xlsx::save_atomic(&wb_path, &chat.app.wb).unwrap();
+    chat.app.wb.path = Some(wb_path);
+    assert!(chat.app.ai.sandbox_output_dir.is_none());
+
+    let expected_export_dir = proj_dir.join("CELLAN_导出");
+    assert_eq!(
+        chat.app.effective_ai_output_dir(),
+        Some((expected_export_dir.clone(), false))
+    );
+    assert!(!expected_export_dir.exists());
+
+    // 1. In-workbook script in Auto mode runs with zero confirmation and does NOT create CELLAN_导出
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    chat.app.start_ai_prompt("在 A1 写入汇总标题".into());
+    let (s1, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s1,
+        run_python_tool_event("写入标题", "wb_set_cell(1, 1, 'Q1汇总')\n'ok'\n"),
+    );
+    let (s2, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(s2, final_text_event("已写入。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Text("Q1汇总".into()));
+    assert!(
+        !expected_export_dir.exists(),
+        "lazy export dir must NOT be created by read-only/in-workbook scripts"
+    );
+
+    // 2. Exporting script in Auto mode pauses for confirmation, then lazily creates CELLAN_导出/部门汇总.xlsx
+    chat.app.start_ai_prompt("把汇总表导出成独立 xlsx".into());
+    let (s3, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s3,
+        run_python_tool_event(
+            "导出部门汇总文件",
+            "export_new_xlsx('部门汇总.xlsx', {'汇总': [['部门', '金额'], ['华东', 880]]})\n",
+        ),
+    );
+    chat.poll_until(10, |a| a.ai.pending_python.is_some());
+    assert!(!expected_export_dir.exists(), "must not create dir before user confirms");
+
+    // Verify confirmation card mentions sibling CELLAN_导出
+    chat.app.ai.open = true;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let confirm_out = chat.ctx.run(raw.clone(), |ctx| chat.app.draw_ai_panel(ctx));
+    let mut confirm_texts = Vec::new();
+    for cs in &confirm_out.shapes {
+        collect_texts(std::slice::from_ref(&cs.shape), &mut confirm_texts);
+    }
+    let confirm_joined = confirm_texts.join("\n");
+    assert!(confirm_joined.contains("工作簿同级 CELLAN_导出"), "{confirm_joined}");
+
+    // Approve export
+    let ctx_clone = chat.ctx.clone();
+    chat.app.answer_ai_confirmation(true, &ctx_clone);
+    let (s4, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(s4, final_text_event("已为您导出部门汇总表。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+
+    let exported_file = expected_export_dir.join("部门汇总.xlsx");
+    assert!(exported_file.exists(), "default sibling CELLAN_导出 file should be created");
+    let orig_bytes = std::fs::read(&exported_file).unwrap();
+    let loaded = sheetcore::xlsx::load(&exported_file).unwrap();
+    assert_eq!(loaded.sheets[0].get(1, 1).unwrap().value, Value::Number(880.0));
+
+    // Exported file card is attached to assistant message and renders with zero panel width drift
+    let last_msg = chat.app.ai.messages.last().unwrap();
+    assert_eq!(last_msg.exported_files.len(), 1);
+    assert_eq!(last_msg.exported_files[0].display_name, "部门汇总.xlsx");
+    assert_eq!(last_msg.exported_files[0].host_path, exported_file);
+
+    let mut base_w = None;
+    let mut card_out = None;
+    for _ in 0..3 {
+        card_out = Some(chat.ctx.run(raw.clone(), |ctx| {
+            chat.app.draw_ai_panel(ctx);
+            let w = 1440.0 - ctx.available_rect().right();
+            let exp = *base_w.get_or_insert(w);
+            assert!((w - exp).abs() < 0.01, "exported file card drifted panel width");
+        }));
+    }
+    let mut card_texts = Vec::new();
+    for cs in &card_out.unwrap().shapes {
+        collect_texts(std::slice::from_ref(&cs.shape), &mut card_texts);
+    }
+    let card_joined = card_texts.join("\n");
+    assert!(card_joined.contains("已导出 1 个文件"), "{card_joined}");
+    assert!(card_joined.contains("部门汇总.xlsx"), "{card_joined}");
+    assert!(card_joined.contains("打开") && card_joined.contains("文件夹"), "{card_joined}");
+
+    // 3. Re-exporting the same filename in Turbo mode still enforces Create-Only (never overwrites!)
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+    chat.app.start_ai_prompt("再次导出同名文件测试保护".into());
+    let (s5, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s5,
+        run_python_tool_event(
+            "尝试覆盖已有导出文件",
+            "export_new_xlsx('部门汇总.xlsx', {'汇总': [['覆盖', 0]]})\n",
+        ),
+    );
+    let (s6, body6) = chat.next_request_no_auto_confirm(10);
+    let tool_obs = body6["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(tool_obs.contains("create-only") || tool_obs.contains("FileExistsError"), "{tool_obs}");
+    assert_eq!(
+        std::fs::read(&exported_file).unwrap(),
+        orig_bytes,
+        "Create-Only must preserve existing exported file bytes"
+    );
+    respond_sse(s6, final_text_event("文件已存在，未覆盖。"));
+    chat.poll_until(10, |a| !a.ai.busy);
 }

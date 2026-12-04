@@ -55,22 +55,71 @@ const MAX_OUTPUT_DEPTH: usize = 16;
 const MAX_OUTPUT_SEGMENT_BYTES: usize = 200;
 const MAX_OUTPUT_PATH_BYTES: usize = 512;
 
-/// Maps user-selected read-only host directories to clean virtual paths
-/// (`/input`, `/input_2`, `/input_3`, ...).
+/// Sanitizes a host filename into a safe single virtual segment under `/files/...`.
+fn sanitize_virtual_file_name(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ':' || c == '\0' || (c as u32) < 0x20 || c == '\x7f' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "file".to_owned();
+    }
+    cleaned
+}
+
+/// Maps user-selected read-only host directories and single files to clean virtual paths:
+/// - Directories -> `/input`, `/input_2`, `/input_3`, ...
+/// - Single files -> `/files/<filename>` (deduplicated as `2_<filename>`, ...)
 #[must_use]
 pub fn mount_specs_from_paths(paths: &[PathBuf]) -> Vec<MountSpec> {
-    paths
-        .iter()
-        .enumerate()
-        .map(|(idx, host_path)| MountSpec {
-            virtual_path: if idx == 0 {
+    let mut specs = Vec::with_capacity(paths.len());
+    let mut dir_idx = 0usize;
+    let mut used_file_names: BTreeSet<String> = BTreeSet::new();
+    for host_path in paths {
+        let is_file = fs::metadata(host_path).is_ok_and(|m| m.is_file());
+        let virtual_path = if is_file {
+            let base = sanitize_virtual_file_name(host_path);
+            let mut candidate = base.clone();
+            let mut n = 2usize;
+            while !used_file_names.insert(candidate.to_lowercase()) {
+                candidate = format!("{n}_{base}");
+                n += 1;
+            }
+            format!("/files/{candidate}")
+        } else {
+            dir_idx += 1;
+            if dir_idx == 1 {
                 "/input".to_owned()
             } else {
-                format!("/input_{}", idx + 1)
-            },
+                format!("/input_{dir_idx}")
+            }
+        };
+        specs.push(MountSpec {
+            virtual_path,
             host_path: host_path.clone(),
-        })
-        .collect()
+        });
+    }
+    specs
+}
+
+/// Returns the assigned virtual path for `paths[idx]` consistent with [`mount_specs_from_paths`].
+#[must_use]
+pub fn virtual_path_for_mount(paths: &[PathBuf], idx: usize) -> Option<String> {
+    mount_specs_from_paths(paths)
+        .into_iter()
+        .nth(idx)
+        .map(|s| s.virtual_path)
 }
 
 /// Configuration for the optional Create-Only output directory.
@@ -80,6 +129,10 @@ pub struct OutputDirSpec {
     pub max_file_bytes: usize,
     pub max_total_bytes: usize,
     pub max_files: usize,
+    /// When `true`, lazily creates `host_path` on the first actual file write rather than
+    /// requiring the directory to already exist at initialization time.
+    #[serde(default)]
+    pub create_if_missing: bool,
 }
 
 impl OutputDirSpec {
@@ -90,6 +143,15 @@ impl OutputDirSpec {
             max_file_bytes: DEFAULT_OUTPUT_MAX_FILE_BYTES,
             max_total_bytes: DEFAULT_OUTPUT_MAX_TOTAL_BYTES,
             max_files: DEFAULT_OUTPUT_MAX_FILES,
+            create_if_missing: false,
+        }
+    }
+
+    #[must_use]
+    pub fn new_lazy(host_path: PathBuf) -> Self {
+        Self {
+            create_if_missing: true,
+            ..Self::new(host_path)
         }
     }
 }
@@ -149,23 +211,30 @@ pub struct VirtualFileEntry {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountKind {
+    Directory,
+    SingleFile,
+}
+
 #[derive(Debug, Clone)]
 struct MountPoint {
     virtual_path: String,
     canonical_root: PathBuf,
+    kind: MountKind,
 }
 
-/// Confined, strictly read-only mounted input directories backed by `std::fs`.
+/// Confined, strictly read-only mounted input directories and single files backed by `std::fs`.
 pub struct ReadOnlyMounts {
     /// Sorted by `virtual_path.len()` descending for longest-prefix routing.
     mounts: Vec<MountPoint>,
-    /// Registration order (used for `specs()` and deterministic `/` listings).
+    /// Registration order (used for `specs()` and deterministic synthetic directory listings).
     specs: Vec<MountSpec>,
     scrub_prefixes: Vec<String>,
 }
 
 impl ReadOnlyMounts {
-    /// Opens and validates all configured read-only mounts.
+    /// Opens and validates all configured read-only mounts (directories and single files).
     pub fn from_specs(specs: &[MountSpec]) -> Result<Self, GuardError> {
         let mut mounts: Vec<MountPoint> = Vec::with_capacity(specs.len());
         let mut normalized_specs = Vec::with_capacity(specs.len());
@@ -174,26 +243,38 @@ impl ReadOnlyMounts {
         for spec in specs {
             let vpath = validate_mount_virtual_path(&spec.virtual_path)?;
             collect_scrub_variants(&spec.host_path, &mut scrub_set);
+            if let Some(parent) = spec.host_path.parent() {
+                collect_scrub_variants(parent, &mut scrub_set);
+            }
 
             let meta = fs::metadata(&spec.host_path).map_err(|_| {
                 GuardError::new(
                     HostExcType::FileNotFoundError,
-                    format!("挂载目录不存在或无法访问: {vpath}"),
+                    format!("挂载目标不存在或无法访问: {vpath}"),
                 )
             })?;
-            if !meta.is_dir() {
+            let kind = if meta.is_dir() {
+                MountKind::Directory
+            } else if meta.is_file() {
+                MountKind::SingleFile
+            } else {
                 return Err(GuardError::new(
                     HostExcType::ValueError,
-                    format!("挂载目标不是有效文件夹: {vpath}"),
+                    format!("挂载目标不是有效文件夹或文件: {vpath}"),
                 ));
-            }
+            };
             let canon = normalize_host_dir(&spec.host_path, &vpath)?;
             collect_scrub_variants(&canon, &mut scrub_set);
+            if let Some(parent) = canon.parent() {
+                collect_scrub_variants(parent, &mut scrub_set);
+            }
 
             if let Some(existing) = mounts.iter().find(|existing| {
                 existing.virtual_path == vpath
-                    || path_is_within(&canon, &existing.canonical_root)
-                    || path_is_within(&existing.canonical_root, &canon)
+                    || (kind == MountKind::Directory
+                        && existing.kind == MountKind::Directory
+                        && (path_is_within(&canon, &existing.canonical_root)
+                            || path_is_within(&existing.canonical_root, &canon)))
             }) {
                 return Err(GuardError::new(
                     HostExcType::ValueError,
@@ -211,6 +292,7 @@ impl ReadOnlyMounts {
                 MountPoint {
                     virtual_path: vpath.clone(),
                     canonical_root: canon.clone(),
+                    kind,
                 },
             );
             normalized_specs.push(MountSpec {
@@ -233,6 +315,23 @@ impl ReadOnlyMounts {
     #[must_use]
     pub fn specs(&self) -> &[MountSpec] {
         &self.specs
+    }
+
+    /// Returns the preferred default virtual directory for `list_files()` when the caller omits
+    /// an explicit path (`/input` if a folder is mounted, otherwise `/files` if files are attached).
+    #[must_use]
+    pub fn default_list_dir(&self) -> &'static str {
+        if self
+            .mounts
+            .iter()
+            .any(|m| m.virtual_path == "/input" || m.virtual_path.starts_with("/input/"))
+        {
+            "/input"
+        } else if self.is_synthetic_dir("/files") {
+            "/files"
+        } else {
+            "/input"
+        }
     }
 
     /// Routes an interpreter `OsFunctionCall` through the confined read-only mounts.
@@ -277,12 +376,19 @@ impl ReadOnlyMounts {
 
         let norm = normalize_virtual_path(&raw_path).into_owned();
 
-        // Synthetic read-only virtual root `/`: exposes only configured virtual mounts.
-        if norm == "/" {
-            return MountCallOutcome::Handled(self.handle_virtual_root_call(call));
+        // Synthetic read-only virtual parent directories (`/` and `/files` when single files are attached).
+        if self.is_synthetic_dir(&norm) {
+            return MountCallOutcome::Handled(self.handle_synthetic_dir_call(&norm, call));
         }
 
         let Some(mount_idx) = self.find_mount_index(&norm) else {
+            if norm.starts_with("/files/") && self.is_synthetic_dir("/files") {
+                return MountCallOutcome::Handled(if call.is_existence_check() {
+                    Ok(MontyObject::bool(false))
+                } else {
+                    Err(mount_not_found(&norm))
+                });
+            }
             return MountCallOutcome::NotHandled(call);
         };
 
@@ -301,8 +407,8 @@ impl ReadOnlyMounts {
     pub fn stat(&mut self, virtual_path: &str) -> Result<VirtualFileEntry, GuardError> {
         let req_path = validate_virtual_query_path(virtual_path)?;
         let norm = normalize_virtual_path(&req_path).into_owned();
-        if norm == "/" {
-            return Ok(build_virtual_entry("/".to_owned(), 0, 0, false, true));
+        if self.is_synthetic_dir(&norm) {
+            return Ok(build_virtual_entry(norm, 0, 0, false, true));
         }
         let Some(mount_idx) = self.find_mount_index(&norm) else {
             return Err(GuardError::new(
@@ -326,10 +432,10 @@ impl ReadOnlyMounts {
     pub fn read_bytes(&mut self, virtual_path: &str, max_bytes: usize) -> Result<Vec<u8>, GuardError> {
         let req_path = validate_virtual_query_path(virtual_path)?;
         let norm = normalize_virtual_path(&req_path).into_owned();
-        if norm == "/" {
+        if self.is_synthetic_dir(&norm) {
             return Err(GuardError::new(
                 HostExcType::OSError,
-                "[Errno 21] Is a directory: '/'",
+                format!("[Errno 21] Is a directory: '{norm}'"),
             ));
         }
         let Some(mount_idx) = self.find_mount_index(&norm) else {
@@ -453,32 +559,70 @@ impl ReadOnlyMounts {
         let mut queue: VecDeque<(usize, String, PathBuf, usize)> = VecDeque::new();
         let mut dirs_visited = 0usize;
 
-        if root_norm == "/" {
-            for spec in &self.specs {
+        if self.is_synthetic_dir(&root_norm) {
+            let mut synth_queue: VecDeque<(String, usize)> = VecDeque::new();
+            synth_queue.push_back((root_norm.clone(), 0));
+            while let Some((synth_dir, depth)) = synth_queue.pop_front() {
                 if results.len() >= cap {
                     break;
                 }
-                let mtime_ms = fs::metadata(&spec.host_path)
-                    .map(|m| meta_mtime_ms(&m))
-                    .unwrap_or(0);
-                if include_dirs {
-                    results.push(build_virtual_entry(
-                        spec.virtual_path.clone(),
-                        0,
-                        mtime_ms,
-                        false,
-                        true,
-                    ));
-                }
-                if recursive
-                    && let Some(idx) = self.find_mount_index(&spec.virtual_path)
-                {
-                    queue.push_back((
-                        idx,
-                        spec.virtual_path.clone(),
-                        self.mounts[idx].canonical_root.clone(),
-                        1,
-                    ));
+                for (child_name, info) in self.synthetic_dir_children(&synth_dir) {
+                    if results.len() >= cap {
+                        break;
+                    }
+                    let child_vpath = format_child_vpath(&synth_dir, &child_name);
+                    if info.is_file {
+                        if let Some(idx) = self.find_mount_index(&child_vpath) {
+                            let host = &self.mounts[idx].canonical_root;
+                            if let Ok(meta) = fs::metadata(host)
+                                && meta.is_file()
+                            {
+                                let entry = build_virtual_entry(
+                                    child_vpath,
+                                    meta.len(),
+                                    meta_mtime_ms(&meta),
+                                    true,
+                                    false,
+                                );
+                                let keep = match &ext_filter {
+                                    Some(allowed) => allowed.contains(&entry.ext),
+                                    None => true,
+                                };
+                                if keep {
+                                    results.push(entry);
+                                }
+                            }
+                        }
+                    } else if info.is_dir {
+                        let mtime_ms = self
+                            .find_mount_index(&child_vpath)
+                            .and_then(|idx| fs::metadata(&self.mounts[idx].canonical_root).ok())
+                            .map(|m| meta_mtime_ms(&m))
+                            .unwrap_or(0);
+                        if include_dirs {
+                            results.push(build_virtual_entry(
+                                child_vpath.clone(),
+                                0,
+                                mtime_ms,
+                                false,
+                                true,
+                            ));
+                        }
+                        if recursive && depth < MAX_VIRTUAL_DEPTH {
+                            if let Some(idx) = self.find_mount_index(&child_vpath)
+                                && self.mounts[idx].kind == MountKind::Directory
+                            {
+                                queue.push_back((
+                                    idx,
+                                    child_vpath,
+                                    self.mounts[idx].canonical_root.clone(),
+                                    depth + 1,
+                                ));
+                            } else if self.is_synthetic_dir(&child_vpath) {
+                                synth_queue.push_back((child_vpath, depth + 1));
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -609,51 +753,93 @@ impl ReadOnlyMounts {
     }
 
     fn find_mount_index(&self, normalized_vpath: &str) -> Option<usize> {
-        self.mounts
-            .iter()
-            .position(|m| path_matches_mount(normalized_vpath, &m.virtual_path))
+        self.mounts.iter().position(|m| match m.kind {
+            MountKind::Directory => path_matches_mount(normalized_vpath, &m.virtual_path),
+            MountKind::SingleFile => normalized_vpath == m.virtual_path,
+        })
     }
 
-    fn handle_virtual_root_call(&self, call: OsFunctionCall) -> Result<MontyObject, MountError> {
+    fn is_synthetic_dir(&self, norm: &str) -> bool {
+        if norm == "/" {
+            return true;
+        }
+        let prefix = format!("{norm}/");
+        self.mounts
+            .iter()
+            .any(|m| m.virtual_path.starts_with(&prefix))
+    }
+
+    fn synthetic_dir_children(&self, dir_norm: &str) -> Vec<(String, EntryInfo)> {
+        let mut children: std::collections::BTreeMap<String, EntryInfo> =
+            std::collections::BTreeMap::new();
+        for mount in &self.mounts {
+            let rest = if dir_norm == "/" {
+                mount.virtual_path.strip_prefix('/')
+            } else {
+                mount
+                    .virtual_path
+                    .strip_prefix(dir_norm)
+                    .and_then(|s| s.strip_prefix('/'))
+            };
+            let Some(rest) = rest else {
+                continue;
+            };
+            let (first, tail) = match rest.split_once('/') {
+                Some((head, tail)) => (head, Some(tail)),
+                None => (rest, None),
+            };
+            if first.is_empty() {
+                continue;
+            }
+            let info = if tail.is_none() && mount.kind == MountKind::SingleFile {
+                EntryInfo {
+                    is_dir: false,
+                    is_file: true,
+                    is_symlink: false,
+                }
+            } else {
+                EntryInfo {
+                    is_dir: true,
+                    is_file: false,
+                    is_symlink: false,
+                }
+            };
+            children.entry(first.to_owned()).or_insert(info);
+        }
+        children.into_iter().collect()
+    }
+
+    fn handle_synthetic_dir_call(
+        &self,
+        dir_norm: &str,
+        call: OsFunctionCall,
+    ) -> Result<MontyObject, MountError> {
         match call {
             OsFunctionCall::Exists(_) | OsFunctionCall::IsDir(_) => Ok(MontyObject::bool(true)),
             OsFunctionCall::IsFile(_) | OsFunctionCall::IsSymlink(_) => {
                 Ok(MontyObject::bool(false))
             }
             OsFunctionCall::Resolve(_) | OsFunctionCall::Absolute(_) => {
-                Ok(MontyObject::path("/"))
+                Ok(MontyObject::path(dir_norm.to_owned()))
             }
             OsFunctionCall::Stat(_) => Ok(dir_stat(0o555, 0.0)),
             OsFunctionCall::Iterdir(_) => {
                 let items = self
-                    .virtual_root_children()
+                    .synthetic_dir_children(dir_norm)
                     .into_iter()
-                    .map(|name| MontyObject::path(format!("/{name}")));
+                    .map(|(name, _)| MontyObject::path(format_child_vpath(dir_norm, &name)));
                 Ok(MontyObject::list(items))
             }
-            OsFunctionCall::Scan(args) => self.execute_scan(&args, "/"),
+            OsFunctionCall::Scan(args) => self.execute_scan(&args, dir_norm),
             OsFunctionCall::ReadText(_)
             | OsFunctionCall::ReadBytes(_)
             | OsFunctionCall::Open(_) => Err(mount_io_err(
                 ErrorKind::IsADirectory,
                 "Is a directory",
-                "/",
+                dir_norm,
             )),
-            _ => Err(MountError::ReadOnly("/".to_owned())),
+            _ => Err(MountError::ReadOnly(dir_norm.to_owned())),
         }
-    }
-
-    fn virtual_root_children(&self) -> Vec<String> {
-        let mut names = BTreeSet::new();
-        for spec in &self.specs {
-            let trimmed = spec.virtual_path.trim_start_matches('/');
-            if let Some(first) = trimmed.split('/').next()
-                && !first.is_empty()
-            {
-                names.insert(first.to_owned());
-            }
-        }
-        names.into_iter().collect()
     }
 
     fn execute_on_mount(
@@ -813,7 +999,7 @@ impl ReadOnlyMounts {
             return None;
         }
         let norm = normalize_virtual_path(vpath);
-        if norm == "/" {
+        if self.is_synthetic_dir(&norm) {
             return Some(EntryInfo {
                 is_dir: true,
                 is_file: false,
@@ -861,22 +1047,8 @@ impl ReadOnlyMounts {
             return Ok(None);
         }
         let norm = normalize_virtual_path(vpath);
-        if norm == "/" {
-            let children = self
-                .virtual_root_children()
-                .into_iter()
-                .map(|name| {
-                    (
-                        name,
-                        EntryInfo {
-                            is_dir: true,
-                            is_file: false,
-                            is_symlink: false,
-                        },
-                    )
-                })
-                .collect();
-            return Ok(Some(children));
+        if self.is_synthetic_dir(&norm) {
+            return Ok(Some(self.synthetic_dir_children(&norm)));
         }
         let Some(mount_idx) = self.find_mount_index(&norm) else {
             return if is_scan_root {
@@ -1076,7 +1248,9 @@ pub struct CreatedOutputFile {
 ///   Windows reserved device names, and symlink/junction escapes.
 /// - Enforces extension allowlist, per-file byte limit, total byte limit, and file count limit.
 pub struct CreateOnlyOutputDir {
-    canonical_root: PathBuf,
+    canonical_root: Option<PathBuf>,
+    pending_root: PathBuf,
+    display_root: PathBuf,
     scrub_prefixes: Vec<String>,
     max_file_bytes: usize,
     max_total_bytes: usize,
@@ -1086,30 +1260,63 @@ pub struct CreateOnlyOutputDir {
 }
 
 impl CreateOnlyOutputDir {
-    /// Initializes a Create-Only output guard for an existing user-authorized directory.
+    /// Initializes a Create-Only output guard for an authorized directory.
+    ///
+    /// When `spec.create_if_missing` is `true` and the directory does not yet exist on disk,
+    /// creation is deferred lazily until the first successful [`Self::write_new_file`] call so
+    /// read-only scripts never leave behind empty export folders.
     pub fn new(spec: OutputDirSpec) -> Result<Self, GuardError> {
-        let meta = fs::metadata(&spec.host_path).map_err(|_| {
-            GuardError::new(
-                HostExcType::FileNotFoundError,
-                "输出目录不存在或无法访问 (/output)",
-            )
-        })?;
-        if !meta.is_dir() {
-            return Err(GuardError::new(
-                HostExcType::ValueError,
-                "输出路径不是有效文件夹 (/output)",
-            ));
-        }
-        let canonical_root = normalize_host_dir(&spec.host_path, "/output")?;
-
+        let display_root = std::path::absolute(&spec.host_path)
+            .unwrap_or_else(|_| spec.host_path.clone());
         let mut scrub_set = BTreeSet::new();
         collect_scrub_variants(&spec.host_path, &mut scrub_set);
-        collect_scrub_variants(&canonical_root, &mut scrub_set);
+        collect_scrub_variants(&display_root, &mut scrub_set);
+
+        let canonical_root = match fs::metadata(&spec.host_path) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(GuardError::new(
+                        HostExcType::ValueError,
+                        "输出路径不是有效文件夹 (/output)",
+                    ));
+                }
+                let canon = normalize_host_dir(&spec.host_path, "/output")?;
+                collect_scrub_variants(&canon, &mut scrub_set);
+                Some(canon)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound && spec.create_if_missing => {
+                if let Some(parent) = display_root.parent() {
+                    if let Ok(pmeta) = fs::metadata(parent) {
+                        if !pmeta.is_dir() {
+                            return Err(GuardError::new(
+                                HostExcType::ValueError,
+                                "输出目录的上级路径不是有效文件夹 (/output)",
+                            ));
+                        }
+                        if let Ok(pcanon) = fs::canonicalize(parent)
+                            && let Some(leaf) = display_root.file_name()
+                        {
+                            collect_scrub_variants(&pcanon.join(leaf), &mut scrub_set);
+                        }
+                    }
+                }
+                None
+            }
+            Err(_) => {
+                return Err(GuardError::new(
+                    HostExcType::FileNotFoundError,
+                    "输出目录不存在或无法访问 (/output)",
+                ));
+            }
+        };
+
         let mut scrub_prefixes: Vec<String> = scrub_set.into_iter().collect();
         scrub_prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
         Ok(Self {
             canonical_root,
+            pending_root: display_root.clone(),
+            display_root,
             scrub_prefixes,
             max_file_bytes: spec.max_file_bytes.max(1),
             max_total_bytes: spec.max_total_bytes.max(1),
@@ -1124,10 +1331,51 @@ impl CreateOnlyOutputDir {
         &self.created
     }
 
+    /// Clean host-side directory path suitable for UI links and Explorer reveal (non-verbatim).
+    #[must_use]
+    pub fn host_root_path(&self) -> &Path {
+        &self.display_root
+    }
+
     #[allow(dead_code)]
     #[must_use]
     pub fn total_bytes_written(&self) -> usize {
         self.total_bytes_written
+    }
+
+    fn ensure_root_created(&mut self) -> Result<PathBuf, GuardError> {
+        if let Some(canon) = &self.canonical_root {
+            return Ok(canon.clone());
+        }
+        if let Err(err) = fs::create_dir_all(&self.pending_root) {
+            return Err(GuardError::new(
+                HostExcType::OSError,
+                scrub_host_paths(
+                    &format!("无法创建输出目录 (/output): {err}"),
+                    &self.scrub_prefixes,
+                ),
+            ));
+        }
+        let meta = fs::metadata(&self.pending_root).map_err(|_| {
+            GuardError::new(
+                HostExcType::FileNotFoundError,
+                "输出目录不存在或无法访问 (/output)",
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(GuardError::new(
+                HostExcType::ValueError,
+                "输出路径不是有效文件夹 (/output)",
+            ));
+        }
+        let canon = normalize_host_dir(&self.pending_root, "/output")?;
+        let mut scrub_set: BTreeSet<String> = self.scrub_prefixes.iter().cloned().collect();
+        collect_scrub_variants(&canon, &mut scrub_set);
+        let mut scrub_prefixes: Vec<String> = scrub_set.into_iter().collect();
+        scrub_prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.scrub_prefixes = scrub_prefixes;
+        self.canonical_root = Some(canon.clone());
+        Ok(canon)
     }
 
     /// Validates a relative output path (or `/output/...` virtual path) against all
@@ -1139,8 +1387,13 @@ impl CreateOnlyOutputDir {
         let norm_rel = segments.join("/");
         let vpath = format!("/output/{norm_rel}");
 
+        let Some(canonical_root) = self.canonical_root.as_ref() else {
+            // Lazy output root has not been created yet; nothing exists inside it.
+            return Ok(norm_rel);
+        };
+
         // Walk existing ancestors to ensure no symlink / Windows junction escape.
-        let mut cur = self.canonical_root.clone();
+        let mut cur = canonical_root.clone();
         let (parents, file_name) = segments.split_at(segments.len() - 1);
         for seg in parents {
             cur.push(seg);
@@ -1164,7 +1417,7 @@ impl CreateOnlyOutputDir {
                             format!("cannot resolve output parent: '{vpath}'"),
                         )
                     })?;
-                    if !path_is_within(&canon, &self.canonical_root) {
+                    if !path_is_within(&canon, canonical_root) {
                         return Err(GuardError::new(
                             HostExcType::PermissionError,
                             format!("output path escapes authorized directory: '{vpath}'"),
@@ -1241,9 +1494,10 @@ impl CreateOnlyOutputDir {
             ));
         }
 
+        let canonical_root = self.ensure_root_created()?;
         let segments: Vec<&str> = norm_rel.split('/').collect();
         let (parents, file_name) = segments.split_at(segments.len() - 1);
-        let mut cur = self.canonical_root.clone();
+        let mut cur = canonical_root.clone();
 
         for seg in parents {
             cur.push(seg);
@@ -1291,7 +1545,7 @@ impl CreateOnlyOutputDir {
                     format!("cannot verify output subdirectory confinement: '{vpath}'"),
                 )
             })?;
-            if !path_is_within(&canon, &self.canonical_root) {
+            if !path_is_within(&canon, &canonical_root) {
                 return Err(GuardError::new(
                     HostExcType::PermissionError,
                     format!("output subdirectory escapes authorized directory: '{vpath}'"),
@@ -1354,7 +1608,7 @@ impl CreateOnlyOutputDir {
                 format!("cannot verify created output file: '{vpath}'"),
             )
         })?;
-        if !path_is_within(&canon_target, &self.canonical_root) {
+        if !path_is_within(&canon_target, &canonical_root) {
             return Err(GuardError::new(
                 HostExcType::PermissionError,
                 format!("created output file escaped authorized directory: '{vpath}'"),
@@ -1421,6 +1675,13 @@ fn resolve_in_mount(
     let mut cur = mount.canonical_root.clone();
     if rel.is_empty() {
         return Ok(cur);
+    }
+    if mount.kind == MountKind::SingleFile {
+        return Err(mount_io_err(
+            ErrorKind::NotADirectory,
+            "Not a directory",
+            vpath_norm,
+        ));
     }
 
     let segments: Vec<&str> = rel.split('/').collect();

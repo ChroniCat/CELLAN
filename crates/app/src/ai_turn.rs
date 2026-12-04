@@ -898,7 +898,54 @@ impl AiState {
     }
 }
 
+fn default_unsaved_ai_export_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        // Keep unit & integration tests strictly isolated under TestEnv's LOCALAPPDATA / TEMP.
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| Some(std::env::temp_dir()))
+            .map(|base| base.join("CELLAN_导出"))
+    }
+    #[cfg(not(test))]
+    {
+        let docs = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|u| std::path::PathBuf::from(u).join("Documents"));
+        if let Some(d) = docs.filter(|d| d.is_dir()) {
+            return Some(d.join("CELLAN_导出"));
+        }
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|base| std::path::PathBuf::from(base).join("CELLAN_导出"))
+            .or_else(|| Some(std::env::temp_dir().join("CELLAN_导出")))
+    }
+}
+
 impl SheetApp {
+    /// Effective create-only export directory for AI `run_python` scripts.
+    ///
+    /// Returns `(dir_path, is_custom_override)`:
+    /// 1. Explicit per-session override (`self.ai.sandbox_output_dir`).
+    /// 2. Sibling `CELLAN_导出` folder next to the currently opened workbook (`self.wb.path`).
+    /// 3. Fallback for unsaved workbooks (`Documents\CELLAN_导出`, or `TestEnv` isolated dir in tests).
+    ///
+    /// The directory is always opened lazily (`OutputDirSpec::new_lazy`), so no empty folder is
+    /// created until a script actually writes an exported file.
+    pub(crate) fn effective_ai_output_dir(&self) -> Option<(std::path::PathBuf, bool)> {
+        if let Some(custom) = &self.ai.sandbox_output_dir {
+            return Some((custom.clone(), true));
+        }
+        if let Some(wb_path) = &self.wb.path
+            && let Some(parent) = wb_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return Some((parent.join("CELLAN_导出"), false));
+        }
+        default_unsaved_ai_export_dir().map(|p| (p, false))
+    }
+
     /// Recalculation requested by an AI write completes that write's baseline. Other
     /// recalculations must be compared with the values previously shown to the model.
     pub(crate) fn ai_recalculated(&mut self, previous_gen: u64) {
@@ -985,10 +1032,12 @@ impl SheetApp {
         }
         self.ai.bound_doc_uid = Some(self.doc_uid);
         self.ai.calc_base = None;
-        let messages = self.ai_prompt_messages(&prompt);
+        let ingested = pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &prompt);
+        let wire_prompt = ingested.wire_prompt;
+        let messages = self.ai_prompt_messages(&wire_prompt);
         let turn_start_idx = messages.len();
         self.ai.active_round = Some(ActiveTurn {
-            prompt: prompt.clone(),
+            prompt: wire_prompt,
             cfg: self.ai.cfg.clone(),
             messages,
             turn_start_idx,
@@ -1022,6 +1071,7 @@ impl SheetApp {
                 tool_logs: Vec::new(),
                 error: None,
                 undo_ids: Vec::new(),
+                exported_files: Vec::new(),
             });
         }
         self.ai.round = 1;
@@ -3068,10 +3118,8 @@ impl SheetApp {
 
         let input_mounts = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
         let output_dir = self
-            .ai
-            .sandbox_output_dir
-            .clone()
-            .map(crate::ai_sandbox::OutputDirSpec::new);
+            .effective_ai_output_dir()
+            .map(|(dir, _)| crate::ai_sandbox::OutputDirSpec::new_lazy(dir));
         let wb_ref = self.ai_calculated_workbook().unwrap_or(&self.wb);
         let bridge = match crate::ai_sandbox::host_ops::WorkbookBridge::from_workbook(
             wb_ref,
@@ -3158,6 +3206,38 @@ impl SheetApp {
                     && let Some(last) = self.ai.messages.last_mut()
                 {
                     last.undo_ids.extend(receipt.undo_ids.iter().copied());
+                }
+                if !receipt.exported_files.is_empty()
+                    && let Some(root) = receipt.output_root.as_ref()
+                    && let Some(last) = self.ai.messages.last_mut()
+                {
+                    for f in &receipt.exported_files {
+                        let mut host_path = root.clone();
+                        for seg in f.relative_path.split('/') {
+                            if !seg.is_empty() {
+                                host_path.push(seg);
+                            }
+                        }
+                        let display_name = f
+                            .relative_path
+                            .rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&f.relative_path)
+                            .to_owned();
+                        if !last
+                            .exported_files
+                            .iter()
+                            .any(|existing| existing.host_path == host_path)
+                        {
+                            last.exported_files.push(AiExportedFile {
+                                host_path,
+                                display_name,
+                                virtual_path: f.virtual_path.clone(),
+                                bytes_written: f.bytes_written,
+                            });
+                        }
+                    }
                 }
                 if receipt.mutated_workbook {
                     self.ai.calc_base = None;
@@ -3252,6 +3332,7 @@ mod tests {
             tool_logs: Vec::new(),
             error: None,
             undo_ids: Vec::new(),
+            exported_files: Vec::new(),
         });
         app.ai.bound_doc_uid = Some(app.doc_uid);
         app.ai.busy = true;

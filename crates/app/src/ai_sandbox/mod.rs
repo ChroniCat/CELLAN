@@ -31,7 +31,7 @@ use serde_json::Value as JsonValue;
 #[allow(unused_imports)]
 pub use fs_guard::{
     ALLOWED_OUTPUT_EXTS, CreateOnlyOutputDir, CreatedOutputFile, GuardError, OutputDirSpec,
-    ReadOnlyMounts, VirtualFileEntry, mount_specs_from_paths,
+    ReadOnlyMounts, VirtualFileEntry, mount_specs_from_paths, virtual_path_for_mount,
 };
 #[allow(unused_imports)]
 pub use protocol::{

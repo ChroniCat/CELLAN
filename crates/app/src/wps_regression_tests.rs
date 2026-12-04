@@ -3316,6 +3316,7 @@ fn comments_phase2_ai_agent_inspect_and_manage_comments_with_confirmation_and_un
         tool_logs: Vec::new(),
         error: None,
         undo_ids: Vec::new(),
+        exported_files: Vec::new(),
     });
     {
         let sh = app.wb.sheet_mut(0);

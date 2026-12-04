@@ -170,7 +170,7 @@ impl SheetApp {
             AiExecutionMode::Confirm => true,
             AiExecutionMode::Auto => match call.name.as_str() {
                 "run_python" => {
-                    self.ai.sandbox_output_dir.is_some()
+                    self.effective_ai_output_dir().is_some()
                         && call
                             .arguments
                             .get("code")
