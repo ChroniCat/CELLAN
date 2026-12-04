@@ -2418,6 +2418,7 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/find_replace.rs",
     "crates/app/src/fill_ops.rs",
     "crates/app/src/cell_edit_ops.rs",
+    "crates/app/src/key_dispatch.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
