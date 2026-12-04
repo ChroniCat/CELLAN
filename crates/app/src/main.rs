@@ -93,6 +93,10 @@ mod command_palette;
 mod note_editor_dialog;
 mod members_ui;
 mod data_dialogs_ui;
+mod small_dialogs;
+pub(crate) use small_dialogs::{dlg_cell_label, dlg_col, dlg_section};
+#[cfg(test)]
+use small_dialogs::elide_middle;
 mod context_menu;
 mod wps_chrome;
 mod wps_dialogs;
@@ -9821,32 +9825,12 @@ impl SheetApp {
 
     /// UI-30：把旧菜单里的快捷规则原样放进窗口（规则数/数据条/图标集/色阶都在这里）
     fn cf_quick_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.cell_sheet.cf_quick {
-            return;
-        }
-        let mut open = true;
-        ui_kit::window(ctx, "条件格式快捷规则", 460.0)
-            .open(&mut open)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                self.toolbar_cf_items(ui);
-            });
-        self.dialogs.cell_sheet.cf_quick = open;
+        small_dialogs::cell_sheet::cf_quick_window(self, ctx);
     }
 
     /// UI-30：数据验证快捷菜单（圈释无效、清除验证等）
     fn dv_quick_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.data.dv_quick {
-            return;
-        }
-        let mut open = true;
-        ui_kit::window(ctx, "数据验证", 400.0)
-            .open(&mut open)
-            .default_width(360.0)
-            .show(ctx, |ui| {
-                self.toolbar_dv_items(ui);
-            });
-        self.dialogs.data.dv_quick = open;
+        small_dialogs::cell_sheet::dv_quick_window(self, ctx);
     }
 
     fn cf_manager(&mut self, ctx: &egui::Context) {
@@ -14037,757 +14021,49 @@ impl SheetApp {
     }
     /// 算一遍简转繁的差异（不动数据），供预览对话框显示
     fn zh_preview_scan(&mut self) {
-        let v = self.dialogs.review.zh_preview_variant;
-        let mut rows = Vec::new();
-        let scan_sheet = |si: usize,
-                          r1: u32,
-                          c1: u32,
-                          r2: u32,
-                          c2: u32,
-                          out: &mut Vec<(usize, u32, u32, String, String)>| {
-            let sh = self.wb.sheet(si);
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    let Some(cell) = sh.get(r, c) else { continue };
-                    let sheetcore::model::Value::Text(t) = &cell.value else {
-                        continue;
-                    };
-                    let new = sheetcore::zhconv::to_traditional_with(t, v);
-                    if new.as_str() != t.as_ref() {
-                        out.push((si, r, c, t.to_string(), new));
-                    }
-                }
-            }
-        };
-        if self.dialogs.review.zh_preview_all_sheets {
-            let only = self.dialogs.review.zh_preview_sheet;
-            for si in 0..self.wb.sheets.len() {
-                if let Some(only) = only {
-                    if si != only {
-                        continue;
-                    }
-                }
-                let bounds = self.wb.sheet(si).used_bounds();
-                if let Some((r1, c1, r2, c2)) = bounds {
-                    if (r2 - r1) as u64 * (c2 - c1) as u64 <= 400_000 {
-                        scan_sheet(si, r1, c1, r2, c2, &mut rows);
-                    }
-                }
-                if rows.len() > 5000 {
-                    break;
-                }
-            }
-        } else {
-            let (r1, c1, r2, c2) = self.sel_rect();
-            if (r2 - r1) as u64 * (c2 - c1) as u64 <= 200_000 {
-                scan_sheet(self.sheet_idx, r1, c1, r2, c2, &mut rows);
-            }
-        }
-        self.dialogs.review.zh_preview = rows;
+        small_dialogs::review_security::zh_preview_scan(self);
     }
 
     /// 按预览列表逐条写入（跨表也用这个，一个撤销事务）
     fn zh_apply_preview(&mut self) {
-        if self.edit_blocked() || self.dialogs.review.zh_preview.is_empty() {
-            return;
-        }
-        let v = self.dialogs.review.zh_preview_variant;
-        let items = self.dialogs.review.zh_preview.clone();
-        let cur = self.sheet_idx;
-        let txn = self.txn_begin(&[(0, 0)]);
-        let mut n = 0usize;
-        let mut touched: Vec<usize> = Vec::new();
-        for (si, r, c, old, _new) in items {
-            let sh = self.wb.sheet_mut(si);
-            let Some(cell) = sh.get(r, c).map(|c| c.into_owned()) else {
-                continue;
-            };
-            let sheetcore::model::Value::Text(t) = &cell.value else {
-                continue;
-            };
-            if t.as_ref() != old.as_str() {
-                continue;
-            }
-            let new = sheetcore::zhconv::to_traditional_with(t.as_ref(), v);
-            let mut cell = cell;
-            cell.value = sheetcore::model::Value::Text(new.into());
-            sh.set(r, c, cell);
-            n += 1;
-            if !touched.contains(&si) {
-                touched.push(si);
-            }
-        }
-        self.sheet_idx = cur;
-        self.txn_end("简转繁", txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("简转繁：{n} 个单元格（{} 张表）", touched.len());
-        self.dialogs.review.zh_preview_dlg = false;
+        small_dialogs::review_security::zh_apply_preview(self);
     }
 
     fn zh_preview_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.review.zh_preview_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut apply = false;
-        let mut variant_changed = false;
-        ui_kit::window(ctx, "简转繁预览", 660.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut self.dialogs.review.zh_preview_all_sheets, "所有工作表")
-                        .changed()
-                    {
-                        self.dialogs.review.zh_preview_sheet = None;
-                        variant_changed = true;
-                    }
-                    if self.dialogs.review.zh_preview_all_sheets {
-                        let mut label = match self.dialogs.review.zh_preview_sheet {
-                            Some(i) => self.wb.sheet(i).name.clone(),
-                            None => "全部表".to_string(),
-                        };
-                        egui::ComboBox::from_id_salt("zh_prev_sheet")
-                            .selected_text(label.clone())
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_value(&mut self.dialogs.review.zh_preview_sheet, None, "全部表")
-                                    .clicked()
-                                {
-                                    variant_changed = true;
-                                    label = "全部表".into();
-                                }
-                                for i in 0..self.wb.sheets.len() {
-                                    let name = self.wb.sheet(i).name.clone();
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.dialogs.review.zh_preview_sheet,
-                                            Some(i),
-                                            &name,
-                                        )
-                                        .clicked()
-                                    {
-                                        variant_changed = true;
-                                        label = name.clone();
-                                    }
-                                }
-                            });
-                    }
-                    ui.separator();
-                    ui.label("目标:");
-                    variant_changed |= ui
-                        .radio_value(
-                            &mut self.dialogs.review.zh_preview_variant,
-                            sheetcore::zhconv::Variant::Generic,
-                            "通用繁体",
-                        )
-                        .changed();
-                    variant_changed |= ui
-                        .radio_value(
-                            &mut self.dialogs.review.zh_preview_variant,
-                            sheetcore::zhconv::Variant::Taiwan,
-                            "台湾正体",
-                        )
-                        .changed();
-                    variant_changed |= ui
-                        .radio_value(
-                            &mut self.dialogs.review.zh_preview_variant,
-                            sheetcore::zhconv::Variant::HongKong,
-                            "香港繁体",
-                        )
-                        .changed();
-                });
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} {} 个单元格会被改动（只列有差异的）",
-                        if self.dialogs.review.zh_preview_all_sheets {
-                            "整簿内"
-                        } else {
-                            "选区内"
-                        },
-                        self.dialogs.review.zh_preview.len()
-                    ))
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
-                );
-                ui.add_space(2.0);
-                if self.dialogs.review.zh_preview.is_empty() {
-                    ui.label(egui::RichText::new("选区里没有需要转换的内容。").size(12.0));
-                } else {
-                    let all_sheets = self.dialogs.review.zh_preview_all_sheets;
-                    egui::ScrollArea::vertical()
-                        .max_height(330.0)
-                        .auto_shrink([false, true])
-                        .show_rows(
-                        ui,
-                        20.0,
-                        self.dialogs.review.zh_preview.len(),
-                        |ui, row_range| {
-                            for idx in row_range {
-                                let (si, r, c, ref old, ref new) = self.dialogs.review.zh_preview[idx];
-                                ui.horizontal(|ui| {
-                                    let addr = if all_sheets {
-                                        let name = &self.wb.sheet(si).name;
-                                        format!("{name}!{}", cell_name(r, c))
-                                    } else {
-                                        cell_name(r, c)
-                                    };
-                                    ui.add_sized(
-                                        [110.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(addr).size(11.0).monospace(),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add_sized(
-                                        [220.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(old.as_str())
-                                                .size(11.0)
-                                                .color(theme::palette().text_weak),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.label(egui::RichText::new("→").size(11.0));
-                                    ui.add_sized(
-                                        [220.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(new.as_str()).size(11.0),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            }
-                        },
-                    );
-                }
-                ui_kit::footer(ui, |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.dialogs.review.zh_preview.is_empty(),
-                            egui::Button::new("应用转换"),
-                        )
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui_kit::primary_button(ui, "取消").clicked() {
-                        self.dialogs.review.zh_preview_dlg = false;
-                    }
-                });
-            });
-        if variant_changed {
-            let v = ui_prefs::variant_to_u8(self.dialogs.review.zh_preview_variant);
-            if self.app.prefs.zh_variant != v {
-                self.app.prefs.zh_variant = v;
-                self.app.prefs.save();
-            }
-            self.zh_preview_scan();
-        }
-        if apply {
-            self.zh_apply_preview();
-        }
-        if !open {
-            self.dialogs.review.zh_preview_dlg = false;
-        }
+        small_dialogs::review_security::zh_preview_window(self, ctx);
     }
 
     /// 只修指定的几格（双击列表行时用）
     fn proof_fix_cells(&mut self, cells: Vec<(u32, u32)>) {
-        if self.edit_blocked() || cells.is_empty() {
-            return;
-        }
-        if self.keys_overlap_any_pivot(self.sheet_idx, &cells) {
-            self.status = "不能直接修改数据透视表中的单元格".into();
-            return;
-        }
-        let txn = self.txn_begin(&cells);
-        let mut n = 0usize;
-        for (r, c) in &cells {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let Some(cell) = sh.get(*r, *c) else { continue };
-            let sheetcore::model::Value::Text(t) = &cell.value else {
-                continue;
-            };
-            let fixed = sheetcore::proof::fix_text(t, &self.dialogs.review.proof_rules);
-            if fixed.as_str() == t.as_ref() {
-                continue;
-            }
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            let mut cell = sh.get(*r, *c).map(|c| c.into_owned()).unwrap_or_default();
-            cell.value = sheetcore::model::Value::Text(fixed.into());
-            sh.set(*r, *c, cell);
-            n += 1;
-        }
-        self.txn_end("校对修正", txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.proof_rescan();
-        self.status = format!("校对修正：{n} 个单元格");
+        small_dialogs::review_security::proof_fix_cells(self, cells);
     }
 
     /// 按当前规则修正：only_sel=true 只修当前选中的那一格
     fn proof_apply_fix(&mut self, only_sel: bool) {
-        if self.edit_blocked() {
-            return;
-        }
-        let mut targets: Vec<(u32, u32)> = if only_sel {
-            let (r, c) = self.sel;
-            self.dialogs.review.proof_list
-                .iter()
-                .filter(|i| i.row == r && i.col == c)
-                .map(|i| (i.row, i.col))
-                .collect()
-        } else {
-            self.dialogs.review.proof_list.iter().map(|i| (i.row, i.col)).collect()
-        };
-        targets.sort();
-        targets.dedup();
-        if only_sel && self.keys_overlap_any_pivot(self.sheet_idx, &targets) {
-            self.status = "不能直接修改数据透视表中的单元格".into();
-            return;
-        }
-        if !only_sel {
-            targets.retain(|&(r, c)| !self.cell_in_any_pivot(self.sheet_idx, r, c));
-        }
-        if targets.is_empty() {
-            self.status = "没有可修正的单元格".into();
-            return;
-        }
-        let txn = self.txn_begin(&targets);
-        let mut n = 0usize;
-        for (r, c) in &targets {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let Some(cell) = sh.get(*r, *c) else { continue };
-            let sheetcore::model::Value::Text(t) = &cell.value else {
-                continue;
-            };
-            let fixed = sheetcore::proof::fix_text(t, &self.dialogs.review.proof_rules);
-            if fixed.as_str() == t.as_ref() {
-                continue;
-            }
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            let mut cell = sh.get(*r, *c).map(|c| c.into_owned()).unwrap_or_default();
-            cell.value = sheetcore::model::Value::Text(fixed.into());
-            sh.set(*r, *c, cell);
-            n += 1;
-        }
-        self.txn_end("校对修正", txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.proof_rescan();
-        self.status = format!("校对修正：{n} 个单元格");
+        small_dialogs::review_security::proof_apply_fix(self, only_sel);
     }
 
     /// 分级显示设置：明细位置（上/下、左/右）+ 是否显示分级符号
     fn outline_settings_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.formula.outline_set_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut changed = false;
-        let (mut below, mut right, mut symbols) = {
-            let sh = self.wb.sheet(self.sheet_idx);
-            (
-                sh.outline_summary_below,
-                sh.outline_summary_right,
-                sh.outline_symbols,
-            )
-        };
-        ui_kit::window(ctx, "设置分级显示", 420.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new("明细数据的表示方式").font(ui_kit::bold(ui_kit::T_BODY)));
-                changed |= ui.radio_value(&mut below, true, "明细数据在下方").changed();
-                changed |= ui.radio_value(&mut below, false, "明细数据在上方").changed();
-                ui.add_space(4.0);
-                changed |= ui.radio_value(&mut right, true, "明细数据在右侧").changed();
-                changed |= ui.radio_value(&mut right, false, "明细数据在左侧").changed();
-                ui.add_space(6.0);
-                changed |= ui.checkbox(&mut symbols, "显示分级符号（+ / -）").changed();
-                ui.add_space(6.0);
-                ui.separator();
-                let mut do_auto = false;
-                let mut do_clear = false;
-                ui.horizontal(|ui| {
-                    if ui_kit::secondary_button(ui, "自动建立分级显示").clicked() {
-                        do_auto = true;
-                    }
-                    if ui_kit::secondary_button(ui, "清除全部分级显示").clicked() {
-                        do_clear = true;
-                    }
-                });
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        self.dialogs.formula.outline_set_dlg = false;
-                    }
-                });
-                if do_auto {
-                    self.auto_outline();
-                }
-                if do_clear {
-                    self.clear_outline();
-                }
-            });
-        if changed {
-            {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.outline_summary_below = below;
-                sh.outline_summary_right = right;
-                sh.outline_symbols = symbols;
-                sh.outline_pr_dirty = true;
-            }
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.status = format!(
-                "分级显示：明细{}方 / 明细{}侧 / 符号{}",
-                if below { "下" } else { "上" },
-                if right { "右" } else { "左" },
-                if symbols { "显示" } else { "隐藏" }
-            );
-        }
-        if !open {
-            self.dialogs.formula.outline_set_dlg = false;
-        }
+        small_dialogs::cell_sheet::outline_settings_window(self, ctx);
     }
 
     /// 按当前范围重扫：整表或选区
     fn proof_rescan(&mut self) {
-        let all = sheetcore::proof::scan(self.wb.sheet(self.sheet_idx), &self.dialogs.review.proof_rules);
-        if self.dialogs.review.proof_only_sel {
-            let (r1, c1, r2, c2) = self.sel_rect();
-            self.dialogs.review.proof_list = all
-                .into_iter()
-                .filter(|i| i.row >= r1 && i.row <= r2 && i.col >= c1 && i.col <= c2)
-                .collect();
-        } else {
-            self.dialogs.review.proof_list = all;
-        }
+        small_dialogs::review_security::proof_rescan(self);
     }
 
     fn open_proof(&mut self) {
-        self.proof_rescan();
-        self.dialogs.review.proof_dlg = true;
-        self.status = if self.dialogs.review.proof_list.is_empty() {
-            "没有发现排版问题".into()
-        } else {
-            format!("发现 {} 处排版问题", self.dialogs.review.proof_list.len())
-        };
+        small_dialogs::review_security::open_proof(self);
     }
 
     fn proof_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.review.proof_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut jump: Option<(u32, u32)> = None;
-        let mut changed = false;
-        let mut fix_all = false;
-        let mut fix_one = false;
-        let mut fix_cells: Vec<(u32, u32)> = Vec::new();
-        ui_kit::window(ctx, "拼写检查", 600.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    changed |= ui
-                        .checkbox(&mut self.dialogs.review.proof_only_sel, "只查选区")
-                        .on_hover_text("不勾就查整张表")
-                        .changed();
-                    if ui
-                        .checkbox(&mut self.app.prefs.proof_group, "按类型分组")
-                        .changed()
-                    {
-                        self.app.prefs.save();
-                        changed = true;
-                    }
-                    ui.separator();
-                    changed |= ui
-                        .checkbox(&mut self.dialogs.review.proof_rules.double_space, "多个空格")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.dialogs.review.proof_rules.edge_space, "首尾空格")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.dialogs.review.proof_rules.full_width, "全角字母数字")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.dialogs.review.proof_rules.repeat_punct, "重复标点")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.dialogs.review.proof_rules.half_punct, "中文里的半角标点")
-                        .changed();
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "当前表共 {} 处（点一行跳到那个单元格）",
-                        self.dialogs.review.proof_list.len()
-                    ))
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
-                );
-                ui.add_space(2.0);
-                if self.dialogs.review.proof_list.is_empty() {
-                    ui.label(egui::RichText::new("没有发现排版问题。").size(12.0));
-                } else {
-                    enum ProofRow {
-                        Header(sheetcore::proof::ProofKind, usize),
-                        Item(usize),
-                    }
-                    let group_mode = self.app.prefs.proof_group;
-                    let mut order_idx: Vec<usize> = (0..self.dialogs.review.proof_list.len()).collect();
-                    if group_mode {
-                        let order = |k: sheetcore::proof::ProofKind| -> u8 {
-                            use sheetcore::proof::ProofKind::*;
-                            match k {
-                                EdgeSpace => 0,
-                                DoubleSpace => 1,
-                                FullWidth => 2,
-                                RepeatPunct => 3,
-                                HalfPunct => 4,
-                            }
-                        };
-                        order_idx.sort_by_key(|&idx| {
-                            let i = &self.dialogs.review.proof_list[idx];
-                            (order(i.kind), i.row, i.col)
-                        });
-                    }
-                    let mut rows_view: Vec<ProofRow> =
-                        Vec::with_capacity(order_idx.len() + if group_mode { 5 } else { 0 });
-                    if group_mode {
-                        let mut counts = [0usize; 5];
-                        for it in &self.dialogs.review.proof_list {
-                            let k = match it.kind {
-                                sheetcore::proof::ProofKind::EdgeSpace => 0,
-                                sheetcore::proof::ProofKind::DoubleSpace => 1,
-                                sheetcore::proof::ProofKind::FullWidth => 2,
-                                sheetcore::proof::ProofKind::RepeatPunct => 3,
-                                sheetcore::proof::ProofKind::HalfPunct => 4,
-                            };
-                            counts[k] += 1;
-                        }
-                        let mut last_kind: Option<sheetcore::proof::ProofKind> = None;
-                        for idx in order_idx {
-                            let k = self.dialogs.review.proof_list[idx].kind;
-                            if last_kind != Some(k) {
-                                let ki = match k {
-                                    sheetcore::proof::ProofKind::EdgeSpace => 0,
-                                    sheetcore::proof::ProofKind::DoubleSpace => 1,
-                                    sheetcore::proof::ProofKind::FullWidth => 2,
-                                    sheetcore::proof::ProofKind::RepeatPunct => 3,
-                                    sheetcore::proof::ProofKind::HalfPunct => 4,
-                                };
-                                rows_view.push(ProofRow::Header(k, counts[ki]));
-                                last_kind = Some(k);
-                            }
-                            rows_view.push(ProofRow::Item(idx));
-                        }
-                    } else {
-                        rows_view.extend(order_idx.into_iter().map(ProofRow::Item));
-                    }
-                    let sc_proof_rect = debug_flags::is_set("SC_PROOF_RECT");
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .auto_shrink([false, true])
-                        .show_rows(
-                        ui,
-                        22.0,
-                        rows_view.len(),
-                        |ui, row_range| {
-                            for vr in row_range {
-                                match rows_view[vr] {
-                                    ProofRow::Header(kind, n) => {
-                                        ui.label(
-                                            egui::RichText::new(format!("{}（{n}）", kind.detail()))
-                                                .size(11.0)
-                                                .strong()
-                                                .color(theme::palette().accent),
-                                        );
-                                    }
-                                    ProofRow::Item(idx) => {
-                                        let it = &self.dialogs.review.proof_list[idx];
-                                        let row_resp = ui.horizontal(|ui| {
-                                            if ui
-                                                .add_sized(
-                                                    [64.0, 20.0],
-                                                    egui::Button::new(
-                                                        egui::RichText::new(cell_name(
-                                                            it.row, it.col,
-                                                        ))
-                                                        .size(11.0)
-                                                        .monospace(),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .on_hover_text("双击就地修好这一格")
-                                                .clicked()
-                                            {
-                                                jump = Some((it.row, it.col));
-                                            }
-                                            ui.add_sized(
-                                                [150.0, 20.0],
-                                                egui::Label::new(
-                                                    egui::RichText::new(it.text.as_str()).size(11.0),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(it.kind.detail())
-                                                    .size(11.0)
-                                                    .color(theme::palette().text_weak),
-                                            );
-                                        });
-                                        let resp = row_resp
-                                            .response
-                                            .interact(egui::Sense::click())
-                                            .on_hover_text("双击：跳过去并修好这一格");
-                                        if sc_proof_rect {
-                                            let r = resp.rect;
-                                            eprintln!(
-                                                "[rect] {} center=({:.0},{:.0}) ppp={:.2} screen={:?}",
-                                                cell_name(it.row, it.col),
-                                                r.center().x,
-                                                r.center().y,
-                                                ui.ctx().pixels_per_point(),
-                                                ui.ctx().input(|i| i.pointer.latest_pos())
-                                            );
-                                            if resp.clicked() || resp.double_clicked() {
-                                                eprintln!(
-                                                    "[row] {} click={} dbl={}",
-                                                    cell_name(it.row, it.col),
-                                                    resp.clicked(),
-                                                    resp.double_clicked()
-                                                );
-                                            }
-                                        }
-                                        if resp.double_clicked() {
-                                            jump = Some((it.row, it.col));
-                                            fix_cells.push((it.row, it.col));
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                    );
-                }
-                ui.add_space(4.0);
-                ui_kit::footer(ui, |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.dialogs.review.proof_list.is_empty(),
-                            egui::Button::new("修正全部"),
-                        )
-                        .on_hover_text("按当前规则修掉列表里的所有问题（可撤销）")
-                        .clicked()
-                    {
-                        fix_all = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.dialogs.review.proof_list.is_empty(),
-                            egui::Button::new("修正此单元格"),
-                        )
-                        .clicked()
-                    {
-                        fix_one = true;
-                    }
-                    if ui.button("重新检查").clicked() {
-                        self.proof_rescan();
-                    }
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
-                        self.dialogs.review.proof_dlg = false;
-                    }
-                });
-            });
-        if !fix_cells.is_empty() {
-            let cells = std::mem::take(&mut fix_cells);
-            self.proof_fix_cells(cells);
-        } else if fix_all {
-            self.proof_apply_fix(false);
-        } else if fix_one {
-            self.proof_apply_fix(true);
-        } else if changed {
-            self.dialogs.review.proof_list =
-                sheetcore::proof::scan(self.wb.sheet(self.sheet_idx), &self.dialogs.review.proof_rules);
-        }
-        if let Some((r, c)) = jump {
-            self.sel = (r, c);
-            self.sel_end = (r, c);
-            self.ensure_visible();
-        }
-        if !open {
-            self.dialogs.review.proof_dlg = false;
-        }
+        small_dialogs::review_security::proof_window(self, ctx);
     }
 
     /// 中文简繁转换：把选区里的文本单元格整段转换（词组优先，见 core::zhconv）
     fn zh_convert(&mut self, to_trad: bool, variant: sheetcore::zhconv::Variant) {
-        if to_trad && self.app.prefs.zh_variant != ui_prefs::variant_to_u8(variant) {
-            self.app.prefs.zh_variant = ui_prefs::variant_to_u8(variant);
-            self.app.prefs.save();
-        }
-        if self.edit_blocked() {
-            return;
-        }
-        let (r1, c1, r2, c2) = self.sel_rect();
-        if (r2 - r1) as u64 * (c2 - c1) as u64 > 200_000 {
-            self.status = "选区太大，先选一块再转换".into();
-            return;
-        }
-        let mut keys: Vec<(u32, u32)> = Vec::new();
-        let mut work: Vec<(u32, u32, String)> = Vec::new();
-        {
-            let sh = self.wb.sheet(self.sheet_idx);
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    let Some(cell) = sh.get(r, c) else { continue };
-                    let sheetcore::model::Value::Text(t) = &cell.value else {
-                        continue;
-                    };
-                    let new = if to_trad {
-                        sheetcore::zhconv::to_traditional_with(t, variant)
-                    } else {
-                        sheetcore::zhconv::to_simplified(t)
-                    };
-                    if new.as_str() != t.as_ref() {
-                        keys.push((r, c));
-                        work.push((r, c, new));
-                    }
-                }
-            }
-        }
-        if work.is_empty() {
-            self.status = "选区里没有需要转换的文本".into();
-            return;
-        }
-        if self.keys_overlap_any_pivot(self.sheet_idx, &keys) {
-            self.status = "不能对数据透视表区域执行简繁转换".into();
-            return;
-        }
-        let txn = self.txn_begin(&keys);
-        let n = work.len();
-        for (r, c, text) in work {
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            let mut cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
-            cell.value = sheetcore::model::Value::Text(text.into());
-            sh.set(r, c, cell);
-        }
-        self.txn_end(if to_trad { "简转繁" } else { "繁转简" }, txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        let label = if to_trad {
-            match variant {
-                sheetcore::zhconv::Variant::Generic => "简转繁（通用）",
-                sheetcore::zhconv::Variant::Taiwan => "简转繁（台湾正体）",
-                sheetcore::zhconv::Variant::HongKong => "简转繁（香港繁体）",
-            }
-        } else {
-            "繁转简"
-        };
-        self.status = format!("{label}：已转换 {n} 个单元格");
+        small_dialogs::review_security::zh_convert(self, to_trad, variant);
     }
 
     /// 清除内容（保留格式，和 Excel「清除内容」一致）
@@ -15173,484 +14449,27 @@ impl SheetApp {
     /// 打开时盖住功能区和表格，标题栏保留。
     /// 富文本：选中文字后加粗/斜体/下划线/删除线/上下标/改色/改字号，带实时预览、保护守卫与撤销
     fn rich_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.dialogs.cell_sheet.rich_dlg.take() else { return };
-        let mut open = true;
-        let mut apply = false;
-        ui_kit::window(ctx, "富文本", 480.0).open(&mut open).show(ctx, |ui| {
-            ui.label("先选中文字，再点下面的按钮；不选表示整格");
-            let text = sheetcore::richtext::runs_text(&d.runs);
-            let mut buf = text;
-            let rich = std::cell::RefCell::new(Some(std::mem::take(&mut d.runs)));
-            let mut editor = rich_edit::RunBuffer::new(&mut buf, &rich);
-            let out = egui::TextEdit::multiline(&mut editor)
-                .desired_rows(4)
-                .desired_width(440.0)
-                .show(ui);
-            if let Some(range) = out.cursor_range {
-                let a = range.primary.ccursor.index;
-                let b = range.secondary.ccursor.index;
-                d.sel = if a <= b { (a, b) } else { (b, a) };
-            }
-            d.runs = rich.into_inner().unwrap_or_default();
-            let (start, end) = if d.sel.0 == d.sel.1 {
-                (0, d.runs.iter().map(|r| r.text.chars().count()).sum())
-            } else {
-                d.sel
-            };
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("加粗").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.bold = !r.bold
-                    });
-                }
-                if ui.button("斜体").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.italic = !r.italic
-                    });
-                }
-                if ui.button("下划线").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.underline = !r.underline
-                    });
-                }
-                if ui.button("删除线").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.strikethrough = !r.strikethrough
-                    });
-                }
-                if ui.button("上标").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.vert_align = if r.vert_align == 1 { 0 } else { 1 };
-                    });
-                }
-                if ui.button("下标").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.vert_align = if r.vert_align == 2 { 0 } else { 2 };
-                    });
-                }
-                if ui.color_edit_button_srgb(&mut d.color).on_hover_text("选中文字颜色").changed() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| r.color = Some(d.color));
-                }
-                if ui.button("恢复默认").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.bold = false;
-                        r.italic = false;
-                        r.underline = false;
-                        r.strikethrough = false;
-                        r.vert_align = 0;
-                        r.color = None;
-                        r.size = None;
-                        r.font = None;
-                    });
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("字号");
-                let mut sz = d.size.max(11.0) as f64;
-                if ui_kit::spin(ui, &mut sz, 6.0, 72.0, 1.0, 54.0) {
-                    d.size = sz as f32;
-                }
-                if ui.button("应用到选中").clicked() {
-                    let sz = d.size.max(6.0);
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &move |r| {
-                        r.size = Some(sz)
-                    });
-                }
-            });
-            // 实时分段样式预览
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_min_width(430.0);
-                let mut job = egui::text::LayoutJob::default();
-                let def_col = ui.visuals().text_color();
-                for run in &d.runs {
-                    let base_sz = run.size.unwrap_or(11.0) * 4.0 / 3.0;
-                    let eff_sz = if run.vert_align != 0 {
-                        (base_sz * 0.70).max(7.0)
-                    } else {
-                        base_sz
-                    };
-                    let rname = run.font.as_deref().unwrap_or("");
-                    let (fam, fsz, _) = if run.bold {
-                        bold_font(rname, eff_sz)
-                    } else {
-                        (cell_family(rname), eff_sz, false)
-                    };
-                    let col = run
-                        .color
-                        .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
-                        .unwrap_or(def_col);
-                    job.append(
-                        &run.text,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: FontId::new(fsz, fam),
-                            color: col,
-                            italics: run.italic,
-                            underline: if run.underline {
-                                Stroke::new(1.0, col)
-                            } else {
-                                Stroke::NONE
-                            },
-                            strikethrough: if run.strikethrough {
-                                Stroke::new(1.0, col)
-                            } else {
-                                Stroke::NONE
-                            },
-                            valign: match run.vert_align {
-                                1 => egui::Align::TOP,
-                                2 => egui::Align::BOTTOM,
-                                _ => egui::Align::Center,
-                            },
-                            ..Default::default()
-                        },
-                    );
-                }
-                ui.label(job);
-            });
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    open = false;
-                }
-            });
-        });
-        if apply {
-            if d.doc_uid != self.doc_uid || d.sheet_id != self.wb.sheet(self.sheet_idx).identity {
-                self.status = "编辑目标已切换，请在原工作表重新打开富文本编辑".into();
-                return;
-            }
-            if self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式")
-                || self.edit_blocked() || !self.write_preflight(&[(d.r, d.c)], "富文本") {
-                return;
-            }
-            let si = self.sheet_idx;
-            let key = (d.r, d.c);
-            let original = self.room_paste_original(true);
-            let runs = d.runs.clone();
-            let text = sheetcore::richtext::runs_text(&runs);
-            let before_cell = self
-                .wb
-                .sheet(si)
-                .get(d.r, d.c)
-                .map(|c| c.into_owned())
-                .unwrap_or_default();
-            let before_rich = self.wb.sheet(si).rich.get(&key).cloned();
-            let after_cell = sheetcore::model::Cell {
-                value: sheetcore::model::Value::Text(text.into()),
-                formula: None,
-            };
-            let after_rich = if runs.iter().all(|r| r.is_plain()) {
-                None
-            } else {
-                Some(runs)
-            };
-            {
-                let sheet = self.wb.sheet_mut(si);
-                sheet.set(d.r, d.c, after_cell.clone());
-                match &after_rich {
-                    Some(r_vec) => {
-                        sheet.rich.insert(key, r_vec.clone());
-                    }
-                    None => {
-                        sheet.rich.remove(&key);
-                    }
-                }
-                sheet.rich_dirty = true;
-            }
-            if let Some(original) = original {
-                if !self.submit_room_paste(original, false, true) { self.dialogs.cell_sheet.rich_dlg = Some(d); }
-                return;
-            }
-            self.commit_meta_tx(
-                "富文本",
-                (si, d.r, d.c),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    rich: vec![(key, before_cell, after_cell, before_rich, after_rich)],
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-            self.recalc_and_broadcast(&[(si, d.r, d.c)]);
-            self.status = "富文本已应用（支持 Ctrl+Z 撤销，保存后 Excel 完整显示）".into();
-            open = false;
-        }
-        if open {
-            self.dialogs.cell_sheet.rich_dlg = Some(d);
-        }
+        small_dialogs::cell_sheet::rich_dialog(self, ctx);
     }
 
     /// 打开超链接编辑框并预填已有地址、显示文字与悬停提示（ScreenTip）
     pub(crate) fn open_hyperlink_dialog(&mut self) {
-        let (r, c) = self.sel;
-        let text = self.wb.display_cell(self.sheet_idx, r, c);
-        let sh = self.wb.sheet(self.sheet_idx);
-        let (url, tooltip) = if let Some(link) = sh.hyperlinks.get(&(r, c)) {
-            let u = if !link.location.is_empty() {
-                if link.location.starts_with('#') {
-                    link.location.clone()
-                } else {
-                    format!("#{}", link.location)
-                }
-            } else {
-                link.target.clone()
-            };
-            (u, link.tooltip.clone())
-        } else {
-            (String::new(), String::new())
-        };
-        self.dialogs.formula.link_err.clear();
-        self.dialogs.cell_sheet.hyper_dlg = Some((url, text, tooltip));
+        small_dialogs::cell_sheet::open_hyperlink_dialog(self);
     }
 
     /// 提取 `=HYPERLINK(link_location, [friendly_name])` 公式单元格的可跳转目标
     pub(crate) fn formula_hyperlink_target(&self, r: u32, c: u32) -> Option<String> {
-        let raw = self.wb.sheet(self.sheet_idx).formula_of(r, c)?;
-        let s = raw.trim().strip_prefix('=').unwrap_or(raw.trim()).trim();
-        let rest = if s.len() >= 9 && s[..9].eq_ignore_ascii_case("HYPERLINK") {
-            s[9..].trim_start()
-        } else {
-            return None;
-        };
-        let inner = rest.strip_prefix('(')?;
-        let bytes = inner.as_bytes();
-        let mut i = 0usize;
-        let mut in_str = false;
-        let mut depth = 0i32;
-        let mut end = None;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'"' => {
-                    if in_str && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        i += 2;
-                        continue;
-                    }
-                    in_str = !in_str;
-                }
-                b'(' | b'[' if !in_str => depth += 1,
-                b')' if !in_str => {
-                    if depth == 0 {
-                        end = Some(i);
-                        break;
-                    }
-                    depth -= 1;
-                }
-                b']' if !in_str => depth = (depth - 1).max(0),
-                b',' if !in_str && depth == 0 => {
-                    end = Some(i);
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        let arg = inner[..end?].trim();
-        if arg.is_empty() {
-            return None;
-        }
-        let eval_expr = format!("={arg}");
-        match sheetcore::formula::eval_formula(&self.wb, self.sheet_idx, &eval_expr) {
-            sheetcore::formula::FValue::Text(t) => {
-                let trimmed = t.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            }
-            _ => None,
-        }
+        small_dialogs::cell_sheet::formula_hyperlink_target(&self.wb, self.sheet_idx, r, c)
     }
 
     /// 打开超链接：外部地址交给系统默认程序，内部位置支持 `#A1` / `#Sheet2!A1` / `#'Sheet 2'!$B$2:$C$4`
     fn open_hyperlink(&mut self, link: &sheetcore::hyperlinks::Hyperlink) {
-        let internal_loc = if !link.location.is_empty() {
-            Some(link.location.as_str())
-        } else if link.target.starts_with('#') {
-            Some(link.target.as_str())
-        } else {
-            None
-        };
-        if let Some(raw_loc) = internal_loc {
-            let loc = raw_loc.trim().trim_start_matches('#');
-            let (sheet_part, cell_part) = match loc.rsplit_once('!') {
-                Some((sh, a1)) => (Some(sh.trim().trim_matches('\'').replace("''", "'")), a1.trim()),
-                None => (None, loc.trim()),
-            };
-            if let Some(sheet_name) = sheet_part {
-                if let Some(i) = self.wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(&sheet_name)) {
-                    if i != self.sheet_idx && !self.switch_sheet_view(i) {
-                        return;
-                    }
-                }
-            }
-            let first_cell = cell_part.split(':').next().unwrap_or(cell_part).replace('$', "");
-            if let Some((r, c)) = parse_a1_ref(&first_cell) {
-                self.sel = (r, c);
-                self.sel_end = self.sel;
-                self.ensure_visible();
-                self.status = format!("已跳转到 {}", cell_name(r, c));
-            }
-            return;
-        }
-        if link.target.is_empty() {
-            return;
-        }
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", &link.target])
-            .spawn();
-        self.status = format!("已打开 {}", link.target);
+        small_dialogs::cell_sheet::open_hyperlink(self, link);
     }
 
     /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）
     fn hyperlink_dialog(&mut self, ctx: &egui::Context) {
-        let Some((mut url, mut text, mut tooltip)) = self.dialogs.cell_sheet.hyper_dlg.take() else { return };
-        let has_existing = self.wb.sheet(self.sheet_idx).hyperlinks.contains_key(&self.sel);
-        let mut open = true;
-        let mut apply = false;
-        let mut remove = false;
-        let mut close = false;
-        ui_kit::window(ctx, if has_existing { "编辑超链接" } else { "插入超链接" }, 400.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                dlg_section(ui, "链接");
-                ui_kit::field(ui, "地址", |ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut url)
-                            .desired_width(270.0)
-                            .hint_text("https://... 或 #Sheet2!A1 或 #A10"),
-                    );
-                    ui_kit::autofocus(ui, &r);
-                });
-                ui_kit::field(ui, "显示文字", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(270.0));
-                });
-                ui_kit::field(ui, "屏幕提示", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut tooltip)
-                            .desired_width(270.0)
-                            .hint_text("可选：悬停时显示的提示文字"),
-                    );
-                });
-                if !self.dialogs.formula.link_err.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(190, 40, 40), &self.dialogs.formula.link_err);
-                }
-                ui_kit::footer(ui, |ui| {
-                    if has_existing && ui_kit::secondary_button(ui, "移除链接").clicked() {
-                        remove = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if remove {
-            let (r, c) = self.sel;
-            let si = self.sheet_idx;
-            if self.write_preflight(&[(r, c)], "移除超链接") {
-                if let Some(old_link) = self.wb.sheet_mut(si).hyperlinks.remove(&(r, c)) {
-                    self.wb.sheet_mut(si).hyperlinks_dirty = true;
-                    self.commit_meta_tx(
-                        "移除超链接",
-                        (si, r, c),
-                        sheetcore::undo::MetaEdit {
-                            sheet: si,
-                            hyperlinks: vec![((r, c), Some(old_link), None)],
-                            ..Default::default()
-                        },
-                        sheetcore::tx::RecalcScope::None,
-                        false,
-                        vec![(
-                            si,
-                            sheetcore::sync::SheetMetaKind::Hyperlink {
-                                row: r,
-                                col: c,
-                                target: None,
-                                tooltip: String::new(),
-                            },
-                        )],
-                    );
-                    self.status = format!("已移除 {} 的超链接", cell_name(r, c));
-                }
-            }
-            self.dialogs.cell_sheet.hyper_dlg = None;
-            self.dialogs.formula.link_err.clear();
-            return;
-        }
-        if apply {
-            let url = url.trim().to_string();
-            if url.is_empty() {
-                self.dialogs.formula.link_err = "地址不能为空".into();
-            } else {
-                let (r, c) = self.sel;
-                let si = self.sheet_idx;
-                let show = if text.trim().is_empty() { url.clone() } else { text.trim().to_string() };
-                let tip = tooltip.trim().to_string();
-                if !self.write_preflight(&[(r, c)], "插入超链接") {
-                    self.dialogs.cell_sheet.hyper_dlg = None;
-                    self.dialogs.formula.link_err.clear();
-                    return;
-                }
-                let before_link = self.wb.sheet(si).hyperlinks.get(&(r, c)).cloned();
-                let is_internal = url.starts_with('#');
-                let new_link = sheetcore::hyperlinks::Hyperlink {
-                    external: !is_internal,
-                    target: if is_internal { String::new() } else { url.clone() },
-                    location: if is_internal { url.trim_start_matches('#').to_string() } else { String::new() },
-                    tooltip: tip.clone(),
-                    ..Default::default()
-                };
-                let txn = self.txn_begin(&[(r, c)]);
-                {
-                    let sh = self.wb.sheet_mut(si);
-                    sh.set(
-                        r,
-                        c,
-                        sheetcore::model::Cell {
-                            value: sheetcore::model::Value::Text(show.into()),
-                            formula: None,
-                        },
-                    );
-                    sh.hyperlinks.insert((r, c), new_link.clone());
-                    sh.hyperlinks_dirty = true;
-                }
-                self.txn_end("插入超链接文本", txn);
-                self.commit_meta_tx(
-                    "插入超链接",
-                    (si, r, c),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        hyperlinks: vec![((r, c), before_link, Some(new_link))],
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    vec![(
-                        si,
-                        sheetcore::sync::SheetMetaKind::Hyperlink {
-                            row: r,
-                            col: c,
-                            target: Some(url.clone()),
-                            tooltip: tip,
-                        },
-                    )],
-                );
-                self.recalc_and_broadcast(&[(si, r, c)]);
-                self.status = format!("已插入超链接 {}", url);
-                self.dialogs.cell_sheet.hyper_dlg = None;
-                self.dialogs.formula.link_err.clear();
-                return;
-            }
-        }
-        if close || !open {
-            self.dialogs.cell_sheet.hyper_dlg = None;
-            self.dialogs.formula.link_err.clear();
-        } else {
-            self.dialogs.cell_sheet.hyper_dlg = Some((url, text, tooltip));
-        }
+        small_dialogs::cell_sheet::hyperlink_dialog(self, ctx);
     }
 
     /// 关于窗口：版本、协作方式、常用快捷键、许可
@@ -15668,623 +14487,49 @@ impl SheetApp {
 
     /// 单元格当前数值（数字才算，其它返回 None）
     fn cell_num(&self, r: u32, c: u32) -> Option<f64> {
-        match self.wb.sheet(self.sheet_idx).get(r, c).map(|x| x.value.clone()) {
-            Some(sheetcore::model::Value::Number(n)) => Some(n),
-            _ => None,
-        }
-    }
-
-    /// 把一个数字写进格子并按依赖图重算受影响的公式（不记撤销，求解器内部用）
-    fn poke_cell(&mut self, deps: &sheetcore::formula::deps::Deps, r: u32, c: u32, v: f64) {
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        let mut cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
-        cell.value = sheetcore::model::Value::Number(v);
-        cell.formula = None;
-        sh.set(r, c, cell);
-        let keys = [(self.sheet_idx, r, c)];
-        sheetcore::formula::recalc_dirty(&mut self.wb, deps, &keys);
+        small_dialogs::what_if_formula::cell_num(&self.wb, self.sheet_idx, r, c)
     }
 
     /// 单变量求解：找可变格的值，让目标格的公式等于目标值。
-    /// 试算阶段使用隔离克隆的 `Deps::fork_isolated()`，绝不污染正式计算图的 `INDIRECT`/`OFFSET` 动态追踪表；
-    /// 求解成功后再用正式依赖图写回最终结果，失败则完整还原且不影响正式追踪表。
     fn goal_seek_run(&mut self, tr: u32, tc: u32, goal: f64, vr: u32, vc: u32) -> Result<f64, String> {
-        if self.cell_in_any_pivot(self.sheet_idx, vr, vc) {
-            return Err("可变单元格位于数据透视表内，不能修改".into());
-        }
-        let Some(orig) = self.cell_num(vr, vc) else {
-            return Err("可变单元格里必须是一个数字".into());
-        };
-        let trial_deps = if self.doc.calc.deps_built {
-            std::sync::Arc::new(self.doc.calc.deps.fork_isolated())
-        } else {
-            std::sync::Arc::new(sheetcore::formula::deps::Deps::build(&self.wb))
-        };
-        let f = |app: &mut Self, x: f64| -> Option<f64> {
-            app.poke_cell(&trial_deps, vr, vc, x);
-            app.cell_num(tr, tc).map(|v| v - goal)
-        };
-        let commit_solution = |app: &mut Self, sol: f64| -> Result<f64, String> {
-            let live_deps = if app.doc.calc.deps_built {
-                app.doc.calc.deps.clone()
-            } else {
-                trial_deps.clone()
-            };
-            app.poke_cell(&live_deps, vr, vc, sol);
-            if let Some(cell) = app.wb.sheet(app.sheet_idx).get(tr, tc).map(|c| c.into_owned()) {
-                app.wb.sheet_mut(app.sheet_idx).set(tr, tc, cell);
-            }
-            Ok(sol)
-        };
-        let mut x0 = orig;
-        let Some(mut f0) = f(self, x0) else {
-            self.poke_cell(&trial_deps, vr, vc, orig);
-            return Err("目标单元格不是数字（公式可能出错）".into());
-        };
-        if f0.abs() < 1e-9 {
-            return commit_solution(self, x0);
-        }
-        let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
-        let mut x1 = x0 + step;
-        let Some(mut f1) = f(self, x1) else {
-            self.poke_cell(&trial_deps, vr, vc, orig);
-            return Err("目标单元格不是数字".into());
-        };
-        let mut lo = f64::NAN;
-        let mut hi = f64::NAN;
-        for _ in 0..60 {
-            if f1.abs() < 1e-9 {
-                return commit_solution(self, x1);
-            }
-            if f0.abs() < 1e-9 {
-                return commit_solution(self, x0);
-            }
-            // 记下括住根的区间，割线法跳飞时用二分
-            if f0 * f1 < 0.0 {
-                lo = x0;
-                hi = x1;
-            }
-            let denom = f1 - f0;
-            let mut next = if denom.abs() > 1e-15 {
-                x1 - f1 * (x1 - x0) / denom
-            } else {
-                f64::NAN
-            };
-            if !next.is_finite() || (lo.is_finite() && hi.is_finite() && (next < lo.min(hi) || next > lo.max(hi))) {
-                next = if lo.is_finite() && hi.is_finite() {
-                    (lo + hi) * 0.5
-                } else {
-                    x1 + step
-                };
-            }
-            x0 = x1;
-            f0 = f1;
-            x1 = next;
-            let Some(val) = f(self, x1) else {
-                self.poke_cell(&trial_deps, vr, vc, orig);
-                return Err("目标单元格不是数字".into());
-            };
-            f1 = val;
-            if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
-                break;
-            }
-        }
-        if f1.abs() < 1e-6 {
-            commit_solution(self, x1)
-        } else {
-            self.poke_cell(&trial_deps, vr, vc, orig);
-            Err(format!("没有找到解（最后一次偏差 {:.6}）", f1))
-        }
+        small_dialogs::what_if_formula::goal_seek_run(self, tr, tc, goal, vr, vc)
     }
 
     /// 解析 "A1" / "$B$2" 形式的地址
     fn parse_addr(s: &str) -> Option<(u32, u32)> {
-        parse_a1_ref(s.trim().trim_start_matches('$').replace('$', "").as_str())
+        small_dialogs::what_if_formula::parse_addr(s)
     }
 
     /// 按当前规则扫一遍：公式错误 / 数字存为文本 各自可以关掉
+    #[cfg(test)]
     fn scan_issues(&self) -> Vec<sheetcore::errors::Issue> {
-        sheetcore::errors::scan_wb(&self.wb, self.sheet_idx)
-            .into_iter()
-            .filter(|i| match i.kind {
-                sheetcore::errors::IssueKind::NumberAsText => self.app.ec.check_text,
-                _ => self.app.ec.check_errors,
-            })
-            .collect()
+        small_dialogs::review_security::scan_issues(&self.wb, self.sheet_idx, &self.app.ec)
     }
 
     /// 打开错误检查：重扫一遍当前表
     fn open_error_check(&mut self) {
-        self.dialogs.formula.error_list = self.scan_issues();
-        self.dialogs.formula.error_dlg = true;
-        self.status = if self.dialogs.formula.error_list.is_empty() {
-            "这张表没发现错误".into()
-        } else {
-            format!("找到 {} 处问题", self.dialogs.formula.error_list.len())
-        };
+        small_dialogs::review_security::open_error_check(self);
     }
 
     fn error_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.formula.error_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut jump: Option<(u32, u32)> = None;
-        let mut ignore_sel = false;
-        let mut ignore_all = false;
-        let mut reset_ignored = false;
-        let mut convert_nums = false;
-        let mut options_clicked = false;
-        ui_kit::window(ctx, "错误检查", 600.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "当前表共 {} 处（点一行跳到那个单元格）",
-                        self.dialogs.formula.error_list.len()
-                    ))
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
-                );
-                ui.add_space(4.0);
-                if self.dialogs.formula.error_list.is_empty() {
-                    ui.label(egui::RichText::new("没有发现错误。").size(12.0));
-                }
-                if !self.dialogs.formula.error_list.is_empty() {
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .auto_shrink([false, true])
-                        .show_rows(
-                        ui,
-                        20.0,
-                        self.dialogs.formula.error_list.len(),
-                        |ui, row_range| {
-                            for idx in row_range {
-                                let it = &self.dialogs.formula.error_list[idx];
-                                ui.horizontal(|ui| {
-                                    let addr = cell_name(it.row, it.col);
-                                    if ui
-                                        .add_sized(
-                                            [64.0, 20.0],
-                                            egui::Button::new(
-                                                egui::RichText::new(addr).size(11.0).monospace(),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        jump = Some((it.row, it.col));
-                                    }
-                                    ui.add_sized(
-                                        [120.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(if it.text.is_empty() {
-                                                "-"
-                                            } else {
-                                                it.text.as_str()
-                                            })
-                                            .size(11.0),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(it.kind.detail())
-                                            .size(11.0)
-                                            .color(theme::palette().text_weak),
-                                    );
-                                });
-                            }
-                        },
-                    );
-                }
-                ui.add_space(6.0);
-                let has_num_as_text = self
-                    .dialogs.formula.error_list
-                    .iter()
-                    .any(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText);
-                ui_kit::footer(ui, |ui| {
-                    if has_num_as_text && ui.button("转换为数字").clicked() {
-                        convert_nums = true;
-                    }
-                    if ui.button("忽略此单元格").clicked() {
-                        ignore_sel = true;
-                    }
-                    if ui.button("忽略全部").clicked() {
-                        ignore_all = true;
-                    }
-                    if ui.button("重置忽略").clicked() {
-                        reset_ignored = true;
-                    }
-                    if ui.button("选项…").clicked() {
-                        options_clicked = true;
-                    }
-                    if ui.button("重新检查").clicked() {
-                        self.dialogs.formula.error_list = self.scan_issues();
-                    }
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
-                        self.dialogs.formula.error_dlg = false;
-                    }
-                });
-            });
-        if let Some((r, c)) = jump {
-            self.sel = (r, c);
-            self.sel_end = (r, c);
-            self.ensure_visible();
-        }
-        if convert_nums {
-            let targets: Vec<(u32, u32)> = self
-                .dialogs.formula.error_list
-                .iter()
-                .filter(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText)
-                .map(|it| (it.row, it.col))
-                .collect();
-            self.convert_text_cells_to_numbers(&targets);
-            self.dialogs.formula.error_list = self.scan_issues();
-        }
-        if ignore_sel {
-            let (r, c) = self.sel;
-            let si = self.sheet_idx;
-            let was = self.wb.sheet(si).ignored_errors.contains(&(r, c));
-            if !was {
-                let sh = self.wb.sheet_mut(si);
-                sh.ignored_errors.insert((r, c));
-                sh.ignored_errors_dirty = true;
-                self.commit_meta_tx(
-                    "忽略错误",
-                    (si, r, c),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        ignored_errors: vec![((r, c), false, true)],
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            }
-            if self.caches.error_marks.remove(&(r, c)) {
-                self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
-            }
-            self.dialogs.formula.error_list = self.scan_issues();
-            self.status = format!("已忽略 {} 的错误", sheetcore::model::cell_name(r, c));
-        }
-        if ignore_all {
-            let si = self.sheet_idx;
-            let all: Vec<(u32, u32)> = self.dialogs.formula.error_list.iter().map(|i| (i.row, i.col)).collect();
-            let mut diffs = Vec::new();
-            {
-                let sh = self.wb.sheet_mut(si);
-                for &k in &all {
-                    if sh.ignored_errors.insert(k) {
-                        diffs.push((k, false, true));
-                    }
-                }
-                if !diffs.is_empty() {
-                    sh.ignored_errors_dirty = true;
-                }
-            }
-            if !diffs.is_empty() {
-                self.commit_meta_tx(
-                    "忽略全部错误",
-                    (si, self.sel.0, self.sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        ignored_errors: diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            } else {
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-            }
-            let n = all.len();
-            if !self.caches.error_marks.is_empty() {
-                self.caches.error_marks.clear();
-                self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
-            }
-            self.dialogs.formula.error_list.clear();
-            self.status = format!("已忽略 {n} 处错误");
-        }
-        if options_clicked {
-            self.dialogs.formula.ec_options = true;
-        }
-        if reset_ignored {
-            let si = self.sheet_idx;
-            let prev: Vec<((u32, u32), bool, bool)> = self
-                .wb
-                .sheet(si)
-                .ignored_errors
-                .iter()
-                .map(|&pos| (pos, true, false))
-                .collect();
-            {
-                let sh = self.wb.sheet_mut(si);
-                sh.ignored_errors.clear();
-                sh.ignored_errors_dirty = true;
-            }
-            if !prev.is_empty() {
-                self.commit_meta_tx(
-                    "重置忽略错误",
-                    (si, self.sel.0, self.sel.1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        ignored_errors: prev,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            } else {
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-            }
-            self.dialogs.formula.error_list = self.scan_issues();
-            self.status = "已重置忽略的错误".into();
-        }
-        if !open {
-            self.dialogs.formula.error_dlg = false;
-        }
+        small_dialogs::review_security::error_window(self, ctx);
     }
 
     /// O(1) 检查单个单元格的错误检查类型（供网格「!」浮标使用，不扫描整表）。
+    #[cfg(test)]
     fn issue_at_cell(&self, r: u32, c: u32) -> Option<sheetcore::errors::IssueKind> {
-        sheetcore::errors::issue_at(&self.wb,self.sheet_idx,r,c).filter(|kind| match kind {
-            sheetcore::errors::IssueKind::NumberAsText => self.app.ec.check_text,
-            _ => self.app.ec.check_errors,
-        })
+        small_dialogs::review_security::issue_at_cell(&self.wb, self.sheet_idx, &self.app.ec, r, c)
     }
 
     /// 一键将当前选区中所有「文本型数字」转换为真实数值并清除文本格式 `@` / 撇号标记。
+    #[cfg(test)]
     pub(crate) fn convert_selection_text_to_numbers(&mut self) -> usize {
-        let rects = self.visible_rects_for_filter(&self.sel_rects());
-        let mut targets: Vec<(u32, u32)> = Vec::new();
-        let sh = self.wb.sheet(self.sheet_idx);
-        for rect in rects {
-            for (cr, _) in sh.iter_rect(rect) {
-                if sheetcore::errors::issue_at(&self.wb,self.sheet_idx,cr.row,cr.col)
-                    == Some(sheetcore::errors::IssueKind::NumberAsText) {
-                    targets.push((cr.row,cr.col));
-                }
-            }
-        }
-        targets.sort_unstable();
-        targets.dedup();
-        self.convert_text_cells_to_numbers(&targets)
-    }
-
-    fn convert_text_cells_to_numbers(&mut self, targets: &[(u32, u32)]) -> usize {
-        if self.edit_blocked() || targets.is_empty() {
-            return 0;
-        }
-        if !self.write_preflight(targets, "转换为数字") {
-            return 0;
-        }
-        let txn = self.txn_begin(targets);
-        let mut converted: Vec<(usize, u32, u32)> = Vec::new();
-        let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
-        let si = self.sheet_idx;
-        let sys = self.wb.date_system;
-        for &(r, c) in targets {
-            let raw = match self.wb.sheet(si).get(r, c) {
-                Some(cell) if cell.formula.is_none() => match &cell.value {
-                    Value::Text(s) => s.to_string(),
-                    Value::Number(n) if self.wb.styles.get(self.wb.sheet(si).style_of(r,c)).format.trim() == "@" => n.to_string(),
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let parsed = sheetcore::input_parse::parse_cell_input(&raw, "", sys);
-            let (num_val, suggest_fmt) = match parsed.value {
-                Value::Number(n) if n.is_finite() => (n, parsed.auto_format),
-                _ => {
-                    let core = raw.trim().replace(',', "");
-                    let (core_num, pct) = match core.strip_suffix('%') {
-                        Some(p) => (p.trim(), true),
-                        None => (core.as_str(), false),
-                    };
-                    let Ok(n) = core_num.parse::<f64>() else {
-                        continue;
-                    };
-                    if !n.is_finite() {
-                        continue;
-                    }
-                    if pct {
-                        (n / 100.0, Some("0.00%".to_string()))
-                    } else {
-                        (n, None)
-                    }
-                }
-            };
-            self.wb.sheet_mut(si).set(
-                r,
-                c,
-                Cell {
-                    value: Value::Number(num_val),
-                    formula: None,
-                },
-            );
-            let old_sid = self.wb.sheet(si).style_of(r, c);
-            let old_quote = self.wb.styles.quote_of(old_sid);
-            let old_st = self.wb.styles.get(old_sid);
-            if old_st.format.trim() == "@" || old_quote || suggest_fmt.is_some() {
-                let mut st = old_st.clone();
-                if st.format.trim() == "@" {
-                    st.format.clear();
-                }
-                if st.format.is_empty() {
-                    if let Some(fmt) = suggest_fmt {
-                        st.format = fmt;
-                    }
-                }
-                let new_sid = self.wb.styles.intern_with_quote(st.clone(), false);
-                self.wb.sheet_mut(si).set_style(r, c, new_sid);
-                style_wire.push((r, c, st));
-            }
-            if self.caches.error_marks.remove(&(r, c)) {
-                self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
-            }
-            converted.push((si, r, c));
-        }
-        if converted.is_empty() {
-            return 0;
-        }
-        self.txn_end("转换为数字", txn);
-        if let Some(net) = self.net.as_ref() {
-            if !style_wire.is_empty() {
-                net.broadcast_style(si, style_wire);
-            }
-        }
-        self.recalc_and_broadcast(&converted);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.tasks.last_edit = Some(std::time::Instant::now());
-        self.chrome.error_badge_open = false;
-        self.status = format!("已将 {} 个文本型数字转换为数值", converted.len());
-        converted.len()
+        small_dialogs::review_security::convert_selection_text_to_numbers(self)
     }
 
     /// 活动单元格带错误检查绿三角时，在旁绘出可点击的黄色「!」浮标与快捷处理菜单。
     fn draw_error_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
-        let Some(kind) = self.issue_at_cell(self.sel.0, self.sel.1) else {
-            self.chrome.error_badge_open = false;
-            return;
-        };
-        let screen = ctx.screen_rect();
-        let btn_pos = egui::pos2(
-            (anchor.x - 24.0).clamp(screen.left() + 6.0, (screen.right() - 28.0).max(6.0)),
-            anchor.y.clamp(screen.top() + 40.0, (screen.bottom() - 32.0).max(40.0)),
-        );
-        let mut toggle = false;
-        let is_open = self.chrome.error_badge_open;
-        egui::Area::new(egui::Id::new("err_check_badge"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(btn_pos)
-            .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                let fill = if resp.hovered() || is_open {
-                    Color32::from_rgb(255, 243, 205)
-                } else {
-                    Color32::from_rgb(255, 249, 224)
-                };
-                ui.painter().rect(
-                    r,
-                    4.0,
-                    fill,
-                    Stroke::new(1.0, Color32::from_rgb(217, 155, 0)),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    "!",
-                    FontId::proportional(13.0),
-                    Color32::from_rgb(168, 96, 0),
-                );
-                if resp.on_hover_text(kind.detail()).clicked() {
-                    toggle = true;
-                }
-            });
-        if toggle {
-            self.chrome.error_badge_open = !self.chrome.error_badge_open;
-            return;
-        }
-        if !self.chrome.error_badge_open {
-            return;
-        }
-        let pop_pos = egui::pos2(
-            btn_pos.x.min((screen.right() - 230.0).max(6.0)),
-            (btn_pos.y + 22.0).min((screen.bottom() - 140.0).max(40.0)),
-        );
-        let mut act: u8 = 0;
-        let area = egui::Area::new(egui::Id::new("err_check_badge_pop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pop_pos)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(216.0);
-                    ui.label(
-                        egui::RichText::new(kind.detail())
-                            .size(11.0)
-                            .color(theme::palette().text_weak),
-                    );
-                    ui.separator();
-                    if kind == sheetcore::errors::IssueKind::NumberAsText {
-                        if ui_kit::popup_item(ui, "转换为数字", true, 210.0).clicked() {
-                            act = 1;
-                        }
-                    }
-                    if ui_kit::popup_item(ui, "忽略错误", true, 210.0).clicked() {
-                        act = 2;
-                    }
-                    if ui_kit::popup_item(ui, "错误检查选项…", true, 210.0).clicked() {
-                        act = 3;
-                    }
-                });
-            });
-        match act {
-            1 => {
-                self.convert_selection_text_to_numbers();
-                self.chrome.error_badge_open = false;
-            }
-            2 => {
-                let si = self.sheet_idx;
-                let rects = self.sel_rects();
-                let mut diffs = Vec::new();
-                for (r1, c1, r2, c2) in rects {
-                    if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-                        continue;
-                    }
-                    for r in r1..=r2 {
-                        for c in c1..=c2 {
-                            if self.caches.error_marks.contains(&(r, c)) || (r, c) == self.sel {
-                                if self.wb.sheet_mut(si).ignored_errors.insert((r, c)) {
-                                    diffs.push(((r, c), false, true));
-                                }
-                                if self.caches.error_marks.remove(&(r, c)) {
-                                    self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !diffs.is_empty() {
-                    self.wb.sheet_mut(si).ignored_errors_dirty = true;
-                    let n = diffs.len();
-                    self.commit_meta_tx(
-                        "忽略错误",
-                        (si, self.sel.0, self.sel.1),
-                        sheetcore::undo::MetaEdit {
-                            sheet: si,
-                            ignored_errors: diffs,
-                            ..Default::default()
-                        },
-                        sheetcore::tx::RecalcScope::None,
-                        false,
-                        Vec::new(),
-                    );
-                    self.status = format!("已忽略 {n} 处错误");
-                }
-                self.chrome.error_badge_open = false;
-            }
-            3 => {
-                self.dialogs.formula.ec_options = true;
-                self.chrome.error_badge_open = false;
-            }
-            _ => {
-                if ctx.input(|i| i.key_pressed(Key::Escape))
-                    || (ctx.input(|i| i.pointer.any_click())
-                        && ctx
-                            .input(|i| i.pointer.interact_pos())
-                            .is_some_and(|p| !area.response.rect.contains(p)))
-                {
-                    self.chrome.error_badge_open = false;
-                }
-            }
-        }
+        small_dialogs::review_security::draw_error_badge(self, ctx, anchor);
     }
 
     /// 可撤销的隐藏 / 取消隐藏行（记录 `MetaEdit`，支持 Ctrl+Z 恢复并实时协同同步）
@@ -16781,1681 +15026,117 @@ impl SheetApp {
 
     /// QAT 撤销 / 重做历史列表弹出窗
     fn draw_undo_history_popup(&mut self, ctx: &egui::Context) {
-        let Some((is_undo, pos)) = self.chrome.undo_history_popup else {
-            return;
-        };
-        let labels = if is_undo {
-            self.undo.undo_labels(30)
-        } else {
-            self.undo.redo_labels(30)
-        };
-        if labels.is_empty() {
-            self.chrome.undo_history_popup = None;
-            return;
-        }
-        let mut pick: Option<usize> = None;
-        let mut hover_idx: Option<usize> = None;
-        let area = egui::Area::new(egui::Id::new("qat_undo_history"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(210.0);
-                    let pal = theme::palette();
-                    let cur_hover: Option<usize> =
-                        ui.data(|d| d.get_temp(egui::Id::new("undo_hist_hover")));
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                        for (idx, lbl) in labels.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 22.0),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                hover_idx = Some(idx);
-                            }
-                            let highlighted = cur_hover.is_some_and(|h| idx <= h);
-                            if highlighted {
-                                ui.painter().rect_filled(r, 3.0, pal.accent_tint);
-                            }
-                            ui.painter().text(
-                                egui::pos2(r.left() + 8.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                lbl,
-                                FontId::proportional(11.0),
-                                pal.text,
-                            );
-                            if resp.clicked() {
-                                pick = Some(idx + 1);
-                            }
-                        }
-                    });
-                    ui.data_mut(|d| d.insert_temp(egui::Id::new("undo_hist_hover"), hover_idx));
-                    ui.separator();
-                    let n = hover_idx.map(|h| h + 1).unwrap_or(1);
-                    let verb = if is_undo { "撤销" } else { "重做" };
-                    ui.label(
-                        egui::RichText::new(format!("{verb} {n} 项操作"))
-                            .size(11.0)
-                            .color(theme::palette().text_weak),
-                    );
-                });
-            });
-        if let Some(steps) = pick {
-            self.chrome.undo_history_popup = None;
-            self.apply_undo_steps(!is_undo, steps);
-        } else if ctx.input(|i| i.key_pressed(Key::Escape))
-            || (ctx.input(|i| i.pointer.any_click())
-                && ctx
-                    .input(|i| i.pointer.interact_pos())
-                    .is_some_and(|p| !area.response.rect.contains(p)))
-        {
-            self.chrome.undo_history_popup = None;
+        if let Some((redo, steps)) = small_dialogs::workspace_info::draw_undo_history_popup(
+            ctx,
+            &mut self.chrome.undo_history_popup,
+            &self.undo,
+        ) {
+            self.apply_undo_steps(redo, steps);
         }
     }
 
     /// 插入 / 删除单元格移动方向选择对话框（Ctrl+Shift+= / Ctrl+- / 右键单元格…）
     fn shift_cells_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.dialogs.cell_sheet.shift_cells_dlg.clone() else {
-            return;
-        };
-        let mut open = true;
-        let mut apply = false;
-        let title = if dlg.insert { "插入" } else { "删除" };
-        let labels = if dlg.insert {
-            ["活动单元格右移", "活动单元格下移", "整行", "整列"]
-        } else {
-            ["活动单元格左移", "活动单元格上移", "整行", "整列"]
-        };
-        ui_kit::window(ctx, title, 260.0).open(&mut open).show(ctx, |ui| {
-            ui.add_space(4.0);
-            for (idx, lbl) in labels.iter().enumerate() {
-                ui.radio_value(&mut dlg.choice, idx as u8, *lbl);
-            }
-            ui.add_space(6.0);
-            if ui.input(|i| i.key_pressed(Key::Enter)) {
-                apply = true;
-            }
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    open = false;
-                }
-            });
-        });
-        if apply {
-            self.dialogs.cell_sheet.shift_cells_dlg = None;
-            let (r1, c1, r2, c2) = self.sel_rect();
-            match (dlg.insert, dlg.choice) {
-                (true, 0) => self.shift_cells(true, true),
-                (true, 1) => self.shift_cells(true, false),
-                (true, 2) => self.structural(sheetcore::structural::Structural::InsertRows {
-                    at: r1,
-                    n: r2 - r1 + 1,
-                }),
-                (true, _) => self.structural(sheetcore::structural::Structural::InsertCols {
-                    at: c1,
-                    n: c2 - c1 + 1,
-                }),
-                (false, 0) => self.shift_cells(false, true),
-                (false, 1) => self.shift_cells(false, false),
-                (false, 2) => self.delete_rows_range(r1, r2),
-                (false, _) => self.structural(sheetcore::structural::Structural::DeleteCols {
-                    at: c1,
-                    n: c2 - c1 + 1,
-                }),
-            }
-        } else if !open {
-            self.dialogs.cell_sheet.shift_cells_dlg = None;
-        } else {
-            self.dialogs.cell_sheet.shift_cells_dlg = Some(dlg);
-        }
+        small_dialogs::cell_sheet::shift_cells_dialog(self, ctx);
     }
 
     /// 打开「公式求值」分步求值对话框
     pub(crate) fn open_evaluate_formula(&mut self) {
-        self.commit_edit(None);
-        let (r, c) = self.sel;
-        {
-            let sh = self.wb.sheet(self.sheet_idx);
-            if sh.protection.is_some() && self.wb.styles.get(sh.style_of(r, c)).hidden {
-                self.status = "该单元格已设置为隐藏公式，工作表受保护时无法求值".into();
-                return;
-            }
-        }
-        let Some(f) = self
-            .wb
-            .sheet(self.sheet_idx)
-            .get(r, c)
-            .and_then(|cell| cell.formula.clone())
-        else {
-            self.status = "当前单元格不含公式，无法公式求值".into();
-            return;
-        };
-        let evaluator = sheetcore::formula::eval_steps::FormulaEvaluator::new(
-            &self.wb,
-            self.sheet_idx,
-            r,
-            c,
-            &f,
-        );
-        self.dialogs.formula.eval_formula_dlg = Some(EvalFormulaDlg {
-            sheet_idx: self.sheet_idx,
-            row: r,
-            col: c,
-            evaluator,
-            finished_value: None,
-        });
+        small_dialogs::what_if_formula::open_evaluate_formula(self);
     }
 
     /// 跨表追踪定位弹窗：列出跨工作表引用/从属目标，点击直接切换工作表并选中
     fn draw_cross_trace_popup(&mut self, ctx: &egui::Context) {
-        let Some((origin_rc, targets)) = self.doc.analysis.cross_trace_popup.clone() else {
-            return;
-        };
-        let mut open = true;
-        let mut jump: Option<(usize, u32, u32, u32, u32)> = None;
-        ui_kit::window(ctx, "定位跨表追踪", 360.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "单元格 {} 的跨表关联引用（点击跳转）：",
-                        cell_name(origin_rc.0, origin_rc.1)
-                    ))
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
-                );
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    for &(si, r1, c1, r2, c2) in &targets {
-                        let sname = self
-                            .wb
-                            .sheets
-                            .get(si)
-                            .map(|s| s.name.as_str())
-                            .unwrap_or("Sheet");
-                        let addr = if r1 == r2 && c1 == c2 {
-                            format!("{sname}!{}", cell_name(r1, c1))
-                        } else {
-                            format!("{sname}!{}:{}", cell_name(r1, c1), cell_name(r2, c2))
-                        };
-                        if ui_kit::popup_item(ui, &addr, true, 330.0).clicked() {
-                            jump = Some((si, r1, c1, r2, c2));
-                        }
-                    }
-                });
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        open = false;
-                    }
-                });
-            });
-        if let Some((si, r1, c1, r2, c2)) = jump {
-            self.doc.analysis.goto_history.push((self.sheet_idx, self.sel.0, self.sel.1));
-            if self.doc.analysis.goto_history.len() > 64 {
-                self.doc.analysis.goto_history.remove(0);
-            }
-            if si < self.wb.sheets.len() && si != self.sheet_idx {
-                self.switch_sheet_view(si);
-            }
-            self.doc.view.extra_sel.clear();
-            self.sel = (r1, c1);
-            self.sel_end = (r2, c2);
-            self.ensure_visible();
-            self.doc.analysis.cross_trace_popup = None;
-        } else if !open {
-            self.doc.analysis.cross_trace_popup = None;
-        }
+        small_dialogs::what_if_formula::draw_cross_trace_popup(self, ctx);
     }
 
     /// 错误检查选项：背景检查开关、标记颜色、两条规则的开关（Excel「错误检查选项」那一页）
     fn ec_options_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.formula.ec_options {
-            return;
-        }
-        let mut open = true;
-        let mut changed = false;
-        let mut reset_all = false;
-        ui_kit::window(ctx, "错误检查选项", 470.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                if ui
-                    .checkbox(&mut self.app.ec.background, "启用背景错误检查（在单元格左上角标出来）")
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.horizontal(|ui| {
-                    ui.add_sized([80.0, 20.0], egui::Label::new("标记颜色:"));
-                    for (name, rgb) in [
-                        ("绿", [40u8, 160, 40]),
-                        ("红", [200, 40, 40]),
-                        ("蓝", [40, 80, 200]),
-                        ("橙", [210, 120, 20]),
-                    ] {
-                        let on = self.app.ec.color == rgb;
-                        if ui.selectable_label(on, name).clicked() {
-                            self.app.ec.color = rgb;
-                            changed = true;
-                        }
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            r,
-                            2.0,
-                            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                        );
-                    }
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new("检查规则").font(ui_kit::bold(ui_kit::T_BODY)));
-                if ui
-                    .checkbox(&mut self.app.ec.check_errors, "公式错误（#DIV/0!、#N/A、#NAME? 等）")
-                    .changed()
-                {
-                    changed = true;
-                }
-                if ui
-                    .checkbox(&mut self.app.ec.check_text, "数字以文本形式存储")
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.add_space(6.0);
-                if ui.button("重置所有忽略的错误").clicked() {
-                    reset_all = true;
-                }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        self.dialogs.formula.ec_options = false;
-                    }
-                });
-            });
-        if reset_all {
-            {
-                let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.ignored_errors.clear();
-                sh.ignored_errors_dirty = true;
-            }
-            self.wb.dirty = true;
-            changed = true;
-            self.status = "已重置本表忽略的错误".into();
-        }
-        if changed {
-            self.app.ec.save();
-            self.caches.diagnostics.reset_marks();
-            if self.dialogs.formula.error_dlg {
-                self.dialogs.formula.error_list = self.scan_issues();
-            }
-        }
-        if !open {
-            self.dialogs.formula.ec_options = false;
-        }
+        small_dialogs::review_security::ec_options_window(self, ctx);
     }
 
     /// 方案管理器：保存/显示/删除/摘要
     fn scenario_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.what_if.scen_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut do_add = false;
-        let mut do_show = false;
-        let mut do_del = false;
-        let mut do_summary = false;
-        let list = &self.wb.sheet(self.sheet_idx).scenarios;
-        let mut sel = self.dialogs.what_if.scen_sel;
-        ui_kit::window(ctx, "方案管理器", 580.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("这张表里保存的方案（点一条可以装载到下面的名称/备注）")
-                        .size(11.0)
-                        .color(theme::palette().text_weak),
-                );
-                ui.add_space(3.0);
-                egui::ScrollArea::vertical()
-                    .max_height(150.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    if list.is_empty() {
-                        ui.label(egui::RichText::new("还没有方案").size(11.0));
-                    }
-                    for (i, sc) in list.iter().enumerate() {
-                        let mut label = format!("{}（{} 个单元格）", sc.name, sc.cells.len());
-                        if !sc.comment.is_empty() {
-                            label.push_str(&format!(" — {}", sc.comment));
-                        }
-                        if ui.selectable_label(sel == Some(i), label).clicked() {
-                            sel = Some(i);
-                            self.dialogs.what_if.scen_name = sc.name.clone();
-                            self.dialogs.what_if.scen_comment = sc.comment.clone();
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("名称:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_name).desired_width(240.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("备注:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_comment).desired_width(240.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("可变单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_range).desired_width(120.0));
-                    ui.label(
-                        egui::RichText::new("例如 A1:C3")
-                            .size(11.0)
-                            .color(theme::palette().text_weak),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("结果单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_result).desired_width(120.0));
-                    ui.label(
-                        egui::RichText::new("可选；摘要里额外列出这些格子在每个方案下的值")
-                            .size(11.0)
-                            .color(theme::palette().text_weak),
-                    );
-                });
-                if !self.dialogs.what_if.scen_msg.is_empty() {
-                    ui.add_space(3.0);
-                    ui.label(egui::RichText::new(&self.dialogs.what_if.scen_msg).size(11.0));
-                }
-                ui_kit::footer(ui, |ui| {
-                    if ui.button("添加/修改").clicked() {
-                        do_add = true;
-                    }
-                    if ui.add_enabled(sel.is_some(), egui::Button::new("显示")).clicked() {
-                        do_show = true;
-                    }
-                    if ui.add_enabled(sel.is_some(), egui::Button::new("删除")).clicked() {
-                        do_del = true;
-                    }
-                    if ui.button("摘要").clicked() {
-                        do_summary = true;
-                    }
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
-                        self.dialogs.what_if.scen_dlg = false;
-                    }
-                });
-            });
-        self.dialogs.what_if.scen_sel = sel;
-        if (do_add || do_del) && !self.write_preflight_op(&[], "编辑方案", sheetcore::protection::ProtOp::EditScenarios) {
-            self.dialogs.what_if.scen_msg = self.status.clone();
-            return;
-        }
-        let rect = Self::parse_rect(&self.dialogs.what_if.scen_range);
-        if do_add {
-            match (rect, self.dialogs.what_if.scen_name.trim().is_empty()) {
-                (Some(r), false) => {
-                    let name = self.dialogs.what_if.scen_name.trim().to_string();
-                    let comment = self.dialogs.what_if.scen_comment.trim().to_string();
-                    let sc = match sheetcore::scenarios::capture(
-                        self.wb.sheet(self.sheet_idx),
-                        &name,
-                        &comment,
-                        r,
-                    ) {
-                        Ok(sc) => sc,
-                        Err(err) => { self.dialogs.what_if.scen_msg = err.to_string(); return; }
-                    };
-                    let n = sc.cells.len();
-                    {
-                        let sh = self.wb.sheet_mut(self.sheet_idx);
-                        if let Some(existing) = sh.scenarios.iter_mut().find(|x| x.name == name) {
-                            if existing.comment != sc.comment || existing.cells != sc.cells {
-                                existing.replace_inputs(sc);
-                                sh.scenarios_dirty = true;
-                                self.wb.dirty = true;
-                            }
-                        } else {
-                            sh.scenarios.push(sc);
-                            sh.scenarios_dirty = true;
-                            self.wb.dirty = true;
-                        }
-                    }
-                    self.dialogs.what_if.scen_msg = format!("已保存方案「{name}」（{n} 个单元格）");
-                    self.status = format!("方案「{name}」已保存");
-                }
-                (None, _) => self.dialogs.what_if.scen_msg = "可变单元格地址写错了（例如 A1:C3）".into(),
-                (_, true) => self.dialogs.what_if.scen_msg = "名称不能为空".into(),
-            }
-        }
-        if do_show && let Some(i) = self.dialogs.what_if.scen_sel {
-            self.show_scenario(i);
-        }
-        if do_del {
-            if let Some(i) = self.dialogs.what_if.scen_sel {
-                let removed = {
-                    let sh = self.wb.sheet_mut(self.sheet_idx);
-                    if i < sh.scenarios.len() {
-                        let n = sh.scenarios.remove(i).name;
-                        sh.scenario_settings.removed(i, sh.scenarios.len());
-                        sh.scenarios_dirty = true;
-                        Some(n)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(n) = removed {
-                    self.wb.dirty = true;
-                    self.dialogs.what_if.scen_sel = None;
-                    self.dialogs.what_if.scen_msg = format!("已删除方案「{n}」");
-                }
-            }
-        }
-        if do_summary {
-            let res = self.dialogs.what_if.scen_result.trim().to_owned();
-            match self.build_scenario_summary(&res) {
-                Ok(name) => {
-                    self.dialogs.what_if.scen_msg = format!("已在「{name}」里生成摘要");
-                    self.status = format!("方案摘要已生成：{name}");
-                }
-                Err(e) => self.dialogs.what_if.scen_msg = e,
-            }
-        }
-        if !open {
-            self.dialogs.what_if.scen_dlg = false;
-        }
+        small_dialogs::what_if_formula::scenario_window(self, ctx);
     }
 
     fn show_scenario(&mut self, index: usize) {
-        let sheet_index = self.sheet_idx;
-        let Some(sc) = self.wb.sheet(sheet_index).scenarios.get(index).cloned() else { return };
-        let mut keys: Vec<_> = sc.cells.iter().map(|(key, _)| *key).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        if !self.write_preflight(&keys, "显示方案") {
-            self.dialogs.what_if.scen_msg = self.status.clone();
-            return;
-        }
-        let before = self.txn_begin(&keys);
-        let sheet = self.wb.sheet_mut(sheet_index);
-        for ((row,col),v) in &sc.cells {
-            let cell = sheetcore::Cell { value: sheetcore::scenarios::apply_value(v), formula: None };
-            if sheet.get(*row,*col).map(|c| c.into_owned()).unwrap_or_default() != cell {
-                sheet.set(*row,*col,cell);
-            }
-        }
-        let deltas = sheetcore::undo::finish(before,sheet);
-        if !deltas.is_empty() {
-            let changed:Vec<_> = deltas.iter().map(|d|(sheet_index,d.row,d.col)).collect();
-            self.record_deltas("显示方案", deltas);
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.wb.dirty = true;
-            self.recalc_and_broadcast(&changed);
-        }
-        self.dialogs.what_if.scen_msg = format!("已显示方案「{}」",sc.name);
-        self.status = self.dialogs.what_if.scen_msg.clone();
+        small_dialogs::what_if_formula::show_scenario(self, index);
     }
 
     /// "A1:C3" / "A1" → (r1, c1, r2, c2)
     fn parse_rect(s: &str) -> Option<(u32, u32, u32, u32)> {
-        let t = s.trim();
-        if t.is_empty() {
-            return None;
-        }
-        if let Some(r) = sheetcore::table::parse_a1(t) {
-            return Some(r);
-        }
-        parse_a1_ref(t).map(|(r, c)| (r, c, r, c))
+        small_dialogs::what_if_formula::parse_rect(s)
     }
 
     /// 生成「方案摘要」工作表（和 Excel 一样：每行一个方案）。
-    /// 带 `results` 时，还会把每个方案下这些格子的计算结果一起写进去。
-    fn build_scenario_summary(
-        &mut self,
-        results: &str,
-    ) -> Result<String, String> {
-        let list = &self.wb.sheet(self.sheet_idx).scenarios;
-        if list.is_empty() {
-            return Err("还没有方案，先保存一个".into());
-        }
-        let mut keys: Vec<_> = list.iter().flat_map(|sc| sc.cells.iter().map(|(key, _)| *key)).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let mut result_cells = Vec::new();
-        for range in results.split_whitespace() {
-            let (r1,c1,r2,c2) = Self::parse_rect(range).ok_or_else(|| format!("结果单元格地址无效：{range}"))?;
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    if !result_cells.contains(&(r,c)) { result_cells.push((r,c)); }
-                    if result_cells.len() > 32 { return Err("每个方案摘要最多可指定 32 个结果单元格".into()); }
-                }
-            }
-        }
-        if keys.len() + result_cells.len() + 1 > sheetcore::sync::MAX_COLS as usize
-            || list.len() + 2 > sheetcore::sync::MAX_ROWS as usize {
-            return Err("方案摘要超过工作表的行列上限".into());
-        }
-        let mut rows = Vec::new();
-        if !result_cells.is_empty() {
-            let deps = sheetcore::formula::deps::Deps::build(&self.wb);
-            for sc in list {
-                let mut preview = self.wb.clone();
-                let sheet = preview.sheet_mut(self.sheet_idx);
-                for ((r, c), v) in &sc.cells {
-                    sheet.set(*r, *c, sheetcore::Cell {
-                        value: sheetcore::scenarios::apply_value(v),
-                        formula: None,
-                    });
-                }
-                let seeds: Vec<_> = sc.cells.iter().map(|((r, c), _)| (self.sheet_idx, *r, *c)).collect();
-                sheetcore::formula::recalc_dirty(&mut preview, &deps, &seeds);
-                let values: Vec<_> = result_cells.iter().map(|&(r, c)| preview.sheet(self.sheet_idx).value(r, c)).collect();
-                rows.push(values);
-            }
-        }
-        let mut base = "方案摘要".to_string();
-        let mut n = 1;
-        while self.wb.sheets.iter().any(|s| s.name == base) {
-            n += 1;
-            base = format!("方案摘要{n}");
-        }
-        let mut sh = sheetcore::model::Sheet::new(&base);
-        let put = |sh: &mut sheetcore::model::Sheet,
-                       r: u32,
-                       c: u32,
-                       v: sheetcore::model::Value| {
-            sh.set(
-                r,
-                c,
-                sheetcore::model::Cell {
-                    value: v,
-                    formula: None,
-                },
-            );
-        };
-        put(&mut sh, 0, 0, sheetcore::model::Value::Text("方案摘要".into()));
-        for (i, (r, c)) in keys.iter().enumerate() {
-            put(
-                &mut sh,
-                1,
-                i as u32 + 1,
-                sheetcore::model::Value::Text(cell_name(*r, *c).into()),
-            );
-        }
-        for (j, (r, c)) in result_cells.iter().enumerate() {
-            put(
-                &mut sh,
-                1,
-                keys.len() as u32 + j as u32 + 1,
-                sheetcore::model::Value::Text(cell_name(*r, *c).into()),
-            );
-        }
-        for (i, sc) in list.iter().enumerate() {
-            let row = i as u32 + 2;
-            put(&mut sh, row, 0, sheetcore::model::Value::Text(sc.name.clone().into()));
-            for (key, text) in &sc.cells {
-                let j = keys.binary_search(key).expect("scenario input is in the summary columns");
-                put(&mut sh, row, j as u32 + 1, sheetcore::scenarios::apply_value(text));
-            }
-            for (j, v) in rows.get(i).into_iter().flatten().enumerate() {
-                put(
-                    &mut sh,
-                    row,
-                    keys.len() as u32 + j as u32 + 1,
-                    v.clone(),
-                );
-            }
-        }
-        let idx = self.wb.sheets.len();
-        if !sheetcore::sheet_ops::insert_sheet(&mut self.wb, idx, sh) {
-            return Err("新建摘要表失败".into());
-        }
-        self.switch_sheet_view(idx);
-        self.sel = (0, 0);
-        self.sel_end = (0, 0);
-        self.finish_sheet_change();
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        Ok(base)
+    fn build_scenario_summary(&mut self, results: &str) -> Result<String, String> {
+        small_dialogs::what_if_formula::build_scenario_summary(self, results)
     }
 
     fn goal_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.what_if.goal_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut solve = false;
-        let mut accept_preview = false;
-        let mut revert_preview = false;
-        let has_preview = self.dialogs.what_if.goal_preview.is_some();
-        ui_kit::window(ctx, "单变量求解", 430.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_sized([84.0, 20.0], egui::Label::new("目标单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.goal_target).desired_width(150.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([84.0, 20.0], egui::Label::new("目标值:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.goal_goal).desired_width(150.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([84.0, 20.0], egui::Label::new("可变单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.goal_input).desired_width(150.0));
-                });
-                if !self.dialogs.what_if.goal_msg.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&self.dialogs.what_if.goal_msg).size(11.0));
-                }
-                ui_kit::footer(ui, |ui| {
-                    if has_preview {
-                        if ui_kit::primary_button(ui, "接受结果").clicked() {
-                            accept_preview = true;
-                        }
-                        if ui_kit::secondary_button(ui, "还原原值").clicked() {
-                            revert_preview = true;
-                        }
-                    } else {
-                        if ui_kit::primary_button(ui, "求解").clicked() {
-                            solve = true;
-                        }
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            self.dialogs.what_if.goal_dlg = false;
-                        }
-                    }
-                });
-            });
-        if accept_preview {
-            if let Some((si, vr, vc, orig, found_x, _)) = self.dialogs.what_if.goal_preview.take() {
-                let after = self.wb.sheet(si).get(vr, vc).map(|c| c.into_owned()).unwrap_or_default();
-                let st_id = self.wb.sheet(si).style_of(vr, vc);
-                let delta = sheetcore::undo::CellDelta {
-                    dynamic: None,
-                    sheet: si,
-                    row: vr,
-                    col: vc,
-                    before: orig.unwrap_or_default(),
-                    after,
-                    before_style: st_id,
-                    after_style: st_id,
-                };
-                self.record_deltas("单变量求解", vec![delta]);
-                self.wb.dirty = true;
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.status = format!("已接受单变量求解：{} = {:.6}", sheetcore::model::cell_name(vr, vc), found_x);
-                self.dialogs.what_if.goal_dlg = false;
-            }
-            return;
-        }
-        if revert_preview || (!open && self.dialogs.what_if.goal_preview.is_some()) {
-            if let Some((si, vr, vc, orig, _, _)) = self.dialogs.what_if.goal_preview.take() {
-                let sh = self.wb.sheet_mut(si);
-                match orig {
-                    Some(c) => sh.set(vr, vc, c),
-                    None => {
-                        sh.remove(vr, vc);
-                    }
-                }
-                self.recalc_all_and_deps_adaptive();
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.dialogs.what_if.goal_msg = "已还原可变单元格原值".into();
-                self.status = "单变量求解已取消并还原原值".into();
-            }
-            if !open {
-                self.dialogs.what_if.goal_dlg = false;
-            }
-            return;
-        }
-        if solve {
-            let t = Self::parse_addr(&self.dialogs.what_if.goal_target);
-            let v = Self::parse_addr(&self.dialogs.what_if.goal_input);
-            let goal = self.dialogs.what_if.goal_goal.trim().parse::<f64>();
-            match (t, v, goal) {
-                (Some((tr, tc)), Some((vr, vc)), Ok(g)) => {
-                    let big_wb = !cfg!(test)
-                        && self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() > 2_000;
-                    if big_wb {
-                        let Some(orig) = self.cell_num(vr, vc) else {
-                            self.dialogs.what_if.goal_msg = "可变单元格里必须是一个数字".into();
-                            return;
-                        };
-                        let uid = self.doc_uid;
-                        let si = self.sheet_idx;
-                        let mut wb_bg = self.wb.clone();
-                        let deps_bg = if self.doc.calc.deps_built {
-                            std::sync::Arc::new(self.doc.calc.deps.fork_isolated())
-                        } else {
-                            std::sync::Arc::new(sheetcore::formula::deps::Deps::build(&wb_bg))
-                        };
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.doc.calc.bg_goal_seek_rx = Some(rx);
-                        self.dialogs.what_if.goal_msg = "正在后台迭代求解…".into();
-                        self.status = "正在后台执行单变量求解…".into();
-                        let wake = ctx.clone();
-                        std::thread::spawn(move || {
-                            let eval = |wb: &mut Workbook, x: f64| -> Option<f64> {
-                                wb.sheet_mut(si).set(
-                                    vr,
-                                    vc,
-                                    Cell {
-                                        value: Value::Number(x),
-                                        formula: None,
-                                    },
-                                );
-                                sheetcore::formula::recalc_dirty(wb, &deps_bg, &[(si, vr, vc)]);
-                                match wb.sheet(si).value(tr, tc) {
-                                    Value::Number(v) => Some(v - g),
-                                    _ => None,
-                                }
-                            };
-                            let res = (|| -> Result<f64, String> {
-                                let mut x0 = orig;
-                                let mut f0 = eval(&mut wb_bg, x0)
-                                    .ok_or_else(|| "目标单元格不是数字（公式可能出错）".to_string())?;
-                                if f0.abs() < 1e-9 {
-                                    return Ok(x0);
-                                }
-                                let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
-                                let mut x1 = x0 + step;
-                                let mut f1 = eval(&mut wb_bg, x1)
-                                    .ok_or_else(|| "目标单元格不是数字".to_string())?;
-                                let mut lo = f64::NAN;
-                                let mut hi = f64::NAN;
-                                for _ in 0..60 {
-                                    if f1.abs() < 1e-9 {
-                                        return Ok(x1);
-                                    }
-                                    if f0.abs() < 1e-9 {
-                                        return Ok(x0);
-                                    }
-                                    if f0 * f1 < 0.0 {
-                                        lo = x0;
-                                        hi = x1;
-                                    }
-                                    let denom = f1 - f0;
-                                    let mut next = if denom.abs() > 1e-15 {
-                                        x1 - f1 * (x1 - x0) / denom
-                                    } else {
-                                        f64::NAN
-                                    };
-                                    if !next.is_finite()
-                                        || (lo.is_finite()
-                                            && hi.is_finite()
-                                            && (next < lo.min(hi) || next > lo.max(hi)))
-                                    {
-                                        next = if lo.is_finite() && hi.is_finite() {
-                                            (lo + hi) * 0.5
-                                        } else {
-                                            x1 + step
-                                        };
-                                    }
-                                    x0 = x1;
-                                    f0 = f1;
-                                    x1 = next;
-                                    f1 = eval(&mut wb_bg, x1)
-                                        .ok_or_else(|| "目标单元格不是数字".to_string())?;
-                                    if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
-                                        break;
-                                    }
-                                }
-                                if f1.abs() < 1e-6 {
-                                    Ok(x1)
-                                } else {
-                                    Err(format!("没有找到解（最后一次偏差 {f1:.6}）"))
-                                }
-                            })();
-                            let _ = tx.send((uid, si, tr, tc, vr, vc, res));
-                            wake.request_repaint();
-                        });
-                    } else {
-                        let si = self.sheet_idx;
-                        let orig_cell = self.wb.sheet(si).get(vr, vc).map(|c| c.into_owned());
-                        match self.goal_seek_run(tr, tc, g, vr, vc) {
-                            Ok(x) => {
-                                let achieved = match self.wb.sheet(si).value(tr, tc) {
-                                    Value::Number(v) => v,
-                                    _ => g,
-                                };
-                                self.dialogs.what_if.goal_preview = Some((si, vr, vc, orig_cell, x, achieved));
-                                self.dialogs.what_if.goal_msg = format!(
-                                    "求解预览：{} = {:.6}（目标值 {:.6}，当前值 {:.6}）。请点击「接受结果」或「还原原值」。",
-                                    sheetcore::model::cell_name(vr, vc),
-                                    x,
-                                    g,
-                                    achieved
-                                );
-                                self.doc_gen = self.doc_gen.wrapping_add(1);
-                                self.status = format!("单变量求解预览：{} = {:.6}", sheetcore::model::cell_name(vr, vc), x);
-                            }
-                            Err(e) => self.dialogs.what_if.goal_msg = e,
-                        }
-                    }
-                }
-                _ => self.dialogs.what_if.goal_msg = "单元格地址或目标值写错了".into(),
-            }
-        }
-        if !open {
-            self.dialogs.what_if.goal_dlg = false;
-        }
+        small_dialogs::what_if_formula::goal_window(self, ctx);
     }
 
-    /// 模拟运算表（列式单变量）：选区第一列是输入值，第二列顶行是公式，
-    /// 按每个输入值代入后把结果填到第二列。
     /// 模拟运算表：列式单变量 / 行式单变量 / 双变量三种版式，按选区形状自动判断。
-    /// - 双变量：公式在选区左上角，第一行是行输入值，第一列是列输入值
-    /// - 列式单变量：公式在选区右上格的上方，第一列是输入值、第二列出结果
-    /// - 行式单变量：公式在选区左下格的左边，第一行是输入值、第二行出结果
     fn data_table_run(
         &mut self,
         row_in: Option<(u32, u32)>,
         col_in: Option<(u32, u32)>,
     ) -> Result<(String, usize), String> {
-        let (r1, c1, r2, c2) = self.sel_rect();
-        let sh=self.wb.sheet(self.sheet_idx);
-        if c1==c2 || r1==r2 {return Err("请选中输入值、公式及结果区域".into());}
-        let (mode,out_rect)=match (row_in,col_in){
-            (Some(_),Some(_)) if sh.formula_of(r1,c1).is_some()=>("two",(r1+1,c1+1,r2,c2)),
-            (Some(_),None) if (r1+1..=r2).all(|r|sh.formula_of(r,c1).is_some())=>("row",(r1+1,c1+1,r2,c2)),
-            (None,Some(_)) if (c1+1..=c2).all(|c|sh.formula_of(r1,c).is_some())=>("col",(r1+1,c1+1,r2,c2)),
-            // Existing files and keyboard workflows also select the input column and
-            // result body, with the formula row immediately above the selection.
-            (None,Some(_)) if r1>0 && (c1+1..=c2).all(|c|sh.formula_of(r1-1,c).is_some())=>("col",(r1,c1+1,r2,c2)),
-            (None,None)=>return Err("请指定行输入或列输入单元格".into()),
-            _=>return Err("请检查公式位置：双变量公式位于左上角，单变量公式位于输入列右上方或输入行左下方".into()),
-        };
-        let (top,left,bottom,right)=out_rect;
-        if u64::from(bottom-top+1)*u64::from(right-left+1)>5000{
-            return Err("模拟运算表输出区域超过 5000 个单元格上限，请缩小选区范围".into());
-        }
-        if row_in.is_some() && row_in==col_in || [row_in,col_in].into_iter().flatten()
-            .any(|(r,c)|r>=r1&&r<=r2&&c>=c1&&c<=c2){
-            return Err("行、列输入应为选区外的不同单元格".into());
-        }
-        let a1=|pos:Option<(u32,u32)>|pos.map(|(r,c)|cell_name(r,c)).unwrap_or_default();
-        let table_formula=format!("=TABLE({},{})",a1(row_in),a1(col_in));
-        let (or1, oc1, or2, oc2) = out_rect;
-        let si = self.sheet_idx;
-        let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
-        if !self.write_preflight(&out_keys, "创建模拟运算表") {
-            return Err(self.status.clone());
-        }
-        let before_cells = sheetcore::undo::capture(self.wb.sheet(si), si, &out_keys);
-        let before_arrays = self.wb.sheet(si).arrays.clone();
-        let mut done = 0usize;
-        let f_arc: std::sync::Arc<str> = table_formula.into();
-        {
-            let sh = self.wb.sheet_mut(si);
-            for r in or1..=or2 {
-                for c in oc1..=oc2 {
-                    sh.set(
-                        r,
-                        c,
-                        Cell {
-                            value: Value::Empty,
-                            formula: Some(f_arc.clone()),
-                        },
-                    );
-                    done += 1;
-                }
-            }
-            let anchor = sheetcore::model::CellRef::new(or1, oc1);
-            sh.arrays.retain(|(a, _)| *a != anchor);
-            sh.arrays.push((anchor, out_rect));
-        }
-        sheetcore::formula::eval_data_tables_in_workbook(&mut self.wb, None);
-        let after_arrays = self.wb.sheet(si).arrays.clone();
-        let deltas = sheetcore::undo::finish(before_cells, self.wb.sheet(si));
-        self.undo.push_with_arrays(
-            sheetcore::undo::Action {
-                label: "模拟运算表".into(),
-                merges: None,
-                deltas,
-                focus: (si, or1, oc1),
-                snap_before: None,
-                snap_after: None,
-                by_site: 0,
-                pictures: None,
-                shapes: None,
-                refresh_sizes: None,
-            },
-            Some(sheetcore::undo::ArrayEdit {
-                sheet: si,
-                before: before_arrays,
-                after: after_arrays,
-            }),
-        );
-        self.set_deps(sheetcore::formula::deps::Deps::build_after_recalc(&self.wb).into());
-        self.doc.calc.deps_built = true;
-        if self.net.is_some() || self.doc.collab.room_lost {
-            let broadcast_keys: Vec<(usize, u32, u32)> =
-                out_keys.iter().map(|&(r, c)| (si, r, c)).collect();
-            self.broadcast_cells(&broadcast_keys);
-        }
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        let label = match mode {
-            "two" => "双变量动态模拟运算表",
-            "col" => "单变量（列）动态模拟运算表",
-            _ => "单变量（行）动态模拟运算表",
-        };
-        Ok((label.to_string(), done))
+        small_dialogs::what_if_formula::data_table_run(self, row_in, col_in)
     }
 
     fn dtable_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.what_if.dtable_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut run = false;
-        ui_kit::window(ctx, "模拟运算表", 480.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "双变量：公式在选区左上角，首行是行输入值、首列是列输入值。
-                         单变量（列）：公式在结果列上方，第一列是输入值。
-                         单变量（行）：公式在结果行左侧，第一行是输入值。",
-                    )
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_sized([110.0, 20.0], egui::Label::new("行输入单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.dtable_row).desired_width(120.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([110.0, 20.0], egui::Label::new("列输入单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.dtable_col).desired_width(120.0));
-                });
-                if !self.dialogs.what_if.dtable_msg.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&self.dialogs.what_if.dtable_msg).size(11.0));
-                }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        run = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        self.dialogs.what_if.dtable_dlg = false;
-                    }
-                });
-            });
-        if run {
-            let rin = if self.dialogs.what_if.dtable_row.trim().is_empty() {
-                None
-            } else {
-                Self::parse_addr(&self.dialogs.what_if.dtable_row)
-            };
-            let cin = if self.dialogs.what_if.dtable_col.trim().is_empty() {
-                None
-            } else {
-                Self::parse_addr(&self.dialogs.what_if.dtable_col)
-            };
-            match self.data_table_run(rin, cin) {
-                Ok((label, n)) => {
-                    self.dialogs.what_if.dtable_msg = format!("{label}：已填 {n} 个结果");
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
-                    self.status = format!("模拟运算表（{label}）：已填 {n} 个结果");
-                }
-                Err(e) => self.dialogs.what_if.dtable_msg = e,
-            }
-        }
-        if !open {
-            self.dialogs.what_if.dtable_dlg = false;
-        }
+        small_dialogs::what_if_formula::dtable_window(self, ctx);
     }
 
     fn symbol_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.cell_sheet.symbol_dlg {
-            return;
-        }
-        let mut open = true;
-        let mut insert: Option<char> = None;
-        ui_kit::window(ctx, "符号", 430.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("点一个符号就插到当前单元格")
-                        .size(11.0)
-                        .color(theme::palette().text_weak),
-                );
-                ui.add_space(4.0);
-                let cats: [(&str, &[(&str, &str)]); 7] = [
-                    (
-                        "常用",
-                        &[
-                            ("×", "乘号"), ("÷", "除号"), ("±", "正负号"), ("≈", "约等于"),
-                            ("≠", "不等于"), ("≤", "小于等于"), ("≥", "大于等于"), ("∞", "无穷大"),
-                            ("√", "对勾 / 根号"), ("∑", "求和"), ("∏", "连乘"), ("∫", "积分"),
-                            ("°", "度"), ("′", "分"), ("″", "秒"), ("℃", "摄氏度"),
-                            ("¥", "人民币 / 日元"), ("$", "美元"), ("€", "欧元"), ("£", "英镑"),
-                            ("‰", "千分号"), ("§", "章节号"), ("¶", "段落号"), ("※", "参考标记"),
-                        ],
-                    ),
-                    (
-                        "货币",
-                        &[
-                            ("¥", "人民币 / 日元 (CNY / JPY)"),
-                            ("￥", "全角人民币符号 (CNY)"),
-                            ("$", "美元 / 通用元符号 (USD)"),
-                            ("€", "欧元 (EUR)"),
-                            ("£", "英镑 (GBP)"),
-                            ("₩", "韩元 (KRW)"),
-                            ("₹", "印度卢比 (INR)"),
-                            ("₽", "俄罗斯卢布 (RUB)"),
-                            ("฿", "泰铢 (THB)"),
-                            ("₫", "越南盾 (VND)"),
-                            ("₱", "菲律宾比索 (PHP)"),
-                            ("₺", "土耳其里拉 (TRY)"),
-                            ("₪", "以色列新谢克尔 (ILS)"),
-                            ("₴", "乌克兰格里夫纳 (UAH)"),
-                            ("₦", "尼日利亚奈拉 (NGN)"),
-                            ("৳", "孟加拉塔卡 (BDT)"),
-                            ("₵", "加纳塞地 (GHS)"),
-                            ("₡", "哥斯达黎加科朗 (CRC)"),
-                            ("₲", "巴拉圭瓜拉尼 (PYG)"),
-                            ("₸", "哈萨克斯坦坚戈 (KZT)"),
-                            ("₼", "阿塞拜疆马纳特 (AZN)"),
-                            ("₾", "格鲁吉亚拉里 (GEL)"),
-                            ("₮", "蒙古图格里克 (MNT)"),
-                            ("₭", "老挝基普 (LAK)"),
-                            ("៛", "柬埔寨瑞尔 (KHR)"),
-                            ("֏", "亚美尼亚德拉姆 (AMD)"),
-                            ("ƒ", "弗罗林 / 盾"),
-                            ("¢", "美分"),
-                            ("¤", "通用货币占位符"),
-                            ("₿", "比特币符号"),
-                        ],
-                    ),
-                    (
-                        "箭头",
-                        &[
-                            ("←", "←"), ("↑", "↑"), ("→", "→"), ("↓", "↓"),
-                            ("↔", "↔"), ("↕", "↕"), ("⇐", "⇐"), ("⇒", "⇒"),
-                            ("⇔", "⇔"), ("▲", "▲"), ("▼", "▼"), ("◀", "◀"),
-                            ("▶", "▶"), ("△", "△"), ("▽", "▽"),
-                        ],
-                    ),
-                    (
-                        "数学",
-                        &[
-                            ("∀", "∀"), ("∂", "∂"), ("∃", "∃"), ("∅", "∅"),
-                            ("∇", "∇"), ("∈", "∈"), ("∉", "∉"), ("∋", "∋"),
-                            ("∝", "∝"), ("∠", "∠"), ("⊥", "⊥"), ("∥", "∥"),
-                            ("∩", "∩"), ("∪", "∪"), ("⊂", "⊂"), ("⊃", "⊃"),
-                            ("⊆", "⊆"), ("⊇", "⊇"), ("⊕", "⊕"), ("⊗", "⊗"),
-                        ],
-                    ),
-                    (
-                        "希腊",
-                        &[
-                            ("α", "α"), ("β", "β"), ("γ", "γ"), ("δ", "δ"),
-                            ("ε", "ε"), ("ζ", "ζ"), ("η", "η"), ("θ", "θ"),
-                            ("ι", "ι"), ("κ", "κ"), ("λ", "λ"), ("μ", "μ"),
-                            ("ν", "ν"), ("ξ", "ξ"), ("π", "π"), ("ρ", "ρ"),
-                            ("σ", "σ"), ("τ", "τ"), ("υ", "υ"), ("φ", "φ"),
-                            ("χ", "χ"), ("ψ", "ψ"), ("ω", "ω"), ("Δ", "Δ"),
-                            ("Ω", "Ω"), ("Σ", "Σ"), ("Π", "Π"), ("Λ", "Λ"),
-                            ("Θ", "Θ"), ("Φ", "Φ"),
-                        ],
-                    ),
-                    (
-                        "图形",
-                        &[
-                            ("●", "●"), ("○", "○"), ("◆", "◆"), ("◇", "◇"),
-                            ("■", "■"), ("□", "□"), ("★", "★"), ("☆", "☆"),
-                            ("♀", "♀"), ("♂", "♂"), ("♪", "♪"), ("♫", "♫"),
-                            ("♠", "♠"), ("♣", "♣"), ("♥", "♥"), ("♦", "♦"),
-                            ("✓", "✓"), ("✗", "✗"),
-                        ],
-                    ),
-                    (
-                        "编号",
-                        &[
-                            ("①", "①"), ("②", "②"), ("③", "③"), ("④", "④"),
-                            ("⑤", "⑤"), ("⑥", "⑥"), ("⑦", "⑦"), ("⑧", "⑧"),
-                            ("⑨", "⑨"), ("⑩", "⑩"), ("Ⅰ", "Ⅰ"), ("Ⅱ", "Ⅱ"),
-                            ("Ⅲ", "Ⅲ"), ("Ⅳ", "Ⅳ"), ("Ⅴ", "Ⅴ"), ("½", "½"),
-                            ("¼", "¼"), ("¾", "¾"),
-                        ],
-                    ),
-                ];
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    for (name, list) in cats {
-                        ui.label(egui::RichText::new(name).font(ui_kit::bold(ui_kit::T_BODY)));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                            for &(sy, tip) in list {
-                                if ui
-                                    .add_sized(
-                                        [26.0, 26.0],
-                                        egui::Button::new(egui::RichText::new(sy).size(14.0)),
-                                    )
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    insert = sy.chars().next();
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
-                    }
-                });
-            });
-        if let Some(ch) = insert {
-            self.insert_symbol(ch);
-            self.status = format!("已插入 {ch}");
-        }
-        if !open {
-            self.dialogs.cell_sheet.symbol_dlg = false;
-        }
+        small_dialogs::cell_sheet::symbol_window(self, ctx);
     }
 
     /// 应用右上角账户窗口里的显示名。
-    ///
-    /// 名字同时用于协作光标、编辑占用卡、修订记录和本机 UI；改名后立即广播给
-    /// 在线参与者，下一次启动从 ui.ini 恢复。空名字不覆盖当前值。
     fn apply_display_name(&mut self, raw: &str) -> bool {
-        let name = clean_user_name(raw);
-        if name.is_empty() {
-            self.dialogs.collab_chart_app.profile_msg = "显示名称不能为空".into();
-            return false;
-        }
-        if name == self.app.my_name {
-            self.dialogs.collab_chart_app.profile_msg.clear();
-            self.status = "显示名称未改变".into();
-            return true;
-        }
-        self.app.my_name = name.clone();
-        self.app.prefs.user_name = name.clone();
-        self.app.prefs.save();
-        // 名字变了，下一帧必须重发光标，否则别人看到的还是旧名字。
-        self.doc.collab.last_cursor = None;
-        if let Some(me) = self.doc.collab.peer.as_ref().map(|p| p.site) {
-            if let Some(e) = self.doc.collab.peers_list.iter_mut().find(|e| e.0 == me) {
-                e.1 = name.clone();
-            }
-        }
-        let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
-        if let Some(net) = self.net.as_ref() {
-            net.rename(&name);
-        }
-        // 宿主刷新占用卡，后加入的人从卡里读到的也是新名字（优先通知后台心跳线程，避免阻塞 UI 或与后台心跳竞态）。
-        if hosting {
-            if let Some(hb) = self.doc.collab.host_heartbeat.as_ref() {
-                hb.update_user_name(self.app.my_name.clone());
-            } else if let (Some(path), Some(net)) = (self.wb.path.clone(), self.net.as_ref()) {
-                let ips = session_lock::local_lan_ips();
-                let addr = format!("{}:{}", ips[0], net.port);
-                let hosts: Vec<String> = ips.iter().map(|ip| format!("{ip}:{}", net.port)).collect();
-                let _ = session_lock::write_session_full(
-                    &path,
-                    &addr,
-                    &hosts,
-                    &self.app.my_name,
-                    &net.session_id,
-                    net.started_ms,
-                    &net.lock_secret,
-                    net.host_peer_count(),
-                );
-                session_lock::refresh_election(&path, &net.session_id);
-                self.doc.collab.lock_beat = Some(std::time::Instant::now());
-            }
-        }
-        for tab in &mut self.workspace.tabs {
-            if let TabSlot::Parked(doc) = tab {
-                if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
-                    hb.update_user_name(self.app.my_name.clone());
-                }
-            }
-        }
-        self.dialogs.collab_chart_app.profile_msg.clear();
-        self.status = format!("显示名称已改为「{name}」");
-        true
+        let mut dctx = small_dialogs::workspace_info::DisplayNameCtx {
+            my_name: &mut self.app.my_name,
+            prefs: &mut self.app.prefs,
+            collab: &mut self.doc.collab,
+            net: self.net.as_ref(),
+            wb_path: self.wb.path.as_deref(),
+            tabs: &mut self.workspace.tabs,
+            profile_msg: &mut self.dialogs.collab_chart_app.profile_msg,
+            status: &mut self.status,
+        };
+        small_dialogs::workspace_info::apply_display_name(&mut dctx, raw)
     }
 
     /// 右上角账户窗口：设置本机在协作/修订里显示的名字。
     fn account_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.collab_chart_app.profile_open {
-            return;
-        }
-        let mut open = true;
-        let mut save = false;
-        let mut about = false;
-        let initial = self
-            .app.my_name
-            .chars()
-            .next()
-            .unwrap_or('U')
-            .to_uppercase()
-            .to_string();
-        ui_kit::window(ctx, "账户与本机身份", 440.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let pal = theme::palette();
-                let card_w = ui.available_width();
-                let (card_r, _) = ui.allocate_exact_size(Vec2::new(card_w, 58.0), Sense::hover());
-                let p = ui.painter();
-                p.rect(
-                    card_r,
-                    8.0,
-                    pal.card_bg,
-                    Stroke::new(1.0, pal.card_border),
-                    egui::StrokeKind::Inside,
-                );
-                let ac = egui::pos2(card_r.left() + 30.0, card_r.center().y);
-                p.circle_filled(ac, 20.5, pal.accent_tint);
-                p.circle_filled(ac, 17.5, ui_kit::BRAND_NAVY);
-                p.text(
-                    ac,
-                    egui::Align2::CENTER_CENTER,
-                    &initial,
-                    ui_kit::ui_bold_in(ctx, 14.5),
-                    Color32::WHITE,
-                );
-                let name_clip = Rect::from_min_max(
-                    egui::pos2(card_r.left() + 60.0, card_r.top() + 8.0),
-                    egui::pos2(card_r.right() - 14.0, card_r.bottom() - 8.0),
-                );
-                let cur_disp = Self::elide(&self.app.my_name, 30);
-                p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(
-                    egui::pos2(card_r.left() + 60.0, card_r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &cur_disp,
-                    ui_kit::medium_in(ctx, 14.0),
-                    pal.text,
-                );
-
-                ui.add_space(6.0);
-                let (lbl_r, _) = ui.allocate_exact_size(Vec2::new(card_w, 18.0), Sense::hover());
-                ui_kit::paint_medium(
-                    ui.painter(),
-                    egui::pos2(lbl_r.left(), lbl_r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "显示名称",
-                    12.0,
-                    pal.text,
-                );
-                let resp = ui_kit::text_input(ui, &mut self.dialogs.collab_chart_app.profile_draft, "输入显示名称");
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    save = true;
-                }
-                if !self.dialogs.collab_chart_app.profile_msg.is_empty() {
-                    ui.colored_label(pal.err_fg, &self.dialogs.collab_chart_app.profile_msg);
-                }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    open = false;
-                }
-                ui_kit::footer_split(
-                    ui,
-                    |ui| {
-                        let ab_txt = format!("关于 {} v{}", update::APP_NAME, update::VERSION);
-                        let ab_font = ui_kit::medium_in(ui.ctx(), 12.0);
-                        let tw = ui
-                            .painter()
-                            .layout_no_wrap(ab_txt.clone(), ab_font.clone(), Color32::PLACEHOLDER)
-                            .size()
-                            .x;
-                        let (ab_r, ab_resp) =
-                            ui.allocate_exact_size(Vec2::new(tw + 38.0, 30.0), Sense::click());
-                        if ab_resp.hovered() {
-                            ui.painter().rect_filled(ab_r, 6.0, pal.hover);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        ui_kit::draw_brand_logo(
-                            ui.painter(),
-                            Rect::from_center_size(
-                                egui::pos2(ab_r.left() + 15.0, ab_r.center().y),
-                                Vec2::splat(15.0),
-                            ),
-                        );
-                        ui.painter().text(
-                            egui::pos2(ab_r.left() + 29.0, ab_r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            ab_txt,
-                            ab_font,
-                            pal.text_weak,
-                        );
-                        if ab_resp.clicked() {
-                            about = true;
-                        }
-                    },
-                    |ui| {
-                        if ui_kit::primary_button(ui, "保存").clicked() {
-                            save = true;
-                        }
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            open = false;
-                        }
-                    },
-                );
-            });
-        let draft = self.dialogs.collab_chart_app.profile_draft.clone();
-        if save && self.apply_display_name(&draft) {
-            self.dialogs.collab_chart_app.profile_open = false;
-        }
-        if about {
-            self.dialogs.collab_chart_app.profile_open = false;
-            self.dialogs.collab_chart_app.about_open = true;
-        }
-        if !open {
-            self.dialogs.collab_chart_app.profile_open = false;
+        if let Some(draft) = small_dialogs::workspace_info::account_window(
+            ctx,
+            &self.app.my_name,
+            &mut self.dialogs.collab_chart_app.profile_open,
+            &mut self.dialogs.collab_chart_app.profile_draft,
+            &self.dialogs.collab_chart_app.profile_msg,
+            &mut self.dialogs.collab_chart_app.about_open,
+        ) {
+            if self.apply_display_name(&draft) {
+                self.dialogs.collab_chart_app.profile_open = false;
+            }
         }
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.collab_chart_app.about_open {
-            return;
-        }
-        let mut open = true;
-        let mut close = false;
-        ui_kit::window(ctx, &format!("关于 {}", update::APP_NAME), 536.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let pal = theme::palette();
-                let w = ui.available_width();
-                let (hero, _) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::hover());
-                let p = ui.painter();
-                p.rect(
-                    hero,
-                    8.0,
-                    pal.card_bg,
-                    Stroke::new(1.0, pal.card_border),
-                    egui::StrokeKind::Inside,
-                );
-                ui_kit::draw_brand_logo(
-                    p,
-                    Rect::from_center_size(
-                        egui::pos2(hero.left() + 34.0, hero.center().y),
-                        Vec2::splat(36.0),
-                    ),
-                );
-                let title_font = ui_kit::ui_bold_in(ctx, 19.0);
-                let name_w = p
-                    .layout_no_wrap(
-                        update::APP_NAME.to_string(),
-                        title_font.clone(),
-                        Color32::PLACEHOLDER,
-                    )
-                    .size()
-                    .x;
-                p.text(
-                    egui::pos2(hero.left() + 66.0, hero.center().y - 9.0),
-                    egui::Align2::LEFT_CENTER,
-                    update::APP_NAME,
-                    title_font,
-                    pal.text,
-                );
-                let pill_font = ui_kit::medium_in(ctx, 11.0);
-                let pill_text = about_version_pill_text();
-                let pill_w = (p
-                    .layout_no_wrap(pill_text.clone(), pill_font.clone(), Color32::PLACEHOLDER)
-                    .size()
-                    .x
-                    + 18.0)
-                    .max(50.0);
-                let vpill = Rect::from_min_size(
-                    egui::pos2(hero.left() + 66.0 + name_w + 10.0, hero.center().y - 19.0),
-                    Vec2::new(pill_w, 20.0),
-                );
-                p.rect(
-                    vpill,
-                    10.0,
-                    pal.info_bg,
-                    Stroke::new(1.0, pal.card_border),
-                    egui::StrokeKind::Inside,
-                );
-                p.text(
-                    vpill.center(),
-                    egui::Align2::CENTER_CENTER,
-                    pill_text,
-                    pill_font.clone(),
-                    pal.info_fg,
-                );
-                if let Some(revision) = option_env!("CELLAN_RELEASE_COMMIT") {
-                    let popup = ui.id().with("about_build_revision");
-                    let badge = ui.interact(vpill, popup.with("badge"), Sense::click());
-                    let detail = format!("构建提交 {}", &revision[..12]);
-                    ui_kit::a11y_name(&badge, "显示构建信息", true, None);
-                    ui_kit::focus_ring(ui, &badge, vpill, 10.0);
-                    if badge.clicked() {
-                        ui.memory_mut(|m| m.toggle_popup(popup));
-                    }
-                    if ui.memory(|m| m.is_popup_open(popup)) {
-                        egui::popup_below_widget(ui, popup, &badge, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                            ui.label(&detail);
-                        });
-                    } else {
-                        badge.on_hover_text(detail);
-                    }
-                }
-
-                p.text(
-                    egui::pos2(hero.left() + 66.0, hero.center().y + 13.0),
-                    egui::Align2::LEFT_CENTER,
-                    about_version_detail_text(),
-                    pill_font,
-                    pal.text_weak,
-                );
-
-                ui.add_space(6.0);
-                let (sec_r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
-                ui_kit::paint_medium(
-                    ui.painter(),
-                    egui::pos2(sec_r.left(), sec_r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "常用快捷键",
-                    13.0,
-                    pal.text,
-                );
-                let pairs = [
-                    ("保存 / 另存为", "Ctrl+S / F12"),
-                    ("复制 / 粘贴", "Ctrl+C / Ctrl+V"),
-                    ("撤销 / 重做", "Ctrl+Z / Ctrl+Y"),
-                    ("加粗 / 斜体", "Ctrl+B / Ctrl+I"),
-                    ("单元格格式", "Ctrl+1"),
-                    ("查找与替换", "Ctrl+F"),
-                    ("功能区提示", "Alt"),
-                    ("视图缩放", "Ctrl+滚轮"),
-                ];
-                let cols = if w >= 440.0 { 2 } else { 1 };
-                let col_w = (w - 16.0 * (cols - 1) as f32) / cols as f32;
-                for row_pair in pairs.chunks(cols) {
-                    let (rr, _) = ui.allocate_exact_size(Vec2::new(w, 29.0), Sense::hover());
-                    let rp = ui.painter();
-                    for (ci, (desc, key)) in row_pair.iter().enumerate() {
-                        let cell = Rect::from_min_size(
-                            egui::pos2(rr.left() + ci as f32 * (col_w + 16.0), rr.top()),
-                            Vec2::new(col_w, 29.0),
-                        );
-                        rp.text(
-                            egui::pos2(cell.left() + 2.0, cell.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            *desc,
-                            FontId::proportional(12.0),
-                            pal.text,
-                        );
-                        let kf = FontId::monospace(11.0);
-                        let kw = (rp
-                            .layout_no_wrap((*key).to_string(), kf.clone(), Color32::PLACEHOLDER)
-                            .size()
-                            .x
-                            + 18.0)
-                            .max(52.0);
-                        let kb = Rect::from_min_size(
-                            egui::pos2(cell.right() - kw, cell.center().y - 10.5),
-                            Vec2::new(kw, 21.0),
-                        );
-                        rp.rect_filled(
-                            kb.translate(Vec2::new(0.0, 1.0)),
-                            4.0,
-                            pal.card_border,
-                        );
-                        rp.rect(
-                            kb,
-                            4.0,
-                            pal.card_bg,
-                            Stroke::new(1.0, pal.card_border),
-                            egui::StrokeKind::Inside,
-                        );
-                        rp.text(
-                            kb.center(),
-                            egui::Align2::CENTER_CENTER,
-                            *key,
-                            kf,
-                            pal.text,
-                        );
-                    }
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "内嵌字体遵循 SIL OFL 1.1；第三方开源组件许可详见随包 THIRD_PARTY_NOTICES.txt。",
-                    )
-                    .size(11.0)
-                    .color(pal.text_weak),
-                );
-                if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
-                    close = true;
-                }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if !open || close {
-            self.dialogs.collab_chart_app.about_open = false;
-        }
+        small_dialogs::workspace_info::about_window(ctx, &mut self.dialogs.collab_chart_app.about_open);
     }
 
     /// 使用帮助与快捷键指南窗口（独立于「关于」对话框）
     fn help_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.collab_chart_app.help_open {
-            return;
-        }
-        let mut open = true;
-        let mut close = false;
-        let mut open_about = false;
-        ui_kit::window(ctx, &format!("{} 使用帮助与快捷键", update::APP_NAME), 580.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let pal = theme::palette();
-                let sections: &[(&str, &[(&str, &str)])] = &[
-                    (
-                        "编辑与录入",
-                        &[
-                            ("编辑单元格 / 切换输入与编辑模式", "F2"),
-                            ("新建 / 编辑批注", "Shift+F2"),
-                            ("填满当前所有选中区域", "Ctrl+Enter"),
-                            ("登记旧式数组公式 (CSE)", "Ctrl+Shift+Enter"),
-                            ("单元格内换行", "Alt+Enter"),
-                            ("列出本列已有值", "Alt+↓"),
-                            ("向下 / 向右填充（支持单格）", "Ctrl+D / Ctrl+R"),
-                            ("重复上一步操作", "F4 / Ctrl+Y"),
-                        ],
-                    ),
-                    (
-                        "格式与行列操作",
-                        &[
-                            ("加粗 / 斜体 / 下划线 / 删除线", "Ctrl+B / I / U / 5"),
-                            ("货币 / 百分比 / 日期 / 常规格式", "Ctrl+Shift+4 / 5 / 3 / ~"),
-                            ("插入 / 删除单元格或行列", "Ctrl+Shift+= / Ctrl+-"),
-                            ("隐藏行 / 隐藏列", "Ctrl+9 / Ctrl+0"),
-                            ("创建组 / 取消组合", "Shift+Alt+→ / ←"),
-                        ],
-                    ),
-                    (
-                        "公式、定位与协作",
-                        &[
-                            ("定位条件 / 仅选可见单元格", "Ctrl+G (F5) / Alt+;"),
-                            ("跳转到引用单元格 / 被引用单元格", "Ctrl+[ / Ctrl+]"),
-                            ("成组编辑多张工作表", "Ctrl+点击 / Shift+点击表标签"),
-                            ("自动保存与主题设置", "文件 → 选项"),
-                        ],
-                    ),
-                ];
-                egui::ScrollArea::vertical()
-                    .max_height(390.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    let w = ui.available_width();
-                    for (sec_idx, (title, items)) in sections.iter().enumerate() {
-                        if sec_idx > 0 {
-                            ui.add_space(10.0);
-                        }
-                        ui.label(
-                            egui::RichText::new(*title)
-                                .font(ui_kit::medium_in(ctx, 13.0))
-                                .color(pal.accent),
-                        );
-                        ui.add_space(4.0);
-                        for (desc, key) in *items {
-                            let (rr, _) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::hover());
-                            let rp = ui.painter();
-                            rp.text(
-                                egui::pos2(rr.left() + 4.0, rr.center().y),
-                                Align2::LEFT_CENTER,
-                                *desc,
-                                FontId::proportional(12.0),
-                                pal.text,
-                            );
-                            let kf = FontId::monospace(11.0);
-                            let kw = (rp
-                                .layout_no_wrap((*key).to_string(), kf.clone(), Color32::PLACEHOLDER)
-                                .size()
-                                .x
-                                + 16.0)
-                                .max(64.0);
-                            let kb = Rect::from_min_size(
-                                egui::pos2(rr.right() - kw - 4.0, rr.center().y - 10.0),
-                                Vec2::new(kw, 20.0),
-                            );
-                            rp.rect(
-                                kb,
-                                4.0,
-                                pal.card_bg,
-                                Stroke::new(1.0, pal.card_border),
-                                egui::StrokeKind::Inside,
-                            );
-                            rp.text(kb.center(), Align2::CENTER_CENTER, *key, kf, pal.text);
-                        }
-                    }
-                });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    close = true;
-                }
-                ui_kit::footer_split(
-                    ui,
-                    |ui| {
-                        if ui_kit::secondary_button(ui, "关于本软件").clicked() {
-                            open_about = true;
-                        }
-                    },
-                    |ui| {
-                        if ui_kit::primary_button(ui, "关闭").clicked() {
-                            close = true;
-                        }
-                    },
-                );
-            });
-        if !open || close || open_about {
-            self.dialogs.collab_chart_app.help_open = false;
-        }
-        if open_about {
-            self.dialogs.collab_chart_app.about_open = true;
-        }
+        small_dialogs::workspace_info::help_window(
+            ctx,
+            &mut self.dialogs.collab_chart_app.help_open,
+            &mut self.dialogs.collab_chart_app.about_open,
+        );
     }
     /// Submit a workbook defined-name edit (Define / Update / Remove / ReplaceAll),
     /// executing locally when solo or via host-sequenced `RoomTx` when collaborating.
@@ -18481,355 +15162,12 @@ impl SheetApp {
 
     /// 名称管理器：列出/新建/修改/删除定义名称
     fn name_manager_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.formula.name_mgr {
-            return;
-        }
-        let mut open = self.dialogs.formula.name_mgr;
-        let mut close = false;
-        let mut del: Option<usize> = None;
-        let mut start_edit: Option<usize> = None;
-        let mut submit = false;
-        let rows: Vec<(String, String)> = self
-            .wb
-            .names
-            .iter()
-            .map(|(name, sheet, refers)| {
-                let scope = sheet
-                    .and_then(|s| self.wb.sheets.get(s))
-                    .map(|x| x.name.clone())
-                    .unwrap_or_else(|| "工作簿".into());
-                (name.clone(), format!("{refers}  （{scope}）"))
-            })
-            .collect();
-        ui_kit::window(ctx, "名称管理器", 520.0)
-            .open(&mut open)
-            .resizable(true)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    egui::Grid::new("nm_grid").striped(true).num_columns(3).show(ui, |ui| {
-                        ui.strong("名称");
-                        ui.strong("引用位置");
-                        ui.strong("");
-                        ui.end_row();
-                        for (i, (name, refers)) in rows.iter().enumerate() {
-                            ui.label(name);
-                            ui.label(refers);
-                            ui.horizontal(|ui| {
-                                if ui.small_button("编辑").clicked() {
-                                    start_edit = Some(i);
-                                }
-                                if ui.small_button("删除").clicked() {
-                                    del = Some(i);
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("名称");
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.formula.name_new).desired_width(120.0));
-                    ui.label("引用");
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.formula.name_refers).desired_width(200.0));
-                    ui.checkbox(&mut self.dialogs.formula.name_scope_local, "仅当前工作表");
-                    if ui.button(if self.dialogs.formula.name_edit_idx.is_some() { "保存" } else { "新建" }).clicked() {
-                        submit = true;
-                    }
-                });
-                if !self.dialogs.formula.name_err.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(190, 40, 40), &self.dialogs.formula.name_err);
-                }
-                ui.weak("引用写法：Sheet1!$A$1:$B$3，或常量 ={\"甲\";\"乙\"}");
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        self.dialogs.formula.name_mgr = open && !close;
-        if let Some(i) = start_edit {
-            let item = self.wb.names.get(i).cloned();
-            if let Some((name, sheet, refers)) = item {
-                self.dialogs.formula.name_new = name;
-                self.dialogs.formula.name_refers = refers;
-                self.dialogs.formula.name_scope_local = sheet == Some(self.sheet_idx);
-                self.dialogs.formula.name_edit_idx = Some(i);
-            }
-        }
-        if let Some(i) = del {
-            let intent = sheetcore::tx::DefinedNameIntent::Remove { index: i };
-            if self
-                .submit_defined_name_intent(intent, "删除名称", (self.sheet_idx, self.sel.0, self.sel.1))
-                .is_ok_and(|changed| changed)
-                && self.net.is_none()
-            {
-                self.status = "已删除名称".into();
-            }
-        }
-        if submit {
-            let name = self.dialogs.formula.name_new.trim().to_string();
-            let refers = self.dialogs.formula.name_refers.trim().to_string();
-            let valid = Self::valid_defined_name(&name) && self.valid_name_refers(&refers);
-            if !valid {
-                self.dialogs.formula.name_err = "名称要以字母/下划线开头且不能是 A1/R1C1；引用要写成 Sheet1!$A$1:$B$3、={...} 或 =SUM(...)".into();
-            } else {
-                let scope = if self.dialogs.formula.name_scope_local {
-                    Some(self.sheet_idx)
-                } else {
-                    None
-                };
-                let edit_idx = self.dialogs.formula.name_edit_idx.filter(|&i| i < self.wb.names.len());
-                let intent = match edit_idx {
-                    Some(index) => sheetcore::tx::DefinedNameIntent::Update {
-                        index,
-                        name,
-                        scope,
-                        formula: refers,
-                    },
-                    None => sheetcore::tx::DefinedNameIntent::Define {
-                        name,
-                        scope,
-                        formula: refers,
-                    },
-                };
-                match self.submit_defined_name_intent(
-                    intent,
-                    "编辑名称",
-                    (self.sheet_idx, self.sel.0, self.sel.1),
-                ) {
-                    Ok(changed) => {
-                        if changed || self.net.is_none() {
-                            self.dialogs.formula.name_edit_idx = None;
-                            self.dialogs.formula.name_err.clear();
-                            self.dialogs.formula.name_new.clear();
-                            self.dialogs.formula.name_refers.clear();
-                            if self.net.is_none() {
-                                self.status = "名称已保存".into();
-                            }
-                        } else {
-                            self.dialogs.formula.name_err = self.status.clone();
-                        }
-                    }
-                    Err(sheetcore::tx::TxError::DuplicateDefinedName) => {
-                        self.dialogs.formula.name_err = "名称已存在".into();
-                    }
-                    Err(err) => {
-                        self.dialogs.formula.name_err = err.message().into();
-                    }
-                }
-            }
-        }
+        small_dialogs::what_if_formula::name_manager_window(self, ctx);
     }
 
     /// 工作表保护：设置/撤销密码
     fn protect_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.dialogs.security.protect_dlg.take() else { return };
-        if d.scope != (self.doc_uid,self.wb.sheet(self.sheet_idx).identity) { return; }
-        let mut open = true;
-        let mut apply = false;
-        let title = if d.unprotect { "撤销工作表保护" } else { "保护工作表" };
-        ui_kit::window(ctx, title, 320.0).open(&mut open).show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.label(if d.unprotect {
-                "输入保护密码（没有密码直接确定）"
-            } else {
-                "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码"
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("密码");
-                ui.add(
-                    egui::TextEdit::singleline(&mut d.pw)
-                        .password(true)
-                        .desired_width(180.0),
-                );
-            });
-            if !d.unprotect {
-                ui.horizontal(|ui| {
-                    ui.label("确认");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.confirm)
-                            .password(true)
-                            .desired_width(180.0),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("允许此工作表的所有用户进行：").strong());
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        use sheetcore::protection::ProtPerms as P;
-                        let mut row = |ui: &mut egui::Ui, label: &str, v: &mut bool| {
-                            ui.checkbox(v, label);
-                        };
-                        let P {
-                            select_locked,
-                            select_unlocked,
-                            format_cells,
-                            format_columns,
-                            format_rows,
-                            insert_columns,
-                            insert_rows,
-                            delete_columns,
-                            delete_rows,
-                            insert_links,
-                            sort,
-                            auto_filter,
-                            pivot_tables,
-                            edit_objects,
-                            edit_scenarios,
-                        } = &mut d.perms;
-                        row(ui, "选定锁定单元格", select_locked);
-                        row(ui, "选定未锁定的单元格", select_unlocked);
-                        row(ui, "设置单元格格式", format_cells);
-                        row(ui, "设置列格式", format_columns);
-                        row(ui, "设置行格式", format_rows);
-                        row(ui, "插入列", insert_columns);
-                        row(ui, "插入行", insert_rows);
-                        row(ui, "删除列", delete_columns);
-                        row(ui, "删除行", delete_rows);
-                        row(ui, "插入超链接", insert_links);
-                        row(ui, "排序", sort);
-                        row(ui, "使用自动筛选", auto_filter);
-                        row(ui, "使用数据透视表", pivot_tables);
-                        row(ui, "编辑对象", edit_objects);
-                        row(ui, "编辑方案", edit_scenarios);
-                    });
-                ui.separator();
-                ui.label(egui::RichText::new("允许编辑区域（ProtectedRanges）").strong());
-                let cur_rect = self.sel_rect();
-                let mut add_pr = false;
-                let mut del_pr: Option<usize> = None;
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.new_range_title)
-                            .hint_text("区域名称（留空自动命名）")
-                            .desired_width(150.0),
-                    );
-                    if ui.small_button("添加当前选区").clicked() {
-                        add_pr = true;
-                    }
-                });
-                ui.add(egui::TextEdit::singleline(&mut d.range_password).password(true).hint_text("区域密码（可选）"));
-                for (i, pr) in d.ranges.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}: {}", pr.title, pr.sqref_string()));
-                        if ui.small_button("删除").clicked() { del_pr = Some(i); }
-                    });
-                }
-                if add_pr {
-                    let title = if d.new_range_title.trim().is_empty() { format!("区域{}", d.ranges.len()+1) }
-                        else { d.new_range_title.trim().to_string() };
-                    d.ranges.push(sheetcore::protection::ProtectedRange::new(title,vec![cur_rect],&d.range_password));
-                    d.new_range_title.clear();
-                    d.range_password.clear();
-                }
-                if let Some(i)=del_pr { d.ranges.remove(i); }
-            } else if !d.ranges.is_empty() && self.net.is_none() && !self.doc.collab.room_lost {
-                ui.separator();
-                ui.label("允许编辑区域");
-                ui.add(egui::TextEdit::singleline(&mut d.range_password).password(true).hint_text("区域密码"));
-                for pr in &d.ranges {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} ({})",pr.title,pr.sqref_string()));
-                        if self.range_edit_allowed(d.scope.1,pr) {ui.label("已允许编辑");}
-                        else if ui.small_button("解锁此区域").clicked() {
-                            if pr.verify(&d.range_password) {
-                                self.doc.analysis.range_grants.push((d.scope.0,d.scope.1,pr.clone()));
-                                self.status=format!("已允许编辑区域「{}」",pr.title);
-                                d.err.clear();
-                                open=false;
-                            } else { d.err="区域密码不正确或需要 Windows 身份授权".into(); }
-                        }
-                    });
-                }
-            }
-            ui.separator();
-            ui.checkbox(&mut d.lock_wb_structure, "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）");
-            if self.wb.protection.is_some() || d.lock_wb_structure {
-                ui.horizontal(|ui| {
-                    ui.label("工作簿密码");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.wb_pw)
-                            .password(true)
-                            .hint_text("可选")
-                            .desired_width(150.0),
-                    );
-                });
-            }
-            if !d.err.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), &d.err);
-            }
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    open = false;
-                }
-            });
-        });
-        if apply {
-            if !d.unprotect && d.pw != d.confirm {
-                d.err = "两次输入的密码不一致".into();
-                self.dialogs.security.protect_dlg = Some(d);
-                return;
-            }
-            if d.unprotect && !self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p|p.verify(&d.pw)) {
-                d.err = "工作表密码不正确".into();
-                self.dialogs.security.protect_dlg = Some(d);
-                return;
-            }
-            let prior_lock = self.wb.protection.as_ref().is_some_and(|p|p.lock_structure);
-            if d.lock_wb_structure != prior_lock {
-                if let Some(wp)=self.wb.protection.as_mut() {
-                    if !wp.verify(&d.wb_pw) {
-                        d.err = "工作簿结构保护密码不正确".into();
-                        self.dialogs.security.protect_dlg = Some(d);
-                        return;
-                    }
-                    wp.lock_structure=d.lock_wb_structure;
-                    if !wp.lock_structure && !wp.lock_windows { self.wb.protection=None; }
-                } else {
-                    self.wb.protection = Some(sheetcore::protection::WorkbookProtection::new_with_password(
-                        &d.wb_pw, true, false,
-                    ));
-                }
-                self.wb.protection_dirty = true;
-                self.wb.dirty = true;
-            }
-            self.doc.analysis.range_grants.retain(|(doc,sheet,_)|(*doc,*sheet)!=d.scope);
-            let sh = self.wb.sheet_mut(self.sheet_idx);
-            if !d.unprotect && d.ranges != sh.protected_ranges {
-                sh.protected_ranges=std::mem::take(&mut d.ranges);
-                sh.protected_ranges_dirty=true;
-            }
-            if d.unprotect {
-                sh.protection = None;
-                sh.protect_dirty = true;
-                self.wb.dirty = true;
-                self.status = "已撤销工作表保护".into();
-            } else {
-                let mut p = sheetcore::protection::SheetProtection::new_with_password(&d.pw);
-                p.perms = d.perms;
-                // objects/scenarios 与「编辑对象/编辑方案」是同一件事的两种写法
-                p.objects = !d.perms.edit_objects;
-                p.scenarios = !d.perms.edit_scenarios;
-                sh.protection = Some(p);
-                sh.protect_dirty = true;
-                self.wb.dirty = true;
-                self.status = "工作表已保护".into();
-            }
-            open = false;
-        }
-        if open {
-            self.dialogs.security.protect_dlg = Some(d);
-        }
+        small_dialogs::review_security::protect_dialog(self, ctx);
     }
 
     // ---------------------------------------------------------------- 工作表视图 / 窗口
@@ -18844,182 +15182,31 @@ impl SheetApp {
 
     /// 把当前缩放/冻结/选区存成一个命名视图
     fn view_capture(&self, name: &str) -> ui_prefs::SavedView {
-        ui_prefs::SavedView {
-            name: name.to_string(),
-            sheet: self.sheet_idx,
-            zoom: self.doc.view.zoom,
-            freeze: self.wb.sheet(self.sheet_idx).freeze,
-            sel: self.sel,
-        }
+        small_dialogs::cell_sheet::view_capture(
+            &self.wb,
+            self.sheet_idx,
+            self.doc.view.zoom,
+            self.sel,
+            name,
+        )
     }
 
     /// 应用一个视图
     fn view_apply(&mut self, idx: usize) {
-        let Some(v) = self.doc.analysis.views.get(idx).cloned() else { return };
-        let target = v.sheet.min(self.wb.sheets.len().saturating_sub(1));
-        if target != self.sheet_idx && !self.switch_sheet_view(target) {
-            return;
-        }
-        self.doc.view.zoom = v.zoom.clamp(0.1, 4.0);
-        self.wb.sheet_mut(self.sheet_idx).freeze = v.freeze;
-        self.wb.sheet_mut(self.sheet_idx).freeze_dirty = true;
-        self.sel = v.sel;
-        self.sel_end = v.sel;
-        self.doc.analysis.view_active = Some(idx);
-        self.ensure_visible();
-        self.status = format!("已切换到工作表视图「{}」", v.name);
+        small_dialogs::cell_sheet::view_apply(self, idx);
     }
 
     fn view_new_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut name) = self.dialogs.cell_sheet.view_new.clone() else { return };
-        let mut open = true;
-        let mut ok = false;
-        ui_kit::window(ctx, "新建工作表视图", 360.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui_kit::field(ui, "名称", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut name)
-                            .desired_width(220.0)
-                            .hint_text("例如：看一季度"),
-                    );
-                });
-                ui.label(
-                    egui::RichText::new("保存当前缩放、冻结窗格和选区；视图存在本机（不进 xlsx）")
-                        .size(11.0)
-                        .weak(),
-                );
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
-            });
-        if ok && !name.trim().is_empty() {
-            let v = self.view_capture(name.trim());
-            // 同名覆盖
-            if let Some(i) = self.doc.analysis.views.iter().position(|x| x.name == v.name) {
-                self.doc.analysis.views[i] = v;
-                self.doc.analysis.view_active = Some(i);
-            } else {
-                self.doc.analysis.views.push(v);
-                self.doc.analysis.view_active = Some(self.doc.analysis.views.len() - 1);
-            }
-            ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
-            self.status = format!("已保存工作表视图「{}」", name.trim());
-            self.dialogs.cell_sheet.view_new = None;
-            return;
-        }
-        self.dialogs.cell_sheet.view_new = if open { Some(name) } else { None };
+        small_dialogs::cell_sheet::view_new_dialog(self, ctx);
     }
 
     fn views_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.cell_sheet.views_open {
-            return;
-        }
-        let mut open = true;
-        let mut pick: Option<usize> = None;
-        let mut del: Option<usize> = None;
-        let views = self.doc.analysis.views.clone();
-        let active = self.doc.analysis.view_active;
-        ui_kit::window(ctx, "工作表视图", 420.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                if views.is_empty() {
-                    ui.label("还没有保存的视图：用「视图 → 新建」把当前缩放/冻结/选区存下来。");
-                }
-                for (i, v) in views.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let mark = if active == Some(i) { "● " } else { "　" };
-                        if ui
-                            .selectable_label(active == Some(i), format!("{mark}{}", v.name))
-                            .clicked()
-                        {
-                            pick = Some(i);
-                        }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} 表 · {:.0}% · {}",
-                                v.sheet + 1,
-                                v.zoom * 100.0,
-                                v.freeze
-                                    .map(|(r, c)| format!("冻结 {r} 行 {c} 列"))
-                                    .unwrap_or_else(|| "无冻结".into())
-                            ))
-                            .size(11.0)
-                            .weak(),
-                        );
-                        if ui.small_button("删除").clicked() {
-                            del = Some(i);
-                        }
-                    });
-                }
-            });
-        if let Some(i) = pick {
-            self.view_apply(i);
-        }
-        if let Some(i) = del {
-            self.doc.analysis.views.remove(i);
-            self.doc.analysis.view_active = None;
-            ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
-            self.status = "已删除视图".into();
-        }
-        self.dialogs.cell_sheet.views_open = open;
+        small_dialogs::cell_sheet::views_window(self, ctx);
     }
 
     /// 取消隐藏：列出所有隐藏的表
     fn unhide_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.cell_sheet.unhide_open {
-            return;
-        }
-        let mut open = true;
-        let mut show_idx: Option<usize> = None;
-        let hidden: Vec<(usize, String)> = self
-            .wb
-            .sheets
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.hidden && !s.very_hidden)
-            .map(|(i, s)| (i, s.name.clone()))
-            .collect();
-        ui_kit::window(ctx, "取消隐藏", 340.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                if hidden.is_empty() {
-                    ui.label("当前工作簿没有可取消隐藏的工作表。");
-                }
-                for (i, name) in &hidden {
-                    if ui.selectable_label(false, name).clicked() {
-                        show_idx = Some(*i);
-                    }
-                }
-                ui.label(
-                    egui::RichText::new("选中一张表即可恢复显示（深度隐藏表需在保护/属性中解除）")
-                        .size(11.0)
-                        .weak(),
-                );
-            });
-        if let Some(i) = show_idx {
-            if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
-                self.status = "工作簿结构已受保护，无法取消隐藏工作表".into();
-                self.dialogs.cell_sheet.unhide_open = false;
-                return;
-            }
-            let sh = self.wb.sheet_mut(i);
-            sh.set_visibility(sheetcore::model::SheetVisibility::Visible);
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.status = format!("已取消隐藏「{}」", self.wb.sheet(i).name);
-            self.dialogs.cell_sheet.unhide_open = false;
-            return;
-        }
-        self.dialogs.cell_sheet.unhide_open = open;
+        small_dialogs::cell_sheet::unhide_window(self, ctx);
     }
 
     /// UI-16：把工作表移到指定插入位置（0..=len，len 为末尾），可 Ctrl+Z 撤销。
@@ -19239,89 +15426,7 @@ impl SheetApp {
 
     /// UI-16：移动或复制工作表的对话框（支持当前工作簿、其他已打开工作簿及新工作簿）。
     fn sheet_move_window(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.dialogs.cell_sheet.sheet_move_dlg else {
-            return;
-        };
-        let len = self.wb.sheets.len();
-        let src_name = self.wb.sheets.get(d.src).map(|s| s.name.clone()).unwrap_or_default();
-        let names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
-        let mut doc_choices: Vec<(Option<usize>, String)> = vec![(None, format!("当前工作簿 ({})", self.wb.title()))];
-        for (ti, slot) in self.workspace.tabs.iter().enumerate() {
-            if ti != self.workspace.active_tab {
-                if let TabSlot::Parked(p) = slot {
-                    doc_choices.push((Some(ti), p.title.clone()));
-                }
-            }
-        }
-        doc_choices.push((Some(usize::MAX), "(新工作簿)".to_string()));
-        let mut open = true;
-        let mut apply = false;
-        ui_kit::window(ctx, "移动或复制工作表", 420.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!("源工作表：{}", src_name));
-                ui.checkbox(&mut d.copy, "建立副本");
-                ui.horizontal(|ui| {
-                    ui.label("工作簿");
-                    let cur_doc_label = doc_choices
-                        .iter()
-                        .find(|(k, _)| *k == d.target_doc)
-                        .map(|(_, l)| l.clone())
-                        .unwrap_or_else(|| "当前工作簿".into());
-                    egui::ComboBox::from_id_salt("sheet_move_target_doc")
-                        .selected_text(cur_doc_label)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for (k, label) in &doc_choices {
-                                ui.selectable_value(&mut d.target_doc, *k, label);
-                            }
-                        });
-                });
-                if d.target_doc.is_none() {
-                    ui.horizontal(|ui| {
-                        ui.label("位置");
-                        let selected = if d.target >= len {
-                            "移到末尾".to_string()
-                        } else {
-                            format!("移到「{}」之前", names.get(d.target).cloned().unwrap_or_default())
-                        };
-                        egui::ComboBox::from_id_salt("sheet_move_target")
-                            .selected_text(selected)
-                            .width(240.0)
-                            .show_ui(ui, |ui| {
-                                for i in 0..=len {
-                                    let label = if i == len {
-                                        "移到末尾".to_string()
-                                    } else {
-                                        format!("移到「{}」之前", names.get(i).cloned().unwrap_or_default())
-                                    };
-                                    ui.selectable_value(&mut d.target, i, label);
-                                }
-                            });
-                    });
-                }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                });
-            });
-        if apply {
-            let ok = if let Some(tdoc) = d.target_doc {
-                self.transfer_sheet_to_workbook(d.src, tdoc, d.copy)
-            } else if d.copy {
-                self.copy_sheet_to(d.src, d.target)
-            } else {
-                self.move_sheet_to(d.src, d.target)
-            };
-            self.dialogs.cell_sheet.sheet_move_dlg = if open && !ok { Some(d) } else { None };
-            return;
-        }
-        self.dialogs.cell_sheet.sheet_move_dlg = if open { Some(d) } else { None };
+        small_dialogs::cell_sheet::sheet_move_window(self, ctx);
     }
 
     /// 标签栏和列表共用的单选行为。公式编辑与向导拾取保留原位置以便跨表取引用。
@@ -19363,67 +15468,7 @@ impl SheetApp {
 
     /// UI-16：工作表列表，带搜索定位；大量工作表时不用横向找标签。
     fn sheet_list_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.cell_sheet.sheet_list_open {
-            return;
-        }
-        let mut open = true;
-        let mut query = self.dialogs.cell_sheet.sheet_list_query.clone();
-        let mut pick: Option<usize> = None;
-        ui_kit::window(ctx, "工作表列表", 360.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("搜索");
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut query)
-                            .desired_width(ui.available_width())
-                            .hint_text("输入表名"),
-                    );
-                    ui_kit::autofocus(ui, &search);
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(360.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    let matches = self.sheet_list_matches(&query);
-                    if matches.is_empty() {
-                        ui.weak("没有匹配的工作表");
-                        return;
-                    }
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        ui.spacing_mut().interact_size.y = tokens::size::BTN_H;
-                        let pal = theme::palette();
-                        let (fill, ink) = ui_kit::active_dialog_tab_colors(pal);
-                        ui.visuals_mut().selection.bg_fill = fill;
-                        ui.visuals_mut().selection.stroke.color = ink;
-                        for i in matches {
-                            let name = &self.wb.sheets[i].name;
-                            let active = i == self.sheet_idx;
-                            let mut label = egui::RichText::new(name);
-                            if active {
-                                label = label.font(ui_kit::medium_in(ctx, 12.0)).color(ink);
-                            }
-                            let row = ui.selectable_label(active, label).on_hover_text(name);
-                            if row.clicked() {
-                                pick = Some(i);
-                            }
-                        }
-                    });
-                });
-            });
-        self.dialogs.cell_sheet.sheet_list_query = query;
-        if let Some(i) = pick {
-            if self.activate_sheet_tab(i) {
-                if self.editing.is_none() {
-                    self.status = format!("当前工作表：{}", self.wb.sheet(i).name);
-                }
-                open = false;
-            }
-        }
-        self.dialogs.cell_sheet.sheet_list_open = open;
+        small_dialogs::cell_sheet::sheet_list_window(self, ctx);
     }
 
     /// 隐藏当前工作表（至少留一张可见）
@@ -19475,91 +15520,11 @@ impl SheetApp {
     // ---------------------------------------------------------------- 辅助功能 / 批注导航
 
     fn a11y_scan(&mut self) {
-        self.dialogs.review.a11y_list = sheetcore::a11y::scan(&self.wb);
-        self.status = format!("辅助功能检查器：{} 项", self.dialogs.review.a11y_list.len());
+        small_dialogs::review_security::a11y_scan(self);
     }
 
     fn a11y_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.review.a11y_open {
-            return;
-        }
-        let mut open = true;
-        let mut jump: Option<(usize, (u32, u32))> = None;
-        let mut rescan = false;
-        let list = self.dialogs.review.a11y_list.clone();
-        ui_kit::window(ctx, "辅助功能检查器", 560.0)
-            .open(&mut open)
-            .resizable(true)
-            .default_size([560.0, 380.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let n = list.len();
-                    let a11y_pal = theme::palette();
-                    let (text, color) = if n == 0 {
-                        ("一切就绪：没有发现辅助功能问题".to_string(), a11y_pal.accent)
-                    } else {
-                        (format!("发现 {n} 项需要处理"), a11y_pal.err_fg)
-                    };
-                    ui.label(egui::RichText::new(text).size(13.0).color(color));
-                    if ui_kit::secondary_button(ui, "重新检查").clicked() {
-                        rescan = true;
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(300.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    egui::Grid::new("a11y_grid")
-                        .num_columns(4)
-                        .spacing([10.0, 4.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("工作表").size(11.0).weak());
-                            ui.label(egui::RichText::new("位置").size(11.0).weak());
-                            ui.label(egui::RichText::new("问题").size(11.0).weak());
-                            ui.label(egui::RichText::new("建议").size(11.0).weak());
-                            ui.end_row();
-                            for it in &list {
-                                ui.label(egui::RichText::new(&it.sheet_name).size(11.0));
-                                match it.at {
-                                    Some((r, c)) => {
-                                        if ui.link(cell_name(r, c)).clicked() {
-                                            jump = Some((it.sheet, (r, c)));
-                                        }
-                                    }
-                                    None => {
-                                        ui.label("—");
-                                    }
-                                }
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}：{}",
-                                        it.kind.label(),
-                                        it.detail
-                                    ))
-                                    .size(11.0),
-                                );
-                                ui.label(egui::RichText::new(it.kind.advice()).size(11.0).weak());
-                                ui.end_row();
-                            }
-                        });
-                });
-            });
-        if rescan {
-            self.a11y_scan();
-        }
-        if let Some((si, (r, c))) = jump {
-            let target = si.min(self.wb.sheets.len() - 1);
-            if target != self.sheet_idx && !self.switch_sheet_view(target) {
-                self.dialogs.review.a11y_open = open;
-                return;
-            }
-            self.sel = (r, c);
-            self.sel_end = (r, c);
-            self.ensure_visible();
-        }
-        self.dialogs.review.a11y_open = open;
+        small_dialogs::review_security::a11y_window(self, ctx);
     }
 
     fn broadcast_note_meta(
@@ -20529,339 +16494,17 @@ impl SheetApp {
 
     /// 监视窗口：列出当前表的公式单元格
     fn watch_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.formula.watch_open {
-            return;
-        }
-        let mut open = true;
-        let mut jump: Option<(u32, u32)> = None;
-        let rows: Vec<(u32, u32, String, String)> = {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let mut out = Vec::new();
-            if let Some((r1, c1, r2, c2)) = sh.used_bounds() {
-                'scan: for r in r1..=r2.min(r1 + 2000) {
-                    for c in c1..=c2.min(c1 + 200) {
-                        if let Some(cell) = sh.get(r, c) {
-                            if let Some(f) = &cell.formula {
-                                out.push((
-                                    r,
-                                    c,
-                                    f.to_string(),
-                                    sheetcore::style::format_cell_value_display(
-                                        &cell.value,
-                                        sh.style_of(r, c),
-                                        &self.wb.styles,
-                                        self.wb.date_system,
-                                    ),
-                                ));
-                                if out.len() >= 200 { break 'scan; }
-                            }
-                        }
-                    }
-                }
-            }
-            out
-        };
-        ui_kit::window(ctx, "监视窗口", 560.0)
-            .block_background(false)
-            .open(&mut open)
-            .resizable(true)
-            .default_size([560.0, 320.0])
-            .show(ctx, |ui| {
-                if rows.is_empty() {
-                    ui.label("当前表没有公式单元格。");
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(280.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    egui::Grid::new("watch_grid").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-                        ui.label(egui::RichText::new("单元格").size(11.0).weak());
-                        ui.label(egui::RichText::new("公式").size(11.0).weak());
-                        ui.label(egui::RichText::new("值").size(11.0).weak());
-                        ui.end_row();
-                        for (r, c, f, v) in &rows {
-                            if ui.link(cell_name(*r, *c)).clicked() {
-                                jump = Some((*r, *c));
-                            }
-                            ui.label(egui::RichText::new(f).monospace().size(11.0));
-                            ui.label(egui::RichText::new(v).size(11.0));
-                            ui.end_row();
-                        }
-                    });
-                });
-            });
-        if let Some((r, c)) = jump {
-            self.sel = (r, c);
-            self.sel_end = (r, c);
-            self.ensure_visible();
-        }
-        self.dialogs.formula.watch_open = open;
+        small_dialogs::what_if_formula::watch_window(self, ctx);
     }
 
     /// 缩放对话框
     fn zoom_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut z) = self.dialogs.cell_sheet.zoom_dlg else { return };
-        let mut open = true;
-        let mut ok = false;
-        ui_kit::window(ctx, "缩放", 240.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui_kit::field(ui, "百分比", |ui| {
-                    let mut v = (z * 100.0).round() as f64;
-                    if ui_kit::spin(ui, &mut v, 10.0, 400.0, 5.0, 80.0) {
-                        z = v as f32 / 100.0;
-                    }
-                });
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
-            });
-        if ok {
-            self.set_zoom(z);
-            self.dialogs.cell_sheet.zoom_dlg = None;
-        } else if open {
-            self.dialogs.cell_sheet.zoom_dlg = Some(z);
-        } else {
-            self.dialogs.cell_sheet.zoom_dlg = None;
-        }
+        small_dialogs::cell_sheet::zoom_dialog(self, ctx);
     }
 
     /// 列宽/行高对话框（表头右键 → 列宽…/行高…）
     fn size_dialog(&mut self, ctx: &egui::Context) {
-        let Some((is_col, mut value)) = self.dialogs.cell_sheet.size_dlg else { return };
-        let mut open = true;
-        let mut apply = false;
-        let title = if is_col { "列宽" } else { "行高" };
-        ui_kit::window(ctx, title, 260.0).open(&mut open).show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui_kit::field(ui, "像素", |ui| {
-                let (lo, hi) = if is_col { (0.0, 1500.0) } else { (0.0, 409.0) };
-                let mut vv = value as f64;
-                if ui_kit::spin(ui, &mut vv, lo, hi, 1.0, 72.0) {
-                    value = vv as f32;
-                }
-            });
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    open = false;
-                }
-            });
-        });
-        if apply {
-            let targets = sheetcore::layout::HiddenIndices::from_intervals(
-                self.sel_rects().into_iter().map(|(r1, c1, r2, c2)| {
-                    if is_col { (c1, c2) } else { (r1, r2) }
-                }),
-            );
-            if value <= 0.0 {
-                for &(lo, hi) in targets.intervals() {
-                    if is_col {
-                        self.set_cols_hidden_undoable(lo, hi, true);
-                    } else {
-                        self.set_rows_hidden_undoable(lo, hi, true);
-                    }
-                }
-                self.dialogs.cell_sheet.size_dlg = None;
-                return;
-            }
-            let (prot_op, prot_label) = if is_col {
-                (sheetcore::protection::ProtOp::FormatColumns, "调整列宽")
-            } else {
-                (sheetcore::protection::ProtOp::FormatRows, "调整行高")
-            };
-            if self.prot_denied(prot_op, prot_label) {
-                self.dialogs.cell_sheet.size_dlg = None;
-                return;
-            }
-            let total_len = targets.len();
-            let si = self.sheet_idx;
-            let was_shared_only = self.only_shared_cell_edits();
-            let layout_ok_before = {
-                let sh = self.wb.sheet(si);
-                !sh.layout_dirty || self.sheet_layout_is_synced(sh)
-            };
-            if is_col {
-                let mut diffs = Vec::new();
-                let mut unhide_cols = Vec::new();
-                if total_len <= 16_384 {
-                    let sh = self.wb.sheet(si);
-                    for &(c1, c2) in targets.intervals() {
-                        for c in c1..=c2 {
-                            let old = sh.cols.size(c);
-                            if (old - value).abs() > 0.01 {
-                                diffs.push((c, Some(old), Some(value)));
-                            }
-                            if sh.hidden_cols.contains(&c) {
-                                unhide_cols.push((c, true, false));
-                            }
-                        }
-                    }
-                }
-                let sh = self.wb.sheet_mut(si);
-                sh.cols.set_many(
-                    targets
-                        .intervals()
-                        .iter()
-                        .flat_map(|&(c1, c2)| (c1..=c2).map(|c| (c, value))),
-                );
-                if !unhide_cols.is_empty() {
-                    for &(c1, c2) in targets.intervals() {
-                        sh.hidden_cols.remove_range(c1, c2);
-                    }
-                }
-                sh.layout_dirty = true;
-                if !diffs.is_empty() || !unhide_cols.is_empty() {
-                    if let Some(net) = self.net.as_ref() {
-                        let mut synced = layout_ok_before;
-                        if !unhide_cols.is_empty() {
-                            synced &= net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::HiddenCols(
-                                    unhide_cols.iter().map(|&(c, _, _)| (c, false)).collect(),
-                                ),
-                            );
-                        }
-                        if !diffs.is_empty() {
-                            synced &= net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::ColWidths(
-                                    diffs.iter().map(|&(c, _, _)| (c, value)).collect(),
-                                ),
-                            );
-                        }
-                        self.mark_sheet_layout_synced(si, synced);
-                    }
-                    self.commit_meta_tx(
-                        "调整列宽",
-                        (si, self.sel.0, self.sel.1),
-                        sheetcore::undo::MetaEdit {
-                            sheet: si,
-                            col_widths: diffs,
-                            hidden_cols: unhide_cols,
-                            ..Default::default()
-                        },
-                        sheetcore::tx::RecalcScope::None,
-                        false,
-                        Vec::new(),
-                    );
-                } else {
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
-                }
-                self.status = format!("列宽 {:.0} 像素", value);
-            } else {
-                const MAX_COLLAB_ROW_META: usize = 100_000;
-                let mut diffs = Vec::new();
-                let mut unhide_rows = Vec::new();
-                if self.net.is_some() {
-                    let sh = self.wb.sheet(si);
-                    for &(r1, r2) in targets.intervals() {
-                        for r in r1..=r2 {
-                            let old = sh.rows.size(r);
-                            if (old - value).abs() > 0.01 {
-                                if diffs.len() >= MAX_COLLAB_ROW_META {
-                                    self.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
-                                    self.dialogs.cell_sheet.size_dlg = None;
-                                    return;
-                                }
-                                diffs.push((r, Some(old), Some(value)));
-                            }
-                            if sh.hidden_rows_user.contains(&r) {
-                                if unhide_rows.len() >= MAX_COLLAB_ROW_META {
-                                    self.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
-                                    self.dialogs.cell_sheet.size_dlg = None;
-                                    return;
-                                }
-                                unhide_rows.push((r, true, false));
-                            }
-                        }
-                    }
-                } else if total_len <= 200_000 {
-                    let sh = self.wb.sheet(si);
-                    for &(r1, r2) in targets.intervals() {
-                        for r in r1..=r2 {
-                            let old = sh.rows.size(r);
-                            if (old - value).abs() > 0.01 {
-                                diffs.push((r, Some(old), Some(value)));
-                            }
-                            if sh.hidden_rows_user.contains(&r) {
-                                unhide_rows.push((r, true, false));
-                            }
-                        }
-                    }
-                }
-                let sh = self.wb.sheet_mut(si);
-                sh.rows.set_many(
-                    targets
-                        .intervals()
-                        .iter()
-                        .flat_map(|&(r1, r2)| (r1..=r2).map(|r| (r, value))),
-                );
-                if !unhide_rows.is_empty() || total_len > 200_000 {
-                    for &(r1, r2) in targets.intervals() {
-                        sh.hidden_rows_user.remove_range(r1, r2);
-                    }
-                }
-                sh.layout_dirty = true;
-                if !diffs.is_empty() || !unhide_rows.is_empty() {
-                    if let Some(net) = self.net.as_ref() {
-                        let mut synced = layout_ok_before;
-                        if !unhide_rows.is_empty() {
-                            synced &= net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::HiddenRows(
-                                    unhide_rows.iter().map(|&(r, _, _)| (r, false)).collect(),
-                                ),
-                            );
-                        }
-                        if !diffs.is_empty() {
-                            synced &= net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::RowHeights(
-                                    diffs.iter().map(|&(r, _, _)| (r, value)).collect(),
-                                ),
-                            );
-                        }
-                        self.mark_sheet_layout_synced(si, synced);
-                    }
-                    self.commit_meta_tx(
-                        "调整行高",
-                        (si, self.sel.0, self.sel.1),
-                        sheetcore::undo::MetaEdit {
-                            sheet: si,
-                            row_heights: diffs,
-                            hidden_rows_user: unhide_rows,
-                            ..Default::default()
-                        },
-                        sheetcore::tx::RecalcScope::None,
-                        false,
-                        Vec::new(),
-                    );
-                } else {
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
-                }
-                self.status = format!("行高 {:.0} 像素", value);
-            }
-            if was_shared_only && self.is_delegated_collab_client() {
-                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-            }
-            open = false;
-        }
-        if !open {
-            self.dialogs.cell_sheet.size_dlg = None;
-        } else {
-            self.dialogs.cell_sheet.size_dlg = Some((is_col, value));
-        }
+        small_dialogs::cell_sheet::size_dialog(self, ctx);
     }
 
     fn backstage_ui(&mut self, ctx: &egui::Context) {
@@ -21330,193 +16973,8 @@ impl SheetApp {
     }
 
     fn toolbar_cf_items(&mut self, ui: &mut egui::Ui) {
-        
-            ui.set_min_width(260.0);
-            ui.menu_button("突出显示单元格规则", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("大于");
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(60.0));
-                    if ui.button("应用").clicked() {
-                        let v = self.dialogs.cell_sheet.cf_v1.clone();
-                        let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-                        self.add_cf(sheetcore::cf::CfKind::CellIs {
-                            op: sheetcore::cf::CfOp::Greater,
-                            a: v,
-                            b: String::new(),
-                            dxf: d,
-                        });
-                        ui.close_menu();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("小于");
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(60.0));
-                    if ui.button("应用").clicked() {
-                        let v = self.dialogs.cell_sheet.cf_v1.clone();
-                        let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-                        self.add_cf(sheetcore::cf::CfKind::CellIs {
-                            op: sheetcore::cf::CfOp::Less,
-                            a: v,
-                            b: String::new(),
-                            dxf: d,
-                        });
-                        ui.close_menu();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("等于");
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(60.0));
-                    if ui.button("应用").clicked() {
-                        let v = self.dialogs.cell_sheet.cf_v1.clone();
-                        let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-                        self.add_cf(sheetcore::cf::CfKind::CellIs {
-                            op: sheetcore::cf::CfOp::Equal,
-                            a: v,
-                            b: String::new(),
-                            dxf: d,
-                        });
-                        ui.close_menu();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("介于");
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(50.0));
-                    ui.label("与");
-                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v2).desired_width(50.0));
-                    if ui.button("应用").clicked() {
-                        let (a, b) = (self.dialogs.cell_sheet.cf_v1.clone(), self.dialogs.cell_sheet.cf_v2.clone());
-                        let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-                        self.add_cf(sheetcore::cf::CfKind::CellIs {
-                            op: sheetcore::cf::CfOp::Between,
-                            a,
-                            b,
-                            dxf: d,
-                        });
-                        ui.close_menu();
-                    }
-                });
-            });
-            ui.menu_button("项目选取规则", |ui| {
-                if ui.button("前 10 项").clicked() {
-                    let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-                    self.add_cf(sheetcore::cf::CfKind::Top { top: true, n: 10, percent: false, dxf: d });
-                    ui.close_menu();
-                }
-                if ui.button("后 10 项").clicked() {
-                    let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-                    self.add_cf(sheetcore::cf::CfKind::Top { top: false, n: 10, percent: false, dxf: d });
-                    ui.close_menu();
-                }
-                if ui.button("高于平均值").clicked() {
-                    let d = self.cf_dxf(false, Some([0, 97, 0]), Some([198, 239, 206]));
-                    self.add_cf(sheetcore::cf::CfKind::Avg { above: true, dxf: d });
-                    ui.close_menu();
-                }
-                if ui.button("低于平均值").clicked() {
-                    let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-                    self.add_cf(sheetcore::cf::CfKind::Avg { above: false, dxf: d });
-                    ui.close_menu();
-                }
-            });
-            ui.menu_button("数据条", |ui| {
-                for (label, rgb) in [
-                    ("蓝色", [99u8, 142u8, 198u8]),
-                    ("绿色", [99, 190, 123]),
-                    ("红色", [248, 105, 107]),
-                    ("橙色", [255, 166, 76]),
-                ] {
-                    if ui.button(label).clicked() {
-                        self.add_cf(sheetcore::cf::CfKind::bar_default(
-                            rgb,
-                            sheetcore::cf::Cfvo::min(),
-                            sheetcore::cf::Cfvo::max(),
-                        ));
-                        ui.close_menu();
-                    }
-                }
-            });
-            ui.menu_button("图标集", |ui| {
-                for (label, set) in [
-                    ("三色交通灯", "3TrafficLights1"),
-                    ("三色箭头", "3Arrows"),
-                    ("五色箭头", "5Arrows"),
-                    ("四色等级", "4Rating"),
-                    ("五色等级", "5Rating"),
-                    ("三色旗帜", "3Flags"),
-                    ("三色符号", "3Symbols"),
-                    ("四分之一圆", "5Quarters"),
-                ] {
-                    if ui.button(label).clicked() {
-                        let levels = set.chars().next().unwrap().to_digit(10).unwrap_or(3) as usize;
-                        // 图标集分档在 Excel 里是 percent（不是绝对值）
-                        let mut th = vec![sheetcore::cf::Cfvo::min()];
-                        for i in 1..levels {
-                            th.push(sheetcore::cf::Cfvo::new(
-                                sheetcore::cf::CfvoKind::Percent,
-                                (i as f64) * 100.0 / levels as f64,
-                            ));
-                        }
-                        self.add_cf(sheetcore::cf::CfKind::IconSet {
-                            set: set.to_string(),
-                            reverse: false,
-                            thresholds: th,
-                            show_value: true,
-                        });
-                        ui.close_menu();
-                    }
-                }
-            });
-            ui.menu_button("色阶", |ui| {
-                if ui.button("绿-黄-红").clicked() {
-                    self.add_cf(sheetcore::cf::CfKind::Scale {
-                        points: vec![
-                            (sheetcore::cf::Cfvo::min(), [99, 190, 123]),
-                            (sheetcore::cf::Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0), [255, 235, 132]),
-                            (sheetcore::cf::Cfvo::max(), [248, 105, 107]),
-                        ],
-                    });
-                    ui.close_menu();
-                }
-                if ui.button("红-黄-绿").clicked() {
-                    self.add_cf(sheetcore::cf::CfKind::Scale {
-                        points: vec![
-                            (sheetcore::cf::Cfvo::min(), [248, 105, 107]),
-                            (sheetcore::cf::Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0), [255, 235, 132]),
-                            (sheetcore::cf::Cfvo::max(), [99, 190, 123]),
-                        ],
-                    });
-                    ui.close_menu();
-                }
-                if ui.button("蓝-白-红").clicked() {
-                    self.add_cf(sheetcore::cf::CfKind::Scale {
-                        points: vec![
-                            (sheetcore::cf::Cfvo::min(), [93, 135, 202]),
-                            (sheetcore::cf::Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0), [255, 255, 255]),
-                            (sheetcore::cf::Cfvo::max(), [248, 105, 107]),
-                        ],
-                    });
-                    ui.close_menu();
-                }
-            });
-            ui.separator();
-            if ui.button("新建自定义规则（公式 / 日期 / 自定义前N项）...").clicked() {
-                self.open_cf_new_rule_dlg();
-                ui.close_menu();
-            }
-            if ui.button("管理规则...").clicked() {
-                self.dialogs.cell_sheet.cf_mgr = true;
-                ui.close_menu();
-            }
-            if ui.button("清除所选范围的条件格式").clicked() {
-                self.clear_cf();
-                ui.close_menu();
-            }
-            ui.separator();
-            let n = self.wb.sheet(self.sheet_idx).cf.blocks.len();
-            ui.label(format!("当前工作表有 {n} 条规则"));
-        
+        small_dialogs::cell_sheet::toolbar_cf_items(self, ui);
     }
-
 
     /// 数据验证菜单
     fn toolbar_dv(&mut self, ui: &mut egui::Ui) {
@@ -21524,368 +16982,36 @@ impl SheetApp {
     }
 
     fn toolbar_dv_items(&mut self, ui: &mut egui::Ui) {
-        
-            if ui.button("圈释无效数据").clicked() {
-                self.show_invalid(ui.ctx());
-                ui.close_menu();
-            }
-            if ui.button("清除圈释").clicked() {
-                self.doc.analysis.circle_invalid = false;
-                self.caches.invalid_cells.clear();
-                ui.close_menu();
-            }
-            ui.separator();
-            ui.set_min_width(200.0);
-            if ui.button("设置…").clicked() {
-                self.open_dv_dialog();
-                ui.close_menu();
-            }
-            if ui.button("导出免加载项 Excel 多选副本…").clicked() {
-                ui.close_menu();
-                if let Some(path) = self.pick_excel_multiselect_copy_path() {
-                    self.start_excel_multiselect_copy(path);
-                }
-            }
-            if ui.button("清除所选范围的验证").clicked() {
-                self.clear_dv_in_sel();
-                ui.close_menu();
-            }
-            ui.separator();
-            let n = self.wb.sheet(self.sheet_idx).dv.len();
-            ui.label(format!("当前工作表 {n} 条验证"));
-        
+        small_dialogs::cell_sheet::toolbar_dv_items(self, ui);
     }
 
     pub(crate) fn open_dv_dialog(&mut self) {
-        self.interaction.dv_open = None;
-        let rects = self.sel_rects();
-        let (r1, c1, _, _) = self.sel_rect();
-        let sh = self.wb.sheet(self.sheet_idx);
-        let found = sheetcore::dv::find(&sh.dv, self.sel.0, self.sel.1)
-            .or_else(|| sheetcore::dv::find(&sh.dv, r1, c1))
-            .or_else(|| {
-                sh.dv.iter().find(|rule| {
-                    rule.ranges.iter().any(|&(ar1, ac1, ar2, ac2)| {
-                        rects.iter().any(|&(br1, bc1, br2, bc2)| {
-                            ar1 <= br2 && br1 <= ar2 && ac1 <= bc2 && bc1 <= ac2
-                        })
-                    })
-                })
-            })
-            .cloned();
-        let mut meta = DvEditMeta {
-            rects: rects.clone(),
-            ..Default::default()
-        };
-        let mut draft = if let Some(orig) = found {
-            let same_ranges: Vec<(u32, u32, u32, u32)> = sh
-                .dv
-                .iter()
-                .filter(|r| r.same_rule(&orig))
-                .flat_map(|r| r.ranges.iter().copied())
-                .collect();
-            meta.extend_notice = !validation::ranges_cover_rects(&same_ranges, &rects);
-            meta.has_other_same = !validation::ranges_cover_rects(&rects, &same_ranges);
-            meta.source_rule = Some(orig.clone());
-            orig
-        } else {
-            sheetcore::dv::DataValidation::default()
-        };
-        if draft.kind == sheetcore::dv::DvKind::List {
-            let stripped = {
-                let trimmed = draft.f1.trim();
-                trimmed
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .filter(|inner| {
-                        !inner.contains('"') && self.normalize_dv_list_source(inner) == trimmed
-                    })
-                    .map(str::to_owned)
-            };
-            if let Some(inner) = stripped {
-                draft.f1 = inner;
-            }
-        }
-        draft.ranges = rects;
-        self.dialogs.data.dv_edit_meta = meta;
-        self.dialogs.data.dv_edit = Some(draft);
+        small_dialogs::cell_sheet::open_dv_dialog(self);
     }
 
+    #[cfg(test)]
     fn resolve_dv_dialog_target_rects(
         &self,
         meta: &DvEditMeta,
         draft_ranges: &[(u32, u32, u32, u32)],
     ) -> Vec<(u32, u32, u32, u32)> {
-        let base_rects = if !meta.rects.is_empty() {
-            meta.rects.clone()
-        } else if !draft_ranges.is_empty() {
-            draft_ranges.to_vec()
-        } else {
-            self.sel_rects()
-        };
-        if meta.apply_to_same
-            && let Some(orig) = &meta.source_rule
-        {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let mut target_rects: Vec<(u32, u32, u32, u32)> = sh
-                .dv
-                .iter()
-                .filter(|d| d.same_rule(orig))
-                .flat_map(|d| d.ranges.iter().copied())
-                .collect();
-            target_rects.extend(base_rects);
-            target_rects
-        } else {
-            base_rects
-        }
+        small_dialogs::cell_sheet::resolve_dv_dialog_target_rects(
+            &self.wb,
+            self.sheet_idx,
+            self.sel_rects(),
+            meta,
+            draft_ranges,
+        )
     }
 
-    fn split_dv_sheet_ref(text: &str) -> Option<(&str, &str)> {
-        let bytes = text.as_bytes();
-        let mut in_quote = false;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\'' => {
-                    if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_quote = !in_quote;
-                }
-                b'!' if !in_quote => {
-                    return Some((&text[..i], &text[i + 1..]));
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        None
-    }
-
-    fn is_axis_range_ref(s: &str) -> bool {
-        let Some((left, right)) = s.trim().split_once(':') else {
-            return false;
-        };
-        let l = left.trim().trim_start_matches('$');
-        let r = right.trim().trim_start_matches('$');
-        if l.is_empty() || r.is_empty() {
-            return false;
-        }
-        let col_pair = l.len() <= 3
-            && r.len() <= 3
-            && l.bytes().all(|b| b.is_ascii_alphabetic())
-            && r.bytes().all(|b| b.is_ascii_alphabetic());
-        let row_pair = l.len() <= 7
-            && r.len() <= 7
-            && l.bytes().all(|b| b.is_ascii_digit())
-            && r.bytes().all(|b| b.is_ascii_digit())
-            && l.parse::<u32>().is_ok_and(|n| (1..=sheetcore::sync::MAX_ROWS).contains(&n))
-            && r.parse::<u32>().is_ok_and(|n| (1..=sheetcore::sync::MAX_ROWS).contains(&n));
-        col_pair || row_pair
-    }
-
-    fn is_dv_list_ref(&self, s: &str) -> bool {
-        let t = s.trim();
-        if t.is_empty() {
-            return false;
-        }
-        if Self::parse_rect(t).is_some() || Self::is_axis_range_ref(t) {
-            return true;
-        }
-        if let Some((sheet_part, ref_part)) = Self::split_dv_sheet_ref(t) {
-            let ref_valid = Self::parse_rect(ref_part).is_some() || Self::is_axis_range_ref(ref_part);
-            if !ref_valid {
-                return false;
-            }
-            let sp = sheet_part.trim();
-            let clean_sheet = sp
-                .strip_prefix('\'')
-                .and_then(|x| x.strip_suffix('\''))
-                .map(|x| x.replace("''", "'"))
-                .unwrap_or_else(|| sp.to_string());
-            if self
-                .wb
-                .sheets
-                .iter()
-                .any(|sh| sh.name.eq_ignore_ascii_case(&clean_sheet))
-            {
-                return true;
-            }
-            if !clean_sheet.is_empty() && !clean_sheet.contains([',', '，']) {
-                return true;
-            }
-        }
-        false
-    }
-
+    #[cfg(test)]
     fn normalize_dv_list_source(&self, raw: &str) -> String {
-        let t = raw.trim();
-        if t.is_empty() {
-            return String::new();
-        }
-        if t.starts_with('=') {
-            return t.to_string();
-        }
-        if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-            return t.to_string();
-        }
-        let is_defined_name = self
-            .wb
-            .names
-            .iter()
-            .any(|(n, _, _)| n.eq_ignore_ascii_case(t));
-        // OOXML stores formulas without the editor's leading '='. Commas inside
-        // a function call are arguments, while top-level commas delimit choices.
-        let is_dynamic = t.contains('(')
-            && sheetcore::dv::inline_list_literal(t).is_none()
-            && matches!(
-                sheetcore::formula::parse(t),
-                Ok(sheetcore::formula::Node::Func(..) | sheetcore::formula::Node::DynRange(..))
-            );
-        if is_defined_name || self.is_dv_list_ref(t) || is_dynamic {
-            return t.to_string();
-        }
-        format!("\"{}\"", t.replace('，', ","))
+        small_dialogs::cell_sheet::normalize_dv_list_source(&self.wb, raw)
     }
 
     /// 数据验证对话框
     fn dv_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.dialogs.data.dv_edit.take() else { return };
-        let tab_id = egui::Id::new("data_validation_tab");
-        let mut export_copy = false;
-        let mut open = true;
-        let mut apply = false;
-        let mut cancel = false;
-        let mut reset_all = false;
-        ui_kit::window(ctx, "数据验证", 420.0)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let mut tab = ctx.data(|d| d.get_temp::<u8>(tab_id)).unwrap_or_default();
-                ui_kit::dialog_tabs(ui, &mut tab, &["设置", "输入提示", "出错警告"]);
-                ctx.data_mut(|d| d.insert_temp(tab_id, tab));
-                ui.vertical(|ui| {
-                    ui.set_min_height(176.0);
-                    match tab {
-                        0 => {
-                            use sheetcore::dv::{DvKind, DvOp};
-                            if self.dialogs.data.dv_edit_meta.extend_notice {
-                                ui.colored_label(
-                                    theme::palette().accent,
-                                    "选区包含已有验证规则，点击「确定」将扩展到整个选区",
-                                );
-                            }
-                            dv_choice(ui, "允许", &mut draft.kind, &[
-                                DvKind::Any, DvKind::Whole, DvKind::Decimal, DvKind::List,
-                                DvKind::Date, DvKind::Time, DvKind::TextLength, DvKind::Custom,
-                            ], DvKind::label);
-                            match draft.kind {
-                                DvKind::Whole | DvKind::Decimal | DvKind::Date | DvKind::Time | DvKind::TextLength => {
-                                    dv_choice(ui, "数据", &mut draft.op, &[
-                                        DvOp::Between, DvOp::NotBetween, DvOp::Equal, DvOp::NotEqual,
-                                        DvOp::Greater, DvOp::Less, DvOp::GreaterEq, DvOp::LessEq,
-                                    ], DvOp::label);
-                                    let paired = draft.op.needs_pair();
-                                    dv_text(ui, if paired { "最小值" } else { "值" }, &mut draft.f1, "");
-                                    if paired {
-                                        dv_text(ui, "最大值", &mut draft.f2, "");
-                                    }
-                                }
-                                DvKind::List => {
-                                    dv_text(ui, "来源", &mut draft.f1, "甲,乙,丙 或 $A$1:$A$5");
-                                    ui.checkbox(&mut draft.show_dropdown, "显示下拉箭头");
-                                    ui.checkbox(&mut draft.multi_select, "允许多选");
-                                    if draft.multi_select {
-                                        export_copy = ui.button("确定并导出免加载项 Excel 副本…")
-                                            .on_hover_text("在副本的下拉框中选择下一步的完整结果，追加或移除一项")
-                                            .clicked();
-                                    }
-                                    if draft.multi_select && ui.button("导出 Windows Excel 多选加载项…")
-                                        .on_hover_text("安装后，在桌面 Excel 下拉中再次选取即可追加或移除一项").clicked() {
-                                        match excel_multiselect_addin::export() {
-                                            Ok(Some(dir)) => self.status = format!("已导出 Excel 多选加载项：{}", dir.display()),
-                                            Ok(None) => {}
-                                            Err(e) => self.status = e.to_string(),
-                                        }
-                                    }
-                                }
-                                DvKind::Custom => {
-                                    dv_text(ui, "公式", &mut draft.f1, "例如 MOD(A1,2)=0");
-                                }
-                                DvKind::Any => {}
-                            }
-                            ui.checkbox(&mut draft.allow_blank, "忽略空值");
-                            if self.dialogs.data.dv_edit_meta.has_other_same {
-                                ui.checkbox(
-                                    &mut self.dialogs.data.dv_edit_meta.apply_to_same,
-                                    "对有同样设置的其它所有单元格应用这些更改",
-                                );
-                            }
-                        }
-                        1 => {
-                            ui.checkbox(&mut draft.show_prompt, "显示输入提示");
-                            dv_text(ui, "提示标题", &mut draft.prompt_title, "");
-                            dv_text(ui, "提示内容", &mut draft.prompt_msg, "");
-                        }
-                        _ => {
-                            use sheetcore::dv::DvStyle;
-                            ui.checkbox(&mut draft.show_error, "显示错误警告");
-                            ui.add_enabled_ui(draft.show_error, |ui| {
-                                dv_choice(ui, "样式", &mut draft.error_style, &[
-                                    DvStyle::Stop, DvStyle::Warning, DvStyle::Information,
-                                ], DvStyle::label);
-                            });
-                            dv_text(ui, "出错标题", &mut draft.error_title, "");
-                            dv_text(ui, "出错说明", &mut draft.error_msg, "");
-                        }
-                    }
-                });
-                ui_kit::footer(ui, |ui| {
-                    reset_all = ui_kit::secondary_button(ui, "全部清除").clicked();
-                    cancel = ui_kit::secondary_button(ui, "取消").clicked();
-                    apply = ui_kit::primary_button(ui, "确定").clicked();
-                });
-            });
-        if reset_all {
-            let ranges = std::mem::take(&mut draft.ranges);
-            draft = sheetcore::dv::DataValidation {
-                ranges,
-                ..Default::default()
-            };
-            self.dialogs.data.dv_edit_meta.extend_notice = false;
-        }
-        let export_path = if export_copy { self.pick_excel_multiselect_copy_path() } else { None };
-        apply |= export_path.is_some();
-        if apply || cancel || !open {
-            ctx.data_mut(|d| d.remove::<u8>(tab_id));
-        }
-        if apply {
-            let meta = std::mem::take(&mut self.dialogs.data.dv_edit_meta);
-            if draft.kind == sheetcore::dv::DvKind::List {
-                draft.f1 = self.normalize_dv_list_source(&draft.f1);
-            }
-            let target_rects = self.resolve_dv_dialog_target_rects(&meta, &draft.ranges);
-            let clearing = draft.kind == sheetcore::dv::DvKind::Any;
-            let rule = (!clearing).then_some(draft);
-            if self.replace_validation_rules(&target_rects, rule) {
-                if self.net.is_none() {
-                    self.status = if clearing {
-                        "已清除数据验证".into()
-                    } else {
-                        "已设置数据验证".into()
-                    };
-                }
-                if let Some(path) = export_path {
-                    self.start_excel_multiselect_copy(path);
-                }
-            }
-        } else if cancel || !open {
-            self.dialogs.data.dv_edit_meta = DvEditMeta::default();
-        } else {
-            self.dialogs.data.dv_edit = Some(draft);
-        }
+        small_dialogs::cell_sheet::dv_dialog(self, ctx);
     }
 
 
@@ -22178,37 +17304,14 @@ impl SheetApp {
             self.status = "目标工作表已改变，请重新取数".into();
             return;
         }
-        let mut open = true;
-        let mut apply = false;
-        let mut cancel = false;
-        ui_kit::window(ctx, "从另一张表取数", 320.0)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(320.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label("格式：表名!A1:C10");
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("销售!A1:C100"),
-                );
-                ui_kit::autofocus(ui, &r);
-                ui.add_space(4.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        cancel = ui_kit::secondary_button(ui, "取消").clicked();
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                            apply = true;
-                        }
-                    });
-                });
-            });
-        if apply {
-            self.start_sheet_link(&text, target);
-        } else if open && !cancel {
-            self.dialogs.formula.link_dlg = Some((target, text));
+        match small_dialogs::what_if_formula::draw_link_dialog(ctx, &mut text) {
+            small_dialogs::what_if_formula::LinkDialogOutcome::Apply => {
+                self.start_sheet_link(&text, target);
+            }
+            small_dialogs::what_if_formula::LinkDialogOutcome::KeepOpen => {
+                self.dialogs.formula.link_dlg = Some((target, text));
+            }
+            small_dialogs::what_if_formula::LinkDialogOutcome::Close => {}
         }
     }
 
@@ -22316,46 +17419,11 @@ impl SheetApp {
 
     /// 运行宏的输入框
     fn macro_run_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut text) = self.dialogs.collab_chart_app.macro_run_dlg.take() else { return };
-        let mut open = true;
-        let mut apply = false;
-        ui_kit::window(ctx, "用本机 Excel 执行宏", 380.0)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(360.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("安全提示：VBA 宏可访问本机文件与系统接口，请仅运行来自可信来源的工作簿宏。")
-                        .size(11.0)
-                        .color(Color32::from_rgb(180, 83, 9)),
-                );
-                ui.label(
-                    egui::RichText::new("本应用不内置宏引擎，只把宏名转交本机 Excel 在隔离副本中后台执行（60 秒超时保护）。")
-                        .size(11.0)
-                        .weak(),
-                );
-                ui.label("填宏名，例如 Module1.MyMacro");
-                ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Module1.MyMacro"),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("运行").clicked() {
-                        apply = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        ui.close_menu();
-                    }
-                });
-            });
-        if apply {
-            self.run_macro_via_excel(&text);
-            return;
-        }
-        if open {
-            self.dialogs.collab_chart_app.macro_run_dlg = Some(text);
+        if let Some(name) = small_dialogs::what_if_formula::macro_run_dialog(
+            ctx,
+            &mut self.dialogs.collab_chart_app.macro_run_dlg,
+        ) {
+            self.run_macro_via_excel(&name);
         }
     }
 
@@ -23039,132 +18107,21 @@ impl SheetApp {
 
     /// 把比较工作簿临时换进状态里画一帧，再换回来（主/副窗格各自持久化 cf_stats、cf_cache 与 Rules，不再每帧清空）
     fn draw_compare_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(mut cmp) = self.doc.compare.compare.take() else { return };
-        let (cmp_wb, cmp_sheet, cmp_scroll) = (std::mem::take(&mut cmp.0), cmp.1, cmp.2);
-        let saved_wb = std::mem::replace(&mut self.wb, cmp_wb);
-        let saved_sheet = self.sheet_idx;
-        let saved_scroll = self.doc.view.scroll;
-        let saved_sel = self.sel;
-        let saved_sel_end = self.sel_end;
-        let mut cmp_cf_gen = self.caches.normal_page_breaks.compare_cf_gen;
-        let mut cmp_cf_stats = std::mem::take(&mut self.caches.normal_page_breaks.compare_cf_stats);
-        let mut cmp_cf_cache = self.caches.normal_page_breaks.compare_cf_cache.take();
-        let mut cmp_cf_inputs = self
-            .caches.normal_page_breaks
-            .compare_cf_inputs
-            .take()
-            .unwrap_or_default();
-        std::mem::swap(&mut self.caches.cf_stats_gen, &mut cmp_cf_gen);
-        std::mem::swap(&mut self.caches.cf_stats, &mut cmp_cf_stats);
-        std::mem::swap(&mut self.caches.cf_cache, &mut cmp_cf_cache);
-        std::mem::swap(&mut self.caches.cf_inputs, &mut cmp_cf_inputs);
-        self.sheet_idx = cmp_sheet;
-        self.doc.view.scroll = cmp_scroll;
-        self.sel = (0, 0);
-        self.sel_end = (0, 0);
-        if self.doc.compare.compare_sync {
-            self.doc.view.scroll.y = saved_scroll.y;
-        }
-        self.draw_grid_pane(ui, ctx, true);
-        let used_scroll = self.doc.view.scroll;
-        cmp.0 = std::mem::replace(&mut self.wb, saved_wb);
-        cmp.2 = used_scroll;
-        self.sheet_idx = saved_sheet;
-        self.doc.view.scroll = saved_scroll;
-        self.sel = saved_sel;
-        self.sel_end = saved_sel_end;
-        std::mem::swap(&mut self.caches.cf_stats_gen, &mut cmp_cf_gen);
-        std::mem::swap(&mut self.caches.cf_stats, &mut cmp_cf_stats);
-        std::mem::swap(&mut self.caches.cf_cache, &mut cmp_cf_cache);
-        std::mem::swap(&mut self.caches.cf_inputs, &mut cmp_cf_inputs);
-        self.caches.normal_page_breaks.compare_cf_gen = cmp_cf_gen;
-        self.caches.normal_page_breaks.compare_cf_stats = cmp_cf_stats;
-        self.caches.normal_page_breaks.compare_cf_cache = cmp_cf_cache;
-        self.caches.normal_page_breaks.compare_cf_inputs = Some(cmp_cf_inputs);
-        self.doc.compare.compare = Some(cmp);
+        small_dialogs::workspace_info::draw_compare_pane(self, ui, ctx);
     }
 
     /// 独立窗口里的比较视图
     fn show_compare_window(&mut self, ctx: &egui::Context) {
-        if self.doc.compare.compare.is_none() || !self.doc.compare.compare_window {
-            return;
-        }
-        let title = format!(
-            "比较 - {}",
-            self.doc.compare.compare.as_ref().map(|c| c.0.title()).unwrap_or_default()
-        );
-        let vp = egui::ViewportId::from_hash_of("sheet_compare");
-        let builder = egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([1000.0, 720.0])
-            .with_min_inner_size([420.0, 300.0]);
-        let mut closed = false;
-        if std::env::var("SC_DUMP").is_ok() {
-            eprintln!("[win] 打开独立比较窗口");
-        }
-        ctx.show_viewport_immediate(vp, builder, |ctx, _class| {
-            egui::TopBottomPanel::top("cmp_bar").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("只读视图").small(),
-                    );
-                    if self.doc.compare.compare.as_ref().map(|c| c.0.sheets.len() > 1).unwrap_or(false) {
-                        let mut pick = self.doc.compare.compare.as_ref().map(|c| c.1).unwrap_or(0);
-                        let names: Vec<String> = self
-                            .doc.compare.compare
-                            .as_ref()
-                            .map(|c| c.0.sheets.iter().map(|s| s.name.clone()).collect())
-                            .unwrap_or_default();
-                        egui::ComboBox::from_id_salt("cmp_sheet")
-                            .selected_text(names.get(pick).cloned().unwrap_or_default())
-                            .show_ui(ui, |ui| {
-                                for (i, n) in names.iter().enumerate() {
-                                    if ui.selectable_label(pick == i, n).clicked() {
-                                        pick = i;
-                                    }
-                                }
-                            });
-                        if let Some(c) = self.doc.compare.compare.as_mut() {
-                            c.1 = pick;
-                        }
-                    }
-                    let mut sync = self.doc.compare.compare_sync;
-                    if ui.checkbox(&mut sync, "同步纵向滚动").changed() {
-                        self.doc.compare.compare_sync = sync;
-                    }
-                });
-            });
-            egui::CentralPanel::default().show(ctx, |ui| {
-                self.draw_compare_pane(ui, ctx);
-            });
-            if ctx.input(|i| i.viewport().close_requested()) {
-                closed = true;
-            }
-        });
-        if closed {
-            self.doc.compare.compare_window = false;
-            self.doc.compare.compare = None;
-            self.caches.normal_page_breaks.reset_compare_cache();
-            self.status = "已关闭比较窗口".into();
-        }
+        small_dialogs::workspace_info::show_compare_window(self, ctx);
     }
 
     /// 选一个文件放到右半边
     fn open_compare(&mut self) {
-        let picked = rfd::FileDialog::new()
-            .add_filter("Excel 文件", &["xlsx", "xlsm", "xls"])
-            .set_title("选择要并排比较的文件")
-            .pick_file();
-        let Some(path) = picked else { return };
-        match sheetcore::xlsx::load(&path) {
-            Ok(wb) => {
-                let n = wb.sheets.len();
-                self.doc.compare.compare = Some((wb, 0, Vec2::ZERO));
-                self.caches.normal_page_breaks.reset_compare_cache();
-                self.status = format!("并排比较：{}（{n} 张表，只读）", path.display());
-            }
-            Err(e) => self.status = format!("打开失败：{e}"),
-        }
+        small_dialogs::workspace_info::open_compare(
+            &mut self.doc.compare,
+            &mut self.caches,
+            &mut self.status,
+        );
     }
 
     fn set_page<F: Fn(&mut sheetcore::page::PageSetup)>(&mut self, f: F) {
@@ -23463,134 +18420,21 @@ impl SheetApp {
 
     /// 读宏代码，开窗口
     fn open_macro_view(&mut self) {
-        let Some(path) = self.wb.path.clone() else {
-            self.status = "先保存文件".into();
-            return;
-        };
-        let Some(bytes) = sheetcore::vba::read_vba(&path) else {
-            self.status = "这个文件里没有 VBA 宏".into();
-            return;
-        };
-        match sheetcore::vba_src::read_modules(&bytes) {
-            Ok(mods) => {
-                self.status = format!("读到 {} 个宏模块（只读）", mods.len());
-                self.dialogs.collab_chart_app.macro_win = Some((mods, 0));
-            }
-            Err(e) => self.status = format!("解析宏失败：{e:#}"),
-        }
+        small_dialogs::what_if_formula::open_macro_view(
+            self.wb.path.as_deref(),
+            &mut self.dialogs.collab_chart_app.macro_win,
+            &mut self.status,
+        );
     }
 
     /// 统一编辑与防篡改记录窗口：单页展示待保存修改与已签名不可篡改提交，支持动态用户下拉筛选、跳转单元格、撤回与导出
     fn revision_panel(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.review.rev_open {
-            return;
-        }
-        let mut open = self.dialogs.review.rev_open;
-        let mut jump: Option<(String, u32, u32)> = None;
-        let mut revert: Option<usize> = None;
-        ui_kit::window(ctx, "编辑与防篡改记录", 820.0)
-            .open(&mut open)
-            .resizable(true)
-            .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, -30.0])
-            .default_width(820.0)
-            .min_width(640.0)
-            .frame(
-                egui::Frame::window(&ctx.style()).inner_margin(egui::Margin {
-                    left: 14,
-                    right: 14,
-                    top: 8,
-                    bottom: 10,
-                }),
-            )
-            .show(ctx, |ui| {
-                ui.set_min_width(780.0);
-                self.draw_unified_audit_panel(ui, &mut jump, &mut revert);
-            });
-        if let Some((sheet, r, c)) = jump {
-            if let Some(si) = self.wb.sheets.iter().position(|s| s.name == sheet) {
-                if si != self.sheet_idx && !self.switch_sheet_view(si) {
-                    return;
-                }
-                self.sel = (r, c);
-                self.sel_end = (r, c);
-                self.ensure_visible();
-                self.doc_gen = self.doc_gen.wrapping_add(1);
-            }
-        }
-        if let Some(i) = revert {
-            self.revert_revision(i);
-        }
-        if !open {
-            self.dialogs.review.rev_open = false;
-        }
+        small_dialogs::review_security::revision_panel(self, ctx);
     }
 
     /// 撤回一条本地修订：先确认这些格子还是它改成的样子，再按 before 写回
     fn revert_revision(&mut self, idx: usize) {
-        let Some(e) = self.doc.audit.rev.get(idx).cloned() else {
-            self.dialogs.review.rev_msg = "这条记录已经不在列表里了，点「重新读取」再看".into();
-            return;
-        };
-        let Some(si) = self.wb.sheets.iter().position(|s| s.name == e.sheet) else {
-            self.status = "那张工作表已经不在了".into();
-            self.dialogs.review.rev_msg = self.status.clone();
-            return;
-        };
-        if e.cells.is_empty() {
-            self.status = "这条没有可撤回的格子".into();
-            self.dialogs.review.rev_msg = self.status.clone();
-            return;
-        }
-        // 值和格式都要对得上：只看值会让“只改格式”的记录在文件重开后静默空转
-        let conflict = e
-            .cells
-            .iter()
-            .filter(|ch| {
-                let sheet = self.wb.sheet(si);
-                let cur = sheet.get(ch.r, ch.c);
-                if !ch.after.same(cur.as_deref()) {
-                    return true;
-                }
-                if let Some(after_style) = &ch.after_style {
-                    let sid = sheet.style_of(ch.r, ch.c);
-                    if !style_visual_eq(self.wb.styles.get(sid), after_style) {
-                        if std::env::var("SC_REV_DEBUG").is_ok() {
-                            eprintln!("[rev] style mismatch current={:?} after={:?}", self.wb.styles.get(sid), after_style);
-                        }
-                        return true;
-                    }
-                }
-                false
-            })
-            .count();
-        if conflict > 0 {
-            self.status = format!("有 {conflict} 格之后又被改过，不能整条撤回");
-            self.dialogs.review.rev_msg = format!(
-                "这条不能撤回：有 {conflict} 格在它之后又被改过。先撤回更新的记录，或手动改回。"
-            );
-            return;
-        }
-        if si != self.sheet_idx && !self.switch_sheet_view(si) {
-            return;
-        }
-        let keys: Vec<(u32, u32)> = e.cells.iter().map(|c| (c.r, c.c)).collect();
-        let txn = self.txn_begin(&keys);
-        for ch in &e.cells {
-            self.wb.sheet_mut(si).set(ch.r, ch.c, ch.before.to_cell());
-            if let Some(st) = ch.before_style.clone() {
-                let id = self.wb.styles.intern(st);
-                self.wb.sheet_mut(si).set_style(ch.r, ch.c, id);
-            }
-        }
-        self.txn_end("撤回修订", txn);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        let fkeys: Vec<(usize, u32, u32)> = keys.iter().map(|(r, c)| (si, *r, *c)).collect();
-        self.fast_recalc_cells(&fkeys);
-        self.status = format!("已撤回 {} 的「{}」", e.who, e.label);
-        self.dialogs.review.rev_msg = format!("已撤回 {} 的「{}」（记录已刷新）", e.who, e.label);
-        self.reload_revisions();
+        small_dialogs::review_security::revert_revision(self, idx);
     }
 
     /// UI-11.4：把向导拼好的公式插到当前编辑光标处（没有编辑会话就从当前格新起）。
@@ -24433,32 +19277,7 @@ impl SheetApp {
     }
 
     fn rename_dialog(&mut self, ctx: &egui::Context) {
-        let Some((idx, mut name)) = self.dialogs.cell_sheet.rename_sheet.take() else { return };
-        let mut open = true;
-        let mut ok = false;
-        ui_kit::window(ctx, "重命名工作表", 420.0)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("名称");
-                    let r = ui.text_edit_singleline(&mut name);
-                    ui_kit::autofocus(ui, &r);
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        ok = true;
-                    }
-                });
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    ok = true;
-                }
-            });
-        if ok && self.set_sheet_name(idx, name.trim()) {
-            return;
-        }
-        if open {
-            self.dialogs.cell_sheet.rename_sheet = Some((idx, name));
-        }
+        small_dialogs::cell_sheet::rename_dialog(self, ctx);
     }
 
     /// 查找/替换窗口薄适配器（UI 渲染委派至 `find_replace::show_find_dialog`，返回动作后派发）
@@ -24563,48 +19382,11 @@ impl SheetApp {
     }
 
     fn macro_window(&mut self, ctx: &egui::Context) {
-        let Some((mods, mut sel)) = self.dialogs.collab_chart_app.macro_win.take() else { return };
-        let mut open = true;
-        ui_kit::window(ctx, "宏代码（只读）", 420.0)
-            .open(&mut open)
-            .default_size([720.0, 480.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, m) in mods.iter().enumerate() {
-                        if ui.selectable_label(sel == i, format!("{}（{} 行）", m.name, m.lines)).clicked() {
-                            sel = i;
-                        }
-                    }
-                });
-                ui.separator();
-                if let Some(m) = mods.get(sel) {
-                    ui.label(
-                        egui::RichText::new(format!("{} · {}", m.name, m.kind))
-                            .strong()
-                            .size(12.0),
-                    );
-                    egui::ScrollArea::both().auto_shrink([false, false]).max_height(360.0).show(
-                        ui,
-                        |ui: &mut egui::Ui| {
-                            let mut text = m.source.clone();
-                            ui.add(
-                                egui::TextEdit::multiline(&mut text)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY),
-                            );
-                        },
-                    );
-                    if ui.button("复制当前模块").clicked() {
-                        ctx.copy_text(m.source.clone());
-                        self.status = format!("已复制 {}", m.name);
-                    }
-                } else {
-                    ui.label("没有可显示的模块");
-                }
-            });
-        if open {
-            self.dialogs.collab_chart_app.macro_win = Some((mods, sel));
-        }
+        small_dialogs::what_if_formula::macro_window(
+            ctx,
+            &mut self.dialogs.collab_chart_app.macro_win,
+            &mut self.status,
+        );
     }
 
 
@@ -27629,22 +22411,6 @@ impl SessionMonitor {
     fn stop(self) {
         let _ = self.cmd_tx.send(SessionMonitorCmd::Stop);
     }
-}
-
-/// 顶部窄区域用中间省略，保留首尾（默认名的机器后缀一定要看得见）。
-fn elide_middle(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        return s.to_string();
-    }
-    if max_chars <= 1 {
-        return "…".into();
-    }
-    let left = (max_chars - 1) / 2;
-    let right = max_chars - 1 - left;
-    let head: String = chars[..left].iter().collect();
-    let tail: String = chars[chars.len() - right..].iter().collect();
-    format!("{head}…{tail}")
 }
 
 fn local_ip_hint() -> String {
@@ -32226,69 +26992,376 @@ fn plain_path(p: &std::path::Path) -> std::path::PathBuf {
     c
 }
 
-/// 对话框里定宽的一列（时间/用户/位置这类需要对齐）
-pub(crate) fn dlg_col(ui: &mut egui::Ui, w: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        egui::Vec2::new(w, 20.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_width(w);
-            ui.set_max_width(w);
-            add(ui);
-        },
-    );
+impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
+    fn ctx_mut(&mut self) -> small_dialogs::cell_sheet::CellSheetCtx<'_> {
+        small_dialogs::cell_sheet::CellSheetCtx {
+            wb: &mut self.wb,
+            sheet_idx: &mut self.sheet_idx,
+            doc_uid: self.doc_uid,
+            doc_gen: &mut self.doc_gen,
+            sel: &mut self.sel,
+            sel_end: &mut self.sel_end,
+            status: &mut self.status,
+            editing_active: self.editing.is_some(),
+            dv_open: &mut self.interaction.dv_open,
+            cell_sheet: &mut self.dialogs.cell_sheet,
+            data_dlg: &mut self.dialogs.data,
+            formula_dlg: &mut self.dialogs.formula,
+            view: &mut self.doc.view,
+            analysis: &mut self.doc.analysis,
+            collab: &mut self.doc.collab,
+            caches: &mut self.caches,
+            tabs: &self.workspace.tabs,
+            active_tab: self.workspace.active_tab,
+            net: self.net.as_ref(),
+        }
+    }
+    fn sel_rect(&self) -> (u32, u32, u32, u32) {
+        SheetApp::sel_rect(self)
+    }
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::sel_rects(self)
+    }
+    fn edit_blocked(&mut self) -> bool {
+        SheetApp::edit_blocked(self)
+    }
+    fn prot_denied(&mut self, op: sheetcore::protection::ProtOp, label: &str) -> bool {
+        SheetApp::prot_denied(self, op, label)
+    }
+    fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
+        SheetApp::write_preflight(self, keys, label)
+    }
+    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
+        SheetApp::txn_begin(self, keys)
+    }
+    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
+        SheetApp::txn_end(self, label, before);
+    }
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        anchor: (usize, u32, u32),
+        edit: sheetcore::undo::MetaEdit,
+        recalc: sheetcore::tx::RecalcScope,
+        clear_grid_press: bool,
+        broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+    ) {
+        SheetApp::commit_meta_tx(
+            self,
+            label,
+            anchor,
+            edit,
+            recalc,
+            clear_grid_press,
+            broadcast_keys,
+        );
+    }
+    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::recalc_and_broadcast(self, keys);
+    }
+    fn room_paste_original(&self, carry: bool) -> Option<Workbook> {
+        SheetApp::room_paste_original(self, carry)
+    }
+    fn submit_room_paste(&mut self, original: Workbook, values_only: bool, carry: bool) -> bool {
+        SheetApp::submit_room_paste(self, original, values_only, carry)
+    }
+    fn ensure_visible(&mut self) {
+        SheetApp::ensure_visible(self);
+    }
+    fn switch_sheet_view(&mut self, idx: usize) -> bool {
+        SheetApp::switch_sheet_view(self, idx)
+    }
+    fn auto_outline(&mut self) {
+        SheetApp::auto_outline(self);
+    }
+    fn clear_outline(&mut self) {
+        SheetApp::clear_outline(self);
+    }
+    fn insert_symbol(&mut self, ch: char) {
+        SheetApp::insert_symbol(self, ch);
+    }
+    fn shift_cells(&mut self, insert: bool, right_or_left: bool) {
+        SheetApp::shift_cells(self, insert, right_or_left);
+    }
+    fn structural(&mut self, op: sheetcore::structural::Structural) {
+        SheetApp::structural(self, op);
+    }
+    fn delete_rows_range(&mut self, r1: u32, r2: u32) {
+        SheetApp::delete_rows_range(self, r1, r2);
+    }
+    fn move_sheet_to(&mut self, from: usize, target: usize) -> bool {
+        SheetApp::move_sheet_to(self, from, target)
+    }
+    fn copy_sheet_to(&mut self, from: usize, target: usize) -> bool {
+        SheetApp::copy_sheet_to(self, from, target)
+    }
+    fn transfer_sheet_to_workbook(&mut self, from: usize, target_doc: usize, copy: bool) -> bool {
+        SheetApp::transfer_sheet_to_workbook(self, from, target_doc, copy)
+    }
+    fn activate_sheet_tab(&mut self, idx: usize) -> bool {
+        SheetApp::activate_sheet_tab(self, idx)
+    }
+    fn set_zoom(&mut self, zoom: f32) {
+        SheetApp::set_zoom(self, zoom);
+    }
+    fn set_cols_hidden_undoable(&mut self, lo: u32, hi: u32, hide: bool) {
+        SheetApp::set_cols_hidden_undoable(self, lo, hi, hide);
+    }
+    fn set_rows_hidden_undoable(&mut self, lo: u32, hi: u32, hide: bool) {
+        SheetApp::set_rows_hidden_undoable(self, lo, hi, hide);
+    }
+    fn only_shared_cell_edits(&self) -> bool {
+        SheetApp::only_shared_cell_edits(self)
+    }
+    fn is_delegated_collab_client(&self) -> bool {
+        SheetApp::is_delegated_collab_client(self)
+    }
+    fn sheet_layout_is_synced(&self, si: usize) -> bool {
+        SheetApp::sheet_layout_is_synced(self, self.wb.sheet(si))
+    }
+    fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool) {
+        SheetApp::mark_sheet_layout_synced(self, si, layout_was_clean_or_synced);
+    }
+    fn cf_dxf(&mut self, bold: bool, fg: Option<[u8; 3]>, bg: Option<[u8; 3]>) -> usize {
+        SheetApp::cf_dxf(self, bold, fg, bg)
+    }
+    fn add_cf(&mut self, kind: sheetcore::cf::CfKind) {
+        SheetApp::add_cf(self, kind);
+    }
+    fn open_cf_new_rule_dlg(&mut self) {
+        SheetApp::open_cf_new_rule_dlg(self);
+    }
+    fn clear_cf(&mut self) {
+        SheetApp::clear_cf(self);
+    }
+    fn show_invalid(&mut self, ctx: &egui::Context) {
+        SheetApp::show_invalid(self, ctx);
+    }
+    fn pick_excel_multiselect_copy_path(&mut self) -> Option<PathBuf> {
+        SheetApp::pick_excel_multiselect_copy_path(self)
+    }
+    fn start_excel_multiselect_copy(&mut self, path: PathBuf) {
+        SheetApp::start_excel_multiselect_copy(self, path);
+    }
+    fn clear_dv_in_sel(&mut self) {
+        SheetApp::clear_dv_in_sel(self);
+    }
+    fn replace_validation_rules(
+        &mut self,
+        rects: &[(u32, u32, u32, u32)],
+        rule: Option<sheetcore::dv::DataValidation>,
+    ) -> bool {
+        SheetApp::replace_validation_rules(self, rects, rule)
+    }
+    fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool {
+        SheetApp::set_sheet_name(self, idx, name)
+    }
 }
 
-fn dv_text(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
-    ui_kit::field(ui, label, |ui| {
-        let edit = ui_kit::text_input(ui, value, hint);
-        let _ = ui.ctx().accesskit_node_builder(edit.id, |node| node.set_label(label));
-    });
+impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
+    fn ctx_mut(&mut self) -> small_dialogs::what_if_formula::WhatIfFormulaCtx<'_> {
+        small_dialogs::what_if_formula::WhatIfFormulaCtx {
+            wb: &mut self.wb,
+            undo: &mut self.undo,
+            sheet_idx: &mut self.sheet_idx,
+            doc_uid: self.doc_uid,
+            doc_gen: &mut self.doc_gen,
+            sel: &mut self.sel,
+            sel_end: &mut self.sel_end,
+            status: &mut self.status,
+            calc: &mut self.doc.calc,
+            view: &mut self.doc.view,
+            analysis: &mut self.doc.analysis,
+            formula_dlg: &mut self.dialogs.formula,
+            what_if: &mut self.dialogs.what_if,
+            has_net: self.net.is_some(),
+            room_lost: self.doc.collab.room_lost,
+        }
+    }
+    fn sel_rect(&self) -> (u32, u32, u32, u32) {
+        SheetApp::sel_rect(self)
+    }
+    fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool {
+        SheetApp::cell_in_any_pivot(self, sheet, r, c)
+    }
+    fn commit_edit(&mut self) {
+        SheetApp::commit_edit(self, None);
+    }
+    fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
+        SheetApp::write_preflight(self, keys, label)
+    }
+    fn write_preflight_op(
+        &mut self,
+        keys: &[(u32, u32)],
+        label: &str,
+        op: sheetcore::protection::ProtOp,
+    ) -> bool {
+        SheetApp::write_preflight_op(self, keys, label, op)
+    }
+    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
+        SheetApp::txn_begin(self, keys)
+    }
+    fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>) {
+        SheetApp::record_deltas(self, label, deltas);
+    }
+    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::recalc_and_broadcast(self, keys);
+    }
+    fn recalc_all_and_deps_adaptive(&mut self) {
+        SheetApp::recalc_all_and_deps_adaptive(self);
+    }
+    fn set_deps(&mut self, deps: std::sync::Arc<sheetcore::formula::deps::Deps>) {
+        SheetApp::set_deps(self, deps);
+    }
+    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::broadcast_cells(self, keys);
+    }
+    fn switch_sheet_view(&mut self, idx: usize) -> bool {
+        SheetApp::switch_sheet_view(self, idx)
+    }
+    fn finish_sheet_change(&mut self) {
+        SheetApp::finish_sheet_change(self);
+    }
+    fn ensure_visible(&mut self) {
+        SheetApp::ensure_visible(self);
+    }
+    fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool {
+        Self::valid_defined_name(name) && self.valid_name_refers(refers)
+    }
+    fn submit_defined_name_intent(
+        &mut self,
+        intent: sheetcore::tx::DefinedNameIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, sheetcore::tx::TxError> {
+        SheetApp::submit_defined_name_intent(self, intent, label, focus)
+    }
 }
 
-fn dv_choice<T: Copy + PartialEq>(
-    ui: &mut egui::Ui, label: &str, value: &mut T, choices: &[T], name: fn(&T) -> &'static str,
-) {
-    ui_kit::field(ui, label, |ui| {
-        let combo = egui::ComboBox::from_id_salt(label)
-            .selected_text(name(value))
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                let pal = theme::palette();
-                ui.visuals_mut().selection.bg_fill = pal.accent_tint;
-                ui.visuals_mut().selection.stroke.color = pal.text;
-                for choice in choices {
-                    ui.selectable_value(value, *choice, name(choice));
-                }
-            });
-        let _ = ui.ctx().accesskit_node_builder(combo.response.id, |node| {
-            node.set_label(label);
-            node.set_value(name(value));
-        });
-    });
+impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
+    fn ctx_mut(&mut self) -> small_dialogs::review_security::ReviewSecurityCtx<'_> {
+        small_dialogs::review_security::ReviewSecurityCtx {
+            wb: &mut self.wb,
+            sheet_idx: &mut self.sheet_idx,
+            doc_uid: self.doc_uid,
+            doc_gen: &mut self.doc_gen,
+            sel: &mut self.sel,
+            sel_end: &mut self.sel_end,
+            status: &mut self.status,
+            review: &mut self.dialogs.review,
+            formula_dlg: &mut self.dialogs.formula,
+            security: &mut self.dialogs.security,
+            ec: &mut self.app.ec,
+            prefs: &mut self.app.prefs,
+            caches: &mut self.caches,
+            error_badge_open: &mut self.chrome.error_badge_open,
+            last_edit: &mut self.tasks.last_edit,
+            range_grants: &mut self.doc.analysis.range_grants,
+            rev: &self.doc.audit.rev,
+            has_net: self.net.is_some(),
+            room_lost: self.doc.collab.room_lost,
+        }
+    }
+    fn sel_rect(&self) -> (u32, u32, u32, u32) {
+        SheetApp::sel_rect(self)
+    }
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::sel_rects(self)
+    }
+    fn visible_rects_for_filter(&self, rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::visible_rects_for_filter(self, rects)
+    }
+    fn edit_blocked(&mut self) -> bool {
+        SheetApp::edit_blocked(self)
+    }
+    fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
+        SheetApp::write_preflight(self, keys, label)
+    }
+    fn keys_overlap_any_pivot(&self, sheet: usize, keys: &[(u32, u32)]) -> bool {
+        SheetApp::keys_overlap_any_pivot(self, sheet, keys)
+    }
+    fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool {
+        SheetApp::cell_in_any_pivot(self, sheet, r, c)
+    }
+    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
+        SheetApp::txn_begin(self, keys)
+    }
+    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
+        SheetApp::txn_end(self, label, before);
+    }
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        anchor: (usize, u32, u32),
+        edit: sheetcore::undo::MetaEdit,
+        recalc: sheetcore::tx::RecalcScope,
+        clear_grid_press: bool,
+        broadcast_keys: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+    ) {
+        SheetApp::commit_meta_tx(
+            self,
+            label,
+            anchor,
+            edit,
+            recalc,
+            clear_grid_press,
+            broadcast_keys,
+        );
+    }
+    fn broadcast_style(&mut self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
+        if let Some(net) = self.net.as_ref() {
+            net.broadcast_style(sheet, items);
+        }
+    }
+    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::recalc_and_broadcast(self, keys);
+    }
+    fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]) {
+        SheetApp::fast_recalc_cells(self, keys);
+    }
+    fn ensure_visible(&mut self) {
+        SheetApp::ensure_visible(self);
+    }
+    fn switch_sheet_view(&mut self, idx: usize) -> bool {
+        SheetApp::switch_sheet_view(self, idx)
+    }
+    fn range_edit_allowed(
+        &self,
+        identity: u64,
+        pr: &sheetcore::protection::ProtectedRange,
+    ) -> bool {
+        SheetApp::range_edit_allowed(self, identity, pr)
+    }
+    fn draw_unified_audit_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        jump: &mut Option<(String, u32, u32)>,
+        revert: &mut Option<usize>,
+    ) {
+        SheetApp::draw_unified_audit_panel(self, ui, jump, revert);
+    }
+    fn reload_revisions(&mut self) {
+        SheetApp::reload_revisions(self);
+    }
 }
 
-/// 对话框的小节标题（细线 + 强调色小字）
-fn dlg_section(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(text)
-            .size(12.0)
-            .strong()
-            .color(theme::palette().text),
-    );
-    ui.add_space(2.0);
-}
+impl small_dialogs::workspace_info::CompareWindowHost for SheetApp {
+    fn compare_ctx_mut(&mut self) -> small_dialogs::workspace_info::CompareWindowCtx<'_> {
+        small_dialogs::workspace_info::CompareWindowCtx {
+            wb: &mut self.wb,
+            sheet_idx: &mut self.sheet_idx,
+            scroll: &mut self.doc.view.scroll,
+            sel: &mut self.sel,
+            sel_end: &mut self.sel_end,
+            compare: &mut self.doc.compare,
+            caches: &mut self.caches,
+            status: &mut self.status,
+        }
+    }
 
-/// 对话框里的字段名：固定宽度，保证多行控件对成一列
-fn dlg_cell_label(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui_with_layout(
-        egui::Vec2::new(42.0, 22.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).color(theme::palette().text_weak));
-        },
-    );
+    fn draw_grid_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, read_only: bool) {
+        SheetApp::draw_grid_pane(self, ui, ctx, read_only);
+    }
 }
 
 /// 把 egui 的 framebuffer 存成 PNG（image 已经带 png feature）
