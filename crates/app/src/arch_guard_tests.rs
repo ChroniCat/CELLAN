@@ -1714,7 +1714,8 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/data_reorder.rs", 2),
     ("crates/app/src/fill_ops.rs", 9),
     ("crates/app/src/find_navigation.rs", 1),
-    ("crates/app/src/main.rs", 3),
+    ("crates/app/src/headless_probes.rs", 2),
+    ("crates/app/src/main.rs", 1),
     ("crates/app/src/rich_edit.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 2),
@@ -1743,7 +1744,8 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/find_replace.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
-    ("crates/app/src/main.rs", 56),
+    ("crates/app/src/headless_probes.rs", 3),
+    ("crates/app/src/main.rs", 53),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
@@ -1788,8 +1790,9 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/find_replace.rs", 3),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
+    ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 101), // 含 1 处后台单变量求解闭包参数 |wb|（其余 100 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 85), // 含 1 处后台单变量求解闭包参数 |wb|（其余 84 处为 self.wb）；preview/snapshot 已豁免
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
@@ -2027,6 +2030,8 @@ fn ui_modules_must_not_call_bare_value_display() {
         "crates/app/src/find_replace.rs",
         "crates/app/src/page_setup.rs",
         "crates/app/src/print_studio.rs",
+        "crates/app/src/home_page.rs",
+        "crates/app/src/backstage_ui.rs",
     ];
 
     let app_src = root.join("crates/app/src");
@@ -2418,6 +2423,9 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/find_replace.rs",
     "crates/app/src/fill_ops.rs",
     "crates/app/src/cell_edit_ops.rs",
+    "crates/app/src/home_page.rs",
+    "crates/app/src/backstage_ui.rs",
+    "crates/app/src/headless_probes.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
