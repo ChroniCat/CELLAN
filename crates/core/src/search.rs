@@ -379,10 +379,10 @@ fn is_pure_ascii_numeric_char(ch: char) -> bool {
         )
 }
 
-struct PreparedSearch<'a> {
-    needle: &'a str,
+struct PreparedSearch {
+    needle: String,
     needle_lower: String,
-    opts: &'a SearchOpts,
+    opts: SearchOpts,
     ascii_ci: bool,
     uncased_utf8_needle: bool,
     wildcard: Option<CompiledWildcard>,
@@ -459,6 +459,39 @@ fn style_is_pure_ascii_numeric_fmt(fmt: &str) -> bool {
     true
 }
 
+#[inline]
+fn style_matches_format(st: &crate::style::CellStyle, opts: &SearchOpts) -> bool {
+    opts.match_fill.is_none_or(|f| st.fill == f)
+        && opts.match_font_color.is_none_or(|c| st.color == c)
+        && opts.match_bold.is_none_or(|b| st.bold == b)
+}
+
+#[derive(Clone, Copy)]
+struct CellStyleInfo {
+    text_verbatim: bool,
+    is_general: bool,
+    pure_ascii_numeric_fmt: bool,
+    matches_format: bool,
+}
+
+impl CellStyleInfo {
+    #[inline]
+    fn for_style(st: &crate::style::CellStyle, opts: &SearchOpts) -> Self {
+        let is_general = is_general_format(&st.format);
+        Self {
+            text_verbatim: style_text_is_verbatim(&st.format),
+            is_general,
+            pure_ascii_numeric_fmt: is_general || style_is_pure_ascii_numeric_fmt(&st.format),
+            matches_format: style_matches_format(st, opts),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STYLE_CACHE_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct StyleSearchCache {
     text_verbatim: Vec<bool>,
     all_text_verbatim: bool,
@@ -470,6 +503,9 @@ struct StyleSearchCache {
 
 impl StyleSearchCache {
     fn build(styles: &crate::style::StyleTable, opts: &SearchOpts) -> Self {
+        #[cfg(test)]
+        STYLE_CACHE_BUILD_COUNT.with(|c| c.set(c.get() + 1));
+
         let len = styles.len().max(1);
         let has_fmt = opts.has_format_filter();
         let mut text_verbatim = Vec::with_capacity(len);
@@ -479,19 +515,14 @@ impl StyleSearchCache {
         let mut all_text_verbatim = true;
         let mut any_matches_format = !has_fmt;
         for id in 0..len {
-            let st = styles.get(id as u16);
-            let tv = style_text_is_verbatim(&st.format);
-            all_text_verbatim &= tv;
-            text_verbatim.push(tv);
-            let is_gen = is_general_format(&st.format);
-            is_general.push(is_gen);
-            pure_ascii_numeric_fmt.push(is_gen || style_is_pure_ascii_numeric_fmt(&st.format));
+            let info = CellStyleInfo::for_style(styles.get(id as u16), opts);
+            all_text_verbatim &= info.text_verbatim;
+            text_verbatim.push(info.text_verbatim);
+            is_general.push(info.is_general);
+            pure_ascii_numeric_fmt.push(info.pure_ascii_numeric_fmt);
             if has_fmt {
-                let ok = opts.match_fill.is_none_or(|f| st.fill == f)
-                    && opts.match_font_color.is_none_or(|c| st.color == c)
-                    && opts.match_bold.is_none_or(|b| st.bold == b);
-                any_matches_format |= ok;
-                matches_format.push(ok);
+                any_matches_format |= info.matches_format;
+                matches_format.push(info.matches_format);
             }
         }
         Self {
@@ -501,6 +532,18 @@ impl StyleSearchCache {
             pure_ascii_numeric_fmt,
             matches_format,
             any_matches_format,
+        }
+    }
+
+    #[inline]
+    fn unfiltered_stub() -> Self {
+        Self {
+            text_verbatim: Vec::new(),
+            all_text_verbatim: false,
+            is_general: Vec::new(),
+            pure_ascii_numeric_fmt: Vec::new(),
+            matches_format: Vec::new(),
+            any_matches_format: true,
         }
     }
 
@@ -538,6 +581,34 @@ impl StyleSearchCache {
             .copied()
             .unwrap_or(false)
     }
+
+    #[inline]
+    fn matches_format_for(&self, wb: &Workbook, id: u16, opts: &SearchOpts) -> bool {
+        if !opts.has_format_filter() {
+            return true;
+        }
+        let idx = usize::from(id);
+        if idx < self.matches_format.len() {
+            self.matches_format[idx]
+        } else {
+            style_matches_format(wb.styles.get(id), opts)
+        }
+    }
+
+    #[inline]
+    fn cell_info(&self, wb: &Workbook, id: u16, opts: &SearchOpts) -> CellStyleInfo {
+        let idx = usize::from(id);
+        if idx < self.is_general.len() {
+            CellStyleInfo {
+                text_verbatim: self.text_verbatim[idx],
+                is_general: self.is_general[idx],
+                pure_ascii_numeric_fmt: self.pure_ascii_numeric_fmt[idx],
+                matches_format: self.matches_format.is_empty() || self.matches_format[idx],
+            }
+        } else {
+            CellStyleInfo::for_style(wb.styles.get(id), opts)
+        }
+    }
 }
 
 #[inline]
@@ -565,8 +636,8 @@ fn is_general_format(fmt: &str) -> bool {
     fmt.is_empty() || fmt.eq_ignore_ascii_case("General")
 }
 
-impl<'a> PreparedSearch<'a> {
-    fn new(needle: &'a str, opts: &'a SearchOpts) -> Self {
+impl PreparedSearch {
+    fn new(needle: &str, opts: &SearchOpts) -> Self {
         let use_wild = opts.use_wildcards
             && !needle.is_empty()
             && (needle.contains('*') || needle.contains('?') || needle.contains('~'));
@@ -596,9 +667,9 @@ impl<'a> PreparedSearch<'a> {
             needle.chars().all(is_pure_ascii_numeric_char)
         };
         Self {
-            needle,
+            needle: needle.to_owned(),
             needle_lower,
-            opts,
+            opts: opts.clone(),
             ascii_ci,
             uncased_utf8_needle,
             wildcard,
@@ -607,8 +678,19 @@ impl<'a> PreparedSearch<'a> {
     }
 
     #[inline]
+    fn is_empty_query(&self) -> bool {
+        self.needle.is_empty() && !self.has_format_filter()
+    }
+
+    #[inline]
     fn has_format_filter(&self) -> bool {
         self.opts.has_format_filter()
+    }
+
+    #[inline]
+    fn needs_style_table_cache(&self) -> bool {
+        !self.is_empty_query()
+            && ((!self.opts.in_formula && !self.opts.in_comments) || self.has_format_filter())
     }
 
     #[inline]
@@ -617,30 +699,6 @@ impl<'a> PreparedSearch<'a> {
             && !self.opts.in_formula
             && !self.opts.in_comments
             && self.opts.match_fill.is_some_and(|f| f.is_some())
-    }
-
-    #[inline]
-    fn matches_format(&self, wb: &Workbook, sh: &crate::model::Sheet, row: u32, col: u32) -> bool {
-        if !self.has_format_filter() {
-            return true;
-        }
-        let st = wb.styles.get(sh.style_of(row, col));
-        if let Some(want_fill) = self.opts.match_fill
-            && st.fill != want_fill
-        {
-            return false;
-        }
-        if let Some(want_fc) = self.opts.match_font_color
-            && st.color != want_fc
-        {
-            return false;
-        }
-        if let Some(want_bold) = self.opts.match_bold
-            && st.bold != want_bold
-        {
-            return false;
-        }
-        true
     }
 
     #[inline]
@@ -655,12 +713,12 @@ impl<'a> PreparedSearch<'a> {
             return if self.opts.whole_cell {
                 text == self.needle
             } else {
-                text.contains(self.needle)
+                text.contains(&self.needle)
             };
         }
         if self.ascii_ci && text.is_ascii() {
             return if self.opts.whole_cell {
-                text.eq_ignore_ascii_case(self.needle)
+                text.eq_ignore_ascii_case(&self.needle)
             } else {
                 ascii_contains_ci(text.as_bytes(), self.needle_lower.as_bytes())
             };
@@ -674,15 +732,15 @@ impl<'a> PreparedSearch<'a> {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn matches_cell_with_sid(
+    fn matches_cell_with_info(
         &self,
         wb: &Workbook,
-        style_cache: &StyleSearchCache,
         sid: u16,
+        info: CellStyleInfo,
+        all_text_verbatim: bool,
         cell: crate::store::CellView<'_>,
     ) -> bool {
-        if !style_cache.matches_format(sid) {
+        if !info.matches_format {
             return false;
         }
         if self.opts.in_formula {
@@ -701,7 +759,7 @@ impl<'a> PreparedSearch<'a> {
         match val_cow.as_ref() {
             crate::model::Value::Empty => false,
             crate::model::Value::Text(s) => {
-                if style_cache.all_text_verbatim || style_cache.is_text_verbatim(sid) {
+                if all_text_verbatim || info.text_verbatim {
                     return self.matches_str(s);
                 }
                 let fmt = &wb.styles.get(sid).format;
@@ -709,7 +767,7 @@ impl<'a> PreparedSearch<'a> {
                 self.matches_str(&formatted)
             }
             v => {
-                if style_cache.is_general(sid) {
+                if info.is_general {
                     match v {
                         crate::model::Value::Text(s) => return self.matches_str(s),
                         crate::model::Value::Bool(b) => {
@@ -729,7 +787,7 @@ impl<'a> PreparedSearch<'a> {
                 }
                 if matches!(v, crate::model::Value::Number(_))
                     && !self.can_match_pure_ascii_numeric
-                    && style_cache.is_pure_ascii_numeric_fmt(sid)
+                    && info.pure_ascii_numeric_fmt
                 {
                     return false;
                 }
@@ -741,15 +799,36 @@ impl<'a> PreparedSearch<'a> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn matches_cell_with_sid(
+        &self,
+        wb: &Workbook,
+        style_cache: &StyleSearchCache,
+        sid: u16,
+        cell: crate::store::CellView<'_>,
+    ) -> bool {
+        let info = style_cache.cell_info(wb, sid, &self.opts);
+        self.matches_cell_with_info(wb, sid, info, style_cache.all_text_verbatim, cell)
+    }
+
+    #[inline]
     fn matches_comment_at(
         &self,
         wb: &Workbook,
+        style_cache: Option<&StyleSearchCache>,
         sh: &crate::model::Sheet,
         row: u32,
         col: u32,
     ) -> bool {
-        if !self.matches_format(wb, sh, row, col) {
-            return false;
+        if self.has_format_filter() {
+            let sid = sh.style_of(row, col);
+            let fmt_ok = match style_cache {
+                Some(sc) => sc.matches_format_for(wb, sid, &self.opts),
+                None => style_matches_format(wb.styles.get(sid), &self.opts),
+            };
+            if !fmt_ok {
+                return false;
+            }
         }
         let key = crate::model::CellRef::new(row, col);
         if let Some(note) = sh.notes.get(&key) {
@@ -768,6 +847,261 @@ impl<'a> PreparedSearch<'a> {
             }
         }
         false
+    }
+}
+
+#[inline]
+fn normalize_scope_rects(rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+    if rects.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(u32, u32, u32, u32)> = rects
+        .iter()
+        .map(|&(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[inline]
+fn rects_contain(norm_rects: &[(u32, u32, u32, u32)], row: u32, col: u32) -> bool {
+    norm_rects
+        .iter()
+        .any(|&(r1, c1, r2, c2)| r1 <= row && row <= r2 && c1 <= col && col <= c2)
+}
+
+/// 供单格查找、邻近扫描、查找全部与单格/批量替换复用的编译后查询对象。
+///
+/// 统一封装：
+/// - 预编译文本/通配符匹配器（`PreparedSearch`）
+/// - 一次性构建的工作簿样式缓存（`StyleSearchCache`），避免逐格或批量路径反复重建
+/// - 归一化后的工作表与多选区作用域（`scope_sheet` + `scope_rects`）
+pub struct CompiledSearch {
+    prep: PreparedSearch,
+    style_cache: Option<StyleSearchCache>,
+    scope_sheet: Option<usize>,
+    scope_rects: Vec<(u32, u32, u32, u32)>,
+}
+
+impl CompiledSearch {
+    /// 针对工作簿一次性编译查询对象（在需要时仅构建一次 `StyleSearchCache`）。
+    ///
+    /// 适用于批量扫描（`scoped_hits`）以及会对同一工作簿重复调用 `matches_cell`
+    /// 的路径（如邻近查找 `nearby`、逐格核验等），避免在大样式表下逐格重建缓存。
+    pub fn new(
+        wb: &Workbook,
+        scope_sheet: Option<usize>,
+        scope_rects: &[(u32, u32, u32, u32)],
+        needle: &str,
+        opts: &SearchOpts,
+    ) -> Self {
+        let prep = PreparedSearch::new(needle, opts);
+        let style_cache = prep
+            .needs_style_table_cache()
+            .then(|| StyleSearchCache::build(&wb.styles, &prep.opts));
+        Self {
+            prep,
+            style_cache,
+            scope_sheet,
+            scope_rects: normalize_scope_rects(scope_rects),
+        }
+    }
+
+    /// 轻量编译（不扫描全表 `wb.styles`）：用于单格检查（如 `cell_matches` / `replace_current`），
+    /// 在高样式数工作簿上以 O(1) 成本对目标格自身样式求值，同时与 `CompiledSearch::new` 共享同一套命中判定。
+    pub fn without_style_cache(
+        scope_sheet: Option<usize>,
+        scope_rects: &[(u32, u32, u32, u32)],
+        needle: &str,
+        opts: &SearchOpts,
+    ) -> Self {
+        Self {
+            prep: PreparedSearch::new(needle, opts),
+            style_cache: None,
+            scope_sheet,
+            scope_rects: normalize_scope_rects(scope_rects),
+        }
+    }
+
+    /// 查询是否既无文本关键词也无格式筛选条件。
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.prep.is_empty_query()
+    }
+
+    /// 查询是否允许参与文本替换（仅格式查找且搜索词为空时禁止替换）。
+    #[inline]
+    pub fn is_replaceable(&self) -> bool {
+        !self.prep.needle.is_empty()
+    }
+
+    /// 是否包含“仅按具体填充色查找显式样式空白格”的语义。
+    #[inline]
+    pub fn includes_styled_blanks(&self) -> bool {
+        self.prep.includes_styled_blanks()
+    }
+
+    #[inline]
+    pub fn needle(&self) -> &str {
+        &self.prep.needle
+    }
+
+    #[inline]
+    pub fn opts(&self) -> &SearchOpts {
+        &self.prep.opts
+    }
+
+    #[inline]
+    pub fn scope_sheet(&self) -> Option<usize> {
+        self.scope_sheet
+    }
+
+    #[inline]
+    pub fn scope_rects(&self) -> &[(u32, u32, u32, u32)] {
+        &self.scope_rects
+    }
+
+    /// 坐标 `(sheet, row, col)` 是否落在本查询的工作表与多选区作用域内。
+    #[inline]
+    pub fn in_scope(&self, sheet: usize, row: u32, col: u32) -> bool {
+        if self.scope_sheet.is_some_and(|only| only != sheet) {
+            return false;
+        }
+        self.scope_rects.is_empty() || rects_contain(&self.scope_rects, row, col)
+    }
+
+    /// 统一单格命中判定：与 `scoped_hits` 共享同一套作用域、隐藏行、格式、批注/公式/显示值与空白底色语义。
+    pub fn matches_cell(&self, wb: &Workbook, sheet: usize, row: u32, col: u32) -> bool {
+        if self.is_empty() || !self.in_scope(sheet, row, col) {
+            return false;
+        }
+        let Some(sh) = wb.sheets.get(sheet) else {
+            return false;
+        };
+        if self.prep.opts.skip_hidden && row_is_hidden(sh, row) {
+            return false;
+        }
+        if self.prep.has_format_filter()
+            && self
+                .style_cache
+                .as_ref()
+                .is_some_and(|sc| !sc.any_matches_format)
+        {
+            return false;
+        }
+        if self.prep.opts.in_comments {
+            return self
+                .prep
+                .matches_comment_at(wb, self.style_cache.as_ref(), sh, row, col);
+        }
+        if let Some(cell) = sh.get(row, col) {
+            let sid = sh.style_of(row, col);
+            let (info, all_verbatim) = match self.style_cache.as_ref() {
+                Some(sc) => (sc.cell_info(wb, sid, &self.prep.opts), sc.all_text_verbatim),
+                None => (
+                    if self.prep.opts.in_formula && !self.prep.has_format_filter() {
+                        CellStyleInfo {
+                            text_verbatim: true,
+                            is_general: true,
+                            pure_ascii_numeric_fmt: true,
+                            matches_format: true,
+                        }
+                    } else {
+                        CellStyleInfo::for_style(wb.styles.get(sid), &self.prep.opts)
+                    },
+                    false,
+                ),
+            };
+            return crate::formula::with_date_system(wb.date_system, || {
+                self.prep.matches_cell_with_info(
+                    wb,
+                    sid,
+                    info,
+                    all_verbatim,
+                    crate::store::CellView::Cell(cell.as_ref()),
+                )
+            });
+        }
+        if self.prep.includes_styled_blanks()
+            && let Some(&sid) = sh.styles.get(&crate::model::CellRef::new(row, col))
+        {
+            return match self.style_cache.as_ref() {
+                Some(sc) => sc.matches_format_for(wb, sid, &self.prep.opts),
+                None => style_matches_format(wb.styles.get(sid), &self.prep.opts),
+            };
+        }
+        false
+    }
+
+    /// 使用本编译查询对象执行批量作用域查找（支持可取消令牌与行/列优先排序）。
+    pub fn scoped_hits(
+        &self,
+        wb: &Workbook,
+        order: SearchOrder,
+        cancelled: &AtomicBool,
+    ) -> Vec<Hit> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        if self.prep.has_format_filter()
+            && self
+                .style_cache
+                .as_ref()
+                .is_some_and(|sc| !sc.any_matches_format)
+        {
+            return Vec::new();
+        }
+        if self.prep.opts.in_comments {
+            let mut hits = Vec::new();
+            for (si, sh) in wb.sheets.iter().enumerate() {
+                if self.scope_sheet.is_some_and(|only| only != si) {
+                    continue;
+                }
+                let Some(comment_hits) = search_comments_on_sheet(
+                    wb,
+                    si,
+                    sh,
+                    &self.scope_rects,
+                    &self.prep,
+                    self.style_cache.as_ref(),
+                    Some(cancelled),
+                ) else {
+                    return Vec::new();
+                };
+                hits.extend(comment_hits);
+            }
+            hits.sort_unstable_by_key(|h| ordered_key(h, order));
+            return hits;
+        }
+        let owned_cache;
+        let style_cache = match self.style_cache.as_ref() {
+            Some(sc) => sc,
+            None => {
+                owned_cache = if self.prep.needs_style_table_cache() {
+                    StyleSearchCache::build(&wb.styles, &self.prep.opts)
+                } else {
+                    StyleSearchCache::unfiltered_stub()
+                };
+                &owned_cache
+            }
+        };
+        search_workbook_pages(
+            wb,
+            self.scope_sheet,
+            &self.scope_rects,
+            &self.prep,
+            style_cache,
+            order,
+            Some(cancelled),
+        )
+        .unwrap_or_default()
+    }
+
+    /// 不可取消便捷版本，等价于 `scoped_hits(wb, order, &AtomicBool::new(false))`。
+    pub fn all_hits(&self, wb: &Workbook, order: SearchOrder) -> Vec<Hit> {
+        let never = AtomicBool::new(false);
+        self.scoped_hits(wb, order, &never)
     }
 }
 
@@ -839,11 +1173,15 @@ fn search_comments_on_sheet(
     wb: &Workbook,
     si: usize,
     sh: &crate::model::Sheet,
-    rects: &[(u32, u32, u32, u32)],
-    prep: &PreparedSearch<'_>,
+    norm_rects: &[(u32, u32, u32, u32)],
+    prep: &PreparedSearch,
+    style_cache: Option<&StyleSearchCache>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Vec<Hit>> {
     if sh.notes.is_empty() && sh.threads.is_empty() {
+        return Some(Vec::new());
+    }
+    if prep.has_format_filter() && style_cache.is_some_and(|sc| !sc.any_matches_format) {
         return Some(Vec::new());
     }
     let skip_hidden = prep.opts.skip_hidden
@@ -864,15 +1202,10 @@ fn search_comments_on_sheet(
         if skip_hidden && row_is_hidden(sh, k.row) {
             continue;
         }
-        if !rects.is_empty()
-            && !rects.iter().any(|&(r1, c1, r2, c2)| {
-                let (a, b, c, d) = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
-                k.row >= a && k.row <= c && k.col >= b && k.col <= d
-            })
-        {
+        if !norm_rects.is_empty() && !rects_contain(norm_rects, k.row, k.col) {
             continue;
         }
-        if prep.matches_comment_at(wb, sh, k.row, k.col) {
+        if prep.matches_comment_at(wb, style_cache, sh, k.row, k.col) {
             out.push(Hit {
                 sheet: si,
                 row: k.row,
@@ -889,7 +1222,7 @@ fn scan_slab_in_range(
     wb: &Workbook,
     si: usize,
     sh: &crate::model::Sheet,
-    prep: &PreparedSearch<'_>,
+    prep: &PreparedSearch,
     style_cache: &StyleSearchCache,
     has_any_styles: bool,
     has_row_styles: bool,
@@ -1094,6 +1427,12 @@ fn scan_slab_in_range(
                 {
                     return false;
                 }
+                if prep.opts.in_formula && !prep.has_format_filter() {
+                    if cell.formula().is_some_and(|f| prep.matches_str(f)) {
+                        out.push(Hit { sheet: si, row, col });
+                    }
+                    continue;
+                }
                 let sid = if let Some(u) = uniform_sid {
                     u
                 } else {
@@ -1232,8 +1571,8 @@ struct SheetStyleFlags {
 fn search_workbook_pages(
     wb: &Workbook,
     sheet: Option<usize>,
-    rects: &[(u32, u32, u32, u32)],
-    prep: &PreparedSearch<'_>,
+    norm_rects: &[(u32, u32, u32, u32)],
+    prep: &PreparedSearch,
     style_cache: &StyleSearchCache,
     order: SearchOrder,
     cancelled: Option<&AtomicBool>,
@@ -1242,10 +1581,6 @@ fn search_workbook_pages(
         return Some(Vec::new());
     }
     let include_styled_blanks = prep.includes_styled_blanks();
-    let norm_rects: Vec<(u32, u32, u32, u32)> = rects
-        .iter()
-        .map(|&(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
-        .collect();
     let min_p = norm_rects.iter().map(|r| r.0 / PAGE_ROWS).min().unwrap_or(0);
     let max_p = norm_rects.iter().map(|r| r.2 / PAGE_ROWS).max().unwrap_or(0);
 
@@ -1586,29 +1921,7 @@ pub fn scoped_hits(
     needle: &str, opts: &SearchOpts, order: SearchOrder,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Vec<Hit> {
-    if needle.is_empty() && !opts.has_format_filter() {
-        return Vec::new();
-    }
-    let prep = PreparedSearch::new(needle, opts);
-    if opts.in_comments {
-        let mut hits = Vec::new();
-        for (si, sh) in wb.sheets.iter().enumerate() {
-            if sheet.is_some_and(|only| only != si) {
-                continue;
-            }
-            let Some(comment_hits) =
-                search_comments_on_sheet(wb, si, sh, rects, &prep, Some(cancelled))
-            else {
-                return Vec::new();
-            };
-            hits.extend(comment_hits);
-        }
-        hits.sort_unstable_by_key(|h| ordered_key(h, order));
-        return hits;
-    }
-    let style_cache = StyleSearchCache::build(&wb.styles, opts);
-    search_workbook_pages(wb, sheet, rects, &prep, &style_cache, order, Some(cancelled))
-        .unwrap_or_default()
+    CompiledSearch::new(wb, sheet, rects, needle, opts).scoped_hits(wb, order, cancelled)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1653,9 +1966,8 @@ pub fn normalize_needle(needle: &str, opts: &SearchOpts) -> String {
     }
 }
 
-/// 单格是否命中；needle 必须已经 normalize。
-///
-/// 与 `scoped_hits` 保持严格一致：
+/// 单格是否命中；内部委托给 `CompiledSearch::without_style_cache(...).matches_cell(...)`，
+/// 不重建全表 `StyleSearchCache`，与 `scoped_hits` 保持严格一致：
 /// - `opts.skip_hidden` 为 `true` 时，位于 `hidden_rows` 或 `hidden_rows_user` 的行直接返回 `false`；
 /// - 仅格式查找（`needle.is_empty() && opts.has_format_filter()`）时，非空格按有效样式匹配；
 ///   指定具体填充色（`opts.match_fill == Some(Some(rgb))`）且非公式/批注模式下，
@@ -1668,49 +1980,7 @@ pub fn cell_matches(
     needle: &str,
     opts: &SearchOpts,
 ) -> bool {
-    if needle.is_empty() && !opts.has_format_filter() {
-        return false;
-    }
-    let Some(sh) = wb.sheets.get(sheet) else {
-        return false;
-    };
-    if opts.skip_hidden && row_is_hidden(sh, row) {
-        return false;
-    }
-    if opts.in_comments {
-        let prep = PreparedSearch::new(needle, opts);
-        return prep.matches_comment_at(wb, sh, row, col);
-    }
-    if let Some(cell) = sh.get(row, col) {
-        return matches_at(wb, sheet, row, col, cell.as_ref(), needle, opts);
-    }
-    if needle.is_empty()
-        && !opts.in_formula
-        && opts.match_fill.is_some_and(|f| f.is_some())
-        && let Some(&sid) = sh.styles.get(&crate::model::CellRef::new(row, col))
-    {
-        let st = wb.styles.get(sid);
-        return opts.match_fill.is_none_or(|f| st.fill == f)
-            && opts.match_font_color.is_none_or(|c| st.color == c)
-            && opts.match_bold.is_none_or(|b| st.bold == b);
-    }
-    false
-}
-
-fn matches_at(wb: &Workbook, sheet: usize, row: u32, col: u32, cell: &Cell,
-              needle: &str, opts: &SearchOpts) -> bool {
-    let prep = PreparedSearch::new(needle, opts);
-    if let Some(sh) = wb.sheets.get(sheet) {
-        let style_cache = StyleSearchCache::build(&wb.styles, opts);
-        let sid = sh.style_of(row, col);
-        return crate::formula::with_date_system(wb.date_system, || {
-            prep.matches_cell_with_sid(wb, &style_cache, sid, crate::store::CellView::Cell(cell))
-        });
-    }
-    let Some(text) = cell_text_at(wb, sheet, row, col, cell, opts.in_formula) else {
-        return false;
-    };
-    prep.matches_str(&text)
+    CompiledSearch::without_style_cache(None, &[], needle, opts).matches_cell(wb, sheet, row, col)
 }
 
 /// 一张表内全部命中，按指定顺序排序。
@@ -2458,6 +2728,301 @@ mod wave5_search_tests {
         assert_eq!(
             replace_with_opts("aaaaaaaaaaaaaaaaaaaaaaaaa", "a*a*a*a*a*a*b", "X", &wc_ci),
             "aaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+    }
+
+    #[test]
+    fn compiled_search_matches_cell_and_scoped_hits_agree_across_modes_and_scopes() {
+        use crate::formula::ErrKind;
+        use crate::model::{CellRef, DateSystem, Sheet};
+        use crate::notes::{Note, ThreadEntry, ThreadedComment};
+        use std::collections::BTreeSet;
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Sheet2"));
+
+        let yellow = [255u8, 250, 160];
+        let red = [210u8, 30, 30];
+        let yellow_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some(yellow),
+            ..Default::default()
+        });
+        let yellow_red_bold_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some(yellow),
+            color: red,
+            bold: true,
+            ..Default::default()
+        });
+        let pct_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "0.00%".into(),
+            bold: true,
+            ..Default::default()
+        });
+        let date_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        let custom_text_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "0;-0;0;\"PRE-\"@".into(),
+            ..Default::default()
+        });
+
+        // Sheet 0 data (rows 0..10, cols 0..4)
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("Alpha-CE2868".into()), formula: None });
+            sh.set_style(0, 0, yellow_red_bold_sid);
+            sh.set(1, 1, Cell { value: Value::Text("alpha-ce2869".into()), formula: None });
+            sh.set_style(1, 1, yellow_sid);
+            sh.set(2, 2, Cell { value: Value::Text("CE*literal".into()), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(0.5), formula: None });
+            sh.set_style(3, 0, pct_sid);
+            sh.set(4, 1, Cell { value: Value::Number(50.0), formula: Some("=SUM(A1:A2)".into()) });
+            sh.set_style(4, 1, yellow_red_bold_sid);
+            sh.set(5, 2, Cell { value: Value::Bool(true), formula: None });
+            sh.set(6, 0, Cell { value: Value::Error(ErrKind::Div0), formula: None });
+            sh.set(6, 3, Cell { value: Value::Text("TAG".into()), formula: None });
+            sh.set_style(6, 3, custom_text_sid);
+            sh.set(7, 1, Cell { value: Value::Number(1.0), formula: None });
+            sh.set_style(7, 1, date_sid);
+            // Explicit styled blank at (8, 0)
+            sh.set_style(8, 0, yellow_sid);
+            // Row style on row 9: non-empty cell at (9, 1) inherits yellow fill,
+            // while blank (9, 2) must NOT be treated as an explicit styled blank.
+            sh.row_styles.insert(9, yellow_sid);
+            sh.set(9, 1, Cell { value: Value::Text("RowStyled-CE2860".into()), formula: None });
+
+            // Hidden rows: row 1 (filter) & row 5 (user)
+            sh.hidden_rows.insert(1);
+            sh.hidden_rows_user.insert(5);
+
+            // Traditional note & threaded comment (with summary note)
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note { r: 0, c: 0, author: "张审核".into(), text: "复核CE2868".into() },
+            );
+            sh.notes.insert(
+                CellRef::new(1, 1),
+                Note { r: 1, c: 1, author: "张审核".into(), text: "隐藏行CE2869".into() },
+            );
+            let tc = ThreadedComment {
+                r: 4,
+                c: 1,
+                resolved: false,
+                entries: vec![ThreadEntry {
+                    id: "t1".into(),
+                    author: "王复核".into(),
+                    timestamp: String::new(),
+                    text: "已核对SUM公式".into(),
+                }],
+            };
+            sh.notes.insert(CellRef::new(4, 1), tc.summary_note());
+            sh.threads.insert(CellRef::new(4, 1), tc);
+        }
+
+        // Sheet 1 data (cross-sheet)
+        {
+            let sh = &mut wb.sheets[1];
+            sh.set(0, 0, Cell { value: Value::Text("Sheet2-CE2868".into()), formula: None });
+            sh.set_style(0, 0, yellow_red_bold_sid);
+            sh.set(2, 2, Cell { value: Value::Number(0.5), formula: Some("=SUM(B1:B3)".into()) });
+            sh.set_style(2, 2, pct_sid);
+            sh.set_style(3, 1, yellow_sid); // styled blank on sheet 1
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note { r: 0, c: 0, author: "王复核".into(), text: "跨表批注".into() },
+            );
+        }
+
+        let overlapping_reversed_rects: &[(u32, u32, u32, u32)] = &[(4, 2, 0, 0), (2, 1, 8, 3)];
+        let scopes: &[(Option<usize>, &[(u32, u32, u32, u32)])] = &[
+            (None, &[]),
+            (Some(0), &[]),
+            (Some(1), &[]),
+            (Some(0), overlapping_reversed_rects),
+        ];
+
+        let queries: &[(&str, SearchOpts)] = &[
+            ("ce286", SearchOpts::default()),
+            ("CE286", SearchOpts { match_case: true, ..Default::default() }),
+            ("alpha-ce2868", SearchOpts { whole_cell: true, ..Default::default() }),
+            ("ce286?", SearchOpts { use_wildcards: true, skip_hidden: true, ..Default::default() }),
+            ("ce~*literal", SearchOpts { use_wildcards: true, whole_cell: true, ..Default::default() }),
+            ("50.00%", SearchOpts { match_bold: Some(true), ..Default::default() }),
+            ("PRE-TAG", SearchOpts::default()),
+            ("SUM", SearchOpts { in_formula: true, ..Default::default() }),
+            ("SUM", SearchOpts { in_formula: true, match_fill: Some(Some(yellow)), ..Default::default() }),
+            ("CE286?", SearchOpts { in_comments: true, use_wildcards: true, skip_hidden: true, ..Default::default() }),
+            ("王复核", SearchOpts { in_comments: true, match_bold: Some(true), ..Default::default() }),
+            ("", SearchOpts { match_fill: Some(Some(yellow)), skip_hidden: true, ..Default::default() }),
+            ("", SearchOpts { match_fill: Some(None), skip_hidden: true, ..Default::default() }),
+            ("", SearchOpts { match_font_color: Some(red), match_bold: Some(true), ..Default::default() }),
+            ("", SearchOpts { match_fill: Some(Some(yellow)), in_formula: true, ..Default::default() }),
+            ("", SearchOpts { match_fill: Some(Some(yellow)), in_comments: true, ..Default::default() }),
+        ];
+
+        let cancel = AtomicBool::new(false);
+        for (needle, opts) in queries {
+            for &(scope_sheet, scope_rects) in scopes {
+                let compiled = CompiledSearch::new(&wb, scope_sheet, scope_rects, needle, opts);
+                let light = CompiledSearch::without_style_cache(scope_sheet, scope_rects, needle, opts);
+                assert_eq!(compiled.is_replaceable(), !needle.is_empty());
+
+                let hits_row = compiled.all_hits(&wb, SearchOrder::RowMajor);
+                let hits_col = compiled.all_hits(&wb, SearchOrder::ColumnMajor);
+                let hits_fn = scoped_hits(&wb, scope_sheet, scope_rects, needle, opts, SearchOrder::RowMajor, &cancel);
+                assert_eq!(hits_row, hits_fn, "CompiledSearch::all_hits 必须与 scoped_hits 一致");
+
+                let set_row: BTreeSet<Hit> = hits_row.iter().copied().collect();
+                let set_col: BTreeSet<Hit> = hits_col.iter().copied().collect();
+                assert_eq!(set_row.len(), hits_row.len(), "结果不得包含重复命中");
+                assert_eq!(set_row, set_col, "按行与按列查找命中集合必须完全一致");
+
+                for si in 0..wb.sheets.len() {
+                    for r in 0..10u32 {
+                        for c in 0..4u32 {
+                            let expected = set_row.contains(&Hit { sheet: si, row: r, col: c });
+                            let got_compiled = compiled.matches_cell(&wb, si, r, c);
+                            let got_light = light.matches_cell(&wb, si, r, c);
+                            assert_eq!(
+                                got_compiled, expected,
+                                "CompiledSearch::matches_cell 与 scoped_hits 不一致: needle={needle:?} opts={opts:?} scope=({scope_sheet:?}, {scope_rects:?}) at ({si},{r},{c})"
+                            );
+                            assert_eq!(
+                                got_light, expected,
+                                "without_style_cache::matches_cell 与 scoped_hits 不一致: needle={needle:?} opts={opts:?} at ({si},{r},{c})"
+                            );
+                            if scope_sheet.is_none() && scope_rects.is_empty() {
+                                assert_eq!(
+                                    cell_matches(&wb, si, r, c, needle, opts),
+                                    expected,
+                                    "cell_matches 与 scoped_hits 不一致: needle={needle:?} opts={opts:?} at ({si},{r},{c})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify 1904 date system consistency across CompiledSearch::all_hits, matches_cell and cell_matches
+        wb.date_system = DateSystem::D1904;
+        let date_opts = SearchOpts::default();
+        let compiled_date = CompiledSearch::new(&wb, Some(0), &[], "1904-01-02", &date_opts);
+        assert_eq!(compiled_date.all_hits(&wb, SearchOrder::RowMajor), vec![Hit { sheet: 0, row: 7, col: 1 }]);
+        assert!(compiled_date.matches_cell(&wb, 0, 7, 1));
+        assert!(cell_matches(&wb, 0, 7, 1, "1904-01-02", &date_opts));
+    }
+
+    #[test]
+    fn compiled_search_and_cell_matches_avoid_style_cache_rebuild_on_3000_styles() {
+        let mut wb = Workbook::new_blank();
+        let mut target_sid = 0u16;
+        for i in 1..=3_000u32 {
+            let sid = wb.styles.intern(crate::style::CellStyle {
+                fill: Some([((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8, ((i * 7) & 0xFF) as u8]),
+                bold: i == 3_000,
+                ..Default::default()
+            });
+            if i == 3_000 {
+                target_sid = sid;
+            }
+        }
+        assert!(wb.styles.len() >= 3_001);
+        let target_fill = wb.styles.get(target_sid).fill;
+
+        for r in 0..1_500u32 {
+            let is_hit = r % 150 == 0;
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(if r % 30 == 0 { "TARGET-ITEM".into() } else { "other".into() }),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set_style(r, 0, if is_hit { target_sid } else { ((r % 2_900) + 1) as u16 });
+            wb.sheets[0].set(
+                r,
+                1,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: (r % 500 == 0).then(|| "=SUM(A1:A5)".into()),
+                },
+            );
+        }
+
+        let opts = SearchOpts {
+            match_fill: Some(target_fill),
+            match_bold: Some(true),
+            ..Default::default()
+        };
+
+        // 1. CompiledSearch::new builds StyleSearchCache ONCE and reuses it across 3,000 matches_cell + all_hits
+        STYLE_CACHE_BUILD_COUNT.with(|c| c.set(0));
+        let started = std::time::Instant::now();
+        let compiled = CompiledSearch::new(&wb, Some(0), &[(0, 0, 1_499, 1)], "target", &opts);
+        assert_eq!(STYLE_CACHE_BUILD_COUNT.with(|c| c.get()), 1);
+
+        let mut per_cell_hits = Vec::new();
+        for r in 0..1_500u32 {
+            for c in 0..2u32 {
+                if compiled.matches_cell(&wb, 0, r, c) {
+                    per_cell_hits.push(Hit { sheet: 0, row: r, col: c });
+                }
+            }
+        }
+        let batch_hits = compiled.all_hits(&wb, SearchOrder::RowMajor);
+        let compiled_elapsed = started.elapsed();
+        assert_eq!(
+            STYLE_CACHE_BUILD_COUNT.with(|c| c.get()),
+            1,
+            "复用 CompiledSearch 期间绝不能重复重建 StyleSearchCache"
+        );
+        assert_eq!(per_cell_hits, batch_hits);
+        assert_eq!(batch_hits.len(), 10);
+
+        // 2. Standalone cell_matches (1,500 calls) must build StyleSearchCache ZERO times
+        STYLE_CACHE_BUILD_COUNT.with(|c| c.set(0));
+        let started_single = std::time::Instant::now();
+        let mut standalone_hits = Vec::new();
+        for r in 0..1_500u32 {
+            if cell_matches(&wb, 0, r, 0, "target", &opts) {
+                standalone_hits.push(Hit { sheet: 0, row: r, col: 0 });
+            }
+        }
+        let single_elapsed = started_single.elapsed();
+        assert_eq!(
+            STYLE_CACHE_BUILD_COUNT.with(|c| c.get()),
+            0,
+            "单格 cell_matches 不得反复扫描全表构建 StyleSearchCache"
+        );
+        assert_eq!(standalone_hits, batch_hits);
+
+        // 3. Unfiltered formula & comment modes skip StyleSearchCache::build completely
+        STYLE_CACHE_BUILD_COUNT.with(|c| c.set(0));
+        let f_compiled = CompiledSearch::new(
+            &wb,
+            Some(0),
+            &[],
+            "SUM",
+            &SearchOpts { in_formula: true, ..Default::default() },
+        );
+        assert_eq!(f_compiled.all_hits(&wb, SearchOrder::RowMajor).len(), 3);
+        let c_compiled = CompiledSearch::new(
+            &wb,
+            Some(0),
+            &[],
+            "note",
+            &SearchOpts { in_comments: true, ..Default::default() },
+        );
+        assert!(c_compiled.all_hits(&wb, SearchOrder::RowMajor).is_empty());
+        assert_eq!(STYLE_CACHE_BUILD_COUNT.with(|c| c.get()), 0);
+
+        assert!(
+            compiled_elapsed < std::time::Duration::from_secs(1)
+                && single_elapsed < std::time::Duration::from_secs(1),
+            "3000 样式表查询不应退化: compiled={compiled_elapsed:?}, single={single_elapsed:?}"
         );
     }
 }

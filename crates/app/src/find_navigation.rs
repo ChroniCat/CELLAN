@@ -1,5 +1,5 @@
 use super::*;
-use sheetcore::search::{self, Hit, SearchOpts, SearchOrder};
+use sheetcore::search::{self, CompiledSearch, Hit, SearchOpts, SearchOrder};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -42,21 +42,26 @@ impl Query {
     }
 
 
+    fn compile(&self, wb: &Workbook) -> CompiledSearch {
+        CompiledSearch::new(wb, self.sheet, &self.rects, &self.needle, &self.options)
+    }
+
     fn all(&self, wb: &Workbook, cancel: &AtomicBool) -> Vec<Hit> {
-        search::scoped_hits(
-            wb,
-            self.sheet,
-            &self.rects,
-            &self.needle,
-            &self.options,
-            self.order,
-            cancel,
-        )
+        self.compile(wb).scoped_hits(wb, self.order, cancel)
     }
 
     /// Test at most one short, contiguous stretch in search order. If it has
     /// no result, the sparse index handles distant cells, other sheets and wrapping.
     fn nearby(&self, wb: &Workbook, start: Hit, backwards: bool) -> Option<Hit> {
+        if self.sheet.is_some_and(|only| only != start.sheet) {
+            return None;
+        }
+        let compiled = self.compile(wb);
+        // Comments and styled-blank fill hits can sit outside `sh.cells().used_bounds()`,
+        // so defer to the full sparse index to avoid skipping earlier hits.
+        if compiled.is_empty() || self.options.in_comments || compiled.includes_styled_blanks() {
+            return None;
+        }
         let sh = wb.sheet(start.sheet);
         let bounds = sh.used_bounds()?;
         let column_order = self.order == SearchOrder::ColumnMajor;
@@ -91,20 +96,7 @@ impl Query {
             } else {
                 (major, minor)
             };
-            if self.options.skip_hidden
-                && (sh.hidden_rows.contains(&row) || sh.hidden_rows_user.contains(&row))
-            {
-                continue;
-            }
-            if !self.rects.is_empty()
-                && !self
-                    .rects
-                    .iter()
-                    .any(|&(r1, c1, r2, c2)| r1 <= row && row <= r2 && c1 <= col && col <= c2)
-            {
-                continue;
-            }
-            if search::cell_matches(wb, start.sheet, row, col, &self.needle, &self.options) {
+            if compiled.matches_cell(wb, start.sheet, row, col) {
                 return Some(Hit {
                     sheet: start.sheet,
                     row,
@@ -151,8 +143,27 @@ impl Drop for Replacement {
     fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
 }
 
+/// 单格替换前将「查询命中判定」与「写入资格检查」清晰分离的结果。
+pub(super) enum SingleReplacePlan {
+    /// 搜索词为空（含仅按底色/字色/加粗等格式查找）：禁止替换，防止误改单元格。
+    EmptyNeedle,
+    /// 当前活动格不满足统一查询命中条件（文本/大小写/全格/通配符/格式/隐藏行/选区/工作表/模式）。
+    NotAMatch,
+    /// 批注模式命中：转交批注正文替换（仅作者名命中时不会改写批注正文）。
+    Comment,
+    /// 值模式命中公式计算结果且未勾选“替换公式结果”。
+    FormulaResultProtected,
+    /// 命中但替换后文本无变化。
+    NoChange,
+    /// 命中数据透视表结果区。
+    PivotProtected,
+    /// 通过查询命中与基础替换资格校验，待写前门禁（受保护单元格/协作锁）后写入。
+    Ready(Cell),
+}
+
 pub(super) fn replacement(wb: &Workbook, si: usize, r: u32, c: u32, cell: &Cell, needle: &str,
     opts: &SearchOpts, replace: &str, replace_results: bool) -> Option<Cell> {
+    if needle.is_empty() { return None; }
     if !opts.in_formula && cell.formula.is_some() && !replace_results { return None; }
     let text = search::cell_text_at(wb, si, r, c, cell, opts.in_formula)?;
     let next = search::replace_with_opts(&text, needle, replace, opts);
@@ -181,6 +192,9 @@ impl ReplacementPlan {
         opts: &SearchOpts, replace: &str, replace_results: bool, cancelled: &AtomicBool) -> Option<Self> {
         let mut result = Self { before, sheets: Default::default(), history: None, sample: Vec::new(),
             hits: hits.len(), changes: 0, conflicts: 0, formulas: 0, formula_edit: false };
+        if needle.is_empty() {
+            return Some(result);
+        }
         let mut deltas = Vec::new();
         for (n, &Hit { sheet: si, row, col }) in hits.iter().enumerate() {
             if n % 128 == 0 && cancelled.load(Ordering::Relaxed) { return None; }
@@ -257,9 +271,77 @@ impl Drop for Navigation {
 }
 
 impl SheetApp {
+    pub(super) fn search_scope(&self) -> (Option<usize>, Vec<Rect>) {
+        let sheet = (self.find.scope != 1).then_some(self.sheet_idx);
+        let rects = self
+            .find_rects()
+            .into_iter()
+            .map(|(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+            .collect();
+        (sheet, rects)
+    }
+
+    pub(super) fn compiled_search(&self) -> CompiledSearch {
+        let opts = self.search_opts();
+        let needle = search::normalize_needle(&self.find.find, &opts);
+        let (sheet, rects) = self.search_scope();
+        CompiledSearch::new(&self.wb, sheet, &rects, &needle, &opts)
+    }
+
+    pub(super) fn compiled_single_cell_search(&self) -> CompiledSearch {
+        let opts = self.search_opts();
+        let needle = search::normalize_needle(&self.find.find, &opts);
+        let (sheet, rects) = self.search_scope();
+        CompiledSearch::without_style_cache(sheet, &rects, &needle, &opts)
+    }
+
+    pub(super) fn plan_single_replace(&self, si: usize, r: u32, c: u32) -> SingleReplacePlan {
+        let query = self.compiled_single_cell_search();
+        if !query.is_replaceable() {
+            return SingleReplacePlan::EmptyNeedle;
+        }
+        if !query.matches_cell(&self.wb, si, r, c) {
+            return SingleReplacePlan::NotAMatch;
+        }
+        if query.opts().in_comments {
+            return SingleReplacePlan::Comment;
+        }
+        let Some(cell) = self.wb.sheet(si).get(r, c) else {
+            return SingleReplacePlan::NotAMatch;
+        };
+        if !query.opts().in_formula
+            && cell.formula.is_some()
+            && !self.find.replace_formula_results
+        {
+            return SingleReplacePlan::FormulaResultProtected;
+        }
+        let Some(new_cell) = replacement(
+            &self.wb,
+            si,
+            r,
+            c,
+            cell.as_ref(),
+            &self.find.find,
+            query.opts(),
+            &self.find.replace,
+            self.find.replace_formula_results,
+        ) else {
+            return SingleReplacePlan::NoChange;
+        };
+        if self.cell_in_any_pivot(si, r, c) {
+            return SingleReplacePlan::PivotProtected;
+        }
+        SingleReplacePlan::Ready(new_cell)
+    }
+
     pub(super) fn start_replace_scan(&mut self) {
         self.find_scan = None;
-        if self.find.find.is_empty() { return; }
+        if self.find.find.is_empty() {
+            if self.find.has_format_filter() {
+                self.status = "仅按格式查找不支持空关键词替换，请先输入要查找的内容".into();
+            }
+            return;
+        }
         if self.find.in_comments {
             self.replace_all();
             return;
@@ -494,12 +576,7 @@ impl SheetApp {
         let track_style = !options.in_formula
             || options.in_comments
             || options.has_format_filter();
-        let sheet = (self.find.scope != 1).then_some(self.sheet_idx);
-        let rects = self
-            .find_rects()
-            .into_iter()
-            .map(|(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
-            .collect();
+        let (sheet, rects) = self.search_scope();
         let gate = match sheet {
             Some(si) => crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, si)
                 .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb)),
@@ -2254,6 +2331,495 @@ mod tests {
             crate::grid_render_cache::filter_fingerprint(Some(&base_f)),
             crate::grid_render_cache::filter_fingerprint(Some(&multi_f)),
             "多色筛选必须改变 filter_fingerprint 以刷新表头漏斗图标"
+        );
+    }
+
+    #[test]
+    fn unified_query_semantics_across_find_next_find_all_replace_current_and_replace_all() {
+        use sheetcore::model::CellRef;
+        use sheetcore::notes::Note;
+
+        let _env = crate::test_env::TestEnv::new("unified-query-semantics");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+
+        let yellow = [255u8, 245, 160];
+        let red_font = [200u8, 25, 25];
+        let yellow_bold_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some(yellow);
+            st.color = red_font;
+            st.bold = true;
+            app.wb.styles.intern(st)
+        };
+        let plain_bold_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.bold = true;
+            app.wb.styles.intern(st)
+        };
+
+        // Sheet 0: multi-rect selection A1:A5 + C1:C5, with column B as out-of-scope gap.
+        // Row 2 is filter-hidden, Row 3 is user-hidden.
+        for r in 0..5u32 {
+            app.wb.sheets[0].set(r, 0, text(&format!("CE286{r}-a")));
+            app.wb.sheets[0].set(r, 1, text(&format!("CE286{r}-gap")));
+            app.wb.sheets[0].set(r, 2, text(&format!("CE286{r}-c")));
+            app.wb.sheets[0].set_style(r, 0, yellow_bold_sid);
+            app.wb.sheets[0].set_style(r, 1, yellow_bold_sid);
+            app.wb.sheets[0].set_style(r, 2, yellow_bold_sid);
+        }
+        // Make (4, 0) wrong format (bold only, no yellow fill / red font)
+        app.wb.sheets[0].set_style(4, 0, plain_bold_sid);
+        app.wb.sheets[0].hidden_rows.insert(2);
+        app.wb.sheets[0].hidden_rows_user.insert(3);
+
+        // Sheet 1: cross-sheet matching & non-matching cells
+        app.wb.sheets[1].set(0, 0, text("CE2869-s2"));
+        app.wb.sheets[1].set_style(0, 0, yellow_bold_sid);
+        app.wb.sheets[1].set(1, 0, text("CE2869-s2-plain"));
+
+        // 1. Multi-selection + wildcard + format filter + skip_hidden
+        app.find.find = "ce286?".into();
+        app.find.replace = "OK".into();
+        app.find.use_wildcards = true;
+        app.find.skip_hidden = true;
+        app.find.match_fill = Some(Some(yellow));
+        app.find.match_font_color = Some(red_font);
+        app.find.match_bold = true;
+        app.find.scope = 2;
+        app.sel = (0, 0);
+        app.sel_end = (4, 0);
+        app.extra_sel = vec![(0, 2, 4, 2)];
+
+        let expected = vec![
+            Hit { sheet: 0, row: 0, col: 0 },
+            Hit { sheet: 0, row: 0, col: 2 },
+            Hit { sheet: 0, row: 1, col: 0 },
+            Hit { sheet: 0, row: 1, col: 2 },
+            Hit { sheet: 0, row: 4, col: 2 },
+        ];
+        assert_eq!(app.find_hits(), expected);
+        app.ensure_navigation(true);
+        assert_eq!(*app.current_find_hits().unwrap(), expected);
+
+        // Verify find_next forward & backward walk the exact same hit list
+        app.sel = (0, 0);
+        app.find_next(false);
+        assert_eq!(app.sel, (0, 2));
+        app.find_next(false);
+        assert_eq!(app.sel, (1, 0));
+        app.find_next(true);
+        assert_eq!(app.sel, (0, 2));
+        app.find_next(true);
+        assert_eq!(app.sel, (0, 0));
+
+        // Verify replace_current refuses out-of-selection (1, 1), hidden (2, 0), and wrong-format (4, 0)
+        for bad in [(1u32, 1u32), (2, 0), (4, 0)] {
+            let before = app.wb.sheets[0].value(bad.0, bad.1);
+            app.sel = bad;
+            app.sel_end = bad;
+            app.replace_current();
+            assert_eq!(
+                app.wb.sheets[0].value(bad.0, bad.1),
+                before,
+                "replace_current 不得修改不符合统一查询条件的单元格 {bad:?}"
+            );
+            assert!(
+                expected.contains(&Hit { sheet: 0, row: app.sel.0, col: app.sel.1 }),
+                "跳过非命中格后应跳向有效命中，实际={:?}",
+                app.sel
+            );
+        }
+
+        // Replace All must update ONLY the exact 5 hits in multi-selection
+        app.replace_all();
+        for &h in &expected {
+            assert!(
+                app.wb.sheets[0].value(h.row, h.col).display().starts_with("OK-"),
+                "命中格 {:?} 应被替换",
+                h
+            );
+        }
+        assert_eq!(app.wb.sheets[0].value(0, 1), Value::Text("CE2860-gap".into()), "多选区中间列 B 不能动");
+        assert_eq!(app.wb.sheets[0].value(2, 0), Value::Text("CE2862-a".into()), "筛选隐藏行不能动");
+        assert_eq!(app.wb.sheets[0].value(3, 2), Value::Text("CE2863-c".into()), "手动隐藏行不能动");
+        assert_eq!(app.wb.sheets[0].value(4, 0), Value::Text("CE2864-a".into()), "格式不匹配格不能动");
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::Text("CE2869-s2".into()), "选区模式不能动其他表");
+
+        // 2. Cross-sheet workbook scope (scope == 1) with format filter
+        app.find.scope = 1;
+        app.find.session_rect = None;
+        app.find.session_rects.clear();
+        app.find_navigation = None;
+        let wb_hits = app.find_hits();
+        assert_eq!(
+            wb_hits,
+            vec![
+                Hit { sheet: 0, row: 0, col: 1 },
+                Hit { sheet: 0, row: 1, col: 1 },
+                Hit { sheet: 0, row: 4, col: 1 },
+                Hit { sheet: 1, row: 0, col: 0 },
+            ]
+        );
+        app.ensure_navigation(false);
+        assert_eq!(*app.current_find_hits().unwrap(), wb_hits);
+        app.replace_all();
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::Text("OK-s2".into()));
+        assert_eq!(app.wb.sheets[1].value(1, 0), Value::Text("CE2869-s2-plain".into()));
+
+        // 3. Comment mode with format filter + multi-selection + skip_hidden + wildcards
+        app.wb.sheets[0].notes.insert(
+            CellRef::new(0, 0),
+            Note { r: 0, c: 0, author: "审".into(), text: "批注CE2861".into() },
+        );
+        app.wb.sheets[0].notes.insert(
+            CellRef::new(2, 0), // hidden row
+            Note { r: 2, c: 0, author: "审".into(), text: "批注CE2862".into() },
+        );
+        app.wb.sheets[0].notes.insert(
+            CellRef::new(0, 1), // outside multi-rect
+            Note { r: 0, c: 1, author: "审".into(), text: "批注CE2863".into() },
+        );
+        app.wb.sheets[0].notes.insert(
+            CellRef::new(4, 0), // wrong format
+            Note { r: 4, c: 0, author: "审".into(), text: "批注CE2864".into() },
+        );
+        app.find.in_comments = true;
+        app.find.scope = 2;
+        app.sel = (0, 0);
+        app.sel_end = (4, 0);
+        app.extra_sel = vec![(0, 2, 4, 2)];
+        app.find.session_rect = None;
+        app.find.session_rects.clear();
+        app.find_navigation = None;
+        let cmt_hits = app.find_hits();
+        assert_eq!(cmt_hits, vec![Hit { sheet: 0, row: 0, col: 0 }]);
+        app.ensure_navigation(true);
+        assert_eq!(*app.current_find_hits().unwrap(), cmt_hits);
+        app.replace_all();
+        assert_eq!(app.wb.sheets[0].notes[&CellRef::new(0, 0)].text, "批注OK");
+        assert_eq!(app.wb.sheets[0].notes[&CellRef::new(2, 0)].text, "批注CE2862");
+        assert_eq!(app.wb.sheets[0].notes[&CellRef::new(0, 1)].text, "批注CE2863");
+        assert_eq!(app.wb.sheets[0].notes[&CellRef::new(4, 0)].text, "批注CE2864");
+    }
+
+    #[test]
+    fn replace_write_eligibility_protects_formulas_pivots_protected_sheets_empty_fill_and_comment_authors() {
+        use sheetcore::model::CellRef;
+        use sheetcore::notes::{Note, ThreadEntry, ThreadedComment};
+        use sheetcore::pivot::Agg;
+        use sheetcore::pivot_engine::PivotTableModel;
+        use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
+        let _env = crate::test_env::TestEnv::new("replace-write-eligibility");
+        let ctx = egui::Context::default();
+
+        // 1. Formula result protection + non-matching formula cell must not trigger false rejection
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(4.0), formula: Some("=2+2".into()) });
+            app.wb.sheets[0].set(1, 0, Cell { value: Value::Number(100.0), formula: Some("=50*2".into()) });
+            app.wb.sheets[0].set(2, 0, text("100"));
+            app.find.find = "100".into();
+            app.find.replace = "999".into();
+
+            // Cursor on non-matching formula A1 (=2+2 -> "4"): should simply jump to next hit without formula error
+            app.sel = (0, 0);
+            app.sel_end = (0, 0);
+            app.replace_current();
+            assert_eq!(app.sel, (1, 0));
+            assert!(!app.status.contains("公式结果"), "未命中的公式格不应误报公式保护: {}", app.status);
+            assert_eq!(app.wb.sheets[0].get(0, 0).unwrap().formula.as_deref(), Some("=2+2"));
+
+            // Now on matching formula A2 (=50*2 -> "100"): must refuse and jump to A3 while keeping formula reason
+            app.replace_current();
+            assert_eq!(app.wb.sheets[0].get(1, 0).unwrap().formula.as_deref(), Some("=50*2"));
+            assert!(app.status.contains("公式结果"), "{}", app.status);
+            assert_eq!(app.sel, (2, 0));
+            assert_eq!(app.undo.depth(), (0, 0));
+
+            // Replace All skips formula A2, replaces literal A3
+            app.replace_all();
+            assert_eq!(app.wb.sheets[0].get(1, 0).unwrap().formula.as_deref(), Some("=50*2"));
+            assert_eq!(app.wb.sheets[0].value(2, 0), Value::Number(999.0));
+            assert!(app.status.contains("公式结果"), "{}", app.status);
+        }
+
+        // 2. Pivot table result protection (find hits pivot, replace_current & replace_all both block)
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.wb.sheets[0].set(0, 0, text("部门"));
+            app.wb.sheets[0].set(0, 1, text("金额"));
+            app.wb.sheets[0].set(1, 0, text("华东"));
+            app.wb.sheets[0].set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+            app.wb.sheets[0].set(2, 0, text("华南"));
+            app.wb.sheets[0].set(2, 1, Cell { value: Value::Number(5.0), formula: None });
+            let src_name = app.wb.sheets[0].name.clone();
+            let src_id = Some(app.wb.sheets[0].identity);
+            let model = PivotTableModel::new(
+                "PT_PROTECT".into(),
+                src_name,
+                src_id,
+                0,
+                (5, 0),
+                PivotSpec2 {
+                    source: (0, 0, 2, 1),
+                    rows: vec![AxisField::plain(0)],
+                    cols: Vec::new(),
+                    values: vec![ValueField {
+                        col: 1,
+                        agg: Agg::Sum,
+                        label: None,
+                        show_as: ShowAs::Normal,
+                        base: None,
+                    }],
+                    filters: Vec::new(),
+                    layout: PivotLayout::default(),
+                },
+            );
+            let pid = model.id;
+            app.wb.pivots.push(model);
+            app.recompute_pivot_by_id(pid, "生成透视表", false);
+            let prect = app.wb.pivots[0].rect;
+            let total_pos = (prect.2, prect.1 + 1);
+            assert_eq!(app.wb.sheets[0].value(total_pos.0, total_pos.1), Value::Number(15.0));
+
+            app.undo.clear();
+            app.wb.dirty = false;
+            app.find.find = "15".into();
+            app.find.replace = "99".into();
+            let hits = app.find_hits();
+            assert!(
+                hits.contains(&Hit { sheet: 0, row: total_pos.0, col: total_pos.1 }),
+                "查找必须能命中透视表结果单元格: {hits:?}"
+            );
+
+            app.sel = total_pos;
+            app.sel_end = total_pos;
+            app.replace_current();
+            assert!(app.status.contains("数据透视表"), "{}", app.status);
+            assert_eq!(app.wb.sheets[0].value(total_pos.0, total_pos.1), Value::Number(15.0));
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(!app.wb.dirty);
+
+            app.replace_all();
+            assert!(app.status.contains("数据透视表"), "{}", app.status);
+            assert_eq!(app.wb.sheets[0].value(total_pos.0, total_pos.1), Value::Number(15.0));
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(!app.wb.dirty);
+        }
+
+        // 3. Sheet protection (locked cell blocked, unlocked cell allowed)
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let unlocked_sid = {
+                let mut st = app.wb.styles.get(0).clone();
+                st.locked = false;
+                app.wb.styles.intern(st)
+            };
+            app.wb.sheets[0].set(0, 0, text("OLD"));
+            app.wb.sheets[0].set(1, 0, text("OLD"));
+            app.wb.sheets[0].set_style(1, 0, unlocked_sid);
+            app.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection::default());
+            app.wb.dirty = false;
+            app.find.find = "OLD".into();
+            app.find.replace = "NEW".into();
+
+            // Query finds BOTH locked and unlocked cells
+            assert_eq!(app.find_hits().len(), 2);
+
+            // Single replace on locked A1 must be blocked
+            app.sel = (0, 0);
+            app.sel_end = (0, 0);
+            app.replace_current();
+            assert!(app.status.contains("受保护"), "{}", app.status);
+            assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OLD".into()));
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(!app.wb.dirty);
+
+            // Replace All across sheet hits locked A1 -> entire batch refused atomically
+            app.replace_all();
+            assert!(app.status.contains("受保护"), "{}", app.status);
+            assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OLD".into()));
+            assert_eq!(app.wb.sheets[0].value(1, 0), Value::Text("OLD".into()));
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(!app.wb.dirty);
+
+            // Single replace on unlocked A2 succeeds
+            app.sel = (1, 0);
+            app.sel_end = (1, 0);
+            app.replace_current();
+            assert_eq!(app.wb.sheets[0].value(1, 0), Value::Text("NEW".into()));
+            assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OLD".into()));
+            assert_eq!(app.undo.depth(), (1, 0));
+            assert!(app.wb.dirty);
+        }
+
+        // 4. Empty search needle with fill-only format filter: finds hits, NEVER replaces!
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let yellow = [255u8, 250, 150];
+            let yellow_sid = {
+                let mut st = app.wb.styles.get(0).clone();
+                st.fill = Some(yellow);
+                app.wb.styles.intern(st)
+            };
+            app.wb.sheets[0].set(0, 0, text("保留文本"));
+            app.wb.sheets[0].set_style(0, 0, yellow_sid);
+            app.wb.sheets[0].set_style(1, 0, yellow_sid); // styled blank
+            app.wb.dirty = false;
+
+            app.find.find.clear();
+            app.find.replace = "误替换".into();
+            app.find.match_fill = Some(Some(yellow));
+
+            assert_eq!(
+                app.find_hits(),
+                vec![Hit { sheet: 0, row: 0, col: 0 }, Hit { sheet: 0, row: 1, col: 0 }]
+            );
+            assert!(!app.compiled_search().is_replaceable());
+
+            // Try replace_current on both non-empty and styled blank yellow cells
+            for pos in [(0u32, 0u32), (1, 0)] {
+                app.sel = pos;
+                app.sel_end = pos;
+                app.replace_current();
+                assert!(app.status.contains("空关键词"), "{}", app.status);
+            }
+            // Try replace_all and start_replace_scan
+            app.replace_all();
+            app.start_replace_scan();
+            assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("保留文本".into()));
+            assert_eq!(app.wb.sheets[0].value(1, 0), Value::Empty);
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(!app.wb.dirty);
+        }
+
+        // 5. Comment author match must NOT overwrite comment text or thread summary
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let k1 = CellRef::new(0, 0);
+            let k2 = CellRef::new(1, 0);
+            let note = Note { r: 0, c: 0, author: "王复核".into(), text: "请核对科目余额".into() };
+            let thread = ThreadedComment {
+                r: 1,
+                c: 0,
+                resolved: false,
+                entries: vec![
+                    ThreadEntry {
+                        id: "e1".into(),
+                        author: "王复核".into(),
+                        timestamp: String::new(),
+                        text: "凭证齐全".into(),
+                    },
+                ],
+            };
+            app.wb.sheets[0].notes.insert(k1, note.clone());
+            app.wb.sheets[0].notes.insert(k2, thread.summary_note());
+            app.wb.sheets[0].threads.insert(k2, thread.clone());
+            app.wb.dirty = false;
+
+            app.find.in_comments = true;
+            app.find.find = "王复核".into();
+            app.find.replace = "李复核".into();
+            assert_eq!(app.find_hits(), vec![Hit { sheet: 0, row: 0, col: 0 }, Hit { sheet: 0, row: 1, col: 0 }]);
+
+            app.sel = (0, 0);
+            app.replace_current();
+            app.sel = (1, 0);
+            app.replace_current();
+            app.replace_all();
+
+            assert_eq!(app.wb.sheets[0].notes[&k1], note);
+            assert_eq!(app.wb.sheets[0].notes[&k2], thread.summary_note());
+            assert_eq!(app.wb.sheets[0].threads[&k2], thread);
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(!app.wb.dirty);
+        }
+    }
+
+    #[test]
+    fn high_style_count_3000_styles_nearby_find_and_replace_stay_fast() {
+        let _env = crate::test_env::TestEnv::new("find-3000-styles-perf");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+
+        // Intern 3,000 strictly distinct styles (unique RGB fills)
+        let mut target_sid = 0u16;
+        for i in 1..=3_000u32 {
+            let r = ((i >> 8) & 0xFF) as u8;
+            let g = (i & 0xFF) as u8;
+            let b = ((i * 7) & 0xFF) as u8;
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some([r, g, b]);
+            st.bold = i == 3_000;
+            let sid = app.wb.styles.intern(st);
+            if i == 3_000 {
+                target_sid = sid;
+            }
+        }
+        assert!(app.wb.styles.len() >= 3_001);
+        let target_fill = app.wb.styles.get(target_sid).fill;
+
+        // Populate 5,000 rows (> 4096 async threshold so `find_next` exercises `Query::nearby`)
+        for r in 0..5_000u32 {
+            let label = if r == 50 || r == 80 || r == 4_800 {
+                "TARGET"
+            } else {
+                "pad"
+            };
+            app.wb.sheets[0].set(r, 0, text(label));
+            let sid = if r == 80 || r == 4_800 {
+                target_sid
+            } else {
+                ((r % 2_900) + 1) as u16
+            };
+            app.wb.sheets[0].set_style(r, 0, sid);
+        }
+
+        app.find.find = "TARGET".into();
+        app.find.replace = "REPLACED".into();
+        app.find.match_fill = Some(target_fill);
+        app.find.match_bold = true;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+
+        let started = std::time::Instant::now();
+        // Triggers async indexing + `Query::nearby` scanning past row 50 (wrong style) to row 80
+        app.find_next(false);
+        assert_eq!(app.sel, (80, 0), "nearby 必须跳过样式不匹配的 row 50 并命中 row 80");
+        wait_for_index(&mut app);
+        let nav_elapsed = started.elapsed();
+
+        let expected = vec![
+            Hit { sheet: 0, row: 80, col: 0 },
+            Hit { sheet: 0, row: 4_800, col: 0 },
+        ];
+        assert_eq!(app.find_hits(), expected);
+        assert_eq!(*app.current_find_hits().unwrap(), expected);
+
+        // Single replace on wrong-style row 50 must skip without rebuilding full style table
+        app.sel = (50, 0);
+        app.sel_end = (50, 0);
+        app.replace_current();
+        assert_eq!(app.wb.sheets[0].value(50, 0), Value::Text("TARGET".into()));
+        assert_eq!(app.sel, (80, 0));
+
+        // Replace row 80, then Replace All for row 4,800
+        app.replace_current();
+        assert_eq!(app.wb.sheets[0].value(80, 0), Value::Text("REPLACED".into()));
+        app.replace_all();
+        let finish_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.find_scan.is_some() {
+            app.poll_find_scan();
+            assert!(std::time::Instant::now() < finish_deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(app.wb.sheets[0].value(4_800, 0), Value::Text("REPLACED".into()));
+        assert_eq!(app.wb.sheets[0].value(50, 0), Value::Text("TARGET".into()));
+        assert!(
+            nav_elapsed < std::time::Duration::from_secs(2),
+            "3000 样式下查找不应出现明显退化: {nav_elapsed:?}"
         );
     }
 }
