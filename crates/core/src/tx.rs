@@ -2361,6 +2361,12 @@ impl WorkbookTx {
             let sh = &mut wb.sheets[*si];
             let key = CellRef::new(*r, *c);
             let was_spilled = sh.spilled.contains(&key);
+            // A spilled cell has no authored user input (only derived spill cache).
+            // Replaying a remote blank cell onto an already-spilled cell is a strict no-op
+            // (e.g. duplicate delivery of clearing a dynamic-array blocker after recalc).
+            if was_spilled && cell.is_blank() {
+                continue;
+            }
             let before_cell = sh.get(*r, *c).map(|v| v.into_owned()).unwrap_or_default();
             let changed = cell_input_changed(&before_cell, cell);
             if changed || was_spilled {

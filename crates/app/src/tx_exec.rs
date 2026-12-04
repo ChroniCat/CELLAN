@@ -1360,4 +1360,117 @@ mod tests {
         assert_eq!(dst.doc_gen, gen_after_1);
         assert_eq!(dst.undo.depth(), (0, 0));
     }
+
+    #[test]
+    fn m3b_remote_payload_replay_clearing_spill_blocker_is_strictly_idempotent() {
+        use sheetcore::tx::{CellWrite, TxDeliveryState, TxIntent, WorkbookTx};
+        use sheetcore::{Cell, CellRef, Value};
+
+        let _env = crate::test_env::TestEnv::new("m3b-remote-spill-blocker-idempotent");
+        let ctx = eframe::egui::Context::default();
+        let mut src = crate::SheetApp::new_with_context(&ctx, None);
+        let mut dst = crate::SheetApp::new_with_context(&ctx, None);
+
+        // Both replicas start with =SEQUENCE(3,1) in A1 blocked by literal 99 in A2 -> #SPILL!.
+        for app in [&mut src, &mut dst] {
+            app.wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(3,1)".into()),
+                },
+            );
+            app.wb.sheet_mut(0).set(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(99.0),
+                    formula: None,
+                },
+            );
+            app.recalc_all_and_deps_adaptive();
+            assert!(matches!(app.wb.sheet(0).value(0, 0), Value::Error(_)));
+            assert!(!app.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+            app.wb.dirty = false;
+        }
+
+        // Source clears blocker A2 and recalculates -> A2 is now spilled with derived value 2.0,
+        // so build_collab_payload encodes (0, 1, 0, Cell::default()).
+        let commit = WorkbookTx::execute_with_label(
+            &mut src.wb,
+            TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, Cell::default())]),
+            Some("清除溢出阻塞格".into()),
+            (0, 1, 0),
+        )
+        .unwrap();
+        src.apply_tx_effects(&commit.label, &commit.effects);
+        assert_eq!(src.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(src.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(src.wb.sheet(0).value(2, 0), Value::Number(3.0));
+        assert!(src.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+
+        let payload = commit.build_collab_payload(&src.wb);
+        assert_eq!(payload.cells.len(), 1);
+        assert!(payload.cells[0].3.is_blank());
+
+        // First replay clears blocker on dst and resolves #SPILL! into full spilled array.
+        dst.wb.dirty = false;
+        let r1 = dst.apply_remote_tx_payload(&payload).unwrap();
+        assert_eq!(r1.delivery, TxDeliveryState::RemoteApplied);
+        assert!(!r1.is_noop());
+        assert_eq!(dst.undo.depth(), (0, 0));
+        assert_eq!(dst.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(dst.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(dst.wb.sheet(0).value(2, 0), Value::Number(3.0));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(2, 0)));
+
+        // Duplicate replay of the exact same blank-blocker payload must be a strict no-op:
+        // must NOT strip A2 from `spilled`, dirty wb, or bump doc_gen.
+        dst.wb.dirty = false;
+        let gen_after_1 = dst.doc_gen;
+        let r2 = dst.apply_remote_tx_payload(&payload).unwrap();
+        assert_eq!(r2.delivery, TxDeliveryState::RemoteApplied);
+        assert!(r2.is_noop(), "duplicate replay of blank cell over spilled cell must be no-op");
+        assert!(!dst.wb.dirty, "duplicate replay must not dirty workbook");
+        assert_eq!(dst.doc_gen, gen_after_1, "duplicate replay must not bump doc_gen");
+        assert_eq!(dst.undo.depth(), (0, 0));
+        assert_eq!(dst.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(dst.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert_eq!(dst.wb.sheet(0).value(2, 0), Value::Number(3.0));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        assert!(dst.wb.sheet(0).spilled.contains(&CellRef::new(2, 0)));
+
+        // Contrast: replaying a remote NON-BLANK literal `2.0` onto spilled A2 still takes
+        // ownership and triggers #SPILL!, and its duplicate replay is also strictly idempotent.
+        let overwrite_commit = WorkbookTx::execute_with_label(
+            &mut src.wb,
+            TxIntent::from_cell_batch(
+                0,
+                vec![CellWrite::cell(
+                    1,
+                    0,
+                    Cell { value: Value::Number(2.0), formula: None },
+                )],
+            ),
+            Some("覆盖溢出尾格".into()),
+            (0, 1, 0),
+        )
+        .unwrap();
+        let overwrite_payload = overwrite_commit.build_collab_payload(&src.wb);
+        dst.wb.dirty = false;
+        let o1 = dst.apply_remote_tx_payload(&overwrite_payload).unwrap();
+        assert!(!o1.is_noop());
+        assert!(matches!(dst.wb.sheet(0).value(0, 0), Value::Error(_)));
+        assert_eq!(dst.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert!(!dst.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+
+        dst.wb.dirty = false;
+        let gen_after_o1 = dst.doc_gen;
+        let o2 = dst.apply_remote_tx_payload(&overwrite_payload).unwrap();
+        assert!(o2.is_noop());
+        assert!(!dst.wb.dirty);
+        assert_eq!(dst.doc_gen, gen_after_o1);
+    }
 }
