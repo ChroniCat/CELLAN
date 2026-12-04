@@ -83,6 +83,7 @@ pub mod structural;
 pub mod participant;
 pub mod room_tx;
 pub mod transform;
+pub mod transfer;
 pub mod tx;
 pub mod undo;
 pub mod vba;
