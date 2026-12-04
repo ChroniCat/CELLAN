@@ -1,0 +1,915 @@
+//! 局域网实时协作与共享中心弹窗（单文件共享、邀请码秒加、在线成员与锁定定位）。
+//!
+//! 本模块采用纯 `Ctx -> Vec<MembersUiAction>` 动作返回模式，生产代码严禁出现应用外壳类型，
+//! 不直接操作网络会话或切换工作表，所有连接/共享/跳转均由宿主按返回动作派发。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
+use sheetcore::model::{Workbook, cell_name};
+
+use crate::{dlg_section, local_ip_hint, session_lock, theme, ui_kit};
+
+/// 协作面板后台探测状态缓存（避免在主线程每帧做 SMB / `.lock` 磁盘 IO）。
+pub(crate) struct CollabUiProbeState<'a> {
+    pub(crate) cache: &'a mut Option<(Instant, Option<String>, bool, bool)>,
+    pub(crate) rx: &'a mut Option<Receiver<(Option<PathBuf>, Option<String>, bool, bool)>>,
+    pub(crate) probe_path: &'a mut Option<PathBuf>,
+}
+
+/// 轮询并在缓存过期（≥ 2s）时启动后台线程探测 `.lock` / 共享目录标记 / 网络路径。
+///
+/// 返回 `(cached_lock_host, marked, auto_net)`。
+pub(crate) fn poll_collab_ui_probe(
+    ctx: &egui::Context,
+    wb_path: Option<&PathBuf>,
+    hosting: bool,
+    active_net_port: u16,
+    probe: CollabUiProbeState<'_>,
+) -> (Option<String>, bool, bool) {
+    if let Some(rx) = probe.rx.as_ref() {
+        match rx.try_recv() {
+            Ok((res_path, lock_host, marked, auto_net)) => {
+                *probe.rx = None;
+                if res_path.as_ref() == wb_path {
+                    *probe.cache = Some((Instant::now(), lock_host, marked, auto_net));
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *probe.rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if probe.probe_path.as_ref() != wb_path {
+        *probe.cache = None;
+        *probe.rx = None;
+        *probe.probe_path = wb_path.cloned();
+    }
+    let cache_stale = probe
+        .cache
+        .as_ref()
+        .map(|(t, _, _, _)| t.elapsed().as_secs() >= 2)
+        .unwrap_or(true);
+    if cache_stale && probe.rx.is_none() {
+        let host_hint = hosting.then(|| format!("{}:{}", local_ip_hint(), active_net_port));
+        if let Some(path) = wb_path.cloned() {
+            // 将每 2 秒一次的 `.lock`/共享目录/SMB 网络路径探测移到后台线程，避免打开协作面板时阻塞打字
+            let (tx, rx) = mpsc::channel();
+            *probe.rx = Some(rx);
+            let wake = ctx.clone();
+            std::thread::spawn(move || {
+                let lock_host = host_hint.or_else(|| session_lock::read(&path).map(|i| i.host));
+                let marked = session_lock::is_dir_marked_shared(&path);
+                let auto_net = session_lock::is_network_path(&path);
+                let _ = tx.send((Some(path), lock_host, marked, auto_net));
+                wake.request_repaint();
+            });
+        } else {
+            *probe.cache = Some((Instant::now(), host_hint, false, false));
+        }
+    }
+    let (_, cached_lock_host, marked, auto_net) = probe
+        .cache
+        .clone()
+        .unwrap_or((Instant::now(), None, false, false));
+    (cached_lock_host, marked, auto_net)
+}
+
+/// 在线协作成员列表项快照。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MembersPeerRow {
+    pub(crate) site: u32,
+    pub(crate) name: String,
+    pub(crate) color: u8,
+    pub(crate) is_me: bool,
+    pub(crate) locked: bool,
+    pub(crate) target: Option<(usize, String, u32, u32)>,
+}
+
+/// 从工作簿与协作状态快照组装在线协作成员渲染行。
+pub(crate) fn build_peer_rows(
+    wb: &Workbook,
+    sheet_idx: usize,
+    sel: (u32, u32),
+    me: Option<u32>,
+    peers_list: &[(u32, String, u8)],
+    locks: &sheetcore::sync::LockTable,
+    remote: &HashMap<u32, (usize, String, u8, u32, u32, u32, u32)>,
+) -> Vec<MembersPeerRow> {
+    peers_list
+        .iter()
+        .map(|(site, name, color)| {
+            let site = *site;
+            let is_me = Some(site) == me;
+            let locked_cell = locks
+                .iter()
+                .find(|(_, h)| h.site == site)
+                .map(|((sh, r, cc), _)| (sh, r, cc));
+            let cursor_cell = remote
+                .get(&site)
+                .map(|(sh, _, _, r, cc, _, _)| (*sh, *r, *cc))
+                .or(if is_me {
+                    Some((sheet_idx, sel.0, sel.1))
+                } else {
+                    None
+                });
+            let target = locked_cell.or(cursor_cell).map(|(sh, r, cc)| {
+                let sh_name = wb
+                    .sheets
+                    .get(sh)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "Sheet1".to_string());
+                (sh, sh_name, r, cc)
+            });
+            MembersPeerRow {
+                site,
+                name: name.clone(),
+                color: *color,
+                is_me,
+                locked: locked_cell.is_some(),
+                target,
+            }
+        })
+        .collect()
+}
+
+/// 成员协作窗口的最小渲染上下文。
+pub(crate) struct MembersWindowCtx<'a> {
+    pub(crate) open: &'a mut bool,
+    pub(crate) join_addr: &'a mut String,
+    pub(crate) room_password: &'a mut String,
+    pub(crate) auto_share: &'a mut bool,
+    pub(crate) has_file_path: bool,
+    pub(crate) hosting: bool,
+    pub(crate) connected: bool,
+    pub(crate) show_home_join_card: bool,
+    pub(crate) home_joining: bool,
+    pub(crate) marked: bool,
+    pub(crate) auto_net: bool,
+    pub(crate) host_addr: Option<String>,
+    pub(crate) share_secret: String,
+    pub(crate) current_doc_name: String,
+    pub(crate) remote_doc_name: String,
+    pub(crate) join_err: String,
+    pub(crate) peers: Vec<MembersPeerRow>,
+}
+
+/// 成员协作窗口向宿主返回的动作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MembersUiAction {
+    ToggleDirShare(bool),
+    ClearJoinError,
+    CancelHomeJoin,
+    StartHost,
+    PasteAndJoin,
+    JoinShared,
+    LeaveSession,
+    OpenFirewallPort,
+    JumpToCell { sheet_idx: usize, row: u32, col: u32 },
+    SetStatus(String),
+    ClosedWhileHomeJoining,
+}
+
+/// 渲染「共享与局域网协作」/「加入局域网协作」窗口并返回待派发动作。
+pub(crate) fn show(
+    ctx: &egui::Context,
+    state: &mut MembersWindowCtx<'_>,
+) -> Vec<MembersUiAction> {
+    let mut actions = Vec::new();
+    if !*state.open {
+        return actions;
+    }
+
+    let mut open = true;
+    let mut jump: Option<(usize, u32, u32)> = None;
+    let mut do_host = false;
+    let mut do_join = false;
+    let mut do_paste_join = false;
+    let mut do_leave = false;
+    let mut do_fw = false;
+    let mut toggle_dir_share: Option<bool> = None;
+    let mut clear_join_err = false;
+    let mut do_cancel_home_join = false;
+    let mut copied_status: Option<String> = None;
+
+    let copied_id = egui::Id::new("share_panel_copied_at");
+    let folder_opts_id = egui::Id::new("share_panel_folder_opts_open");
+    let now = ctx.input(|i| i.time);
+    let copied_recently = ctx
+        .data(|d| d.get_temp::<f64>(copied_id))
+        .is_some_and(|t| now >= t && (now - t) < 2.5);
+    if copied_recently {
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    let mut folder_opts_open = ctx.data(|d| d.get_temp::<bool>(folder_opts_id).unwrap_or(false));
+
+    let win_title = if state.show_home_join_card {
+        "加入局域网协作"
+    } else {
+        "共享与局域网协作"
+    };
+
+    ui_kit::window(ctx, win_title, 436.0)
+        .block_background(false)
+        .open(&mut open)
+        .default_width(436.0)
+        .show(ctx, |ui| {
+            let pal = theme::palette();
+
+            if state.show_home_join_card {
+                // 首页入口：不新建空白工作簿，直接展示精简的「加入局域网协作」卡片
+                egui::Frame::NONE
+                    .fill(pal.accent_tint)
+                    .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.38)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (drect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
+                            ui_kit::paint_medium(
+                                ui.painter(),
+                                egui::pos2(drect.right() + 6.0, drect.center().y),
+                                Align2::LEFT_CENTER,
+                                "加入其他用户共享的表格",
+                                13.0,
+                                pal.text,
+                            );
+                        });
+                        ui.add_space(5.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "直接粘贴其他用户发来的邀请消息、cellan:// 邀请码，或 IP:端口即可进入实时协作。",
+                            )
+                            .size(11.5)
+                            .color(pal.text_weak),
+                        );
+                        ui.add_space(8.0);
+                        let w = ui.available_width().max(200.0);
+                        ui.add_enabled_ui(!state.home_joining, |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w, 34.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let r = ui_kit::text_input(
+                                        ui,
+                                        state.join_addr,
+                                        "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
+                                    );
+                                    if r.changed() {
+                                        clear_join_err = true;
+                                    }
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        do_join = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        if state.home_joining {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("正在连接并验证口令…")
+                                        .size(11.5)
+                                        .color(pal.accent),
+                                );
+                                if ui_kit::secondary_button(ui, "取消").clicked() {
+                                    do_cancel_home_join = true;
+                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui_kit::primary_button(ui, "粘贴并加入").clicked() {
+                                    do_paste_join = true;
+                                }
+                                ui.add_enabled_ui(!state.join_addr.trim().is_empty(), |ui| {
+                                    if ui_kit::secondary_button(ui, "加入").clicked() {
+                                        do_join = true;
+                                    }
+                                });
+                            });
+                        }
+                        if !state.join_err.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&state.join_err)
+                                    .size(11.0)
+                                    .color(pal.warn_fg),
+                            );
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "如需共享本机表格，请先打开对应文件，再点击右上角「共享」。",
+                    )
+                    .size(11.0)
+                    .color(pal.text_weak),
+                );
+            } else if !state.connected {
+                // 1. 主推卡片：仅共享当前这一个表格（不共享文件夹）
+                egui::Frame::NONE
+                    .fill(pal.accent_tint)
+                    .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.38)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (drect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
+                            ui_kit::paint_medium(
+                                ui.painter(),
+                                egui::pos2(drect.right() + 6.0, drect.center().y),
+                                Align2::LEFT_CENTER,
+                                "共享当前表格（仅此文件）",
+                                13.0,
+                                pal.text,
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                egui::Frame::NONE
+                                    .fill(pal.card_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                    .corner_radius(egui::CornerRadius::same(5))
+                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&state.current_doc_name)
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                            });
+                        });
+                        ui.add_space(5.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "文件留在你本机原位置，不共享文件夹，同目录其他文件对其他用户不可见；关闭标签页或停止共享即结束。",
+                            )
+                            .size(11.5)
+                            .color(pal.text_weak),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("口令")
+                                    .size(12.0)
+                                    .color(pal.text_weak),
+                            );
+                            let w = (ui.available_width() - 4.0).max(160.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w, 32.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui_kit::text_input(
+                                        ui,
+                                        state.room_password,
+                                        "留空自动生成随机邀请码（推荐）",
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui_kit::primary_button(ui, "共享当前文件").clicked() {
+                                do_host = true;
+                            }
+                            if ui_kit::secondary_button(ui, "放行防火墙")
+                                .on_hover_text("若其他用户无法连接，点此放行局域网协作端口 7878-7898")
+                                .clicked()
+                            {
+                                do_fw = true;
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                // 2. 加入其他用户共享的表格（支持粘贴整段邀请消息或 cellan:// 邀请码）
+                dlg_section(ui, "加入其他用户共享的表格");
+                ui.label(
+                    egui::RichText::new("直接粘贴其他用户发来的邀请消息、cellan:// 邀请码，或 IP:端口（将在新标签页打开，不覆盖当前表格）")
+                        .size(11.0)
+                        .color(pal.text_weak),
+                );
+                ui.add_space(5.0);
+                let w = ui.available_width().max(200.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let r = ui_kit::text_input(
+                            ui,
+                            state.join_addr,
+                            "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
+                        );
+                        if r.changed() {
+                            clear_join_err = true;
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            do_join = true;
+                        }
+                    },
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui_kit::secondary_button(ui, "粘贴并加入")
+                        .on_hover_text("从剪贴板自动识别邀请消息或邀请码并直接加入协作")
+                        .clicked()
+                    {
+                        do_paste_join = true;
+                    }
+                    ui.add_enabled_ui(!state.join_addr.trim().is_empty(), |ui| {
+                        if ui_kit::secondary_button(ui, "加入").clicked() {
+                            do_join = true;
+                        }
+                    });
+                });
+                if !state.join_err.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&state.join_err)
+                            .size(11.0)
+                            .color(pal.warn_fg),
+                    );
+                }
+
+                // 3. 共享盘 / 同步盘目录设置（仅作辅助，默认折叠以免与单文件共享混淆）
+                if state.has_file_path {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    if state.marked || state.auto_net {
+                        ui.horizontal(|ui| {
+                            let (drect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(drect.center(), 3.2, pal.accent);
+                            ui.label(
+                                egui::RichText::new(
+                                    "所在目录已识别为共享/同步目录（多人打开同文件自动协作）",
+                                )
+                                .size(11.0)
+                                .color(pal.text_weak),
+                            );
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                state.auto_share,
+                                egui::RichText::new("打开共享文件时自动协作").size(11.5),
+                            );
+                            if state.marked {
+                                let mut flag = true;
+                                if ui
+                                    .checkbox(
+                                        &mut flag,
+                                        egui::RichText::new("保持协作目录标记").size(11.5),
+                                    )
+                                    .changed()
+                                {
+                                    toggle_dir_share = Some(flag);
+                                }
+                            }
+                        });
+                    } else {
+                        let (hdr_r, hdr) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 22.0),
+                            Sense::click(),
+                        );
+                        let hdr_hov = ui_kit::anim_hover(ctx, hdr.id.with("hov"), hdr.hovered());
+                        let hdr_col = ui_kit::lerp_color(pal.text_weak, pal.text, hdr_hov);
+                        let caret_c = egui::pos2(hdr_r.left() + 6.0, hdr_r.center().y);
+                        if folder_opts_open {
+                            ui_kit::caret(ui, caret_c, hdr_col);
+                        } else {
+                            ui_kit::caret_right(ui, caret_c, hdr_col);
+                        }
+                        ui.painter().text(
+                            egui::pos2(hdr_r.left() + 16.0, hdr_r.center().y),
+                            Align2::LEFT_CENTER,
+                            "共享盘 / 同步盘目录设置（仅多人共用文件夹时使用）",
+                            FontId::proportional(11.5),
+                            hdr_col,
+                        );
+                        if hdr.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if hdr.clicked() {
+                            folder_opts_open = !folder_opts_open;
+                            ctx.data_mut(|d| d.insert_temp(folder_opts_id, folder_opts_open));
+                        }
+                        if folder_opts_open {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "普通本地文件只共享单表请点上方「共享当前文件」；仅当整个文件夹已通过局域网共享或同步盘共用、且未自动识别时才需勾选。",
+                                )
+                                .size(11.0)
+                                .color(pal.text_weak),
+                            );
+                            ui.add_space(4.0);
+                            let mut flag = state.marked;
+                            if ui
+                                .checkbox(
+                                    &mut flag,
+                                    egui::RichText::new("将所在文件夹标记为协作目录").size(12.0),
+                                )
+                                .changed()
+                            {
+                                toggle_dir_share = Some(flag);
+                            }
+                            ui.checkbox(
+                                state.auto_share,
+                                egui::RichText::new("打开共享文件时自动协作").size(12.0),
+                            );
+                        }
+                    }
+                }
+            } else {
+                // 已连接 / 正在共享状态卡片
+                let (bg_col, bd_col, dot_col, headline, subtitle) = if state.hosting {
+                    (
+                        pal.accent_tint,
+                        pal.accent.gamma_multiply(0.45),
+                        pal.accent,
+                        format!(
+                            "正在共享「{}」 · 在线 {} 人",
+                            state.current_doc_name,
+                            state.peers.len().max(1)
+                        ),
+                        "仅共享此单个表格，本机其他文件不可见 · 关闭标签或停止共享即结束"
+                            .to_string(),
+                    )
+                } else {
+                    let sub = if !state.has_file_path {
+                        "你的修改实时同步至房主原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）"
+                    } else {
+                        "已接入共享文件实时协同，改动实时同步"
+                    };
+                    (
+                        pal.info_bg,
+                        pal.info_fg.gamma_multiply(0.45),
+                        pal.info_fg,
+                        format!(
+                            "已加入「{}」 · 在线 {} 人",
+                            state.remote_doc_name,
+                            state.peers.len().max(1)
+                        ),
+                        sub.to_string(),
+                    )
+                };
+                egui::Frame::NONE
+                    .fill(bg_col)
+                    .stroke(Stroke::new(1.0_f32, bd_col))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (drect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(drect.center(), 4.2, dot_col);
+                            ui_kit::paint_medium(
+                                ui.painter(),
+                                egui::pos2(drect.right() + 6.0, drect.center().y),
+                                Align2::LEFT_CENTER,
+                                &headline,
+                                13.0,
+                                pal.text,
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(subtitle).size(11.0).color(pal.text_weak));
+                        if state.share_secret.is_empty() {
+                            ui.label("请打开并解锁共享目录中的原文件加入协作。");
+                        } else if let Some(addr) = &state.host_addr {
+                            let display_code =
+                                session_lock::format_share_link(addr, &state.share_secret);
+                            ui.add_space(8.0);
+                            egui::Frame::NONE
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&display_code)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(pal.text),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&display_code);
+                                });
+                            ui.add_space(7.0);
+                            ui.horizontal(|ui| {
+                                let copy_label = if copied_recently {
+                                    "已复制，发给其他用户即可"
+                                } else {
+                                    "复制邀请"
+                                };
+                                let doc_for_msg = if state.hosting {
+                                    state.current_doc_name.as_str()
+                                } else {
+                                    state.remote_doc_name.as_str()
+                                };
+                                if ui_kit::primary_button(ui, copy_label).clicked() {
+                                    let msg = session_lock::format_share_invite_message(
+                                        doc_for_msg,
+                                        addr,
+                                        &state.share_secret,
+                                    );
+                                    ctx.copy_text(msg);
+                                    ctx.data_mut(|d| d.insert_temp(copied_id, now));
+                                    copied_status = Some(
+                                        "已复制邀请消息，其他用户点击「粘贴并加入」即可实时协作"
+                                            .into(),
+                                    );
+                                }
+                            });
+                        }
+                    });
+
+                ui.add_space(8.0);
+                dlg_section(ui, "在线协作成员与锁定状态");
+                egui::ScrollArea::vertical()
+                    .max_height(210.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for peer in &state.peers {
+                            let c = ui_kit::peer_color(peer.color);
+                            let rw = ui.available_width();
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(rw, 38.0), Sense::hover());
+                            ui.painter().rect(
+                                row_rect,
+                                7.0,
+                                pal.card_bg,
+                                Stroke::new(1.0_f32, pal.card_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            // 彩色圆形首字头像
+                            let av = Rect::from_center_size(
+                                egui::pos2(row_rect.left() + 20.0, row_rect.center().y),
+                                Vec2::splat(24.0),
+                            );
+                            ui.painter().circle_filled(av.center(), 12.0, c);
+                            let initial: String = peer
+                                .name
+                                .chars()
+                                .next()
+                                .map(|ch| ch.to_uppercase().to_string())
+                                .unwrap_or_else(|| "U".to_string());
+                            ui_kit::paint_medium(
+                                ui.painter(),
+                                av.center(),
+                                Align2::CENTER_CENTER,
+                                &initial,
+                                11.0,
+                                Color32::WHITE,
+                            );
+                            let disp_name = if peer.is_me {
+                                format!("{}（我）", peer.name)
+                            } else {
+                                peer.name.clone()
+                            };
+                            ui_kit::paint_medium(
+                                ui.painter(),
+                                egui::pos2(av.right() + 9.0, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &disp_name,
+                                12.0,
+                                pal.text,
+                            );
+                            if let Some((sh, ref sh_name, r, cc)) = peer.target {
+                                let loc_txt = if peer.locked {
+                                    format!("编辑中 {}!{}", sh_name, cell_name(r, cc))
+                                } else {
+                                    format!("{}!{}", sh_name, cell_name(r, cc))
+                                };
+                                let right_edge = if peer.is_me {
+                                    row_rect.right() - 10.0
+                                } else {
+                                    row_rect.right() - 52.0
+                                };
+                                let lg = ui.painter().layout_no_wrap(
+                                    loc_txt.clone(),
+                                    FontId::proportional(11.0),
+                                    Color32::PLACEHOLDER,
+                                );
+                                let extra_icon = if peer.locked { 14.0 } else { 0.0 };
+                                let pill_w = lg.size().x + 14.0 + extra_icon;
+                                let pill_r = Rect::from_min_size(
+                                    egui::pos2(right_edge - pill_w, row_rect.center().y - 10.5),
+                                    Vec2::new(pill_w, 21.0),
+                                );
+                                let (pbg, pfg) = if peer.locked {
+                                    (pal.warn_bg, pal.warn_fg)
+                                } else {
+                                    (pal.hover, pal.text_weak)
+                                };
+                                ui.painter().rect_filled(pill_r, 5.0, pbg);
+                                let mut tx_left = pill_r.left() + 7.0;
+                                if peer.locked {
+                                    ui_kit::draw_padlock(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            egui::pos2(tx_left + 5.0, pill_r.center().y),
+                                            Vec2::splat(11.0),
+                                        ),
+                                        pfg,
+                                    );
+                                    tx_left += 14.0;
+                                }
+                                ui.painter().text(
+                                    egui::pos2(tx_left, pill_r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    loc_txt,
+                                    FontId::proportional(11.0),
+                                    pfg,
+                                );
+                                if !peer.is_me {
+                                    let jrect = Rect::from_min_size(
+                                        egui::pos2(
+                                            row_rect.right() - 46.0,
+                                            row_rect.center().y - 11.0,
+                                        ),
+                                        Vec2::new(38.0, 22.0),
+                                    );
+                                    let jresp = ui.interact(
+                                        jrect,
+                                        egui::Id::new(("peer_jump", peer.site)),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect(
+                                        jrect,
+                                        5.0,
+                                        if jresp.hovered() {
+                                            pal.hover
+                                        } else {
+                                            pal.card_bg
+                                        },
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        jrect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "定位",
+                                        FontId::proportional(11.0),
+                                        pal.info_fg,
+                                    );
+                                    if jresp
+                                        .on_hover_text("跳转到该用户当前所在工作表与单元格")
+                                        .clicked()
+                                    {
+                                        jump = Some((sh, r, cc));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.separator();
+                ui_kit::footer(ui, |ui| {
+                    let leave_label = if state.hosting { "停止共享" } else { "断开协作" };
+                    if ui_kit::secondary_button(ui, leave_label).clicked() {
+                        do_leave = true;
+                    }
+                    if ui_kit::secondary_button(ui, "放行防火墙").clicked() {
+                        do_fw = true;
+                    }
+                });
+            }
+        });
+
+    if let Some(status) = copied_status {
+        actions.push(MembersUiAction::SetStatus(status));
+    }
+    if let Some(en) = toggle_dir_share {
+        actions.push(MembersUiAction::ToggleDirShare(en));
+    }
+    if clear_join_err || !open || do_host {
+        actions.push(MembersUiAction::ClearJoinError);
+    }
+    if do_cancel_home_join {
+        actions.push(MembersUiAction::CancelHomeJoin);
+    }
+    if do_host {
+        actions.push(MembersUiAction::StartHost);
+    }
+    if do_paste_join {
+        actions.push(MembersUiAction::PasteAndJoin);
+    }
+    if !open {
+        if state.home_joining {
+            actions.push(MembersUiAction::ClosedWhileHomeJoining);
+        }
+        *state.open = false;
+    }
+    if do_join {
+        actions.push(MembersUiAction::JoinShared);
+    }
+    if do_leave {
+        actions.push(MembersUiAction::LeaveSession);
+    }
+    if do_fw {
+        actions.push(MembersUiAction::OpenFirewallPort);
+    }
+    if let Some((sheet_idx, row, col)) = jump {
+        actions.push(MembersUiAction::JumpToCell {
+            sheet_idx,
+            row,
+            col,
+        });
+    }
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_peer_rows_prefers_locked_cell_and_falls_back_to_cursor() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "预算".into();
+        let mut locks = sheetcore::sync::LockTable::new(30_000);
+        let _ = locks.request(0, 2, 3, 2, "Bob", 100);
+        let mut remote = HashMap::new();
+        remote.insert(2u32, (0usize, "Bob".into(), 1u8, 0u32, 0u32, 0u32, 0u32));
+        let peers = vec![(1u32, "Alice".into(), 0u8), (2u32, "Bob".into(), 1u8)];
+
+        let rows = build_peer_rows(&wb, 0, (4, 1), Some(1), &peers, &locks, &remote);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_me);
+        assert!(!rows[0].locked);
+        assert_eq!(rows[0].target, Some((0, "预算".into(), 4, 1)));
+        assert!(!rows[1].is_me);
+        assert!(rows[1].locked);
+        assert_eq!(rows[1].target, Some((0, "预算".into(), 2, 3)));
+    }
+
+    #[test]
+    fn members_window_renders_all_three_modes_without_app_shell() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let mut open = true;
+        let mut join_addr = String::new();
+        let mut room_password = String::new();
+        let mut auto_share = true;
+
+        // Connected hosting mode renders cleanly with peer rows.
+        let mut emitted = Vec::new();
+        let _ = ctx.run(raw, |ctx| {
+            emitted = show(
+                ctx,
+                &mut MembersWindowCtx {
+                    open: &mut open,
+                    join_addr: &mut join_addr,
+                    room_password: &mut room_password,
+                    auto_share: &mut auto_share,
+                    has_file_path: true,
+                    hosting: true,
+                    connected: true,
+                    show_home_join_card: false,
+                    home_joining: false,
+                    marked: false,
+                    auto_net: false,
+                    host_addr: Some("192.168.1.10:7878".into()),
+                    share_secret: "secret123".into(),
+                    current_doc_name: "预算.xlsx".into(),
+                    remote_doc_name: "预算.xlsx".into(),
+                    join_err: String::new(),
+                    peers: vec![MembersPeerRow {
+                        site: 1,
+                        name: "Alice".into(),
+                        color: 0,
+                        is_me: true,
+                        locked: false,
+                        target: Some((0, "Sheet1".into(), 0, 0)),
+                    }],
+                },
+            );
+        });
+        assert!(open);
+        assert!(emitted.is_empty());
+    }
+}

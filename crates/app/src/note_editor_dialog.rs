@@ -1,0 +1,1720 @@
+//! 就地便签式批注与线程会话编辑器弹窗（独立窄接口模块）。
+//!
+//! 拆分为两层：
+//! 1. 纯 UI 渲染层 [`show_note_dialog`]：仅消费 [`NoteDialogUiCtx`]，返回 [`Vec<NoteDialogAction>`]，
+//!    渲染期间零工作簿写操作、零应用外壳耦合；
+//! 2. 窄宿主变更层 [`apply_note_dialog_actions`]：仅依赖 [`NoteDialogHost`] 与短生命周期
+//!    [`NoteDialogMutationCtx`]（保留 `wb` 字段名以便 M1 棘轮透明追踪），在事务/广播前释放 `ctx`。
+
+use std::collections::{HashMap, HashSet};
+
+use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use sheetcore::model::{CellRef, Workbook, cell_name};
+
+use crate::{comments_panel, ui_kit};
+
+// ============================================================================
+// 1. Pure Layout & Timestamp Helpers
+// ============================================================================
+
+/// 便签式批注窗口自适应几何布局参数。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NoteWindowLayout {
+    pub(crate) line_count: usize,
+    pub(crate) char_count: usize,
+    pub(crate) is_long_note: bool,
+    pub(crate) show_meta_bar: bool,
+    pub(crate) max_w: f32,
+    pub(crate) max_h: f32,
+    pub(crate) init_w: f32,
+    pub(crate) min_w: f32,
+    pub(crate) editor_max_h: f32,
+    pub(crate) editor_needs_scroll: bool,
+    pub(crate) default_pos: Pos2,
+}
+
+/// 根据批注文本长度、展开/查找/常用语/线程状态与锚点计算不撑爆视口的初始窗口布局。
+pub(crate) fn compute_note_window_layout(
+    screen: Rect,
+    text: &str,
+    expanded: bool,
+    find_open: bool,
+    phrases_manage_open: bool,
+    has_thread: bool,
+    anchor: Option<Pos2>,
+) -> NoteWindowLayout {
+    let line_count = if text.is_empty() {
+        0
+    } else {
+        text.split('\n').count()
+    };
+    let char_count = text.chars().count();
+    let is_long_note = line_count > 8 || char_count > 260;
+    let max_w = (screen.width() - 24.0).max(320.0);
+    let max_h = (screen.height() - 48.0).max(260.0);
+    let init_w = if expanded {
+        540.0f32.min(max_w - 28.0)
+    } else if is_long_note {
+        432.0f32.min(max_w - 28.0)
+    } else {
+        368.0f32.min(max_w - 28.0)
+    }
+    .max(300.0);
+    let show_meta_bar = line_count > 1 || find_open || is_long_note;
+    let chrome_overhead = 64.0
+        + 26.0
+        + if show_meta_bar { 24.0 } else { 0.0 }
+        + if find_open { 34.0 } else { 0.0 }
+        + 78.0
+        + if phrases_manage_open { 68.0 } else { 0.0 }
+        + if has_thread { 184.0 } else { 0.0 }
+        + 118.0;
+    let hard_editor_cap = (max_h - chrome_overhead).max(96.0);
+    let editor_max_h = if expanded {
+        hard_editor_cap
+    } else {
+        hard_editor_cap.min(320.0)
+    };
+    let chars_per_line = ((init_w - 36.0) / 11.5).max(18.0);
+    let est_vis_lines = text
+        .split('\n')
+        .map(|l| (l.chars().count() as f32 / chars_per_line).ceil().max(1.0))
+        .sum::<f32>()
+        .max(5.0);
+    let est_text_h = est_vis_lines * 16.5 + 14.0;
+    let editor_needs_scroll = est_text_h > editor_max_h - 4.0;
+    let est_h = (est_text_h.clamp(92.0, editor_max_h) + chrome_overhead).min(max_h);
+    let est_outer_w = (init_w + 28.0).min(max_w);
+
+    // 优先紧贴目标单元格右上角外侧弹出便签式编辑框（屏幕放不下自动左翻/上提）
+    let default_pos = if let Some(anchor) = anchor {
+        let mut x = anchor.x + 14.0;
+        if x + est_outer_w > screen.right() - 12.0 {
+            x = (anchor.x - est_outer_w - 80.0).max(screen.left() + 12.0);
+        }
+        let x = x.clamp(
+            screen.left() + 12.0,
+            (screen.right() - est_outer_w - 12.0).max(screen.left() + 12.0),
+        );
+        let y = (anchor.y - 6.0).clamp(
+            screen.top() + 16.0,
+            (screen.bottom() - est_h - 12.0).max(screen.top() + 16.0),
+        );
+        egui::pos2(x, y)
+    } else {
+        egui::pos2(
+            (screen.center().x - est_outer_w * 0.5).clamp(
+                screen.left() + 12.0,
+                (screen.right() - est_outer_w - 12.0).max(screen.left() + 12.0),
+            ),
+            (screen.center().y - est_h * 0.5).clamp(
+                screen.top() + 16.0,
+                (screen.bottom() - est_h - 12.0).max(screen.top() + 16.0),
+            ),
+        )
+    };
+    let min_w = if expanded {
+        init_w.min(520.0).max(300.0)
+    } else {
+        300.0
+    };
+    NoteWindowLayout {
+        line_count,
+        char_count,
+        is_long_note,
+        show_meta_bar,
+        max_w,
+        max_h,
+        init_w,
+        min_w,
+        editor_max_h,
+        editor_needs_scroll,
+        default_pos,
+    }
+}
+
+/// 将 Unix 秒时间戳格式化为 OOXML 线程批注使用的 UTC ISO-8601 字符串。
+pub(crate) fn format_utc_iso_timestamp(ts_secs: u64) -> String {
+    let days = (ts_secs / 86_400) as i64;
+    let rem = ts_secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+// ============================================================================
+// 2. Pure UI Context & Actions (`Ctx -> Vec<NoteDialogAction>`)
+// ============================================================================
+
+/// 便签式批注弹窗定位目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NoteDialogTarget {
+    pub(crate) sheet_idx: usize,
+    pub(crate) row: u32,
+    pub(crate) col: u32,
+}
+
+/// 便签式批注弹窗的纯 UI 渲染上下文（不含工作簿可变引用）。
+pub(crate) struct NoteDialogUiCtx<'a> {
+    pub(crate) target: NoteDialogTarget,
+    pub(crate) text: &'a mut String,
+    pub(crate) thread_snap: Option<&'a sheetcore::notes::ThreadedComment>,
+    pub(crate) existing_author: &'a str,
+    pub(crate) has_existing: bool,
+    pub(crate) has_nav: bool,
+    pub(crate) default_author_for_stamp: &'a str,
+    pub(crate) note_focus_requested: &'a mut bool,
+    pub(crate) note_edit_anchor: Option<Pos2>,
+    pub(crate) note_editor_ui: &'a mut comments_panel::NoteEditorUiState,
+    pub(crate) note_reply_buf: &'a mut String,
+    pub(crate) comments_panel: &'a mut comments_panel::CommentsPanelState,
+    pub(crate) show_all_comments: &'a mut bool,
+    pub(crate) auto_show_selected_comment: &'a mut bool,
+}
+
+/// 便签式批注弹窗向宿主/变更层返回的动作列表。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoteDialogAction {
+    CopyToClipboard {
+        text: String,
+        status: String,
+    },
+    OpenSidebar,
+    ToggleResolved {
+        text: String,
+    },
+    SendReply {
+        text: String,
+        reply_text: String,
+    },
+    DeleteNote,
+    CommitNote {
+        text: String,
+        apply: bool,
+        step_dir: Option<bool>,
+    },
+    KeepOpen {
+        text: String,
+    },
+    Cancel,
+}
+
+/// 渲染就地便签式批注与线程编辑器窗口，返回待执行动作（渲染期零工作簿写入）。
+pub(crate) fn show_note_dialog(
+    ctx: &egui::Context,
+    ui_ctx: &mut NoteDialogUiCtx<'_>,
+) -> Vec<NoteDialogAction> {
+    let target_sheet = ui_ctx.target.sheet_idx;
+    let r = ui_ctx.target.row;
+    let c = ui_ctx.target.col;
+    let is_resolved = ui_ctx.thread_snap.is_some_and(|tc| tc.resolved);
+
+    let mut open = true;
+    let mut apply = false;
+    let mut cancel = false;
+    let mut delete_now = false;
+    let mut copy_now = false;
+    let mut step_dir: Option<bool> = None; // Some(false)=prev, Some(true)=next
+    let mut send_reply = false;
+    let mut toggle_resolved = false;
+    let mut open_sidebar = false;
+    let mut inserted_snippet = false;
+    let want_focus = *ui_ctx.note_focus_requested;
+
+    let title = format!("批注 {}  ·  {}", cell_name(r, c), ui_ctx.existing_author);
+    let te_id = egui::Id::new("note_dialog_text");
+    let reply_id = egui::Id::new("note_dialog_reply");
+    let find_id = egui::Id::new("note_dialog_find");
+    let win_id = egui::Id::new(("note_sticky_editor", target_sheet, r, c));
+
+    let screen = ctx.screen_rect();
+    let layout = compute_note_window_layout(
+        screen,
+        ui_ctx.text,
+        ui_ctx.note_editor_ui.expanded,
+        ui_ctx.note_editor_ui.find_open,
+        ui_ctx.comments_panel.phrases_manage_open,
+        ui_ctx.thread_snap.is_some(),
+        ui_ctx.note_edit_anchor,
+    );
+
+    let (bg_col, border_col) = if is_resolved {
+        (Color32::from_rgb(242, 251, 245), Color32::from_rgb(134, 198, 158))
+    } else {
+        (Color32::from_rgb(255, 253, 240), Color32::from_rgb(217, 191, 132))
+    };
+    let sticky_frame = egui::Frame::window(&ctx.style())
+        .fill(bg_col)
+        .stroke(Stroke::new(1.2_f32, border_col))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 10));
+
+    let win_resp = egui::Window::new(title)
+        .id(win_id)
+        .frame(sticky_frame)
+        .collapsible(false)
+        .resizable(true)
+        .constrain_to(screen.shrink(8.0))
+        .default_width(layout.init_w)
+        .min_width(layout.min_w)
+        .max_width(layout.max_w)
+        .max_height(layout.max_h)
+        .default_pos(layout.default_pos)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            if ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::F)
+            }) {
+                ui_ctx.note_editor_ui.find_open = true;
+                ui_ctx.note_editor_ui.find_focus_requested = true;
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if ui_ctx.note_editor_ui.find_open {
+                    ui_ctx.note_editor_ui.find_open = false;
+                    ui_ctx.note_editor_ui.find_query.clear();
+                    ui_ctx.note_editor_ui.find_idx = 0;
+                    ui.ctx().memory_mut(|m| m.request_focus(te_id));
+                } else {
+                    cancel = true;
+                }
+            }
+            if ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+            }) {
+                apply = true;
+            }
+            if ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Semicolon)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Semicolon)
+            }) {
+                let stamp =
+                    comments_panel::format_comment_timestamp(ui_ctx.default_author_for_stamp);
+                comments_panel::append_comment_snippet(ui_ctx.text, &stamp);
+                inserted_snippet = true;
+            }
+            if ui_ctx.has_nav {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)) {
+                    step_dir = Some(false);
+                } else if ui
+                    .input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown))
+                {
+                    step_dir = Some(true);
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Ctrl+Enter 保存 · Ctrl+; 时间戳 · Ctrl+F 查找")
+                        .size(11.0)
+                        .weak(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("面板").size(11.0)).frame(false))
+                        .on_hover_text("打开右侧批注管理面板")
+                        .clicked()
+                    {
+                        open_sidebar = true;
+                    }
+                    if ui_ctx.has_nav {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("下一条 ▶").size(11.0))
+                                    .frame(false),
+                            )
+                            .on_hover_text("保存并跳到下一条批注 (Alt+↓)")
+                            .clicked()
+                        {
+                            step_dir = Some(true);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("◀ 上一条").size(11.0))
+                                    .frame(false),
+                            )
+                            .on_hover_text("保存并跳到上一条批注 (Alt+↑)")
+                            .clicked()
+                        {
+                            step_dir = Some(false);
+                        }
+                    }
+                });
+            });
+
+            // 多行/超长批注阅读辅助条：行数统计 + 一键回顶/到底 + 批注内查找 + 大窗阅读切换
+            let mut scroll_cmd = ui_ctx.note_editor_ui.scroll_cmd.take();
+            if layout.show_meta_bar {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "共 {} 行 · {} 字",
+                            layout.line_count, layout.char_count
+                        ))
+                        .size(11.0)
+                        .color(Color32::from_rgb(120, 92, 36)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let exp_lbl = if ui_ctx.note_editor_ui.expanded {
+                            "还原"
+                        } else {
+                            "大窗"
+                        };
+                        if (layout.editor_needs_scroll
+                            || layout.is_long_note
+                            || ui_ctx.note_editor_ui.expanded)
+                            && ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(exp_lbl).size(11.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text("切换大窗口查看更多批注行")
+                                .clicked()
+                        {
+                            ui_ctx.note_editor_ui.expanded = !ui_ctx.note_editor_ui.expanded;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if ui_ctx.note_editor_ui.find_open {
+                                        "收起查找"
+                                    } else {
+                                        "查找"
+                                    })
+                                    .size(11.0),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("在当前批注内快速查找定位 (Ctrl+F)")
+                            .clicked()
+                        {
+                            ui_ctx.note_editor_ui.find_open = !ui_ctx.note_editor_ui.find_open;
+                            if ui_ctx.note_editor_ui.find_open {
+                                ui_ctx.note_editor_ui.find_focus_requested = true;
+                            } else {
+                                ui_ctx.note_editor_ui.find_query.clear();
+                                ui_ctx.note_editor_ui.find_idx = 0;
+                            }
+                        }
+                        if layout.editor_needs_scroll || layout.line_count > 10 {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("底部").size(11.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text("滚动到批注末尾查看最新记录")
+                                .clicked()
+                            {
+                                scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("顶部").size(11.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text("滚动回批注开头")
+                                .clicked()
+                            {
+                                scroll_cmd = Some(comments_panel::NoteScrollCmd::Top);
+                            }
+                        }
+                    });
+                });
+            }
+
+            // 批注内快速查找条（按需展开，不占默认空间）
+            let find_matches = if ui_ctx.note_editor_ui.find_open {
+                let mut matches = comments_panel::find_comment_matches(
+                    ui_ctx.text,
+                    &ui_ctx.note_editor_ui.find_query,
+                );
+                if !matches.is_empty() {
+                    ui_ctx.note_editor_ui.find_idx %= matches.len();
+                } else {
+                    ui_ctx.note_editor_ui.find_idx = 0;
+                }
+                let mut close_find = false;
+                let mut step_find: Option<isize> = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("关闭查找 (Esc)")
+                            .clicked()
+                        {
+                            close_find = true;
+                        }
+                        if ui
+                            .add_enabled(!matches.is_empty(), egui::Button::new("下一处").small())
+                            .on_hover_text("跳转到下一处匹配 (Enter)")
+                            .clicked()
+                        {
+                            step_find = Some(1);
+                        }
+                        if ui
+                            .add_enabled(!matches.is_empty(), egui::Button::new("上一处").small())
+                            .on_hover_text("跳转到上一处匹配 (Shift+Enter)")
+                            .clicked()
+                        {
+                            step_find = Some(-1);
+                        }
+                        if !ui_ctx.note_editor_ui.find_query.trim().is_empty() {
+                            let badge = if matches.is_empty() {
+                                "0/0".to_string()
+                            } else {
+                                format!("{}/{}", ui_ctx.note_editor_ui.find_idx + 1, matches.len())
+                            };
+                            ui.label(egui::RichText::new(badge).size(11.0).weak());
+                        }
+                        let f_resp = ui.add(
+                            egui::TextEdit::singleline(&mut ui_ctx.note_editor_ui.find_query)
+                                .id(find_id)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("在当前批注内查找关键词（如单号、日期）…"),
+                        );
+                        if ui_ctx.note_editor_ui.find_focus_requested {
+                            f_resp.request_focus();
+                            ui_ctx.note_editor_ui.find_focus_requested = false;
+                        }
+                        if f_resp.changed() {
+                            matches = comments_panel::find_comment_matches(
+                                ui_ctx.text,
+                                &ui_ctx.note_editor_ui.find_query,
+                            );
+                            ui_ctx.note_editor_ui.find_idx = 0;
+                            if !matches.is_empty() {
+                                scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
+                            }
+                        }
+                        let enter_in_find = f_resp.lost_focus()
+                            && ui.input(|i| {
+                                i.key_pressed(egui::Key::Enter)
+                                    && !i.modifiers.ctrl
+                                    && !i.modifiers.command
+                            });
+                        if enter_in_find {
+                            let rev = ui.input(|i| i.modifiers.shift);
+                            step_find = Some(if rev { -1 } else { 1 });
+                            f_resp.request_focus();
+                        }
+                    });
+                });
+                if close_find {
+                    ui_ctx.note_editor_ui.find_open = false;
+                    ui_ctx.note_editor_ui.find_query.clear();
+                    ui_ctx.note_editor_ui.find_idx = 0;
+                    matches.clear();
+                } else if let Some(dir) = step_find
+                    && !matches.is_empty()
+                {
+                    let len = matches.len();
+                    ui_ctx.note_editor_ui.find_idx = if dir < 0 {
+                        (ui_ctx.note_editor_ui.find_idx + len - 1) % len
+                    } else {
+                        (ui_ctx.note_editor_ui.find_idx + 1) % len
+                    };
+                    scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(
+                        ui_ctx.note_editor_ui.find_idx,
+                    ));
+                }
+                matches
+            } else {
+                Vec::new()
+            };
+
+            // 带独立纵向滚动条与清晰边框的多行批注编辑区：内容再长也不会撑破窗口
+            let te_focused = ui.ctx().memory(|m| m.has_focus(te_id));
+            let box_fill = if ui.visuals().dark_mode {
+                ui.visuals().extreme_bg_color
+            } else {
+                Color32::WHITE
+            };
+            let box_stroke = if te_focused {
+                ui.visuals().selection.stroke
+            } else {
+                Stroke::new(1.0_f32, border_col)
+            };
+            let out = egui::Frame::NONE
+                .fill(box_fill)
+                .stroke(box_stroke)
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.scope(|ui| {
+                        let orig_widgets = ui.visuals().widgets.clone();
+                        ui_kit::style_list_scrollbar(ui);
+                        let scroll_id =
+                            egui::Id::new(("note_dialog_text_scroll", target_sheet, r, c));
+                        let mut sa = egui::ScrollArea::vertical()
+                            .id_salt(scroll_id)
+                            .max_height(layout.editor_max_h)
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(if layout.editor_needs_scroll {
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                            } else {
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                            });
+                        if matches!(scroll_cmd, Some(comments_panel::NoteScrollCmd::Top)) {
+                            sa = sa.vertical_scroll_offset(0.0);
+                        }
+                        sa.show(ui, |ui| {
+                            ui.visuals_mut().widgets = orig_widgets;
+                            let out = egui::TextEdit::multiline(ui_ctx.text)
+                                .id(te_id)
+                                .frame(false)
+                                .margin(egui::Margin::ZERO)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("输入批注内容…")
+                                .show(ui);
+
+                            // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
+                            if !find_matches.is_empty() {
+                                let painter = ui.painter();
+                                let active_idx =
+                                    ui_ctx.note_editor_ui.find_idx.min(find_matches.len() - 1);
+                                for (mi, &(cs, ce)) in find_matches.iter().enumerate() {
+                                    let col = if mi == active_idx {
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 128)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(250, 204, 21, 78)
+                                    };
+                                    let p_start = out
+                                        .galley
+                                        .pos_from_ccursor(egui::text::CCursor::new(cs));
+                                    let p_end = out
+                                        .galley
+                                        .pos_from_ccursor(egui::text::CCursor::new(ce));
+                                    if (p_start.min.y - p_end.min.y).abs() < 1.0 {
+                                        let r_hi = Rect::from_min_max(
+                                            out.galley_pos + p_start.min.to_vec2(),
+                                            out.galley_pos + p_end.max.to_vec2(),
+                                        );
+                                        painter.rect_filled(r_hi, 2.0, col);
+                                    } else {
+                                        let r1 = Rect::from_min_max(
+                                            out.galley_pos + p_start.min.to_vec2(),
+                                            egui::pos2(
+                                                out.galley_pos.x + out.galley.size().x,
+                                                out.galley_pos.y + p_start.max.y,
+                                            ),
+                                        );
+                                        let r2 = Rect::from_min_max(
+                                            egui::pos2(
+                                                out.galley_pos.x,
+                                                out.galley_pos.y + p_end.min.y,
+                                            ),
+                                            out.galley_pos + p_end.max.to_vec2(),
+                                        );
+                                        painter.rect_filled(r1, 2.0, col);
+                                        painter.rect_filled(r2, 2.0, col);
+                                    }
+                                }
+                            }
+
+                            // 响应回底或查找定位滚动指令
+                            match scroll_cmd {
+                                Some(comments_panel::NoteScrollCmd::Bottom) => {
+                                    let rr = out.response.rect;
+                                    let bottom_sliver = Rect::from_min_size(
+                                        egui::pos2(rr.left(), (rr.bottom() - 2.0).max(rr.top())),
+                                        Vec2::new(2.0, 2.0),
+                                    );
+                                    ui.scroll_to_rect(bottom_sliver, Some(egui::Align::BOTTOM));
+                                }
+                                Some(comments_panel::NoteScrollCmd::Match(mi)) => {
+                                    if let Some(&(cs, _)) = find_matches.get(mi) {
+                                        let p = out
+                                            .galley
+                                            .pos_from_ccursor(egui::text::CCursor::new(cs));
+                                        let target_rect = Rect::from_min_max(
+                                            out.galley_pos + p.min.to_vec2(),
+                                            out.galley_pos + p.max.to_vec2(),
+                                        )
+                                        .expand(24.0);
+                                        ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            out
+                        })
+                        .inner
+                    })
+                    .inner
+                })
+                .inner;
+
+            // 快捷时间戳与高频财务常用语芯片条
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                if ui
+                    .small_button("时间戳")
+                    .on_hover_text("插入当前日期时间与用户名 (Ctrl+;)")
+                    .clicked()
+                {
+                    let stamp =
+                        comments_panel::format_comment_timestamp(ui_ctx.default_author_for_stamp);
+                    comments_panel::append_comment_snippet(ui_ctx.text, &stamp);
+                    inserted_snippet = true;
+                }
+                for &phrase in comments_panel::BUILTIN_COMMENT_PHRASES {
+                    if ui.small_button(phrase).clicked() {
+                        comments_panel::append_comment_snippet(ui_ctx.text, phrase);
+                        inserted_snippet = true;
+                    }
+                }
+                let custom_copy = ui_ctx.comments_panel.custom_phrases.clone();
+                for phrase in &custom_copy {
+                    if ui.small_button(phrase.as_str()).clicked() {
+                        comments_panel::append_comment_snippet(ui_ctx.text, phrase);
+                        inserted_snippet = true;
+                    }
+                }
+                let mgr_lbl = if ui_ctx.comments_panel.phrases_manage_open {
+                    "收起常用语"
+                } else {
+                    "自定义…"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(mgr_lbl).size(11.0).weak())
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    ui_ctx.comments_panel.phrases_manage_open =
+                        !ui_ctx.comments_panel.phrases_manage_open;
+                }
+            });
+            if ui_ctx.comments_panel.phrases_manage_open {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !ui_ctx.text.trim().is_empty()
+                            && ui
+                                .small_button("存当前")
+                                .on_hover_text("把当前批注正文存为自定义常用语")
+                                .clicked()
+                        {
+                            let _ = ui_ctx.comments_panel.add_custom_phrase(ui_ctx.text.trim());
+                        }
+                        if ui.small_button("添加").clicked() {
+                            let val = std::mem::take(&mut ui_ctx.comments_panel.new_phrase_buf);
+                            let _ = ui_ctx.comments_panel.add_custom_phrase(&val);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ui_ctx.comments_panel.new_phrase_buf)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("添加自定义财务常用语…"),
+                        );
+                    });
+                });
+                if !ui_ctx.comments_panel.custom_phrases.is_empty() {
+                    let mut del_idx = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                        for (pi, p) in ui_ctx.comments_panel.custom_phrases.iter().enumerate() {
+                            if ui
+                                .small_button(format!("{p} ×"))
+                                .on_hover_text("点击移除此自定义常用语")
+                                .clicked()
+                            {
+                                del_idx = Some(pi);
+                            }
+                        }
+                    });
+                    if let Some(di) = del_idx {
+                        ui_ctx.comments_panel.remove_custom_phrase(di);
+                    }
+                }
+            }
+            if want_focus || inserted_snippet {
+                out.response.request_focus();
+                let end = egui::text::CCursor::new(ui_ctx.text.chars().count());
+                let mut state = out.state;
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ui.ctx(), out.response.id);
+                *ui_ctx.note_focus_requested = false;
+                if inserted_snippet {
+                    ui_ctx.note_editor_ui.scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
+                    ui.ctx().request_repaint();
+                }
+            }
+            if let Some(tc) = ui_ctx.thread_snap {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "讨论线程（{} 条）{}",
+                            tc.entries.len(),
+                            if tc.resolved { " · 已解决" } else { "" }
+                        ))
+                        .size(11.0)
+                        .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = if tc.resolved {
+                            "重新打开"
+                        } else {
+                            "标记已解决"
+                        };
+                        if ui_kit::secondary_button(ui, lbl).clicked() {
+                            toggle_resolved = true;
+                        }
+                    });
+                });
+                ui.scope(|ui| {
+                    let orig_widgets = ui.visuals().widgets.clone();
+                    ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("note_dialog_thread_scroll", target_sheet, r, c))
+                        .max_height(130.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.visuals_mut().widgets = orig_widgets;
+                            for entry in &tc.entries {
+                                let hdr = if entry.timestamp.is_empty() {
+                                    entry.author.clone()
+                                } else {
+                                    format!("{} · {}", entry.author, entry.timestamp)
+                                };
+                                ui.label(egui::RichText::new(hdr).size(11.0).weak());
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&entry.text).size(12.0))
+                                        .selectable(true)
+                                        .wrap(),
+                                );
+                                ui.add_space(2.0);
+                            }
+                        });
+                });
+            }
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 32.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let reply_clicked = ui_kit::secondary_button(ui, "回复").clicked();
+                    let r_resp = ui.add(
+                        egui::TextEdit::singleline(ui_ctx.note_reply_buf)
+                            .id(reply_id)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("添加线程回复（Enter 发送）…"),
+                    );
+                    let enter_in_reply = r_resp.lost_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter)
+                                && !i.modifiers.ctrl
+                                && !i.modifiers.command
+                        });
+                    if (reply_clicked || enter_in_reply) && !ui_ctx.note_reply_buf.trim().is_empty()
+                    {
+                        send_reply = true;
+                    }
+                },
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(ui_ctx.show_all_comments, "显示全部批注");
+                ui.checkbox(ui_ctx.auto_show_selected_comment, "选中自动展开")
+                    .on_hover_text("关闭后仅鼠标悬停或固定时显示批注卡片，方向键扫表不遮挡");
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui_ctx.has_existing {
+                    if ui
+                        .button(
+                            egui::RichText::new("删除批注").color(Color32::from_rgb(185, 28, 28)),
+                        )
+                        .clicked()
+                    {
+                        delete_now = true;
+                    }
+                }
+                if !ui_ctx.text.trim().is_empty() && ui_kit::secondary_button(ui, "复制").clicked()
+                {
+                    copy_now = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        });
+
+    if apply || cancel || delete_now {
+        open = false;
+    }
+
+    // 从目标单元格右上角画一根轻柔引导线到便签编辑器，明确视觉归属
+    if let (Some(anchor), Some(ir)) = (ui_ctx.note_edit_anchor, win_resp.as_ref()) {
+        let wr = ir.response.rect;
+        let tp = if wr.left() >= anchor.x {
+            egui::pos2(wr.left(), (wr.top() + 16.0).min(wr.bottom() - 6.0))
+        } else if wr.right() <= anchor.x {
+            egui::pos2(wr.right(), (wr.top() + 16.0).min(wr.bottom() - 6.0))
+        } else {
+            egui::pos2(wr.center().x, wr.top())
+        };
+        let lp = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("note_editor_leader_line"),
+        ));
+        lp.line_segment([anchor, tp], Stroke::new(1.2_f32, border_col));
+        lp.circle_filled(anchor, 2.5, border_col);
+    }
+
+    let mut actions = Vec::new();
+    if copy_now {
+        let copy_txt = ui_ctx
+            .thread_snap
+            .map(|tc| tc.summary_text())
+            .unwrap_or_else(|| ui_ctx.text.clone());
+        actions.push(NoteDialogAction::CopyToClipboard {
+            text: copy_txt,
+            status: format!("已复制 {} 的批注", cell_name(r, c)),
+        });
+    }
+    if open_sidebar {
+        actions.push(NoteDialogAction::OpenSidebar);
+    }
+
+    if toggle_resolved {
+        actions.push(NoteDialogAction::ToggleResolved {
+            text: ui_ctx.text.clone(),
+        });
+        return actions;
+    }
+    if send_reply {
+        let reply_text = ui_ctx.note_reply_buf.trim().to_string();
+        ui_ctx.note_reply_buf.clear();
+        actions.push(NoteDialogAction::SendReply {
+            text: ui_ctx.text.clone(),
+            reply_text,
+        });
+        return actions;
+    }
+    if delete_now {
+        actions.push(NoteDialogAction::DeleteNote);
+        return actions;
+    }
+    let commit_current = apply || step_dir.is_some();
+    if commit_current {
+        actions.push(NoteDialogAction::CommitNote {
+            text: ui_ctx.text.clone(),
+            apply,
+            step_dir,
+        });
+    } else if !cancel && open {
+        actions.push(NoteDialogAction::KeepOpen {
+            text: ui_ctx.text.clone(),
+        });
+    } else {
+        actions.push(NoteDialogAction::Cancel);
+    }
+    actions
+}
+
+// ============================================================================
+// 3. Narrow Mutation Layer (Short-Lived `ctx_mut()`, Preserving `wb` for M1)
+// ============================================================================
+
+/// 批注弹窗提交/回复/删除所需的最小可变状态视图（保留 `wb` 字段名以保持 M1 棘轮透明）。
+pub(crate) struct NoteDialogMutationCtx<'a> {
+    pub(crate) wb: &'a mut Workbook,
+    pub(crate) sheet_idx: usize,
+    pub(crate) status: &'a mut String,
+    pub(crate) my_name: &'a str,
+    pub(crate) comments_panel_open: &'a mut bool,
+    pub(crate) note_edit: &'a mut Option<(u32, u32, String)>,
+    pub(crate) note_focus_requested: &'a mut bool,
+    pub(crate) note_reply_buf: &'a mut String,
+    pub(crate) note_edit_anchor: &'a mut Option<Pos2>,
+    pub(crate) note_editor_ui: &'a mut comments_panel::NoteEditorUiState,
+    pub(crate) pinned_comments: &'a mut HashSet<(u64, CellRef)>,
+    pub(crate) comment_card_offsets: &'a mut HashMap<(u64, CellRef), Vec2>,
+}
+
+/// 批注弹窗提交/回复/删除所需的窄宿主回调门面。
+pub(crate) trait NoteDialogHost {
+    fn ctx_mut(&mut self) -> NoteDialogMutationCtx<'_>;
+
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool;
+    fn thread_change_allowed(&mut self, needed: bool) -> bool;
+    fn validate_thread_limits(
+        &self,
+        total_entries: usize,
+        texts: &[&str],
+        authors: &[&str],
+    ) -> Result<(), String>;
+    fn set_comment_resolved(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        resolved: bool,
+    ) -> Result<bool, String>;
+
+    fn broadcast_thread_reply_meta(
+        &self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        seed_root: Option<sheetcore::notes::ThreadEntry>,
+        entry: sheetcore::notes::ThreadEntry,
+    ) -> bool;
+    fn broadcast_comment_diffs(
+        &self,
+        sheet: usize,
+        notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
+        threads: &[(
+            (u32, u32),
+            Option<sheetcore::notes::ThreadedComment>,
+            Option<sheetcore::notes::ThreadedComment>,
+        )],
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn broadcast_thread_change(
+        &self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        before: Option<&sheetcore::notes::ThreadedComment>,
+        after: Option<&sheetcore::notes::ThreadedComment>,
+        before_note: Option<&sheetcore::notes::Note>,
+        legacy_note: Option<&sheetcore::notes::Note>,
+    );
+    fn broadcast_note_meta(
+        &self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        note: Option<&sheetcore::notes::Note>,
+    );
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit: sheetcore::undo::MetaEdit,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+    );
+    fn note_step(&mut self, forward: bool);
+    fn open_note_editor_at(&mut self, ctx: Option<&egui::Context>, anchor: Option<Pos2>);
+}
+
+fn default_author_name(my_name: &str) -> String {
+    if my_name.trim().is_empty() {
+        "CELLAN".to_string()
+    } else {
+        my_name.trim().to_string()
+    }
+}
+
+/// 按顺序派发 [`show_note_dialog`] 返回的动作（含回复、删除、保存、翻页与取消）。
+pub(crate) fn apply_note_dialog_actions(
+    host: &mut impl NoteDialogHost,
+    egui_ctx: Option<&egui::Context>,
+    target: NoteDialogTarget,
+    actions: Vec<NoteDialogAction>,
+) {
+    let target_sheet = target.sheet_idx;
+    let r = target.row;
+    let c = target.col;
+    let key = CellRef::new(r, c);
+
+    for action in actions {
+        match action {
+            NoteDialogAction::CopyToClipboard { text, status } => {
+                if let Some(ctx) = egui_ctx {
+                    ctx.copy_text(text);
+                }
+                *host.ctx_mut().status = status;
+            }
+            NoteDialogAction::OpenSidebar => {
+                *host.ctx_mut().comments_panel_open = true;
+            }
+            NoteDialogAction::ToggleResolved { text } => {
+                let cur_resolved = {
+                    let ctx = host.ctx_mut();
+                    ctx.wb
+                        .sheet(target_sheet)
+                        .threads
+                        .get(&key)
+                        .map(|tc| tc.resolved)
+                };
+                if let Some(cur_resolved) = cur_resolved {
+                    let _ = host.set_comment_resolved(target_sheet, r, c, !cur_resolved);
+                }
+                *host.ctx_mut().note_edit = Some((r, c, text));
+                if let Some(ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            NoteDialogAction::SendReply { mut text, reply_text } => {
+                if !reply_text.is_empty() && host.write_preflight_on(target_sheet, &[(r, c)], "回复批注")
+                {
+                    let (old_note, old_thread, default_author) = {
+                        let ctx = host.ctx_mut();
+                        let sh = ctx.wb.sheet(target_sheet);
+                        (
+                            sh.notes.get(&key).cloned(),
+                            sh.threads.get(&key).cloned(),
+                            default_author_name(ctx.my_name),
+                        )
+                    };
+                    let ts_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let ts = format_utc_iso_timestamp(ts_secs);
+                    let seed_root = if old_thread.is_none() {
+                        let root_txt = text.trim();
+                        (!root_txt.is_empty()).then(|| sheetcore::notes::ThreadEntry {
+                            id: sheetcore::notes::new_ooxml_guid(),
+                            author: old_note
+                                .as_ref()
+                                .map(|n| n.author.clone())
+                                .filter(|a| !a.is_empty())
+                                .unwrap_or_else(|| default_author.clone()),
+                            timestamp: ts.clone(),
+                            text: root_txt.to_string(),
+                        })
+                    } else {
+                        None
+                    };
+                    let projected_len = old_thread
+                        .as_ref()
+                        .map(|tc| tc.entries.len())
+                        .unwrap_or_else(|| usize::from(seed_root.is_some()))
+                        + 1;
+                    let mut check_texts: Vec<&str> = vec![reply_text.as_str()];
+                    let mut check_authors: Vec<&str> = vec![default_author.as_str()];
+                    if let Some(ref root) = seed_root {
+                        check_texts.push(root.text.as_str());
+                        check_authors.push(root.author.as_str());
+                    }
+                    if let Err(err) =
+                        host.validate_thread_limits(projected_len, &check_texts, &check_authors)
+                    {
+                        *host.ctx_mut().status = err;
+                    } else {
+                        let new_entry = sheetcore::notes::ThreadEntry {
+                            id: sheetcore::notes::new_ooxml_guid(),
+                            author: default_author,
+                            timestamp: ts,
+                            text: reply_text,
+                        };
+                        let (new_note, new_tc) = {
+                            let ctx = host.ctx_mut();
+                            let sh = ctx.wb.sheet_mut(target_sheet);
+                            let tc = sh.threads.entry(key).or_insert_with(|| {
+                                sheetcore::notes::ThreadedComment {
+                                    r,
+                                    c,
+                                    resolved: false,
+                                    entries: seed_root.clone().into_iter().collect(),
+                                }
+                            });
+                            tc.entries.push(new_entry.clone());
+                            let new_tc = tc.clone();
+                            sh.threads_dirty = true;
+                            let n = sheetcore::notes::Note {
+                                r,
+                                c,
+                                text: new_tc.summary_text(),
+                                author: new_tc.root_author().to_string(),
+                            };
+                            sh.notes.insert(key, n.clone());
+                            sh.notes_dirty = true;
+                            sh.bump_display_style_revision();
+                            (n, new_tc)
+                        };
+                        if !host.broadcast_thread_reply_meta(
+                            target_sheet,
+                            r,
+                            c,
+                            seed_root,
+                            new_entry,
+                        ) {
+                            let ctx = host.ctx_mut();
+                            let sh = ctx.wb.sheet_mut(target_sheet);
+                            match old_note {
+                                Some(n) => {
+                                    sh.notes.insert(key, n);
+                                }
+                                None => {
+                                    sh.notes.remove(&key);
+                                }
+                            }
+                            match old_thread {
+                                Some(tc) => {
+                                    sh.threads.insert(key, tc);
+                                }
+                                None => {
+                                    sh.threads.remove(&key);
+                                }
+                            }
+                            sh.bump_display_style_revision();
+                            *ctx.status = format!(
+                                "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已撤回本地修改",
+                                cell_name(r, c),
+                                sheetcore::sync::MAX_THREAD_ENTRIES
+                            );
+                        } else {
+                            if text.trim().is_empty() {
+                                if let Some(first) = new_tc.entries.first() {
+                                    text = first.text.clone();
+                                }
+                            }
+                            host.commit_meta_tx(
+                                "回复批注线程",
+                                (target_sheet, r, c),
+                                sheetcore::undo::MetaEdit {
+                                    sheet: target_sheet,
+                                    notes: vec![((r, c), old_note, Some(new_note))],
+                                    threads: vec![((r, c), old_thread, Some(new_tc))],
+                                    ..Default::default()
+                                },
+                                sheetcore::tx::RecalcScope::None,
+                                false,
+                                Vec::new(),
+                            );
+                            *host.ctx_mut().status =
+                                format!("已在 {} 添加线程回复", cell_name(r, c));
+                        }
+                    }
+                }
+                *host.ctx_mut().note_edit = Some((r, c, text));
+                if let Some(ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            NoteDialogAction::DeleteNote => {
+                let has_thread = {
+                    let ctx = host.ctx_mut();
+                    *ctx.note_focus_requested = false;
+                    ctx.note_reply_buf.clear();
+                    *ctx.note_edit_anchor = None;
+                    ctx.note_editor_ui.reset();
+                    ctx.wb.sheet(target_sheet).threads.contains_key(&key)
+                };
+                if host.thread_change_allowed(has_thread)
+                    && host.write_preflight_on(target_sheet, &[(r, c)], "删除批注")
+                {
+                    let deleted = {
+                        let ctx = host.ctx_mut();
+                        let sheet_id = ctx.wb.sheet(target_sheet).identity;
+                        let old_note = ctx.wb.sheet_mut(target_sheet).notes.remove(&key);
+                        let old_thread = ctx.wb.sheet_mut(target_sheet).threads.remove(&key);
+                        ctx.pinned_comments.remove(&(sheet_id, key));
+                        ctx.comment_card_offsets.remove(&(sheet_id, key));
+                        if old_note.is_some() || old_thread.is_some() {
+                            let sh = ctx.wb.sheet_mut(target_sheet);
+                            if old_note.is_some() {
+                                sh.notes_dirty = true;
+                            }
+                            if old_thread.is_some() {
+                                sh.threads_dirty = true;
+                            }
+                            sh.bump_display_style_revision();
+                            Some((old_note, old_thread))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((old_note, old_thread)) = deleted {
+                        let note_diffs = old_note
+                            .map(|n| vec![((r, c), Some(n), None)])
+                            .unwrap_or_default();
+                        let thread_diffs = old_thread
+                            .map(|tc| vec![((r, c), Some(tc), None)])
+                            .unwrap_or_default();
+                        host.broadcast_comment_diffs(target_sheet, &note_diffs, &thread_diffs);
+                        host.commit_meta_tx(
+                            "删除批注",
+                            (target_sheet, r, c),
+                            sheetcore::undo::MetaEdit {
+                                sheet: target_sheet,
+                                notes: note_diffs,
+                                threads: thread_diffs,
+                                ..Default::default()
+                            },
+                            sheetcore::tx::RecalcScope::None,
+                            false,
+                            Vec::new(),
+                        );
+                        *host.ctx_mut().status = format!("已删除 {} 的批注", cell_name(r, c));
+                    }
+                }
+                if let Some(ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            NoteDialogAction::CommitNote {
+                text,
+                apply,
+                step_dir,
+            } => {
+                let has_thread = {
+                    let ctx = host.ctx_mut();
+                    *ctx.note_focus_requested = false;
+                    ctx.note_reply_buf.clear();
+                    ctx.wb.sheet(target_sheet).threads.contains_key(&key)
+                };
+                if host.thread_change_allowed(has_thread)
+                    && host.write_preflight_on(target_sheet, &[(r, c)], "编辑批注")
+                {
+                    let (old_note, old_thread, default_author) = {
+                        let ctx = host.ctx_mut();
+                        let sh = ctx.wb.sheet(target_sheet);
+                        (
+                            sh.notes.get(&key).cloned(),
+                            sh.threads.get(&key).cloned(),
+                            default_author_name(ctx.my_name),
+                        )
+                    };
+                    let cleaned = text.trim_end_matches(&['\r', '\n'][..]).to_string();
+                    if cleaned.trim().is_empty() {
+                        let removed = {
+                            let ctx = host.ctx_mut();
+                            let sheet_id = ctx.wb.sheet(target_sheet).identity;
+                            let sh = ctx.wb.sheet_mut(target_sheet);
+                            let rm_note = sh.notes.remove(&key).is_some();
+                            let rm_thread = sh.threads.remove(&key).is_some();
+                            if rm_note || rm_thread {
+                                ctx.pinned_comments.remove(&(sheet_id, key));
+                                ctx.comment_card_offsets.remove(&(sheet_id, key));
+                                if rm_note {
+                                    sh.notes_dirty = true;
+                                }
+                                if rm_thread {
+                                    sh.threads_dirty = true;
+                                }
+                                sh.bump_display_style_revision();
+                                Some(rm_thread)
+                            } else {
+                                if apply {
+                                    *ctx.status = "批注内容为空，未新增批注".into();
+                                }
+                                None
+                            }
+                        };
+                        if let Some(rm_thread) = removed {
+                            if rm_thread {
+                                host.broadcast_thread_change(
+                                    target_sheet,
+                                    r,
+                                    c,
+                                    old_thread.as_ref(),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            } else {
+                                host.broadcast_note_meta(target_sheet, r, c, None);
+                            }
+                            host.commit_meta_tx(
+                                "删除批注",
+                                (target_sheet, r, c),
+                                sheetcore::undo::MetaEdit {
+                                    sheet: target_sheet,
+                                    notes: old_note
+                                        .map(|n| vec![((r, c), Some(n), None)])
+                                        .unwrap_or_default(),
+                                    threads: old_thread
+                                        .map(|tc| vec![((r, c), Some(tc), None)])
+                                        .unwrap_or_default(),
+                                    ..Default::default()
+                                },
+                                sheetcore::tx::RecalcScope::None,
+                                false,
+                                Vec::new(),
+                            );
+                            *host.ctx_mut().status = format!("已删除 {} 的批注", cell_name(r, c));
+                        }
+                    } else {
+                        let author = old_note
+                            .as_ref()
+                            .map(|n| n.author.trim().to_string())
+                            .filter(|a| !a.is_empty())
+                            .or_else(|| {
+                                old_thread
+                                    .as_ref()
+                                    .map(|tc| tc.root_author().trim().to_string())
+                                    .filter(|a| !a.is_empty())
+                            })
+                            .unwrap_or(default_author);
+                        let mut new_thread = old_thread.clone();
+                        if let Some(ref mut tc) = new_thread {
+                            if let Some(first) = tc.entries.first_mut() {
+                                first.text = cleaned.clone();
+                            }
+                        }
+                        let effective_note_text = new_thread
+                            .as_ref()
+                            .map(|tc| tc.summary_text())
+                            .unwrap_or_else(|| cleaned.clone());
+                        let new_note = sheetcore::notes::Note {
+                            r,
+                            c,
+                            text: effective_note_text,
+                            author,
+                        };
+                        let changed_note = old_note.as_ref() != Some(&new_note);
+                        let changed_thread = old_thread != new_thread;
+                        if changed_note || changed_thread {
+                            {
+                                let ctx = host.ctx_mut();
+                                let sheet = ctx.wb.sheet_mut(target_sheet);
+                                sheet.notes.insert(key, new_note.clone());
+                                sheet.notes_dirty = true;
+                                if let Some(ref tc) = new_thread {
+                                    sheet.threads.insert(key, tc.clone());
+                                    sheet.threads_dirty = true;
+                                }
+                                sheet.bump_display_style_revision();
+                            }
+                            if changed_thread {
+                                host.broadcast_thread_change(
+                                    target_sheet,
+                                    r,
+                                    c,
+                                    old_thread.as_ref(),
+                                    new_thread.as_ref(),
+                                    old_note.as_ref(),
+                                    None,
+                                );
+                            } else {
+                                host.broadcast_note_meta(target_sheet, r, c, Some(&new_note));
+                            }
+                            host.commit_meta_tx(
+                                if old_note.is_some() || old_thread.is_some() {
+                                    "编辑批注"
+                                } else {
+                                    "新建批注"
+                                },
+                                (target_sheet, r, c),
+                                sheetcore::undo::MetaEdit {
+                                    sheet: target_sheet,
+                                    notes: vec![((r, c), old_note, Some(new_note))],
+                                    threads: if changed_thread {
+                                        vec![((r, c), old_thread, new_thread)]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    ..Default::default()
+                                },
+                                sheetcore::tx::RecalcScope::None,
+                                false,
+                                Vec::new(),
+                            );
+                            *host.ctx_mut().status = format!("已保存 {} 的批注", cell_name(r, c));
+                        }
+                    }
+                }
+                if let Some(forward) = step_dir {
+                    let on_same_sheet = host.ctx_mut().sheet_idx == target_sheet;
+                    if on_same_sheet {
+                        host.note_step(forward);
+                        *host.ctx_mut().note_edit_anchor = None;
+                        host.open_note_editor_at(egui_ctx, None);
+                    } else {
+                        let ctx = host.ctx_mut();
+                        *ctx.note_edit_anchor = None;
+                        ctx.note_editor_ui.reset();
+                    }
+                } else {
+                    let ctx = host.ctx_mut();
+                    *ctx.note_edit_anchor = None;
+                    ctx.note_editor_ui.reset();
+                }
+                if let Some(ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+            }
+            NoteDialogAction::KeepOpen { text } => {
+                *host.ctx_mut().note_edit = Some((r, c, text));
+            }
+            NoteDialogAction::Cancel => {
+                let ctx = host.ctx_mut();
+                *ctx.note_focus_requested = false;
+                ctx.note_reply_buf.clear();
+                *ctx.note_edit_anchor = None;
+                ctx.note_editor_ui.reset();
+                if let Some(egui_ctx) = egui_ctx {
+                    egui_ctx.request_repaint();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockNoteHost {
+        wb: Workbook,
+        sheet_idx: usize,
+        status: String,
+        my_name: String,
+        comments_panel_open: bool,
+        note_edit: Option<(u32, u32, String)>,
+        note_focus_requested: bool,
+        note_reply_buf: String,
+        note_edit_anchor: Option<Pos2>,
+        note_editor_ui: comments_panel::NoteEditorUiState,
+        pinned_comments: HashSet<(u64, CellRef)>,
+        comment_card_offsets: HashMap<(u64, CellRef), Vec2>,
+        reply_broadcast_ok: bool,
+        committed_labels: Vec<String>,
+    }
+
+    impl MockNoteHost {
+        fn new() -> Self {
+            Self {
+                wb: Workbook::new_blank(),
+                sheet_idx: 0,
+                status: String::new(),
+                my_name: "Alice".into(),
+                comments_panel_open: false,
+                note_edit: None,
+                note_focus_requested: false,
+                note_reply_buf: String::new(),
+                note_edit_anchor: None,
+                note_editor_ui: comments_panel::NoteEditorUiState::default(),
+                pinned_comments: HashSet::new(),
+                comment_card_offsets: HashMap::new(),
+                reply_broadcast_ok: true,
+                committed_labels: Vec::new(),
+            }
+        }
+    }
+
+    impl NoteDialogHost for MockNoteHost {
+        fn ctx_mut(&mut self) -> NoteDialogMutationCtx<'_> {
+            NoteDialogMutationCtx {
+                wb: &mut self.wb,
+                sheet_idx: self.sheet_idx,
+                status: &mut self.status,
+                my_name: &self.my_name,
+                comments_panel_open: &mut self.comments_panel_open,
+                note_edit: &mut self.note_edit,
+                note_focus_requested: &mut self.note_focus_requested,
+                note_reply_buf: &mut self.note_reply_buf,
+                note_edit_anchor: &mut self.note_edit_anchor,
+                note_editor_ui: &mut self.note_editor_ui,
+                pinned_comments: &mut self.pinned_comments,
+                comment_card_offsets: &mut self.comment_card_offsets,
+            }
+        }
+
+        fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _what: &str) -> bool {
+            true
+        }
+
+        fn thread_change_allowed(&mut self, _needed: bool) -> bool {
+            true
+        }
+
+        fn validate_thread_limits(
+            &self,
+            _total_entries: usize,
+            _texts: &[&str],
+            _authors: &[&str],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_comment_resolved(
+            &mut self,
+            sheet: usize,
+            r: u32,
+            c: u32,
+            resolved: bool,
+        ) -> Result<bool, String> {
+            if let Some(tc) = self.wb.sheet_mut(sheet).threads.get_mut(&CellRef::new(r, c)) {
+                tc.resolved = resolved;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn broadcast_thread_reply_meta(
+            &self,
+            _sheet: usize,
+            _r: u32,
+            _c: u32,
+            _seed_root: Option<sheetcore::notes::ThreadEntry>,
+            _entry: sheetcore::notes::ThreadEntry,
+        ) -> bool {
+            self.reply_broadcast_ok
+        }
+
+        fn broadcast_comment_diffs(
+            &self,
+            _sheet: usize,
+            _notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
+            _threads: &[(
+                (u32, u32),
+                Option<sheetcore::notes::ThreadedComment>,
+                Option<sheetcore::notes::ThreadedComment>,
+            )],
+        ) {
+        }
+
+        fn broadcast_thread_change(
+            &self,
+            _sheet: usize,
+            _row: u32,
+            _col: u32,
+            _before: Option<&sheetcore::notes::ThreadedComment>,
+            _after: Option<&sheetcore::notes::ThreadedComment>,
+            _before_note: Option<&sheetcore::notes::Note>,
+            _legacy_note: Option<&sheetcore::notes::Note>,
+        ) {
+        }
+
+        fn broadcast_note_meta(
+            &self,
+            _sheet: usize,
+            _r: u32,
+            _c: u32,
+            _note: Option<&sheetcore::notes::Note>,
+        ) {
+        }
+
+        fn commit_meta_tx(
+            &mut self,
+            label: &str,
+            _focus: (usize, u32, u32),
+            _edit: sheetcore::undo::MetaEdit,
+            _recalc: sheetcore::tx::RecalcScope,
+            _invalidate_render_caches: bool,
+            _sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+        ) {
+            self.committed_labels.push(label.to_string());
+        }
+
+        fn note_step(&mut self, _forward: bool) {}
+
+        fn open_note_editor_at(&mut self, _ctx: Option<&egui::Context>, _anchor: Option<Pos2>) {}
+    }
+
+    #[test]
+    fn note_layout_clamps_long_text_inside_viewport_and_formats_utc_iso() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 600.0));
+        let long_text = (0..40)
+            .map(|i| format!("第 {i} 行财务核对明细"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let layout = compute_note_window_layout(
+            screen,
+            &long_text,
+            false,
+            false,
+            false,
+            false,
+            Some(egui::pos2(760.0, 560.0)),
+        );
+        assert!(layout.is_long_note);
+        assert!(layout.show_meta_bar);
+        assert!(layout.editor_needs_scroll);
+        assert!(layout.default_pos.x >= screen.left() + 12.0);
+        assert!(layout.default_pos.y >= screen.top() + 16.0);
+        assert_eq!(format_utc_iso_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_iso_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn apply_note_dialog_actions_saves_replies_rolls_back_and_deletes() {
+        let mut host = MockNoteHost::new();
+        let target = NoteDialogTarget {
+            sheet_idx: 0,
+            row: 1,
+            col: 2,
+        };
+
+        // 1. Save new note.
+        apply_note_dialog_actions(
+            &mut host,
+            None,
+            target,
+            vec![NoteDialogAction::CommitNote {
+                text: "初审通过\n".into(),
+                apply: true,
+                step_dir: None,
+            }],
+        );
+        let key = CellRef::new(1, 2);
+        assert_eq!(
+            host.wb.sheet(0).notes.get(&key).map(|n| n.text.as_str()),
+            Some("初审通过")
+        );
+        assert_eq!(host.committed_labels, vec!["新建批注"]);
+
+        // 2. Failed thread reply broadcast rolls back workbook cleanly.
+        host.reply_broadcast_ok = false;
+        apply_note_dialog_actions(
+            &mut host,
+            None,
+            target,
+            vec![NoteDialogAction::SendReply {
+                text: "初审通过".into(),
+                reply_text: "请复核金额".into(),
+            }],
+        );
+        assert!(host.wb.sheet(0).threads.get(&key).is_none());
+        assert!(host.status.contains("已撤回本地修改"));
+
+        // 3. Successful thread reply upgrades note to threaded comment and commits.
+        host.reply_broadcast_ok = true;
+        apply_note_dialog_actions(
+            &mut host,
+            None,
+            target,
+            vec![NoteDialogAction::SendReply {
+                text: "初审通过".into(),
+                reply_text: "复核完成".into(),
+            }],
+        );
+        let tc = host.wb.sheet(0).threads.get(&key).expect("thread created");
+        assert_eq!(tc.entries.len(), 2);
+        assert_eq!(tc.entries[1].text, "复核完成");
+
+        // 4. Delete removes both note and thread.
+        apply_note_dialog_actions(&mut host, None, target, vec![NoteDialogAction::DeleteNote]);
+        assert!(!host.wb.sheet(0).notes.contains_key(&key));
+        assert!(!host.wb.sheet(0).threads.contains_key(&key));
+    }
+}

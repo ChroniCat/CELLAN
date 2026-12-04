@@ -1,0 +1,438 @@
+//! UI-22 命令搜索浮层（Ctrl+Q）：纯窄上下文 `Ctx -> Vec<CommandPaletteAction>` 渲染模块。
+//!
+//! 本模块不持有或引用应用外壳类型，仅接收命令条目切片与搜索浮层最小状态，
+//! 由调用方负责在关闭/执行后派发焦点清理与功能区命令。
+
+use std::collections::HashMap;
+
+use eframe::egui::{self, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
+
+use crate::{cmdusage, debug_flags, paint_fitted_label, palette, theme, ui_icons, ui_kit};
+
+/// 命令搜索面板的最小渲染上下文。
+pub(crate) struct CommandPaletteCtx<'a> {
+    pub(crate) open: &'a mut bool,
+    pub(crate) query: &'a mut String,
+    pub(crate) selected_idx: &'a mut usize,
+    pub(crate) dialog_modal: &'a mut bool,
+    pub(crate) entries: &'a [palette::Entry],
+    pub(crate) shortcut_triggered: bool,
+}
+
+/// 命令搜索面板向宿主返回的动作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CommandPaletteAction {
+    ClearGridFocus,
+    RunRibbonAction(String),
+}
+
+/// 渲染 Ctrl+Q 命令搜索面板并返回待派发动作。
+pub(crate) fn show(
+    ctx: &egui::Context,
+    state: &mut CommandPaletteCtx<'_>,
+) -> Vec<CommandPaletteAction> {
+    let usage = cmdusage::load();
+    show_with_usage(ctx, state, &usage)
+}
+
+/// 带显式频率表的命令搜索面板渲染入口（便于单测与无盘隔离验证）。
+pub(crate) fn show_with_usage(
+    ctx: &egui::Context,
+    state: &mut CommandPaletteCtx<'_>,
+    usage: &HashMap<String, u32>,
+) -> Vec<CommandPaletteAction> {
+    let mut actions = Vec::new();
+    if !*state.open {
+        return actions;
+    }
+    let session_id = egui::Id::new("command_search_active");
+    let opening =
+        ctx.data_mut(|d| !std::mem::replace(d.get_temp_mut_or_default::<bool>(session_id), true));
+    let reset = opening || state.shortcut_triggered;
+    if reset {
+        *state.selected_idx = 0;
+    }
+    let pal = theme::palette();
+    let screen = ctx.screen_rect();
+    let pw = 516.0f32.min((screen.width() - 24.0).max(1.0));
+    let px = screen.center().x - pw * 0.5;
+    let py = screen.top() + if screen.height() < 500.0 { 12.0 } else { 56.0 };
+    *state.dialog_modal = true;
+    let mut dismiss = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    // Single-line TextEdit stops at Enter, even if the same frame contains more input.
+    // Submit after the field has processed every text event from this frame.
+    let submit = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+    let mut run = None;
+    let pal_card_id = egui::Id::new("cmd_palette_card");
+    let pal_enter = ui_kit::anim_enter(ctx, pal_card_id);
+    let pal_scrim = ui_kit::lerp_color(Color32::TRANSPARENT, pal.dialog_scrim, pal_enter);
+    egui::Area::new(egui::Id::new("cmd_palette_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            if pal_scrim != Color32::TRANSPARENT {
+                ui.painter().rect_filled(screen, 0.0, pal_scrim);
+            }
+            if ui
+                .interact(
+                    screen,
+                    egui::Id::new("cmd_palette_bg_click"),
+                    Sense::click(),
+                )
+                .clicked()
+            {
+                dismiss = true;
+            }
+        });
+    egui::Area::new(pal_card_id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(px, py + (1.0 - pal_enter) * 3.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(pal.dialog_bg)
+                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                .corner_radius(10)
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 20,
+                    spread: 0,
+                    color: Color32::from_black_alpha(36),
+                })
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width((pw - 26.0).max(1.0));
+                    let (field, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 36.0),
+                        Sense::hover(),
+                    );
+                    ui.painter().rect(
+                        field,
+                        6.0,
+                        pal.grid_bg,
+                        Stroke::new(1.5_f32, pal.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui_icons::draw_mono(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            field.left_center() + Vec2::new(17.0, 0.0),
+                            Vec2::splat(16.0),
+                        ),
+                        ui_icons::Icon::Find,
+                        pal.accent,
+                    );
+                    let edit_rect = Rect::from_min_max(
+                        field.min + Vec2::new(32.0, 4.0),
+                        field.max - Vec2::new(8.0, 4.0),
+                    );
+                    let mut field_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(edit_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let input_id = egui::Id::new("command_search_input");
+                    let typing = ctx.input(|i| {
+                        i.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Text(_)
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::Ime(_)
+                            )
+                        })
+                    });
+                    if reset || typing {
+                        ctx.memory_mut(|m| m.request_focus(input_id));
+                    }
+                    let input = field_ui.add(
+                        egui::TextEdit::singleline(state.query)
+                            .id(input_id)
+                            .frame(false)
+                            .font(FontId::proportional(13.0))
+                            .text_color(pal.text)
+                            .hint_text(
+                                egui::RichText::new("搜索命令名称或功能区路径")
+                                    .color(pal.text_weak),
+                            )
+                            .desired_width(edit_rect.width()),
+                    );
+
+                    // Read the query after TextEdit consumes this frame's text, including IME commits.
+                    let mut hits = palette::filter(state.entries, state.query);
+                    cmdusage::rank(&mut hits, usage);
+                    let down = ctx.input(|i| i.key_pressed(Key::ArrowDown));
+                    let up = ctx.input(|i| i.key_pressed(Key::ArrowUp));
+                    if down || up {
+                        input.request_focus();
+                    }
+                    *state.selected_idx = if input.changed() {
+                        0
+                    } else {
+                        palette::step_index(
+                            *state.selected_idx,
+                            hits.len(),
+                            down as isize - up as isize,
+                        )
+                    };
+                    if debug_flags::is_set("SC_PALETTE_LOG") {
+                        eprintln!(
+                            "[palette] down={down} up={up} idx={} hits={}",
+                            *state.selected_idx,
+                            hits.len()
+                        );
+                    }
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} 项命令", hits.len()))
+                                .size(11.0)
+                                .color(pal.text_weak),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("↑↓ 选择　Enter 执行　Esc 关闭")
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            );
+                        });
+                    });
+                    ui.separator();
+                    if hits.is_empty() {
+                        ui.add_space(14.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("没有找到匹配的命令").color(pal.text_weak),
+                            );
+                        });
+                        ui.add_space(14.0);
+                    } else {
+                        let height =
+                            (screen.bottom() - ui.cursor().top() - 28.0).clamp(1.0, 320.0);
+                        let row_height = 30.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let mut list = egui::ScrollArea::vertical()
+                            .id_salt("command_results")
+                            .max_height(height)
+                            .min_scrolled_height(0.0)
+                            .auto_shrink([false, true]);
+                        if input.changed() || reset {
+                            list = list.vertical_scroll_offset(0.0);
+                        }
+                        list.show_rows(ui, row_height, hits.len(), |ui, rows| {
+                            if down || up {
+                                let stride = row_height + ui.spacing().item_spacing.y;
+                                let y = ui.cursor().top()
+                                    + (*state.selected_idx as f32 - rows.start as f32) * stride;
+                                let target = Rect::from_min_size(
+                                    egui::pos2(ui.cursor().left(), y),
+                                    Vec2::new(1.0, row_height),
+                                );
+                                ui.scroll_to_rect_animation(
+                                    target,
+                                    None,
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                            let is_hc = pal.theme == theme::AppTheme::HighContrast;
+                            let (selected_fill, selected_ink) =
+                                ui_kit::active_dialog_tab_colors(pal);
+                            for index in rows {
+                                let entry = &hits[index];
+                                let selected = index == *state.selected_idx;
+                                let path = entry.path();
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), row_height),
+                                    Sense::click(),
+                                );
+                                let row_hov = ui_kit::anim_hover(
+                                    ui.ctx(),
+                                    resp.id.with(("cp_hov", index)),
+                                    !selected && resp.hovered(),
+                                );
+                                let row_bg = if selected {
+                                    selected_fill
+                                } else {
+                                    ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov)
+                                };
+                                if row_bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, 5.0, row_bg);
+                                }
+                                let path_font = FontId::proportional(11.0);
+                                let path_width = ui
+                                    .painter()
+                                    .layout_no_wrap(
+                                        path.clone(),
+                                        path_font.clone(),
+                                        pal.text_weak,
+                                    )
+                                    .size()
+                                    .x
+                                    .min(rect.width() * 0.43);
+                                let mut path_rect = rect.shrink2(Vec2::new(9.0, 0.0));
+                                path_rect.min.x = path_rect.right() - path_width;
+                                let mut label_rect = rect.shrink2(Vec2::new(12.0, 0.0));
+                                label_rect.max.x = path_rect.left() - 10.0;
+                                paint_fitted_label(
+                                    ui.painter(),
+                                    label_rect,
+                                    &entry.label,
+                                    if selected {
+                                        ui_kit::medium_in(ctx, 12.0)
+                                    } else {
+                                        FontId::proportional(12.0)
+                                    },
+                                    if selected { selected_ink } else { pal.text },
+                                );
+                                paint_fitted_label(
+                                    ui.painter(),
+                                    path_rect,
+                                    &path,
+                                    path_font,
+                                    if selected && is_hc {
+                                        selected_ink
+                                    } else {
+                                        pal.text_weak
+                                    },
+                                );
+                                ui_kit::a11y_name(&resp, &entry.label, true, Some(selected));
+                                ui_kit::tab_focus_ring(ui, &resp, rect, 5.0, selected);
+                                if resp.gained_focus() && !down && !up {
+                                    *state.selected_idx = index;
+                                }
+                                if resp
+                                    .on_hover_text(format!("{} · {path}", entry.label))
+                                    .clicked()
+                                {
+                                    run = Some(entry.action.clone());
+                                }
+                            }
+                        });
+                    }
+                    if run.is_none() && submit {
+                        if let Some(entry) = hits.get(*state.selected_idx) {
+                            run = Some(entry.action.clone());
+                        }
+                    }
+                });
+        });
+    if dismiss || run.is_some() {
+        *state.open = false;
+        ctx.data_mut(|d| d.remove::<bool>(session_id));
+        ctx.memory_mut(|m| m.stop_text_input());
+        if dismiss {
+            actions.push(CommandPaletteAction::ClearGridFocus);
+        }
+    }
+    if !dismiss {
+        if let Some(action) = run {
+            if debug_flags::is_set("SC_PALETTE_LOG") {
+                eprintln!("[palette] run={action}");
+            }
+            actions.push(CommandPaletteAction::RunRibbonAction(action));
+        }
+    }
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entries() -> Vec<palette::Entry> {
+        vec![
+            palette::Entry {
+                action: "SortAsc".into(),
+                label: "升序排序".into(),
+                group: "排序和筛选".into(),
+                tab: "数据".into(),
+            },
+            palette::Entry {
+                action: "InsertPivot".into(),
+                label: "数据透视表".into(),
+                group: "表格".into(),
+                tab: "插入".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn command_palette_enter_executes_selected_and_escape_dismisses() {
+        let ctx = egui::Context::default();
+        let entries = sample_entries();
+        let mut usage = HashMap::new();
+        usage.insert("SortAsc".into(), 10);
+
+        // 1. Open and press ArrowDown + Enter -> usage ranks SortAsc first, ArrowDown selects InsertPivot.
+        let mut open = true;
+        let mut query = String::new();
+        let mut selected_idx = 0usize;
+        let mut dialog_modal = false;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            events: vec![
+                egui::Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut emitted = Vec::new();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            emitted = show_with_usage(
+                ctx,
+                &mut CommandPaletteCtx {
+                    open: &mut open,
+                    query: &mut query,
+                    selected_idx: &mut selected_idx,
+                    dialog_modal: &mut dialog_modal,
+                    entries: &entries,
+                    shortcut_triggered: true,
+                },
+                &usage,
+            );
+        });
+        assert!(!open);
+        assert!(dialog_modal);
+        assert_eq!(
+            emitted,
+            vec![CommandPaletteAction::RunRibbonAction("InsertPivot".into())]
+        );
+
+        // 2. Escape dismisses and clears grid focus without running any ribbon command.
+        open = true;
+        raw.events = vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = ctx.run(raw, |ctx| {
+            emitted = show_with_usage(
+                ctx,
+                &mut CommandPaletteCtx {
+                    open: &mut open,
+                    query: &mut query,
+                    selected_idx: &mut selected_idx,
+                    dialog_modal: &mut dialog_modal,
+                    entries: &entries,
+                    shortcut_triggered: false,
+                },
+                &usage,
+            );
+        });
+        assert!(!open);
+        assert_eq!(emitted, vec![CommandPaletteAction::ClearGridFocus]);
+    }
+}

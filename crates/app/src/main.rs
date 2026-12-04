@@ -89,6 +89,10 @@ pub(crate) use fill_ops::LastFillState;
 mod ai_agent;
 mod ai_sandbox;
 mod comments_panel;
+mod command_palette;
+mod note_editor_dialog;
+mod members_ui;
+mod data_dialogs_ui;
 mod context_menu;
 mod wps_chrome;
 mod wps_dialogs;
@@ -8688,263 +8692,29 @@ impl SheetApp {
         if !self.chrome.palette_open {
             return;
         }
-        let session_id = egui::Id::new("command_search_active");
-        let opening =
-            ctx.data_mut(|d| !std::mem::replace(d.get_temp_mut_or_default::<bool>(session_id), true));
-        let reset = opening || shortcut;
-        if reset {
-            self.chrome.palette_idx = 0;
-        }
-        let pal = theme::palette();
-        let screen = ctx.screen_rect();
-        let pw = 516.0f32.min((screen.width() - 24.0).max(1.0));
-        let px = screen.center().x - pw * 0.5;
-        let py = screen.top() + if screen.height() < 500.0 { 12.0 } else { 56.0 };
-        self.chrome.dialog_modal = true;
-        let mut dismiss = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        // Single-line TextEdit stops at Enter, even if the same frame contains more input.
-        // Submit after the field has processed every text event from this frame.
-        let submit = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-        let mut run = None;
-        let pal_card_id = egui::Id::new("cmd_palette_card");
-        let pal_enter = ui_kit::anim_enter(ctx, pal_card_id);
-        let pal_scrim = ui_kit::lerp_color(Color32::TRANSPARENT, pal.dialog_scrim, pal_enter);
-        egui::Area::new(egui::Id::new("cmd_palette_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                if pal_scrim != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(screen, 0.0, pal_scrim);
+        let all = palette::entries(self);
+        let actions = command_palette::show(
+            ctx,
+            &mut command_palette::CommandPaletteCtx {
+                open: &mut self.chrome.palette_open,
+                query: &mut self.chrome.palette_q,
+                selected_idx: &mut self.chrome.palette_idx,
+                dialog_modal: &mut self.chrome.dialog_modal,
+                entries: &all,
+                shortcut_triggered: shortcut,
+            },
+        );
+        for act in actions {
+            match act {
+                command_palette::CommandPaletteAction::ClearGridFocus => {
+                    self.interaction.clear_grid_focus = true;
                 }
-                if ui
-                    .interact(screen, egui::Id::new("cmd_palette_bg_click"), Sense::click())
-                    .clicked()
-                {
-                    dismiss = true;
+                command_palette::CommandPaletteAction::RunRibbonAction(action) => {
+                    self.ribbon_action(&action, ctx);
                 }
-            });
-        egui::Area::new(pal_card_id)
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(px, py + (1.0 - pal_enter) * 3.0))
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(pal.dialog_bg)
-                    .stroke(Stroke::new(1.0, pal.card_border))
-                    .corner_radius(10)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 8],
-                        blur: 20,
-                        spread: 0,
-                        color: Color32::from_black_alpha(36),
-                    })
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width((pw - 26.0).max(1.0));
-                        let (field, _) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
-                        ui.painter().rect(
-                            field,
-                            6.0,
-                            pal.grid_bg,
-                            Stroke::new(1.5, pal.accent),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui_icons::draw_mono(
-                            ui.painter(),
-                            Rect::from_center_size(
-                                field.left_center() + Vec2::new(17.0, 0.0),
-                                Vec2::splat(16.0),
-                            ),
-                            Icon::Find,
-                            pal.accent,
-                        );
-                        let edit_rect = Rect::from_min_max(
-                            field.min + Vec2::new(32.0, 4.0),
-                            field.max - Vec2::new(8.0, 4.0),
-                        );
-                        let mut field_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(edit_rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        let input_id = egui::Id::new("command_search_input");
-                        let typing = ctx.input(|i| {
-                            i.events.iter().any(|event| {
-                                matches!(
-                                    event,
-                                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)
-                                )
-                            })
-                        });
-                        if reset || typing {
-                            ctx.memory_mut(|m| m.request_focus(input_id));
-                        }
-                        let input = field_ui.add(
-                            egui::TextEdit::singleline(&mut self.chrome.palette_q)
-                                .id(input_id)
-                                .frame(false)
-                                .font(FontId::proportional(13.0))
-                                .text_color(pal.text)
-                                .hint_text(
-                                    egui::RichText::new("搜索命令名称或功能区路径").color(pal.text_weak),
-                                )
-                                .desired_width(edit_rect.width()),
-                        );
-
-                        // Read the query after TextEdit consumes this frame's text, including IME commits.
-                        let all = palette::entries(self);
-                        let mut hits = palette::filter(&all, &self.chrome.palette_q);
-                        crate::cmdusage::rank(&mut hits, &crate::cmdusage::load());
-                        let down = ctx.input(|i| i.key_pressed(Key::ArrowDown));
-                        let up = ctx.input(|i| i.key_pressed(Key::ArrowUp));
-                        if down || up {
-                            input.request_focus();
-                        }
-                        self.chrome.palette_idx = if input.changed() {
-                            0
-                        } else {
-                            palette::step_index(self.chrome.palette_idx, hits.len(), down as isize - up as isize)
-                        };
-                        if debug_flags::is_set("SC_PALETTE_LOG") {
-                            eprintln!(
-                                "[palette] down={down} up={up} idx={} hits={}",
-                                self.chrome.palette_idx,
-                                hits.len()
-                            );
-                        }
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{} 项命令", hits.len()))
-                                    .size(11.0)
-                                    .color(pal.text_weak),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new("↑↓ 选择　Enter 执行　Esc 关闭")
-                                        .size(11.0)
-                                        .color(pal.text_weak),
-                                );
-                            });
-                        });
-                        ui.separator();
-                        if hits.is_empty() {
-                            ui.add_space(14.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("没有找到匹配的命令").color(pal.text_weak));
-                            });
-                            ui.add_space(14.0);
-                        } else {
-                            let height = (screen.bottom() - ui.cursor().top() - 28.0).clamp(1.0, 320.0);
-                            let row_height = 30.0;
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            let mut list = egui::ScrollArea::vertical()
-                                .id_salt("command_results")
-                                .max_height(height)
-                                .min_scrolled_height(0.0)
-                                .auto_shrink([false, true]);
-                            if input.changed() || reset {
-                                list = list.vertical_scroll_offset(0.0);
-                            }
-                            list.show_rows(ui, row_height, hits.len(), |ui, rows| {
-                                if down || up {
-                                    let stride = row_height + ui.spacing().item_spacing.y;
-                                    let y = ui.cursor().top()
-                                        + (self.chrome.palette_idx as f32 - rows.start as f32) * stride;
-                                    let target = Rect::from_min_size(
-                                        egui::pos2(ui.cursor().left(), y),
-                                        Vec2::new(1.0, row_height),
-                                    );
-                                    ui.scroll_to_rect_animation(
-                                        target,
-                                        None,
-                                        egui::style::ScrollAnimation::none(),
-                                    );
-                                }
-                                let is_hc = pal.theme == theme::AppTheme::HighContrast;
-                                let (selected_fill, selected_ink) = ui_kit::active_dialog_tab_colors(pal);
-                                for index in rows {
-                                    let entry = &hits[index];
-                                    let selected = index == self.chrome.palette_idx;
-                                    let path = entry.path();
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), row_height),
-                                        Sense::click(),
-                                    );
-                                    let row_hov = ui_kit::anim_hover(
-                                        ui.ctx(),
-                                        resp.id.with(("cp_hov", index)),
-                                        !selected && resp.hovered(),
-                                    );
-                                    let row_bg = if selected {
-                                        selected_fill
-                                    } else {
-                                        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov)
-                                    };
-                                    if row_bg != Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(rect, 5.0, row_bg);
-                                    }
-                                    let path_font = FontId::proportional(11.0);
-                                    let path_width = ui
-                                        .painter()
-                                        .layout_no_wrap(path.clone(), path_font.clone(), pal.text_weak)
-                                        .size()
-                                        .x
-                                        .min(rect.width() * 0.43);
-                                    let mut path_rect = rect.shrink2(Vec2::new(9.0, 0.0));
-                                    path_rect.min.x = path_rect.right() - path_width;
-                                    let mut label_rect = rect.shrink2(Vec2::new(12.0, 0.0));
-                                    label_rect.max.x = path_rect.left() - 10.0;
-                                    paint_fitted_label(
-                                        ui.painter(),
-                                        label_rect,
-                                        &entry.label,
-                                        if selected { ui_kit::medium_in(ctx, 12.0) } else { FontId::proportional(12.0) },
-                                        if selected { selected_ink } else { pal.text },
-                                    );
-                                    paint_fitted_label(
-                                        ui.painter(),
-                                        path_rect,
-                                        &path,
-                                        path_font,
-                                        if selected && is_hc { selected_ink } else { pal.text_weak },
-                                    );
-                                    ui_kit::a11y_name(&resp, &entry.label, true, Some(selected));
-                                    ui_kit::tab_focus_ring(ui, &resp, rect, 5.0, selected);
-                                    if resp.gained_focus() && !down && !up {
-                                        self.chrome.palette_idx = index;
-                                    }
-                                    if resp.on_hover_text(format!("{} · {path}", entry.label)).clicked() {
-                                        run = Some(entry.action.clone());
-                                    }
-                                }
-                            });
-                        }
-                        if run.is_none() && submit {
-                            if let Some(entry) = hits.get(self.chrome.palette_idx) {
-                                run = Some(entry.action.clone());
-                            }
-                        }
-                    });
-            });
-        if dismiss || run.is_some() {
-            self.chrome.palette_open = false;
-            ctx.data_mut(|d| d.remove::<bool>(session_id));
-            ctx.memory_mut(|m| m.stop_text_input());
-            if dismiss {
-                self.interaction.clear_grid_focus = true;
-            }
-        }
-        if !dismiss {
-            if let Some(action) = run {
-                if debug_flags::is_set("SC_PALETTE_LOG") {
-                    eprintln!("[palette] run={action}");
-                }
-                self.ribbon_action(&action, ctx);
             }
         }
     }
-
     fn run_split(&mut self, dlg: &DataDlg) {
         let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(self.sel_rect()) else {
             self.status = "选区内没有可分列的数据".into();
@@ -9827,67 +9597,21 @@ impl SheetApp {
         if !self.dialogs.collab_chart_app.members_open {
             return;
         }
-        let mut open = true;
-        let mut jump: Option<(usize, u32, u32)> = None;
-        let mut do_host = false;
-        let mut do_join = false;
-        let mut do_paste_join = false;
-        let mut do_leave = false;
-        let mut do_fw = false;
-        let mut toggle_dir_share: Option<bool> = None;
-
         let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
         let connected = self.net.is_some();
         let me = self.net.as_ref().map(|n| n.site);
-        if let Some(rx) = &self.doc.collab.collab_ui_probe_rx {
-            match rx.try_recv() {
-                Ok((res_path, lock_host, marked, auto_net)) => {
-                    self.doc.collab.collab_ui_probe_rx = None;
-                    if res_path == self.wb.path {
-                        self.doc.collab.collab_ui_cache =
-                            Some((std::time::Instant::now(), lock_host, marked, auto_net));
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.doc.collab.collab_ui_probe_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if self.doc.collab.collab_ui_probe_path != self.wb.path {
-            self.doc.collab.collab_ui_cache = None;
-            self.doc.collab.collab_ui_probe_rx = None;
-            self.doc.collab.collab_ui_probe_path = self.wb.path.clone();
-        }
-        let cache_stale = self
-            .doc.collab.collab_ui_cache
-            .as_ref()
-            .map(|(t, _, _, _)| t.elapsed().as_secs() >= 2)
-            .unwrap_or(true);
-        if cache_stale && self.doc.collab.collab_ui_probe_rx.is_none() {
-            let host_hint = hosting.then(|| format!("{}:{}", local_ip_hint(), self.active_net_port()));
-            if let Some(path) = self.wb.path.clone() {
-                // 将每 2 秒一次的 `.lock`/共享目录/SMB 网络路径探测移到后台线程，避免打开协作面板时阻塞打字
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.doc.collab.collab_ui_probe_rx = Some(rx);
-                let wake = ctx.clone();
-                std::thread::spawn(move || {
-                    let lock_host = host_hint
-                        .or_else(|| session_lock::read(&path).map(|i| i.host));
-                    let marked = session_lock::is_dir_marked_shared(&path);
-                    let auto_net = session_lock::is_network_path(&path);
-                    let _ = tx.send((Some(path), lock_host, marked, auto_net));
-                    wake.request_repaint();
-                });
-            } else {
-                self.doc.collab.collab_ui_cache =
-                    Some((std::time::Instant::now(), host_hint, false, false));
-            }
-        }
-        let (_, cached_lock_host, marked, auto_net) = self
-            .doc.collab.collab_ui_cache
-            .clone()
-            .unwrap_or((std::time::Instant::now(), None, false, false));
+        let active_port = self.active_net_port();
+        let (cached_lock_host, marked, auto_net) = members_ui::poll_collab_ui_probe(
+            ctx,
+            self.wb.path.as_ref(),
+            hosting,
+            active_port,
+            members_ui::CollabUiProbeState {
+                cache: &mut self.doc.collab.collab_ui_cache,
+                rx: &mut self.doc.collab.collab_ui_probe_rx,
+                probe_path: &mut self.doc.collab.collab_ui_probe_path,
+            },
+        );
         let (active_addr, share_secret) = self.active_share_addr_and_secret();
         let host_addr = active_addr.or(cached_lock_host);
         let current_doc_name = self.tab_title(self.workspace.active_tab);
@@ -9897,672 +9621,137 @@ impl SheetApp {
             .filter(|n| !n.hosting)
             .and_then(|n| n.connected_doc_title())
             .unwrap_or_else(|| current_doc_name.clone());
-
-        let copied_id = egui::Id::new("share_panel_copied_at");
-        let folder_opts_id = egui::Id::new("share_panel_folder_opts_open");
-        let now = ctx.input(|i| i.time);
-        let copied_recently = ctx
-            .data(|d| d.get_temp::<f64>(copied_id))
-            .is_some_and(|t| now >= t && (now - t) < 2.5);
-        if copied_recently {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
-        let mut folder_opts_open = ctx.data(|d| d.get_temp::<bool>(folder_opts_id).unwrap_or(false));
-        let join_err = self.dialogs.collab_chart_app.members_join_error.clone().unwrap_or_default();
-        let mut clear_join_err = false;
-        let mut do_cancel_home_join = false;
-
+        let join_err = self
+            .dialogs
+            .collab_chart_app
+            .members_join_error
+            .clone()
+            .unwrap_or_default();
         let from_home_join_only = self.workspace.show_start || !self.workspace.has_open_workbook;
         let home_joining = from_home_join_only
             && self
-                .workspace.pending_home_join_doc
+                .workspace
+                .pending_home_join_doc
                 .is_some_and(|(uid, _, _)| uid == self.doc_uid)
             && self.net.is_some()
             && !hosting
             && !self.doc.collab.joined_doc;
         let show_home_join_card = from_home_join_only && (!connected || home_joining);
-        let win_title = if show_home_join_card {
-            "加入局域网协作"
-        } else {
-            "共享与局域网协作"
-        };
+        let peers = members_ui::build_peer_rows(
+            &self.wb,
+            self.sheet_idx,
+            self.sel,
+            me,
+            &self.doc.collab.peers_list,
+            &self.doc.collab.locks,
+            &self.doc.collab.remote,
+        );
 
-        ui_kit::window(ctx, win_title, 436.0)
-            .block_background(false)
-            .open(&mut open)
-            .default_width(436.0)
-            .show(ctx, |ui| {
-                let pal = theme::palette();
+        let actions = members_ui::show(
+            ctx,
+            &mut members_ui::MembersWindowCtx {
+                open: &mut self.dialogs.collab_chart_app.members_open,
+                join_addr: &mut self.dialogs.collab_chart_app.join_addr,
+                room_password: &mut self.doc.collab.room_password,
+                auto_share: &mut self.doc.collab.auto_share,
+                has_file_path: self.wb.path.is_some(),
+                hosting,
+                connected,
+                show_home_join_card,
+                home_joining,
+                marked,
+                auto_net,
+                host_addr,
+                share_secret,
+                current_doc_name,
+                remote_doc_name,
+                join_err,
+                peers,
+            },
+        );
 
-                if show_home_join_card {
-                    // 首页入口：不新建空白工作簿，直接展示精简的「加入局域网协作」卡片
-                    egui::Frame::NONE
-                        .fill(pal.accent_tint)
-                        .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.38)))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (drect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                                ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
-                                ui_kit::paint_medium(
-                                    ui.painter(),
-                                    egui::pos2(drect.right() + 6.0, drect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    "加入其他用户共享的表格",
-                                    13.0,
-                                    pal.text,
-                                );
-                            });
-                            ui.add_space(5.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "直接粘贴其他用户发来的邀请消息、cellan:// 邀请码，或 IP:端口即可进入实时协作。",
-                                )
-                                .size(11.5)
-                                .color(pal.text_weak),
-                            );
-                            ui.add_space(8.0);
-                            let w = ui.available_width().max(200.0);
-                            ui.add_enabled_ui(!home_joining, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(w, 34.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        let r = ui_kit::text_input(
-                                            ui,
-                                            &mut self.dialogs.collab_chart_app.join_addr,
-                                            "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
-                                        );
-                                        if r.changed() {
-                                            clear_join_err = true;
-                                        }
-                                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                            do_join = true;
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(8.0);
-                            if home_joining {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("正在连接并验证口令…")
-                                            .size(11.5)
-                                            .color(pal.accent),
-                                    );
-                                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                                        do_cancel_home_join = true;
-                                    }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    if ui_kit::primary_button(ui, "粘贴并加入").clicked() {
-                                        do_paste_join = true;
-                                    }
-                                    ui.add_enabled_ui(!self.dialogs.collab_chart_app.join_addr.trim().is_empty(), |ui| {
-                                        if ui_kit::secondary_button(ui, "加入").clicked() {
-                                            do_join = true;
-                                        }
-                                    });
-                                });
-                            }
-                            if !join_err.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(&join_err)
-                                        .size(11.0)
-                                        .color(pal.warn_fg),
-                                );
-                            }
-                        });
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new("如需共享本机表格，请先打开对应文件，再点击右上角「共享」。")
-                            .size(11.0)
-                            .color(pal.text_weak),
-                    );
-                } else if !connected {
-                    // 1. 主推卡片：仅共享当前这一个表格（不共享文件夹）
-                    egui::Frame::NONE
-                        .fill(pal.accent_tint)
-                        .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.38)))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (drect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                                ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
-                                ui_kit::paint_medium(
-                                    ui.painter(),
-                                    egui::pos2(drect.right() + 6.0, drect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    "共享当前表格（仅此文件）",
-                                    13.0,
-                                    pal.text,
-                                );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    egui::Frame::NONE
-                                        .fill(pal.card_bg)
-                                        .stroke(Stroke::new(1.0, pal.card_border))
-                                        .corner_radius(egui::CornerRadius::same(5))
-                                        .inner_margin(egui::Margin::symmetric(7, 2))
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&current_doc_name)
-                                                        .size(11.0)
-                                                        .color(pal.text_weak),
-                                                )
-                                                .truncate(),
-                                            );
-                                        });
-                                });
-                            });
-                            ui.add_space(5.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "文件留在你本机原位置，不共享文件夹，同目录其他文件对其他用户不可见；关闭标签页或停止共享即结束。",
-                                )
-                                .size(11.5)
-                                .color(pal.text_weak),
-                            );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("口令")
-                                        .size(12.0)
-                                        .color(pal.text_weak),
-                                );
-                                let w = (ui.available_width() - 4.0).max(160.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(w, 32.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui_kit::text_input(
-                                            ui,
-                                            &mut self.doc.collab.room_password,
-                                            "留空自动生成随机邀请码（推荐）",
-                                        );
-                                    },
-                                );
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui_kit::primary_button(ui, "共享当前文件").clicked() {
-                                    do_host = true;
-                                }
-                                if ui_kit::secondary_button(ui, "放行防火墙")
-                                    .on_hover_text("若其他用户无法连接，点此放行局域网协作端口 7878-7898")
-                                    .clicked()
-                                {
-                                    do_fw = true;
-                                }
-                            });
-                        });
-
-                    ui.add_space(10.0);
-
-                    // 2. 加入其他用户共享的表格（支持粘贴整段邀请消息或 cellan:// 邀请码）
-                    dlg_section(ui, "加入其他用户共享的表格");
-                    ui.label(
-                        egui::RichText::new("直接粘贴其他用户发来的邀请消息、cellan:// 邀请码，或 IP:端口（将在新标签页打开，不覆盖当前表格）")
-                            .size(11.0)
-                            .color(pal.text_weak),
-                    );
-                    ui.add_space(5.0);
-                    let w = ui.available_width().max(200.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(w, 34.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let r = ui_kit::text_input(
-                                ui,
-                                &mut self.dialogs.collab_chart_app.join_addr,
-                                "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
-                            );
-                            if r.changed() {
-                                clear_join_err = true;
-                            }
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                do_join = true;
-                            }
-                        },
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui_kit::secondary_button(ui, "粘贴并加入")
-                            .on_hover_text("从剪贴板自动识别邀请消息或邀请码并直接加入协作")
-                            .clicked()
-                        {
-                            do_paste_join = true;
-                        }
-                        ui.add_enabled_ui(!self.dialogs.collab_chart_app.join_addr.trim().is_empty(), |ui| {
-                            if ui_kit::secondary_button(ui, "加入").clicked() {
-                                do_join = true;
-                            }
-                        });
-                    });
-                    if !join_err.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(&join_err)
-                                .size(11.0)
-                                .color(pal.warn_fg),
-                        );
-                    }
-
-                    // 3. 共享盘 / 同步盘目录设置（仅作辅助，默认折叠以免与单文件共享混淆）
-                    if self.wb.path.is_some() {
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        if marked || auto_net {
-                            ui.horizontal(|ui| {
-                                let (drect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                ui.painter().circle_filled(drect.center(), 3.2, pal.accent);
-                                ui.label(
-                                    egui::RichText::new("所在目录已识别为共享/同步目录（多人打开同文件自动协作）")
-                                        .size(11.0)
-                                        .color(pal.text_weak),
-                                );
-                            });
-                            ui.add_space(3.0);
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.doc.collab.auto_share, egui::RichText::new("打开共享文件时自动协作").size(11.5));
-                                if marked {
-                                    let mut flag = true;
-                                    if ui
-                                        .checkbox(
-                                            &mut flag,
-                                            egui::RichText::new("保持协作目录标记").size(11.5),
-                                        )
-                                        .changed()
-                                    {
-                                        toggle_dir_share = Some(flag);
+        let mut do_join = false;
+        for action in actions {
+            match action {
+                members_ui::MembersUiAction::SetStatus(msg) => {
+                    self.status = msg;
+                }
+                members_ui::MembersUiAction::ToggleDirShare(en) => {
+                    self.doc.collab.collab_ui_cache = None;
+                    self.doc.collab.collab_ui_probe_rx = None;
+                    self.doc.collab.collab_ui_probe_path = None;
+                    if let Some(path) = self.wb.path.clone() {
+                        match session_lock::set_dir_marked_shared(&path, en) {
+                            Ok(()) => {
+                                if en {
+                                    self.doc.collab.auto_share = true;
+                                    if self.net.is_none() && self.can_auto_share(&path) {
+                                        self.start_host_auto(&path);
                                     }
                                 }
-                            });
-                        } else {
-                            let (hdr_r, hdr) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 22.0),
-                                Sense::click(),
-                            );
-                            let hdr_hov = ui_kit::anim_hover(ctx, hdr.id.with("hov"), hdr.hovered());
-                            let hdr_col = ui_kit::lerp_color(pal.text_weak, pal.text, hdr_hov);
-                            let caret_c = egui::pos2(hdr_r.left() + 6.0, hdr_r.center().y);
-                            if folder_opts_open {
-                                ui_kit::caret(ui, caret_c, hdr_col);
-                            } else {
-                                ui_kit::caret_right(ui, caret_c, hdr_col);
-                            }
-                            ui.painter().text(
-                                egui::pos2(hdr_r.left() + 16.0, hdr_r.center().y),
-                                Align2::LEFT_CENTER,
-                                "共享盘 / 同步盘目录设置（仅多人共用文件夹时使用）",
-                                FontId::proportional(11.5),
-                                hdr_col,
-                            );
-                            if hdr.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if hdr.clicked() {
-                                folder_opts_open = !folder_opts_open;
-                                ctx.data_mut(|d| d.insert_temp(folder_opts_id, folder_opts_open));
-                            }
-                            if folder_opts_open {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "普通本地文件只共享单表请点上方「共享当前文件」；仅当整个文件夹已通过局域网共享或同步盘共用、且未自动识别时才需勾选。",
-                                    )
-                                    .size(11.0)
-                                    .color(pal.text_weak),
-                                );
-                                ui.add_space(4.0);
-                                let mut flag = marked;
-                                if ui
-                                    .checkbox(
-                                        &mut flag,
-                                        egui::RichText::new("将所在文件夹标记为协作目录").size(12.0),
-                                    )
-                                    .changed()
-                                {
-                                    toggle_dir_share = Some(flag);
-                                }
-                                ui.checkbox(
-                                    &mut self.doc.collab.auto_share,
-                                    egui::RichText::new("打开共享文件时自动协作").size(12.0),
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    // 已连接 / 正在共享状态卡片
-                    let (bg_col, bd_col, dot_col, headline, subtitle) = if hosting {
-                        (
-                            pal.accent_tint,
-                            pal.accent.gamma_multiply(0.45),
-                            pal.accent,
-                            format!(
-                                "正在共享「{}」 · 在线 {} 人",
-                                current_doc_name,
-                                self.doc.collab.peers_list.len().max(1)
-                            ),
-                            "仅共享此单个表格，本机其他文件不可见 · 关闭标签或停止共享即结束".to_string(),
-                        )
-                    } else {
-                        let sub = if self.wb.path.is_none() {
-                            "你的修改实时同步至房主原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）"
-                        } else {
-                            "已接入共享文件实时协同，改动实时同步"
-                        };
-                        (
-                            pal.info_bg,
-                            pal.info_fg.gamma_multiply(0.45),
-                            pal.info_fg,
-                            format!(
-                                "已加入「{}」 · 在线 {} 人",
-                                remote_doc_name,
-                                self.doc.collab.peers_list.len().max(1)
-                            ),
-                            sub.to_string(),
-                        )
-                    };
-                    egui::Frame::NONE
-                        .fill(bg_col)
-                        .stroke(Stroke::new(1.0, bd_col))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (drect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                                ui.painter().circle_filled(drect.center(), 4.2, dot_col);
-                                ui_kit::paint_medium(
-                                    ui.painter(),
-                                    egui::pos2(drect.right() + 6.0, drect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    &headline,
-                                    13.0,
-                                    pal.text,
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(subtitle).size(11.0).color(pal.text_weak));
-                            if share_secret.is_empty() {
-                                ui.label("请打开并解锁共享目录中的原文件加入协作。");
-                            } else if let Some(addr) = &host_addr {
-                                let display_code = session_lock::format_share_link(addr, &share_secret);
-                                ui.add_space(8.0);
-                                egui::Frame::NONE
-                                    .fill(pal.card_bg)
-                                    .stroke(Stroke::new(1.0, pal.card_border))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&display_code)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(pal.text),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&display_code);
-                                    });
-                                ui.add_space(7.0);
-                                ui.horizontal(|ui| {
-                                    let copy_label = if copied_recently {
-                                        "已复制，发给其他用户即可"
-                                    } else {
-                                        "复制邀请"
-                                    };
-                                    let doc_for_msg = if hosting {
-                                        current_doc_name.as_str()
-                                    } else {
-                                        remote_doc_name.as_str()
-                                    };
-                                    if ui_kit::primary_button(ui, copy_label).clicked() {
-                                        let msg = session_lock::format_share_invite_message(
-                                            doc_for_msg,
-                                            addr,
-                                            &share_secret,
-                                        );
-                                        ctx.copy_text(msg);
-                                        ctx.data_mut(|d| d.insert_temp(copied_id, now));
-                                        self.status = "已复制邀请消息，其他用户点击「粘贴并加入」即可实时协作".into();
-                                    }
-                                });
-                            }
-                        });
-
-                    ui.add_space(8.0);
-                    dlg_section(ui, "在线协作成员与锁定状态");
-                    egui::ScrollArea::vertical()
-                        .max_height(210.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            for (site, name, color) in self.doc.collab.peers_list.clone() {
-                                let is_me = Some(site) == me;
-                                let c = ui_kit::peer_color(color);
-                                // 检查该成员是否正在锁定编辑某格
-                                let locked_cell = self
-                                    .doc.collab.locks
-                                    .iter()
-                                    .find(|(_, h)| h.site == site)
-                                    .map(|((sh, r, cc), _)| (sh, r, cc));
-                                let cursor_cell = self
-                                    .doc.collab.remote
-                                    .get(&site)
-                                    .map(|(sh, _, _, r, cc, _, _)| (*sh, *r, *cc))
-                                    .or(if is_me {
-                                        Some((self.sheet_idx, self.sel.0, self.sel.1))
-                                    } else {
-                                        None
-                                    });
-                                let target = locked_cell.or(cursor_cell);
-                                let rw = ui.available_width();
-                                let (row_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(rw, 38.0),
-                                    Sense::hover(),
-                                );
-                                ui.painter().rect(
-                                    row_rect,
-                                    7.0,
-                                    pal.card_bg,
-                                    Stroke::new(1.0, pal.card_border),
-                                    egui::StrokeKind::Inside,
-                                );
-                                // 彩色圆形首字头像
-                                let av = Rect::from_center_size(
-                                    egui::pos2(row_rect.left() + 20.0, row_rect.center().y),
-                                    Vec2::splat(24.0),
-                                );
-                                ui.painter().circle_filled(av.center(), 12.0, c);
-                                let initial: String = name
-                                    .chars()
-                                    .next()
-                                    .map(|ch| ch.to_uppercase().to_string())
-                                    .unwrap_or_else(|| "U".to_string());
-                                ui_kit::paint_medium(
-                                    ui.painter(),
-                                    av.center(),
-                                    Align2::CENTER_CENTER,
-                                    &initial,
-                                    11.0,
-                                    Color32::WHITE,
-                                );
-                                let disp_name = if is_me {
-                                    format!("{name}（我）")
+                                self.status = if en {
+                                    "已标记为协作目录，其他用户打开同一文件即可自动进入实时协作"
+                                        .into()
                                 } else {
-                                    name.clone()
+                                    "已取消当前目录的协同共享标记".into()
                                 };
-                                ui_kit::paint_medium(
-                                    ui.painter(),
-                                    egui::pos2(av.right() + 9.0, row_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    &disp_name,
-                                    12.0,
-                                    pal.text,
-                                );
-                                if let Some((sh, r, cc)) = target {
-                                    let sh_name = self
-                                        .wb
-                                        .sheets
-                                        .get(sh)
-                                        .map(|s| s.name.as_str())
-                                        .unwrap_or("Sheet1");
-                                    let loc_txt = if locked_cell.is_some() {
-                                        format!("编辑中 {}!{}", sh_name, cell_name(r, cc))
-                                    } else {
-                                        format!("{}!{}", sh_name, cell_name(r, cc))
-                                    };
-                                    let right_edge = if is_me {
-                                        row_rect.right() - 10.0
-                                    } else {
-                                        row_rect.right() - 52.0
-                                    };
-                                    let lg = ui.painter().layout_no_wrap(
-                                        loc_txt.clone(),
-                                        FontId::proportional(11.0),
-                                        Color32::PLACEHOLDER,
-                                    );
-                                    let extra_icon = if locked_cell.is_some() { 14.0 } else { 0.0 };
-                                    let pill_w = lg.size().x + 14.0 + extra_icon;
-                                    let pill_r = Rect::from_min_size(
-                                        egui::pos2(right_edge - pill_w, row_rect.center().y - 10.5),
-                                        Vec2::new(pill_w, 21.0),
-                                    );
-                                    let (pbg, pfg) = if locked_cell.is_some() {
-                                        (pal.warn_bg, pal.warn_fg)
-                                    } else {
-                                        (pal.hover, pal.text_weak)
-                                    };
-                                    ui.painter().rect_filled(pill_r, 5.0, pbg);
-                                    let mut tx_left = pill_r.left() + 7.0;
-                                    if locked_cell.is_some() {
-                                        ui_kit::draw_padlock(
-                                            ui.painter(),
-                                            Rect::from_center_size(
-                                                egui::pos2(tx_left + 5.0, pill_r.center().y),
-                                                Vec2::splat(11.0),
-                                            ),
-                                            pfg,
-                                        );
-                                        tx_left += 14.0;
-                                    }
-                                    ui.painter().text(
-                                        egui::pos2(tx_left, pill_r.center().y),
-                                        Align2::LEFT_CENTER,
-                                        loc_txt,
-                                        FontId::proportional(11.0),
-                                        pfg,
-                                    );
-                                    if !is_me {
-                                        let jrect = Rect::from_min_size(
-                                            egui::pos2(row_rect.right() - 46.0, row_rect.center().y - 11.0),
-                                            Vec2::new(38.0, 22.0),
-                                        );
-                                        let jresp = ui.interact(
-                                            jrect,
-                                            egui::Id::new(("peer_jump", site)),
-                                            Sense::click(),
-                                        );
-                                        ui.painter().rect(
-                                            jrect,
-                                            5.0,
-                                            if jresp.hovered() { pal.hover } else { pal.card_bg },
-                                            Stroke::new(1.0, pal.card_border),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        ui.painter().text(
-                                            jrect.center(),
-                                            Align2::CENTER_CENTER,
-                                            "定位",
-                                            FontId::proportional(11.0),
-                                            pal.info_fg,
-                                        );
-                                        if jresp.on_hover_text("跳转到该用户当前所在工作表与单元格").clicked() {
-                                            jump = Some((sh, r, cc));
-                                        }
-                                    }
-                                }
                             }
-                        });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui_kit::footer(ui, |ui| {
-                        let leave_label = if hosting { "停止共享" } else { "断开协作" };
-                        if ui_kit::secondary_button(ui, leave_label).clicked() {
-                            do_leave = true;
+                            Err(e) => self.status = format!("设置协同目录失败：{e}"),
                         }
-                        if ui_kit::secondary_button(ui, "放行防火墙").clicked() {
-                            do_fw = true;
-                        }
-                    });
-                }
-            });
-
-        if let Some(en) = toggle_dir_share {
-            self.doc.collab.collab_ui_cache = None;
-            self.doc.collab.collab_ui_probe_rx = None;
-            self.doc.collab.collab_ui_probe_path = None;
-            if let Some(path) = self.wb.path.clone() {
-                match session_lock::set_dir_marked_shared(&path, en) {
-                    Ok(()) => {
-                        if en {
-                            self.doc.collab.auto_share = true;
-                            if self.net.is_none() && self.can_auto_share(&path) {
-                                self.start_host_auto(&path);
-                            }
-                        }
-                        self.status = if en {
-                            "已标记为协作目录，其他用户打开同一文件即可自动进入实时协作".into()
-                        } else {
-                            "已取消当前目录的协同共享标记".into()
-                        };
                     }
-                    Err(e) => self.status = format!("设置协同目录失败：{e}"),
+                }
+                members_ui::MembersUiAction::ClearJoinError => {
+                    self.dialogs.collab_chart_app.members_join_error = None;
+                }
+                members_ui::MembersUiAction::CancelHomeJoin => {
+                    self.leave_session();
+                    self.revert_pending_home_join(None);
+                    self.status = "已取消加入协作".into();
+                }
+                members_ui::MembersUiAction::StartHost => {
+                    self.start_host();
+                }
+                members_ui::MembersUiAction::PasteAndJoin => {
+                    let clip = arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut cb| cb.get_text().ok())
+                        .unwrap_or_default();
+                    if clip.trim().is_empty() {
+                        let msg = "剪贴板为空，请先复制其他用户发来的邀请消息或邀请码".to_string();
+                        self.status = msg.clone();
+                        self.dialogs.collab_chart_app.members_join_error = Some(msg);
+                    } else {
+                        self.dialogs.collab_chart_app.join_addr = clip;
+                        do_join = true;
+                    }
+                }
+                members_ui::MembersUiAction::ClosedWhileHomeJoining => {
+                    self.leave_session();
+                    self.revert_pending_home_join(None);
+                }
+                members_ui::MembersUiAction::JoinShared => {
+                    do_join = true;
+                }
+                members_ui::MembersUiAction::LeaveSession => {
+                    self.leave_session();
+                }
+                members_ui::MembersUiAction::OpenFirewallPort => {
+                    self.open_firewall_port();
+                }
+                members_ui::MembersUiAction::JumpToCell {
+                    sheet_idx: sh,
+                    row: r,
+                    col: c,
+                } => {
+                    if sh < self.wb.sheets.len() && sh != self.sheet_idx {
+                        let _ = self.switch_sheet_view(sh);
+                    }
+                    self.sel = (r, c);
+                    self.sel_end = (r, c);
+                    self.ensure_visible();
+                    self.status = format!("已定位到 {}", cell_name(r, c));
                 }
             }
-        }
-        if clear_join_err || !open || do_host {
-            self.dialogs.collab_chart_app.members_join_error = None;
-        }
-        if do_cancel_home_join {
-            self.leave_session();
-            self.revert_pending_home_join(None);
-            self.status = "已取消加入协作".into();
-        }
-        if do_host {
-            self.start_host();
-        }
-        if do_paste_join {
-            let clip = arboard::Clipboard::new()
-                .ok()
-                .and_then(|mut cb| cb.get_text().ok())
-                .unwrap_or_default();
-            if clip.trim().is_empty() {
-                let msg = "剪贴板为空，请先复制其他用户发来的邀请消息或邀请码".to_string();
-                self.status = msg.clone();
-                self.dialogs.collab_chart_app.members_join_error = Some(msg);
-            } else {
-                self.dialogs.collab_chart_app.join_addr = clip;
-                do_join = true;
-            }
-        }
-        if !open {
-            if home_joining {
-                self.leave_session();
-                self.revert_pending_home_join(None);
-            }
-            self.dialogs.collab_chart_app.members_open = false;
         }
         if do_join {
             self.join_shared();
@@ -10570,23 +9759,7 @@ impl SheetApp {
                 self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
             }
         }
-        if do_leave {
-            self.leave_session();
-        }
-        if do_fw {
-            self.open_firewall_port();
-        }
-        if let Some((sh, r, c)) = jump {
-            if sh < self.wb.sheets.len() && sh != self.sheet_idx {
-                let _ = self.switch_sheet_view(sh);
-            }
-            self.sel = (r, c);
-            self.sel_end = (r, c);
-            self.ensure_visible();
-            self.status = format!("已定位到 {}", cell_name(r, c));
-        }
     }
-
 
     /// 条件格式管理器：看规则、调顺序、删除、定位
     /// 按当前块/规则的先后重新编号 priority（1 起）。只在用户显式调序/删除后调用，
@@ -10679,617 +9852,163 @@ impl SheetApp {
         if !self.dialogs.cell_sheet.cf_mgr {
             return;
         }
-        let mut open = true;
-        let mut del: Option<(usize, usize)> = None;
-        let mut edit_req: Option<(usize, usize)> = None;
-        let mut toggle_stop: Option<(usize, usize, bool)> = None;
-        let mut range_apply: Option<(usize, String)> = None;
-        let mut up: Option<usize> = None;
-        let mut down: Option<usize> = None;
-        let mut goto: Option<(u32, u32, u32, u32)> = None;
-        let mut want_new = false;
-        let mut want_clear_sel = false;
-        let mut want_clear_all = false;
-        let blocks = self.wb.sheet(self.sheet_idx).cf.blocks.clone();
-        let unknown_ext = self.wb.sheet(self.sheet_idx).cf.unknown_ext;
-        let dxf_unsupported = self.wb.sheet(self.sheet_idx).cf.dxf_unsupported;
-        let sh_id = self.wb.sheet(self.sheet_idx).identity;
-        ui_kit::window(ctx, "条件格式规则管理器", 560.0)
-            .open(&mut open)
-            .default_width(560.0)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().interact_size.y = 32.0;
-                    if ui_kit::primary_button(ui, "新建规则").clicked() {
-                        want_new = true;
-                    }
-                    if ui.add_enabled(!blocks.is_empty(), egui::Button::new("清除选区规则")).clicked() {
-                        want_clear_sel = true;
-                    }
-                    if ui.add_enabled(!blocks.is_empty(), egui::Button::new("清除整表规则")).clicked() {
-                        want_clear_all = true;
-                    }
-                });
-                ui.separator();
-                if dxf_unsupported {
-                    ui.label(
-                        egui::RichText::new(
-                            "注意：差异格式含未建模的边框方向（对角/内部/起止边），保存会丢掉这些边，无法无损编辑。",
-                        )
-                        .color(theme::palette().warn_fg),
-                    );
-                    ui.separator();
+        let sh = self.wb.sheet(self.sheet_idx);
+        let blocks = sh.cf.blocks.clone();
+        let unknown_ext = sh.cf.unknown_ext;
+        let dxf_unsupported = sh.cf.dxf_unsupported;
+        let sh_id = sh.identity;
+        let actions = data_dialogs_ui::show_cf_manager(
+            ctx,
+            &mut data_dialogs_ui::CfManagerCtx {
+                open: &mut self.dialogs.cell_sheet.cf_mgr,
+                sheet_id: sh_id,
+                blocks: &blocks,
+                unknown_ext,
+                dxf_unsupported,
+            },
+        );
+        for action in actions {
+            match action {
+                data_dialogs_ui::CfManagerAction::NewRule => self.open_cf_new_rule_dlg(),
+                data_dialogs_ui::CfManagerAction::ClearSelection => self.clear_cf(),
+                data_dialogs_ui::CfManagerAction::ClearAll => self.apply_cf_preset("CfClearSheet"),
+                data_dialogs_ui::CfManagerAction::EditRule { block_idx, rule_idx } => {
+                    self.open_cf_edit_rule_dlg(block_idx, rule_idx);
                 }
-                if unknown_ext {
-                    ui.label(
-                        egui::RichText::new(
-                            "注意：此表含本应用未建模的扩展条件格式（x14），保存会丢掉该扩展，无法无损编辑。",
-                        )
-                        .color(theme::palette().warn_fg),
-                    );
-                    ui.separator();
-                }
-                if blocks.is_empty() {
-                    ui.label("当前工作表没有条件格式规则。");
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(420.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    for (bi, blk) in blocks.iter().enumerate() {
-                        let range_text = blk
-                            .ranges
-                            .iter()
-                            .map(|(r1, c1, r2, c2)| {
-                                format!(
-                                    "{}{}:{}{}",
-                                    sheetcore::model::col_label(*c1),
-                                    r1 + 1,
-                                    sheetcore::model::col_label(*c2),
-                                    r2 + 1
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let mem_id = egui::Id::new(("cf_mgr_sqref", sh_id, bi, &range_text));
-                        let mut edit_sqref: String = ui.memory_mut(|m| {
-                            m.data
-                                .get_temp_mut_or_insert_with(mem_id, || range_text.clone())
-                                .clone()
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            let label = ui.label(egui::RichText::new("应用于").color(theme::palette().text_weak));
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut edit_sqref).desired_width(170.0),
-                            ).labelled_by(label.id);
-                            if resp.changed() {
-                                ui.memory_mut(|m| m.data.insert_temp(mem_id, edit_sqref.clone()));
-                            }
-                            if edit_sqref.trim() != range_text
-                                && ui.button("应用区域").clicked()
-                            {
-                                range_apply = Some((bi, edit_sqref.clone()));
-                            }
-                            if ui.button("定位").clicked() {
-                                if let Some(r) = blk.ranges.first() {
-                                    goto = Some(*r);
-                                }
-                            }
-                            if ui.add_enabled(bi > 0, egui::Button::new("上移")).clicked() {
-                                up = Some(bi);
-                            }
-                            if ui.add_enabled(bi + 1 < blocks.len(), egui::Button::new("下移")).clicked() {
-                                down = Some(bi);
-                            }
-                        });
-                        for (ri, rule) in blk.rules.iter().enumerate() {
-                            ui.add(egui::Label::new(format!("[{}] {}", rule.priority, rule.kind.describe())).wrap());
-                            ui.horizontal_wrapped(|ui| {
-                                let mut stop_v = rule.stop;
-                                if ui.checkbox(&mut stop_v, "命中即停").changed() {
-                                    toggle_stop = Some((bi, ri, stop_v));
-                                }
-                                if ui.button("编辑").clicked() {
-                                    edit_req = Some((bi, ri));
-                                }
-                                if ui.button("删除").clicked() {
-                                    del = Some((bi, ri));
-                                }
-                            });
+                data_dialogs_ui::CfManagerAction::ToggleStop {
+                    block_idx,
+                    rule_idx,
+                    stop,
+                } => {
+                    if self.mutate_cf("切换条件格式命中即停", |cf| {
+                        if let Some(rule) = cf
+                            .blocks
+                            .get_mut(block_idx)
+                            .and_then(|b| b.rules.get_mut(rule_idx))
+                        {
+                            rule.stop = stop;
+                            true
+                        } else {
+                            false
                         }
-                        ui.separator();
+                    }) {
+                        self.status = if stop {
+                            "已开启「命中即停」".into()
+                        } else {
+                            "已关闭「命中即停」".into()
+                        };
                     }
-                });
-            });
-        if want_new {
-            self.open_cf_new_rule_dlg();
-        }
-        if want_clear_sel {
-            self.clear_cf();
-        }
-        if want_clear_all {
-            self.apply_cf_preset("CfClearSheet");
-        }
-        if let Some((bi, ri)) = edit_req {
-            self.open_cf_edit_rule_dlg(bi, ri);
-        }
-        if let Some((bi, ri, stop_v)) = toggle_stop {
-            if self.mutate_cf("切换条件格式命中即停", |cf| {
-                if let Some(rule) = cf.blocks.get_mut(bi).and_then(|b| b.rules.get_mut(ri)) {
-                    rule.stop = stop_v;
-                    true
-                } else {
-                    false
                 }
-            }) {
-                self.status = if stop_v {
-                    "已开启「命中即停」".into()
-                } else {
-                    "已关闭「命中即停」".into()
-                };
-            }
-        }
-        if let Some((bi, sqref_str)) = range_apply {
-            let parsed = sheetcore::cf::parse_sqref(&sqref_str);
-            if parsed.is_empty() {
-                self.status = "条件格式区域无效，请使用 A1:B10 形式".into();
-            } else if self.mutate_cf("修改条件格式区域", |cf| {
-                if let Some(blk) = cf.blocks.get_mut(bi) {
-                    blk.ranges = parsed;
-                    true
-                } else {
-                    false
-                }
-            }) {
-                self.status = format!("已更新规则区域为 {sqref_str}");
-            }
-        }
-        if let Some((bi, ri)) = del {
-            if self.mutate_cf("删除条件格式规则", |cf| {
-                if let Some(blk) = cf.blocks.get_mut(bi) {
-                    if ri < blk.rules.len() {
-                        blk.rules.remove(ri);
+                data_dialogs_ui::CfManagerAction::ApplyRange { block_idx, sqref } => {
+                    let parsed = sheetcore::cf::parse_sqref(&sqref);
+                    if parsed.is_empty() {
+                        self.status = "条件格式区域无效，请使用 A1:B10 形式".into();
+                    } else if self.mutate_cf("修改条件格式区域", |cf| {
+                        if let Some(blk) = cf.blocks.get_mut(block_idx) {
+                            blk.ranges = parsed;
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
+                        self.status = format!("已更新规则区域为 {sqref}");
                     }
-                    if blk.rules.is_empty() {
-                        cf.blocks.remove(bi);
+                }
+                data_dialogs_ui::CfManagerAction::DeleteRule { block_idx, rule_idx } => {
+                    if self.mutate_cf("删除条件格式规则", |cf| {
+                        if let Some(blk) = cf.blocks.get_mut(block_idx) {
+                            if rule_idx < blk.rules.len() {
+                                blk.rules.remove(rule_idx);
+                            }
+                            if blk.rules.is_empty() {
+                                cf.blocks.remove(block_idx);
+                            }
+                            Self::renumber_cf_sheet(cf);
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
+                        self.status = "已删除一条条件格式规则".into();
                     }
-                    Self::renumber_cf_sheet(cf);
-                    true
-                } else {
-                    false
                 }
-            }) {
-                self.status = "已删除一条条件格式规则".into();
-            }
-        }
-        if let Some(bi) = up {
-            if bi > 0 {
-                if self.mutate_cf("上移条件格式规则", |cf| {
-                    if bi < cf.blocks.len() {
-                        cf.blocks.swap(bi, bi - 1);
-                        Self::renumber_cf_sheet(cf);
-                        true
-                    } else {
-                        false
+                data_dialogs_ui::CfManagerAction::MoveBlockUp(bi) => {
+                    if bi > 0
+                        && self.mutate_cf("上移条件格式规则", |cf| {
+                            if bi < cf.blocks.len() {
+                                cf.blocks.swap(bi, bi - 1);
+                                Self::renumber_cf_sheet(cf);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    {
+                        self.status = "规则已上移（优先级更高）".into();
                     }
-                }) {
-                    self.status = "规则已上移（优先级更高）".into();
+                }
+                data_dialogs_ui::CfManagerAction::MoveBlockDown(bi) => {
+                    if self.mutate_cf("下移条件格式规则", |cf| {
+                        if bi + 1 < cf.blocks.len() {
+                            cf.blocks.swap(bi, bi + 1);
+                            Self::renumber_cf_sheet(cf);
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
+                        self.status = "规则已下移".into();
+                    }
+                }
+                data_dialogs_ui::CfManagerAction::GotoRect((r1, c1, r2, c2)) => {
+                    self.sel = (r1, c1);
+                    self.sel_end = (r2, c2);
+                    self.ensure_visible();
                 }
             }
         }
-        if let Some(bi) = down {
-            if self.mutate_cf("下移条件格式规则", |cf| {
-                if bi + 1 < cf.blocks.len() {
-                    cf.blocks.swap(bi, bi + 1);
-                    Self::renumber_cf_sheet(cf);
-                    true
-                } else {
-                    false
-                }
-            }) {
-                self.status = "规则已下移".into();
-            }
-        }
-        if let Some((r1, c1, r2, c2)) = goto {
-            self.sel = (r1, c1);
-            self.sel_end = (r2, c2);
-            self.ensure_visible();
-        }
-        self.dialogs.cell_sheet.cf_mgr = open;
     }
 
     fn sort_warn_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.dialogs.data.sort_warn_dlg.take() else { return };
+        let Some(mut dlg) = self.dialogs.data.sort_warn_dlg.take() else {
+            return;
+        };
         let sh = self.wb.sheet(self.sheet_idx);
         if dlg.owner != (self.doc_uid, sh.identity) {
             return;
         }
-        let mut open = true;
-        let mut run = false;
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            open = false;
-        }
-        let (er1, ec1, er2, ec2) = dlg.expanded_rect;
-        let (cr1, cc1, cr2, cc2) = dlg.current_rect;
-        let expand_range = format!("{}:{}", cell_name(er1, ec1), cell_name(er2, ec2));
-        let cur_range = format!("{}:{}", cell_name(cr1, cc1), cell_name(cr2, cc2));
-        let primary_lbl = if matches!(dlg.action, SortWarnAction::Multi { .. }) {
-            "确定"
-        } else {
-            "排序"
-        };
-        ui_kit::window(ctx, "排序提醒", 420.0)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label("在所选区域周围发现相邻数据。由于未选定这些数据，它们不会随当前选区一起重排。您希望如何操作？");
-                ui.add_space(6.0);
-                ui.radio_value(
-                    &mut dlg.expand,
-                    true,
-                    format!("扩展选定区域（{expand_range}，推荐：整行联动）"),
-                );
-                ui.radio_value(
-                    &mut dlg.expand,
-                    false,
-                    format!("以当前选定区域排序（仅 {cur_range}）"),
-                );
-                ui.add_space(4.0);
-                ui.separator();
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, primary_lbl).clicked() {
-                        run = true;
-                    }
-                });
-            });
-        if run {
-            self.apply_sort_warn(dlg);
-        } else if open {
-            self.dialogs.data.sort_warn_dlg = Some(dlg);
+        match data_dialogs_ui::show_sort_warn_dialog(ctx, &mut dlg) {
+            data_dialogs_ui::SortWarnDialogAction::Apply => self.apply_sort_warn(dlg),
+            data_dialogs_ui::SortWarnDialogAction::KeepOpen => {
+                self.dialogs.data.sort_warn_dlg = Some(dlg);
+            }
+            data_dialogs_ui::SortWarnDialogAction::Close => {}
         }
     }
 
     fn data_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.dialogs.data.data_dlg.take() else { return };
-        let mut open = true;
-        let mut run = false;
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            open = false;
-        }
-        let title = if dlg.tab == 0 { "多级排序" } else { "分列" };
-        let header_label_row = if dlg.tab == 0 && dlg.header {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let rect = sheetcore::data_tools::record_move_bounds(sh, self.sel_rect())
-                .unwrap_or_else(|| self.sel_rect());
-            let skip = sheetcore::sort_filter::sort_header_rows(sh, rect);
-            Some(rect.0.saturating_add(skip.saturating_sub(1)))
-        } else {
-            None
+        let Some(mut dlg) = self.dialogs.data.data_dlg.take() else {
+            return;
         };
-        ui_kit::window(ctx, title, 420.0)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                if dlg.tab == 0 {
-                    ui.checkbox(&mut dlg.header, "数据包含标题");
-                    ui.checkbox(&mut dlg.sort_by_row, "按行排序（以光标所在行为关键字，重排各列）");
-                    if dlg.sort_by_row {
-                        ui.label(egui::RichText::new("Excel 里关键字行在「选项→按行排序」里选；这里用光标所在行代替").weak());
-                    }
-                    ui.separator();
-                    ui.label("按从上到下的顺序比较，可调级别：");
-                    let mut up: Option<usize> = None;
-                    let mut down: Option<usize> = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt("sort_keys_scroll")
-                        .max_height(240.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for i in 0..dlg.keys.len() {
-                                let (c, asc, on) = &mut dlg.keys[i];
-                                let cid = *c;
-                                let mut is_on = *on;
-                                let mut is_asc = *asc;
-                                let col_text = if let Some(hr) = header_label_row {
-                                    let sh = self.wb.sheet(self.sheet_idx);
-                                    let (sr, sc) = sh
-                                        .merges
-                                        .iter()
-                                        .find(|&&(mr1, mc1, mr2, mc2)| {
-                                            hr >= mr1 && hr <= mr2 && cid >= mc1 && cid <= mc2
-                                        })
-                                        .map(|&(mr1, mc1, _, _)| (mr1, mc1))
-                                        .unwrap_or((hr, cid));
-                                    let name = self.wb.display_cell(self.sheet_idx, sr, sc);
-                                    let name = name.trim();
-                                    if name.is_empty() {
-                                        format!("{} 列", col_label(cid))
-                                    } else {
-                                        format!("{} 列（{}）", col_label(cid), name)
-                                    }
-                                } else {
-                                    format!("{} 列", col_label(cid))
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut is_on, col_text);
-                                    egui::ComboBox::from_id_salt(format!("ord{cid}"))
-                                        .selected_text(if is_asc { "升序" } else { "降序" })
-                                        .width(70.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut is_asc, true, "升序");
-                                            ui.selectable_value(&mut is_asc, false, "降序");
-                                        });
-                                    if ui.add_enabled(is_on && i > 0, egui::Button::new("↑").small()).clicked() {
-                                        up = Some(i);
-                                    }
-                                    if ui
-                                        .add_enabled(is_on && i + 1 < dlg.keys.len(), egui::Button::new("↓").small())
-                                        .clicked()
-                                    {
-                                        down = Some(i);
-                                    }
-                                });
-                                dlg.keys[i] = (cid, is_asc, is_on);
-                            }
-                        });
-                    if let Some(i) = up {
-                        dlg.keys.swap(i, i - 1);
-                    }
-                    if let Some(i) = down {
-                        dlg.keys.swap(i, i + 1);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("排序依据");
-                        egui::ComboBox::from_id_salt("sortmode")
-                            .selected_text(match dlg.sort_mode {
-                                1 => "中文拼音",
-                                2 => "自定义序列",
-                                3 => "中文笔画",
-                                4 => "按填充色",
-                                5 => "按字体色",
-                                6 => "按单元格图标",
-                                _ => "字典序",
-                            })
-                            .width(104.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut dlg.sort_mode, 0, "字典序");
-                                ui.selectable_value(&mut dlg.sort_mode, 1, "中文拼音");
-                                ui.selectable_value(&mut dlg.sort_mode, 2, "自定义序列");
-                                ui.selectable_value(&mut dlg.sort_mode, 3, "中文笔画")
-                                    .on_hover_text(
-                                        "按 Excel 笔画排序（xlStroke）的实测顺序；表外字符退回拼音序",
-                                    );
-                                ui.selectable_value(&mut dlg.sort_mode, 4, "按填充色");
-                                ui.selectable_value(&mut dlg.sort_mode, 5, "按字体色");
-                                ui.selectable_value(&mut dlg.sort_mode, 6, "按单元格图标");
-                            });
-                        ui.checkbox(&mut dlg.case_sensitive, "区分大小写");
-                    });
-                    if dlg.sort_mode == 2 {
-                        ui.horizontal(|ui| {
-                            ui.label("序列");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.custom)
-                                    .desired_width(220.0)
-                                    .hint_text("高,中,低"),
-                            );
-                        });
-                        ui.label(egui::RichText::new("序列里的项按书写顺序排，不在序列里的排在后面").weak());
-                    } else if dlg.sort_mode == 6 {
-                        let rect = self.sel_rect();
-                        let mut choices = std::collections::BTreeSet::new();
-                        let cf = &self.wb.sheet(self.sheet_idx).cf;
-                        for block in &cf.blocks {
-                            if !block.ranges.iter().any(|&(r1,c1,r2,c2)| r1 <= rect.2 && r2 >= rect.0 && c1 <= rect.3 && c2 >= rect.1) { continue }
-                            for rule in &block.rules {
-                                if let sheetcore::cf::CfKind::IconSet { set, .. } = &rule.kind
-                                    && let Some((_, levels)) = sheetcore::cf::IconMark::from_set(set) {
-                                    choices.extend((0..levels).map(|i| (set.clone(), i)));
-                                }
-                            }
-                        }
-                        if choices.is_empty() { ui.label("选区没有条件格式图标"); }
-                        else {
-                            if dlg.sort_icon.as_ref().is_none_or(|v| !choices.contains(v)) { dlg.sort_icon = choices.first().cloned(); }
-                            ui.horizontal_wrapped(|ui| {
-                                for (set, level) in choices {
-                                    let (style, levels) = sheetcore::cf::IconMark::from_set(&set).unwrap();
-                                    let mark = sheetcore::cf::IconMark { style, levels, idx: level, show_value: true, rule: (0,0) };
-                                    let active = dlg.sort_icon.as_ref() == Some(&(set.clone(), level));
-                                    let button = ui.add_sized([27., 25.], egui::Button::new("").selected(active))
-                                        .on_hover_text(format!("{set} · 第 {} 档", level + 1));
-                                    crate::icons::draw_icon(ui.painter(), button.rect, &mark);
-                                    if button.clicked() { dlg.sort_icon = Some((set,level)); }
-                                }
-                            });
-                        }
-                    } else if matches!(dlg.sort_mode, 4 | 5) {
-                        // 收集当前主排序列出现过的唯一填充色/字体色供点选置顶
-                        let primary_col = dlg
-                            .keys
-                            .iter()
-                            .find(|(_, _, on)| *on)
-                            .map(|(c, _, _)| *c)
-                            .unwrap_or(self.sel.1);
-                        let (r1, _, r2, _) = self.sel_rect();
-                        let mut meta = sheetcore::sort_filter::collect_column_dates_and_colors(
-                            self.wb.sheet(self.sheet_idx),
-                            &self.wb.styles,
-                            self.wb.date_system,
-                            (r1, primary_col, r2.min(r1 + 5_000), primary_col),
-                            primary_col,
-                        );
-                        let cf=&self.wb.sheet(self.sheet_idx).cf;
-                        for dxf in &cf.dxfs {
-                            if let Some(fill)=dxf.fill && !meta.fill_colors.contains(&Some(fill)){meta.fill_colors.push(Some(fill))}
-                            if let Some(color)=dxf.color && !meta.font_colors.contains(&color){meta.font_colors.push(color)}
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(if dlg.sort_mode == 4 { "排序填充色" } else { "排序字体色" });
-                            let mut custom=dlg.sort_color_rgb.unwrap_or([255;3]);
-                            if ui.color_edit_button_srgb(&mut custom).on_hover_text("指定颜色").changed(){dlg.sort_color_rgb=Some(custom);}
-                            if dlg.sort_mode == 4 {
-                                for &fill in &meta.fill_colors {
-                                    let active = dlg.sort_color_rgb == fill;
-                                    let (sw, resp) = ui.allocate_exact_size(
-                                        egui::vec2(20.0, 18.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let bg = fill
-                                        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                                        .unwrap_or(Color32::WHITE);
-                                    ui.painter().rect_filled(sw, 2.0, bg);
-                                    ui.painter().rect_stroke(
-                                        sw,
-                                        2.0,
-                                        Stroke::new(
-                                            if active { 2.0 } else { 1.0 },
-                                            if active { theme::palette().accent } else { Color32::GRAY },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    if resp.clicked() {
-                                        dlg.sort_color_rgb = fill;
-                                    }
-                                }
-                            } else {
-                                for &fc in &meta.font_colors {
-                                    let active = dlg.sort_color_rgb == Some(fc);
-                                    let (sw, resp) = ui.allocate_exact_size(
-                                        egui::vec2(20.0, 18.0),
-                                        egui::Sense::click(),
-                                    );
-                                    ui.painter().rect_filled(sw, 2.0, Color32::WHITE);
-                                    ui.painter().text(
-                                        sw.center(),
-                                        Align2::CENTER_CENTER,
-                                        "A",
-                                        FontId::proportional(11.0),
-                                        Color32::from_rgb(fc[0], fc[1], fc[2]),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        sw,
-                                        2.0,
-                                        Stroke::new(
-                                            if active { 2.0 } else { 1.0 },
-                                            if active { theme::palette().accent } else { Color32::GRAY },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    if resp.clicked() {
-                                        dlg.sort_color_rgb = Some(fc);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut dlg.split_fixed, false, "按分隔符");
-                        ui.radio_value(&mut dlg.split_fixed, true, "按固定宽度");
-                    });
-                    if dlg.split_fixed {
-                        ui.horizontal(|ui| {
-                            ui.label("每列字符数");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.widths)
-                                    .desired_width(140.0)
-                                    .hint_text("10,20,15"),
-                            );
-                        });
-                        ui.label(egui::RichText::new("从选中列左边开始按字符数切，剩余部分留在最后一列").weak());
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label("主分隔符");
-                            ui.add(egui::TextEdit::singleline(&mut dlg.delim).desired_width(48.0));
-                            ui.label("附加分隔符");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.extra_delims)
-                                    .desired_width(90.0)
-                                    .hint_text("如 ;|空格"),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            for (lbl, ch) in [("制表符", '\t'), ("分号", ';'), ("逗号", ','), ("空格", ' ')] {
-                                let mut on = dlg.delim.contains(ch) || dlg.extra_delims.contains(ch);
-                                if ui.checkbox(&mut on, lbl).changed() {
-                                    if on {
-                                        if !dlg.delim.contains(ch) && !dlg.extra_delims.contains(ch) {
-                                            dlg.extra_delims.push(ch);
-                                        }
-                                    } else {
-                                        dlg.extra_delims.retain(|c| c != ch);
-                                    }
-                                }
-                            }
-                        });
-                        ui.checkbox(&mut dlg.quote, "引号内的分隔符不拆（\"\" 表示一个引号）");
-                        ui.checkbox(&mut dlg.merge_consecutive, "连续分隔符当一个（多个空格不产生空列）");
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("目标区域");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dlg.destination)
-                                .desired_width(90.0)
-                                .hint_text("留空=原位"),
-                        );
-                        ui.label("列格式");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dlg.col_modes)
-                                .desired_width(140.0)
-                                .hint_text("常规,文本,日期,跳过"),
-                        );
-                    });
-                    ui.label(egui::RichText::new("按列从左到右写：常规 / 文本 / 日期 / 跳过（跳过=该列不导入，后面的列左移）").weak());
-                    ui.checkbox(&mut dlg.detect_types, "识别数字/日期（前导零保留为文本）");
-                    let (r1, c1, _, _) = self.sel_rect();
-                    let sample = self.wb.display_cell(self.sheet_idx, r1, c1);
-                    if !sample.is_empty() {
-                        let fixed = if dlg.split_fixed {
-                            sheetcore::data_tools::parse_fixed_widths(&dlg.widths)
-                        } else {
-                            None
-                        };
-                        let opts = sheetcore::data_tools::SplitOpts {
-                            delim: dlg.delim.chars().next().unwrap_or(','),
-                            extra_delims: dlg.extra_delims.chars().collect(),
-                            destination: Self::parse_addr(dlg.destination.trim()),
-                            merge_consecutive: dlg.merge_consecutive && fixed.is_none(),
-                            quote: dlg.quote && fixed.is_none(),
-                            detect_types: dlg.detect_types,
-                            date_system: self.wb.date_system,
-                            fixed_widths: fixed,
-                            col_modes: parse_col_modes(&dlg.col_modes),
-                        };
-                        let fields = sheetcore::data_tools::split_fields(&sample, &opts);
-                        ui.label(
-                            egui::RichText::new(format!("预览：{} → {}", sample, fields.join(" | ")))
-                                .weak(),
-                        );
-                    }
-                }
-                ui.separator();
-                // 排序/分列对话框只有一个主动作：Enter 等同「执行」（Excel 里也是这样）
-                if ui_kit::primary_button(ui, "执行").clicked() {
-                    run = true;
-                }
-            });
-        if run {
-            if dlg.tab == 0 {
-                self.run_sort(&dlg);
-            } else {
-                self.run_split(&dlg);
+        let sel_rect = self.sel_rect();
+        match data_dialogs_ui::show_data_dialog(
+            ctx,
+            &mut data_dialogs_ui::DataDialogCtx {
+                dlg: &mut dlg,
+                wb: &self.wb,
+                sheet_idx: self.sheet_idx,
+                sel: self.sel,
+                sel_rect,
+            },
+        ) {
+            data_dialogs_ui::DataDialogAction::RunSort => self.run_sort(&dlg),
+            data_dialogs_ui::DataDialogAction::RunSplit => self.run_split(&dlg),
+            data_dialogs_ui::DataDialogAction::KeepOpen => {
+                self.dialogs.data.data_dlg = Some(dlg);
             }
-        } else if open {
-            self.dialogs.data.data_dlg = Some(dlg);
+            data_dialogs_ui::DataDialogAction::Close => {}
         }
     }
-
     // ===== 查找替换（薄转发至独立窄接口模块 `find_replace`）=====
     fn search_opts(&self) -> sheetcore::search::SearchOpts {
         self.find.search_opts()
@@ -23493,7 +22212,9 @@ impl SheetApp {
     /// 就地便签式批注与线程会话编辑器（紧贴目标单元格右上角弹出，可拖拽缩放；
     /// 支持 Esc 取消、Ctrl+Enter 快速保存、Alt+↑/↓ 连续审阅、回复框 Enter 提交、一键删除/复制、完整撤销与协作广播）
     fn note_dialog(&mut self, ctx: &egui::Context) {
-        let Some((r, c, mut text)) = self.dialogs.note.note_edit.take() else { return };
+        let Some((r, c, mut text)) = self.dialogs.note.note_edit.take() else {
+            return;
+        };
         let target_sheet = self.dialogs.note.note_edit_sheet;
         if target_sheet >= self.wb.sheets.len() {
             self.dialogs.note.note_focus_requested = false;
@@ -23514,7 +22235,12 @@ impl SheetApp {
                 .as_ref()
                 .map(|t| t.root_author().to_string())
                 .filter(|a| !a.is_empty())
-                .or_else(|| sh.notes.get(&key).map(|n| n.author.clone()).filter(|a| !a.is_empty()))
+                .or_else(|| {
+                    sh.notes
+                        .get(&key)
+                        .map(|n| n.author.clone())
+                        .filter(|a| !a.is_empty())
+                })
                 .unwrap_or_else(|| {
                     if self.app.my_name.trim().is_empty() {
                         "CELLAN".to_string()
@@ -23528,1062 +22254,34 @@ impl SheetApp {
         let all_comment_keys = self.sheet_comment_keys(target_sheet);
         let has_nav = !all_comment_keys.is_empty()
             && (all_comment_keys.len() > 1 || !all_comment_keys.contains(&(r, c)));
-        let is_resolved = thread_snap.as_ref().is_some_and(|tc| tc.resolved);
-
-        let mut open = true;
-        let mut apply = false;
-        let mut cancel = false;
-        let mut delete_now = false;
-        let mut copy_now = false;
-        let mut step_dir: Option<bool> = None; // Some(false)=prev, Some(true)=next
-        let mut send_reply = false;
-        let mut toggle_resolved = false;
-        let mut open_sidebar = false;
         self.comments_panel.ensure_phrases_loaded();
         let default_author_for_stamp = self.comment_author_default();
-        let mut inserted_snippet = false;
-        let want_focus = self.dialogs.note.note_focus_requested;
-        let title = format!("批注 {}  ·  {}", cell_name(r, c), existing_author);
-        let te_id = egui::Id::new("note_dialog_text");
-        let reply_id = egui::Id::new("note_dialog_reply");
-        let find_id = egui::Id::new("note_dialog_find");
-        let win_id = egui::Id::new(("note_sticky_editor", target_sheet, r, c));
-
-        // 根据批注行数与字符数自适应初始宽高，并严格约束在视口内，彻底避免超长批注撑爆屏幕
-        let screen = ctx.screen_rect();
-        let line_count = if text.is_empty() { 0 } else { text.split('\n').count() };
-        let char_count = text.chars().count();
-        let is_long_note = line_count > 8 || char_count > 260;
-        let max_w = (screen.width() - 24.0).max(320.0);
-        let max_h = (screen.height() - 48.0).max(260.0);
-        let init_w = if self.dialogs.note.note_editor_ui.expanded {
-            540.0f32.min(max_w - 28.0)
-        } else if is_long_note {
-            432.0f32.min(max_w - 28.0)
-        } else {
-            368.0f32.min(max_w - 28.0)
-        }
-        .max(300.0);
-        let show_meta_bar = line_count > 1 || self.dialogs.note.note_editor_ui.find_open || is_long_note;
-        let chrome_overhead = 64.0
-            + 26.0
-            + if show_meta_bar { 24.0 } else { 0.0 }
-            + if self.dialogs.note.note_editor_ui.find_open { 34.0 } else { 0.0 }
-            + 78.0
-            + if self.comments_panel.phrases_manage_open { 68.0 } else { 0.0 }
-            + if thread_snap.is_some() { 184.0 } else { 0.0 }
-            + 118.0;
-        let hard_editor_cap = (max_h - chrome_overhead).max(96.0);
-        let editor_max_h = if self.dialogs.note.note_editor_ui.expanded {
-            hard_editor_cap
-        } else {
-            hard_editor_cap.min(320.0)
+        let target = note_editor_dialog::NoteDialogTarget {
+            sheet_idx: target_sheet,
+            row: r,
+            col: c,
         };
-        let chars_per_line = ((init_w - 36.0) / 11.5).max(18.0);
-        let est_vis_lines = text
-            .split('\n')
-            .map(|l| (l.chars().count() as f32 / chars_per_line).ceil().max(1.0))
-            .sum::<f32>()
-            .max(5.0);
-        let est_text_h = est_vis_lines * 16.5 + 14.0;
-        let editor_needs_scroll = est_text_h > editor_max_h - 4.0;
-        let est_h = (est_text_h.clamp(92.0, editor_max_h) + chrome_overhead).min(max_h);
-        let est_outer_w = (init_w + 28.0).min(max_w);
-
-        // 优先紧贴目标单元格右上角外侧弹出便签式编辑框（屏幕放不下自动左翻/上提）
-        let default_pos = if let Some(anchor) = self.dialogs.note.note_edit_anchor {
-            let mut x = anchor.x + 14.0;
-            if x + est_outer_w > screen.right() - 12.0 {
-                x = (anchor.x - est_outer_w - 80.0).max(screen.left() + 12.0);
-            }
-            let x = x.clamp(
-                screen.left() + 12.0,
-                (screen.right() - est_outer_w - 12.0).max(screen.left() + 12.0),
-            );
-            let y = (anchor.y - 6.0)
-                .clamp(screen.top() + 16.0, (screen.bottom() - est_h - 12.0).max(screen.top() + 16.0));
-            egui::pos2(x, y)
-        } else {
-            egui::pos2(
-                (screen.center().x - est_outer_w * 0.5).clamp(
-                    screen.left() + 12.0,
-                    (screen.right() - est_outer_w - 12.0).max(screen.left() + 12.0),
-                ),
-                (screen.center().y - est_h * 0.5).clamp(
-                    screen.top() + 16.0,
-                    (screen.bottom() - est_h - 12.0).max(screen.top() + 16.0),
-                ),
-            )
-        };
-
-        let (bg_col, border_col) = if is_resolved {
-            (Color32::from_rgb(242, 251, 245), Color32::from_rgb(134, 198, 158))
-        } else {
-            (Color32::from_rgb(255, 253, 240), Color32::from_rgb(217, 191, 132))
-        };
-        let sticky_frame = egui::Frame::window(&ctx.style())
-            .fill(bg_col)
-            .stroke(Stroke::new(1.2, border_col))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(12, 10));
-
-        let min_w = if self.dialogs.note.note_editor_ui.expanded {
-            init_w.min(520.0).max(300.0)
-        } else {
-            300.0
-        };
-        let win_resp = egui::Window::new(title)
-            .id(win_id)
-            .frame(sticky_frame)
-            .collapsible(false)
-            .resizable(true)
-            .constrain_to(screen.shrink(8.0))
-            .default_width(init_w)
-            .min_width(min_w)
-            .max_width(max_w)
-            .max_height(max_h)
-            .default_pos(default_pos)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                if ui.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
-                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::F)
-                }) {
-                    self.dialogs.note.note_editor_ui.find_open = true;
-                    self.dialogs.note.note_editor_ui.find_focus_requested = true;
-                }
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                    if self.dialogs.note.note_editor_ui.find_open {
-                        self.dialogs.note.note_editor_ui.find_open = false;
-                        self.dialogs.note.note_editor_ui.find_query.clear();
-                        self.dialogs.note.note_editor_ui.find_idx = 0;
-                        ui.ctx().memory_mut(|m| m.request_focus(te_id));
-                    } else {
-                        cancel = true;
-                    }
-                }
-                if ui.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
-                }) {
-                    apply = true;
-                }
-                if ui.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Semicolon)
-                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::Semicolon)
-                }) {
-                    let stamp = comments_panel::format_comment_timestamp(&default_author_for_stamp);
-                    comments_panel::append_comment_snippet(&mut text, &stamp);
-                    inserted_snippet = true;
-                }
-                if has_nav {
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)) {
-                        step_dir = Some(false);
-                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)) {
-                        step_dir = Some(true);
-                    }
-                }
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Ctrl+Enter 保存 · Ctrl+; 时间戳 · Ctrl+F 查找")
-                            .size(11.0)
-                            .weak(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new("面板").size(11.0)).frame(false))
-                            .on_hover_text("打开右侧批注管理面板")
-                            .clicked()
-                        {
-                            open_sidebar = true;
-                        }
-                        if has_nav {
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("下一条 ▶").size(11.0)).frame(false))
-                                .on_hover_text("保存并跳到下一条批注 (Alt+↓)")
-                                .clicked()
-                            {
-                                step_dir = Some(true);
-                            }
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("◀ 上一条").size(11.0)).frame(false))
-                                .on_hover_text("保存并跳到上一条批注 (Alt+↑)")
-                                .clicked()
-                            {
-                                step_dir = Some(false);
-                            }
-                        }
-                    });
-                });
-
-                // 多行/超长批注阅读辅助条：行数统计 + 一键回顶/到底 + 批注内查找 + 大窗阅读切换
-                let mut scroll_cmd = self.dialogs.note.note_editor_ui.scroll_cmd.take();
-                if show_meta_bar {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "共 {} 行 · {} 字",
-                                line_count, char_count
-                            ))
-                            .size(11.0)
-                            .color(Color32::from_rgb(120, 92, 36)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let exp_lbl = if self.dialogs.note.note_editor_ui.expanded { "还原" } else { "大窗" };
-                            if (editor_needs_scroll || is_long_note || self.dialogs.note.note_editor_ui.expanded)
-                                && ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new(exp_lbl).size(11.0))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text("切换大窗口查看更多批注行")
-                                    .clicked()
-                            {
-                                self.dialogs.note.note_editor_ui.expanded = !self.dialogs.note.note_editor_ui.expanded;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(if self.dialogs.note.note_editor_ui.find_open {
-                                            "收起查找"
-                                        } else {
-                                            "查找"
-                                        })
-                                        .size(11.0),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("在当前批注内快速查找定位 (Ctrl+F)")
-                                .clicked()
-                            {
-                                self.dialogs.note.note_editor_ui.find_open = !self.dialogs.note.note_editor_ui.find_open;
-                                if self.dialogs.note.note_editor_ui.find_open {
-                                    self.dialogs.note.note_editor_ui.find_focus_requested = true;
-                                } else {
-                                    self.dialogs.note.note_editor_ui.find_query.clear();
-                                    self.dialogs.note.note_editor_ui.find_idx = 0;
-                                }
-                            }
-                            if editor_needs_scroll || line_count > 10 {
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new("底部").size(11.0))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text("滚动到批注末尾查看最新记录")
-                                    .clicked()
-                                {
-                                    scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new("顶部").size(11.0))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text("滚动回批注开头")
-                                    .clicked()
-                                {
-                                    scroll_cmd = Some(comments_panel::NoteScrollCmd::Top);
-                                }
-                            }
-                        });
-                    });
-                }
-
-                // 批注内快速查找条（按需展开，不占默认空间）
-                let find_matches = if self.dialogs.note.note_editor_ui.find_open {
-                    let mut matches = comments_panel::find_comment_matches(
-                        &text,
-                        &self.dialogs.note.note_editor_ui.find_query,
-                    );
-                    if !matches.is_empty() {
-                        self.dialogs.note.note_editor_ui.find_idx %= matches.len();
-                    } else {
-                        self.dialogs.note.note_editor_ui.find_idx = 0;
-                    }
-                    let mut close_find = false;
-                    let mut step_find: Option<isize> = None;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("关闭查找 (Esc)")
-                                .clicked()
-                            {
-                                close_find = true;
-                            }
-                            if ui
-                                .add_enabled(!matches.is_empty(), egui::Button::new("下一处").small())
-                                .on_hover_text("跳转到下一处匹配 (Enter)")
-                                .clicked()
-                            {
-                                step_find = Some(1);
-                            }
-                            if ui
-                                .add_enabled(!matches.is_empty(), egui::Button::new("上一处").small())
-                                .on_hover_text("跳转到上一处匹配 (Shift+Enter)")
-                                .clicked()
-                            {
-                                step_find = Some(-1);
-                            }
-                            if !self.dialogs.note.note_editor_ui.find_query.trim().is_empty() {
-                                let badge = if matches.is_empty() {
-                                    "0/0".to_string()
-                                } else {
-                                    format!("{}/{}", self.dialogs.note.note_editor_ui.find_idx + 1, matches.len())
-                                };
-                                ui.label(egui::RichText::new(badge).size(11.0).weak());
-                            }
-                            let f_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.dialogs.note.note_editor_ui.find_query)
-                                    .id(find_id)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("在当前批注内查找关键词（如单号、日期）…"),
-                            );
-                            if self.dialogs.note.note_editor_ui.find_focus_requested {
-                                f_resp.request_focus();
-                                self.dialogs.note.note_editor_ui.find_focus_requested = false;
-                            }
-                            if f_resp.changed() {
-                                matches = comments_panel::find_comment_matches(
-                                    &text,
-                                    &self.dialogs.note.note_editor_ui.find_query,
-                                );
-                                self.dialogs.note.note_editor_ui.find_idx = 0;
-                                if !matches.is_empty() {
-                                    scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
-                                }
-                            }
-                            let enter_in_find = f_resp.lost_focus()
-                                && ui.input(|i| {
-                                    i.key_pressed(egui::Key::Enter)
-                                        && !i.modifiers.ctrl
-                                        && !i.modifiers.command
-                                });
-                            if enter_in_find {
-                                let rev = ui.input(|i| i.modifiers.shift);
-                                step_find = Some(if rev { -1 } else { 1 });
-                                f_resp.request_focus();
-                            }
-                        });
-                    });
-                    if close_find {
-                        self.dialogs.note.note_editor_ui.find_open = false;
-                        self.dialogs.note.note_editor_ui.find_query.clear();
-                        self.dialogs.note.note_editor_ui.find_idx = 0;
-                        matches.clear();
-                    } else if let Some(dir) = step_find
-                        && !matches.is_empty()
-                    {
-                        let len = matches.len();
-                        self.dialogs.note.note_editor_ui.find_idx = if dir < 0 {
-                            (self.dialogs.note.note_editor_ui.find_idx + len - 1) % len
-                        } else {
-                            (self.dialogs.note.note_editor_ui.find_idx + 1) % len
-                        };
-                        scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(
-                            self.dialogs.note.note_editor_ui.find_idx,
-                        ));
-                    }
-                    matches
-                } else {
-                    Vec::new()
-                };
-
-                // 带独立纵向滚动条与清晰边框的多行批注编辑区：内容再长也不会撑破窗口
-                let te_focused = ui.ctx().memory(|m| m.has_focus(te_id));
-                let box_fill = if ui.visuals().dark_mode {
-                    ui.visuals().extreme_bg_color
-                } else {
-                    Color32::WHITE
-                };
-                let box_stroke = if te_focused {
-                    ui.visuals().selection.stroke
-                } else {
-                    Stroke::new(1.0_f32, border_col)
-                };
-                let out = egui::Frame::NONE
-                    .fill(box_fill)
-                    .stroke(box_stroke)
-                    .corner_radius(egui::CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(6, 5))
-                    .show(ui, |ui| {
-                        ui.scope(|ui| {
-                            let orig_widgets = ui.visuals().widgets.clone();
-                            ui_kit::style_list_scrollbar(ui);
-                            let scroll_id = egui::Id::new((
-                                "note_dialog_text_scroll",
-                                target_sheet,
-                                r,
-                                c,
-                            ));
-                            let mut sa = egui::ScrollArea::vertical()
-                                .id_salt(scroll_id)
-                                .max_height(editor_max_h)
-                                .auto_shrink([false, true])
-                                .scroll_bar_visibility(if editor_needs_scroll {
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-                                } else {
-                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                                });
-                            if matches!(scroll_cmd, Some(comments_panel::NoteScrollCmd::Top)) {
-                                sa = sa.vertical_scroll_offset(0.0);
-                            }
-                            sa.show(ui, |ui| {
-                                ui.visuals_mut().widgets = orig_widgets;
-                                let out = egui::TextEdit::multiline(&mut text)
-                                    .id(te_id)
-                                    .frame(false)
-                                    .margin(egui::Margin::ZERO)
-                                    .desired_rows(5)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("输入批注内容…")
-                                    .show(ui);
-
-                                // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
-                                if !find_matches.is_empty() {
-                                    let painter = ui.painter();
-                                    let active_idx = self.dialogs.note.note_editor_ui.find_idx.min(find_matches.len() - 1);
-                                    for (mi, &(cs, ce)) in find_matches.iter().enumerate() {
-                                        let col = if mi == active_idx {
-                                            Color32::from_rgba_unmultiplied(245, 158, 11, 128)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(250, 204, 21, 78)
-                                        };
-                                        let p_start = out.galley.pos_from_ccursor(egui::text::CCursor::new(cs));
-                                        let p_end = out.galley.pos_from_ccursor(egui::text::CCursor::new(ce));
-                                        if (p_start.min.y - p_end.min.y).abs() < 1.0 {
-                                            let r_hi = Rect::from_min_max(
-                                                out.galley_pos + p_start.min.to_vec2(),
-                                                out.galley_pos + p_end.max.to_vec2(),
-                                            );
-                                            painter.rect_filled(r_hi, 2.0, col);
-                                        } else {
-                                            let r1 = Rect::from_min_max(
-                                                out.galley_pos + p_start.min.to_vec2(),
-                                                egui::pos2(
-                                                    out.galley_pos.x + out.galley.size().x,
-                                                    out.galley_pos.y + p_start.max.y,
-                                                ),
-                                            );
-                                            let r2 = Rect::from_min_max(
-                                                egui::pos2(
-                                                    out.galley_pos.x,
-                                                    out.galley_pos.y + p_end.min.y,
-                                                ),
-                                                out.galley_pos + p_end.max.to_vec2(),
-                                            );
-                                            painter.rect_filled(r1, 2.0, col);
-                                            painter.rect_filled(r2, 2.0, col);
-                                        }
-                                    }
-                                }
-
-                                // 响应回底或查找定位滚动指令
-                                match scroll_cmd {
-                                    Some(comments_panel::NoteScrollCmd::Bottom) => {
-                                        let rr = out.response.rect;
-                                        let bottom_sliver = Rect::from_min_size(
-                                            egui::pos2(rr.left(), (rr.bottom() - 2.0).max(rr.top())),
-                                            Vec2::new(2.0, 2.0),
-                                        );
-                                        ui.scroll_to_rect(bottom_sliver, Some(egui::Align::BOTTOM));
-                                    }
-                                    Some(comments_panel::NoteScrollCmd::Match(mi)) => {
-                                        if let Some(&(cs, _)) = find_matches.get(mi) {
-                                            let p = out
-                                                .galley
-                                                .pos_from_ccursor(egui::text::CCursor::new(cs));
-                                            let target_rect = Rect::from_min_max(
-                                                out.galley_pos + p.min.to_vec2(),
-                                                out.galley_pos + p.max.to_vec2(),
-                                            )
-                                            .expand(24.0);
-                                            ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                out
-                            })
-                            .inner
-                        })
-                        .inner
-                    })
-                    .inner;
-                // 快捷时间戳与高频财务常用语芯片条
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                    if ui
-                        .small_button("时间戳")
-                        .on_hover_text("插入当前日期时间与用户名 (Ctrl+;)")
-                        .clicked()
-                    {
-                        let stamp =
-                            comments_panel::format_comment_timestamp(&default_author_for_stamp);
-                        comments_panel::append_comment_snippet(&mut text, &stamp);
-                        inserted_snippet = true;
-                    }
-                    for &phrase in comments_panel::BUILTIN_COMMENT_PHRASES {
-                        if ui.small_button(phrase).clicked() {
-                            comments_panel::append_comment_snippet(&mut text, phrase);
-                            inserted_snippet = true;
-                        }
-                    }
-                    let custom_copy = self.comments_panel.custom_phrases.clone();
-                    for phrase in &custom_copy {
-                        if ui.small_button(phrase.as_str()).clicked() {
-                            comments_panel::append_comment_snippet(&mut text, phrase);
-                            inserted_snippet = true;
-                        }
-                    }
-                    let mgr_lbl = if self.comments_panel.phrases_manage_open {
-                        "收起常用语"
-                    } else {
-                        "自定义…"
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new(mgr_lbl).size(11.0).weak())
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
-                        self.comments_panel.phrases_manage_open =
-                            !self.comments_panel.phrases_manage_open;
-                    }
-                });
-                if self.comments_panel.phrases_manage_open {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !text.trim().is_empty()
-                                && ui
-                                    .small_button("存当前")
-                                    .on_hover_text("把当前批注正文存为自定义常用语")
-                                    .clicked()
-                            {
-                                let _ = self.comments_panel.add_custom_phrase(text.trim());
-                            }
-                            if ui.small_button("添加").clicked() {
-                                let val = std::mem::take(&mut self.comments_panel.new_phrase_buf);
-                                let _ = self.comments_panel.add_custom_phrase(&val);
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.comments_panel.new_phrase_buf)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("添加自定义财务常用语…"),
-                            );
-                        });
-                    });
-                    if !self.comments_panel.custom_phrases.is_empty() {
-                        let mut del_idx = None;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-                            for (pi, p) in self.comments_panel.custom_phrases.iter().enumerate() {
-                                if ui
-                                    .small_button(format!("{p} ×"))
-                                    .on_hover_text("点击移除此自定义常用语")
-                                    .clicked()
-                                {
-                                    del_idx = Some(pi);
-                                }
-                            }
-                        });
-                        if let Some(di) = del_idx {
-                            self.comments_panel.remove_custom_phrase(di);
-                        }
-                    }
-                }
-                if want_focus || inserted_snippet {
-                    out.response.request_focus();
-                    let end = egui::text::CCursor::new(text.chars().count());
-                    let mut state = out.state;
-                    state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                    state.store(ui.ctx(), out.response.id);
-                    self.dialogs.note.note_focus_requested = false;
-                    if inserted_snippet {
-                        self.dialogs.note.note_editor_ui.scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
-                        ui.ctx().request_repaint();
-                    }
-                }
-                if let Some(ref tc) = thread_snap {
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "讨论线程（{} 条）{}",
-                                tc.entries.len(),
-                                if tc.resolved { " · 已解决" } else { "" }
-                            ))
-                            .size(11.0)
-                            .strong(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let lbl = if tc.resolved { "重新打开" } else { "标记已解决" };
-                            if ui_kit::secondary_button(ui, lbl).clicked() {
-                                toggle_resolved = true;
-                            }
-                        });
-                    });
-                    ui.scope(|ui| {
-                        let orig_widgets = ui.visuals().widgets.clone();
-                        ui_kit::style_list_scrollbar(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt(("note_dialog_thread_scroll", target_sheet, r, c))
-                            .max_height(130.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.visuals_mut().widgets = orig_widgets;
-                                for entry in &tc.entries {
-                                    let hdr = if entry.timestamp.is_empty() {
-                                        entry.author.clone()
-                                    } else {
-                                        format!("{} · {}", entry.author, entry.timestamp)
-                                    };
-                                    ui.label(egui::RichText::new(hdr).size(11.0).weak());
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(&entry.text).size(12.0))
-                                            .selectable(true)
-                                            .wrap(),
-                                    );
-                                    ui.add_space(2.0);
-                                }
-                            });
-                    });
-                }
-                ui.add_space(4.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 32.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        let reply_clicked = ui_kit::secondary_button(ui, "回复").clicked();
-                        let r_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.dialogs.note.note_reply_buf)
-                                .id(reply_id)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("添加线程回复（Enter 发送）…"),
-                        );
-                        let enter_in_reply = r_resp.lost_focus()
-                            && ui.input(|i| {
-                                i.key_pressed(egui::Key::Enter)
-                                    && !i.modifiers.ctrl
-                                    && !i.modifiers.command
-                            });
-                        if (reply_clicked || enter_in_reply)
-                            && !self.dialogs.note.note_reply_buf.trim().is_empty()
-                        {
-                            send_reply = true;
-                        }
-                    },
-                );
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.app.show_all_comments, "显示全部批注");
-                    ui.checkbox(&mut self.app.auto_show_selected_comment, "选中自动展开")
-                        .on_hover_text("关闭后仅鼠标悬停或固定时显示批注卡片，方向键扫表不遮挡");
-                });
-                ui.add_space(4.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if has_existing {
-                        if ui
-                            .button(egui::RichText::new("删除批注").color(Color32::from_rgb(185, 28, 28)))
-                            .clicked()
-                        {
-                            delete_now = true;
-                        }
-                    }
-                    if !text.trim().is_empty() && ui_kit::secondary_button(ui, "复制").clicked() {
-                        copy_now = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            cancel = true;
-                        }
-                        if ui_kit::primary_button(ui, "确定").clicked() {
-                            apply = true;
-                        }
-                    });
-                });
-            });
-        if apply || cancel || delete_now {
-            open = false;
-        }
-
-        // 从目标单元格右上角画一根轻柔引导线到便签编辑器，明确视觉归属
-        if let (Some(anchor), Some(ir)) = (self.dialogs.note.note_edit_anchor, win_resp.as_ref()) {
-            let wr = ir.response.rect;
-            let tp = if wr.left() >= anchor.x {
-                egui::pos2(wr.left(), (wr.top() + 16.0).min(wr.bottom() - 6.0))
-            } else if wr.right() <= anchor.x {
-                egui::pos2(wr.right(), (wr.top() + 16.0).min(wr.bottom() - 6.0))
-            } else {
-                egui::pos2(wr.center().x, wr.top())
-            };
-            let lp = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("note_editor_leader_line"),
-            ));
-            lp.line_segment([anchor, tp], Stroke::new(1.2, border_col));
-            lp.circle_filled(anchor, 2.5, border_col);
-        }
-
-        if copy_now {
-            let copy_txt = thread_snap
-                .as_ref()
-                .map(|tc| tc.summary_text())
-                .unwrap_or_else(|| text.clone());
-            ctx.copy_text(copy_txt);
-            self.status = format!("已复制 {} 的批注", cell_name(r, c));
-        }
-        if open_sidebar {
-            self.comments_panel.open = true;
-        }
-
-        let default_author = if self.app.my_name.trim().is_empty() {
-            "CELLAN".to_string()
-        } else {
-            self.app.my_name.trim().to_string()
-        };
-
-        if toggle_resolved {
-            if let Some(cur_resolved) = self.wb.sheet(target_sheet).threads.get(&key).map(|tc| tc.resolved) {
-                let _ = self.set_comment_resolved(target_sheet, r, c, !cur_resolved);
-            }
-            self.dialogs.note.note_edit = Some((r, c, text));
-            ctx.request_repaint();
-            return;
-        }
-
-        if send_reply {
-            let reply_text = self.dialogs.note.note_reply_buf.trim().to_string();
-            self.dialogs.note.note_reply_buf.clear();
-            if !reply_text.is_empty() && self.write_preflight_on(target_sheet, &[(r, c)], "回复批注") {
-                let old_note = self.wb.sheet(target_sheet).notes.get(&key).cloned();
-                let old_thread = self.wb.sheet(target_sheet).threads.get(&key).cloned();
-                let ts_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let ts = {
-                    let days = (ts_secs / 86_400) as i64;
-                    let rem = ts_secs % 86_400;
-                    let z = days + 719_468;
-                    let era = z.div_euclid(146_097);
-                    let doe = (z - era * 146_097) as u64;
-                    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-                    let y = yoe as i64 + era * 400;
-                    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-                    let mp = (5 * doy + 2) / 153;
-                    let d = doy - (153 * mp + 2) / 5 + 1;
-                    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-                    let y = y + i64::from(m <= 2);
-                    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
-                };
-                let seed_root = if old_thread.is_none() {
-                    let root_txt = text.trim();
-                    (!root_txt.is_empty()).then(|| sheetcore::notes::ThreadEntry {
-                        id: sheetcore::notes::new_ooxml_guid(),
-                        author: old_note
-                            .as_ref()
-                            .map(|n| n.author.clone())
-                            .filter(|a| !a.is_empty())
-                            .unwrap_or_else(|| default_author.clone()),
-                        timestamp: ts.clone(),
-                        text: root_txt.to_string(),
-                    })
-                } else {
-                    None
-                };
-                let projected_len = old_thread
-                    .as_ref()
-                    .map(|tc| tc.entries.len())
-                    .unwrap_or_else(|| usize::from(seed_root.is_some()))
-                    + 1;
-                let mut check_texts: Vec<&str> = vec![reply_text.as_str()];
-                let mut check_authors: Vec<&str> = vec![default_author.as_str()];
-                if let Some(ref root) = seed_root {
-                    check_texts.push(root.text.as_str());
-                    check_authors.push(root.author.as_str());
-                }
-                if let Err(err) =
-                    Self::validate_thread_limits(projected_len, &check_texts, &check_authors)
-                {
-                    self.status = err;
-                } else {
-                    let new_entry = sheetcore::notes::ThreadEntry {
-                        id: sheetcore::notes::new_ooxml_guid(),
-                        author: default_author.clone(),
-                        timestamp: ts,
-                        text: reply_text,
-                    };
-                    let (new_note, new_tc) = {
-                        let sh = self.wb.sheet_mut(target_sheet);
-                        let tc = sh.threads.entry(key).or_insert_with(|| {
-                            sheetcore::notes::ThreadedComment {
-                                r,
-                                c,
-                                resolved: false,
-                                entries: seed_root.clone().into_iter().collect(),
-                            }
-                        });
-                        tc.entries.push(new_entry.clone());
-                        let new_tc = tc.clone();
-                        sh.threads_dirty = true;
-                        let n = sheetcore::notes::Note {
-                            r,
-                            c,
-                            text: new_tc.summary_text(),
-                            author: new_tc.root_author().to_string(),
-                        };
-                        sh.notes.insert(key, n.clone());
-                        sh.notes_dirty = true;
-                        sh.bump_display_style_revision();
-                        (n, new_tc)
-                    };
-                    if !self.broadcast_thread_reply_meta(target_sheet, r, c, seed_root, new_entry) {
-                        let sh = self.wb.sheet_mut(target_sheet);
-                        match old_note {
-                            Some(n) => {
-                                sh.notes.insert(key, n);
-                            }
-                            None => {
-                                sh.notes.remove(&key);
-                            }
-                        }
-                        match old_thread {
-                            Some(tc) => {
-                                sh.threads.insert(key, tc);
-                            }
-                            None => {
-                                sh.threads.remove(&key);
-                            }
-                        }
-                        sh.bump_display_style_revision();
-                        self.status = format!(
-                            "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已撤回本地修改",
-                            cell_name(r, c),
-                            sheetcore::sync::MAX_THREAD_ENTRIES
-                        );
-                    } else {
-                        if text.trim().is_empty() {
-                            if let Some(first) = new_tc.entries.first() {
-                                text = first.text.clone();
-                            }
-                        }
-                        self.commit_meta_tx(
-                            "回复批注线程",
-                            (target_sheet, r, c),
-                            sheetcore::undo::MetaEdit {
-                                sheet: target_sheet,
-                                notes: vec![((r, c), old_note, Some(new_note))],
-                                threads: vec![((r, c), old_thread, Some(new_tc))],
-                                ..Default::default()
-                            },
-                            sheetcore::tx::RecalcScope::None,
-                            false,
-                            Vec::new(),
-                        );
-                        self.status = format!("已在 {} 添加线程回复", cell_name(r, c));
-                    }
-                }
-            }
-            self.dialogs.note.note_edit = Some((r, c, text));
-            ctx.request_repaint();
-            return;
-        }
-
-        if delete_now {
-            self.dialogs.note.note_focus_requested = false;
-            self.dialogs.note.note_reply_buf.clear();
-            self.dialogs.note.note_edit_anchor = None;
-            self.dialogs.note.note_editor_ui.reset();
-            if self.thread_change_allowed(self.wb.sheet(target_sheet).threads.contains_key(&key))
-                && self.write_preflight_on(target_sheet, &[(r, c)], "删除批注") {
-                let sheet_id = self.wb.sheet(target_sheet).identity;
-                let old_note = self.wb.sheet_mut(target_sheet).notes.remove(&key);
-                let old_thread = self.wb.sheet_mut(target_sheet).threads.remove(&key);
-                self.doc.comments.pinned_comments.remove(&(sheet_id, key));
-                self.doc.comments.comment_card_offsets.remove(&(sheet_id, key));
-                if old_note.is_some() || old_thread.is_some() {
-                    let sh = self.wb.sheet_mut(target_sheet);
-                    if old_note.is_some() {
-                        sh.notes_dirty = true;
-                    }
-                    if old_thread.is_some() {
-                        sh.threads_dirty = true;
-                    }
-                    sh.bump_display_style_revision();
-                    let note_diffs = old_note
-                        .map(|n| vec![((r, c), Some(n), None)])
-                        .unwrap_or_default();
-                    let thread_diffs = old_thread
-                        .map(|tc| vec![((r, c), Some(tc), None)])
-                        .unwrap_or_default();
-                    self.broadcast_comment_diffs(target_sheet, &note_diffs, &thread_diffs);
-                    self.commit_meta_tx(
-                        "删除批注",
-                        (target_sheet, r, c),
-                        sheetcore::undo::MetaEdit {
-                            sheet: target_sheet,
-                            notes: note_diffs,
-                            threads: thread_diffs,
-                            ..Default::default()
-                        },
-                        sheetcore::tx::RecalcScope::None,
-                        false,
-                        Vec::new(),
-                    );
-                    self.status = format!("已删除 {} 的批注", cell_name(r, c));
-                }
-            }
-            ctx.request_repaint();
-            return;
-        }
-
-        let commit_current = apply || step_dir.is_some();
-        if commit_current {
-            self.dialogs.note.note_focus_requested = false;
-            self.dialogs.note.note_reply_buf.clear();
-            if self.thread_change_allowed(self.wb.sheet(target_sheet).threads.contains_key(&key))
-                && self.write_preflight_on(target_sheet, &[(r, c)], "编辑批注") {
-                let old_note = self.wb.sheet(target_sheet).notes.get(&key).cloned();
-                let old_thread = self.wb.sheet(target_sheet).threads.get(&key).cloned();
-                let cleaned = text.trim_end_matches(&['\r', '\n'][..]).to_string();
-                if cleaned.trim().is_empty() {
-                    let sheet_id = self.wb.sheet(target_sheet).identity;
-                    let sh = self.wb.sheet_mut(target_sheet);
-                    let rm_note = sh.notes.remove(&key).is_some();
-                    let rm_thread = sh.threads.remove(&key).is_some();
-                    if rm_note || rm_thread {
-                        self.doc.comments.pinned_comments.remove(&(sheet_id, key));
-                        self.doc.comments.comment_card_offsets.remove(&(sheet_id, key));
-                        if rm_note {
-                            sh.notes_dirty = true;
-                        }
-                        if rm_thread {
-                            sh.threads_dirty = true;
-                        }
-                        sh.bump_display_style_revision();
-                        if rm_thread {
-                            self.broadcast_thread_change(target_sheet, r, c, old_thread.as_ref(), None, None, None);
-                        } else {
-                            self.broadcast_note_meta(target_sheet, r, c, None);
-                        }
-                        self.commit_meta_tx(
-                            "删除批注",
-                            (target_sheet, r, c),
-                            sheetcore::undo::MetaEdit {
-                                sheet: target_sheet,
-                                notes: old_note.map(|n| vec![((r, c), Some(n), None)]).unwrap_or_default(),
-                                threads: old_thread.map(|tc| vec![((r, c), Some(tc), None)]).unwrap_or_default(),
-                                ..Default::default()
-                            },
-                            sheetcore::tx::RecalcScope::None,
-                            false,
-                            Vec::new(),
-                        );
-                        self.status = format!("已删除 {} 的批注", cell_name(r, c));
-                    } else if apply {
-                        self.status = "批注内容为空，未新增批注".into();
-                    }
-                } else {
-                    let author = old_note
-                        .as_ref()
-                        .map(|n| n.author.trim().to_string())
-                        .filter(|a| !a.is_empty())
-                        .or_else(|| {
-                            old_thread
-                                .as_ref()
-                                .map(|tc| tc.root_author().trim().to_string())
-                                .filter(|a| !a.is_empty())
-                        })
-                        .unwrap_or(default_author);
-                    let mut new_thread = old_thread.clone();
-                    if let Some(ref mut tc) = new_thread {
-                        if let Some(first) = tc.entries.first_mut() {
-                            first.text = cleaned.clone();
-                        }
-                    }
-                    let effective_note_text = new_thread
-                        .as_ref()
-                        .map(|tc| tc.summary_text())
-                        .unwrap_or_else(|| cleaned.clone());
-                    let new_note = sheetcore::notes::Note {
-                        r,
-                        c,
-                        text: effective_note_text,
-                        author,
-                    };
-                    let changed_note = old_note.as_ref() != Some(&new_note);
-                    let changed_thread = old_thread != new_thread;
-                    if changed_note || changed_thread {
-                        let sheet = self.wb.sheet_mut(target_sheet);
-                        sheet.notes.insert(key, new_note.clone());
-                        sheet.notes_dirty = true;
-                        if let Some(ref tc) = new_thread {
-                            sheet.threads.insert(key, tc.clone());
-                            sheet.threads_dirty = true;
-                        }
-                        sheet.bump_display_style_revision();
-                        if changed_thread {
-                            self.broadcast_thread_change(target_sheet, r, c, old_thread.as_ref(), new_thread.as_ref(), old_note.as_ref(), None);
-                        } else {
-                            self.broadcast_note_meta(target_sheet, r, c, Some(&new_note));
-                        }
-                        self.commit_meta_tx(
-                            if old_note.is_some() || old_thread.is_some() { "编辑批注" } else { "新建批注" },
-                            (target_sheet, r, c),
-                            sheetcore::undo::MetaEdit {
-                                sheet: target_sheet,
-                                notes: vec![((r, c), old_note, Some(new_note))],
-                                threads: if changed_thread {
-                                    vec![((r, c), old_thread, new_thread)]
-                                } else {
-                                    Vec::new()
-                                },
-                                ..Default::default()
-                            },
-                            sheetcore::tx::RecalcScope::None,
-                            false,
-                            Vec::new(),
-                        );
-                        self.status = format!("已保存 {} 的批注", cell_name(r, c));
-                    }
-                }
-            }
-            if let Some(forward) = step_dir {
-                if target_sheet == self.sheet_idx {
-                    self.note_step(forward);
-                    self.dialogs.note.note_edit_anchor = None;
-                    self.open_note_editor_at(Some(ctx), None);
-                } else {
-                    self.dialogs.note.note_edit_anchor = None;
-                    self.dialogs.note.note_editor_ui.reset();
-                }
-            } else {
-                self.dialogs.note.note_edit_anchor = None;
-                self.dialogs.note.note_editor_ui.reset();
-            }
-            ctx.request_repaint();
-        } else if !cancel && open {
-            self.dialogs.note.note_edit = Some((r, c, text));
-        } else {
-            self.dialogs.note.note_focus_requested = false;
-            self.dialogs.note.note_reply_buf.clear();
-            self.dialogs.note.note_edit_anchor = None;
-            self.dialogs.note.note_editor_ui.reset();
-            ctx.request_repaint();
-        }
+        let actions = note_editor_dialog::show_note_dialog(
+            ctx,
+            &mut note_editor_dialog::NoteDialogUiCtx {
+                target,
+                text: &mut text,
+                thread_snap: thread_snap.as_ref(),
+                existing_author: &existing_author,
+                has_existing,
+                has_nav,
+                default_author_for_stamp: &default_author_for_stamp,
+                note_focus_requested: &mut self.dialogs.note.note_focus_requested,
+                note_edit_anchor: self.dialogs.note.note_edit_anchor,
+                note_editor_ui: &mut self.dialogs.note.note_editor_ui,
+                note_reply_buf: &mut self.dialogs.note.note_reply_buf,
+                comments_panel: &mut self.comments_panel,
+                show_all_comments: &mut self.app.show_all_comments,
+                auto_show_selected_comment: &mut self.app.auto_show_selected_comment,
+            },
+        );
+        note_editor_dialog::apply_note_dialog_actions(self, Some(ctx), target, actions);
     }
-
     /// 画一个单元格：底色、条件格式、文字、边框、批注标记。
     /// 冻结窗格要复用它，所以单独拎出来。
     /// Excel 的文本溢出规则：常规/左对齐向右延伸，右对齐向左延伸，居中两侧；
@@ -24657,6 +22355,136 @@ impl SheetApp {
         )
     }
 
+}
+
+impl note_editor_dialog::NoteDialogHost for SheetApp {
+    fn ctx_mut(&mut self) -> note_editor_dialog::NoteDialogMutationCtx<'_> {
+        note_editor_dialog::NoteDialogMutationCtx {
+            wb: &mut self.wb,
+            sheet_idx: self.sheet_idx,
+            status: &mut self.status,
+            my_name: &self.app.my_name,
+            comments_panel_open: &mut self.comments_panel.open,
+            note_edit: &mut self.dialogs.note.note_edit,
+            note_focus_requested: &mut self.dialogs.note.note_focus_requested,
+            note_reply_buf: &mut self.dialogs.note.note_reply_buf,
+            note_edit_anchor: &mut self.dialogs.note.note_edit_anchor,
+            note_editor_ui: &mut self.dialogs.note.note_editor_ui,
+            pinned_comments: &mut self.doc.comments.pinned_comments,
+            comment_card_offsets: &mut self.doc.comments.comment_card_offsets,
+        }
+    }
+
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
+        SheetApp::write_preflight_on(self, sheet, keys, what)
+    }
+
+    fn thread_change_allowed(&mut self, needed: bool) -> bool {
+        SheetApp::thread_change_allowed(self, needed)
+    }
+
+    fn validate_thread_limits(
+        &self,
+        total_entries: usize,
+        texts: &[&str],
+        authors: &[&str],
+    ) -> Result<(), String> {
+        SheetApp::validate_thread_limits(total_entries, texts, authors)
+    }
+
+    fn set_comment_resolved(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        resolved: bool,
+    ) -> Result<bool, String> {
+        SheetApp::set_comment_resolved(self, sheet, r, c, resolved)
+    }
+
+    fn broadcast_thread_reply_meta(
+        &self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        seed_root: Option<sheetcore::notes::ThreadEntry>,
+        entry: sheetcore::notes::ThreadEntry,
+    ) -> bool {
+        SheetApp::broadcast_thread_reply_meta(self, sheet, r, c, seed_root, entry)
+    }
+
+    fn broadcast_comment_diffs(
+        &self,
+        sheet: usize,
+        notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
+        threads: &[(
+            (u32, u32),
+            Option<sheetcore::notes::ThreadedComment>,
+            Option<sheetcore::notes::ThreadedComment>,
+        )],
+    ) {
+        SheetApp::broadcast_comment_diffs(self, sheet, notes, threads);
+    }
+
+    fn broadcast_thread_change(
+        &self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        before: Option<&sheetcore::notes::ThreadedComment>,
+        after: Option<&sheetcore::notes::ThreadedComment>,
+        before_note: Option<&sheetcore::notes::Note>,
+        legacy_note: Option<&sheetcore::notes::Note>,
+    ) {
+        let _ = SheetApp::broadcast_thread_change(
+            self,
+            sheet,
+            row,
+            col,
+            before,
+            after,
+            before_note,
+            legacy_note,
+        );
+    }
+
+    fn broadcast_note_meta(
+        &self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        note: Option<&sheetcore::notes::Note>,
+    ) {
+        SheetApp::broadcast_note_meta(self, sheet, r, c, note);
+    }
+
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit: sheetcore::undo::MetaEdit,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+    ) {
+        SheetApp::commit_meta_tx(
+            self,
+            label,
+            focus,
+            edit,
+            recalc,
+            invalidate_render_caches,
+            sync_kinds,
+        );
+    }
+
+    fn note_step(&mut self, forward: bool) {
+        SheetApp::note_step(self, forward);
+    }
+
+    fn open_note_editor_at(&mut self, ctx: Option<&egui::Context>, anchor: Option<egui::Pos2>) {
+        SheetApp::open_note_editor_at(self, ctx, anchor);
+    }
 }
 
 impl SheetApp {

@@ -1792,7 +1792,8 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 85), // 含 1 处后台单变量求解闭包参数 |wb|（其余 84 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 78), // 含 1 处后台单变量求解闭包参数 |wb|（其余 77 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
@@ -2022,6 +2023,10 @@ fn ui_modules_must_not_call_bare_value_display() {
         "crates/app/src/pivot_desktop.rs",
         "crates/app/src/chart_ui.rs",
         "crates/app/src/comments_panel.rs",
+        "crates/app/src/command_palette.rs",
+        "crates/app/src/note_editor_dialog.rs",
+        "crates/app/src/members_ui.rs",
+        "crates/app/src/data_dialogs_ui.rs",
         "crates/app/src/version_history.rs",
         "crates/app/src/templates.rs",
         "crates/app/src/wps_dialogs.rs",
@@ -2426,6 +2431,10 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/home_page.rs",
     "crates/app/src/backstage_ui.rs",
     "crates/app/src/headless_probes.rs",
+    "crates/app/src/command_palette.rs",
+    "crates/app/src/note_editor_dialog.rs",
+    "crates/app/src/members_ui.rs",
+    "crates/app/src/data_dialogs_ui.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
