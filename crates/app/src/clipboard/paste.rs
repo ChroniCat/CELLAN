@@ -113,7 +113,7 @@ impl SheetApp {
     }
 
     pub(super) fn can_move_validations(&mut self, carry: bool, cut_source: Option<usize>) -> bool {
-        if carry && !self.clip_dv.is_empty() && cut_source.is_some_and(|source| {
+        if carry && !self.clipboard.clip_dv.is_empty() && cut_source.is_some_and(|source| {
             self.wb.sheet(source).protection.as_ref().is_some_and(|p| p.sheet)
         }) {
             self.status = "剪切来源工作表受保护，无法移除数据验证".into();
@@ -133,7 +133,7 @@ impl SheetApp {
     ) {
         let si = self.sheet_idx;
         let before = self.wb.sheet(si).dv.clone();
-        if let Some((clip, movement)) = self.clip.as_ref().zip(movement) {
+        if let Some((clip, movement)) = self.clipboard.clip.as_ref().zip(movement) {
             let source = self.wb.sheet_mut(clip.sheet);
             let old = (clip.sheet != si).then(|| source.dv.clone());
             super::CopiedValidations::remove_from_source(
@@ -142,13 +142,13 @@ impl SheetApp {
             if let Some(old) = old {
                 history.record_pasted_dv(source, old);
             }
-            self.clip_dv.paste_cut(
+            self.clipboard.clip_dv.paste_cut(
                 self.wb.sheet_mut(si), col, size, at,
                 |i| clip.source_row(i as usize), |j| clip.source_col(j as usize),
                 |f| movement.moved_formula(f),
             );
         } else {
-            self.clip_dv.paste(self.wb.sheet_mut(si), col, tile, size, at, false, None);
+            self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), col, tile, size, at, false, None);
         }
         history.record_pasted_dv(self.wb.sheet(si), before);
     }
@@ -156,7 +156,7 @@ impl SheetApp {
     /// values_only=true 时只贴值（不贴公式和格式）
     pub(crate) fn clip_paste(&mut self, values_only: bool, text: Option<String>) {
         let owns_range = self.deferred_clip_current() == Some(true);
-        if let Some(clip) = self.clip.as_ref().filter(|clip| owns_range && office_clipboard::delayed::is_full_columns(clip.rect)) {
+        if let Some(clip) = self.clipboard.clip.as_ref().filter(|clip| owns_range && office_clipboard::delayed::is_full_columns(clip.rect)) {
             if let Some(range) = clip.deferred.clone() {
                 self.paste_full_columns(range.book(), clip.rect.1, clip.rect.3, values_only);
                 return;
@@ -169,16 +169,16 @@ impl SheetApp {
         let seq_changed = self.clipboard_seq_changed_now(seq_now);
         let cross_doc_eager = self.is_cross_doc_eager_clip();
         let seq_unchanged = !cross_doc_eager
-            && self.clip.is_some()
-            && self.clip_stamp.is_some()
-            && self.clip_seq.is_some_and(|saved| seq_now == Some(saved));
+            && self.clipboard.clip.is_some()
+            && self.clipboard.clip_stamp.is_some()
+            && self.clipboard.clip_seq.is_some_and(|saved| seq_now == Some(saved));
         // Fast path for external rich clipboard (Excel/WPS XMLSS or HTML): when clipboard sequence
         // changed since our copy (or no internal clip / deferred owner lost / cross-tab eager clip),
         // read rich Office table BEFORE decoding megabytes of unused CF_UNICODETEXT TSV!
         let definitely_external = seq_changed
             || cross_doc_eager
             || self
-                .clip
+                .clipboard.clip
                 .as_ref()
                 .is_none_or(|c| c.deferred.is_some() && !owns_range);
         if definitely_external
@@ -283,7 +283,7 @@ impl SheetApp {
         if use_internal {
             if !self.refresh_cut_sheet() { return; }
             let cross_doc = self.is_cross_doc_clip();
-            let use_sparse_internal = self.clip.as_ref().is_some_and(|clip| {
+            let use_sparse_internal = self.clipboard.clip.as_ref().is_some_and(|clip| {
                 clip.deferred.as_ref().is_some_and(|range| {
                     let (h, w) = range.dimensions();
                     cross_doc || u64::from(h) * u64::from(w) > 4_096
@@ -305,7 +305,7 @@ impl SheetApp {
 
         // Borrow the previous block only when it will actually be pasted. External plain
         // text must not copy or reformat the last internal selection.
-        if let Some(clip) = self.clip.as_ref().filter(|_| use_internal) {
+        if let Some(clip) = self.clipboard.clip.as_ref().filter(|_| use_internal) {
             if clip.cut && !self.cut_source_matches(clip) {
                 self.status = "剪切源已更改，请重新剪切".into();
                 return;
@@ -470,9 +470,9 @@ impl SheetApp {
                         }
                     };
                     let carry_dv = use_internal
-                        && self.clip_metadata_captured
+                        && self.clipboard.clip_metadata_captured
                         && !values_only
-                        && self.clip_dv.touches_row_intervals(
+                        && self.clipboard.clip_dv.touches_row_intervals(
                             self.wb.sheet(si),
                             sel_c1,
                             sel_w,
@@ -480,7 +480,7 @@ impl SheetApp {
                         );
                     let carry_cf = use_internal
                         && !values_only
-                        && self.clip_cf.touches_row_intervals(
+                        && self.clipboard.clip_cf.touches_row_intervals(
                             &self.wb.sheet(si).cf,
                             sel_c1,
                             sel_w,
@@ -565,7 +565,7 @@ impl SheetApp {
                     let target_sheet_name = self.wb.sheet(si).name.clone();
                     let orig_row: Option<(u32, Vec<(u32, Cell, u16)>)> =
                         (!all_blank).then(|| {
-                            self.clip.as_ref().and_then(|clip| {
+                            self.clipboard.clip.as_ref().and_then(|clip| {
                                 let row0 = clip.cells().first()?;
                                 let sr = clip.source_row(0);
                                 let cells: Vec<(u32, Cell, u16)> = row0
@@ -700,7 +700,7 @@ impl SheetApp {
                             }
                         }
                         if carry_cf {
-                            self.clip_cf.paste_row_intervals(
+                            self.clipboard.clip_cf.paste_row_intervals(
                                 sh,
                                 sel_c1,
                                 clip_base_w,
@@ -709,7 +709,7 @@ impl SheetApp {
                             );
                         }
                         if carry_dv {
-                            self.clip_dv.paste_row_intervals(
+                            self.clipboard.clip_dv.paste_row_intervals(
                                 sh,
                                 sel_c1,
                                 clip_base_w,
@@ -742,7 +742,7 @@ impl SheetApp {
                     } else if !touched_cells.is_empty() {
                         self.recalc_and_broadcast(&touched_cells);
                     }
-                    self.last_paste = None;
+                    self.editor.last_paste = None;
                     if !in_room {
                         self.wb.dirty = true;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -944,12 +944,12 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
-        let carry_cf = use_internal && !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,
+        let carry_cf = use_internal && !values_only && self.clipboard.clip_cf.touches(&self.wb.sheet(si).cf,
             c,(clip_base_h,clip_base_w),(h,w),|i|dst_rows.as_ref().map_or(r+i,|v|v[i as usize]),false,None);
         let at = |i: u32| dst_rows.as_ref().map_or(r + i, |v| v[i as usize]);
         let tile = (clip_base_h, clip_base_w);
-        let carry_dv = use_internal && self.clip_metadata_captured && !values_only
-            && self.clip_dv.touches(self.wb.sheet(si), c, tile, (h, w), at, false, None);
+        let carry_dv = use_internal && self.clipboard.clip_metadata_captured && !values_only
+            && self.clipboard.clip_dv.touches(self.wb.sheet(si), c, tile, (h, w), at, false, None);
         if !self.can_move_validations(carry_dv, cut_src.as_ref().map(|src| src.0)) { return; }
         let declarations = super::PasteDeclarations::new(self, use_internal, (clip_base_h,clip_base_w));
         if carry_cf && !self.can_cut_rules(cut_src.as_ref().map(|src| src.0)) { return; }
@@ -1043,17 +1043,17 @@ impl SheetApp {
                 );
             }
             if carry_cf {
-                self.clip_cf.paste(self.wb.sheet_mut(si),c,(clip_base_h,clip_base_w),(h,w),|i| r+i,false,None);
+                self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),c,(clip_base_h,clip_base_w),(h,w),|i| r+i,false,None);
             }
             if carry_dv {
-                self.clip_dv.paste(self.wb.sheet_mut(si), c, tile, (h, w), at, false, None);
+                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), c, tile, (h, w), at, false, None);
             }
             if !sample.is_empty() {
                 self.record_revision_sample(label, &sample, changed);
             }
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
-            self.last_paste = None;
+            self.editor.last_paste = None;
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
@@ -1121,7 +1121,7 @@ impl SheetApp {
         let merge_edit = if values_only || tsv_paste {
             None
         } else {
-            let source = self.clip.as_ref().filter(|_| cut_src.is_some());
+            let source = self.clipboard.clip.as_ref().filter(|_| cut_src.is_some());
             let mapped = dst_rows.as_deref().map(super::PasteRows::from_visible);
             match self.paste_merge_edit((r, c, target_last_row, c + w - 1), &pasted_merges, source, mapped.as_ref()) {
                 Ok(edit) => edit,
@@ -1210,7 +1210,7 @@ impl SheetApp {
             if carry_cf && let Some(rules) = &mut last_rules {
                 rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
             }
-            if values_only && use_internal && let Some(clip) = &self.clip {
+            if values_only && use_internal && let Some(clip) = &self.clipboard.clip {
                 // Retain the source styles and formulas for later paste-option switches.
                 for (i,row) in rows.iter_mut().enumerate() {
                     let source_i = i % clip_base_h as usize;
@@ -1288,7 +1288,7 @@ impl SheetApp {
         } else {
             self.recalc_and_broadcast(&touched);
         }
-        self.last_paste = badge;
+        self.editor.last_paste = badge;
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());

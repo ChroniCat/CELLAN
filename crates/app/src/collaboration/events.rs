@@ -182,11 +182,11 @@ impl SheetApp {
                         let lock_probe =
                             std::env::var("SC_LOCK").is_ok() || std::env::var("SC_LOCK_TRY").is_ok();
                         let still_editing_target = self.doc.collab.pending_edit.is_some()
-                            || self.dv_alert.is_some()
+                            || self.editor.dv_alert.is_some()
                             || lock_probe
                             || (self.editing.is_some()
-                                && self.edit_sheet == Some(sheet)
-                                && self.edit_sel == Some((row, col)));
+                                && self.editor.edit_sheet == Some(sheet)
+                                && self.editor.edit_sel == Some((row, col)));
                         if !still_editing_target {
                             // 用户已在网络往返期间敲回车切走：立即退还迟到的租约，绝不残留锁定阻塞他人或下一格！
                             if let Some(net) = self.net.as_ref() {
@@ -201,7 +201,7 @@ impl SheetApp {
                         self.doc.collab.my_lock = Some((sheet, row, col));
                         if lock_probe {
                             eprintln!("[lock] granted site={site} cell=({row},{col})");
-                            self.probe_done = true;
+                            self.probes.probe_done = true;
                         }
                         self.doc.collab.lock_renew = std::time::Instant::now();
                         if let Some(initial) = self.doc.collab.pending_edit.take() {
@@ -302,10 +302,10 @@ impl SheetApp {
                         self.wb.dirty = true;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                         if !self.sync_coord_epoch_side_effects() {
-                            self.cf_stats_gen = u64::MAX;
-                            self.invalid_gen = u64::MAX;
-                            self.cf_cache = None;
-                            self.cf_inputs.grid.invalidate_viewport();
+                            self.caches.cf_stats_gen = u64::MAX;
+                            self.caches.invalid_gen = u64::MAX;
+                            self.caches.cf_cache = None;
+                            self.caches.cf_inputs.grid.invalidate_viewport();
                         }
                         self.recalc_after_structural(updates);
                         self.audit_note_structural(Some(site), sheet, &op, None);
@@ -644,17 +644,17 @@ impl SheetApp {
                         self.doc.collab.requested_lock = None;
                     }
                     if self.editing.is_some()
-                        && self.edit_sheet == Some(sheet)
-                        && self.edit_sel == Some((row, col))
+                        && self.editor.edit_sheet == Some(sheet)
+                        && self.editor.edit_sel == Some((row, col))
                     {
                         self.editing = None;
                     }
                     if std::env::var("SC_LOCK").is_ok() || std::env::var("SC_LOCK_TRY").is_ok() {
                         eprintln!("[lock] denied by {holder_name} cell=({row},{col})");
                         if std::env::var("SC_LOCK_RETRY").is_err() {
-                            self.probe_done = true;
+                            self.probes.probe_done = true;
                         } else {
-                            self.probe_at = std::time::Instant::now()
+                            self.probes.probe_at = std::time::Instant::now()
                                 - std::time::Duration::from_secs(2);
                         }
                     }
@@ -772,15 +772,15 @@ impl SheetApp {
                         self.undo.set_site(peer.site);
                     }
                     if self
-                        .pending_home_join_doc
+                        .workspace.pending_home_join_doc
                         .is_some_and(|(uid, _, _)| uid == self.doc_uid)
                     {
-                        self.pending_home_join_doc = None;
-                        self.has_open_workbook = true;
-                        self.show_start = false;
-                        self.members_open = false;
+                        self.workspace.pending_home_join_doc = None;
+                        self.workspace.has_open_workbook = true;
+                        self.workspace.show_start = false;
+                        self.dialogs.collab_chart_app.members_open = false;
                     }
-                    self.members_join_error = None;
+                    self.dialogs.collab_chart_app.members_join_error = None;
                     let was_in_snapshot = self.doc.collab.in_snapshot;
                     let prev_coord = self.current_outbox_coord();
                     let new_room = self
@@ -806,12 +806,12 @@ impl SheetApp {
                         self.stash_own_ops_for_rejoin_at(prev_coord.clone());
                     }
                     let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
-                    let wb_matched_epoch = self.wb_epoch == self.doc.collab.history_last_epoch;
+                    let wb_matched_epoch = self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
                     self.doc.collab.shift_intro.begin_welcome(new_room);
                     if !delta_sync {
                         self.doc.collab.struct_history.clear();
                         self.doc.collab.history_planted = 0;
-                        self.doc.collab.history_last_epoch = self.wb_epoch;
+                        self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
                         if !was_in_snapshot && same_room && wb_matched_epoch {
                             self.doc.collab.shift_intro.baseline_struct_rev = prev_coord.epoch.struct_rev;
                         }
@@ -835,7 +835,7 @@ impl SheetApp {
                         .into_iter()
                         .filter(|(s, _, _)| *s != me)
                         .collect();
-                    let my_name = self.my_name.clone();
+                    let my_name = self.app.my_name.clone();
                     self.doc.collab.peers_list.push((me, my_name.clone(), (me % 7) as u8));
                     if let Ok(kp) = self.ensure_audit_keypair() {
                         if let Some(net) = self.net.as_ref() {
@@ -864,9 +864,9 @@ impl SheetApp {
                     // 2) 若收到新版 format_version>=1 权威 TxOverlay（已完整覆盖全部 16 类 CoordParticipant），
                     //    直接装入当前单元格与完整 overlay，并将 StructuralHistory 整体退休，避免 sync_history 二次偏移。
                     if !self.doc.collab.snapshot_is_delta && !has_full_overlay && !self.doc.collab.struct_history.is_empty() {
-                        if self.wb_epoch != self.doc.collab.history_last_epoch {
+                        if self.workspace.wb_epoch != self.doc.collab.history_last_epoch {
                             self.doc.collab.history_planted = 0;
-                            self.doc.collab.history_last_epoch = self.wb_epoch;
+                            self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
                         }
                         let baseline_skip = self
                             .doc.collab.shift_intro
@@ -1258,8 +1258,8 @@ impl SheetApp {
                     self.doc.collab.locks.rename_site(site, &name);
                     let my_site = self.doc.collab.peer.as_ref().map(|p| p.site).unwrap_or(0);
                     if site == my_site {
-                        if self.my_name != name {
-                            self.my_name = name.clone();
+                        if self.app.my_name != name {
+                            self.app.my_name = name.clone();
                             self.doc.collab.last_cursor = None;
                         }
                     } else {
@@ -1464,7 +1464,7 @@ impl SheetApp {
                             || msg.contains("拒绝连接");
                         if !is_refused {
                             if let Some(p) = self.wb.path.clone() {
-                                let me_hint = self.my_name.clone();
+                                let me_hint = self.app.my_name.clone();
                                 std::thread::spawn(move || {
                                     session_lock::write_join_blocked_hint(&p, &me_hint);
                                 });
@@ -1482,7 +1482,7 @@ impl SheetApp {
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
                         self.doc.collab.shift_intro.overlay = None;
                         if self
-                            .pending_home_join_doc
+                            .workspace.pending_home_join_doc
                             .is_some_and(|(uid, _, _)| uid == self.doc_uid)
                         {
                             let err_msg = format!("连接失败：{msg}");
@@ -1490,15 +1490,15 @@ impl SheetApp {
                             self.revert_pending_home_join(Some(err_msg));
                         } else if is_refused {
                             self.status = format!("{msg}（原宿主可能已退出，正在重新发现会话）");
-                            if self.members_open {
-                                self.members_join_error = Some(format!("连接失败：{msg}"));
+                            if self.dialogs.collab_chart_app.members_open {
+                                self.dialogs.collab_chart_app.members_join_error = Some(format!("连接失败：{msg}"));
                             }
                         } else {
                             self.status = format!(
                                 "{msg}（对端防火墙可能拦截了连接；已通知对方一键放行，后台将自动重连）"
                             );
-                            if self.members_open {
-                                self.members_join_error = Some(format!("连接失败：{msg}"));
+                            if self.dialogs.collab_chart_app.members_open {
+                                self.dialogs.collab_chart_app.members_join_error = Some(format!("连接失败：{msg}"));
                             }
                         }
                     } else {
@@ -1555,19 +1555,19 @@ impl SheetApp {
                                 self.open_resign_dialog();
                                 continue;
                             }
-                            let other_paths = self.other_document_paths(self.active_tab);
+                            let other_paths = self.other_document_paths(self.workspace.active_tab);
                             let host = self.save_host();
                             Self::prepare_audit_save_ctx_for(
                                 &self.wb,
                                 &self.doc.audit.audit_state,
                                 &mut self.tasks,
                                 self.net.as_ref(),
-                                &self.my_name,
-                                &mut self.audit_keypair,
+                                &self.app.my_name,
+                                &mut self.app.audit_keypair,
                                 self.doc.audit.rev.len(),
                             );
                             let deps_for_save = self.fresh_deps_for_worker();
-                            self.revision_writer.flush();
+                            self.app.revision_writer.flush();
                             match Self::start_document_save(
                                 &mut self.wb,
                                 &mut self.tasks,
@@ -1655,11 +1655,11 @@ impl SheetApp {
                     peer_name,
                     manifest,
                 } => {
-                    if !self.update_ui.downloading
-                        && self.update_ui.installed_ready_version.is_none()
+                    if !self.app.update_ui.downloading
+                        && self.app.update_ui.installed_ready_version.is_none()
                     {
                         let should_adopt = self
-                            .update_ui
+                            .app.update_ui
                             .available
                             .as_ref()
                             .is_none_or(|cur| update::is_newer(&manifest.version, &cur.manifest.version));
@@ -1673,13 +1673,13 @@ impl SheetApp {
                                     .map(|(_, n, _)| n.clone())
                                     .unwrap_or_else(|| format!("成员#{peer_site}"))
                             };
-                            let dismissed = self.update_ui.dismissed_version.as_deref()
+                            let dismissed = self.app.update_ui.dismissed_version.as_deref()
                                 == Some(manifest.version.as_str());
                             self.status = format!(
                                 "协作成员「{resolved_name}」正在使用新版本 v{}，可一键同步升级",
                                 manifest.version
                             );
-                            self.update_ui.available = Some(update::AvailableUpdate {
+                            self.app.update_ui.available = Some(update::AvailableUpdate {
                                 manifest,
                                 source: update::UpdateSource::CollabPeer {
                                     peer_site,
@@ -1687,20 +1687,20 @@ impl SheetApp {
                                 },
                             });
                             if !dismissed && !is_headless_probe_env() {
-                                self.update_ui.dialog_open = true;
+                                self.app.update_ui.dialog_open = true;
                             }
                         }
                     }
                 }
                 net::NetEvent::PeerUpdateProgress { received, total } => {
-                    self.update_ui.progress = Some((received, total));
+                    self.app.update_ui.progress = Some((received, total));
                 }
                 net::NetEvent::PeerUpdateReady {
                     version,
                     verified_exe,
                 } => {
                     let (tx, rx) = std::sync::mpsc::channel();
-                    self.update_ui.rx = Some(rx);
+                    self.app.update_ui.rx = Some(rx);
                     std::thread::spawn(move || {
                         match update::install_in_place(&verified_exe) {
                             Ok(_) => {
@@ -1713,11 +1713,11 @@ impl SheetApp {
                     });
                 }
                 net::NetEvent::PeerUpdateFailed(err) => {
-                    self.update_ui.downloading = false;
-                    self.update_ui.progress = None;
+                    self.app.update_ui.downloading = false;
+                    self.app.update_ui.progress = None;
                     self.status = format!("协作同步更新失败：{err}");
-                    self.update_ui.error = Some(err);
-                    self.update_ui.dialog_open = true;
+                    self.app.update_ui.error = Some(err);
+                    self.app.update_ui.dialog_open = true;
                 }
                 net::NetEvent::Error(msg) => self.status = msg,
             }

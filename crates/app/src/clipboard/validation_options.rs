@@ -68,12 +68,12 @@ impl SheetApp {
         tile: (u32, u32),
     ) -> Option<LastPasteValidations> {
         let sh = self.wb.sheet(self.sheet_idx);
-        if !internal || !self.clip_metadata_captured || (self.clip_dv.is_empty() && sh.dv.is_empty()) {
+        if !internal || !self.clipboard.clip_metadata_captured || (self.clipboard.clip_dv.is_empty() && sh.dv.is_empty()) {
             return None;
         }
         let original = Arc::new(sh.dv.clone());
         Some(LastPasteValidations {
-            source: self.clip_dv.clone(),
+            source: self.clipboard.clip_dv.clone(),
             expected: original.clone(),
             original,
             tile,
@@ -105,7 +105,7 @@ mod tests {
         app.copy_values_text_only(&ctx);
         app.sel = (0, 1);
         app.sel_end = app.sel;
-        app.clip_paste(false, app.clip_stamp.clone());
+        app.clip_paste(false, app.clipboard.clip_stamp.clone());
         assert_eq!(app.wb.sheet(0).dv, [validation.clone()]);
         app.reapply_last_paste(0);
         assert_eq!(app.wb.sheet(0).dv, [validation]);
@@ -130,7 +130,7 @@ mod tests {
         app.sel_end = app.sel;
         app.wb.sheet_mut(0).dv[0].f1 = r#""later""#.into();
         let target_list = |app: &SheetApp| dv::find(&app.wb.sheet(0).dv, 0, 1).unwrap().f1.clone();
-        app.apply_wps_paste_variant_rich(PasteMode::Values, app.clip_stamp.clone(), None);
+        app.apply_wps_paste_variant_rich(PasteMode::Values, app.clipboard.clip_stamp.clone(), None);
         assert_eq!(target_list(&app), r#""yes,no""#);
         app.reapply_last_paste(0);
         assert_eq!(target_list(&app), r#""red,green""#);

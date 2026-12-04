@@ -150,7 +150,7 @@ pub(crate) struct PasteDeclarations {
 
 impl PasteDeclarations {
     pub(crate) fn new(app: &SheetApp, internal: bool, tile: (u32, u32)) -> Self {
-        Self { anchors: if internal { app.clip_dynamic.clone() } else { Default::default() }, tile }
+        Self { anchors: if internal { app.clipboard.clip_dynamic.clone() } else { Default::default() }, tile }
     }
 
     pub(crate) fn at(&self, row: usize, col: usize) -> bool {
@@ -258,25 +258,25 @@ pub(crate) fn current_os_clipboard_seq() -> Option<u32> {
 
 impl SheetApp {
     pub(super) fn retire_previous_clipboard(&mut self) {
-        if let Some(owner) = self.clipboard_owner.take() {
+        if let Some(owner) = self.clipboard.clipboard_owner.take() {
             owner.after_replacement();
         }
-        self.clip_outline = Default::default();
-        self.clip_notes.clear();
-        self.clip_threads.clear();
-        self.clip_metadata_captured = false;
-        self.clip_cf = Default::default();
-        self.clip_dv = Default::default();
-        self.clip_dynamic = Default::default();
-        self.eager_cut_source = None;
+        self.clipboard.clip_outline = Default::default();
+        self.clipboard.clip_notes.clear();
+        self.clipboard.clip_threads.clear();
+        self.clipboard.clip_metadata_captured = false;
+        self.clipboard.clip_cf = Default::default();
+        self.clipboard.clip_dv = Default::default();
+        self.clipboard.clip_dynamic = Default::default();
+        self.clipboard.eager_cut_source = None;
     }
 
     /// All cuts retain an input snapshot, even when the OS clipboard is published eagerly.
     /// Comments are compared separately because their current contents will also be cleared.
     pub(super) fn refresh_cut_sheet(&mut self) -> bool {
-        let Some(clip) = self.clip.as_mut().filter(|clip| clip.cut) else { return true; };
-        let source = self.clip_outline.source
-            .or_else(|| clip.deferred.as_deref().or(self.eager_cut_source.as_deref())
+        let Some(clip) = self.clipboard.clip.as_mut().filter(|clip| clip.cut) else { return true; };
+        let source = self.clipboard.clip_outline.source
+            .or_else(|| clip.deferred.as_deref().or(self.clipboard.eager_cut_source.as_deref())
                 .map(|range| (self.doc_uid,range.book().sheet(0).identity)));
         let Some((doc,identity)) = source else { return true; };
         if doc == self.doc_uid && let Some(index)=self.wb.sheets.iter().position(|sh| sh.identity==identity) {
@@ -289,13 +289,13 @@ impl SheetApp {
 
     fn cut_source_matches(&self, clip: &Clip) -> bool {
         let Some(live) = self.wb.sheets.get(clip.sheet) else { return false };
-        let snapshot = clip.deferred.as_deref().or(self.eager_cut_source.as_deref());
+        let snapshot = clip.deferred.as_deref().or(self.clipboard.eager_cut_source.as_deref());
         if snapshot.is_some_and(|source| !source.matches_cut_source(live)) { return false; }
-        if !self.clip_metadata_captured { return true; }
+        if !self.clipboard.clip_metadata_captured { return true; }
         let rows = clip.source_rows.as_deref();
         let cols = clip.source_cols.as_deref();
-        if self.clip_cf != CopiedRules::capture(live, clip.rect, rows, cols)
-            || self.clip_dv != CopiedValidations::capture(live, clip.rect, rows, cols)
+        if self.clipboard.clip_cf != CopiedRules::capture(live, clip.rect, rows, cols)
+            || self.clipboard.clip_dv != CopiedValidations::capture(live, clip.rect, rows, cols)
         {
             return false;
         }
@@ -306,15 +306,15 @@ impl SheetApp {
         };
         let source_key = |row:u32, col:u32| sheetcore::CellRef::new(
             clip.source_row(row as usize),clip.source_col(col as usize));
-        self.clip_notes.len() == live.notes.keys().filter(|k| inside(k)).count()
-            && self.clip_threads.len() == live.threads.keys().filter(|k| inside(k)).count()
-            && self.clip_notes.iter().all(|(r,c,n)| live.notes.get(&source_key(*r,*c)) == Some(n))
-            && self.clip_threads.iter().all(|(r,c,t)| live.threads.get(&source_key(*r,*c)) == Some(t))
+        self.clipboard.clip_notes.len() == live.notes.keys().filter(|k| inside(k)).count()
+            && self.clipboard.clip_threads.len() == live.threads.keys().filter(|k| inside(k)).count()
+            && self.clipboard.clip_notes.iter().all(|(r,c,n)| live.notes.get(&source_key(*r,*c)) == Some(n))
+            && self.clipboard.clip_threads.iter().all(|(r,c,t)| live.threads.get(&source_key(*r,*c)) == Some(t))
     }
 
     #[inline]
     pub(crate) fn clipboard_seq_changed_now(&self, now_seq: Option<u32>) -> bool {
-        match (self.clip_seq, now_seq) {
+        match (self.clipboard.clip_seq, now_seq) {
             (Some(saved), Some(now)) => saved != now,
             _ => false,
         }
@@ -323,18 +323,18 @@ impl SheetApp {
     // A native delayed owner identifies the source even if another program later
     // copies identical plain text or publishes an Office-only clipboard.
     pub(super) fn deferred_clip_current(&self) -> Option<bool> {
-        self.clip.as_ref()?.deferred.as_ref()?;
-        self.clipboard_owner.as_ref().map(|owner| owner.is_current())
+        self.clipboard.clip.as_ref()?.deferred.as_ref()?;
+        self.clipboard.clipboard_owner.as_ref().map(|owner| owner.is_current())
     }
 
     pub(crate) fn is_cross_doc_clip(&self) -> bool {
-        self.clip_outline
+        self.clipboard.clip_outline
             .source
             .is_some_and(|(doc, _)| doc != self.doc_uid)
     }
 
     pub(super) fn is_cross_doc_eager_clip(&self) -> bool {
-        self.clip.as_ref().is_some_and(|c| c.deferred.is_none()) && self.is_cross_doc_clip()
+        self.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_none()) && self.is_cross_doc_clip()
     }
 
     /// Remap a deferred snapshot's raw `u16` style IDs into the active workbook's
@@ -378,17 +378,17 @@ impl SheetApp {
         let seq_now = current_os_clipboard_seq();
         let unchanged = self.deferred_clip_current() == Some(true)
             || (!self.is_cross_doc_eager_clip()
-                && self.clip.is_some()
-                && self.clip_stamp.is_some()
-                && self.clip_seq.is_some_and(|saved| seq_now == Some(saved)));
+                && self.clipboard.clip.is_some()
+                && self.clipboard.clip_stamp.is_some()
+                && self.clipboard.clip_seq.is_some_and(|saved| seq_now == Some(saved)));
         (!unchanged).then(Self::read_clipboard_text).flatten()
     }
 
     pub(super) fn internal_clip_for(&self, text: Option<&str>, trust_unstamped: bool) -> Option<&Clip> {
-        let clip = self.clip.as_ref()?;
+        let clip = self.clipboard.clip.as_ref()?;
         if clip.deferred.is_none()
             && self
-                .clip_outline
+                .clipboard.clip_outline
                 .source
                 .is_some_and(|(doc, _)| doc != self.doc_uid)
         {
@@ -398,7 +398,7 @@ impl SheetApp {
             return None;
         }
         let current = self.deferred_clip_current().unwrap_or_else(|| {
-            text.is_none_or(|text| match &self.clip_stamp {
+            text.is_none_or(|text| match &self.clipboard.clip_stamp {
                 Some(stamp) => copied_text_matches(stamp, text),
                 None => trust_unstamped || self.clip_matches(text, clip),
             })
@@ -434,21 +434,21 @@ impl SheetApp {
     }
 
     pub(super) fn clear_internal_clip(&mut self) {
-        self.clip_generation=self.clip_generation.wrapping_add(1);
-        self.clip = None;
-        self.clip_outline = Default::default();
-        self.clip_notes.clear();
-        self.clip_threads.clear();
-        self.clip_metadata_captured = false;
-        self.clip_cf = Default::default();
-        self.clip_dv = Default::default();
-        self.clip_dynamic = Default::default();
-        self.eager_cut_source = None;
+        self.clipboard.clip_generation=self.clipboard.clip_generation.wrapping_add(1);
+        self.clipboard.clip = None;
+        self.clipboard.clip_outline = Default::default();
+        self.clipboard.clip_notes.clear();
+        self.clipboard.clip_threads.clear();
+        self.clipboard.clip_metadata_captured = false;
+        self.clipboard.clip_cf = Default::default();
+        self.clipboard.clip_dv = Default::default();
+        self.clipboard.clip_dynamic = Default::default();
+        self.clipboard.eager_cut_source = None;
     }
 
     pub(crate) fn has_pasteable_clip(&self) -> bool {
-        self.clip.is_some()
-            || self.clip_pic.is_some()
+        self.clipboard.clip.is_some()
+            || self.clipboard.clip_pic.is_some()
             || crate::office_clipboard::has_pasteable()
     }
 }

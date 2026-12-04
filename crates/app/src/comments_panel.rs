@@ -366,10 +366,10 @@ fn quote_sheet_ref(name: &str) -> String {
 
 impl SheetApp {
     pub(crate) fn comment_author_default(&self) -> String {
-        if self.my_name.trim().is_empty() {
+        if self.app.my_name.trim().is_empty() {
             "CELLAN".to_string()
         } else {
-            self.my_name.trim().to_string()
+            self.app.my_name.trim().to_string()
         }
     }
 
@@ -1602,7 +1602,7 @@ impl SheetApp {
         }
         self.undo.record_appended_sheet(&self.wb, prev_focus);
         self.switch_sheet_view(index);
-        self.selected_sheets.clear();
+        self.interaction.selected_sheets.clear();
         self.sel = (0, 0);
         self.sel_end = (0, 0);
         self.refresh_after_sheet_change();
@@ -1639,7 +1639,7 @@ impl SheetApp {
             h
         };
         let data_sig = (
-            self.wb_epoch,
+            self.workspace.wb_epoch,
             self.doc_gen,
             self.sheet_idx,
             scope_all,

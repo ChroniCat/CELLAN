@@ -950,8 +950,8 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let make_app = || {
             let mut app = SheetApp::new_with_context(&ctx, None);
-            app.show_start = false;
-            app.has_open_workbook = true;
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
             let sh = app.wb.sheet_mut(0);
             for (r, label, amount) in [(0, "区域", 0.0), (1, "东", 10.0), (2, "西", 25.0)] {
                 sh.set(r, 0, Cell { value: Value::Text(label.into()), formula: None });

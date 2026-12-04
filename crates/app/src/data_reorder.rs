@@ -73,7 +73,7 @@ fn plain_room_cut_rejects_new_destination_lease_without_saving_partial_move() {
         guest.sel_end = (height, 0);
         guest.clip_copy(true, &eframe::egui::Context::default());
         let history = guest.undo.depth();
-        let clipboard = guest.clip_stamp.clone();
+        let clipboard = guest.clipboard.clip_stamp.clone();
         // The host presses F2 on B2 just before the guest pastes. The guest
         // hasn't yet processed the lease notification during this UI frame.
         host.sel = (1, 1);
@@ -94,7 +94,7 @@ fn plain_room_cut_rejects_new_destination_lease_without_saving_partial_move() {
             assert_eq!(app.wb.sheet(0).value(1, 1), destination);
         }
         assert_eq!(guest.undo.depth(), history);
-        assert!(guest.clip.as_ref().is_some_and(|clip| clip.cut));
+        assert!(guest.clipboard.clip.as_ref().is_some_and(|clip| clip.cut));
         let path = env.path("saved.xlsx");
         sheetcore::xlsx::save_atomic(&path, &host.wb).unwrap();
         let saved = sheetcore::xlsx::load(&path).unwrap();
@@ -112,7 +112,7 @@ fn plain_room_cut_commits_then_undo_and_redo_restore_both_cells() {
     guest.sel = (1, 0);
     guest.sel_end = guest.sel;
     guest.clip_copy(true, &eframe::egui::Context::default());
-    let clipboard = guest.clip_stamp.clone();
+    let clipboard = guest.clipboard.clip_stamp.clone();
     guest.sel = (1, 1);
     guest.sel_end = guest.sel;
     guest.clip_paste(false, clipboard);
@@ -126,7 +126,7 @@ fn plain_room_cut_commits_then_undo_and_redo_restore_both_cells() {
         sh.value(1, 0) == source && sh.value(1, 1) == dest
     };
     until(&mut host, &mut guest, |h, g| matches(h, true) && matches(g, true));
-    assert!(guest.clip.is_none());
+    assert!(guest.clipboard.clip.is_none());
     assert_eq!(guest.undo.depth().0, 1);
     guest.do_undo(false);
     until(&mut host, &mut guest, |h, g| matches(h, false) && matches(g, false));
@@ -163,7 +163,7 @@ fn filtered_cut_syncs_visible_targets_formulas_and_split_merges_with_undo() {
     guest.sel = (0, 0);
     guest.sel_end = (1, 2);
     guest.clip_copy(true, &eframe::egui::Context::default());
-    let stamp = guest.clip_stamp.clone();
+    let stamp = guest.clipboard.clip_stamp.clone();
     guest.sel = (3, 3);
     guest.sel_end = guest.sel;
     guest.clip_paste(false, stamp);
@@ -224,7 +224,7 @@ fn filtered_cut_names_and_charts_converge_on_host_guest_late_join_and_undo() {
     guest.sel = (0, 0);
     guest.sel_end = (1, 0);
     guest.clip_copy(true, &eframe::egui::Context::default());
-    let stamp = guest.clip_stamp.clone();
+    let stamp = guest.clipboard.clip_stamp.clone();
     guest.switch_sheet_view(1);
     guest.sel = (0, 2);
     guest.sel_end = guest.sel;
@@ -305,7 +305,7 @@ fn rich_cut_room_uses_a_single_commit_and_undo_for_same_text_runs() {
     crate::clear_test_clipboard();
     guest.sel=(0,3);guest.sel_end=guest.sel;
     guest.clip_copy(true,&eframe::egui::Context::default());
-    let stamp=guest.clip_stamp.clone();
+    let stamp=guest.clipboard.clip_stamp.clone();
     guest.sel=(0,4);guest.sel_end=guest.sel;
     guest.clip_paste(false,stamp);
     until(&mut host,&mut guest,|h,g|[h,g].into_iter().all(|a|{
@@ -601,8 +601,8 @@ fn negotiated_sort_and_guarded_undo_converge_through_both_apps() {
     // The host grants a lease just after the guest's last event poll. Reject
     // the entire next sort; a newer optimistic edit at another cell must survive.
     host.editing = Some(super::EditState::new("1".into()));
-    host.edit_sheet = Some(0);
-    host.edit_sel = Some((0,0));
+    host.editor.edit_sheet = Some(0);
+    host.editor.edit_sel = Some((0,0));
     host.net.as_ref().unwrap().request_lock(0,0,0,"H");
     let depth = guest.undo.depth().0;
     guest.send_legacy_sort_for_test((0,0,1,0),0,false);

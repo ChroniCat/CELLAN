@@ -1769,11 +1769,11 @@ mod tests {
         assert!(before.contains(&2) && before.contains(&3) && !before.contains(&1));
         // Keep the active selection in the other table while committing the popup.
         app.sel = (0, 0);
-        app.filter_popup = FilterPopup::open_for_range(
+        app.dialogs.data.filter_popup = FilterPopup::open_for_range(
             app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen,
             right.range, 3, egui::pos2(80.0, 60.0), Some(ctx.clone()),
         );
-        let list = &app.filter_popup.as_ref().unwrap().list;
+        let list = &app.dialogs.data.filter_popup.as_ref().unwrap().list;
         assert_eq!(list.total_rows, 2);
         assert_eq!(list.items, vec![("north".to_string(), true), ("south".to_string(), true)]);
         assert_eq!(list.counts, vec![1, 1]);
@@ -1792,7 +1792,7 @@ mod tests {
             key: egui::Key::Enter, physical_key: None, pressed: true,
             repeat: false, modifiers: egui::Modifiers::NONE,
         }]);
-        assert!(app.filter_popup.is_none());
+        assert!(app.dialogs.data.filter_popup.is_none());
         let sh = app.wb.sheet(0);
         assert_eq!(sh.filter_for_range(left.range), Some(&left));
         let applied = sh.filter_for_range(right.range).unwrap();
@@ -1832,7 +1832,7 @@ mod tests {
             for (r, text) in [(1, "keep"), (2, "keep"), (3, "keep"), (4, "hide")] {
                 sh.set(r, 1, Cell { value: Value::Text(text.into()), formula: None });
             }
-            app.filter_popup = FilterPopup::open_for_range(
+            app.dialogs.data.filter_popup = FilterPopup::open_for_range(
                 app.wb.sheet(0), &app.wb.styles, sys, app.doc_gen, left, 0,
                 egui::pos2(60., 60.), Some(ctx.clone()),
             );
@@ -1848,14 +1848,14 @@ mod tests {
                 let start = std::time::Instant::now();
                 loop {
                     run(app, vec![]);
-                    let popup = app.filter_popup.as_ref().unwrap();
+                    let popup = app.dialogs.data.filter_popup.as_ref().unwrap();
                     if popup.loading.is_none() && popup.meta.is_some() { break; }
                     assert!(start.elapsed() < std::time::Duration::from_secs(10));
                     std::thread::yield_now();
                 }
             };
             refresh(&mut app);
-            let popup = app.filter_popup.as_mut().unwrap();
+            let popup = app.dialogs.data.filter_popup.as_mut().unwrap();
             assert!(popup.date_selected.remove(&(2026, 7, 1)));
             assert!(popup.list.date_include_blanks);
             popup.list.date_include_blanks = false;
@@ -1865,7 +1865,7 @@ mod tests {
             app.recalc_filter_hidden();
             app.doc_gen = app.doc_gen.wrapping_add(1);
             refresh(&mut app);
-            let popup = app.filter_popup.as_ref().unwrap();
+            let popup = app.dialogs.data.filter_popup.as_ref().unwrap();
             assert_eq!(popup.date_selected, [(2026, 7, 2)].into_iter().collect());
             assert!(!popup.list.date_include_blanks);
             // A new day follows the committed default, while both edits remain unchecked.
@@ -1873,14 +1873,14 @@ mod tests {
             sh.set(3, 0, day(3));
             sh.set_style(3, 0, date_style);
             refresh(&mut app);
-            let popup = app.filter_popup.as_ref().unwrap();
+            let popup = app.dialogs.data.filter_popup.as_ref().unwrap();
             assert_eq!(popup.date_selected, [(2026, 7, 2), (2026, 7, 3)].into_iter().collect());
             assert!(!popup.list.date_include_blanks);
             run(&mut app, vec![egui::Event::Key {
                 key: egui::Key::Enter, physical_key: None, pressed: true,
                 repeat: false, modifiers: egui::Modifiers::NONE,
             }]);
-            assert!(app.filter_popup.is_none());
+            assert!(app.dialogs.data.filter_popup.is_none());
             let sh = app.wb.sheet(0);
             assert!(sh.hidden_rows.contains(&1) && sh.hidden_rows.contains(&4));
             assert!(!sh.hidden_rows.contains(&2) && !sh.hidden_rows.contains(&3));
@@ -2018,7 +2018,7 @@ mod tests {
         app.sel = (1, 1);
         app.sel_end = app.sel;
         app.open_adv_filter_dialog();
-        let mut dlg = app.adv_filter_dlg.take().unwrap();
+        let mut dlg = app.dialogs.data.adv_filter_dlg.take().unwrap();
         assert_eq!(dlg.list_range, "B1:B3");
         dlg.criteria_range = "D1:D2".into();
         app.apply_adv_filter_dlg(&dlg).unwrap();
@@ -2045,7 +2045,7 @@ mod tests {
             sh.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
         }
         app.sort_filter_range((0, 1, 2, 1), 1, true);
-        assert!(app.sort_warn_dlg.is_none());
+        assert!(app.dialogs.data.sort_warn_dlg.is_none());
         assert_eq!(app.wb.display_cell(0, 0, 1), "Name");
         assert_eq!(app.wb.display_cell(0, 1, 1), "A");
         assert_eq!(app.wb.display_cell(0, 2, 1), "B");
@@ -2287,7 +2287,7 @@ mod tests {
         }
 
         // 1. 无其他列筛选：金额列共有 6 行（空白 2、18,362.40 共 1、20,000.00 共 3）
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0),
             &app.wb.styles,
             app.wb.date_system,
@@ -2296,7 +2296,7 @@ mod tests {
             egui::pos2(120.0, 80.0),
             Some(ctx.clone()),
         );
-        let st = app.filter_popup.as_ref().expect("amount popup");
+        let st = app.dialogs.data.filter_popup.as_ref().expect("amount popup");
         assert_eq!(st.list.total_rows, 6);
         assert_eq!(st.list.shown_rows, 6);
         assert_eq!(st.list.checked_rows_total, 6);
@@ -2334,7 +2334,7 @@ mod tests {
         assert!(names.iter().any(|s| s == "20,000.00 (3)"), "应显示 20,000.00 计数: {names:?}");
 
         // 搜索 "20,000" 后，shown_rows 收缩为 3，全选行显示搜索结果总计 3
-        app.filter_popup.as_mut().unwrap().search = "20,000".into();
+        app.dialogs.data.filter_popup.as_mut().unwrap().search = "20,000".into();
         let out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2342,7 +2342,7 @@ mod tests {
             },
             |ctx| app.filter_dialog(ctx),
         );
-        let st = app.filter_popup.as_ref().unwrap();
+        let st = app.dialogs.data.filter_popup.as_ref().unwrap();
         assert_eq!(st.list.shown_rows, 3);
         assert_eq!(st.list.total_rows, 6);
         if let Some(upd) = out.platform_output.accesskit_update {
@@ -2365,7 +2365,7 @@ mod tests {
             .unwrap()
             .allows
             .insert(0, ["A".to_string()].into_iter().collect());
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0),
             &app.wb.styles,
             app.wb.date_system,
@@ -2374,7 +2374,7 @@ mod tests {
             egui::pos2(120.0, 80.0),
             Some(ctx.clone()),
         );
-        let st = app.filter_popup.as_ref().unwrap();
+        let st = app.dialogs.data.filter_popup.as_ref().unwrap();
         assert_eq!(st.list.total_rows, 4);
         let casc_pairs: Vec<(&str, u32)> = st
             .list
@@ -2386,7 +2386,7 @@ mod tests {
         assert_eq!(casc_pairs, vec![("", 1), ("18362.4", 1), ("20000", 2)]);
 
         // 3. 日期列（同样受客户="A"级联）：2025年共 4 行（1月 3 行、2月 1 行）
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0),
             &app.wb.styles,
             app.wb.date_system,
@@ -2395,8 +2395,8 @@ mod tests {
             egui::pos2(120.0, 80.0),
             Some(ctx.clone()),
         );
-        app.filter_expanded_years.insert(2025);
-        app.filter_expanded_months.insert((2025, 1));
+        app.dialogs.data.filter_expanded_years.insert(2025);
+        app.dialogs.data.filter_expanded_months.insert((2025, 1));
         let mut date_names: Vec<String> = Vec::new();
         for _ in 0..3 {
             let out = ctx.run(
@@ -2474,7 +2474,7 @@ mod tests {
         }
 
         // 2. 校验下拉面板展示：无不可见空行，合并从格不计入空白，支持按「空格」「空白」搜索
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0),
             &app.wb.styles,
             app.wb.date_system,
@@ -2510,7 +2510,7 @@ mod tests {
             "纵向合并 3 行应计为 3: {names:?}"
         );
 
-        app.filter_popup.as_mut().unwrap().search = "空格".into();
+        app.dialogs.data.filter_popup.as_mut().unwrap().search = "空格".into();
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2518,9 +2518,9 @@ mod tests {
             },
             |ctx| app.filter_dialog(ctx),
         );
-        assert_eq!(app.filter_popup.as_ref().unwrap().list.shown_rows, 2);
+        assert_eq!(app.dialogs.data.filter_popup.as_ref().unwrap().list.shown_rows, 2);
 
-        app.filter_popup.as_mut().unwrap().search = "空白".into();
+        app.dialogs.data.filter_popup.as_mut().unwrap().search = "空白".into();
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2528,7 +2528,7 @@ mod tests {
             },
             |ctx| app.filter_dialog(ctx),
         );
-        assert_eq!(app.filter_popup.as_ref().unwrap().list.shown_rows, 1);
+        assert_eq!(app.dialogs.data.filter_popup.as_ref().unwrap().list.shown_rows, 1);
     }
 
     #[test]
@@ -2630,7 +2630,7 @@ mod tests {
         app.sel_end = (0, 0);
         app.start_filter();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0));
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0),
             &app.wb.styles,
             app.wb.date_system,
@@ -2654,7 +2654,7 @@ mod tests {
         assert!(dd_rect.width() >= 278.0, "default filter popup width should be ~280, got {}", dd_rect.width());
         // Type "CE2868" into focused search box and press Enter
         run(&mut app, vec![egui::Event::Text("CE2868".into())]);
-        assert_eq!(app.filter_popup.as_ref().unwrap().search, "CE2868");
+        assert_eq!(app.dialogs.data.filter_popup.as_ref().unwrap().search, "CE2868");
         run(
             &mut app,
             vec![egui::Event::Key {
@@ -2665,7 +2665,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert!(app.filter_popup.is_none(), "pressing Enter in search box must apply and close popup");
+        assert!(app.dialogs.data.filter_popup.is_none(), "pressing Enter in search box must apply and close popup");
         let sh = app.wb.sheet(0);
         assert!(!sh.hidden_rows.contains(&1), "CE2868-1 must stay visible");
         assert!(!sh.hidden_rows.contains(&2), "CE2868-2 must stay visible");
@@ -2741,16 +2741,16 @@ mod tests {
         };
 
         // Case A: Search "空白" + Enter -> blanks only!
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
         );
         run(&mut app, vec![]);
         run(&mut app, vec![]);
-        assert!(app.filter_popup.as_ref().unwrap().date_mode);
-        assert!(app.filter_popup.as_ref().unwrap().list.date_include_blanks);
+        assert!(app.dialogs.data.filter_popup.as_ref().unwrap().date_mode);
+        assert!(app.dialogs.data.filter_popup.as_ref().unwrap().list.date_include_blanks);
         run(&mut app, vec![egui::Event::Text("空白".into())]);
         run(&mut app, vec![enter_ev()]);
-        assert!(app.filter_popup.is_none());
+        assert!(app.dialogs.data.filter_popup.is_none());
         {
             let sh = app.wb.sheet(0);
             let f = sh.filter.as_ref().unwrap();
@@ -2763,12 +2763,12 @@ mod tests {
 
         // Case B: Reopen popup on blanks-only column -> date_selected empty, date_include_blanks true;
         // then select (2026, 7, 12) + Enter -> dates OR blanks!
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
         );
         run(&mut app, vec![]);
         {
-            let pop = app.filter_popup.as_mut().unwrap();
+            let pop = app.dialogs.data.filter_popup.as_mut().unwrap();
             assert!(pop.date_selected.is_empty(), "blanks-only filter must not pre-check dates");
             assert!(pop.list.date_include_blanks);
             pop.date_selected.insert((2026, 7, 12));
@@ -2783,7 +2783,7 @@ mod tests {
         }
 
         // Case C: Search "2026/7/12" + Enter -> ONLY 2026-07-12 visible (blank hidden!)
-        app.filter_popup = FilterPopup::open_with_styles(
+        app.dialogs.data.filter_popup = FilterPopup::open_with_styles(
             app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
         );
         run(&mut app, vec![]);
@@ -2962,7 +2962,7 @@ mod tests {
         let mut pop = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, egui::pos2(60.0, 60.0)).unwrap();
         pop.list.popup_width = 360.0;
         pop.ops_open = true;
-        app.filter_popup = Some(pop);
+        app.dialogs.data.filter_popup = Some(pop);
         let _ = run(&mut app, vec![]);
         let out = run(&mut app, vec![]);
         let dd_rect = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))).unwrap();
@@ -2980,7 +2980,7 @@ mod tests {
         seed_stale_date_group(&mut app);
         let mut pop = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, egui::pos2(20.0, 20.0)).unwrap();
         pop.top_dlg = Some((true, false, 1));
-        app.filter_popup = Some(pop);
+        app.dialogs.data.filter_popup = Some(pop);
         let _ = run(&mut app, vec![]);
         let out = run(&mut app, vec![]);
         let dd_rect = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))).unwrap();
@@ -2997,7 +2997,7 @@ mod tests {
         seed_stale_date_group(&mut app);
         let mut pop = FilterPopup::open(app.wb.sheet(0), app.doc_gen, 0, egui::pos2(20.0, 20.0)).unwrap();
         pop.crit_dlg = Some((CmpOp::Ge, "50".into(), String::new()));
-        app.filter_popup = Some(pop);
+        app.dialogs.data.filter_popup = Some(pop);
         let _ = run(&mut app, vec![]);
         let out = run(&mut app, vec![]);
         let dd_rect = ctx.memory(|m| m.area_rect(egui::Id::new("filter_dd"))).unwrap();
@@ -3069,14 +3069,14 @@ mod tests {
             app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen, 0, egui::pos2(60.0, 60.0), Some(ctx.clone()),
         ).unwrap();
         pop.color_open = true;
-        app.filter_popup = Some(pop);
+        app.dialogs.data.filter_popup = Some(pop);
 
         // 1. Single-click yellow swatch applies immediately AND keeps popup open
         let _ = run(&mut app, vec![]);
         let out = run(&mut app, vec![]);
         let y_pos = a11y_contains(&out, "#FFF2CC").expect("yellow swatch should exist");
         click(&mut app, y_pos);
-        assert!(app.filter_popup.is_some(), "popup stays open for multi-color selection");
+        assert!(app.dialogs.data.filter_popup.is_some(), "popup stays open for multi-color selection");
         assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
         assert!(app.wb.sheet(0).hidden_rows.contains(&2));
         assert!(app.wb.sheet(0).hidden_rows.contains(&3));
@@ -3180,7 +3180,7 @@ mod tests {
                 |ctx| app.filter_dialog(ctx),
             );
         };
-        app.filter_popup = Some(pop);
+        app.dialogs.data.filter_popup = Some(pop);
         run(&mut app, vec![]);
         run(&mut app, vec![]);
         run(&mut app, vec![egui::Event::Text("客户甲".into())]);

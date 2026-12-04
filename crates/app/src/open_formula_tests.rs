@@ -329,7 +329,7 @@ fn open_password_set_before_parking_survives_arrival_of_recalculated_xlsx() {
     deliver_calculation(worker, deliver);
     app.poll_open();
     assert!(app.wb.encryption.is_none() && !app.wb.dirty);
-    let TabSlot::Parked(owner) = &app.tabs[0] else {
+    let TabSlot::Parked(owner) = &app.workspace.tabs[0] else {
         panic!("打开的文档应在后台标签页")
     };
     assert!(owner.core.tasks.open_rx.is_none(), "结果应在切回标签前就完成");

@@ -1000,8 +1000,8 @@ mod tests {
         let env = TestEnv::new("pivot-deferred-layout");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.seed_pivot_demo_data();
         for _ in 0..2 {
             app.sheet_idx = 0;

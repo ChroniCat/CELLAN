@@ -342,7 +342,7 @@ impl SheetApp {
     }
 
     pub(super) fn start_replace_scan(&mut self) {
-        self.find_scan = None;
+        self.find_jobs.find_scan = None;
         if self.find.find.is_empty() {
             if self.find.has_format_filter() {
                 self.status = "仅按格式查找不支持空关键词替换，请先输入要查找的内容".into();
@@ -354,7 +354,7 @@ impl SheetApp {
             return;
         }
         self.ensure_navigation(true);
-        let Some(nav) = self.find_navigation.as_ref() else { return };
+        let Some(nav) = self.find_jobs.find_navigation.as_ref() else { return };
         // A reused index can have identical displayed hits after pre-command
         // edits (e.g. a formula replaced by the same literal value). Guard the
         // transaction with the actual input when the user requested Replace All.
@@ -363,10 +363,10 @@ impl SheetApp {
         } else {
             self.search_workbook(&nav.query)
         };
-        let nav = self.find_navigation.as_mut().unwrap();
+        let nav = self.find_jobs.find_navigation.as_mut().unwrap();
         nav.pending = None;
         nav.summary = None;
-        self.find_scan = Some(Replacement {
+        self.find_jobs.find_scan = Some(Replacement {
             snapshot,
             gate: nav.gate,
             query: Arc::clone(&nav.query),
@@ -391,7 +391,7 @@ impl SheetApp {
         }
         for (&si, (_, keys)) in sheets {
             if !keys.is_empty() {
-                self.replace_broadcast
+                self.find_jobs.replace_broadcast
                     .push_back((si, keys.clone(), 0));
             }
         }
@@ -400,23 +400,23 @@ impl SheetApp {
 
     /// 按每帧 8,192 格预算流式生成并发送超大批量「全部替换」的协同 CRDT Op；仍有剩余分片时返回 `true`。
     pub(super) fn drain_replace_broadcast(&mut self) -> bool {
-        if self.replace_broadcast.is_empty() {
+        if self.find_jobs.replace_broadcast.is_empty() {
             return false;
         }
         let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) else {
-            self.replace_broadcast.clear();
+            self.find_jobs.replace_broadcast.clear();
             return false;
         };
         const FRAME_BUDGET: usize = 16 * sheetcore::sync::LIVE_OP_BATCH; // 8,192 格/帧（< 1.5ms）
         let blank = sheetcore::Cell::default();
         let mut sent = 0usize;
         while sent < FRAME_BUDGET {
-            let Some((si, keys, cursor)) = self.replace_broadcast.front_mut() else {
+            let Some((si, keys, cursor)) = self.find_jobs.replace_broadcast.front_mut() else {
                 break;
             };
             let si = *si;
             let Some(sh) = self.wb.sheets.get(si) else {
-                self.replace_broadcast.pop_front();
+                self.find_jobs.replace_broadcast.pop_front();
                 continue;
             };
             let end = (*cursor + sheetcore::sync::LIVE_OP_BATCH).min(keys.len());
@@ -433,15 +433,15 @@ impl SheetApp {
                 net.broadcast_ops(ops);
             }
             if *cursor >= keys.len() {
-                self.replace_broadcast.pop_front();
+                self.find_jobs.replace_broadcast.pop_front();
             }
         }
-        !self.replace_broadcast.is_empty()
+        !self.find_jobs.replace_broadcast.is_empty()
     }
 
     pub(super) fn poll_find_scan(&mut self) {
         let _ = self.drain_replace_broadcast();
-        let Some(scan) = &self.find_scan else { return };
+        let Some(scan) = &self.find_jobs.find_scan else { return };
         let current = self.navigation_query();
         if !scan.query.same_scope(&current) {
             self.cancel_find_scan();
@@ -458,14 +458,14 @@ impl SheetApp {
             return;
         }
         self.finish_navigation_index();
-        let Some(nav) = &self.find_navigation else { self.cancel_find_scan(); return };
-        if !Arc::ptr_eq(&nav.query, &self.find_scan.as_ref().unwrap().query) {
+        let Some(nav) = &self.find_jobs.find_navigation else { self.cancel_find_scan(); return };
+        if !Arc::ptr_eq(&nav.query, &self.find_jobs.find_scan.as_ref().unwrap().query) {
             self.cancel_find_scan();
             return;
         }
         if nav.receiver.is_some() { return; }
         let hits = nav.hits.clone();
-        let scan = self.find_scan.as_ref().unwrap();
+        let scan = self.find_jobs.find_scan.as_ref().unwrap();
         let large = hits.len() > 1024;
         let plan = if let Some(rx) = &scan.worker {
             match rx.try_recv() {
@@ -489,7 +489,7 @@ impl SheetApp {
             if large {
                 // A cancelled result is freed by the sender even if it is already ready.
                 let (tx, rx) = mpsc::sync_channel(0);
-                self.find_scan.as_mut().unwrap().worker = Some(rx);
+                self.find_jobs.find_scan.as_mut().unwrap().worker = Some(rx);
                 self.status = "正在准备全部替换，可点“取消”…".into();
                 std::thread::spawn(move || { if let Some(plan) = prepare() { let _ = tx.send(plan); } });
                 return;
@@ -505,7 +505,7 @@ impl SheetApp {
                 let live = self.wb.sheet(si);
                 let Some(skip) = live.rebase_replacement(plan.before.sheet(si), prepared, keys,
                     !self.find.in_formula, &self.wb.styles, &plan.before.styles) else {
-                    self.find_scan.as_mut().unwrap().worker = None;
+                    self.find_jobs.find_scan.as_mut().unwrap().worker = None;
                     std::thread::spawn(move || drop(plan));
                     return;
                 };
@@ -517,12 +517,12 @@ impl SheetApp {
             }
             if self.keys_overlap_any_pivot(si, keys) {
                 self.status = "全部替换命中的数据透视表单元格不可修改，请缩小替换范围".into();
-                self.find_scan = None;
+                self.find_jobs.find_scan = None;
                 std::thread::spawn(move || drop(plan));
                 return;
             }
             if !self.write_preflight_on(si, keys, "全部替换") {
-                self.find_scan = None;
+                self.find_jobs.find_scan = None;
                 std::thread::spawn(move || drop(plan));
                 return;
             }
@@ -535,7 +535,7 @@ impl SheetApp {
             if plan.changes == 0 { plan.history = None; }
             plan.sheets.retain(|_,(_,keys)| !keys.is_empty());
         }
-        self.find_scan = None;
+        self.find_jobs.find_scan = None;
         for (&si, (prepared, keys)) in &mut plan.sheets {
             if large { self.wb.sheet_mut(si).take_row_changes(prepared); }
             else {
@@ -641,7 +641,7 @@ impl SheetApp {
         self.sel = (hit.row, hit.col);
         self.sel_end = self.sel;
         self.doc.view.extra_sel.clear();
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         self.find.observed_sel = Some(self.current_sel_signature());
         self.find.scroll_to_hit = Some(hit);
         self.ensure_visible();
@@ -661,7 +661,7 @@ impl SheetApp {
         self.sel = (hit.row, hit.col);
         self.sel_end = (hit.row, hit.col);
         self.doc.view.extra_sel.clear();
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         self.find.observed_sel = Some(self.current_sel_signature());
         self.ensure_visible();
         if let Some((i, total)) = rank {
@@ -703,7 +703,7 @@ impl SheetApp {
         }
         self.ensure_navigation(true);
         let hits = {
-            let Some(nav) = self.find_navigation.as_ref() else {
+            let Some(nav) = self.find_jobs.find_navigation.as_ref() else {
                 return 0;
             };
             if nav.receiver.is_some() {
@@ -748,7 +748,7 @@ impl SheetApp {
         self.sel = first;
         self.sel_end = first;
         self.doc.view.extra_sel = coords[1..].iter().map(|&(r, c)| (r, c, r, c)).collect();
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         self.find.observed_sel = Some(self.current_sel_signature());
         self.ensure_visible();
         let selected = coords.len();
@@ -824,11 +824,11 @@ impl SheetApp {
         }
         let query = self.navigation_query();
         if self
-            .find_navigation
+            .find_jobs.find_navigation
             .as_ref()
             .is_none_or(|n| !n.current(&query, &self.wb))
         {
-            self.find_navigation = None;
+            self.find_jobs.find_navigation = None;
             self.find.hits = 0;
             let count: usize = self
                 .wb
@@ -862,14 +862,14 @@ impl SheetApp {
                 });
                 nav.receiver = Some(rx);
             }
-            self.find_navigation = Some(nav);
+            self.find_jobs.find_navigation = Some(nav);
         }
         self.finish_navigation_index();
     }
 
     pub(super) fn find_summary(&mut self, list: bool) {
         if list {
-            self.find_scan = None;
+            self.find_jobs.find_scan = None;
         }
         if !self.find.has_query() {
             if !list {
@@ -879,11 +879,11 @@ impl SheetApp {
             return;
         }
         self.find.record_history();
-        if let Some(nav) = self.find_navigation.as_mut() {
+        if let Some(nav) = self.find_jobs.find_navigation.as_mut() {
             nav.pending = None;
         }
         self.ensure_navigation(list);
-        let Some(nav) = self.find_navigation.as_mut() else {
+        let Some(nav) = self.find_jobs.find_navigation.as_mut() else {
             return;
         };
         nav.pending = None;
@@ -896,7 +896,7 @@ impl SheetApp {
     }
 
     fn show_find_summary(&mut self, list: bool) {
-        let Some(nav) = self.find_navigation.as_ref() else {
+        let Some(nav) = self.find_jobs.find_navigation.as_ref() else {
             return;
         };
         self.find.hits = nav.hits.len();
@@ -930,7 +930,7 @@ impl SheetApp {
 
     /// Only display completed hits for the search currently shown in the form.
     pub(super) fn current_find_hits(&self) -> Option<Arc<Vec<Hit>>> {
-        let nav = self.find_navigation.as_ref()?;
+        let nav = self.find_jobs.find_navigation.as_ref()?;
         if nav.receiver.is_some() || !self.find.has_query() {
             return None;
         }
@@ -942,7 +942,7 @@ impl SheetApp {
     /// Only display a completed count for the search currently shown in the form.
     #[cfg(test)]
     pub(super) fn current_find_count(&self) -> Option<usize> {
-        let nav = self.find_navigation.as_ref()?;
+        let nav = self.find_jobs.find_navigation.as_ref()?;
         if nav.receiver.is_some() || !self.find.has_query() {
             return None;
         }
@@ -952,7 +952,7 @@ impl SheetApp {
     }
 
     pub(super) fn is_find_indexing(&self) -> bool {
-        self.find_navigation
+        self.find_jobs.find_navigation
             .as_ref()
             .is_some_and(|nav| nav.receiver.is_some())
     }
@@ -971,7 +971,7 @@ impl SheetApp {
     }
 
     pub(super) fn indexing_find_summary(&self) -> bool {
-        self.find_navigation
+        self.find_jobs.find_navigation
             .as_ref()
             .is_some_and(|nav| nav.summary.is_some())
     }
@@ -983,7 +983,7 @@ impl SheetApp {
         self.find.record_history();
         self.ensure_navigation(true);
         let cur = self.find_cursor();
-        let Some(nav) = self.find_navigation.as_mut() else {
+        let Some(nav) = self.find_jobs.find_navigation.as_mut() else {
             return;
         };
         nav.summary = None;
@@ -1025,7 +1025,7 @@ impl SheetApp {
                 status: self.status.clone(),
                 steps,
             };
-            self.find_navigation.as_mut().unwrap().pending = Some(pending);
+            self.find_jobs.find_navigation.as_mut().unwrap().pending = Some(pending);
         }
     }
 
@@ -1034,7 +1034,7 @@ impl SheetApp {
             return false;
         }
         let current = self.navigation_query();
-        if self.find_scan.as_ref().is_some_and(|r| Arc::ptr_eq(&r.query, &nav.query)) {
+        if self.find_jobs.find_scan.as_ref().is_some_and(|r| Arc::ptr_eq(&r.query, &nav.query)) {
             return nav.query.same_request(&current);
         }
         nav.current(&current, &self.wb)
@@ -1042,17 +1042,17 @@ impl SheetApp {
 
     pub(super) fn poll_navigation(&mut self, ctx: &egui::Context) {
         if self
-            .find_navigation
+            .find_jobs.find_navigation
             .as_ref()
             .is_some_and(|nav| nav.receiver.is_some() && !self.accepts_pending_index(nav))
         {
-            self.find_navigation = None;
+            self.find_jobs.find_navigation = None;
             return;
         }
         self.finish_navigation_index();
-        if self.find_scan.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
+        if self.find_jobs.find_scan.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
         if self
-            .find_navigation
+            .find_jobs.find_navigation
             .as_ref()
             .is_some_and(|n| n.receiver.is_some())
         {
@@ -1062,7 +1062,7 @@ impl SheetApp {
 
     fn finish_navigation_index(&mut self) {
         let Some(rx) = self
-            .find_navigation
+            .find_jobs.find_navigation
             .as_ref()
             .and_then(|nav| nav.receiver.as_ref())
         else {
@@ -1072,16 +1072,16 @@ impl SheetApp {
             Ok(hits) => hits,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.find_navigation = None;
+                self.find_jobs.find_navigation = None;
                 return;
             }
         };
-        if !self.accepts_pending_index(self.find_navigation.as_ref().unwrap()) {
-            self.find_navigation = None;
+        if !self.accepts_pending_index(self.find_jobs.find_navigation.as_ref().unwrap()) {
+            self.find_jobs.find_navigation = None;
             return;
         }
         let cur = self.find_cursor();
-        let nav = self.find_navigation.as_mut().unwrap();
+        let nav = self.find_jobs.find_navigation.as_mut().unwrap();
         nav.receiver = None;
         nav.hits = Arc::new(hits);
         self.find.hits = nav.hits.len();
@@ -1149,7 +1149,7 @@ mod tests {
         app.find.scope = 2;
         app.find.find = "0.5".into();
         app.ensure_navigation(true);
-        let original = app.find_navigation.as_ref().unwrap().query.clone();
+        let original = app.find_jobs.find_navigation.as_ref().unwrap().query.clone();
         let mut percentage = app.wb.styles.get(0).clone();
         percentage.format = "0%".into();
         let percent = app.wb.styles.intern(percentage);
@@ -1157,19 +1157,19 @@ mod tests {
         app.wb.sheets[0].set(8,0,text("0.5"));
         app.wb.sheets[1].set(5,0,text("0.5"));
         app.doc_gen += 1;
-        app.wb_epoch += 1;
+        app.workspace.wb_epoch += 1;
         app.wb.sheets[0].set(5,0,value(None)); // same displayed value before Replace All
         app.ensure_navigation(true);
-        assert!(Arc::ptr_eq(&original, &app.find_navigation.as_ref().unwrap().query));
+        assert!(Arc::ptr_eq(&original, &app.find_jobs.find_navigation.as_ref().unwrap().query));
         app.find.replace = "7".into();
         app.start_replace_scan();
         assert_eq!(app.wb.sheets[0].value(5,0), Value::Number(7.0));
         app.find.find = "700%".into();
         app.ensure_navigation(true);
-        assert!(app.find_navigation.as_ref().unwrap().hits.is_empty());
+        assert!(app.find_jobs.find_navigation.as_ref().unwrap().hits.is_empty());
         app.wb.sheets[0].set_style(5,0,percent);
         app.ensure_navigation(true);
-        assert_eq!(app.find_navigation.as_ref().unwrap().hits.len(), 1);
+        assert_eq!(app.find_jobs.find_navigation.as_ref().unwrap().hits.len(), 1);
     }
 
     #[test]
@@ -1185,7 +1185,7 @@ mod tests {
         app.ensure_navigation(true);
         // Stage worker completion so a real inbound Ops batch deterministically
         // lands after the search snapshot and before the replacement transaction.
-        let nav = app.find_navigation.as_mut().unwrap();
+        let nav = app.find_jobs.find_navigation.as_mut().unwrap();
         let (tx, rx) = mpsc::channel();
         nav.receiver = Some(rx);
         let hits = nav.query.all(&nav.snapshot, &AtomicBool::new(false));
@@ -1202,12 +1202,12 @@ mod tests {
             op(0, 1, 0, "old updated by collaborator"), op(0, 2, 0, "old added during scan"),
         ]));
         app.poll_net();
-        app.wb_epoch += 1;
+        app.workspace.wb_epoch += 1;
         app.poll_find_scan();
-        assert!(app.find_scan.is_some());
+        assert!(app.find_jobs.find_scan.is_some());
         tx.send(hits).unwrap();
         app.poll_find_scan();
-        assert!(app.find_scan.is_none());
+        assert!(app.find_jobs.find_scan.is_none());
         assert_eq!(app.wb.sheets[0].get(0, 0).as_deref(), Some(&text("new")));
         assert_eq!(app.wb.sheets[0].get(1, 0).as_deref(), Some(&text("old updated by collaborator")));
         assert_eq!(app.wb.sheets[0].get(2, 0).as_deref(), Some(&text("old added during scan")));
@@ -1230,11 +1230,11 @@ mod tests {
             app.replace_all();
             wait_for_index(app);
             app.poll_find_scan();
-            assert!(app.find_scan.as_ref().unwrap().worker.is_some());
+            assert!(app.find_jobs.find_scan.as_ref().unwrap().worker.is_some());
         };
         let finish = |app: &mut SheetApp| {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while app.find_scan.is_some() { app.poll_find_scan(); assert!(std::time::Instant::now()<until); std::thread::yield_now(); }
+            while app.find_jobs.find_scan.is_some() { app.poll_find_scan(); assert!(std::time::Instant::now()<until); std::thread::yield_now(); }
         };
         stage(&mut app);
         app.cancel_find_scan();
@@ -1274,12 +1274,12 @@ mod tests {
         app.replace_all();
         let mut worst = start.elapsed();
         let mut commit = Default::default();
-        while app.find_scan.is_some() {
+        while app.find_jobs.find_scan.is_some() {
             let tick = std::time::Instant::now();
             app.poll_find_scan();
             let elapsed = tick.elapsed();
             worst = worst.max(elapsed);
-            if app.find_scan.is_none() { commit = elapsed; }
+            if app.find_jobs.find_scan.is_none() { commit = elapsed; }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(app.wb.sheets[0].get(rows-1,0).as_deref(),Some(&text("new")));
@@ -1290,7 +1290,7 @@ mod tests {
     fn wait_for_index(app: &mut SheetApp) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app
-            .find_navigation
+            .find_jobs.find_navigation
             .as_ref()
             .is_some_and(|nav| nav.receiver.is_some())
         {
@@ -1330,7 +1330,7 @@ mod tests {
         wait_for_index(&mut app);
         assert_eq!(app.find.hits, 3);
         assert!(app.status.contains("第 2/3"));
-        let query = app.find_navigation.as_ref().unwrap().query.clone();
+        let query = app.find_jobs.find_navigation.as_ref().unwrap().query.clone();
         app.find_next(false);
         assert_eq!(app.sel, (11_000, 0));
         app.find_next(false);
@@ -1338,7 +1338,7 @@ mod tests {
         assert!(app.status.contains("回到开头"));
         assert!(Arc::ptr_eq(
             &query,
-            &app.find_navigation.as_ref().unwrap().query
+            &app.find_jobs.find_navigation.as_ref().unwrap().query
         ));
 
         app.wb.sheet_mut(0).set(11_000, 0, text("gone"));
@@ -1366,7 +1366,7 @@ mod tests {
         app.find.find = "target".into();
         app.ensure_navigation(true);
         // Hold the result until an unrelated save has written the status bar.
-        let nav = app.find_navigation.as_mut().unwrap();
+        let nav = app.find_jobs.find_navigation.as_mut().unwrap();
         let (tx, rx) = mpsc::channel();
         nav.receiver = Some(rx);
         let expected_hits = (*nav.hits).clone();
@@ -1383,7 +1383,7 @@ mod tests {
         assert!(app.find.find_all_open && app.find.find_all[1].sheet == 1);
         assert!(Arc::ptr_eq(
             &app.find.find_all,
-            &app.find_navigation.as_ref().unwrap().hits
+            &app.find_jobs.find_navigation.as_ref().unwrap().hits
         ));
     }
 
@@ -1440,31 +1440,31 @@ mod tests {
 
         // 1. Ordinary edit on sheet 1 must NOT invalidate sheet-0 find navigation cache.
         app.ensure_navigation(true);
-        let original = app.find_navigation.as_ref().unwrap().query.clone();
+        let original = app.find_jobs.find_navigation.as_ref().unwrap().query.clone();
         app.wb.sheets[1].set(0, 0, text("unrelated"));
         app.doc_gen += 1;
         app.ensure_navigation(true);
-        assert!(Arc::ptr_eq(&original, &app.find_navigation.as_ref().unwrap().query));
+        assert!(Arc::ptr_eq(&original, &app.find_jobs.find_navigation.as_ref().unwrap().query));
 
         // 2. Pending background find index is discarded when wb.coord_epoch() advances.
         let (tx, rx) = mpsc::channel();
-        let stale_hits = (*app.find_navigation.as_ref().unwrap().hits).clone();
-        app.find_navigation.as_mut().unwrap().receiver = Some(rx);
+        let stale_hits = (*app.find_jobs.find_navigation.as_ref().unwrap().hits).clone();
+        app.find_jobs.find_navigation.as_mut().unwrap().receiver = Some(rx);
         app.sel = (0, 0);
         app.find_next(false);
         let cursor = app.sel;
         apply_structural_wb(&mut app.wb, 1, &Structural::InsertRows { at: 0, n: 1 });
         tx.send(stale_hits).unwrap();
         app.poll_navigation(&ctx);
-        assert!(app.find_navigation.is_none());
+        assert!(app.find_jobs.find_navigation.is_none());
         assert_eq!(app.sel, cursor);
 
         // 3. Background Replace All worker is cancelled cleanly when wb.coord_epoch() advances.
         app.start_replace_scan();
-        assert!(app.find_scan.as_ref().unwrap().worker.is_some());
+        assert!(app.find_jobs.find_scan.as_ref().unwrap().worker.is_some());
         apply_structural_wb(&mut app.wb, 1, &Structural::InsertCols { at: 0, n: 1 });
         app.poll_find_scan();
-        assert!(app.find_scan.is_none());
+        assert!(app.find_jobs.find_scan.is_none());
         assert!(app.status.contains("已取消替换"), "{}", app.status);
         assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("old".into()));
         assert_eq!(app.undo.depth(), (0, 0));
@@ -2457,7 +2457,7 @@ mod tests {
         app.find.scope = 1;
         app.find.session_rect = None;
         app.find.session_rects.clear();
-        app.find_navigation = None;
+        app.find_jobs.find_navigation = None;
         let wb_hits = app.find_hits();
         assert_eq!(
             wb_hits,
@@ -2498,7 +2498,7 @@ mod tests {
         app.doc.view.extra_sel = vec![(0, 2, 4, 2)];
         app.find.session_rect = None;
         app.find.session_rects.clear();
-        app.find_navigation = None;
+        app.find_jobs.find_navigation = None;
         let cmt_hits = app.find_hits();
         assert_eq!(cmt_hits, vec![Hit { sheet: 0, row: 0, col: 0 }]);
         app.ensure_navigation(true);
@@ -2816,7 +2816,7 @@ mod tests {
         assert_eq!(app.wb.sheets[0].value(80, 0), Value::Text("REPLACED".into()));
         app.replace_all();
         let finish_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.find_scan.is_some() {
+        while app.find_jobs.find_scan.is_some() {
             app.poll_find_scan();
             assert!(std::time::Instant::now() < finish_deadline);
             std::thread::yield_now();

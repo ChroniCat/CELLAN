@@ -351,9 +351,9 @@ impl SheetApp {
         self.sel = first_anchor;
         self.sel_end = first_anchor;
         self.doc.view.extra_sel.clear();
-        self.chart_sel = None;
-        self.tb_sel = None;
-        self.pic_sel = Some(last_idx);
+        self.interaction.chart_sel = None;
+        self.interaction.tb_sel = None;
+        self.interaction.pic_sel = Some(last_idx);
         self.pic_commit(&label, before);
 
         let failed = paths.len().saturating_sub(inserted);
@@ -510,9 +510,9 @@ impl SheetApp {
 
         self.wb.cell_images.insert(id.clone(), asset.clone());
         self.wb.retired_cell_images.remove(&id);
-        self.pic_sel = None;
-        if self.pic_crop_dlg == Some(i) {
-            self.pic_crop_dlg = None;
+        self.interaction.pic_sel = None;
+        if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
         self.sel = anchor;
         self.sel_end = anchor;
@@ -584,9 +584,9 @@ impl SheetApp {
             sh.charts_dirty |= !depths.is_empty();
             depths
         };
-        self.pic_sel = None;
-        if self.pic_crop_dlg == Some(i) {
-            self.pic_crop_dlg = None;
+        self.interaction.pic_sel = None;
+        if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
         self.pic_commit_layers("删除图片", before, depths);
         self.status = "已删除图片（可撤销）".into();
@@ -637,9 +637,9 @@ impl SheetApp {
             let pic = sh.pictures.remove(i);
             sh.pictures.insert(target, pic);
         }
-        self.pic_sel = Some(target);
-        if self.pic_crop_dlg == Some(i) {
-            self.pic_crop_dlg = Some(target);
+        self.interaction.pic_sel = Some(target);
+        if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
+            self.dialogs.collab_chart_app.pic_crop_dlg = Some(target);
         }
         self.pic_commit_layers(if to_front { "图片置顶" } else { "图片置底" }, before,chart_depths);
         self.status = if to_front { "已将图片置于顶层" } else { "已将图片置于底层" }.into();
@@ -665,7 +665,7 @@ impl SheetApp {
             sh.pictures.push(dup);
             sh.pictures.len() - 1
         };
-        self.pic_sel = Some(new_idx);
+        self.interaction.pic_sel = Some(new_idx);
         self.pic_commit("复制图片", before);
         self.status = "已复制图片副本（可撤销）".into();
     }
@@ -696,9 +696,9 @@ impl SheetApp {
 
     /// 图片裁剪与旋转设置对话框
     pub(crate) fn pic_crop_dialog(&mut self, ctx: &egui::Context) {
-        let Some(idx) = self.pic_crop_dlg else { return };
+        let Some(idx) = self.dialogs.collab_chart_app.pic_crop_dlg else { return };
         let Some(pic_snapshot) = self.wb.sheet(self.sheet_idx).pictures.get(idx).cloned() else {
-            self.pic_crop_dlg = None;
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
             return;
         };
         let mut crop = pic_snapshot.crop;
@@ -780,7 +780,7 @@ impl SheetApp {
             open = false;
         }
         if !open {
-            self.pic_crop_dlg = None;
+            self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
     }
 
@@ -852,14 +852,14 @@ impl SheetApp {
             sheetcore::tx::RecalcScope::None,
             false,
         );
-        self.tb_sel = Some(idx);
+        self.interaction.tb_sel = Some(idx);
         self.status = format!("已插入{}：可在对话框中编辑文字与样式", kind.label());
     }
 
     /// 选中的文本框进编辑对话框
     pub(crate) fn tb_open_edit(&mut self, idx: usize) {
         if let Some(tb) = self.wb.sheet(self.sheet_idx).textboxes.get(idx).cloned() {
-            self.tb_dlg = Some((idx, tb));
+            self.dialogs.collab_chart_app.tb_dlg = Some((idx, tb));
         }
     }
 
@@ -914,7 +914,7 @@ impl SheetApp {
         tbs: &[sheetcore::textbox::TextBox],
     ) -> Option<TbDrag> {
         // 1) 已选中文本框的手柄
-        if let Some(i) = self.tb_sel {
+        if let Some(i) = self.interaction.tb_sel {
             if let Some((_, (x, y, w, h))) = rects.iter().find(|(k, _)| *k == i) {
                 let r = Rect::from_min_size(egui::pos2(*x, *y), Vec2::new(*w, *h));
                 if let Some(mode) = chart_handle_at(r, pos) {
@@ -929,7 +929,7 @@ impl SheetApp {
             }
         }
         // 2) 绘制模式：mode 5 表示拖动右下角，起始矩形退化为点，首帧新建后固定 idx 避免每帧重复插入
-        if self.tb_insert {
+        if self.interaction.tb_insert {
             return Some(TbDrag {
                 idx: usize::MAX,
                 mode: 5,
@@ -942,7 +942,7 @@ impl SheetApp {
         for (i, (x, y, w, h)) in rects.iter().rev() {
             let r = Rect::from_min_size(egui::pos2(*x, *y), Vec2::new(*w, *h));
             if r.contains(pos) {
-                self.tb_sel = Some(*i);
+                self.interaction.tb_sel = Some(*i);
                 return Some(TbDrag {
                     idx: *i,
                     mode: 0,
@@ -959,7 +959,7 @@ impl SheetApp {
     pub(crate) fn tb_drag_update(&mut self, d: &mut TbDrag, pos: egui::Pos2) {
         let dx = pos.x - d.start.x;
         let dy = pos.y - d.start.y;
-        let (mut x0, mut y0, mut x1, mut y1) = if d.idx == usize::MAX || (self.tb_insert && d.mode == 5) {
+        let (mut x0, mut y0, mut x1, mut y1) = if d.idx == usize::MAX || (self.interaction.tb_insert && d.mode == 5) {
             (
                 d.start.x.min(pos.x),
                 d.start.y.min(pos.y),
@@ -1014,7 +1014,7 @@ impl SheetApp {
             sh.textboxes_dirty = true;
             let new_idx = sh.textboxes.len() - 1;
             d.idx = new_idx;
-            self.tb_sel = Some(new_idx);
+            self.interaction.tb_sel = Some(new_idx);
         } else if let Some(tb) = sh.textboxes.get_mut(d.idx) {
             tb.set_rect_px(&cols, &rows, x0, y0, x1 - x0, y1 - y0);
             sh.textboxes_dirty = true;
@@ -1027,7 +1027,7 @@ impl SheetApp {
             // 绘制模式：拖出来的就是最后一个
             if let Some(last) = self.wb.sheet(self.sheet_idx).textboxes.len().checked_sub(1) {
                 d.idx = last;
-                self.tb_sel = Some(last);
+                self.interaction.tb_sel = Some(last);
             }
         }
         let after = self.wb.sheet(self.sheet_idx).textboxes.clone();
@@ -1056,8 +1056,8 @@ impl SheetApp {
             );
             self.status = format!("{label}（保存后写回 Excel）");
         }
-        if self.tb_insert {
-            self.tb_insert = false;
+        if self.interaction.tb_insert {
+            self.interaction.tb_insert = false;
             self.tb_open_edit(d.idx);
         }
     }
@@ -1098,13 +1098,13 @@ impl SheetApp {
             sheetcore::tx::RecalcScope::None,
             false,
         );
-        self.tb_sel = None;
+        self.interaction.tb_sel = None;
         self.status = "已删除文本框".into();
     }
 
     /// 文本框对话框：文字 / 字号 / 粗斜体 / 颜色 / 填充 / 边框 / 对齐 / 换行
     pub(crate) fn tb_dialog(&mut self, ctx: &egui::Context) {
-        let Some((idx, mut d)) = self.tb_dlg.clone() else {
+        let Some((idx, mut d)) = self.dialogs.collab_chart_app.tb_dlg.clone() else {
             return;
         };
         let mut open = true;
@@ -1218,15 +1218,15 @@ impl SheetApp {
             });
         if del {
             self.tb_delete(idx);
-            self.tb_dlg = None;
+            self.dialogs.collab_chart_app.tb_dlg = None;
             return;
         }
         if ok {
             self.tb_commit(idx, d);
-            self.tb_dlg = None;
+            self.dialogs.collab_chart_app.tb_dlg = None;
             return;
         }
-        self.tb_dlg = if open { Some((idx, d)) } else { None };
+        self.dialogs.collab_chart_app.tb_dlg = if open { Some((idx, d)) } else { None };
     }
 }
 
@@ -1276,7 +1276,7 @@ mod drag_drop_image_tests {
     }
 
     fn cell_center_in_hit(app: &SheetApp, r: u32, c: u32) -> egui::Pos2 {
-        let snap = app.last_grid_hit.as_ref().expect("grid hit snapshot should exist");
+        let snap = app.interaction.last_grid_hit.as_ref().expect("grid hit snapshot should exist");
         let sh = app.wb.sheet(app.sheet_idx);
         let x = snap.body.x + (sh.cols.pos(c) + sh.cols.size(c) * 0.5) * snap.zoom - snap.scroll.x;
         let y = snap.body.y + (sh.rows.pos(r) + sh.rows.size(r) * 0.5) * snap.zoom - snap.scroll.y;
@@ -1301,8 +1301,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.sel = (0, 0);
         app.sel_end = (0, 0);
 
@@ -1320,7 +1320,7 @@ mod drag_drop_image_tests {
 
         assert!(!app.status.contains("无法作为工作簿打开"), "{}", app.status);
         assert_eq!(app.sel, (3, 2), "drop should focus target cell C4");
-        assert_eq!(app.pic_sel, Some(0));
+        assert_eq!(app.interaction.pic_sel, Some(0));
         let sh = app.wb.sheet(0);
         assert_eq!(sh.pictures.len(), 1);
         let pic = &sh.pictures[0];
@@ -1355,8 +1355,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.wb.sheet_mut(0).cols.set(1, 160.0);
         app.wb.sheet_mut(0).rows.set(1, 120.0);
         app.sel = (1, 1);
@@ -1393,8 +1393,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.sel = (1, 0);
 
         let mut raw = egui::RawInput::default();
@@ -1429,8 +1429,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.sel = (1, 1);
 
         let mut raw = egui::RawInput::default();
@@ -1458,8 +1458,8 @@ mod drag_drop_image_tests {
 
         // Multi-drop onto enlarged photo slots skips hidden rows cleanly
         let mut app2 = SheetApp::new_with_context(&ctx, None);
-        app2.show_start = false;
-        app2.has_open_workbook = true;
+        app2.workspace.show_start = false;
+        app2.workspace.has_open_workbook = true;
         app2.wb.sheet_mut(0).cols.set(0, 120.0);
         app2.wb.sheet_mut(0).rows.set(1, 90.0);
         app2.wb.sheet_mut(0).rows.set(2, 0.0); // hidden row 3
@@ -1488,8 +1488,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.sel = (1, 1); // B2
 
         let mut raw = egui::RawInput::default();
@@ -1528,8 +1528,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.sel = (1, 1); // B2
         app.insert_picture_file(&p1);
         assert_eq!(app.wb.sheet(0).pictures.len(), 1);
@@ -1580,8 +1580,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = true;
-        app.has_open_workbook = false;
+        app.workspace.show_start = true;
+        app.workspace.has_open_workbook = false;
 
         let mut raw = egui::RawInput::default();
         raw.dropped_files.push(egui::DroppedFile {
@@ -1590,8 +1590,8 @@ mod drag_drop_image_tests {
         });
         let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
 
-        assert!(app.has_open_workbook);
-        assert!(!app.show_start);
+        assert!(app.workspace.has_open_workbook);
+        assert!(!app.workspace.show_start);
         assert_eq!(app.wb.sheet(0).pictures.len(), 1);
         assert_eq!((app.wb.sheet(0).pictures[0].rect.0, app.wb.sheet(0).pictures[0].rect.1), (0, 0));
     }
@@ -1602,8 +1602,8 @@ mod drag_drop_image_tests {
         let p1 = env.path("hover.jpg");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
 
         // First frame initializes last_grid_hit
         let _ = run_app_frame(&mut app, &ctx, egui::RawInput::default());
@@ -1650,8 +1650,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
             ranges: vec![(0, 0, 0, 0)],
             kind: sheetcore::dv::DvKind::Whole,
@@ -1668,14 +1668,14 @@ mod drag_drop_image_tests {
             ..Default::default()
         });
         let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
-        assert!(app.drop_waits_for_edit);
-        assert_eq!(app.dropped_images.len(), 1);
+        assert!(app.workspace.drop_waits_for_edit);
+        assert_eq!(app.workspace.dropped_images.len(), 1);
         assert!(app.wb.sheet(0).pictures.is_empty());
 
         app.editing.as_mut().unwrap().buf = "5".into();
         assert!(app.commit_edit(None));
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.open_dropped_workbooks(ctx));
-        assert!(app.dropped_images.is_empty());
+        assert!(app.workspace.dropped_images.is_empty());
         assert_eq!(app.wb.sheet(0).pictures.len(), 1);
     }
 
@@ -1689,8 +1689,8 @@ mod drag_drop_image_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
 
         let mut raw_bad = egui::RawInput::default();
         raw_bad.dropped_files.push(egui::DroppedFile {

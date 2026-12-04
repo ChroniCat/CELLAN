@@ -380,12 +380,12 @@ pub(crate) fn sync_audit_notice_for(
 impl SheetApp {
     /// 懒加载或首次生成本机 DPAPI 保护的 ECDSA P-256 签名密钥对
     pub(crate) fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String> {
-        if let Some(kp) = self.audit_keypair.clone() {
+        if let Some(kp) = self.app.audit_keypair.clone() {
             return Ok(kp);
         }
         match audit_store::load_or_create_device_keypair() {
             Ok(kp) => {
-                self.audit_keypair = Some(kp.clone());
+                self.app.audit_keypair = Some(kp.clone());
                 Ok(kp)
             }
             Err(e) => Err(format!("初始化本机签名密钥失败：{e:#}")),
@@ -394,16 +394,16 @@ impl SheetApp {
 
     pub(crate) fn my_audit_author(&mut self) -> Option<AuditAuthor> {
         let kp = self.ensure_audit_keypair().ok()?;
-        Some(audit_store::current_author(&self.my_name, &kp))
+        Some(audit_store::current_author(&self.app.my_name, &kp))
     }
 
     pub(crate) fn my_audit_pubkey(&self) -> Option<&str> {
-        self.audit_keypair.as_ref().map(|k| k.pubkey_hex.as_str())
+        self.app.audit_keypair.as_ref().map(|k| k.pubkey_hex.as_str())
     }
 
     /// 打开工作簿完成后执行完整防篡改核验，并建立 CoW 基线与告警横幅
     pub(crate) fn on_workbook_loaded_audit(&mut self) {
-        self.audit_archive_msg = None;
+        self.dialogs.review.audit_archive_msg = None;
 
         let my_pk = self
             .ensure_audit_keypair()
@@ -433,7 +433,7 @@ impl SheetApp {
     ///   杜绝另存后签出“0 格修改 / 核验通过”的失真提交。
     pub(crate) fn on_workbook_recovered_audit(&mut self, original_path: Option<&str>) {
         self.doc.audit.audit_state = DocAuditState::default();
-        self.audit_archive_msg = None;
+        self.dialogs.review.audit_archive_msg = None;
 
         let Some(log) = self.wb.audit.log.as_ref().cloned() else {
             let is_xls = original_path.is_some_and(|p| {
@@ -490,7 +490,7 @@ impl SheetApp {
         if expected_hash.as_deref() != Some(cur_hash.as_str()) {
             self.doc.audit.audit_state.pending_external_gap = Some(cur_hash);
             let author = self.my_audit_author().unwrap_or_else(|| AuditAuthor {
-                display_name: self.my_name.clone(),
+                display_name: self.app.my_name.clone(),
                 ..Default::default()
             });
             self.doc.audit.audit_state.push_bulk_op(
@@ -507,7 +507,7 @@ impl SheetApp {
 
     /// 打开「编辑与防篡改记录」统一面板
     pub(crate) fn open_audit_panel(&mut self) {
-        self.rev_open = true;
+        self.dialogs.review.rev_open = true;
         self.refresh_audit_verification_now();
     }
 
@@ -611,8 +611,8 @@ impl SheetApp {
         self.poll_guest_audit_attest_active(ctx);
         // Poll parked tabs too so switching away during an async audit verification, AuditSync,
         // or debounced guest attestation never drops or stalls completion for the parked document.
-        let cached_kp = self.audit_keypair.clone();
-        for tab in &mut self.tabs {
+        let cached_kp = self.app.audit_keypair.clone();
+        for tab in &mut self.workspace.tabs {
             let crate::TabSlot::Parked(doc) = tab else { continue };
             if let Some(rx) = &doc.core.tasks.audit_verify_rx {
                 match rx.try_recv() {
@@ -766,7 +766,7 @@ impl SheetApp {
             .doc.audit.audit_state
             .guest_attest_first_dirty
             .unwrap_or(last_dirty);
-        let last_activity = match self.last_typing_input {
+        let last_activity = match self.app.last_typing_input {
             Some(t) => last_dirty.max(t),
             None => last_dirty,
         };
@@ -922,7 +922,7 @@ impl SheetApp {
                 return;
             }
         };
-        let author = audit_store::current_author(&self.my_name, &kp);
+        let author = audit_store::current_author(&self.app.my_name, &kp);
         match AuditLog::enable(&self.wb, author, &kp, sheetcore::revision::now_ms()) {
             Ok(log) => {
                 let arc = Arc::new(log);
@@ -945,7 +945,7 @@ impl SheetApp {
                     net.broadcast_audit_sync(&arc);
                 }
                 self.status = "已开启防篡改审计记录（创世基线 #1 已生成，请按 Ctrl+S 保存生效）".into();
-                self.rev_open = true;
+                self.dialogs.review.rev_open = true;
             }
             Err(e) => {
                 self.status = format!("开启防篡改审计失败：{e:#}");
@@ -959,11 +959,11 @@ impl SheetApp {
         if self.wb.audit.log.is_some() {
             return self.my_audit_author();
         }
-        if let Some(kp) = self.audit_keypair.as_ref() {
-            return Some(audit_store::current_author(&self.my_name, kp));
+        if let Some(kp) = self.app.audit_keypair.as_ref() {
+            return Some(audit_store::current_author(&self.app.my_name, kp));
         }
         Some(AuditAuthor {
-            display_name: self.my_name.clone(),
+            display_name: self.app.my_name.clone(),
             ..Default::default()
         })
     }
@@ -1112,7 +1112,7 @@ impl SheetApp {
         let author = match site {
             Some(s) => self.audit_author_for_site(s),
             None => self.local_audit_author_lightweight().unwrap_or_else(|| AuditAuthor {
-                display_name: self.my_name.clone(),
+                display_name: self.app.my_name.clone(),
                 ..Default::default()
             }),
         };
@@ -1156,7 +1156,7 @@ impl SheetApp {
         let author = match site {
             Some(s) => self.audit_author_for_site(s),
             None => self.local_audit_author_lightweight().unwrap_or_else(|| AuditAuthor {
-                display_name: self.my_name.clone(),
+                display_name: self.app.my_name.clone(),
                 ..Default::default()
             }),
         };
@@ -1684,7 +1684,7 @@ impl SheetApp {
             Err(e) => {
                 let msg = format!("无法核验导出目标：{e:#}");
                 self.status = msg.clone();
-                self.audit_archive_msg = Some((false, msg));
+                self.dialogs.review.audit_archive_msg = Some((false, msg));
                 return;
             }
         };
@@ -1696,7 +1696,7 @@ impl SheetApp {
         {
             let msg = "对外干净副本不能直接覆盖当前受审计原文件，请另选路径".to_string();
             self.status = msg.clone();
-            self.audit_archive_msg = Some((false, msg));
+            self.dialogs.review.audit_archive_msg = Some((false, msg));
             return;
         }
         let selection = if std::env::var("SC_CLEAN_EXPORT").is_ok_and(|p| !p.trim().is_empty()) {
@@ -1709,12 +1709,12 @@ impl SheetApp {
             Ok(()) => {
                 let msg = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
                 self.status = msg.clone();
-                self.audit_archive_msg = Some((true, msg));
+                self.dialogs.review.audit_archive_msg = Some((true, msg));
             }
             Err(e) => {
                 let msg = format!("导出干净副本失败：{e:#}");
                 self.status = msg.clone();
-                self.audit_archive_msg = Some((false, msg));
+                self.dialogs.review.audit_archive_msg = Some((false, msg));
             }
         }
     }
@@ -1728,7 +1728,7 @@ impl SheetApp {
             .as_ref()
             .and_then(|l| l.last_compacted.clone())
         else {
-            self.audit_archive_msg = Some((false, "当前会话尚无新折叠的冷归档提交可导出".into()));
+            self.dialogs.review.audit_archive_msg = Some((false, "当前会话尚无新折叠的冷归档提交可导出".into()));
             return;
         };
         let stem = self
@@ -1752,7 +1752,7 @@ impl SheetApp {
         let Some(target) = self.selected_export_target(&dest) else { return };
         match target.write_export(|stage| Ok(std::fs::write(stage, serde_json::to_vec_pretty(&archive)?)?)) {
             Ok(()) => {
-                self.audit_archive_msg = Some((
+                self.dialogs.review.audit_archive_msg = Some((
                     true,
                     format!(
                         "已导出冷归档包 #{}..#{}（{} 条）至 {}",
@@ -1764,7 +1764,7 @@ impl SheetApp {
                 ));
             }
             Err(e) => {
-                self.audit_archive_msg = Some((false, format!("导出冷归档包失败：{e}")));
+                self.dialogs.review.audit_archive_msg = Some((false, format!("导出冷归档包失败：{e}")));
             }
         }
     }
@@ -1772,7 +1772,7 @@ impl SheetApp {
     /// 导入并对照当前文件内嵌的 Rollup 锚点密码学验真 `.cellan-audit` 冷归档包
     pub(crate) fn verify_cold_archive_dialog(&mut self) {
         let Some(log) = self.wb.audit.log.as_ref().cloned() else {
-            self.audit_archive_msg = Some((false, "当前工作簿未启用防篡改审计".into()));
+            self.dialogs.review.audit_archive_msg = Some((false, "当前工作簿未启用防篡改审计".into()));
             return;
         };
         let Some(src) = rfd::FileDialog::new()
@@ -1784,14 +1784,14 @@ impl SheetApp {
         let raw = match std::fs::read(&src) {
             Ok(b) => b,
             Err(e) => {
-                self.audit_archive_msg = Some((false, format!("读取冷归档包失败：{e}")));
+                self.dialogs.review.audit_archive_msg = Some((false, format!("读取冷归档包失败：{e}")));
                 return;
             }
         };
         let archive: AuditColdArchive = match serde_json::from_slice(&raw) {
             Ok(a) => a,
             Err(e) => {
-                self.audit_archive_msg = Some((false, format!("冷归档包格式损坏：{e}")));
+                self.dialogs.review.audit_archive_msg = Some((false, format!("冷归档包格式损坏：{e}")));
                 return;
             }
         };
@@ -1801,7 +1801,7 @@ impl SheetApp {
         if ok {
             self.doc.audit.audit_state.verified_cold_archive = Some((res, archive));
         }
-        self.audit_archive_msg = Some((ok, summary));
+        self.dialogs.review.audit_archive_msg = Some((ok, summary));
     }
 
     // -----------------------------------------------------------------------
@@ -2276,17 +2276,17 @@ impl SheetApp {
         // 2. 组装统一记录行 & 动态用户下拉选项（仅显示编辑修改过的用户，含记录数并按记录数降序排列）
         let all_rows = self.build_unified_audit_rows();
         let user_counts = collect_user_filter_counts(&all_rows);
-        if !self.rev_filter_who.is_empty()
-            && !user_counts.iter().any(|(u, _)| u == &self.rev_filter_who)
+        if !self.dialogs.review.rev_filter_who.is_empty()
+            && !user_counts.iter().any(|(u, _)| u == &self.dialogs.review.rev_filter_who)
         {
-            self.rev_filter_who.clear();
+            self.dialogs.review.rev_filter_who.clear();
         }
-        let kw_q = self.rev_filter_kw.trim().to_lowercase();
+        let kw_q = self.dialogs.review.rev_filter_kw.trim().to_lowercase();
         let filtered_indices: Vec<usize> = all_rows
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                if !self.rev_filter_who.is_empty() && r.user_name != self.rev_filter_who {
+                if !self.dialogs.review.rev_filter_who.is_empty() && r.user_name != self.dialogs.review.rev_filter_who {
                     return false;
                 }
                 if !kw_q.is_empty() && !r.search_haystack.contains(&kw_q) {
@@ -2299,15 +2299,15 @@ impl SheetApp {
 
         // 3. 统一筛选与导出工具栏（动态用户下拉框 + 关键词搜索 + 导出功能）
         let all_users_label = format_all_users_filter_label(user_counts.len());
-        let selected_user_text = if self.rev_filter_who.is_empty() {
+        let selected_user_text = if self.dialogs.review.rev_filter_who.is_empty() {
             all_users_label.clone()
         } else {
             let cnt = user_counts
                 .iter()
-                .find(|(u, _)| u == &self.rev_filter_who)
+                .find(|(u, _)| u == &self.dialogs.review.rev_filter_who)
                 .map(|(_, c)| *c)
                 .unwrap_or(0);
-            format_user_filter_option(&self.rev_filter_who, cnt)
+            format_user_filter_option(&self.dialogs.review.rev_filter_who, cnt)
         };
 
         ui.horizontal_wrapped(|ui| {
@@ -2324,7 +2324,7 @@ impl SheetApp {
                 .selected_text(selected_user_text)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
-                        &mut self.rev_filter_who,
+                        &mut self.dialogs.review.rev_filter_who,
                         String::new(),
                         all_users_label.clone(),
                     );
@@ -2332,7 +2332,7 @@ impl SheetApp {
                         ui.separator();
                         for (uname, cnt) in &user_counts {
                             ui.selectable_value(
-                                &mut self.rev_filter_who,
+                                &mut self.dialogs.review.rev_filter_who,
                                 uname.clone(),
                                 format_user_filter_option(uname, *cnt),
                             );
@@ -2340,7 +2340,7 @@ impl SheetApp {
                     }
                 });
             ui.add(
-                egui::TextEdit::singleline(&mut self.rev_filter_kw)
+                egui::TextEdit::singleline(&mut self.dialogs.review.rev_filter_kw)
                     .hint_text("按表/位置/内容筛选")
                     .desired_width(155.0),
             );
@@ -2370,16 +2370,16 @@ impl SheetApp {
             }
         });
 
-        if !self.rev_msg.is_empty() {
-            let ok = self.rev_msg.starts_with("已撤回") || self.rev_msg.starts_with("已导出");
+        if !self.dialogs.review.rev_msg.is_empty() {
+            let ok = self.dialogs.review.rev_msg.starts_with("已撤回") || self.dialogs.review.rev_msg.starts_with("已导出");
             ui.add_space(3.0);
             ui.label(
-                RichText::new(&self.rev_msg)
+                RichText::new(&self.dialogs.review.rev_msg)
                     .size(12.0)
                     .color(if ok { pal.accent } else { pal.err_fg }),
             );
         }
-        if let Some((ok, ref msg)) = self.audit_archive_msg {
+        if let Some((ok, ref msg)) = self.dialogs.review.audit_archive_msg {
             ui.add_space(3.0);
             ui.label(
                 RichText::new(msg)
@@ -2618,13 +2618,13 @@ impl SheetApp {
                 let Some(target) = self.selected_export_target(&dest) else { return };
                 match target.write_export(|stage| Ok(std::fs::write(stage, export_unified_rows_csv(&rows_to_export))?)) {
                     Ok(_) => {
-                        self.audit_archive_msg = Some((
+                        self.dialogs.review.audit_archive_msg = Some((
                             true,
                             format!("已导出 {} 条记录至 {}", rows_to_export.len(), dest.display()),
                         ));
                     }
                     Err(e) => {
-                        self.audit_archive_msg = Some((false, format!("导出失败：{e}")));
+                        self.dialogs.review.audit_archive_msg = Some((false, format!("导出失败：{e}")));
                     }
                 }
             }
@@ -2642,7 +2642,7 @@ impl SheetApp {
 
     /// 渲染单元格最后修改溯源（Blame）弹窗
     pub(crate) fn draw_audit_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some((sheet_name, row, col)) = self.audit_blame_popup.clone() {
+        if let Some((sheet_name, row, col)) = self.dialogs.review.audit_blame_popup.clone() {
             let mut open = true;
             let mut open_full_audit = false;
             let cell_coord = format!("{sheet_name}!{}", sheetcore::model::cell_name(row, col));
@@ -2782,10 +2782,10 @@ impl SheetApp {
                     }
                 });
             if open_full_audit {
-                self.audit_blame_popup = None;
+                self.dialogs.review.audit_blame_popup = None;
                 self.open_audit_panel();
             } else if !open {
-                self.audit_blame_popup = None;
+                self.dialogs.review.audit_blame_popup = None;
             }
         }
     }
@@ -3123,7 +3123,7 @@ mod tests {
 
         // 2. 通过真实 SheetApp 打开并开启防篡改审计（保存 #1 基线）
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "王财务".into();
+        app.app.my_name = "王财务".into();
         app.open_path(ledger.clone());
         wait_open(&mut app);
         assert!(app.wb.audit.log.is_none());
@@ -3160,7 +3160,7 @@ mod tests {
 
         // 5. 新 SheetApp 重新打开：必须亮红灯 NoticeBanner + ExternalModification + pending_external_gap
         let mut app2 = SheetApp::new_with_context(&egui::Context::default(), None);
-        app2.my_name = "赵审核".into();
+        app2.app.my_name = "赵审核".into();
         app2.open_path(ledger.clone());
         wait_open(&mut app2);
         let ver_ext = app2.doc.audit.audit_state.verification.as_ref().expect("打开被外改文件必须有核验结论");
@@ -3221,8 +3221,8 @@ mod tests {
         sheetcore::xlsx::save_atomic(&ledger, &init_wb).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "王会计".into();
-        app.has_open_workbook = true;
+        app.app.my_name = "王会计".into();
+        app.workspace.has_open_workbook = true;
         // 发起打开后立刻切到新建标签，使账本在后台 Parked 状态完成加载
         app.open_path(ledger.clone());
         app.open_in_new_tab(PathBuf::new());
@@ -3231,7 +3231,7 @@ mod tests {
         loop {
             app.poll_open();
             let loaded = matches!(
-                app.tabs.first(),
+                app.workspace.tabs.first(),
                 Some(crate::TabSlot::Parked(doc)) if doc.core.tasks.open_rx.is_none() && doc.core.wb.audit.log.is_some()
             );
             if loaded {
@@ -3288,7 +3288,7 @@ mod tests {
 
         // 情况 A：原文件不可得 -> 另存必须记录恢复缺口与 HistoricalExternalGap，绝不签出“核验通过 + 0 格修改”
         let mut app_a = SheetApp::new_with_context(&egui::Context::default(), None);
-        app_a.my_name = "财务甲".into();
+        app_a.app.my_name = "财务甲".into();
         app_a.wb = draft_wb.clone();
         app_a.on_workbook_recovered_audit(Some(missing_path.to_string_lossy().as_ref()));
         assert!(app_a.doc.audit.audit_state.pending_external_gap.is_some());
@@ -3310,7 +3310,7 @@ mod tests {
 
         // 情况 B：原文件在磁盘完好且匹配 #1 哈希 -> 自动恢复精确基线，另存记录 A1: 10 -> 20
         let mut app_b = SheetApp::new_with_context(&egui::Context::default(), None);
-        app_b.my_name = "财务甲".into();
+        app_b.app.my_name = "财务甲".into();
         app_b.wb = draft_wb;
         app_b.on_workbook_recovered_audit(Some(orig_path.to_string_lossy().as_ref()));
         assert!(app_b.doc.audit.audit_state.pending_external_gap.is_none());
@@ -3340,7 +3340,7 @@ mod tests {
         sheetcore::xlsx::save_atomic(&ledger, &init_wb).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "李出纳".into();
+        app.app.my_name = "李出纳".into();
         app.open_path(ledger.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.tasks.open_rx.is_some() && Instant::now() < deadline {
@@ -3387,7 +3387,7 @@ mod tests {
         sheetcore::xlsx::save_atomic(&xlsx_path, &init_wb).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "周经理".into();
+        app.app.my_name = "周经理".into();
         app.open_path(xlsx_path.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.tasks.open_rx.is_some() && Instant::now() < deadline {
@@ -3450,7 +3450,7 @@ mod tests {
         sheetcore::xlsx::save_atomic(&ledger, &init_wb).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "孙会计".into();
+        app.app.my_name = "孙会计".into();
         app.open_path(ledger.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.tasks.open_rx.is_some() && Instant::now() < deadline {
@@ -3528,8 +3528,8 @@ mod tests {
         sheetcore::xlsx::save_atomic(&ledger, &host_wb).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "宿主".into();
-        app.audit_keypair = Some(host_kp.clone());
+        app.app.my_name = "宿主".into();
+        app.app.audit_keypair = Some(host_kp.clone());
         app.open_path(ledger.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.tasks.open_rx.is_some() && Instant::now() < deadline {
@@ -3603,7 +3603,7 @@ mod tests {
         let target = env.root().join("brand_new.xlsx");
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "陈会计".into();
+        app.app.my_name = "陈会计".into();
         assert!(
             app.doc.audit.audit_state.auto_enable_active(&app.wb),
             "新建空白工作簿默认应处于防篡改自动开启状态"
@@ -3647,7 +3647,7 @@ mod tests {
         let orig_bytes = std::fs::read(&legacy).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "林审核".into();
+        app.app.my_name = "林审核".into();
         app.open_path(legacy.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.tasks.open_rx.is_some() && Instant::now() < deadline {
@@ -3730,7 +3730,7 @@ mod tests {
         sheetcore::xlsx::save_atomic(&ledger, &wb).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "张三".into();
+        app.app.my_name = "张三".into();
         app.open_path(ledger.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.tasks.open_rx.is_some() && Instant::now() < deadline {
@@ -3845,7 +3845,7 @@ mod tests {
         sheetcore::xlsx::save_atomic(&file, &init_wb).unwrap();
 
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.my_name = "王财务".into();
+        app.app.my_name = "王财务".into();
         app.open_path(file.clone());
         wait_open(&mut app);
 
@@ -3887,7 +3887,7 @@ mod tests {
 
         // 2. 新 SheetApp 重开：必须 Verified 且绝不弹出防篡改异常红条
         let mut app2 = SheetApp::new_with_context(&egui::Context::default(), None);
-        app2.my_name = "王财务".into();
+        app2.app.my_name = "王财务".into();
         app2.open_path(file.clone());
         wait_open(&mut app2);
         let ver2 = app2.doc.audit.audit_state.verification.as_ref().expect("应有核验结论");
@@ -3900,7 +3900,7 @@ mod tests {
         sheetcore::xlsx::save_atomic(&file, &ext_wb).unwrap();
 
         let mut app3 = SheetApp::new_with_context(&egui::Context::default(), None);
-        app3.my_name = "王财务".into();
+        app3.app.my_name = "王财务".into();
         app3.open_path(file.clone());
         wait_open(&mut app3);
         assert_eq!(

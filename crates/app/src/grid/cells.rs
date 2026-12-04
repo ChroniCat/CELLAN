@@ -216,7 +216,7 @@ impl SheetApp {
                     || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || ov.is_some_and(|o| o.italic);
                 // 样式里的 size 是磅值（Excel 的 11 磅 ≈ 14.7px），画到屏幕上要换算
-                let fs = (st.size * 4.0 / 3.0 * self.paint_scale * self.doc.view.zoom).max(5.0);
+                let fs = (st.size * 4.0 / 3.0 * self.interaction.paint_scale * self.doc.view.zoom).max(5.0);
                 let (family, fs_bold, _synth_bold) = if bold {
                     bold_font(font_name, fs)
                 } else {
@@ -311,7 +311,7 @@ impl SheetApp {
                         .iter()
                         .map(|run| {
                             let size = (run.size.unwrap_or(st.size) * 4.0 / 3.0
-                                * self.paint_scale
+                                * self.interaction.paint_scale
                                 * self.doc.view.zoom)
                                 .max(5.0);
                             let run_name = run.font.as_deref().unwrap_or(font_name);
@@ -351,8 +351,8 @@ impl SheetApp {
                         // Excel 的缩进 1 级约 3 个字符宽，按字号折算成像素
                     _ => rect.min.x + 6.0 + icon_shift + st.indent as f32 * st.size * (4.0 / 3.0) * 2.0,
                     };
-                    let spill = if self.text_spill {
-                        self.spill_clip_indexed(r, c, rect, align, &self.paint_merges, pane_clip)
+                    let spill = if self.app.text_spill {
+                        self.spill_clip_indexed(r, c, rect, align, &self.caches.paint_merges, pane_clip)
                     } else {
                         rect
                     };
@@ -471,7 +471,7 @@ impl SheetApp {
                             let blank = sh.get(r, nc).is_none_or(|x| x.is_blank());
                             let nst = self.wb.styles.get(sh.style_of(r, nc));
                             if blank && nst.halign == 4 {
-                                end_x += sh.cols.size(nc) * self.doc.view.zoom * self.paint_scale;
+                                end_x += sh.cols.size(nc) * self.doc.view.zoom * self.interaction.paint_scale;
                             } else {
                                 break;
                             }
@@ -507,8 +507,8 @@ impl SheetApp {
                         painter.clip_rect()
                     } else if st.halign == 4 {
                         span_rect
-                    } else if self.text_spill && !is_num_display {
-                        self.spill_clip_indexed(r, c, rect, align, &self.paint_merges, pane_clip)
+                    } else if self.app.text_spill && !is_num_display {
+                        self.spill_clip_indexed(r, c, rect, align, &self.caches.paint_merges, pane_clip)
                     } else {
                         rect
                     };
@@ -715,7 +715,7 @@ impl SheetApp {
             draw_edge(painter, egui::pos2(l, t), egui::pos2(rr, t), &bd[2]);
             draw_edge(painter, egui::pos2(l, bb), egui::pos2(rr, bb), &bd[3]);
         }
-        if self.ec.background && self.error_marks.contains(&(r, c)) {
+        if self.app.ec.background && self.caches.error_marks.contains(&(r, c)) {
             // Excel 的背景错误标记：单元格左上角一个 5px 的绿三角
             let s = 5.0;
             painter.add(egui::Shape::convex_polygon(
@@ -724,7 +724,7 @@ impl SheetApp {
                     rect.left_top() + egui::vec2(s, 0.0),
                     rect.left_top() + egui::vec2(0.0, s),
                 ],
-                Color32::from_rgb(self.ec.color[0], self.ec.color[1], self.ec.color[2]),
+                Color32::from_rgb(self.app.ec.color[0], self.app.ec.color[1], self.app.ec.color[2]),
                 Stroke::NONE,
             ));
         }

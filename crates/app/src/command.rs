@@ -74,7 +74,7 @@ impl Command {
 // ---------------------------------------------------------------- 谓词
 
 fn can_save(app: &SheetApp) -> bool {
-    !app.show_start && app.tasks.open_rx.is_none()
+    !app.workspace.show_start && app.tasks.open_rx.is_none()
 }
 
 fn can_shell(app: &SheetApp) -> bool {
@@ -82,7 +82,7 @@ fn can_shell(app: &SheetApp) -> bool {
 }
 
 fn can_print(app: &SheetApp) -> bool {
-    !app.show_start
+    !app.workspace.show_start
 }
 
 fn can_undo(app: &SheetApp) -> bool {
@@ -138,7 +138,7 @@ pub const COMMANDS: &[Command] = &[
         shift: false,
         on_start: false,
         in_cell_edit: true,
-        enabled: |app| !app.show_start,
+        enabled: |app| !app.workspace.show_start,
     },
     Command {
         action: "PrintPreview",
@@ -186,7 +186,7 @@ pub fn action_for_ctl(id: &str) -> &str {
 impl SheetApp {
     /// 当前键盘层级，优先级见模块文档。
     pub fn key_layer(&self, ctx: &egui::Context) -> Layer {
-        if self.show_start {
+        if self.workspace.show_start {
             return Layer::Start;
         }
         let shown = crate::ui_kit::take_dialog_shown(ctx);
@@ -226,7 +226,7 @@ impl SheetApp {
             "FileSave" | "FileSaveAs" if self.tasks.open_rx.is_some() => {
                 Some("正在加载，完成后再试")
             }
-            "FileSave" | "FileSaveAs" | "CloseTab" | "PrintPreview" if self.show_start => {
+            "FileSave" | "FileSaveAs" | "CloseTab" | "PrintPreview" if self.workspace.show_start => {
                 Some("先打开一个工作簿")
             }
             "Undo" => Some("没有可撤销的操作"),
@@ -260,12 +260,12 @@ impl SheetApp {
             "FileOpen" => self.open_dialog(),
             "NewTab" => self.new_document(),
             "CloseTab" => {
-                let idx = self.active_tab;
+                let idx = self.workspace.active_tab;
                 self.request_close_tab(idx);
             }
             "PrintPreview" => {
-                self.preview_page = 0;
-                self.print_preview = true;
+                self.dialogs.page_setup.preview_page = 0;
+                self.dialogs.page_setup.print_preview = true;
             }
             "Undo" => self.do_undo(false),
             "Redo" => self.do_undo(true),
@@ -306,7 +306,7 @@ impl SheetApp {
             if cmd.action == "Redo"
                 && layer == Layer::Grid
                 && !self.undo.can_redo()
-                && self.last_repeat_action.is_some()
+                && self.editor.last_repeat_action.is_some()
             {
                 self.repeat_last_action(ctx);
                 return true;

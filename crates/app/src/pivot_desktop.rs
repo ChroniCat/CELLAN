@@ -273,7 +273,7 @@ impl SheetApp {
             self.open_in_new_tab(PathBuf::new());
         }
         self.wb = result.workbook;
-        self.wb_epoch = self.wb_epoch.wrapping_add(1);
+        self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.sheet_idx = self
             .wb
@@ -433,8 +433,8 @@ mod tests {
     fn desktop_pivot_reuses_an_untouched_preview_and_preserves_a_newer_draft() {
         let _env = crate::test_env::TestEnv::new("external-pivot-result-tabs");
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.has_open_workbook = true;
-        app.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
         let prepare = |app: &SheetApp| DesktopResult {
             workbook: Workbook::new_blank(),
             origin: (app.doc_uid, app.doc_gen),
@@ -445,9 +445,9 @@ mod tests {
         app.accept_desktop_result(prepare(&app));
         let preview = app.doc_uid;
         assert_ne!(preview, original);
-        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.workspace.tabs.len(), 2);
         app.accept_desktop_result(prepare(&app));
-        assert_eq!((app.doc_uid, app.tabs.len()), (preview, 2));
+        assert_eq!((app.doc_uid, app.workspace.tabs.len()), (preview, 2));
         let pending = prepare(&app);
         app.wb.sheets[0].set(
             0,
@@ -459,7 +459,7 @@ mod tests {
         );
         app.doc_gen = app.doc_gen.wrapping_add(1);
         app.accept_desktop_result(pending);
-        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.workspace.tabs.len(), 3);
         app.switch_tab(1);
         assert_eq!(app.wb.sheets[0].value(0, 0).display(), "concurrent draft");
     }

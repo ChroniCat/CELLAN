@@ -5,7 +5,7 @@ use super::*;
 fn wps_app(ctx: &egui::Context) -> SheetApp {
     crate::clear_test_clipboard();
     let mut app = SheetApp::new_with_context(ctx, None);
-    app.show_start = false;
+    app.workspace.show_start = false;
     app
 }
 
@@ -37,7 +37,7 @@ fn compact_validation_pages_preserve_the_draft_and_cancel_resets_the_next_sessio
         kind: sheetcore::dv::DvKind::Whole, f1: "1".into(), f2: "100".into(),
         prompt_title: "提示".into(), error_msg: "超出范围".into(), ..Default::default()
     };
-    app.dv_edit = Some(rule.clone());
+    app.dialogs.data.dv_edit = Some(rule.clone());
     let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 420.0));
     let frame = |app: &mut SheetApp, events| compact_dialog_frame(app, &ctx, SheetApp::dv_dialog, screen, events);
     let click = |app: &mut SheetApp, rect: Rect| {
@@ -63,12 +63,12 @@ fn compact_validation_pages_preserve_the_draft_and_cancel_resets_the_next_sessio
             expected.prompt_msg = "新提示".into();
         }
         assert!(screen.contains_rect(dialog_control(&out, Role::Button, "确定")));
-        assert_eq!(app.dv_edit.as_ref().unwrap(), &expected);
+        assert_eq!(app.dialogs.data.dv_edit.as_ref().unwrap(), &expected);
     }
     let _ = click(&mut app, dialog_control(&out, Role::Button, "取消"));
-    assert!(app.dv_edit.is_none());
+    assert!(app.dialogs.data.dv_edit.is_none());
     assert!(app.wb.sheet(0).dv.is_empty());
-    app.dv_edit = Some(rule);
+    app.dialogs.data.dv_edit = Some(rule);
     let _ = frame(&mut app, vec![]);
     let out = frame(&mut app, vec![]);
     assert!(screen.contains_rect(dialog_control(&out, Role::TextInput, "最小值")));
@@ -87,7 +87,7 @@ fn compact_cf_manager_keeps_long_formulas_and_rule_actions_inside_the_window() {
         ranges: vec![(0, 0, 2, 2)],
         rules: vec![CfRule { kind: CfKind::Expr { formula, dxf: 0 }, stop: false, priority: 1 }],
     }];
-    app.cf_mgr = true;
+    app.dialogs.cell_sheet.cf_mgr = true;
     let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(520.0, 380.0));
     let _ = compact_dialog_frame(&mut app, &ctx, SheetApp::cf_manager, screen, vec![]);
     let out = compact_dialog_frame(&mut app, &ctx, SheetApp::cf_manager, screen, vec![]);
@@ -135,16 +135,16 @@ fn compact_right_click_opens_the_row_column_and_sheet_menus_at_native_scale() {
             }]);
         }
         let _ = render(&mut app, vec![]);
-        let menu = app.ctx_menu.as_ref().expect("右键应打开菜单");
+        let menu = app.interaction.ctx_menu.as_ref().expect("右键应打开菜单");
         assert_eq!(menu.kind, expected);
-        assert!(app.ctx_rects.iter().all(|rect| screen.contains_rect(*rect)));
-        assert_eq!(app.ctx_rects.len(), 1, "行、列和工作表菜单不应附加迷你工具栏");
+        assert!(app.interaction.ctx_rects.iter().all(|rect| screen.contains_rect(*rect)));
+        assert_eq!(app.interaction.ctx_rects.len(), 1, "行、列和工作表菜单不应附加迷你工具栏");
         if expected == CtxKind::Tab {
             for key in [egui::Key::End, egui::Key::ArrowUp, egui::Key::ArrowRight, egui::Key::Escape] {
                 let _ = render(&mut app, vec![egui::Event::Key {
                     key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
                 }]);
-                let menu = app.ctx_menu.as_ref().expect("离开颜色子菜单后仍应显示工作表菜单");
+                let menu = app.interaction.ctx_menu.as_ref().expect("离开颜色子菜单后仍应显示工作表菜单");
                 let rows = ctx_tab_rows();
                 if key == egui::Key::End {
                     assert_eq!(menu.key, rows.len() - 1);
@@ -154,7 +154,7 @@ fn compact_right_click_opens_the_row_column_and_sheet_menus_at_native_scale() {
                 }
             }
         }
-        app.ctx_menu = None;
+        app.interaction.ctx_menu = None;
         let _ = render(&mut app, vec![]);
     }
 }
@@ -178,7 +178,7 @@ fn command_search_exposes_later_matches_and_executes_the_current_input() {
     let _env = crate::test_env::TestEnv::new("command-search-results");
     let ctx = egui::Context::default();
     let mut app = wps_app(&ctx);
-    app.palette_open = true;
+    app.chrome.palette_open = true;
     let key = |key| egui::Event::Key {
         key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
     };
@@ -194,21 +194,21 @@ fn command_search_exposes_later_matches_and_executes_the_current_input() {
         let _ = frame(&mut app, vec![key(Key::ArrowDown)]);
     }
     let after = frame(&mut app, vec![]);
-    assert_eq!(app.palette_idx, 43);
+    assert_eq!(app.chrome.palette_idx, 43);
     assert!(after.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
         if t.galley.job.text == matches[43].label && s.clip_rect.contains(t.visual_bounding_rect().center()))),
         "选中的命令应滚入视口：{}", matches[43].label);
 
     let _ = frame(&mut app, vec![key(Key::Enter), egui::Event::Text("冻结首行".into())]);
-    assert_eq!(app.palette_q, "冻结首行", "搜索栏应收到本帧的新查询");
+    assert_eq!(app.chrome.palette_q, "冻结首行", "搜索栏应收到本帧的新查询");
     assert_eq!(app.wb.sheet(0).freeze, Some((1, 0)), "已执行的动作：{:?}", cmdusage::load());
-    assert!(!app.palette_open);
+    assert!(!app.chrome.palette_open);
 
-    app.palette_open = true;
-    app.palette_q.clear();
+    app.chrome.palette_open = true;
+    app.chrome.palette_q.clear();
     let _ = frame(&mut app, vec![]);
     let _ = frame(&mut app, vec![egui::Event::Text("About".into()), key(Key::Enter)]);
-    assert!(app.about_open && !app.palette_open, "输入与 Enter 同帧应执行当前查询命令");
+    assert!(app.dialogs.collab_chart_app.about_open && !app.chrome.palette_open, "输入与 Enter 同帧应执行当前查询命令");
 }
 
 #[test]
@@ -300,8 +300,8 @@ fn cat1_remembered_colors_black_borders_percent_and_alignment() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.apply_fill_color(Some([12, 34, 56]));
-    assert_eq!(app.last_fill_color, [12, 34, 56]);
-    assert!(app.recent_colors.contains(&[12, 34, 56]));
+    assert_eq!(app.clipboard.last_fill_color, [12, 34, 56]);
+    assert!(app.clipboard.recent_colors.contains(&[12, 34, 56]));
 
     app.sel = (1, 1);
     app.sel_end = (1, 1);
@@ -310,7 +310,7 @@ fn cat1_remembered_colors_black_borders_percent_and_alignment() {
     assert_eq!(st_b2.fill, Some([12, 34, 56]), "主按钮直接复用记忆填充色");
 
     app.apply_font_color([200, 40, 20]);
-    assert_eq!(app.last_font_color, [200, 40, 20]);
+    assert_eq!(app.clipboard.last_font_color, [200, 40, 20]);
     app.sel = (2, 2);
     app.sel_end = (2, 2);
     app.ribbon_action("FontColor", &ctx);
@@ -319,7 +319,7 @@ fn cat1_remembered_colors_black_borders_percent_and_alignment() {
 
     // Black default border & BordersDefault
     app.ribbon_action("BordersAll", &ctx);
-    assert_eq!(app.last_border_action, "BordersAll");
+    assert_eq!(app.clipboard.last_border_action, "BordersAll");
     let st_b = app.wb.styles.get(app.wb.sheet(0).style_of(2, 2));
     assert_eq!(st_b.border[0].color, [0, 0, 0], "默认边框色应为纯黑");
     assert!(st_b.border[0].style > 0);
@@ -536,9 +536,9 @@ fn cat2_and_cat3_chrome_tokens_ribbon_structure_and_format_dialog() {
     app.sel_end = (0, 0);
 
     app.open_format_dialog();
-    app.fmt_state.format = "[DBNum2]G/通用格式".into();
-    app.fmt_state.shrink_to_fit = true;
-    app.fmt_state.halign = 4;
+    app.dialogs.format.fmt_state.format = "[DBNum2]G/通用格式".into();
+    app.dialogs.format.fmt_state.shrink_to_fit = true;
+    app.dialogs.format.fmt_state.halign = 4;
     app.apply_format_dialog();
 
     let applied = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
@@ -558,15 +558,15 @@ fn cat4_spotlight_split_duplicates_merge_same_datetime_and_paste_reapply() {
     let _env = crate::test_env::TestEnv::new("wps_cat4");
     let ctx = egui::Context::default();
     let mut app = wps_app(&ctx);
-    app.prefs.spotlight = false;
-    app.prefs.save();
+    app.app.prefs.spotlight = false;
+    app.app.prefs.save();
 
     // Spotlight toggles & persists into UiPrefs
     app.toggle_spotlight();
-    assert!(app.prefs.spotlight);
+    assert!(app.app.prefs.spotlight);
     assert!(ui_prefs::UiPrefs::load().spotlight, "聚光灯状态应持久化到 ui.ini");
     app.toggle_spotlight();
-    assert!(!app.prefs.spotlight);
+    assert!(!app.app.prefs.spotlight);
 
     // Split Panes <-> Freeze Panes mutual exclusion
     app.sel = (3, 2);
@@ -628,7 +628,7 @@ fn cat4_spotlight_split_duplicates_merge_same_datetime_and_paste_reapply() {
     app.sel = (6, 0);
     app.sel_end = (6, 0);
     app.clip_copy(false, &ctx);
-    app.clip_stamp = None;
+    app.clipboard.clip_stamp = None;
     app.sel = (7, 0);
     app.sel_end = (7, 0);
     app.clip_paste(false, None);
@@ -877,7 +877,7 @@ fn menu_enrichment_paste_suite() {
     // 复制 A1
     app.sel = (0, 0);
     app.sel_end = (0, 0);
-    app.clip = Some(Clip { deferred: None,
+    app.clipboard.clip = Some(Clip { deferred: None,
         source_rows: None,
         source_cols: None,
         sheet: 0,
@@ -886,7 +886,7 @@ fn menu_enrichment_paste_suite() {
         merges: Vec::new(),
         cut: false,
     });
-    app.clip_stamp = None;
+    app.clipboard.clip_stamp = None;
 
     // 1. 值和数字格式 -> B1
     app.sel = (0, 1);
@@ -944,7 +944,7 @@ fn menu_enrichment_paste_suite() {
     // 7. 跳过空单元格（ps_skip_blanks）
     app.switch_sheet_view(0);
     app.wb.sheet_mut(0).set(2, 0, Cell { value: Value::Text("保留原字".into()), formula: None });
-    app.clip = Some(Clip { deferred: None,
+    app.clipboard.clip = Some(Clip { deferred: None,
         source_rows: None,
         source_cols: None,
         sheet: 0,
@@ -953,21 +953,21 @@ fn menu_enrichment_paste_suite() {
         merges: Vec::new(),
         cut: false,
     });
-    app.clip_stamp = None;
-    app.ps_kind = 0;
-    app.ps_transpose = false;
-    app.ps_op = 0;
-    app.ps_skip_blanks = true;
+    app.clipboard.clip_stamp = None;
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_skip_blanks = true;
     app.sel = (2, 0);
     app.paste_special_apply(&ctx);
     assert_eq!(app.wb.sheet(0).value(2, 0), Value::Text("保留原字".into()), "开启跳过空单元格时不得覆盖目标值");
-    app.ps_skip_blanks = false;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
 
     // 8. 复制为图片 & 粘贴为图片
     app.sel = (0, 0);
     app.sel_end = (0, 2);
     app.ribbon_action("CopyAsPicture", &ctx);
-    let (pw, ph, ref png_bytes) = app.clip_pic.clone().expect("复制为图片应生成 PNG 缓存");
+    let (pw, ph, ref png_bytes) = app.clipboard.clip_pic.clone().expect("复制为图片应生成 PNG 缓存");
     assert!(pw > 40 && ph > 20, "图片尺寸异常：{pw}x{ph}");
     let decoded = image::load_from_memory(png_bytes).expect("生成的 PNG 必须可被标准图像库解码");
     assert_eq!(decoded.width(), pw);
@@ -1067,7 +1067,7 @@ fn menu_enrichment_fill_goto_cf_table_and_styles() {
 
     app.ribbon_action("StyleInput", &ctx);
     assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(8, 0)).fill, Some([255, 204, 153]));
-    assert!(app.unhandled_action.is_none(), "不应存在未处理动作");
+    assert!(app.app.unhandled_action.is_none(), "不应存在未处理动作");
 }
 
 #[test]
@@ -1315,7 +1315,7 @@ fn home_page_clean_minimal_layout_without_subtitle_sidecards_or_preset_templates
 
     let ctx = egui::Context::default();
     let mut app = wps_app(&ctx);
-    app.show_start = true;
+    app.workspace.show_start = true;
 
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -1359,7 +1359,7 @@ fn home_page_clean_minimal_layout_without_subtitle_sidecards_or_preset_templates
     }
 
     // 验证超过 5 个最近打开文件时不会被硬截断为 5 行
-    app.recent_cache = Some(
+    app.app.recent_cache = Some(
         (1..=8)
             .map(|k| HomeRecentEntry {
                 path: PathBuf::from(format!("F:\\docs\\report_{k}.xlsx")),
@@ -1399,11 +1399,11 @@ fn compact_home_keeps_recent_file_visible_and_fits_long_text_in_its_column() {
     let _env = crate::test_env::TestEnv::new("compact-home");
     let ctx = egui::Context::default();
     let mut app = wps_app(&ctx);
-    app.show_start = true;
-    app.prefs.theme = theme::AppTheme::Dark as u8;
+    app.workspace.show_start = true;
+    app.app.prefs.theme = theme::AppTheme::Dark as u8;
     let name = format!("{}.xlsx", "跨部门年度财务计划".repeat(8));
     let path = PathBuf::from(r"F:\一组名称很长的财务目录\新年度预算执行情况跟踪").join(&name);
-    app.recent_cache = Some(vec![HomeRecentEntry {
+    app.app.recent_cache = Some(vec![HomeRecentEntry {
         path, name: name.clone(), lower_haystack: name.to_lowercase(),
         short_dir: String::new(), size_txt: "共享盘".into(), mtime_txt: String::new(), pinned: false,
     }]);
@@ -1535,11 +1535,11 @@ fn right_click_insert_comment_no_click_through_autofocus_and_callout_visible() {
         egui::Modifiers::NONE,
     );
     assert_eq!(app.sel, (1, 1), "右键 B2 应选中 B2");
-    assert!(app.ctx_menu.is_some(), "右键后菜单应打开");
+    assert!(app.interaction.ctx_menu.is_some(), "右键后菜单应打开");
 
     // 跑一帧让 ctx_menu_window 画出菜单并登记 ctx_rects 与各菜单行响应区域
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-    let menu_rect = app.ctx_rects.first().copied().expect("右键菜单矩形必须已登记");
+    let menu_rect = app.interaction.ctx_rects.first().copied().expect("右键菜单矩形必须已登记");
 
     // 定位菜单中「插入/编辑批注」行的真实屏幕中心点（该位置位于菜单下半部，正压在底层第 18~20 行网格之上）
     let rows = app.cell_ctx_menu_rows();
@@ -1586,7 +1586,7 @@ fn right_click_insert_comment_no_click_through_autofocus_and_callout_visible() {
     );
     assert_eq!(app.sel, (1, 1), "点击菜单项松开后选区仍为 B2");
     assert_eq!(
-        app.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
         Some((1, 1)),
         "批注对话框必须精确绑定到右键的 B2 单元格"
     );
@@ -1637,7 +1637,7 @@ fn right_click_insert_comment_no_click_through_autofocus_and_callout_visible() {
         |ctx| eframe::App::update(&mut app, ctx, &mut frame),
     );
     let _ = out_saved;
-    assert!(app.note_edit.is_none(), "Ctrl+Enter 后应保存并关闭批注窗口");
+    assert!(app.dialogs.note.note_edit.is_none(), "Ctrl+Enter 后应保存并关闭批注窗口");
     let saved = app
         .wb
         .sheet(0)
@@ -1678,7 +1678,7 @@ fn right_click_insert_comment_no_click_through_autofocus_and_callout_visible() {
     app.sel_end = (3, 3);
     app.open_note_editor(Some(&ctx));
     assert_eq!(
-        app.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
         Some((2, 2)),
         "合并区域内部任意坐标新建批注都必须归一到左上角锚点 C3"
     );
@@ -1728,7 +1728,7 @@ fn unmerge_disabled_when_unmerged_and_zero_lag_noop() {
     assert!(!app.ctl_state("UnmergeCellsItem").enabled, "功能区下拉『取消合并』也必须置灰禁用");
 
     // 在右键菜单中真实点击已禁用的「取消合并」行：不得关闭菜单触发动作，不得标脏
-    app.ctx_menu = Some(CtxMenuState {
+    app.interaction.ctx_menu = Some(CtxMenuState {
         pos: egui::pos2(200.0, 200.0),
         frame: 0,
         sub: None,
@@ -1738,7 +1738,7 @@ fn unmerge_disabled_when_unmerged_and_zero_lag_noop() {
         sub_key: 0,
     });
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-    let menu_rect = app.ctx_rects.first().copied().expect("菜单已绘制");
+    let menu_rect = app.interaction.ctx_rects.first().copied().expect("菜单已绘制");
     let unmerge_idx = rows.iter().position(|r| r.label == "取消合并").unwrap();
     let unmerge_pt = egui::pos2(
         menu_rect.center().x,
@@ -1767,7 +1767,7 @@ fn unmerge_disabled_when_unmerged_and_zero_lag_noop() {
     assert!(!app.wb.dirty, "点击禁用的『取消合并』绝不能标脏工作簿");
     assert_eq!(app.doc_gen, gen0, "点击禁用的『取消合并』绝不能递增 doc_gen 引发全表扫描");
     assert_eq!(app.undo.depth(), undo0);
-    app.ctx_menu = None;
+    app.interaction.ctx_menu = None;
 
     // 2) 选中整列 1,048,576 格（无合并）直接调用 toggle_merge(false)：必须微秒级零分配返回！
     app.sel = (0, 2);
@@ -1984,7 +1984,7 @@ fn external_links_auto_sync_on_open_disk_change_and_open_tabs() {
     // 2) 工作簿保持打开状态下，磁盘源文件在外部被修改保存为 250.0 -> 后台监控应自动感知并重算为 500.0！
     write_src(250.0);
     std::thread::sleep(std::time::Duration::from_millis(180));
-    app.xlink_last_check = None;
+    app.app.xlink_last_check = None;
     for _ in 0..80 {
         wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
         if app.wb.sheet(0).value(0, 0) == sheetcore::model::Value::Number(500.0) {
@@ -2103,9 +2103,9 @@ fn giant_ctrl_a_and_whole_column_operations_do_not_oom_or_freeze() {
     app.sel = (0, 0);
     app.sel_end = (1_048_575, 16_383);
     app.ribbon_action("FormatPainter", &ctx);
-    assert!(app.format_painter.is_some());
-    assert_eq!(app.format_painter.as_ref().unwrap().rect, (0, 0, 3, 1));
-    app.format_painter = None;
+    assert!(app.clipboard.format_painter.is_some());
+    assert_eq!(app.clipboard.format_painter.as_ref().unwrap().rect, (0, 0, 3, 1));
+    app.clipboard.format_painter = None;
 
     // 2) 整列选中（A:B = 0..=1_048_575）执行「去重」：绝不展开百万格，且正确删掉重复行
     app.sel = (0, 0);
@@ -2178,11 +2178,11 @@ fn frozen_grid_background_follows_theme_switches() {
     app.wb.sheet_mut(0).freeze = Some((1, 1));
 
     for theme in crate::theme::AppTheme::ALL {
-        app.prefs.theme = theme as u8;
+        app.app.prefs.theme = theme as u8;
         wps_frame(&mut app, &ctx, Vec::new(), egui::Modifiers::NONE);
         let background = crate::theme::palette_for(theme).grid_bg;
         let mut panels = 0;
-        for (clip, shapes) in &app.cf_inputs.grid.viewport.frozen_batches {
+        for (clip, shapes) in &app.caches.cf_inputs.grid.viewport.frozen_batches {
             let Some(egui::Shape::Mesh(mesh)) = shapes.first() else { continue };
             let Some(quad) = mesh.vertices.get(..4) else { continue };
             let corners = [clip.left_top(), clip.right_top(), clip.left_bottom(), clip.right_bottom()];
@@ -2205,7 +2205,7 @@ fn grid_rulers_use_physical_pixel_lines_and_selected_range_tracks_the_theme() {
     app.sel = (1, 1);
     app.sel_end = (3, 2);
     for theme in crate::theme::AppTheme::ALL {
-        app.prefs.theme = theme as u8;
+        app.app.prefs.theme = theme as u8;
         let pal = crate::theme::palette_for(theme);
         let line = if theme == crate::theme::AppTheme::HighContrast {
             pal.grid_line
@@ -2242,7 +2242,7 @@ fn grid_rulers_use_physical_pixel_lines_and_selected_range_tracks_the_theme() {
                 }
             }
             assert!(saw_row && saw_col, "{theme:?} @{ppp}");
-            let viewport = app.cf_inputs.grid.viewport.key.as_ref().unwrap();
+            let viewport = app.caches.cf_inputs.grid.viewport.key.as_ref().unwrap();
             assert_eq!(viewport.pixels_per_point_bits, ppp.to_bits());
         }
     }
@@ -2432,7 +2432,7 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
 
     // 2) 点左上角「主页」切到开始页：顶栏必须仍然绘制已打开的「愉悦定金.xlsx」文档标签，
     //    且在开始页「最近打开」再次点击同一文件时必须直接切回内存中的脏标签而非重读磁盘旧文件！
-    app.show_start = true;
+    app.workspace.show_start = true;
     fn collect_shape_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
         for s in shapes {
             match s {
@@ -2461,8 +2461,8 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
     );
 
     app.open_any(path.clone());
-    assert!(!app.show_start, "再次点击已打开文件应直接回到该工作簿界面");
-    assert_eq!(app.tabs.len(), 1, "不得为同一路径重复新开第二个磁盘副本标签");
+    assert!(!app.workspace.show_start, "再次点击已打开文件应直接回到该工作簿界面");
+    assert_eq!(app.workspace.tabs.len(), 1, "不得为同一路径重复新开第二个磁盘副本标签");
     assert_eq!(
         app.wb.sheet(0).value(0, 0),
         sheetcore::model::Value::Number(777.0),
@@ -2471,8 +2471,8 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
 
     // 点击含未保存修改文档的 × 后先弹出「保存 / 不保存 / 取消」确认框，用户确认保存（回车）后后台写完再关闭。
     app.request_close_tab(0);
-    assert!(app.has_open_workbook, "有未保存修改时点击标签 × 不得直接关闭文件");
-    assert_eq!(app.tab_close_confirm, Some(app.doc_uid), "关闭脏工作簿应先询问保存/不保存/取消");
+    assert!(app.workspace.has_open_workbook, "有未保存修改时点击标签 × 不得直接关闭文件");
+    assert_eq!(app.workspace.tab_close_confirm, Some(app.doc_uid), "关闭脏工作簿应先询问保存/不保存/取消");
     wps_frame(
         &mut app,
         &ctx,
@@ -2485,16 +2485,16 @@ fn top_left_home_and_tab_close_preserve_edits_and_save_silently() {
         }],
         egui::Modifiers::NONE,
     );
-    assert!(app.tab_close_confirm.is_none(), "确认保存后应关闭确认框");
+    assert!(app.workspace.tab_close_confirm.is_none(), "确认保存后应关闭确认框");
     // Drive frames until the worker confirms the file is durable and the UI closes its tab.
     let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while app.has_open_workbook || app.tasks.saving.is_some() {
+    while app.workspace.has_open_workbook || app.tasks.saving.is_some() {
         assert!(std::time::Instant::now() < close_deadline,
             "关闭保存未完成：{}（仍在写入：{}）", app.status, app.tasks.saving.is_some());
         wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    assert!(!app.has_open_workbook && app.show_start, "保存完成后应干净关闭标签页回到主页");
+    assert!(!app.workspace.has_open_workbook && app.workspace.show_start, "保存完成后应干净关闭标签页回到主页");
     let reloaded = sheetcore::xlsx::load(&path).unwrap();
     assert_eq!(
         reloaded.sheets[0].value(0, 0),
@@ -2842,7 +2842,7 @@ fn comments_phase1_editor_shortcuts_reply_and_continuous_review() {
     app.sel_end = (0, 0);
     app.open_note_editor(Some(&ctx));
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-    if let Some((_, _, ref mut buf)) = app.note_edit {
+    if let Some((_, _, ref mut buf)) = app.dialogs.note.note_edit {
         buf.push_str("-临时草稿");
     }
     wps_frame(
@@ -2857,7 +2857,7 @@ fn comments_phase1_editor_shortcuts_reply_and_continuous_review() {
         }],
         egui::Modifiers::NONE,
     );
-    assert!(app.note_edit.is_none(), "Esc 应直接取消并关闭批注编辑器");
+    assert!(app.dialogs.note.note_edit.is_none(), "Esc 应直接取消并关闭批注编辑器");
     assert_eq!(
         app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).map(|n| n.text.as_str()),
         Some("第一条批注"),
@@ -2867,7 +2867,7 @@ fn comments_phase1_editor_shortcuts_reply_and_continuous_review() {
     // 2) 重新打开 A1，修改内容后按 Alt+↓：保存 A1 并连续跳转到下一条批注 B3
     app.open_note_editor(Some(&ctx));
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-    if let Some((_, _, ref mut buf)) = app.note_edit {
+    if let Some((_, _, ref mut buf)) = app.dialogs.note.note_edit {
         *buf = "第一条已更新".into();
     }
     let alt_mod = egui::Modifiers {
@@ -2892,14 +2892,14 @@ fn comments_phase1_editor_shortcuts_reply_and_continuous_review() {
         "Alt+↓ 切换前必须自动保存当前批注"
     );
     assert_eq!(
-        app.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+        app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
         Some((2, 1)),
         "Alt+↓ 应无缝连续打开下一条批注 B3"
     );
 
     // 3) 在 B3 的线程回复框中输入回复并按 Enter 直接发送，且可撤销
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-    app.note_reply_buf = "收到，已核验".into();
+    app.dialogs.note.note_reply_buf = "收到，已核验".into();
     ctx.memory_mut(|m| m.request_focus(egui::Id::new("note_dialog_reply")));
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
     let gen_before = app.doc_gen;
@@ -2919,7 +2919,7 @@ fn comments_phase1_editor_shortcuts_reply_and_continuous_review() {
     assert_eq!(tc_b3.entries.len(), 2, "回复框按 Enter 必须追加新回复");
     assert_eq!(tc_b3.entries[1].text, "收到，已核验");
     assert!(app.doc_gen > gen_before);
-    assert!(app.note_reply_buf.is_empty());
+    assert!(app.dialogs.note.note_reply_buf.is_empty());
 
     // 撤销回复：B3 线程恢复为 1 条
     assert!(app.apply_undo(false));
@@ -2954,7 +2954,7 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.note_show();
-    assert!(app.note_edit.is_none(), "ShowComment 应切换固定显示而非强制打开编辑弹窗");
+    assert!(app.dialogs.note.note_edit.is_none(), "ShowComment 应切换固定显示而非强制打开编辑弹窗");
     let sid = app.wb.sheet(0).identity;
     assert!(app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
 
@@ -2983,7 +2983,7 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
     app.note_show();
     assert!(!app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
 
-    app.auto_show_selected_comment = false;
+    app.app.auto_show_selected_comment = false;
     app.sel = (2, 2);
     app.sel_end = (2, 2);
     let out2 = ctx.run(
@@ -3194,7 +3194,7 @@ fn comments_phase2_editor_timestamp_and_custom_phrases_persistence() {
     let ctx = egui::Context::default();
     install_fonts(&ctx);
     let mut app = wps_app(&ctx);
-    app.my_name = "王财务".into();
+    app.app.my_name = "王财务".into();
 
     // 自定义常用语持久化（完全隔离在 TestEnv 的 LOCALAPPDATA 内）
     assert!(app.comments_panel.add_custom_phrase("已附电子回单"));
@@ -3480,7 +3480,7 @@ fn comments_editor_window_width_stable_and_sidebar_close_no_tofu() {
     );
 
     // 3) 关闭批注窗口并打开右侧批注管理侧边栏：不得渲染缺字方框字符 ✕，且矢量关闭按钮可点击关闭
-    app.note_edit = None;
+    app.dialogs.note.note_edit = None;
     app.comments_panel.open = true;
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![]);
     let out = run_frame(&mut app, &ctx, &mut frame, vec![]);
@@ -3663,7 +3663,7 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
     );
 
     // 验证「底部」与「顶部」快捷滚动指令确实驱动批注正文 ScrollArea 偏移
-    app.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Bottom);
+    app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Bottom);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let out_bot = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let mut bot_items = Vec::new();
@@ -3681,7 +3681,7 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
         "滚到底部后末尾行应位于编辑窗可视区域内: tail_pos={tail_pos:?}, win_rect={win_rect:?}"
     );
 
-    app.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Top);
+    app.dialogs.note.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Top);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let out_top = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let mut top_items = Vec::new();
@@ -3699,7 +3699,7 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
     );
 
     // 验证大窗切换仍严格约束在视口内
-    app.note_editor_ui.expanded = true;
+    app.dialogs.note.note_editor_ui.expanded = true;
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let exp_rect = ctx.memory(|m| m.area_rect(win_id)).unwrap();
@@ -3730,8 +3730,8 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
         }],
         ctrl,
     );
-    assert!(app.note_editor_ui.find_open, "Ctrl+F 应打开批注内查找条");
-    app.note_editor_ui.find_query = "K5048".into();
+    assert!(app.dialogs.note.note_editor_ui.find_open, "Ctrl+F 应打开批注内查找条");
+    app.dialogs.note.note_editor_ui.find_query = "K5048".into();
     let out_find = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
     let mut find_items = Vec::new();
     for cs in &out_find.shapes {
@@ -3750,10 +3750,10 @@ fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
         modifiers: egui::Modifiers::NONE,
     }];
     let _ = run_frame(&mut app, &ctx, &mut frame, esc_ev.clone(), egui::Modifiers::NONE);
-    assert!(!app.note_editor_ui.find_open, "首次 Esc 应先收起查找条");
-    assert!(app.note_edit.is_some(), "首次 Esc 关闭查找条时不得关闭整个批注窗口");
+    assert!(!app.dialogs.note.note_editor_ui.find_open, "首次 Esc 应先收起查找条");
+    assert!(app.dialogs.note.note_edit.is_some(), "首次 Esc 关闭查找条时不得关闭整个批注窗口");
     let _ = run_frame(&mut app, &ctx, &mut frame, esc_ev, egui::Modifiers::NONE);
-    assert!(app.note_edit.is_none(), "查找条关闭后再按 Esc 应取消并关闭批注窗口");
+    assert!(app.dialogs.note.note_edit.is_none(), "查找条关闭后再按 Esc 应取消并关闭批注窗口");
 }
 
 #[test]
@@ -3786,7 +3786,7 @@ fn long_comment_callout_card_scrolls_isolates_wheel_and_sidebar_collapses() {
     );
     app.sel = (3, 2);
     app.sel_end = (3, 2);
-    app.auto_show_selected_comment = true;
+    app.app.auto_show_selected_comment = true;
 
     let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
     let run_frame = |app: &mut SheetApp,
@@ -3806,8 +3806,8 @@ fn long_comment_callout_card_scrolls_isolates_wheel_and_sidebar_collapses() {
     // 跑 2 帧完成浮签布局与矩形记录
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![]);
     let out = run_frame(&mut app, &ctx, &mut frame, vec![]);
-    assert_eq!(app.last_comment_callout_rects.len(), 1, "应记录 1 张当前可见批注浮签矩形");
-    let card_rect = app.last_comment_callout_rects[0];
+    assert_eq!(app.interaction.last_comment_callout_rects.len(), 1, "应记录 1 张当前可见批注浮签矩形");
+    let card_rect = app.interaction.last_comment_callout_rects[0];
     assert!(
         card_rect.top() >= screen.top()
             && card_rect.bottom() <= screen.bottom()
@@ -3887,8 +3887,8 @@ fn shell_geometry_and_focus_anchors_align_across_themes_and_sizes() {
     let mut host = eframe::Frame::_new_kittest();
 
     for theme in theme::AppTheme::ALL {
-        app.prefs.theme = theme as u8;
-        app.theme_applied = None;
+        app.app.prefs.theme = theme as u8;
+        app.app.theme_applied = None;
         for (w, h) in [(760.0, 420.0), (1440.0, 900.0), (1920.0, 1080.0)] {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h));
             let mut render = |app: &mut SheetApp| {
@@ -3910,14 +3910,14 @@ fn shell_geometry_and_focus_anchors_align_across_themes_and_sizes() {
 
             // Grid canvas must be edge-to-edge full-width (no 8px left/right gutter).
             assert!(
-                app.last_pane.x.abs() <= 1.0,
+                app.interaction.last_pane.x.abs() <= 1.0,
                 "grid should align flush with left edge at {w}x{h} ({theme:?}), got last_pane={:?}",
-                app.last_pane
+                app.interaction.last_pane
             );
             assert!(
-                (app.last_view.x + SB - w).abs() <= 2.0,
+                (app.interaction.last_view.x + SB - w).abs() <= 2.0,
                 "grid + vertical scrollbar should span full viewport width {w} ({theme:?}), got last_view={:?}",
-                app.last_view
+                app.interaction.last_view
             );
             // Floating Ribbon body card uses 8px side margins and 8px radius.
             assert!(
@@ -4008,7 +4008,7 @@ fn wps_ctrl_e_edit_commit_formatted_dates_numeric_and_refinement() {
     assert_eq!(disp(&app, 2, 1), "2025年4月");
     assert_eq!(disp(&app, 3, 1), "2025年5月");
     assert!(matches!(app.wb.sheet(0).value(2, 1), Value::Number(_)), "日期示例填充结果应保留日期数值类型");
-    assert!(app.ff_dlg.is_none(), "快捷键 Ctrl+E 不应弹出手工填列窗口");
+    assert!(app.dialogs.data.ff_dlg.is_none(), "快捷键 Ctrl+E 不应弹出手工填列窗口");
 
     // 2) 数值提取保持 Value::Number，可被 SUM 直接汇总
     {
@@ -4038,7 +4038,7 @@ fn wps_ctrl_e_edit_commit_formatted_dates_numeric_and_refinement() {
     // 人工模拟用户把第 12 行修正为 "B22-20" 并把第 13 行置为旧值，再次 Ctrl+E 应自动修正第 13 行
     app.wb.sheet_mut(0).set(11, 1, Cell { value: Value::Text("B22-20".into()), formula: None });
     app.wb.sheet_mut(0).set(12, 1, Cell { value: Value::Text("旧错误值".into()), formula: None });
-    if let Some(sess) = app.last_flash_fill.as_mut() {
+    if let Some(sess) = app.editor.last_flash_fill.as_mut() {
         sess.filled_rows = vec![(11, "旧错误11".into()), (12, "旧错误值".into())];
     }
     app.sel = (11, 1);
@@ -4052,7 +4052,7 @@ fn wps_ctrl_e_edit_commit_formatted_dates_numeric_and_refinement() {
     app.sel = (30, 8);
     app.sel_end = (30, 8);
     app.flash_fill_from_shortcut();
-    assert!(app.ff_dlg.is_none());
+    assert!(app.dialogs.data.ff_dlg.is_none());
     assert!(!app.status.is_empty());
 }
 
@@ -4096,14 +4096,14 @@ fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
 
     // 1) Ctrl+G 打开一体化定位窗并自动请求聚焦；输入 D5 回车直接跳转并记录返回历史 A1
     wps_frame(&mut app, &ctx, vec![ctrl_g.clone()], egui::Modifiers::COMMAND);
-    assert!(app.goto_dlg.is_some());
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_some());
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
-    if let Some(st) = app.goto_dlg.as_mut() {
+    if let Some(st) = app.dialogs.cell_sheet.goto_dlg.as_mut() {
         st.target_ref = "D5".into();
         st.tab = 0;
     }
     wps_frame(&mut app, &ctx, vec![key_enter.clone()], egui::Modifiers::NONE);
-    assert!(app.goto_dlg.is_none());
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
     assert_eq!(app.sel, (4, 3), "应定位到 D5");
     assert_eq!(app.doc.analysis.goto_history.last(), Some(&(0, 0, 0)), "应记录跳转前原位 A1");
 
@@ -4116,7 +4116,7 @@ fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
         modifiers: egui::Modifiers::NONE,
     };
     wps_frame(&mut app, &ctx, vec![key_f5], egui::Modifiers::NONE);
-    assert_eq!(app.goto_dlg.as_ref().map(|d| d.target_ref.as_str()), Some("A1"));
+    assert_eq!(app.dialogs.cell_sheet.goto_dlg.as_ref().map(|d| d.target_ref.as_str()), Some("A1"));
     wps_frame(&mut app, &ctx, vec![key_enter.clone()], egui::Modifiers::NONE);
     assert_eq!(app.sel, (0, 0), "F5 + Enter 应返回原位 A1");
 
@@ -4135,15 +4135,15 @@ fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
     // 4) 定位框里输入无效名称：保留弹窗提示错误，绝不静默新建定义名称；按 Esc 干净关闭不漏给网格
     let names_before = app.wb.names.len();
     app.open_goto_dlg(0);
-    app.goto_dlg.as_mut().unwrap().target_ref = "NotARefName".into();
+    app.dialogs.cell_sheet.goto_dlg.as_mut().unwrap().target_ref = "NotARefName".into();
     wps_frame(&mut app, &ctx, vec![key_enter], egui::Modifiers::NONE);
-    assert!(app.goto_dlg.is_some(), "无效引用不应关闭定位窗");
-    assert!(!app.goto_dlg.as_ref().unwrap().err.is_empty());
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_some(), "无效引用不应关闭定位窗");
+    assert!(!app.dialogs.cell_sheet.goto_dlg.as_ref().unwrap().err.is_empty());
     assert_eq!(app.wb.names.len(), names_before, "Ctrl+G 绝不能误建定义名称");
 
     let sel_before_esc = app.sel;
     wps_frame(&mut app, &ctx, vec![key_esc], egui::Modifiers::NONE);
-    assert!(app.goto_dlg.is_none(), "Esc 应立即关闭定位窗");
+    assert!(app.dialogs.cell_sheet.goto_dlg.is_none(), "Esc 应立即关闭定位窗");
     assert_eq!(app.sel, sel_before_esc);
 }
 
@@ -4284,8 +4284,8 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     app.select_special(crate::wps_menus::SpecialTarget::VisibleCells);
     assert_eq!(app.sel_rects().len(), 4, "2 个可见行带 × 2 个可见列带 = 4 块可见选区");
     app.clip_copy(false, &ctx);
-    assert!(app.clip.is_some(), "行列同时隐藏时的可见单元格复制不得失败：{}", app.status);
-    let stamp = app.clip_stamp.clone();
+    assert!(app.clipboard.clip.is_some(), "行列同时隐藏时的可见单元格复制不得失败：{}", app.status);
+    let stamp = app.clipboard.clip_stamp.clone();
     app.sel = (30, 0);
     app.sel_end = (30, 0);
     app.doc.view.extra_sel.clear();
@@ -4347,7 +4347,7 @@ fn reject_duplicates_blocks_duplicate_entries_on_column_and_range() {
 
     assert!(!try_enter(&mut app, 3, 8, "1"), "I4 重复录入 1 必须拦截");
     assert_eq!(app.wb.sheet(0).value(3, 8), Value::Empty, "被拦截后 I4 不得写入重复值");
-    assert!(app.dv_alert.is_none(), "停止样式不弹可强制放行的警告框");
+    assert!(app.editor.dv_alert.is_none(), "停止样式不弹可强制放行的警告框");
     assert!(app.status.contains("拒绝录入重复项"), "状态栏应提示拒绝原因: {}", app.status);
     let ed = app.editing.as_ref().expect("停止拦截后应停留在编辑框供修改");
     assert!(ed.dv_error.as_deref().is_some_and(|m| m.contains("拒绝录入重复项")));
@@ -4563,8 +4563,8 @@ fn cross_workbook_tab_point_pick_xlookup_vlookup_fill_and_wizard() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(app.tabs.len(), 2);
-    assert_eq!(app.active_tab, 1);
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert_eq!(app.workspace.active_tab, 1);
     // 在 Tab 1 新增一行内存未保存数据（验证无需保存源标签页也能实时跨表匹配）
     app.wb.sheet_mut(0).set(3, 0, Cell { value: Value::Text("BH749".into()), formula: None });
     app.wb.sheet_mut(0).set(3, 2, Cell { value: Value::Text("CMAU7777".into()), formula: None });
@@ -4574,21 +4574,21 @@ fn cross_workbook_tab_point_pick_xlookup_vlookup_fill_and_wizard() {
 
     // 切回 Tab 0「未命名」，在 J2 (row=1, col=9) 输入 `=XLOOKUP(F2,`
     app.switch_tab(0);
-    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.workspace.active_tab, 0);
     app.sel = (1, 9);
     app.sel_end = (1, 9);
     app.begin_edit(Some("=XLOOKUP(F2,".into()));
 
     // 1) 点击顶部 Tab 1「货柜跟踪表.xlsx」：绝不能提前把 `=XLOOKUP(F2,` 提交成 `#VALUE!`！
     app.switch_tab_for_ref(1);
-    assert_eq!(app.active_tab, 1);
+    assert_eq!(app.workspace.active_tab, 1);
     assert!(app.editing.is_some(), "公式编辑中切换工作簿标签必须保持编辑态");
     assert_eq!(app.editing.as_ref().unwrap().spot, crate::EditSpot::FormulaBar);
     assert!(!app.is_on_edit_origin_doc());
 
     // 先验证按 Esc 取消：应切回原标签页 J2 且不写入任何错误值
     app.cancel_edit();
-    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.workspace.active_tab, 0);
     assert_eq!(app.sel, (1, 9));
     assert!(app.wb.sheet(0).value(1, 9).is_empty());
 
@@ -4612,7 +4612,7 @@ fn cross_workbook_tab_point_pick_xlookup_vlookup_fill_and_wizard() {
         ed.caret = c;
     }
     assert!(app.commit_edit(Some((1, 0))), "回车提交跨工作簿 XLOOKUP 应成功");
-    assert_eq!(app.active_tab, 0, "提交后应自动切回原工作簿标签页");
+    assert_eq!(app.workspace.active_tab, 0, "提交后应自动切回原工作簿标签页");
     assert_eq!(app.wb.sheet(0).value(1, 9).display(), "MSCU8888");
     assert_eq!(
         app.wb.sheet(0).formula_of(1, 9),
@@ -4654,18 +4654,18 @@ fn cross_workbook_tab_point_pick_xlookup_vlookup_fill_and_wizard() {
         ed.caret = ed.buf.chars().count();
     }
     assert!(app.commit_edit(None));
-    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.workspace.active_tab, 0);
     assert_eq!(app.wb.sheet(0).value(3, 11).display(), "已放行");
 
     // 5) 函数向导 fx (`wiz_pick`) 跨工作簿拾取
     app.sel = (2, 10);
     app.sel_end = (2, 10);
     app.open_fn_wizard();
-    if let Some(w) = app.fn_wizard.as_mut() {
+    if let Some(w) = app.dialogs.formula.fn_wizard.as_mut() {
         w.name = "XLOOKUP".into();
         w.args = vec!["F3".into(), String::new(), String::new()];
     }
-    app.wiz_pick = Some(1);
+    app.editor.wiz_pick = Some(1);
     app.switch_tab_for_ref(1);
     app.switch_sheet_view(0);
     app.sel = (0, 0);
@@ -4674,8 +4674,8 @@ fn cross_workbook_tab_point_pick_xlookup_vlookup_fill_and_wizard() {
         app.apply_wiz_pick_selection().as_deref(),
         Some("[货柜跟踪表.xlsx]Sheet1!$A:$A")
     );
-    assert_eq!(app.active_tab, 0, "向导拾取松手后应自动切回原工作簿");
-    app.wiz_pick = Some(2);
+    assert_eq!(app.workspace.active_tab, 0, "向导拾取松手后应自动切回原工作簿");
+    app.editor.wiz_pick = Some(2);
     app.switch_tab_for_ref(1);
     app.sel = (0, 3);
     app.sel_end = (1_048_575, 3);
@@ -4683,7 +4683,7 @@ fn cross_workbook_tab_point_pick_xlookup_vlookup_fill_and_wizard() {
         app.apply_wiz_pick_selection().as_deref(),
         Some("[货柜跟踪表.xlsx]Sheet1!$D:$D")
     );
-    let wiz_snapshot = app.fn_wizard.take().unwrap();
+    let wiz_snapshot = app.dialogs.formula.fn_wizard.take().unwrap();
     app.apply_fn_wizard(&wiz_snapshot);
     assert!(app.commit_edit(None));
     assert_eq!(app.wb.sheet(0).value(2, 10).display(), "阿比让");
@@ -4713,8 +4713,8 @@ fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
     app.wb.dirty = false;
 
     app.open_in_new_tab(PathBuf::new());
-    assert_eq!(app.tabs.len(), 2);
-    assert_eq!(app.active_tab, 1);
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert_eq!(app.workspace.active_tab, 1);
     app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("单据参考".into()), formula: None });
     app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Text("客户名".into()), formula: None });
     app.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Text("K7624".into()), formula: None });
@@ -4778,7 +4778,7 @@ fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
         egui::Modifiers::NONE,
     );
 
-    assert_eq!(app.active_tab, 1, "点击顶栏工作簿标签应切到目标标签页");
+    assert_eq!(app.workspace.active_tab, 1, "点击顶栏工作簿标签应切到目标标签页");
     assert_eq!(app.doc_uid, tab1_uid);
     assert!(app.editing.is_some(), "点击顶栏工作簿标签绝不能提前提交未写完的公式");
     assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(F2,");
@@ -4811,7 +4811,7 @@ fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
     );
 
     assert!(app.editing.is_none(), "在编辑栏按回车应完成跨工作簿公式提交");
-    assert_eq!(app.active_tab, 0, "提交后应切回原工作簿标签页");
+    assert_eq!(app.workspace.active_tab, 0, "提交后应切回原工作簿标签页");
     assert_eq!(app.wb.sheet(0).value(1, 9).display(), "Kone女儿-科特迪瓦");
 
     // 随后将源未保存标签页保存为真实文件，切回原标签页后外部链接路径应自动升级为真实文件名
@@ -4863,7 +4863,7 @@ fn multi_currency_dialog_ribbon_input_and_roundtrip() {
     app.sel_end = (0, 1);
     app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(9876.5), formula: None });
     app.ribbon_action("AccountingCur:HKD", &ctx);
-    assert!(app.unhandled_action.is_none());
+    assert!(app.app.unhandled_action.is_none());
     let hkd_fmt = app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).format.clone();
     assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("会计 (HKD)"));
     let split = sheetcore::style::format_accounting_split(
@@ -4876,12 +4876,12 @@ fn multi_currency_dialog_ribbon_input_and_roundtrip() {
 
     // 打开 Ctrl+1 必须准确回显为「会计专用」(cat=3) + HKD，不能误判为「分数」(cat=7)
     app.open_format_dialog();
-    assert_eq!(app.fmt_num_cat, 3);
+    assert_eq!(app.dialogs.format.fmt_num_cat, 3);
     assert_eq!(
-        sheetcore::currency::get(app.fmt_num_sym).code,
+        sheetcore::currency::get(app.dialogs.format.fmt_num_sym).code,
         "HKD"
     );
-    assert_eq!(app.fmt_num_dec, 2);
+    assert_eq!(app.dialogs.format.fmt_num_dec, 2);
 
     // 无头渲染 Ctrl+1 对话框（货币 / 会计专用）不应 panic
     let raw = egui::RawInput {
@@ -4889,7 +4889,7 @@ fn multi_currency_dialog_ribbon_input_and_roundtrip() {
         ..Default::default()
     };
     let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
-    app.fmt_num_cat = 2;
+    app.dialogs.format.fmt_num_cat = 2;
     let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
     app.cancel_format_dialog();
 
@@ -4897,22 +4897,22 @@ fn multi_currency_dialog_ribbon_input_and_roundtrip() {
     app.ribbon_action("CurrencyCur:AED", &ctx);
     assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("货币 (AED)"));
     app.open_format_dialog();
-    assert_eq!(app.fmt_num_cat, 2);
-    assert_eq!(sheetcore::currency::get(app.fmt_num_sym).code, "AED");
+    assert_eq!(app.dialogs.format.fmt_num_cat, 2);
+    assert_eq!(sheetcore::currency::get(app.dialogs.format.fmt_num_sym).code, "AED");
     app.cancel_format_dialog();
 
     app.ribbon_action("AccountingCur:NONE", &ctx);
     assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("会计（无符号）"));
     app.open_format_dialog();
-    assert_eq!(app.fmt_num_cat, 3);
-    assert_eq!(app.fmt_num_sym, sheetcore::currency::CURRENCY_NONE_IDX);
+    assert_eq!(app.dialogs.format.fmt_num_cat, 3);
+    assert_eq!(app.dialogs.format.fmt_num_sym, sheetcore::currency::CURRENCY_NONE_IDX);
     app.cancel_format_dialog();
 
     app.ribbon_action("MoreCurrencyFormats", &ctx);
-    assert!(app.fmt_dlg && app.fmt_num_cat == 2);
+    assert!(app.dialogs.format.fmt_dlg && app.dialogs.format.fmt_num_cat == 2);
     app.cancel_format_dialog();
 
     app.ribbon_action("MoreAccountingFormats", &ctx);
-    assert!(app.fmt_dlg && app.fmt_num_cat == 3);
+    assert!(app.dialogs.format.fmt_dlg && app.dialogs.format.fmt_num_cat == 3);
     app.cancel_format_dialog();
 }

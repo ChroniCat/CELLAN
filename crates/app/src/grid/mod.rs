@@ -172,15 +172,15 @@ impl SheetApp {
 
     /// 把这一帧两个面板的绘制记录写出去（只写一次）
     pub(crate) fn flush_dump(&mut self) {
-        if self.dump_accum.is_empty() {
+        if self.probes.dump_accum.is_empty() {
             return;
         }
         // 可选：等到第 N 秒再落盘（验证「运行一段时间后」的状态）
         if let Ok(v) = std::env::var("SC_DUMP_AT") {
             if let Ok(secs) = v.parse::<u64>() {
-                if self.t0.elapsed().as_secs() < secs {
+                if self.app.t0.elapsed().as_secs() < secs {
                     // 还没到时候：丢掉这一帧的记录，否则文件里会混进历史帧
-                    self.dump_accum.clear();
+                    self.probes.dump_accum.clear();
                     return;
                 }
             }
@@ -188,37 +188,37 @@ impl SheetApp {
         if let Ok(path) = std::env::var("SC_DUMP") {
             eprintln!(
                 "[dbg] t={}s 写 dump: (0,0)={:?} (2,0)={:?} 格数={}",
-                self.t0.elapsed().as_secs(),
+                self.app.t0.elapsed().as_secs(),
                 self.wb.sheet(0).get(0, 0).map(|c| c.value.display()),
                 self.wb.sheet(0).get(2, 0).map(|c| c.value.display()),
                 self.wb.sheet(0).len()
             );
-            let _ = std::fs::write(path, &self.dump_accum);
-            self.dump_once = false;
-            self.dump_accum.clear();
+            let _ = std::fs::write(path, &self.probes.dump_accum);
+            self.probes.dump_once = false;
+            self.probes.dump_accum.clear();
         }
     }
 
     /// Excel 的滚动条：右侧 17px 竖条 + 底部 17px 横条，两端的箭头都在
     pub(crate) fn grid_scrollbars(&mut self, ui: &mut egui::Ui) {
         let (_, rows) = self.view_axes();
-        let view = self.last_view;
+        let view = self.interaction.last_view;
         let view_h = (view.y - HEAD_H).max(1.0);
         let hard_max_y = (rows.pos(1_048_576) - view_h).max(0.0);
         let mut sy = self.doc.view.scroll.y;
         let total_h = {
             let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
-            self.cf_inputs.activate_sheet(
+            self.caches.cf_inputs.activate_sheet(
                 cur_sheet_id,
-                self.wb_epoch,
-                &mut self.cf_stats,
-                &mut self.cf_cache,
-                &mut self.cf_stats_gen,
+                self.workspace.wb_epoch,
+                &mut self.caches.cf_stats,
+                &mut self.caches.cf_cache,
+                &mut self.caches.cf_stats_gen,
             );
             let sh = self.wb.sheet(self.sheet_idx);
-            self.cf_inputs.merges.ensure(sh, self.doc_gen, self.wb_epoch);
+            self.caches.cf_inputs.merges.ensure(sh, self.doc_gen, self.workspace.wb_epoch);
             let used_r2 = sh.used_bounds().map(|(_, _, r2, _)| r2).unwrap_or(0);
-            let merge_r2 = self.cf_inputs.merges.max_row();
+            let merge_r2 = self.caches.cf_inputs.merges.max_row();
             let sel_r2 = self.sel.0.max(self.sel_end.0);
             let view_r2 = rows.index_at((sy + view_h).max(0.0));
             let eff_rows = (used_r2.max(merge_r2).max(sel_r2).max(view_r2) + 32).clamp(80, 1_048_576);
@@ -238,14 +238,14 @@ impl SheetApp {
                     egui::pos2(r.left(), r.top() + HEAD_H),
                     r.max,
                 );
-                if !self.dialog_modal && self.ctx_menu.is_none() {
+                if !self.chrome.dialog_modal && self.interaction.ctx_menu.is_none() {
                     let hover_vsb = ui
                         .ctx()
                         .input(|ip| {
                             ip.pointer.hover_pos().is_some_and(|p| {
                                 track.contains(p)
                                     && !self
-                                        .last_comment_callout_rects
+                                        .interaction.last_comment_callout_rects
                                         .iter()
                                         .any(|r| r.contains(p))
                             })
@@ -276,7 +276,7 @@ impl SheetApp {
             s.hidden_rows_user.revision(),
             u64::from(z.to_bits()),
         ];
-        if let Some(cache) = self.view_axes_cache.borrow().as_ref() {
+        if let Some(cache) = self.caches.view_axes_cache.borrow().as_ref() {
             if cache.revisions == revisions {
                 return (cache.cols.clone(), cache.rows.clone());
             }
@@ -285,7 +285,7 @@ impl SheetApp {
         // 1) 连续滚轮缩放时直接对已合入隐藏行的 `base_rows`/`base_cols` 线性缩放，零 `HashSet` 遍历；
         // 2) 隐藏集变化时先归并排序再 `hide_many`，以升序追加代替随机哈希序平衡树插入。
         let (base_cols, base_rows) = {
-            let mut slot = self.normal_page_breaks.base_axes.borrow_mut();
+            let mut slot = self.caches.normal_page_breaks.base_axes.borrow_mut();
             let hid_r_rev = (s.hidden_rows.revision(), s.hidden_rows_user.revision());
             let hid_c_rev = s.hidden_cols.revision();
             let cols_rev = s.cols.revision();
@@ -327,7 +327,7 @@ impl SheetApp {
                 std::sync::Arc::new(base_rows.scaled(z)),
             )
         };
-        *self.view_axes_cache.borrow_mut() = Some(ViewAxesCache {
+        *self.caches.view_axes_cache.borrow_mut() = Some(ViewAxesCache {
             revisions,
             cols: cols.clone(),
             rows: rows.clone(),
@@ -375,7 +375,7 @@ impl SheetApp {
         let prev = self.doc.view.zoom;
         self.set_zoom(z);
         if (self.doc.view.zoom - prev).abs() >= 0.0001 {
-            self.normal_page_breaks.wheel_zoom_until =
+            self.caches.normal_page_breaks.wheel_zoom_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
             ctx.request_repaint_after(std::time::Duration::from_millis(110));
         }
@@ -393,13 +393,13 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_grid_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
-        if self.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
+        if self.interaction.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
             self.cancel_layout_drags();
         }
         let avail = ui.available_size();
-        let previous_view = self.last_view;
-        self.last_view = avail;
-        if self.reveal_probe_selection && !readonly && !self.show_start {
+        let previous_view = self.interaction.last_view;
+        self.interaction.last_view = avail;
+        if self.probes.reveal_probe_selection && !readonly && !self.workspace.show_start {
             // SC_PPP takes effect on the following frame. Wait for the real pane before
             // revealing the requested cell, including when the workbook opens on the first frame.
             let dpi_ready = debug_flags::var("SC_PPP")
@@ -407,35 +407,35 @@ impl SheetApp {
                 .is_none_or(|ppp| (ctx.pixels_per_point() - ppp).abs() < 0.001);
             if dpi_ready && avail == previous_view && avail.x > HEAD_W && avail.y > HEAD_H {
                 self.ensure_visible();
-                self.reveal_probe_selection = false;
+                self.probes.reveal_probe_selection = false;
             } else {
                 ctx.request_repaint();
             }
         }
         if !ui.input(|i| i.pointer.any_down()) {
-            self.drag_cancelled_until_release = false;
+            self.interaction.drag_cancelled_until_release = false;
         }
         if !ui.input(|i| i.pointer.primary_down()) {
-            self.pick_drag = FormulaPickDrag::None;
+            self.editor.pick_drag = FormulaPickDrag::None;
         }
-        if self.dialog_modal {
+        if self.chrome.dialog_modal {
             self.clear_grid_press();
-            self.pick_drag = FormulaPickDrag::None;
-            self.cell_move = None;
-            self.cell_move_armed = None;
-            self.fill_drag = None;
-            self.header_move = None;
+            self.editor.pick_drag = FormulaPickDrag::None;
+            self.interaction.cell_move = None;
+            self.interaction.cell_move_armed = None;
+            self.interaction.fill_drag = None;
+            self.interaction.header_move = None;
         }
-        let active_brush = self.border_brush.filter(|_| !readonly);
+        let active_brush = self.clipboard.border_brush.filter(|_| !readonly);
         let readonly = readonly || active_brush.is_some();
-        let pane_sense = if self.dialog_modal {
+        let pane_sense = if self.chrome.dialog_modal {
             egui::Sense::hover()
         } else {
             Sense::click_and_drag()
         };
         let (resp, painter) = ui.allocate_painter(avail, pane_sense);
         let origin = resp.rect.min;
-        self.last_pane = origin;
+        self.interaction.last_pane = origin;
         // UI-24：把活动单元格发布到可访问树（Narrator/UIA 读「A1、金额、已选中」）
         self.publish_grid_a11y(ctx, &resp);
         // 视图 → 标题：关掉列标/行号后表头占 0 像素，网格从左上角开始
@@ -456,8 +456,8 @@ impl SheetApp {
 
         // 版式快照：列宽/行高随文件而变；被筛选/手动隐藏的行列按 0 尺寸处理
         let (base_cols, base_rows) = self.view_axes();
-        let cols = self.col_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_cols.clone(), |(_, axis)| axis.clone());
-        let rows = self.row_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_rows.clone(), |(_, axis)| axis.clone());
+        let cols = self.interaction.col_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_cols.clone(), |(_, axis)| axis.clone());
+        let rows = self.interaction.row_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_rows.clone(), |(_, axis)| axis.clone());
         // ---- 页面布局 / 分页预览几何 ----
         let page_mode = self.doc.view.view_mode != 0;
         // 冻结窗格 / 拆分窗格：页面视图下关闭（与页间距叠在一起会错位）
@@ -485,21 +485,21 @@ impl SheetApp {
             });
         let over_formula_help = self.editing.is_some()
             && pivot_hover_pos.is_some_and(|p| pointer_over_formula_help(ctx, p));
-        let over_comment_callout = self.note_edit.is_none()
+        let over_comment_callout = self.dialogs.note.note_edit.is_none()
             && pivot_hover_pos
-                .is_some_and(|p| self.last_comment_callout_rects.iter().any(|r| r.contains(p)));
+                .is_some_and(|p| self.interaction.last_comment_callout_rects.iter().any(|r| r.contains(p)));
         if resp.hovered()
-            && !self.dialog_modal
+            && !self.chrome.dialog_modal
             && !over_pivot_filter
             && !over_formula_help
             && !over_comment_callout
         {
             let (ctrl, shift, d, hover_pos) = ui.input(|i| (i.modifiers.command, i.modifiers.shift, i.raw_scroll_delta, i.pointer.hover_pos()));
             if !ctrl && (d.x.abs() > 0.01 || d.y.abs() > 0.01) {
-                let scale_y = if self.wheel_scroll_lines == u32::MAX {
+                let scale_y = if self.app.wheel_scroll_lines == u32::MAX {
                     (avail.y * 0.85) / 50.0
                 } else {
-                    (self.wheel_scroll_lines.max(1) as f32 * ROW_H * self.doc.view.zoom) / 50.0
+                    (self.app.wheel_scroll_lines.max(1) as f32 * ROW_H * self.doc.view.zoom) / 50.0
                 };
                 let delta = if shift && d.x.abs() < 0.5 {
                     Vec2::new(-d.y * scale_y, 0.0)
@@ -519,30 +519,30 @@ impl SheetApp {
                         self.doc.view.split_scroll.x = (self.doc.view.split_scroll.x + delta.x).max(0.0);
                     } else if delta.x.abs() > 0.01 {
                         self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
-                        self.scroll_target = None;
+                        self.interaction.scroll_target = None;
                     }
                     if in_split_top {
                         self.doc.view.split_scroll.y = (self.doc.view.split_scroll.y + delta.y).max(0.0);
                     } else if delta.y.abs() > 0.01 {
                         self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
-                        self.scroll_target = None;
+                        self.interaction.scroll_target = None;
                     }
-                } else if self.prefs.smooth_scroll && !cfg!(test) && !debug_flags::is_set("SC_DUMP") {
-                    let base = self.scroll_target.unwrap_or(self.doc.view.scroll);
-                    self.scroll_target = Some(Vec2::new((base.x + delta.x).max(0.0), (base.y + delta.y).max(0.0)));
+                } else if self.app.prefs.smooth_scroll && !cfg!(test) && !debug_flags::is_set("SC_DUMP") {
+                    let base = self.interaction.scroll_target.unwrap_or(self.doc.view.scroll);
+                    self.interaction.scroll_target = Some(Vec2::new((base.x + delta.x).max(0.0), (base.y + delta.y).max(0.0)));
                 } else {
-                    self.scroll_target = None;
+                    self.interaction.scroll_target = None;
                     self.doc.view.scroll = Vec2::new((self.doc.view.scroll.x + delta.x).max(0.0), (self.doc.view.scroll.y + delta.y).max(0.0));
                 }
             }
         }
-        if let Some(target) = self.scroll_target {
+        if let Some(target) = self.interaction.scroll_target {
             let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
             let alpha = 1.0 - (-18.0 * dt).exp();
             let diff = target - self.doc.view.scroll;
             if diff.length_sq() <= 0.36 {
                 self.doc.view.scroll = target;
-                self.scroll_target = None;
+                self.interaction.scroll_target = None;
             } else {
                 self.doc.view.scroll += diff * alpha;
                 ctx.request_repaint();
@@ -550,13 +550,13 @@ impl SheetApp {
         }
 
         let mut pg: Option<std::sync::Arc<PageGeo>> = None;
-        self.paint_scale = 1.0;
+        self.interaction.paint_scale = 1.0;
         if page_mode {
             let sh = self.wb.sheet(self.sheet_idx);
             let key = (sh.identity, sh.cell_revision(), rows.revision(), cols.revision(), self.doc.view.view_mode, self.doc.view.zoom.to_bits());
-            if let Some((_, _, existing)) = self.page_geometry.as_ref()
+            if let Some((_, _, existing)) = self.caches.page_geometry.as_ref()
                 .filter(|(k, setup, _)| *k == key && setup == &sh.page) {
-                self.paint_scale = existing.scale;
+                self.interaction.paint_scale = existing.scale;
                 pg = Some(existing.clone());
             } else if let Some((pr1, pc1, _, _)) = sh.page.print_area.or_else(|| sh.used_bounds()) {
                 let ps = sh.page.clone();
@@ -609,9 +609,9 @@ impl SheetApp {
                     total_h,
                     scale,
                 });
-                self.page_geometry = Some((key, ps, geometry.clone()));
+                self.caches.page_geometry = Some((key, ps, geometry.clone()));
                 pg = Some(geometry);
-                self.paint_scale = scale;
+                self.interaction.paint_scale = scale;
             }
         }
         let max_x = match &pg {
@@ -695,10 +695,10 @@ impl SheetApp {
             outline_metrics.col_gutter_h,
         ));
         let surface = GridSurface { view: &view, response: &resp, painter: &painter, readonly };
-        if self.detached_canvas && (resp.clicked() || resp.double_clicked())
+        if self.workspace.detached_canvas && (resp.clicked() || resp.double_clicked())
             && let Some(p) = resp.interact_pointer_pos() && p.x >= origin.x+head_w && p.y >= origin.y+hh {
             let target=self.merge_anchor_at(view.y.index_at(p.y),view.x.index_at(p.x));
-            self.detached_pick=Some((target,resp.double_clicked()));
+            self.workspace.detached_pick=Some((target,resp.double_clicked()));
         }
         // 冻结区、标题、正文及覆盖层共用同一组可见行列。页面视图滚动后也从当前页开始。
         let first_row = if pg.is_some() { first_row.max(view.y.index_at(body_y)) } else { first_row };
@@ -774,7 +774,7 @@ impl SheetApp {
         self.draw_page_paper(&surface);
         let mut dump: Vec<String> = Vec::new();
         let dumping = debug_flags::dump()
-            && self.dump_once
+            && self.probes.dump_once
             && self.tasks.open_rx.is_none()
             && self.wb.sheets.iter().any(|s| s.len() > 0);
         if dumping {
@@ -794,48 +794,48 @@ impl SheetApp {
         let lines = GridLines {painter: &painter, pixel};
         let visible = VisibleCells { body_rows: &body_rows, body_cols: &body_cols, frozen_rows: &frozen_rows, frozen_cols: &frozen_cols };
         let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
-        self.cf_inputs.activate_sheet(
+        self.caches.cf_inputs.activate_sheet(
             cur_sheet_id,
-            self.wb_epoch,
-            &mut self.cf_stats,
-            &mut self.cf_cache,
-            &mut self.cf_stats_gen,
+            self.workspace.wb_epoch,
+            &mut self.caches.cf_stats,
+            &mut self.caches.cf_cache,
+            &mut self.caches.cf_stats_gen,
         );
         let ((sr1, sc1, sr2, sc2), hidden_gaps) = self.draw_grid_headers(ui, ctx, &surface, visible, &outline, &lines, grid_line, header_line, dumping, &mut dump);
         // 条件格式叠加：精确收敛到当前可视行列（含冻结区）并按 (doc_gen, 视口边界) 缓存，
         // 大表统计量通过 `refresh_responsive` 后台异步刷新，单格编辑不再整屏清空条件格式与排版缓存。
         let si = self.sheet_idx;
         let mut cf_cell_only_dirty = false;
-        if !self.wb.sheet(si).cf.blocks.is_empty() || self.cf_inputs.has_definitions() {
+        if !self.wb.sheet(si).cf.blocks.is_empty() || self.caches.cf_inputs.has_definitions() {
             let has_wb_names = !self.wb.names.is_empty();
-            match self.cf_inputs.refresh_responsive(
+            match self.caches.cf_inputs.refresh_responsive(
                 self.wb.sheet(si),
                 self.wb.date_system,
-                (self.doc_gen, self.wb_epoch),
-                self.cf_stats_gen == u64::MAX,
+                (self.doc_gen, self.workspace.wb_epoch),
+                self.caches.cf_stats_gen == u64::MAX,
                 has_wb_names,
                 dumping,
                 ctx,
-                &mut self.cf_stats,
+                &mut self.caches.cf_stats,
             ) {
                 grid_render_cache::CfRefreshOutcome::Full => {
-                    self.cf_cache = None;
+                    self.caches.cf_cache = None;
                 }
                 grid_render_cache::CfRefreshOutcome::CellOnly => {
                     cf_cell_only_dirty = true;
                 }
                 grid_render_cache::CfRefreshOutcome::Unchanged => {}
             }
-            self.cf_stats_gen = self.cf_inputs.generation;
+            self.caches.cf_stats_gen = self.caches.cf_inputs.generation;
         }
-        self.cf_inputs
+        self.caches.cf_inputs
             .merges
-            .ensure(self.wb.sheet(si), self.doc_gen, self.wb_epoch);
+            .ensure(self.wb.sheet(si), self.doc_gen, self.workspace.wb_epoch);
         if dumping {
-            self.paint_merges.refresh_merges(&self.wb.sheet(si).merges);
+            self.caches.paint_merges.refresh_merges(&self.wb.sheet(si).merges);
         }
         let mut vis_merges: Vec<_> = Vec::new();
-        self.cf_inputs.merges.collect_visible(
+        self.caches.cf_inputs.merges.collect_visible(
             &body_rows,
             &frozen_rows,
             &body_cols,
@@ -848,7 +848,7 @@ impl SheetApp {
                 std::sync::Arc::new(std::collections::HashMap::new())
             } else {
                 let cf_key = (
-                    si, self.cf_inputs.generation, self.wb.sheet(si).identity, first_row, body_rows.last().copied(), first_col, body_cols.last().copied(),
+                    si, self.caches.cf_inputs.generation, self.wb.sheet(si).identity, first_row, body_rows.last().copied(), first_col, body_cols.last().copied(),
                     fy, fx, (rows.revision(), frozen_rows.last().copied()),
                     (cols.revision(), frozen_cols.last().copied()),
                 );
@@ -860,7 +860,7 @@ impl SheetApp {
                     });
                     for (r, c) in cells {
                         let same = self
-                            .cf_inputs
+                            .caches.cf_inputs
                             .grid
                             .cells
                             .get(&(r, c))
@@ -874,20 +874,20 @@ impl SheetApp {
                             changed_coords.push((r, c));
                         }
                     }
-                    if let Some((key, cached, _seen)) = self.cf_cache.as_mut().filter(|(k, _, _)| *k == cf_key) {
+                    if let Some((key, cached, _seen)) = self.caches.cf_cache.as_mut().filter(|(k, _, _)| *k == cf_key) {
                         let _ = key;
                         if !changed_coords.is_empty() {
                             let map_mut = std::sync::Arc::make_mut(cached);
                             let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
                             let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
-                            let formulas = &mut self.cf_inputs.cf_rule_formulas;
+                            let formulas = &mut self.caches.cf_inputs.cf_rule_formulas;
                             for &(r, c) in &changed_coords {
                                 let rules = match &mut row_rules {
                                     Some(rules) if rules.row == r => rules,
-                                    slot => slot.insert(self.cf_inputs.index.row(&sheet.cf, r)),
+                                    slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
                                 };
                                 let ov = rules.overlay_at_with_eval(
-                                    &self.cf_stats,
+                                    &self.caches.cf_stats,
                                     sheet,
                                     c,
                                     |f, r0, c0| {
@@ -917,25 +917,25 @@ impl SheetApp {
                                     map_mut.insert((r, c), ov);
                                 }
                             }
-                            self.cf_inputs.grid.mark_cells_dirty(changed_coords);
+                            self.caches.cf_inputs.grid.mark_cells_dirty(changed_coords);
                         }
                     } else if !changed_coords.is_empty() {
                         // 同一帧既有单元格改动又发生视口滚动：使网格文本缓存失效，并阻止下方复用旧 CF 覆盖。
-                        self.cf_inputs.grid.mark_cells_dirty(changed_coords);
+                        self.caches.cf_inputs.grid.mark_cells_dirty(changed_coords);
                     }
                 }
-                if let Some((_, cached, _)) = self.cf_cache.as_ref().filter(|(key, _, _)| *key == cf_key) {
+                if let Some((_, cached, _)) = self.caches.cf_cache.as_ref().filter(|(key, _, _)| *key == cf_key) {
                     cached.clone()
                 } else {
                     // Keep exactly one viewport of results, including cells where
                     // no rule applied. A one-row scroll evaluates only the newly exposed strip;
                     // if cells changed on the same frame as the scroll, recompute the viewport cleanly.
                     let previous = if cf_cell_only_dirty {
-                        self.cf_cache = None;
+                        self.caches.cf_cache = None;
                         None
                     } else {
-                        self.cf_cache.take().filter(|(key, _, _)| {
-                            (key.0, key.1, key.2) == (si, self.cf_inputs.generation, self.wb.sheet(si).identity)
+                        self.caches.cf_cache.take().filter(|(key, _, _)| {
+                            (key.0, key.1, key.2) == (si, self.caches.cf_inputs.generation, self.wb.sheet(si).identity)
                                 && key.9.0 == rows.revision() && key.10.0 == cols.revision()
                         })
                     };
@@ -945,7 +945,7 @@ impl SheetApp {
                     let mut row_rules: Option<sheetcore::cf::RowRules<'_>> = None;
                     let sheet = self.wb.sheet(si);
                     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
-                    let formulas = &mut self.cf_inputs.cf_rule_formulas;
+                    let formulas = &mut self.caches.cf_inputs.cf_rule_formulas;
                     let cf_budget_deadline = (!dumping).then(|| {
                         std::time::Instant::now() + std::time::Duration::from_millis(6)
                     });
@@ -984,10 +984,10 @@ impl SheetApp {
                         prev_ran_formula = false;
                         let rules = match &mut row_rules {
                             Some(rules) if rules.row == r => rules,
-                            slot => slot.insert(self.cf_inputs.index.row(&sheet.cf, r)),
+                            slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
                         };
                         let ov = rules.overlay_at_with_eval(
-                            &self.cf_stats,
+                            &self.caches.cf_stats,
                             sheet,
                             c,
                             |f, r0, c0| {
@@ -1026,8 +1026,8 @@ impl SheetApp {
                     // pass so `PreparedCell`s built with `cf_overlay: None` on the timed-out frame
                     // re-validate their `cf_overlay` and never stick as missing-CF replays.
                     if cf_timed_out || resuming_partial {
-                        self.cf_inputs.grid.content_rev = self.cf_inputs.grid.content_rev.wrapping_add(1);
-                        self.cf_inputs.grid.invalidate_viewport();
+                        self.caches.cf_inputs.grid.content_rev = self.caches.cf_inputs.grid.content_rev.wrapping_add(1);
+                        self.caches.cf_inputs.grid.invalidate_viewport();
                     }
                     cf_partial = cf_timed_out;
                     let store_key = if cf_timed_out {
@@ -1036,7 +1036,7 @@ impl SheetApp {
                     } else {
                         cf_key
                     };
-                    self.cf_cache = Some((store_key, arc.clone(), evaluated));
+                    self.caches.cf_cache = Some((store_key, arc.clone(), evaluated));
                     arc
                 }
             };
@@ -1063,7 +1063,7 @@ impl SheetApp {
             );
         }
         // 聚光灯（阅读模式）十字交叉高亮条（在单元格内容与选区底色之下绘制）
-        if self.prefs.spotlight {
+        if self.app.prefs.spotlight {
             let grid_area = Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 resp.rect.max,
@@ -1095,7 +1095,7 @@ impl SheetApp {
         {
             let (qr1, qc1, qr2, qc2) = self.sel_rect();
             let (ar1, ac1, ar2, ac2) = self
-                .cf_inputs
+                .caches.cf_inputs
                 .merges
                 .at(self.sel.0, self.sel.1)
                 .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
@@ -1151,14 +1151,14 @@ impl SheetApp {
         let body_clip = body_area.intersect(painter.clip_rect());
 
         // 计算当前帧字体缩放与二级保留式缓存键
-        let (font_zoom, zoom_debouncing) = self.normal_page_breaks.effective_font_zoom(self.doc.view.zoom);
+        let (font_zoom, zoom_debouncing) = self.caches.normal_page_breaks.effective_font_zoom(self.doc.view.zoom);
         if zoom_debouncing {
             ctx.request_repaint_after(std::time::Duration::from_millis(95));
         }
         let net_site = self.net.as_ref().map(|n| n.site);
         let fonts_gen = system_fonts::generation();
         let page_breaks_ptr = if page_mode {
-            std::sync::Arc::as_ptr(&self.normal_page_breaks.get(self.wb.sheet(si))) as usize
+            std::sync::Arc::as_ptr(&self.caches.normal_page_breaks.get(self.wb.sheet(si))) as usize
         } else {
             0
         };
@@ -1184,31 +1184,31 @@ impl SheetApp {
         } else {
             None
         };
-        let pivots_fp = self.cf_inputs.pivots_fp_cached(
+        let pivots_fp = self.caches.cf_inputs.pivots_fp_cached(
             &self.wb.pivots,
             si,
             self.doc_gen,
-            self.wb_epoch,
+            self.workspace.wb_epoch,
         );
         let cell_epoch = {
             let sh = self.wb.sheet(si);
             grid_render_cache::CellCacheEpoch {
                 sheet_id: sh.identity,
                 doc_gen: self.doc_gen,
-                wb_epoch: self.wb_epoch,
+                wb_epoch: self.workspace.wb_epoch,
                 cells: sh.cell_version().clone(),
                 style_rev: sh.display_style_revision(),
-                cf_gen: self.cf_inputs.generation,
+                cf_gen: self.caches.cf_inputs.generation,
                 cols_rev: cols.revision(),
                 rows_rev: rows.revision(),
                 hidden_cols_rev: sh.hidden_cols.revision(),
                 font_zoom_bits: font_zoom.to_bits(),
                 layout_zoom_bits: self.doc.view.zoom.to_bits(),
-                paint_scale_bits: self.paint_scale.to_bits(),
+                paint_scale_bits: self.interaction.paint_scale.to_bits(),
                 show_formulas: self.doc.view.show_formulas,
                 protected: sh.protection.is_some(),
                 date_system: self.wb.date_system,
-                text_spill: self.text_spill,
+                text_spill: self.app.text_spill,
                 fonts_gen,
                 font_atlas: grid_render_cache::FontAtlasId::current(ctx),
                 tables_fp: grid_render_cache::tables_fingerprint(&sh.tables),
@@ -1237,10 +1237,10 @@ impl SheetApp {
                 page_mode,
                 view_mode: self.doc.view.view_mode,
                 show_gridlines: self.doc.view.show_gridlines,
-                ec_background: self.ec.background,
-                ec_color: self.ec.color,
-                error_marks_fp: if self.ec.background {
-                    (self.error_marks.len(), self.error_marks_rev)
+                ec_background: self.app.ec.background,
+                ec_color: self.app.ec.color,
+                error_marks_fp: if self.app.ec.background {
+                    (self.caches.error_marks.len(), self.caches.error_marks_rev)
                 } else {
                     (0, 0)
                 },
@@ -1252,11 +1252,11 @@ impl SheetApp {
         };
 
         let viewport_hit = !dumping
-            && self.cf_inputs.grid.viewport.key.as_ref() == Some(&vp_key);
+            && self.caches.cf_inputs.grid.viewport.key.as_ref() == Some(&vp_key);
 
         if viewport_hit {
             // Tier 2 整视口命中（纯鼠标移动悬停、选区拖拽、光标闪烁）：零单元循环、零格式化、零排版直接重放！
-            for (clip, shapes) in &self.cf_inputs.grid.viewport.body_batches {
+            for (clip, shapes) in &self.caches.cf_inputs.grid.viewport.body_batches {
                 if !shapes.is_empty() {
                     painter.with_clip_rect(*clip).extend(shapes.iter().cloned());
                 }
@@ -1312,7 +1312,7 @@ impl SheetApp {
                     let mut rect = cell_rect;
                     let filter_range = filter_headers.at(r, c);
                     let mut split_horiz = false;
-                    if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+                    if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                         if (r, c) != (mr1, mc1) {
                             if (c == mc1 || split_horiz)
@@ -1360,13 +1360,13 @@ impl SheetApp {
         } else {
             // Tier 1 单元级保留式缓存构建：滚动帧对 95%+ 已在视口内的格子直接复用 `PreparedCell`（`Arc<Galley>`），
             // 并将象限填充与去重后的自定义边框分别合并为单个 `Arc<egui::Mesh>`。
-            self.cf_inputs
+            self.caches.cf_inputs
                 .grid
                 .ensure_epoch_with_sheet(&cell_epoch, Some(self.wb.sheet(si)));
-            self.cf_inputs.grid.viewport.cell_image_candidates.clear();
+            self.caches.cf_inputs.grid.viewport.cell_image_candidates.clear();
             let view_r1 = body_rows.first().copied().unwrap_or(first_row);
             let view_r2 = body_rows.last().copied().unwrap_or(first_row);
-            self.cf_inputs.grid.prune_distant_rows(view_r1, view_r2, fy);
+            self.caches.cf_inputs.grid.prune_distant_rows(view_r1, view_r2, fy);
             let mut extra_sparks = Vec::new();
             let mut extra_icons = Vec::new();
             let mut body_rec = grid_render_cache::BatchRecorder::default();
@@ -1376,12 +1376,12 @@ impl SheetApp {
                     sheet_idx: si,
                     layout_zoom: self.doc.view.zoom.clamp(0.1, 4.0),
                     font_zoom,
-                    paint_scale: self.paint_scale,
+                    paint_scale: self.interaction.paint_scale,
                     show_formulas: self.doc.view.show_formulas,
-                    text_spill: self.text_spill,
-                    ec_bg: self.ec.background,
-                    ec_color: Color32::from_rgb(self.ec.color[0], self.ec.color[1], self.ec.color[2]),
-                    error_marks: &self.error_marks,
+                    text_spill: self.app.text_spill,
+                    ec_bg: self.app.ec.background,
+                    ec_color: Color32::from_rgb(self.app.ec.color[0], self.app.ec.color[1], self.app.ec.color[2]),
+                    error_marks: &self.caches.error_marks,
                     net_site,
                     locks: &self.doc.collab.locks,
                     has_notes,
@@ -1405,7 +1405,7 @@ impl SheetApp {
                             let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
                             Self::record_quadrant_cell(
                                 &rc,
-                                &mut self.cf_inputs,
+                                &mut self.caches.cf_inputs,
                                 body_clip,
                                 body_clip,
                                 rect,
@@ -1450,7 +1450,7 @@ impl SheetApp {
                         let mut rect = cell_rect;
                         let filter_range = filter_headers.at(r, c);
                         let mut split_horiz = false;
-                        if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+                        if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
                             split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                             if (r, c) != (mr1, mc1) {
                                 if (c == mc1 || split_horiz)
@@ -1477,7 +1477,7 @@ impl SheetApp {
                         }
                         Self::record_quadrant_cell(
                             &rc,
-                            &mut self.cf_inputs,
+                            &mut self.caches.cf_inputs,
                             body_clip,
                             body_clip,
                             rect,
@@ -1535,10 +1535,10 @@ impl SheetApp {
                 }
             }
             body_rec.replay_into(&painter);
-            self.cf_inputs.grid.viewport.body_batches = body_rec.batches;
-            self.cf_inputs.grid.viewport.extra_sparks = extra_sparks;
-            self.cf_inputs.grid.viewport.extra_icons = extra_icons;
-            self.cf_inputs.grid.viewport.frozen_batches.clear();
+            self.caches.cf_inputs.grid.viewport.body_batches = body_rec.batches;
+            self.caches.cf_inputs.grid.viewport.extra_sparks = extra_sparks;
+            self.caches.cf_inputs.grid.viewport.extra_icons = extra_icons;
+            self.caches.cf_inputs.grid.viewport.frozen_batches.clear();
         }
         let tb_rects = self.draw_grid_textboxes(&surface, dumping, &mut dump);
         self.handle_filter_arrow(ctx, &surface, &filter_headers);
@@ -1553,20 +1553,20 @@ impl SheetApp {
         // 若本帧条件格式分帧预算截断，则不写入 viewport.key，确保下一帧补全剩余行）
         if !dumping {
             if !viewport_hit && !cf_partial {
-                self.cf_inputs.grid.viewport.key = Some(vp_key);
+                self.caches.cf_inputs.grid.viewport.key = Some(vp_key);
             }
-            for i in 0..self.cf_inputs.grid.viewport.extra_sparks.len() {
-                let (rect, clip, s_idx) = self.cf_inputs.grid.viewport.extra_sparks[i];
+            for i in 0..self.caches.cf_inputs.grid.viewport.extra_sparks.len() {
+                let (rect, clip, s_idx) = self.caches.cf_inputs.grid.viewport.extra_sparks[i];
                 if let Some(sp) = self.wb.sheet(si).sparklines.get(s_idx).cloned() {
                     let vals = self
-                        .cf_inputs
+                        .caches.cf_inputs
                         .sparks
-                        .get_or_load(&self.wb, si, self.doc_gen, self.wb_epoch, &sp);
+                        .get_or_load(&self.wb, si, self.doc_gen, self.workspace.wb_epoch, &sp);
                     let p = painter.with_clip_rect(clip);
                     spark_view::draw(&p, rect, &sp, &vals);
                 }
             }
-            for (rect, clip, mark) in &self.cf_inputs.grid.viewport.extra_icons {
+            for (rect, clip, mark) in &self.caches.cf_inputs.grid.viewport.extra_icons {
                 let p = painter.with_clip_rect(*clip);
                 icons::draw_icon(&p, *rect, mark);
             }
@@ -1578,7 +1578,7 @@ impl SheetApp {
             let sh = self.wb.sheet(self.sheet_idx);
             let (r1, c1, _, _) = sh.page.print_area.or_else(|| sh.used_bounds()).unwrap_or_default();
             let sh_id_for_break = sh.identity;
-            let breaks = self.normal_page_breaks.get(sh);
+            let breaks = self.caches.normal_page_breaks.get(sh);
             let clip = Rect::from_min_max(egui::pos2(body_x, body_y), resp.rect.max);
             let mut dragging_page_break = false;
             for horizontal in [false, true] {
@@ -1602,7 +1602,7 @@ impl SheetApp {
                     if !page_mode {
                         painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1., Color32::from_rgb(120,140,180)), 4., 3.));
                     }
-                    if readonly || self.dialog_modal { continue; }
+                    if readonly || self.chrome.dialog_modal { continue; }
                     let gap = if page_mode { PAGE_GAP } else { 0. };
                     let far = if horizontal { end + Vec2::new(0., gap) } else { end + Vec2::new(gap, 0.) };
                     let hit = Rect::from_two_pos(pos, far).expand(4.).intersect(clip);
@@ -1614,7 +1614,7 @@ impl SheetApp {
                     if drag.dragged() || drag.drag_started() || drag.drag_stopped() || (drag.hovered() && ctx.input(|i| i.pointer.primary_pressed())) {
                         dragging_page_break = true;
                         self.clear_grid_press();
-                        self.cell_move_armed = None;
+                        self.interaction.cell_move_armed = None;
                     }
                     if let Some(p) = drag.interact_pointer_pos() {
                         if drag.dragged() {
@@ -1630,7 +1630,7 @@ impl SheetApp {
             }
             if dragging_page_break {
                 self.clear_grid_press();
-                self.cell_move_armed = None;
+                self.interaction.cell_move_armed = None;
             }
             if dumping { dump.push(format!("page-breaks x={} y={}", breaks.0.len(), breaks.1.len())); }
             dragging_page_break
@@ -1642,8 +1642,8 @@ impl SheetApp {
 
         // 复制/剪切选区蚂蚁线（仅在可见视口交集内生成单 Mesh 虚线框；聚焦且 20s 内 6Hz 步进，失焦或超时后静止 0Hz 保空闲休眠）
         if !readonly {
-            if let Some(clip) = self.clip.as_ref().filter(|c| self.clip_outline.on_sheet(self.doc_uid, self.wb.sheet(self.sheet_idx).identity, c.sheet == self.sheet_idx)) {
-                for (cr1, cc1, cr2, cc2) in self.clip_outline.visible(clip.rect, &body_rows, &body_cols, &frozen_rows, &frozen_cols) {
+            if let Some(clip) = self.clipboard.clip.as_ref().filter(|c| self.clipboard.clip_outline.on_sheet(self.doc_uid, self.wb.sheet(self.sheet_idx).identity, c.sheet == self.sheet_idx)) {
+                for (cr1, cc1, cr2, cc2) in self.clipboard.clip_outline.visible(clip.rect, &body_rows, &body_cols, &frozen_rows, &frozen_cols) {
                     let cx0 = view.x.position(cc1);
                     let cy0 = view.y.position(cr1);
                     let cx1 = view.x.end_position(cc2);
@@ -1657,7 +1657,7 @@ impl SheetApp {
                     if raw_r.intersects(grid_vis) && grid_vis.width() > 1.0 && grid_vis.height() > 1.0 {
                         let focused = ctx.input(|i| i.focused);
                         let phase = if focused {
-                            self.clip_copied_at
+                            self.clipboard.clip_copied_at
                                 .filter(|t| t.elapsed() < std::time::Duration::from_secs(20))
                                 .map(|t| ((t.elapsed().as_millis() / 166) % 8) as f32)
                                 .unwrap_or(0.0)
@@ -1754,11 +1754,11 @@ impl SheetApp {
         let sh = view.y.end_position(er2) - sy;
         let (editor_active, single_editor_cell) = {
             let (ar, ac) = self
-                .edit_sel
+                .editor.edit_sel
                 .filter(|_| self.is_on_edit_origin())
                 .unwrap_or(self.sel);
             let (mr1, mc1, mr2, mc2) = self
-                .cf_inputs
+                .caches.cf_inputs
                 .merges
                 .at(ar, ac)
                 .unwrap_or((ar, ac, ar, ac));
@@ -1814,10 +1814,10 @@ impl SheetApp {
         }
 
         // 圈释无效数据：红椭圆
-        if self.doc.analysis.circle_invalid && !self.invalid_cells.is_empty() {
+        if self.doc.analysis.circle_invalid && !self.caches.invalid_cells.is_empty() {
             let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
                 frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
-            }).filter(|rc| self.invalid_cells.contains(rc));
+            }).filter(|rc| self.caches.invalid_cells.contains(rc));
             for (r, c) in cells {
                 let rect = Rect::from_min_size(
                     egui::pos2(view.x.position(c) + 1.0, view.y.position(r) + 1.0),
@@ -1846,7 +1846,7 @@ impl SheetApp {
             egui::pos2(origin.x + head_w, origin.y + hh),
             egui::pos2(origin.x + avail.x, origin.y + avail.y),
         );
-        self.last_grid_hit = Some(GridHitSnapshot {
+        self.interaction.last_grid_hit = Some(GridHitSnapshot {
             doc_uid: self.doc_uid,
             sheet_idx: self.sheet_idx,
             rect: resp.rect,
@@ -1874,13 +1874,13 @@ impl SheetApp {
                         .overlay_hit_rects
                         .iter()
                         .any(|r| r.contains(grab.center()));
-                    let handle_sense = if self.dialog_modal
-                        || self.palette_open
-                        || self.file_menu_open
+                    let handle_sense = if self.chrome.dialog_modal
+                        || self.chrome.palette_open
+                        || self.chrome.file_menu_open
                         || handle_under_pivot_overlay
-                        || self.grid_press.is_some()
-                        || self.cell_move.is_some()
-                        || self.cell_move_armed.is_some()
+                        || self.interaction.grid_press.is_some()
+                        || self.interaction.cell_move.is_some()
+                        || self.interaction.cell_move_armed.is_some()
                     {
                         egui::Sense::hover()
                     } else {
@@ -1891,14 +1891,14 @@ impl SheetApp {
                         ui.make_persistent_id(("fill_handle", self.sheet_idx)),
                         handle_sense,
                     );
-                    let handle_blocked = self.dialog_modal
-                        || self.palette_open
-                        || self.file_menu_open
-                        || self.grid_press.is_some()
-                        || self.cell_move.is_some()
-                        || self.cell_move_armed.is_some()
+                    let handle_blocked = self.chrome.dialog_modal
+                        || self.chrome.palette_open
+                        || self.chrome.file_menu_open
+                        || self.interaction.grid_press.is_some()
+                        || self.interaction.cell_move.is_some()
+                        || self.interaction.cell_move_armed.is_some()
                         || resp_h.hover_pos().is_some_and(|p| {
-                            self.ctx_rects.iter().any(|r| r.contains(p))
+                            self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                                 || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
                                 || ui_kit::pointer_over_floating_window(ctx, p)
                                 || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
@@ -1919,14 +1919,14 @@ impl SheetApp {
                         }
                         let _ = sr1;
                     }
-                    if !handle_blocked && !self.drag_cancelled_until_release && resp_h.drag_started() {
+                    if !handle_blocked && !self.interaction.drag_cancelled_until_release && resp_h.drag_started() {
                         let (sr1, sc1, sr2, sc2) = self.sel_rect();
                         let _ = (sr1, sc1);
-                        self.fill_drag = Some((0, sr2, sc2));
+                        self.interaction.fill_drag = Some((0, sr2, sc2));
                     }
                 }
             }
-            if !readonly && self.fill_drag.is_some() {
+            if !readonly && self.interaction.fill_drag.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 let down = ui.input(|i| i.pointer.primary_down());
                 if down {
@@ -1934,7 +1934,7 @@ impl SheetApp {
                         let dt = ui.input(|i| i.stable_dt);
                         let delta = edge_autoscroll(p, grid_content_rect, dt);
                         if delta.length_sq() > 0.01 {
-                            self.scroll_target = None;
+                            self.interaction.scroll_target = None;
                             self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
                             self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                             ctx.request_repaint();
@@ -1946,7 +1946,7 @@ impl SheetApp {
                         let rr = view.y.index_at(cp.y);
                         let cc = view.x.index_at(cp.x);
                         let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
-                        self.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
+                        self.interaction.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
                         let preview = if vertical && rr > sr2 {
                             Some((Rect::from_min_max(egui::pos2(sx, sy), egui::pos2(sx + sw, view.y.end_position(rr))), false))
                         } else if vertical && rr < sr1 {
@@ -1982,7 +1982,7 @@ impl SheetApp {
                             dump.push(format!("fill drag to ({rr},{cc})"));
                         }
                     }
-                } else if let Some((dir, rr, cc)) = self.fill_drag.take() {
+                } else if let Some((dir, rr, cc)) = self.interaction.fill_drag.take() {
                     let ctrl_toggle = ui.input(|i| i.modifiers.command);
                     if dir == 0 && rr >= sr1 && rr < sr2 {
                         // 拖回选区内部：清除 (rr+1..=sr2, sc1..=sc2) 内容并收缩选区
@@ -2055,19 +2055,19 @@ impl SheetApp {
         }
         // 浮动「自动填充选项 ▾」与「粘贴选项 ▾」即时切换器
         if !readonly && self.editing.is_none() {
-            if let Some(fr) = self.last_fill.as_ref().filter(|x| x.sheet_idx == self.sheet_idx).map(|x| x.fill_rect) {
+            if let Some(fr) = self.editor.last_fill.as_ref().filter(|x| x.sheet_idx == self.sheet_idx).map(|x| x.fill_rect) {
                 let anchor = egui::pos2(view.x.position(fr.3 + 1), view.y.position(fr.2 + 1));
                 self.draw_fill_options_badge(ctx, anchor);
             }
-            if let Some(pr) = self.last_paste.as_ref().filter(|x| x.is_current(self)).map(|x| x.rect) {
+            if let Some(pr) = self.editor.last_paste.as_ref().filter(|x| x.is_current(self)).map(|x| x.rect) {
                 let anchor = egui::pos2(view.x.position(pr.3 + 1), view.y.position(pr.2 + 1));
                 self.draw_paste_options_badge(ctx, anchor);
             }
-            if self.ec.background && self.error_marks.contains(&self.sel) {
+            if self.app.ec.background && self.caches.error_marks.contains(&self.sel) {
                 let anchor = egui::pos2(view.x.position(self.sel.1), view.y.position(self.sel.0));
                 self.draw_error_badge(ctx, anchor);
             } else {
-                self.error_badge_open = false;
+                self.chrome.error_badge_open = false;
             }
         }
 
@@ -2075,18 +2075,18 @@ impl SheetApp {
 
         if let Some(mode) = active_brush {
             if ctx.input(|i| i.key_pressed(Key::Escape)) || resp.secondary_clicked() {
-                self.border_brush = None;
-                self.border_brush_start = None;
+                self.clipboard.border_brush = None;
+                self.clipboard.border_brush_start = None;
                 return;
             }
             let hit = ctx
                 .pointer_interact_pos()
                 .filter(|&p| {
                     resp.contains_pointer()
-                        && !self.dialog_modal
+                        && !self.chrome.dialog_modal
                         && p.x > origin.x + head_w
                         && p.y > origin.y + hh
-                        && !self.ctx_rects.iter().any(|r| r.contains(p))
+                        && !self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                 })
                 .map(|p| {
                     let row = view.y.index_at(p.y).min(1_048_575);
@@ -2109,9 +2109,9 @@ impl SheetApp {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             if ctx.input(|i| i.pointer.primary_pressed()) {
-                self.border_brush_start = hit;
+                self.clipboard.border_brush_start = hit;
             }
-            if let (Some(start), Some(end)) = (self.border_brush_start, hit) {
+            if let (Some(start), Some(end)) = (self.clipboard.border_brush_start, hit) {
                 let rect = Rect::from_min_max(
                     egui::pos2(view.x.position(start.col.min(end.col)), view.y.position(start.row.min(end.row))),
                     egui::pos2(
@@ -2142,7 +2142,7 @@ impl SheetApp {
                 }
             }
             if ctx.input(|i| i.pointer.primary_released()) {
-                if let (Some(start), Some(end)) = (self.border_brush_start.take(), hit) {
+                if let (Some(start), Some(end)) = (self.clipboard.border_brush_start.take(), hit) {
                     self.paint_border_drag(start, end, mode);
                 }
             }
@@ -2156,12 +2156,12 @@ impl SheetApp {
             let si = self.sheet_idx;
             let cur_uid = self.doc_uid;
             let on_origin_doc = self.is_on_edit_origin_doc();
-            let local_sheet = on_origin_doc && self.edit_sheet.is_none_or(|origin| origin == si);
+            let local_sheet = on_origin_doc && self.editor.edit_sheet.is_none_or(|origin| origin == si);
             let cur_book_name = (!on_origin_doc).then(|| self.current_doc_book_name());
             let origin_links_for_match: Vec<(usize, String)> = if !on_origin_doc {
-                self.edit_doc_uid
+                self.editor.edit_doc_uid
                     .and_then(|ouid| {
-                        self.tabs.iter().find_map(|tab| match tab {
+                        self.workspace.tabs.iter().find_map(|tab| match tab {
                             TabSlot::Parked(doc) if doc.core.doc_uid == ouid => Some(
                                 doc.core.wb
                                     .links
@@ -2272,18 +2272,18 @@ impl SheetApp {
                     );
                 }
                 if let Some(p) = pointer {
-                    if let Some((span,fixed)) = hit && !pointer_on_editor && !self.dialog_modal && !self.palette_open && !self.file_menu_open
-                        && !self.ctx_rects.iter().any(|rect| rect.contains(p)) && !ui_kit::pointer_over_floating_window(ctx,p)
+                    if let Some((span,fixed)) = hit && !pointer_on_editor && !self.chrome.dialog_modal && !self.chrome.palette_open && !self.chrome.file_menu_open
+                        && !self.interaction.ctx_rects.iter().any(|rect| rect.contains(p)) && !ui_kit::pointer_over_floating_window(ctx,p)
                         && !pointer_over_formula_help(ctx, p)
                         && ctx.layer_id_at(p).is_none_or(|lid| lid.order <= ui.layer_id().order) {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                         if ctx.input(|i| i.pointer.primary_pressed()) {
                             ed.reference_resize = Some(formula_edit::references::ReferenceResize::new(&ed.buf,span,fixed,p));
                             ed.text_selection = None;
-                            self.pick_anchor = None;
-                            self.pick_header_axis = None;
-                            self.pick_span = None;
-                            self.pick_drag = FormulaPickDrag::None;
+                            self.editor.pick_anchor = None;
+                            self.editor.pick_header_axis = None;
+                            self.editor.pick_span = None;
+                            self.editor.pick_drag = FormulaPickDrag::None;
                         }
                     }
                     if let Some(drag) = ed.reference_resize.as_mut() {
@@ -2302,7 +2302,7 @@ impl SheetApp {
                     ed.focus_requested = true;
                 }
                 if local_refs.is_empty() {
-                    if let Some((pr1, pc1, pr2, pc2)) = self.pick_rect {
+                    if let Some((pr1, pc1, pr2, pc2)) = self.editor.pick_rect {
                         let r = Rect::from_min_max(
                             egui::pos2(view.x.position(pc1), view.y.position(pr1)),
                             egui::pos2(view.x.end_position(pc2), view.y.end_position(pr2)),
@@ -2334,7 +2334,7 @@ impl SheetApp {
         ) else { return; };
         if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
             secondary_in_head, (&base_cols, &base_rows), &hidden_gaps) { return; }
-        let format_painter_was_active = self.format_painter.is_some();
+        let format_painter_was_active = self.clipboard.format_painter.is_some();
         self.handle_cell_pointer(
             ui,
             ctx,
@@ -2383,7 +2383,7 @@ impl SheetApp {
                     if !in_whole_col_sel {
                         self.select_axis_header(c, true, false, false);
                     }
-                    self.ctx_menu = Some(CtxMenuState {
+                    self.interaction.ctx_menu = Some(CtxMenuState {
                         pos: p,
                         frame: ui.ctx().cumulative_pass_nr(),
                         sub: None,
@@ -2401,7 +2401,7 @@ impl SheetApp {
                     if !in_whole_row_sel {
                         self.select_axis_header(r, false, false, false);
                     }
-                    self.ctx_menu = Some(CtxMenuState {
+                    self.interaction.ctx_menu = Some(CtxMenuState {
                         pos: p,
                         frame: ui.ctx().cumulative_pass_nr(),
                         sub: None,
@@ -2453,7 +2453,7 @@ impl SheetApp {
         }
 
         // 数据验证输入提示：Excel 在选中格下方显示提示框（showInputMessage）；下拉展开时隐藏避免遮挡，并限制在视口内
-        if !readonly && self.editing.is_none() && self.dv_open != Some(self.sel) {
+        if !readonly && self.editing.is_none() && self.interaction.dv_open != Some(self.sel) {
             let tip = {
                 let sh = self.wb.sheet(self.sheet_idx);
                 sheetcore::dv::find(&sh.dv, self.sel.0, self.sel.1)
@@ -2502,15 +2502,15 @@ impl SheetApp {
         self.draw_image_drop_hover_overlay(ctx, &view, grid_content_rect, &painter);
 
         if !dump.is_empty() {
-            self.dump_accum.push_str(&dump.join("\n"));
-            self.dump_accum.push_str("
+            self.probes.dump_accum.push_str(&dump.join("\n"));
+            self.probes.dump_accum.push_str("
 ");
         }
     }
 
     /// 用上一帧网格视口快照把窗口逻辑坐标映射到命中单元格（合并单元格归位到左上锚点）。
     pub(crate) fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)> {
-        let snap = self.last_grid_hit.as_ref()?;
+        let snap = self.interaction.last_grid_hit.as_ref()?;
         if snap.doc_uid != self.doc_uid
             || snap.sheet_idx != self.sheet_idx
             || !snap.content_rect.contains(pos)
@@ -2543,7 +2543,7 @@ impl SheetApp {
         grid_content_rect: Rect,
         painter: &egui::Painter,
     ) {
-        if self.dialog_modal || self.show_start || self.backstage {
+        if self.chrome.dialog_modal || self.workspace.show_start || self.app.backstage {
             return;
         }
         let hovered_img_count = ctx.input(|i| {
@@ -2662,7 +2662,7 @@ impl SheetApp {
         p: egui::Pos2,
     ) -> bool {
         if tb_rects.iter().any(|(i, r)| {
-            if self.tb_sel == Some(*i) {
+            if self.interaction.tb_sel == Some(*i) {
                 r.expand(4.0).contains(p)
             } else {
                 r.contains(p)
@@ -2674,13 +2674,13 @@ impl SheetApp {
         if view.top_object(sh, p).is_some() {
             return true;
         }
-        if let Some(ci) = self.chart_sel
+        if let Some(ci) = self.interaction.chart_sel
             && let Some(ch) = sh.charts.get(ci)
             && chart_handle_at(view.chart_rect(ch), p).is_some()
         {
             return true;
         }
-        if let Some(pi) = self.pic_sel
+        if let Some(pi) = self.interaction.pic_sel
             && let Some(pic) = sh.pictures.get(pi)
             && chart_handle_at(view.picture_rect(pic), p).is_some()
         {
@@ -2703,27 +2703,27 @@ impl SheetApp {
         if ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default {
             return;
         }
-        if self.dialog_modal
-            || self.palette_open
-            || self.file_menu_open
-            || self.backstage
-            || self.show_start
+        if self.chrome.dialog_modal
+            || self.chrome.palette_open
+            || self.chrome.file_menu_open
+            || self.app.backstage
+            || self.workspace.show_start
             || (self.tasks.busy && self.tasks.open_rx.is_some())
-            || self.chart_drag.is_some()
-            || self.pic_drag.is_some()
-            || self.tb_drag.is_some()
-            || self.col_drag.is_some()
-            || self.row_drag.is_some()
-            || self.header_move.is_some()
-            || self.cell_move.is_some()
-            || self.cell_move_armed.is_some()
-            || self.fill_drag.is_some()
+            || self.interaction.chart_drag.is_some()
+            || self.interaction.pic_drag.is_some()
+            || self.interaction.tb_drag.is_some()
+            || self.interaction.col_drag.is_some()
+            || self.interaction.row_drag.is_some()
+            || self.interaction.header_move.is_some()
+            || self.interaction.cell_move.is_some()
+            || self.interaction.cell_move_armed.is_some()
+            || self.interaction.fill_drag.is_some()
         {
             return;
         }
         // 正在网格正文拖选时（即使指针暂移出网格触发边缘自动滚动）保持单元格十字光标
-        if self.grid_press.is_some()
-            && !self.drag_cancelled_until_release
+        if self.interaction.grid_press.is_some()
+            && !self.interaction.drag_cancelled_until_release
             && ui.input(|i| i.pointer.primary_down())
         {
             ctx.set_cursor_icon(egui::CursorIcon::Cell);
@@ -2738,7 +2738,7 @@ impl SheetApp {
         if !grid_content_rect.contains(p) {
             return;
         }
-        let over_overlay = self.ctx_rects.iter().any(|r| r.contains(p))
+        let over_overlay = self.interaction.ctx_rects.iter().any(|r| r.contains(p))
             || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
             || ui_kit::pointer_over_floating_window(ctx, p)
             || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
@@ -2759,7 +2759,7 @@ impl SheetApp {
             let r = surface.view.y.index_at(p.y);
             let c = surface.view.x.index_at(p.x);
             let anchor = self
-                .cf_inputs
+                .caches.cf_inputs
                 .merges
                 .at(r, c)
                 .map(|(mr1, mc1, _, _)| (mr1, mc1))

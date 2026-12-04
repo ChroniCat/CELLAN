@@ -271,7 +271,7 @@ fn non_ooxml_xlsb_and_ods_keep_audit_disabled_after_open_aux_drains() {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         app.poll_open();
-        let TabSlot::Parked(doc) = &app.tabs[0] else {
+        let TabSlot::Parked(doc) = &app.workspace.tabs[0] else {
             panic!("tab 0 should be parked");
         };
         if doc.core.tasks.open_rx.is_none() && doc.core.tasks.open_aux_rx.is_none() {

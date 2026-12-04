@@ -4,7 +4,7 @@ use super::*;
 // The UI can then edit or switch tabs before its next normal monitor tick.
 fn queue_discovered_room(guest: &mut SheetApp, ctx: &egui::Context) {
     guest.tick_session_monitor(ctx);
-    let monitor = guest.session_monitor.as_mut().unwrap();
+    let monitor = guest.app.session_monitor.as_mut().unwrap();
     let (tx, rx) = mpsc::channel();
     let worker_events = std::mem::replace(&mut monitor.evt_rx, rx);
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -94,7 +94,7 @@ fn dirty_local_tab_uses_its_own_file_credentials_without_exporting_open_password
         let path = env.path(name);
         sheetcore::xlsx::save_atomic(&path, &book(100.0)).unwrap();
         let mut guest = app();
-        guest.show_start = false;
+        guest.workspace.show_start = false;
         guest.wb = sheetcore::xlsx::load(&path).unwrap();
         let mut host = app();
         host.wb = sheetcore::xlsx::load(&path).unwrap();
@@ -107,7 +107,7 @@ fn dirty_local_tab_uses_its_own_file_credentials_without_exporting_open_password
         let info = session_lock::read(&path).unwrap();
         let source_uid = guest.doc_uid;
         put(&mut guest.wb, 456.0);
-        guest.join_addr = info.host.clone();
+        guest.dialogs.collab_chart_app.join_addr = info.host.clone();
         guest.join_shared();
         assert_ne!(source_uid, guest.doc_uid);
         assert!(guest.net.is_some());
@@ -157,7 +157,7 @@ fn missing_welcome_session_cannot_replace_an_existing_workbook() {
     )
     .unwrap();
     let mut guest = app();
-    guest.show_start = false;
+    guest.workspace.show_start = false;
     guest.wb = sheetcore::xlsx::load(&path).unwrap();
     for row in [1, 2] {
         guest.sel = (row, 0);
@@ -180,7 +180,7 @@ fn missing_welcome_session_cannot_replace_an_existing_workbook() {
         session_lock::now_ms(),
     )
     .unwrap();
-    guest.join_addr = addr;
+    guest.dialogs.collab_chart_app.join_addr = addr;
     guest.doc.collab.room_password = "room".into();
     guest.join_shared();
     assert!(guest.net.is_some());
@@ -265,7 +265,7 @@ fn poll_apps_with_monitor_until(
         .map(|a| {
             format!(
                 "{}(hosting={}, joined={}, peers={}, room={:?}, status={})",
-                a.my_name,
+                a.app.my_name,
                 a.net.as_ref().is_some_and(|n| n.hosting),
                 a.doc.collab.joined_doc,
                 a.doc.collab.peers_list.len(),
@@ -297,7 +297,7 @@ fn three_users_simultaneous_open_and_mid_election_converge_to_single_room() {
         let p = path.clone();
         handles.push(std::thread::spawn(move || {
             let mut u = app();
-            u.my_name = name.into();
+            u.app.my_name = name.into();
             u.wb = sheetcore::xlsx::load(&p).unwrap();
             u.doc.collab.auto_share = true;
             let tctx = egui::Context::default();
@@ -318,7 +318,7 @@ fn three_users_simultaneous_open_and_mid_election_converge_to_single_room() {
                 std::thread::sleep(Duration::from_millis(15));
             }
             let summary = (
-                u.my_name.clone(),
+                u.app.my_name.clone(),
                 u.net.as_ref().is_some_and(|n| n.hosting),
                 u.doc.collab.joined_doc,
                 u.doc.collab.peers_list.len(),
@@ -362,14 +362,14 @@ fn three_users_simultaneous_open_and_mid_election_converge_to_single_room() {
     assert!(session_lock::read(&unc_sim_path).is_none());
 
     let mut guest_b = app();
-    guest_b.my_name = "乙".into();
+    guest_b.app.my_name = "乙".into();
     guest_b.wb = sheetcore::xlsx::load(&unc_sim_path).unwrap();
     guest_b.doc.collab.auto_share = true;
     guest_b.try_auto_join();
     assert!(guest_b.net.is_none(), "选主进行中且无 .lock 时乙不得抢建第二个宿主");
 
     let mut guest_c = app();
-    guest_c.my_name = "丙".into();
+    guest_c.app.my_name = "丙".into();
     guest_c.wb = sheetcore::xlsx::load(&unc_sim_path).unwrap();
     guest_c.doc.collab.auto_share = true;
     guest_c.tick_session_monitor(&ctx);
@@ -392,7 +392,7 @@ fn three_users_simultaneous_open_and_mid_election_converge_to_single_room() {
     .unwrap();
     host_net.lock_secret = secret.clone();
     let mut host_a = app();
-    host_a.my_name = "甲".into();
+    host_a.app.my_name = "甲".into();
     host_a.wb = sheetcore::xlsx::load(&unc_sim_path).unwrap();
     let mut p = Peer::new(1);
     p.seed_workbook(&host_a.wb);
@@ -455,14 +455,14 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
 
     // 1. 甲与乙组成 2 人房间
     let mut host_a = app();
-    host_a.my_name = "甲".into();
+    host_a.app.my_name = "甲".into();
     host_a.wb = sheetcore::xlsx::load(&path).unwrap();
     host_a.doc.collab.auto_share = true;
     host_a.try_auto_join();
     assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
 
     let mut guest_b = app();
-    guest_b.my_name = "乙".into();
+    guest_b.app.my_name = "乙".into();
     guest_b.wb = sheetcore::xlsx::load(&path).unwrap();
     guest_b.doc.collab.auto_share = true;
     guest_b.try_auto_join();
@@ -486,7 +486,7 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
     );
 
     let mut guest_c = app();
-    guest_c.my_name = "丙".into();
+    guest_c.app.my_name = "丙".into();
     guest_c.wb = sheetcore::xlsx::load(&path).unwrap();
     guest_c.doc.collab.auto_share = true;
     guest_c.try_auto_join();
@@ -498,7 +498,7 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
     // 再次回拨 60s 测试 UNC/SessionMonitor 路径
     rewrite_lock_beat_skew(&path, 60, true);
     let mut guest_d = app();
-    guest_d.my_name = "丁".into();
+    guest_d.app.my_name = "丁".into();
     guest_d.wb = sheetcore::xlsx::load(&path).unwrap();
     guest_d.doc.collab.auto_share = true;
     // 不调 try_auto_join，完全走 SessionMonitor 后台探测
@@ -551,7 +551,7 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
     )
     .unwrap();
     let mut rogue_e = app();
-    rogue_e.my_name = "戊".into();
+    rogue_e.app.my_name = "戊".into();
     rogue_e.wb = sheetcore::xlsx::load(&path).unwrap();
     rogue_e.doc.collab.auto_share = true;
     rogue_e.doc.collab.peers_list = vec![(70, "戊".into(), 0)];
@@ -596,7 +596,7 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
     let bg_counter = bg_net.host_peer_counter();
     let bg_alive = bg_net.alive_flag();
     let mut rogue_f = app();
-    rogue_f.my_name = "己".into();
+    rogue_f.app.my_name = "己".into();
     rogue_f.wb = sheetcore::xlsx::load(&path).unwrap();
     rogue_f.doc.collab.auto_share = true;
     rogue_f.doc.collab.peers_list = vec![(71, "己".into(), 1)];
@@ -652,8 +652,8 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
 
     // 1. 宿主甲打开 team.xlsx 建房，替换一个 80ms 周期的真实 HostHeartbeat 便于快速无抖动验证后台续期
     let mut host_a = app();
-    host_a.has_open_workbook = true;
-    host_a.my_name = "甲".into();
+    host_a.workspace.has_open_workbook = true;
+    host_a.app.my_name = "甲".into();
     host_a.wb = sheetcore::xlsx::load(&shared_path).unwrap();
     host_a.doc.collab.auto_share = true;
     host_a.try_auto_join();
@@ -664,7 +664,7 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
         let fast_hb = HostHeartbeat::start_with_interval(
             shared_path.clone(),
             net.port,
-            host_a.my_name.clone(),
+            host_a.app.my_name.clone(),
             net.session_id.clone(),
             net.started_ms,
             net.lock_secret.clone(),
@@ -681,12 +681,12 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
     // 2. 宿主切到第二个空白/其他标签页，使 team.xlsx 成为 TabSlot::Parked
     host_a.open_in_new_tab(PathBuf::new());
     host_a.wb = sheetcore::xlsx::load(&other_path).unwrap();
-    assert_eq!(host_a.active_tab, 1);
-    assert!(matches!(host_a.tabs[0], TabSlot::Parked(_)));
+    assert_eq!(host_a.workspace.active_tab, 1);
+    assert!(matches!(host_a.workspace.tabs[0], TabSlot::Parked(_)));
 
     // 3. 把磁盘上 team.xlsx 的 `.lock` beat 故意改老 60 秒；在不切回 Tab 0、也不调 Tab 0 UI 的情况下，
     //    独立后台心跳线程必须自动续期 `.lock` 使其恢复新鲜！
-    let beats_before = match &host_a.tabs[0] {
+    let beats_before = match &host_a.workspace.tabs[0] {
         TabSlot::Parked(doc) => doc.state.collab.host_heartbeat.as_ref().unwrap().beats(),
         TabSlot::Active => unreachable!(),
     };
@@ -695,7 +695,7 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
 
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
-        let cur_beats = match &host_a.tabs[0] {
+        let cur_beats = match &host_a.workspace.tabs[0] {
             TabSlot::Parked(doc) => doc.state.collab.host_heartbeat.as_ref().unwrap().beats(),
             TabSlot::Active => unreachable!(),
         };
@@ -717,13 +717,13 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
     // 4. 在宿主标签仍处于 Parked 状态时，乙和丙先后加入 team.xlsx；
     //    验证：两者都能顺利入房同步，且 RoomRoster 实时人数（3人）自动写入 `.lock`！
     let mut guest_b = app();
-    guest_b.my_name = "乙".into();
+    guest_b.app.my_name = "乙".into();
     guest_b.wb = sheetcore::xlsx::load(&shared_path).unwrap();
     guest_b.doc.collab.auto_share = true;
     guest_b.try_auto_join();
 
     let mut guest_c = app();
-    guest_c.my_name = "丙".into();
+    guest_c.app.my_name = "丙".into();
     guest_c.wb = sheetcore::xlsx::load(&shared_path).unwrap();
     guest_c.doc.collab.auto_share = true;
     guest_c.try_auto_join();
@@ -778,14 +778,14 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
     // 6. Drop SheetApp 时同样必须清理后台 Parked 宿主标签页的心跳和 `.lock`/`.elect`
     {
         let mut host_drop = app();
-        host_drop.has_open_workbook = true;
-        host_drop.my_name = "甲2".into();
+        host_drop.workspace.has_open_workbook = true;
+        host_drop.app.my_name = "甲2".into();
         host_drop.wb = sheetcore::xlsx::load(&shared_path).unwrap();
         host_drop.doc.collab.auto_share = true;
         host_drop.try_auto_join();
         assert!(session_lock::lock_path(&shared_path).exists());
         host_drop.open_in_new_tab(PathBuf::new());
-        assert!(matches!(host_drop.tabs[0], TabSlot::Parked(_)));
+        assert!(matches!(host_drop.workspace.tabs[0], TabSlot::Parked(_)));
         // host_drop 在此处离开作用域触发 Drop
     }
     assert!(
@@ -871,7 +871,7 @@ fn v195_lock_format_and_windows_case_insensitive_title_and_same_port_failover_wo
         upper_path.clone()
     };
     let mut guest = app();
-    guest.my_name = "新版访客".into();
+    guest.app.my_name = "新版访客".into();
     guest.wb = sheetcore::xlsx::load(&guest_open_path).unwrap();
     guest.wb.path = Some(guest_open_path.clone());
     guest.doc.collab.auto_share = true;
@@ -970,7 +970,7 @@ fn parked_losing_host_demotes_safely_preserving_dirty_edits_or_rejoining_clean_o
 
     // 主宿主甲先建房（更早 started_ms）
     let mut host_a = app();
-    host_a.my_name = "甲".into();
+    host_a.app.my_name = "甲".into();
     host_a.wb = sheetcore::xlsx::load(&path).unwrap();
     host_a.doc.collab.auto_share = true;
     host_a.try_auto_join();
@@ -996,8 +996,8 @@ fn parked_losing_host_demotes_safely_preserving_dirty_edits_or_rejoining_clean_o
         let alive = rogue_net.alive_flag();
 
         let mut rogue = app();
-        rogue.has_open_workbook = true;
-        rogue.my_name = "后台冲突宿主".into();
+        rogue.workspace.has_open_workbook = true;
+        rogue.app.my_name = "后台冲突宿主".into();
         rogue.wb = sheetcore::xlsx::load(&path).unwrap();
         if dirty {
             put(&mut rogue.wb, 987.0);
@@ -1020,20 +1020,20 @@ fn parked_losing_host_demotes_safely_preserving_dirty_edits_or_rejoining_clean_o
         ));
         // 切走标签页，使冲突宿主成为 TabSlot::Parked
         rogue.open_in_new_tab(PathBuf::new());
-        assert_eq!(rogue.active_tab, 1);
-        assert!(matches!(rogue.tabs[0], TabSlot::Parked(_)));
+        assert_eq!(rogue.workspace.active_tab, 1);
+        assert!(matches!(rogue.workspace.tabs[0], TabSlot::Parked(_)));
 
         // 在 Tab 1 保持活动期间，tick_session_monitor 必须检测到后台宿主落败并立即安全降级
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             rogue.tick_session_monitor(&ctx);
-            if matches!(&rogue.tabs[0], TabSlot::Parked(d) if d.core.net.is_none()) {
+            if matches!(&rogue.workspace.tabs[0], TabSlot::Parked(d) if d.core.net.is_none()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            matches!(&rogue.tabs[0], TabSlot::Parked(d) if d.core.net.is_none() && d.state.collab.host_heartbeat.is_none()),
+            matches!(&rogue.workspace.tabs[0], TabSlot::Parked(d) if d.core.net.is_none() && d.state.collab.host_heartbeat.is_none()),
             "后台 Parked 冲突宿主落败后必须立即停止监听与心跳"
         );
         // 切回 Tab 0 验收数据完整性与自动并入行为
@@ -1095,7 +1095,7 @@ fn firewalled_live_host_with_clock_skew_is_never_stolen_and_writes_fw_hint() {
 
     // 1. try_auto_join 遇到「防火墙超时 + 时钟偏差但文件时钟新鲜」的异主锁，绝不得落入 start_host_auto 抢占宿主
     let mut client_a = app();
-    client_a.my_name = "防墙测试员A".into();
+    client_a.app.my_name = "防墙测试员A".into();
     client_a.wb = sheetcore::xlsx::load(&path).unwrap();
     client_a.doc.collab.auto_share = true;
     client_a.try_auto_join();
@@ -1113,7 +1113,7 @@ fn firewalled_live_host_with_clock_skew_is_never_stolen_and_writes_fw_hint() {
 
     // 2. 直接调用 start_host_auto 也不得借 `!is_fresh` 绕过 UnreachableButFresh 保护抢走 .elect
     let mut client_a2 = app();
-    client_a2.my_name = "防墙测试员A2".into();
+    client_a2.app.my_name = "防墙测试员A2".into();
     client_a2.wb = sheetcore::xlsx::load(&path).unwrap();
     client_a2.doc.collab.auto_share = true;
     client_a2.start_host_auto(&path);
@@ -1132,7 +1132,7 @@ fn firewalled_live_host_with_clock_skew_is_never_stolen_and_writes_fw_hint() {
     // 3. SessionMonitor 路径：不得派发 AutoHost 抢占 .elect，而是识别为 UnreachableButFresh 并写入 .fw 提示
     session_lock::clear_join_blocked_hint(&path);
     let mut client_b = app();
-    client_b.my_name = "防墙测试员B".into();
+    client_b.app.my_name = "防墙测试员B".into();
     client_b.wb = sheetcore::xlsx::load(&path).unwrap();
     client_b.doc.collab.auto_share = true;
     let deadline = Instant::now() + Duration::from_secs(8);

@@ -326,8 +326,8 @@ impl SheetApp {
         refs.record_table(self.wb.sheet(si).identity, before, after, filter);
         if let Some(old_dv) = before_dv {
             refs.record_pasted_dv(self.wb.sheet(si), old_dv);
-            self.invalid_gen = u64::MAX;
-            self.last_fill = None;
+            self.caches.invalid_gen = u64::MAX;
+            self.editor.last_fill = None;
         }
         refs.install_cut_rich(&mut self.wb, rich);
         self.record_revision(label, &deltas);

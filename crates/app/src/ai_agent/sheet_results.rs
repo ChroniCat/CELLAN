@@ -147,7 +147,7 @@ impl SheetApp {
     }
 
     pub(super) fn ai_calc_revision(&self) -> (u64, u64, u64) {
-        (self.doc_uid, self.doc_gen, self.wb_epoch)
+        (self.doc_uid, self.doc_gen, self.workspace.wb_epoch)
     }
 
     fn ai_values_calculated(&self) -> bool {

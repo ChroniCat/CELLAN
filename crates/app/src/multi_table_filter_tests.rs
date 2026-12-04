@@ -3,7 +3,7 @@ use sheetcore::sort_filter::Filter;
 
 fn two_tables() -> SheetApp {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-    app.has_open_workbook = true;
+    app.workspace.has_open_workbook = true;
     let sh = app.wb.sheet_mut(0);
     for (r, row) in [
         ["type", "amount", "area", "id"],
@@ -61,7 +61,7 @@ fn table_filter_selection_shortcuts_sort_and_undo_preserve_neighbors() {
     app.sel_end = app.sel;
     app.request_multi_sort();
     assert_eq!(app.sel_rect(), (0, 0, 4, 1));
-    assert!(app.data_dlg.take().unwrap().header);
+    assert!(app.dialogs.data.data_dlg.take().unwrap().header);
     app.request_sort(1, false);
     let sh = app.wb.sheet(0);
     assert_eq!(sh.value(1, 1), Value::Text("4".into()), "{}", app.status);
@@ -83,7 +83,7 @@ fn table_filter_clipboard_uses_combined_visible_rows_and_keeps_hidden_cells() {
     app.sel = (1, 1);
     app.sel_end = (4, 1);
     app.clip_copy(false, &ctx);
-    let text = app.clip_stamp.clone();
+    let text = app.clipboard.clip_stamp.clone();
     assert_eq!(
         text.as_deref().unwrap().lines().collect::<Vec<_>>(),
         ["3", "4"]

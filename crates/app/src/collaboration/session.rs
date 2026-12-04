@@ -148,7 +148,7 @@ impl SheetApp {
         self.stop_host_heartbeat();
         if let Some(net) = &self.net {
             self.tasks.autosave_after_detach = if net.hosting {
-                (self.doc.collab.peers_list.len() > 1 && self.wb.dirty && self.tasks.shared_autosave.unwrap_or(self.autosave)).then_some(true)
+                (self.doc.collab.peers_list.len() > 1 && self.wb.dirty && self.tasks.shared_autosave.unwrap_or(self.app.autosave)).then_some(true)
             } else if self.guest_can_save_local_copy() {
                 None
             } else {
@@ -225,7 +225,7 @@ impl SheetApp {
         self.doc.collab.snapshot_is_delta = false;
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
-        self.join_addr = winner.host.clone();
+        self.dialogs.collab_chart_app.join_addr = winner.host.clone();
         let who = if winner.user.is_empty() {
             winner.machine.as_str()
         } else {
@@ -236,7 +236,7 @@ impl SheetApp {
             if self.net.is_some() {
                 return;
             }
-            if self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.dv_alert.is_some() {
+            if self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some() {
                 self.status = format!(
                     "检测到 {who}（{}）正在主持此工作簿，已停止本机重复共享；完成当前输入后将自动加入",
                     winner.host
@@ -246,7 +246,7 @@ impl SheetApp {
             }
         }
         self.doc.collab.auto_share = false;
-        self.members_open = true;
+        self.dialogs.collab_chart_app.members_open = true;
         self.status = format!(
             "检测到双宿主冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
             winner.host
@@ -301,11 +301,11 @@ impl SheetApp {
 
     /// 宿主没了：通过原子选主以当前手里的数据接任，多人同时接任时只有一个升任宿主、其余自动转连赢家
     pub(crate) fn promote_to_host(&mut self) {
-        if self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.dv_alert.is_some() {
+        if self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some() {
             self.status = "请完成或取消当前输入后再接任协作宿主".into();
             return;
         }
-        if self.join_addr.is_empty() && self.net.is_none() {
+        if self.dialogs.collab_chart_app.join_addr.is_empty() && self.net.is_none() {
             return;
         }
         if self.net.as_ref().is_some_and(|n| n.hosting) {
@@ -315,7 +315,7 @@ impl SheetApp {
             .net
             .as_ref()
             .map(|n| n.addr.clone())
-            .unwrap_or_else(|| self.join_addr.trim().to_string());
+            .unwrap_or_else(|| self.dialogs.collab_chart_app.join_addr.trim().to_string());
         if self.wb.path.is_none() && !old_addr.is_empty() && session_lock::probe_addr(&old_addr) {
             self.status = format!("原宿主 {old_addr} 仍在线，无需接任宿主（正在重连或请重新加入）");
             return;
@@ -415,8 +415,8 @@ impl SheetApp {
         } else {
             info.user.as_str()
         };
-        self.join_addr = info.host.clone();
-        self.members_open = true;
+        self.dialogs.collab_chart_app.join_addr = info.host.clone();
+        self.dialogs.collab_chart_app.members_open = true;
         self.status = format!(
             "检测到 {who}（{}）正在主持此文件的协作，已为你填入地址，请点击「加入」避免双宿主冲突",
             info.host
@@ -449,9 +449,9 @@ impl SheetApp {
                             } else {
                                 info.user.as_str()
                             };
-                            self.join_addr = info.host.clone();
+                            self.dialogs.collab_chart_app.join_addr = info.host.clone();
                             if !allow_auto_join {
-                                self.members_open = true;
+                                self.dialogs.collab_chart_app.members_open = true;
                             }
                             self.status = format!(
                                 "检测到 {who}（{}）正在打开此文件（对方防火墙可能未放行协作端口）",
@@ -551,7 +551,7 @@ impl SheetApp {
                 (auto_open_pw, String::new())
             } else if self.wb.path.is_none() {
                 self.status = "尚未保存的工作簿开启共享前，请先在协作面板设置房间口令".into();
-                self.members_open = true;
+                self.dialogs.collab_chart_app.members_open = true;
                 return;
             } else {
                 match session_lock::new_room_secret() {
@@ -574,7 +574,7 @@ impl SheetApp {
         let mut peer = Peer::new(site);
         match net::host_auto_initialized(
             site,
-            self.my_name.clone(),
+            self.app.my_name.clone(),
             self.wb.title(),
             secret,
             session_id.clone(),
@@ -588,7 +588,7 @@ impl SheetApp {
                     Cursor {
                         sheet: self.sheet_idx,
                         site,
-                        name: self.my_name.clone(),
+                        name: self.app.my_name.clone(),
                         color: (site % 7) as u8,
                         row: self.sel.0,
                         col: self.sel.1,
@@ -608,7 +608,7 @@ impl SheetApp {
                 n.lock_secret = lock_secret.clone();
                 n.share_secret = share_secret_for_net;
                 let port = n.port;
-                self.doc.collab.peers_list = vec![(site, self.my_name.clone(), (site % 7) as u8)];
+                self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 self.doc.collab.last_cursor = Some((self.sheet_idx, self.sel.0, self.sel.1, self.sel_end.0, self.sel_end.1));
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
@@ -620,10 +620,10 @@ impl SheetApp {
                 self.doc.collab.shift_intro.synced_pivots_digest = Some(host_pivots_digest);
                 self.doc.collab.shift_intro.last_known_pivots_digest = Some(host_pivots_digest);
                 if let Ok(kp) = self.ensure_audit_keypair() {
-                    n.announce_audit_identity(&self.my_name, &kp);
+                    n.announce_audit_identity(&self.app.my_name, &kp);
                     self.doc.audit.audit_state.peer_identities.insert(
                         site,
-                        audit_store::current_author(&self.my_name, &kp),
+                        audit_store::current_author(&self.app.my_name, &kp),
                     );
                 }
                 if let Some(log) = self.wb.audit.log.as_ref() {
@@ -654,7 +654,7 @@ impl SheetApp {
                             &p,
                             &primary_addr,
                             &hosts,
-                            &self.my_name,
+                            &self.app.my_name,
                             &session_id,
                             started_ms,
                             &lock_secret,
@@ -666,7 +666,7 @@ impl SheetApp {
                     self.doc.collab.host_heartbeat = Some(HostHeartbeat::start(
                         p,
                         port,
-                        self.my_name.clone(),
+                        self.app.my_name.clone(),
                         session_id.clone(),
                         started_ms,
                         lock_secret.clone(),
@@ -678,7 +678,7 @@ impl SheetApp {
                     self.doc.collab.lock_beat = Some(std::time::Instant::now());
                 }
                 if !allow_auto_join {
-                    let doc_label = self.tab_title(self.active_tab);
+                    let doc_label = self.tab_title(self.workspace.active_tab);
                     self.status = format!(
                         "已开启单文件共享「{doc_label}」（不共享本地文件夹），点「复制邀请」发给其他用户即可加入"
                     );
@@ -775,7 +775,7 @@ impl SheetApp {
                         let spec = info.join_spec();
                         let disp = spec.split(',').next().unwrap_or(&spec);
                         let p_hint = path.clone();
-                        let me_hint = self.my_name.clone();
+                        let me_hint = self.app.my_name.clone();
                         std::thread::spawn(move || {
                             session_lock::write_join_blocked_hint(&p_hint, &me_hint);
                         });
@@ -800,7 +800,7 @@ impl SheetApp {
     pub(crate) fn join_lock(&mut self, info: &session_lock::LockInfo) {
         // 自动发现不能用远端快照替换独立编辑或尚未提交的输入。断线访客的操作由重连队列保留。
         if (self.net.is_none() && self.wb.dirty)
-            || self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.dv_alert.is_some()
+            || self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some()
         {
             return;
         }
@@ -818,7 +818,7 @@ impl SheetApp {
         let expected_session = (!info.session.is_empty()).then(|| info.session.clone());
         match net::join_discovered_with_session(
             site,
-            self.my_name.clone(),
+            self.app.my_name.clone(),
             self.wb.title(),
             &spec,
             secret,
@@ -840,10 +840,10 @@ impl SheetApp {
                 self.stash_own_ops_for_rejoin();
                 self.doc.collab.shift_intro.clear_peer_shift_tracking();
                 self.doc.collab.peer = Some(Peer::new(site));
-                self.doc.collab.peers_list = vec![(site, self.my_name.clone(), (site % 7) as u8)];
+                self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
                 self.net = Some(n);
-                self.join_addr = info.host.clone();
+                self.dialogs.collab_chart_app.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协同…", who);
                 eprintln!("[net] {}", self.status);
             }
@@ -896,11 +896,11 @@ impl SheetApp {
                         let spec = info.join_spec();
                         let disp = spec.split(',').next().unwrap_or(&spec).to_string();
                         let p_hint = path.clone();
-                        let me_hint = self.my_name.clone();
+                        let me_hint = self.app.my_name.clone();
                         std::thread::spawn(move || {
                             session_lock::write_join_blocked_hint(&p_hint, &me_hint);
                         });
-                        self.join_addr = info.host.clone();
+                        self.dialogs.collab_chart_app.join_addr = info.host.clone();
                         self.status = format!(
                             "检测到 {who}（{disp}）正在打开此文件，但无法连接（已在对方顶部提示一键放行防火墙）"
                         );
@@ -971,7 +971,7 @@ impl SheetApp {
             &path,
             &addr,
             &hosts,
-            &self.my_name,
+            &self.app.my_name,
             &my_session,
             my_started_ms,
             &lock_secret,
@@ -1015,7 +1015,7 @@ impl SheetApp {
                 self.doc.collab.host_heartbeat = Some(HostHeartbeat::start(
                     path,
                     port,
-                    self.my_name.clone(),
+                    self.app.my_name.clone(),
                     session_id,
                     started_ms,
                     lock_secret,
@@ -1040,7 +1040,7 @@ impl SheetApp {
         }
 
         // 2) 后台挂起标签页（TabSlot::Parked）宿主心跳：确保切标签后仍能及时响应脑裂降级
-        for tab in &mut self.tabs {
+        for tab in &mut self.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
             let parked_host_info = doc
                 .core.net
@@ -1073,7 +1073,7 @@ impl SheetApp {
                     doc.state.collab.host_heartbeat = Some(HostHeartbeat::start(
                         path,
                         port,
-                        self.my_name.clone(),
+                        self.app.my_name.clone(),
                         session_id,
                         started_ms,
                         lock_secret,
@@ -1173,7 +1173,7 @@ impl SheetApp {
             .as_ref()
             .map(|n| n.connected_room_id())
             .unwrap_or_default();
-        if self.session_monitor.is_none() {
+        if self.app.session_monitor.is_none() {
             if !needs_monitor {
                 return;
             }
@@ -1188,9 +1188,9 @@ impl SheetApp {
                 my_session: self.my_host_session().map(|s| s.to_string()),
                 cur_addr: self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default(),
                 cur_room_id,
-                my_name: self.my_name.clone(),
+                my_name: self.app.my_name.clone(),
             };
-            self.session_monitor = Some(SessionMonitor::start(cfg, ctx.clone()));
+            self.app.session_monitor = Some(SessionMonitor::start(cfg, ctx.clone()));
             return;
         }
 
@@ -1202,7 +1202,7 @@ impl SheetApp {
             .map(|n| n.session_id.as_str());
         let cur_addr = self.net.as_ref().map(|n| n.addr.as_str()).unwrap_or("");
         let mut events = Vec::new();
-        if let Some(mon) = self.session_monitor.as_mut() {
+        if let Some(mon) = self.app.session_monitor.as_mut() {
             let same_cfg = mon.last_cfg.doc_uid == self.doc_uid
                 && mon.last_cfg.path.as_deref() == self.wb.path.as_deref()
                 && mon.last_cfg.auto_share == self.doc.collab.auto_share
@@ -1213,7 +1213,7 @@ impl SheetApp {
                 && mon.last_cfg.my_session.as_deref() == my_session
                 && mon.last_cfg.cur_addr.as_str() == cur_addr
                 && mon.last_cfg.cur_room_id.as_str() == cur_room_id.as_str()
-                && mon.last_cfg.my_name.as_str() == self.my_name.as_str();
+                && mon.last_cfg.my_name.as_str() == self.app.my_name.as_str();
             if !same_cfg {
                 let cfg = SessionMonitorConfig {
                     doc_uid: self.doc_uid,
@@ -1226,7 +1226,7 @@ impl SheetApp {
                     my_session: my_session.map(|s| s.to_string()),
                     cur_addr: cur_addr.to_string(),
                     cur_room_id: cur_room_id.clone(),
-                    my_name: self.my_name.clone(),
+                    my_name: self.app.my_name.clone(),
                 };
                 let _ = mon.cmd_tx.send(SessionMonitorCmd::Update(cfg.clone()));
                 mon.last_cfg = cfg;
@@ -1291,19 +1291,19 @@ impl SheetApp {
 
     pub(crate) fn revert_pending_home_join(&mut self, err_msg: Option<String>) {
         if let Some(msg) = err_msg {
-            self.members_join_error = Some(msg);
+            self.dialogs.collab_chart_app.members_join_error = Some(msg);
         }
         if let Some((uid, created_new_tab, prev_has_open_workbook)) =
-            self.pending_home_join_doc.take()
+            self.workspace.pending_home_join_doc.take()
         {
             if uid == self.doc_uid {
-                if created_new_tab && self.tabs.len() > 1 {
-                    self.force_close_tab(self.active_tab);
+                if created_new_tab && self.workspace.tabs.len() > 1 {
+                    self.force_close_tab(self.workspace.active_tab);
                 }
                 // 恢复进入首页加入前的窗口状态；若仍有多个标签存在，绝不把窗口错标为“未打开工作簿”
-                self.has_open_workbook = prev_has_open_workbook || self.tabs.len() > 1;
-                self.show_start = true;
-                self.members_open = true;
+                self.workspace.has_open_workbook = prev_has_open_workbook || self.workspace.tabs.len() > 1;
+                self.workspace.show_start = true;
+                self.dialogs.collab_chart_app.members_open = true;
             }
         }
     }
@@ -1317,18 +1317,18 @@ impl SheetApp {
     }
 
     pub(crate) fn join_shared_with_mode(&mut self, protect_unrelated_workbook: bool) {
-        let raw_input = self.join_addr.trim().to_string();
+        let raw_input = self.dialogs.collab_chart_app.join_addr.trim().to_string();
         let Some((addr, invite_secret)) = session_lock::parse_share_invite(&raw_input) else {
             let msg = "请粘贴其他用户发来的邀请消息 / cellan:// 邀请码，或填写宿主地址（如 192.168.1.20:7878）".to_string();
             self.status = msg.clone();
-            self.members_join_error = Some(msg);
+            self.dialogs.collab_chart_app.members_join_error = Some(msg);
             return;
         };
         if self.editing.is_some() && !self.finish_pending_edit() {
             return;
         }
-        let prev_has_open_workbook = self.has_open_workbook;
-        let started_from_home = self.show_start || !self.has_open_workbook;
+        let prev_has_open_workbook = self.workspace.has_open_workbook;
+        let started_from_home = self.workspace.show_start || !self.workspace.has_open_workbook;
         let is_invite_link =
             invite_secret.is_some() || raw_input.to_ascii_lowercase().contains("cellan://");
         let matching_lock = self.wb.path.as_ref()
@@ -1351,20 +1351,20 @@ impl SheetApp {
         let has_unsynced_local_edits = self.wb.dirty && self.net.is_none();
         let same_shared_doc = source.is_some() && !has_unsynced_local_edits;
         let reconnecting_guest =
-            !is_invite_link && !self.show_start && self.net.as_ref().is_some_and(|n| !n.hosting);
-        let current_is_empty_blank = !self.has_open_workbook
+            !is_invite_link && !self.workspace.show_start && self.net.as_ref().is_some_and(|n| !n.hosting);
+        let current_is_empty_blank = !self.workspace.has_open_workbook
             || (self.wb.path.is_none()
                 && !self.wb.dirty
                 && self.net.is_none()
                 && self.wb.sheets.iter().all(|s| s.used_bounds().is_none()));
         let mut pending_home_join: Option<(u64, bool, bool)> = None;
-        if !self.has_open_workbook {
+        if !self.workspace.has_open_workbook {
             let typed_pw = self.doc.collab.room_password.clone();
             self.new_document();
             self.doc.collab.room_password = typed_pw;
             // 鉴权（Welcome）完成前停留在首页与加入面板，避免口令错误或连接失败后把用户丢在空白表
-            self.has_open_workbook = false;
-            self.show_start = true;
+            self.workspace.has_open_workbook = false;
+            self.workspace.show_start = true;
             pending_home_join = Some((self.doc_uid, false, prev_has_open_workbook));
         } else if protect_unrelated_workbook
             && !same_shared_doc
@@ -1376,17 +1376,17 @@ impl SheetApp {
             self.open_in_new_tab(PathBuf::new());
             self.doc.collab.room_password = typed_pw;
             if started_from_home {
-                self.show_start = true;
+                self.workspace.show_start = true;
                 pending_home_join = Some((self.doc_uid, true, prev_has_open_workbook));
             }
         } else if started_from_home {
-            self.show_start = true;
+            self.workspace.show_start = true;
             pending_home_join = Some((self.doc_uid, false, prev_has_open_workbook));
         } else {
-            self.show_start = false;
-            self.has_open_workbook = true;
+            self.workspace.show_start = false;
+            self.workspace.has_open_workbook = true;
         }
-        self.join_addr = addr.clone();
+        self.dialogs.collab_chart_app.join_addr = addr.clone();
         if let Some(sec) = invite_secret {
             self.doc.collab.room_password = sec;
         }
@@ -1401,7 +1401,7 @@ impl SheetApp {
             forwardable = may_forward;
             net::join_discovered_with_session(
                 site,
-                self.my_name.clone(),
+                self.app.my_name.clone(),
                 title,
                 &addr,
                 secret,
@@ -1412,7 +1412,7 @@ impl SheetApp {
         } else {
             net::join_with_base(
                 site,
-                self.my_name.clone(),
+                self.app.my_name.clone(),
                 self.wb.title(),
                 &addr,
                 self.doc.collab.room_password.trim().to_owned(),
@@ -1421,8 +1421,8 @@ impl SheetApp {
         };
         match join_res {
             Ok(mut n) => {
-                self.members_join_error = None;
-                self.pending_home_join_doc = pending_home_join;
+                self.dialogs.collab_chart_app.members_join_error = None;
+                self.workspace.pending_home_join_doc = pending_home_join;
                 if !forwardable {
                     n.share_secret.clear();
                 }
@@ -1437,7 +1437,7 @@ impl SheetApp {
                 self.stash_own_ops_for_rejoin();
                 self.doc.collab.shift_intro.clear_peer_shift_tracking();
                 self.doc.collab.peer = Some(Peer::new(site));
-                self.doc.collab.peers_list = vec![(site, self.my_name.clone(), (site % 7) as u8)];
+                self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
                 self.net = Some(n);
                 self.status = format!("正在后台连接 {addr} …");
@@ -1445,7 +1445,7 @@ impl SheetApp {
             Err(e) => {
                 let msg = format!("连接失败: {e}");
                 self.status = msg.clone();
-                self.pending_home_join_doc = pending_home_join;
+                self.workspace.pending_home_join_doc = pending_home_join;
                 self.revert_pending_home_join(Some(msg));
             }
         }

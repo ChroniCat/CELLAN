@@ -11,6 +11,14 @@ mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
 mod doc_session;
+mod app_state;
+use app_state::{
+    AppRuntimeState, AppWorkspaceState, CellSheetDialogsState, ChromeState, ClipboardState,
+    CollabChartAppDialogsState, DataDialogsState, DialogsState, EditorSessionState,
+    FindJobsState, FormatDialogState, FormulaDialogsState, GridInteractionState,
+    NoteDialogState, PageSetupDialogState, ProbeState, RenderCacheState,
+    ReviewDialogsState, SecurityDialogsState, WhatIfDialogsState,
+};
 use doc_session::{DocCore, DocSession, DocState, SheetViewState, TabSlot, default_auto_share, opening_zoom};
 mod open_formulas;
 mod column_clip;
@@ -323,7 +331,7 @@ fn replace_ignore_case(hay: &str, needle: &str, repl: &str, case_sensitive: bool
     out
 }
 
-struct DedupDlg {
+pub(crate) struct DedupDlg {
     owner: (u64, u64),
     rect: (u32, u32, u32, u32),
     header: bool,
@@ -335,7 +343,7 @@ struct DedupDlg {
 }
 
 #[derive(Clone, Default)]
-struct DataDlg {
+pub(crate) struct DataDlg {
     tab: u8,
     /// (列, 是否升序, 是否启用)
     keys: Vec<(u32, bool, bool)>,
@@ -469,7 +477,7 @@ impl FindState {
 }
 
 #[derive(Clone)]
-struct FormatPainter {
+pub(crate) struct FormatPainter {
     /// 源区域（同簿内样式号可直接复用）
     rect: (u32, u32, u32, u32),
     /// 按源区域行列保存的样式号
@@ -489,7 +497,7 @@ struct FormatPainter {
 /// 合并丢内容的待确认状态。绑定文档、表、矩形与待删内容快照；
 /// 任何一项变化都要求重新提示，不能靠一次旧确认删掉别处的内容。
 #[derive(Clone)]
-struct MergePending {
+pub(crate) struct MergePending {
     wb_epoch: u64,
     doc_gen: u64,
     sheet: usize,
@@ -500,7 +508,7 @@ struct MergePending {
 }
 
 #[derive(Default, Clone)]
-struct FmtState {
+pub(crate) struct FmtState {
     font: String,
     bold: bool,
     italic: bool,
@@ -528,7 +536,7 @@ struct FmtState {
 
 /// 格式对话框打开时，选中区域里各格式字段是否存在差异；差异项显示“混合”。
 #[derive(Default, Clone)]
-struct FmtMixed {
+pub(crate) struct FmtMixed {
     font: bool,
     size: bool,
     bold: bool,
@@ -554,7 +562,7 @@ struct FmtMixed {
 
 /// 用户在格式对话框里明确动过的字段；即使值等于活动格原值也必须应用。
 #[derive(Default, Clone)]
-struct FmtTouched {
+pub(crate) struct FmtTouched {
     font: bool,
     size: bool,
     bold: bool,
@@ -591,7 +599,7 @@ pub(crate) enum EditSpot {
 }
 
 #[derive(Default, Clone)]
-struct EditState {
+pub(crate) struct EditState {
     buf: String,
     rich: std::cell::RefCell<Option<Vec<sheetcore::richtext::RichRun>>>,
     rich_color: [u8; 3],
@@ -827,7 +835,7 @@ pub(crate) fn note_formula_use(text: &str) {
 
 /// UI-11.4：函数向导（搜索 + 参数填空）。
 #[derive(Clone, Default)]
-struct FnWizard {
+pub(crate) struct FnWizard {
     query: String,
     name: String,
     args: Vec<String>,
@@ -868,7 +876,7 @@ fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
 /// 数据验证的警告/信息提示框（Excel 的「是/否/取消」与「确定」）。
 /// 停止样式不弹这个框：它留在编辑框里让用户重试。
 #[derive(Clone)]
-struct DvAlert {
+pub(crate) struct DvAlert {
     draft: Option<EditState>,
     r: u32,
     c: u32,
@@ -1000,7 +1008,7 @@ impl Default for CsvExportDlg {
 
 /// 富文本编辑对话框
 #[derive(Clone, Default)]
-struct RichDlg {
+pub(crate) struct RichDlg {
     doc_uid: u64,
     sheet_id: u64,
     r: u32,
@@ -1013,7 +1021,7 @@ struct RichDlg {
 
 /// 工作表保护对话框
 #[derive(Clone)]
-struct ProtectDlg {
+pub(crate) struct ProtectDlg {
     scope: (u64,u64),
     ranges: Vec<sheetcore::protection::ProtectedRange>,
     range_password: String,
@@ -1051,7 +1059,7 @@ impl Default for ProtectDlg {
 /// 图表拖动/缩放的状态
 /// 预测工作表对话框（Holt-Winters ETS 季节性预测 + 置信区间）
 #[derive(Clone)]
-struct ForecastDlg {
+pub(crate) struct ForecastDlg {
     range: String,
     periods: u32,
     /// 季节周期（0 = 自动检测）
@@ -1063,7 +1071,7 @@ struct ForecastDlg {
 
 /// 分类汇总对话框
 #[derive(Clone)]
-struct SubtotalDlg {
+pub(crate) struct SubtotalDlg {
     range: String,
     key_col: String,
     funcs: sheetcore::subtotal::SubFn,
@@ -1075,7 +1083,7 @@ struct SubtotalDlg {
 
 /// 高级筛选对话框
 #[derive(Clone)]
-struct AdvFilterDlg {
+pub(crate) struct AdvFilterDlg {
     list_range: String,
     criteria_range: String,
     copy_to: String,
@@ -1086,7 +1094,7 @@ struct AdvFilterDlg {
 
 /// 快速填充对话框
 #[derive(Clone)]
-struct FlashDlg {
+pub(crate) struct FlashDlg {
     range: String,
     src_col: String,
     dst_col: String,
@@ -1097,7 +1105,7 @@ struct FlashDlg {
 /// 最近一次 Ctrl+E 智能填充会话：记录示例行与本次写入行，
 /// 当用户修改任一已填充结果并再次按 Ctrl+E 时自动合并为多示例重新推断并更新其余行。
 #[derive(Clone, Debug)]
-struct FlashFillSession {
+pub(crate) struct FlashFillSession {
     sheet_id: u64,
     dst_col: u32,
     r1: u32,
@@ -1108,7 +1116,7 @@ struct FlashFillSession {
 
 /// 合并计算对话框
 #[derive(Clone)]
-struct ConsDlg {
+pub(crate) struct ConsDlg {
     funcs: sheetcore::consolidate::ConsFn,
     sources: String,
     row_labels: bool,
@@ -1118,7 +1126,7 @@ struct ConsDlg {
 
 /// 文本框拖动/缩放：记下按下时的矩形与动作前的模型（松手时进撤销栈）
 #[derive(Clone)]
-struct TbDrag {
+pub(crate) struct TbDrag {
     idx: usize,
     /// 0 = 移动，1..8 = 八个手柄（顺序同 chart_handle_at）
     mode: u8,
@@ -1128,7 +1136,7 @@ struct TbDrag {
 }
 
 #[derive(Clone)]
-struct ChartDrag {
+pub(crate) struct ChartDrag {
     idx: usize,
     /// 0=移动，1..8=八个手柄（顺时针，从左上开始）
     mode: u8,
@@ -1140,7 +1148,7 @@ struct ChartDrag {
 }
 
 /// 图片拖动/缩放：松手才进撤销栈
-struct PicDrag {
+pub(crate) struct PicDrag {
     idx: usize,
     /// 0=移动，5=右下角缩放（图片只给右下角一个手柄，和 Excel 一致）
     mode: u8,
@@ -1151,7 +1159,7 @@ struct PicDrag {
 }
 
 #[derive(Default)]
-struct OutlineGroups {
+pub(crate) struct OutlineGroups {
     rows: Vec<(u32, u32, u8)>,
     cols: Vec<(u32, u32, u8)>,
     row_buttons_below: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
@@ -1266,11 +1274,11 @@ pub(crate) struct PageScaleCacheKey {
     pub print_area: Option<(u32, u32, u32, u32)>,
 }
 
-type NameBoxMatchKey = (u64, u64, u64, usize, (u32, u32, u32, u32), usize);
+pub(crate) type NameBoxMatchKey = (u64, u64, u64, usize, (u32, u32, u32, u32), usize);
 
 /// 页面布局视图的几何：页纸尺寸、页间距、内容原点
 #[derive(Clone)]
-struct PageGeo {
+pub(crate) struct PageGeo {
     bx: Vec<f32>,
     by: Vec<f32>,
     paper_w: f32,
@@ -1294,7 +1302,7 @@ struct PageGeo {
 }
 
 /// 筛选下拉面板的状态（Excel 那个：排序 / 清除 / 文本筛选 / 搜索框 / 值列表）
-struct FilterPopup {
+pub(crate) struct FilterPopup {
     col: u32,
     list: filter_choices::Choices,
     loading: Option<std::sync::mpsc::Receiver<filter_choices::Choices>>,
@@ -1373,7 +1381,7 @@ pub(crate) fn axis_has_zero_in_range(axis: &sheetcore::layout::Axis, lo: u32, hi
 }
 
 #[derive(Clone, Debug)]
-struct AxisDrag {
+pub(crate) struct AxisDrag {
     anchor: u32,
     targets: std::sync::Arc<[(u32, f32)]>,
     preview: Option<(f32, std::sync::Arc<sheetcore::layout::Axis>)>,
@@ -1385,14 +1393,14 @@ struct AxisDrag {
 
 /// SC_SEL_STEP="1500:0,0;1,1;2,2"：启动 1.5s 后每 1.5s 移到下一个单元格，
 /// 仅用于无界面/UI Automation 验收选中事件，正常启动不生效。
-struct A11yStep {
+pub(crate) struct A11yStep {
     t0: std::time::Instant,
     idx: usize,
     path: Vec<(u32, u32)>,
     ms: u64,
 }
 
-struct ViewAxesCache {
+pub(crate) struct ViewAxesCache {
     revisions: [u64; 6],
     cols: std::sync::Arc<sheetcore::layout::Axis>,
     rows: std::sync::Arc<sheetcore::layout::Axis>,
@@ -1414,7 +1422,7 @@ enum UpdateWorkerMsg {
 }
 
 #[derive(Default)]
-struct UpdateUiState {
+pub(crate) struct UpdateUiState {
     rx: Option<std::sync::mpsc::Receiver<UpdateWorkerMsg>>,
     checking: bool,
     downloading: bool,
@@ -1453,754 +1461,45 @@ struct CenterChromeKey {
 }
 
 /// 拖入的图片批次（若当前处于模态框或未提交的数据验证草稿中，先排队待完成后再插入）。
-struct PendingImageDrop {
+pub(crate) struct PendingImageDrop {
     paths: Vec<PathBuf>,
     target: Option<(u32, u32)>,
     embed_in_cell: bool,
 }
 
 struct SheetApp {
-    pub(crate) doc: DocState,
-    pub(crate) replace_broadcast: std::collections::VecDeque<(usize, Vec<(u32, u32)>, usize)>,
-    wps_data_dialog: Option<wps_data_tools::ToolsDialog>,
-    view_axes_cache: std::cell::RefCell<Option<ViewAxesCache>>,
+    // ---- 冻结的 9 个单文档核心投影字段（与 DocSession.core 穷尽解构对称搬运）----
     wb: Workbook,
-    /// C14：本次打开的结构化诊断。带致命问题时禁止覆盖保存，只允许另存抢救副本。
-    /// 打开不完整时自动弹出的「加载问题」窗口是否显示
-    /// C09 导入 CSV 的选择对话框
-    dropped_workbooks: std::collections::VecDeque<PathBuf>,
-    dropped_images: std::collections::VecDeque<PendingImageDrop>,
-    drop_waits_for_edit: bool,
-    last_grid_hit: Option<grid::GridHitSnapshot>,
-    csv_dlg: Option<CsvDlg>,
-    csv_job: Option<csv_import::PendingImport>,
-    sheet_idx: usize,
-    sel: (u32, u32), // row, col
-    /// 选区右下角（拖选/Shift 点选用；普通点击时等于 sel）
-    sel_end: (u32, u32),
-    /// 上一帧表格可视尺寸，供 ensure_visible 用
-    last_view: Vec2,
-    reveal_probe_selection: bool,
-    /// 网格面板在窗口里的左上角（命中测试/回归用，随每帧绘制刷新）
-    last_pane: egui::Pos2,
-    /// 只 dump 一帧
-    dump_once: bool,
-    /// 一帧里多个面板的绘制记录
-    dump_accum: String,
-    /// 无界面验收钩子：按时间步进选区，用来观察 UIA 选中事件
-    a11y_step: Option<A11yStep>,
-    /// 条件格式统计缓存（按 doc_gen 失效）
-    cf_stats: sheetcore::cf::CfStats,
-    paint_merges: sheetcore::merges::MergeIndex,
-    cf_stats_gen: u64,
-    /// 条件格式对话框输入
-    cf_v1: String,
-    cf_v2: String,
-    /// 数据验证对话框草稿（Some 时显示）
-    dv_edit: Option<sheetcore::dv::DataValidation>,
-    dv_edit_meta: DvEditMeta,
-    /// 迷你图对话框
-    spark_dlg: Option<SparkDlg>,
-    /// 选中的文本框（下标）
-    tb_sel: Option<usize>,
-    /// 文本框拖动状态
-    tb_drag: Option<TbDrag>,
-    /// 「绘制文本框」模式：下一次在表格上拖动就画一个
-    tb_insert: bool,
-    /// 文本框编辑对话框：(下标, 草稿)
-    tb_dlg: Option<(usize, sheetcore::textbox::TextBox)>,
-    fc_dlg: Option<ForecastDlg>,
-    /// 辅助功能检查器：问题列表 + 打开状态
-    a11y_open: bool,
-    a11y_list: Vec<sheetcore::a11y::Issue>,
-    /// 性能验收：SC_SAVE_ASYNC 只触发一次
-    async_save_fired: bool,
-    /// Tab 在 egui 里会顺带把焦点交给功能区；本帧结束后清掉，键盘留在网格
-    clear_grid_focus: bool,
-    /// 工作表视图
-    view_new: Option<String>,
-    views_open: bool,
-    unhide_open: bool,
-    /// UI-16：工作表列表（可搜索跳转）
-    sheet_list_open: bool,
-    sheet_list_query: String,
-    sheet_move_dlg: Option<SheetMoveDlg>,
-    st_dlg: Option<SubtotalDlg>,
-    ff_dlg: Option<FlashDlg>,
-    cs_dlg: Option<ConsDlg>,
-    /// 序列下拉：正在展开的单元格
-    dv_open: Option<(u32, u32)>,
-    /// UI-19：下拉里的搜索词；打开时清空
-    dv_query: String,
-    /// 序列下拉里键盘高亮的下标（Alt+↓ 打开后方向键移动）
-    dv_hilite: usize,
-    /// 验收探针：SC_KEYSEQ 逐帧注入的按键序列（无界面会话用）
-    key_seq: Vec<String>,
-    key_frames: u32,
-    /// SC_TYPE：逐帧注入文本（"60:123;120:456"），验收时走真实输入路径
-    type_seq: Vec<(u32, String)>,
-    type_frames: u32,
-    /// SC_CMD：逐帧派发功能区命令（"40:MergeCells;120:MergeCells"）
-    cmd_seq: Vec<(u32, String)>,
-    cmd_frames: u32,
-
-    /// 批注编辑：(行, 列, 文本) + 所属工作表 + 初次打开自动聚焦标志
-    note_edit: Option<(u32, u32, String)>,
-    note_edit_sheet: usize,
-    note_focus_requested: bool,
-    /// 就地便签式编辑器初始锚点屏幕坐标（打开时贴近目标单元格右上角，仍可拖拽移动）
-    note_edit_anchor: Option<egui::Pos2>,
-    /// 批注便签编辑器的阅读辅助状态（大窗切换、批注内查找、回顶/到底跳转）
-    note_editor_ui: comments_panel::NoteEditorUiState,
-    /// 最近一帧当前活动单元格（归一化合并锚点）的屏幕矩形，用于就地弹出批注便签编辑器
-    last_sel_cell_rect: Option<Rect>,
-    /// 内部剪贴板附带的批注与线程会话快照（按紧凑矩阵相对坐标 `(row_idx, col_idx)` 存储）
-    clip_notes: Vec<(u32, u32, sheetcore::notes::Note)>,
-    clip_threads: Vec<(u32, u32, sheetcore::notes::ThreadedComment)>,
-    clip_metadata_captured: bool,
-    clip_cf: clipboard::CopiedRules,
-    clip_dv: clipboard::CopiedValidations,
-    clip_dynamic: sheetcore::model::CellSet<(u32, u32)>,
-    eager_cut_source: Option<Box<office_clipboard::delayed::Range>>,
-    /// 右侧批注管理侧边栏与财务常用语模板状态
-    comments_panel: comments_panel::CommentsPanelState,
-    /// 跨表取数对话框：输入文本
-    link_dlg: Option<(sheet_edit_target::SheetEditTarget, String)>,
-    /// 运行宏对话框：宏名
-    macro_run_dlg: Option<String>,
-    macro_run_rx: Option<std::sync::mpsc::Receiver<String>>,
-    macro_ran: bool,
-    import_wb_rx: Option<std::sync::mpsc::Receiver<Result<sheetcore::model::Workbook, String>>>,
-    /// 占用卡心跳时间
-    /// 已经为哪个文件尝试过自动发现（避免反复重连）
-    /// 占用卡上写着的编辑者（没连上时显示在标题栏）
-    last_title: String,
-    /// 别的进程问"你开的是不是这个文件"
-    open_requests: Option<std::sync::mpsc::Receiver<PathBuf>>,
-    shared_instance_state: Option<std::sync::Arc<std::sync::Mutex<single_instance::InstanceState>>>,
-    /// 当前主窗口是否接受其他进程转发的新文件并入多标签页（常规窗口恒为 true；仅 --host/--join 专用进程关闭）
-    allow_instance_handoff: bool,
-    /// 没带文件启动时显示最近文件
-    show_start: bool,
-    confirm_close_target: Option<(usize, u64)>,
-    resume_exit_after_close_choice: bool,
-    tab_close_confirm: Option<u64>,
-    pending_tab_closes: Vec<u64>,
-    close_save_error: Option<String>,
-    save_all_before_exit: bool,
-    tabs_done: bool,
-    paste_done: bool,
-    pending_tab_switch: Option<usize>,
-    update_done: bool,
-    update_ui: UpdateUiState,
-    /// 筛选下拉（Excel 那个带搜索框的面板）
-    filter_popup: Option<FilterPopup>,
-    /// 显示分页虚线
-    /// 自动保存开关与协作保存协同状态
-    autosave: bool,
-    /// The source and tab identified by the host's lock card when joining.
-    /// Latest document generation reached exclusively through replicated cell edits.
-    /// Per-(doc_uid, sheet.identity) layout revisions whose `layout_dirty` state was synced to the collab host.
-    /// 缩放对话框（百分比）
-    zoom_dlg: Option<f32>,
-    /// 手动计算模式
-    /// 监视窗口
-    watch_open: bool,
-    /// 页眉页脚对话框
-    hf_dlg: bool,
-    /// 撤销/重做
     undo: sheetcore::undo::UndoStack,
-    /// 标签页：与 active_tab 一一对应，Active 那个的数据在 self 上
-    tabs: Vec<TabSlot>,
-    active_tab: usize,
-    /// 编辑租约（客户端看到的）
-    /// 等待授权中的编辑（初始输入）
-    /// 等协作锁批准后，编辑框开在哪（格内 / 编辑栏）
-    /// 我当前持有的格
-    /// 上次续期
-    /// 单调时钟原点
-    t0: std::time::Instant,
-    /// 测试钩子用过没有
-    probe_done: bool,
-    style_done: bool,
-    struct_done: bool,
-    macro_done: bool,
-    a_done: bool,
-    b5_done: bool,
-    b6_done: bool,
-    c2_done: bool,
-    b3_done: bool,
-    b1_done: bool,
-    d3_done: bool,
-    b4_done: bool,
-    /// 远端做过的结构改动（本地换文件后要重新套用）
-    /// 已套用到当前工作簿的历史条数
-    /// 上次套用时工作簿的 epoch
-    /// 工作簿被整体替换的次数（Loaded/Recalced 各算一次）
-    wb_epoch: u64,
-    /// 已同步到 UI 缓存的 `self.wb.coord_epoch()` 值（任一本地/远端/撤销坐标变更自动失效缓存）
-    /// 当前活动文档的唯一身份编号（跨标签页/跨后台重算稳定，切标签切换回来保持不变，新开/关闭重置）
-    pub(crate) doc_uid: u64,
-    probe_at: std::time::Instant,
-    /// 内部剪贴板（带格式，跨表可用）
-    clip: Option<Clip>,
-    /// 查找替换
-    find: FindState,
-    find_scan: Option<find_navigation::Replacement>,
-    find_navigation: Option<find_navigation::Navigation>,
-    /// 上一帧有模态对话框：网格不得再处理这一帧的点击（否则点“关闭”会穿透选中背后的单元格）
-    dialog_modal: bool,
-    /// 数据验证的“警告/信息”提示框：非停止样式时先问再写，不能直接落盘
-    dv_alert: Option<DvAlert>,
-    /// 用户已经确认过本次数据验证警告，下一次提交跳过验证（一次性）
-    dv_force_once: bool,
-    /// 缩放
-    /// 功能区当前页签：XML 里的页签序号；100 表设计 / 101 图表工具
-    ribbon_tab: usize,
-    /// 功能区定义（assets/ribbon/customUI.xml）
-    ribbon: ribbon::Ribbon,
-    /// 展开中的 ribbon 弹出菜单/下拉
-    ribbon_popup: Option<ribbon::ui::Popup>,
-    /// 展开中的 ribbon 级联子菜单：(父菜单 id, 子菜单定义, 坐标)
-    ribbon_sub: Option<(String, ribbon::Menu, egui::Pos2)>,
-    /// 无界面探针只触发一次
-    ribbon_probe_done: bool,
-    /// 格式刷：源区域样式矩阵；连续模式刷完不退出
-    format_painter: Option<FormatPainter>,
-    /// 双击格式刷：ribbon 点击时置位，动作里转成连续模式
-    painter_double: bool,
-    /// 最近一次 app 复制时写入系统剪贴板的文本；用于识别之后的外部复制
-    clip_stamp: Option<String>,
-    clip_generation:u64,
-    /// 最近一次写入系统剪贴板时的 Win32 `GetClipboardSequenceNumber()` 序列号（用于 O(1) 判定剪贴板是否已被外部进程覆盖）
-    pub(crate) clip_seq: Option<u32>,
-    pub(crate) clip_seq_pending_sync: bool,
-    /// 最近一次设置内部复制选区的时刻（用于蚂蚁线 6Hz 低频动画与 20 秒自动静止休眠）
-    clip_outline: clipboard::CopyOutline,
-    pub(crate) clip_copied_at: Option<std::time::Instant>,
-    clipboard_owner: Option<office_clipboard::delayed::Owner>,
-    grid_paste: Option<std::rc::Rc<office_clipboard::shortcut::GridPaste>>,
-    /// 合并会丢内容时的二次确认；再次点同一文档/表/矩形且内容未变才执行
-    merge_pending: Option<MergePending>,
-    /// 格式对话框里的“合并/取消合并”：确定后才执行，取消不改
-    fmt_merge_pending: Option<bool>,
-    /// 颜色面板：Some(true)=字体颜色 Some(false)=填充颜色
-    color_popup: Option<bool>,
-    /// 编辑栏展开（Excel 右侧那个小箭头）
-    fx_expanded: bool,
-    /// Alt 键提示（KeyTips）：按 Alt 后页签上出现字母
-    keytips: bool,
-    /// KeyTips 第二阶段：已选中的页签；None 表示仍在选页签
-    keytip_tab: Option<usize>,
-    /// 命令级 KeyTips 已输入的前缀（Excel 的 "F" → "P" 两级序列）
-    keytip_prefix: String,
-    /// Alt 上一次的按下状态（egui 没有单独的 Alt 键事件）
-    alt_down: bool,
-    /// 允许文字溢出到右侧空列（Excel 默认；关闭则裁剪在格子里）
-    text_spill: bool,
-    /// 视图选项：网格线 / 标题 / 编辑栏
-    show_formula_bar: bool,
-    /// 关于窗口
-    about_open: bool,
-    /// 使用帮助与快捷键速查窗口（与“关于”独立）
-    help_open: bool,
-    /// 账户 / 显示名称窗口
-    profile_open: bool,
-    profile_draft: String,
-    profile_msg: String,
-    /// 符号对话框
-    symbol_dlg: bool,
-    /// 显示公式（Ctrl+`）：单元格里画公式文本而不是结果
-    /// 公式审核箭头：（来源区域行1,列1,行2,列2）→（目标行,目标列）
-    /// 错误检查对话框
-    error_dlg: bool,
-    /// 错误检查列表（打开对话框时重算）
-    error_list: Vec<sheetcore::errors::Issue>,
-    /// 单变量求解对话框
-    goal_dlg: bool,
-    solver: Option<solver::Dialog>,
-    goal_target: String,
-    goal_goal: String,
-    goal_input: String,
-    goal_msg: String,
-    /// 方案管理器
-    scen_dlg: bool,
-    scen_name: String,
-    scen_comment: String,
-    scen_range: String,
-    /// 摘要里的结果单元格（可选，例如 C1:C3）
-    scen_result: String,
-    scen_msg: String,
-    scen_sel: Option<usize>,
-    /// 模拟运算表对话框
-    dtable_dlg: bool,
-    /// 行输入引用单元格（横向表的输入格，双变量时和列输入一起用）
-    dtable_row: String,
-    /// 列输入引用单元格（纵向表的输入格）
-    dtable_col: String,
-    dtable_msg: String,
-    /// 错误检查选项（应用级，持久化到 %LOCALAPPDATA%\CELLAN\errorcheck.ini）
-    ec: ErrorCheckOptions,
-    /// 错误检查选项对话框
-    ec_options: bool,
-    /// 简繁转换预览
-    zh_preview_dlg: bool,
-    /// (表序号, 行, 列, 原值, 新值)
-    zh_preview: Vec<(usize, u32, u32, String, String)>,
-    /// 预览范围：整簿 or 当前选区
-    zh_preview_all_sheets: bool,
-    /// 整簿预览时只看某一张表（None=全部）
-    zh_preview_sheet: Option<usize>,
-    zh_preview_variant: sheetcore::zhconv::Variant,
-    /// 界面偏好（简繁变体、校对分组等，持久化）
-    prefs: ui_prefs::UiPrefs,
-    /// 分级显示设置对话框
-    outline_set_dlg: bool,
-    /// 校对（拼写检查）对话框
-    proof_dlg: bool,
-    proof_list: Vec<sheetcore::proof::ProofIssue>,
-    proof_rules: sheetcore::proof::ProofRules,
-    /// 校对范围：false=整表，true=只查选区
-    proof_only_sel: bool,
-    /// 绿三角缓存（按 doc_gen 失效）
-    error_marks: std::collections::HashSet<(u32, u32)>,
-    /// 单调递增修订号（用于 ViewportCacheKey O(1) 指纹，消除每帧最多 4096 项 HashSet 扫描）
-    error_marks_rev: u64,
-    /// 循环引用的格子（当前表），状态栏提示用
-    cycles: Vec<(u32, u32)>,
-    /// 是否已有用户实际打开/创建的工作簿会话（区分冷启动占位空表与已打开文档）
-    has_open_workbook: bool,
-    /// 从首页发起协作加入、尚在等待宿主鉴权完成 (`Welcome`) 的文档 `(doc_uid, created_new_tab, prev_has_open_workbook)`
-    pending_home_join_doc: Option<(u64, bool, bool)>,
-    /// 协作加入面板内联错误提示（鉴权失败/连接失败/格式错误时展示）
-    members_join_error: Option<String>,
-    /// 开始页/后台页最近文件内存缓存（避免每帧读盘与 UNC 网络路径阻塞 UI 线程）
-    recent_cache: Option<Vec<HomeRecentEntry>>,
-    /// 公式补全最近使用函数内存缓存（避免每帧读盘，拾取/提交函数时实时前置）
-    recent_fns_cache: Option<Vec<String>>,
-    recent_metadata: recent::MetadataWorker,
-    frame_probe: Option<FrameProbe>,
-    normal_page_breaks: grid_render_cache::PageBreaks,
-    cf_inputs: grid_render_cache::Rules,
-    outline_cache: Option<((u64, u64, u64), std::sync::Arc<OutlineGroups>)>,
-    page_geometry: Option<((u64, u64, u64, u64, u8, u32), sheetcore::page::PageSetup, std::sync::Arc<PageGeo>)>,
-    /// Evaluated cells and matching overlays for the last viewport.
-    cf_cache: Option<grid_render_cache::CfViewportCache>,
-    /// 状态栏选区统计文本缓存：避免中小选区每帧重扫单元格
-    stat_cache: Option<(StatsKey, String, Option<std::sync::Arc<sheetcore::Sheet>>)>,
-    diagnostics: diagnostic_cache::Diagnostics,
-    /// 工作表标签条的横向滚动量
-    /// 拖表头边界改列宽（支持多列同时调整与可撤销元数据记录）
-    col_drag: Option<AxisDrag>,
-    layout_drag_target: Option<sheet_edit_target::SheetEditTarget>,
-    /// 拖行号下边界改行高（支持多行同时调整与可撤销元数据记录）
-    row_drag: Option<AxisDrag>,
-    /// 功能区收起（Ctrl+F1 / 双击页签）
-    ribbon_collapsed: bool,
-    /// 名称框下拉（定义名称列表）
-    name_dropdown: bool,
-    /// UI-19.1：序列下拉打开时缓存全部项，避免每帧重算公式来源/重新分配 10 万个 String
-    dv_cache: Vec<String>,
-    dv_source: Option<(u64, u64, u64, u64, u32, u32)>,
-    dv_filtered: Option<(String, Vec<usize>)>,
-    /// F5 / Ctrl+G 请求把焦点移到名称框（下一帧 UI 消费）
-    name_focus_request: bool,
-    /// 表头右键菜单：(0=列 1=行, 索引, 屏幕位置)
-    /// 选中的图表（图表工具上下文页签）
-    chart_sel: Option<usize>,
-    /// 正在拖动/缩放的图表
-    chart_drag: Option<ChartDrag>,
-    /// 选中的图片（点击图内选中，Delete 删除）
-    pic_sel: Option<usize>,
-    pic_drag: Option<PicDrag>,
-    /// 图片裁剪调节对话框（正在编辑的图片索引）
-    pic_crop_dlg: Option<usize>,
-    /// 内部图片对象剪贴板（保留旋转角度与裁剪参数）
-    pic_clip_obj: Option<sheetcore::pic::Picture>,
-    /// 显示/隐藏全部批注浮签
-    pub(crate) show_all_comments: bool,
-    /// 单格固定显示（常驻）的批注集合：`(sheet.identity, anchor CellRef)`
-    /// 用户手动拖拽过的批注便签偏移量：`(sheet.identity, anchor CellRef) -> 相对默认锚点偏移`
-    /// 交互式悬停浮签的离开宽限保持：`(sheet.identity, anchor CellRef, last_seen)`
-    note_hover_hold: Option<(u64, sheetcore::model::CellRef, std::time::Instant)>,
-    /// 最近一帧已绘制的批注浮签矩形集合（用于拦截滚轮事件，避免滚动浮签正文时穿透滚表）
-    last_comment_callout_rects: Vec<Rect>,
-    /// 批注浮签单帧跳转指令：`false` 回顶、`true` 到底
-    callout_scroll_cmds: std::collections::HashMap<(u64, sheetcore::model::CellRef), bool>,
-    /// 选中含批注单元格时是否自动展开批注浮签（默认开启，可在浮签按钮关闭免打扰）
-    pub(crate) auto_show_selected_comment: bool,
-    /// 批注线程新回复输入框缓冲
-    note_reply_buf: String,
-    /// CSV 导出编码/分隔符对话框
-    pub(crate) csv_export_dlg: Option<CsvExportDlg>,
-    /// 工作表保护对话框
-    protect_dlg: Option<ProtectDlg>,
-    /// Per-selection memoization for Name Box defined-name matching (avoids O(N) scan + parsing every frame).
-    name_box_match_cache: std::cell::RefCell<Option<(NameBoxMatchKey, Option<String>)>>,
-    /// Per-sheet memoization for Page Layout `PageScale` (`fit_to_page` scans up to 20k rows + 2k cols).
-    page_scale_cache: std::cell::RefCell<Option<(PageScaleCacheKey, i32)>>,
-    /// 打开加密工作簿的口令框：(路径, 口令, 错误)
-    pw_prompt: Option<(PathBuf, String, String)>,
-    modify_password_prompt: Option<(u64,String,bool)>,
-    resign_dialog: Option<document_sign_ui::ResignDialog>,
-    native_edit_dialog: Option<native_edit_ui::PrivatePartEdit>,
-    /// 设置打开密码：(口令, 确认, 错误)
-    enc_dlg: Option<(String, String, String)>,
-    rich_dlg: Option<RichDlg>,
-    /// 名称管理器
-    name_mgr: bool,
-    paste_special: bool,
-    hyper_dlg: Option<(String, String, String)>,
-    link_err: String,
-    ps_kind: u8,
-    ps_transpose: bool,
-    ps_op: u8,
-    name_new: String,
-    name_refers: String,
-    name_edit_idx: Option<usize>,
-    /// 名称管理器：勾选后保存为当前工作表局部名称
-    name_scope_local: bool,
-    name_err: String,
-    /// 现代化多透视表交互状态（创建向导、右侧字段停靠栏、筛选弹窗、切片器等）
-    pivot_ui: pivot_ui::PivotUiState,
-    /// 点了功能区的“对话框启动器”
-    fmt_pending: bool,
-    /// 页面视图的绘制缩放（普通视图为 1）
-    paint_scale: f32,
-    /// Ctrl+点击追加的多块选区
-    /// UI-16：按工作表 identity 保存的每表视图（切表时保存/恢复）
-    /// UI-25：大选区统计的分帧任务
-    stats_job: Option<StatsJob>,
-    stats_worker: Option<StatsWorker>,
-    /// Tab/Enter 在矩形选区内循环时保留的原始区域；None 表示普通单格导航
-    nav_rect: Option<(u32, u32, u32, u32)>,
-    /// 表格上按下的那一刻锚定的格子（松开清空）：拖动扩选区靠它立即生效
-    grid_press: Option<(u32, u32)>,
-    /// 表格上按下时的多选/反选手势模式（与 `grid_press` 同步清空）
-    grid_press_mode: grid::GridPressMode,
-    /// UI-11.3：编辑公式时点选单元格建立的引用框（虚线/细框，不改变选区）
-    pick_rect: Option<(u32, u32, u32, u32)>,
-    /// UI-11.5：拖动拾取引用时的锚点，以及已插入那串文本在缓冲里的字符区间
-    pick_anchor: Option<(u32, u32)>,
-    /// UI-11.5：点选/拖动列标或行号建立整列/整行引用时的锚点 `(是否列, 索引)`
-    pick_header_axis: Option<(bool, u32)>,
-    pick_span: Option<(usize, usize)>,
-    /// UI-11.5：鼠标按住拖动拾取公式引用的激活态（仅由网格/表头有效按下启动，松开即清零）
-    pick_drag: grid::FormulaPickDrag,
-    /// UI-11：向导里点「拾取」后，下一帧起在表格里按下并松手就把区域填进该参数（允许先切工作表再拖选）
-    wiz_pick: Option<usize>,
-    wiz_pick_time: f64,
-    wiz_pick_armed: bool,
-    /// UI-11.6：编辑会话所属文档、工作表与目标格（跨工作簿/跨表取引用时视图会切到别的标签页或工作表）
-    edit_doc_uid: Option<u64>,
-    edit_sheet: Option<usize>,
-    edit_sel: Option<(u32, u32)>,
-    /// 跨工作簿点选引用切离编辑原文档时暂存的本机协作锁 `(my_lock, requested_lock)`，回到原文档时恢复
-    edit_origin_locks: Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)>,
-    /// 本次公式编辑期间点选过的外部工作簿名称（小写）→ 源标签页 `doc_uid`
-    edit_picked_books: std::collections::HashMap<String, u64>,
-    /// 单元格右键菜单
-    ctx_menu: Option<CtxMenuState>,
-    /// 本帧菜单占用的矩形（判断点击是否落在外面）
-    ctx_rects: Vec<egui::Rect>,
-    /// 拖动选区移动（统一使用 SelectionHitZones 与最小提交阈值防误拖）
-    cell_move: Option<grid::CellMoveDrag>,
-    /// 按下左键当帧命中「既有选区外框」时预先锁定的移动快照：
-    /// 后续 `drag_started()` 只允许消费该快照，防止点击未选中格的交界线后被新选区边框反劫持成搬移。
-    cell_move_armed: Option<grid::CellMoveDrag>,
-    /// 按 Esc 取消拖拽后直到松开鼠标前屏蔽误框选/重入拖拽
-    drag_cancelled_until_release: bool,
-    /// 拖动行号/列标移动整行整列：(是否行, 起始索引, 行/列数)
-    header_move: Option<(bool, u32, u32)>,
-    /// 待执行的自适应（无界面验收用）：(是否列, 索引)
-    pending_autofit: Option<(bool, u32)>,
-    /// 工作簿视图：0 普通 1 页面布局 2 分页预览
-    /// 启动时自动选中第一个图表（SC_CHART，用于截图/自检）
-    chart_auto: bool,
-    /// 列宽/行高对话框：(true=列, 当前值)
-    size_dlg: Option<(bool, f32)>,
-    /// 文件后台视图（Excel 的「文件」页）
-    backstage: bool,
-    backstage_page: u8,
-    /// 单元格格式对话框
-    fmt_dlg: bool,
-    fmt_state: FmtState,
-    /// 打开对话框时的活动格样式；应用时只提交用户真正改过的字段。
-    fmt_orig: FmtState,
-    /// 选中区域相对活动格哪些字段是混合值。
-    fmt_mixed: FmtMixed,
-    /// 用户明确选择/编辑过的字段；混合值选回活动值也必须提交。
-    fmt_touched: FmtTouched,
-    fmt_tab: u8,
-    /// 外部链接对话框与后台全自动监控状态
-    xlink_dlg: bool,
-    xlink_last_check: Option<std::time::Instant>,
-    xlink_stamps: std::collections::HashMap<(u64, usize), Option<(PathBuf, u64, u128, u64)>>,
-    xlink_resolved: std::collections::HashMap<(u64, usize), Option<PathBuf>>,
-    xlink_tab_gens: std::collections::HashMap<(u64, usize), (u64, u64, u64)>,
-    xlink_tab_uids: std::collections::HashMap<(u64, usize), u64>,
-    xlink_bg_rx: Option<std::sync::mpsc::Receiver<XlinkWatchResult>>,
-    xlinks_trusted_docs: std::collections::HashSet<u64>,
-    /// UI-11.4：函数向导（插入函数）
-    fn_wizard: Option<FnWizard>,
-    /// 修订记录（新的在后）
-    rev_open: bool,
-    /// 修订记录窗口里的操作结果（撤回成功/失败原因），显示在窗口内
-    rev_msg: String,
-    rev_filter_who: String,
-    rev_filter_kw: String,
-    /// 本机 ECDSA P-256 审计签名密钥（懒加载，私钥由 DPAPI 保护）
-    audit_keypair: Option<sheetcore::audit::AuditKeyPair>,
-    /// 当前活动文档的防篡改审计运行态
-    /// 单元格编辑修订日志的专用异步落盘队列（消除每次 Enter 提交的同步文件 I/O，reload/open/save/Drop 时自动刷盘）
-    revision_writer: RevisionLogWriter,
-    /// 单元格修改溯源（Blame）弹窗目标：(sheet_name, row, col)
-    audit_blame_popup: Option<(String, u32, u32)>,
-    /// 审计面板操作回显消息：(是否成功, 文案)
-    audit_archive_msg: Option<(bool, String)>,
-    /// 文件列表（左侧）
-    tree_open: bool,
-    /// 自截图：SC_SHOT=<png>，抓自己的 framebuffer（RDP 断着也能出图）
-    shot_path: Option<PathBuf>,
-    shot_frames: u32,
-    shot_sent: bool,
-    /// 字体/字号框的编辑缓冲（Excel 的这两个框可以直接打字）
-    font_buf: String,
-    size_buf: String,
-    font_menu: bool,
-    size_menu: bool,
-    /// 名称框
-    name_buf: String,
-    name_edit: bool,
-    /// 工作表重命名对话框
-    rename_sheet: Option<(usize, String)>,
-    /// 填充柄拖拽的终点（行或列，取决于方向）
-    fill_drag: Option<(usize, u32, u32)>,
-    /// 数据工具对话框：0=排序 1=分列
-    data_dlg: Option<DataDlg>,
-    /// WPS/Excel 同款「排序提醒」对话框（选区周围存在相邻未选列时弹出）
-    sort_warn_dlg: Option<SortWarnDlg>,
-    /// 分列覆盖二次确认：(文档代号, 会覆盖的格子数)
-    split_confirm: Option<(u64, usize)>,
-    /// 删除重复对话框：区域、表头、参与比较的列
-    dedup_dlg: Option<DedupDlg>,
-    palette_open: bool,
-    palette_q: String,
-    /// UI-22.1：方向键选中的结果下标（0 起），查询变化时回到第一条
-    palette_idx: usize,
-    /// 功能区每组实测宽度（上一帧），窄窗口据此折叠分组
-    ribbon_group_w: std::collections::HashMap<String, f32>,
-    /// 窄窗口（1440 及以下）功能区进入「紧凑」：常规按钮只留图标，样式库收成下拉
-    ribbon_compact: bool,
-    /// 开始页搜索框（按文件名/路径过滤最近列表）
-    home_query: String,
-    /// 最近文件的真实缩略图（docProps/thumbnail.jpeg）；None = 文件没有缩略图
-    home_thumbs: std::collections::HashMap<PathBuf, Option<egui::TextureHandle>>,
-    /// 条件格式管理窗口
-    cf_mgr: bool,
-    /// UI-30：旧「条件格式」菜单的快捷规则，改成从功能区打开的窗口
-    cf_quick: bool,
-    /// UI-30：旧「数据验证」菜单，同上
-    dv_quick: bool,
-    /// 上次导入的外部数据（路径, 起始行, 起始列），刷新用
-    /// 房间断了（可以接任宿主）
-    /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）。
-    /// 重连后的快照会覆盖本地副本；快照落定后再按「后写者胜」逐条补发，
-    /// 断线期间的编辑不会被静默抹掉。
-    /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
-    /// 断线期间暂存的本地样式与合并变更（绑定房间号与统一坐标纪元，重连后按纪元补发或取消）
-    /// 重连坐标冲突/切换房间时被取消的未确认离线编辑本地恢复草稿（有界去重，切文档/关闭时清理）
-    /// O(1) 去重索引：`(room_id, coord_epoch, sheet, row, col) -> index in cancelled_offline_drafts`
-    /// 超出 `MAX_CANCELLED_OFFLINE_DRAFTS` 容量上限而被截断丢弃的冲突草稿条数
-    /// 页面设置对话框（UI-26）
-    page_setup_open: bool,
-    page_setup_draft: sheetcore::page::PageSetup,
-    /// Sheet identity that owns the uncommitted preview.
-    page_setup_sheet: u64,
-    page_setup_printers: Vec<String>,
-    page_setup_printer: String,
-    print_copies: u32,
-    /// 0=全部 1=当前页 2=自定义
-    print_range: u8,
-    print_from: u32,
-    print_to: u32,
-    /// 打印预览窗口
-    print_preview: bool,
-    /// 预览第几页（0 起）
-    preview_page: usize,
-    /// 一体化打印与出版工作室状态
-    print_studio: print_studio::PrintStudioState,
-    /// 图片纹理缓存（有界 LRU，最多保留 64 张纹理 + 后台异步读 ZIP 与解码）
-    img_cache: ImgCache,
-    image_links: cell_images::ImageLinks,
-    /// 成员列表窗口
-    members_open: bool,
-    /// Ctrl+Shift+Enter 的下一次提交按数组公式处理
-    cse_pending: bool,
-    /// 圈释无效数据
-    /// 无效格集合（(行,列)）
-    invalid_cells: std::collections::BTreeSet<(u32, u32)>,
-    invalid_view: Option<(u64, u64, u64)>,
-    invalid_job: Option<validation::InvalidJob>,
-    validation_cells: Vec<(u64, u64)>,
-    validation_doc_gen: u64,
-    validation_gen: u64,
-    /// 无效集合是按哪一版算的
-    invalid_gen: u64,
-    /// 宏窗口：模块列表 + 选中项
-    macro_win: Option<(Vec<sheetcore::vba_src::VbaModule>, usize)>,
-    /// 新建图表草稿
-    chart_edit: Option<sheetcore::charts::Chart>,
-    /// 图表数据区域文本（如 A1:C10）
-    chart_src: String,
-    /// 点了「重新读取」
-    chart_reload_src: bool,
-    /// 图表管理窗口
-    chart_mgr: bool,
-    /// Chart Studio 现代化图表向导与实时设计器状态
-    chart_studio: chart_ui::ChartStudioState,
-    /// 并排比较的第二个工作簿 + 表序号 + 滚动
-    /// 同步滚动
-    /// 用独立窗口显示比较文件（否则同窗左右分栏）
-    detached_canvas: bool,
-    detached_pick: Option<((u32,u32),bool)>,
-    workbook_windows: Vec<workbook_views::WorkbookWindow>,
-    split_grids: HashMap<(u64,u64), workbook_views::SplitGrid>,
-    editing: Option<EditState>,
-    status: String,
-    /// 状态消息出现的时间（秒）；超过 8 秒淡出，避免状态栏永久挂着日志
-    status_at: f64,
-    status_seen: String,
-    /// UI-30：最近一次未命中的 Ribbon 命令（测试与状态栏共用，不能只写环境变量日志）
-    unhandled_action: Option<String>,
-    tree: FileTree,
-    // ---- 协作 ----
-    net: Option<net::Net>,
-    /// 远端在线协作者选区：site -> (sheet, name, color, anchor_r, anchor_c, end_r, end_c)
-    join_addr: String,
-    /// 周期发现的节流
-    /// 协作面板 UI 状态缓存：(时间, 远端宿主地址, 是否标记目录, 是否共享路径)，避免每帧读网盘阻塞 UI
-    /// 协作面板后台 SMB/锁文件探测通道与对应文档路径，避免每 2 秒同步读盘卡住打字
-    /// 最近一次键入（Key/Text/Ime）时间戳，供自动保存与自动恢复在连续输入期退让，避免中途克隆工作簿卡顿
-    pub(crate) last_typing_input: Option<std::time::Instant>,
-    /// 非编辑态连续多帧触发同帧二次 pass 的计数，防止长按方向键连续触发 egui 3 帧警告
-    multipass_nav_streak: u8,
-    /// 网盘/共享文件夹打开后静默自动开房或加入（默认开启，零配置）
-    my_name: String,
-    /// 独立宿主后台心跳线程（切标签/最小化/模态系统对话框期间持续续期 `.lock`/`.elect` 与脑裂裁决）
-    /// 常驻后台会话监控线程（替代每 2/3 秒主线程同步 SMB 读盘与频繁 `thread::spawn`）
-    session_monitor: Option<SessionMonitor>,
-    /// 启动期后台清理失效最近文件列表的回传通道
-    recent_prune_rx: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
-    /// 单实例共享状态的最近一次指纹（仅在标签/路径/协作状态变更时更新共享锁）
-    last_instance_fp: Option<u64>,
-    /// 依赖图：编辑后只重算受影响的公式
-    /// 当前文档的依赖图是否已经构建完毕（避免无公式大表每次删除/粘贴重复全表扫描）
-    /// 后台异步依赖图构建通道：(doc_uid, Deps)，不阻塞前台编辑
-    /// 静默无遮罩后台公式补算通道：(doc_uid, wb_epoch, doc_gen, wb, deps)
-    /// Formulas done / total for a full background recalculation (valid while `bg_recalc_rx` is set).
-    /// 大文件依赖图还在后台准备，先别让用户编辑
-    /// Background channels move with their owning document when switching tabs.
-    tasks: DocumentTasks,
-    /// 文档代次：后台算完时如果有编辑，就丢弃结果
+    sheet_idx: usize,
+    sel: (u32, u32),
+    sel_end: (u32, u32),
     doc_gen: u64,
-    // ---- WPS UX/UI 状态 ----
-    file_menu_open: bool,
-    file_menu_anchor: Option<egui::Pos2>,
-    header_sel_drag: Option<grid::HeaderSelDrag>,
-    last_fill_color: [u8; 3],
-    last_font_color: [u8; 3],
-    recent_colors: Vec<[u8; 3]>,
-    color_popup_pos: Option<egui::Pos2>,
-    border_brush: Option<BorderBrush>,
-    border_brush_style: u8,
-    border_brush_start: Option<BorderHit>,
-    last_border_action: String,
-    last_border_color: [u8; 3],
-    last_fill: Option<LastFillState>,
-    last_paste: Option<LastPasteState>,
-    sheet_tab_split_ratio: f32,
-    split_drag: Option<u8>,
-    fmt_num_cat: u8,
-    fmt_num_dec: u8,
-    fmt_num_sep: bool,
-    fmt_num_neg: u8,
-    fmt_num_sym: usize,
-    fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode,
-    fmt_num_sym_search: String,
-    fmt_lines: [sheetcore::style::Border; 8],
-    fmt_line_edits: [bool; 8],
-    fmt_border_style: u8,
-    fmt_border_color: [u8; 3],
-    preview_zoom: f32,
+    pub(crate) doc_uid: u64,
+    tasks: DocumentTasks,
+    net: Option<net::Net>,
+    // ---- 统一单文档生命周期状态域（切文档标签原子换入换出）----
+    pub(crate) doc: DocState,
+    // ---- 既有 8 个高频子域/核心状态 ----
+    status: String,
+    editing: Option<EditState>,
+    find: FindState,
     ai: ai_agent::AiState,
-    ps_skip_blanks: bool,
-    clip_pic: Option<(u32, u32, Vec<u8>)>,
-    goto_dlg: Option<wps_menus::GotoDlgState>,
-    last_flash_fill: Option<FlashFillSession>,
-    fill_series_dlg: Option<wps_menus::FillSeriesDlgState>,
-    cf_rule_dlg: Option<wps_menus::CfRuleDlgState>,
-    /// 顶部可关闭分级消息条（一般 / 警告 / 错误，替代状态栏脆弱关键词匹配）
-    /// 已在关闭确认框点过“保存”或正在保存中的文档 uid，避免重复弹窗
-    close_confirmed_uids: std::collections::HashSet<u64>,
-    /// 整窗退出流程中遇到下一个脏标签时继续询问保存/不保存/取消
-    prompt_next_dirty_on_exit: bool,
-    /// 独立影子自动恢复后台线程（懒初始化，默认开启，覆盖未命名新建工作簿）
-    recovery_worker: Option<recovery::RecoveryWorker>,
-    recovery_last_tick: std::time::Instant,
-    recovery_saved_gen: std::collections::HashMap<u64, u64>,
-    recovery_inflight_gen: std::collections::HashMap<u64, u64>,
-    recovery_orphans: Vec<recovery::RecoveryEntry>,
-    recovery_dlg_open: bool,
-    version_history: version_history::HistoryPanel,
-    /// 恢复加密草稿时的内联密码输入：(token, password, err)
-    recovery_pw: Option<(String, String, String)>,
-    recovery_open: Option<recovery::PendingRestore>,
-    /// 选项对话框（常规 / 主题 / 自动恢复 / 计算 / 编辑与滚动）
-    options_dlg_open: bool,
-    options_dlg_tab: u8,
-    /// 是否已完成主题初始化同步
-    theme_applied: Option<u8>,
-    /// 后台重算期间发生的并发编辑单元集合，供部分采纳（不丢弃无关区域重算结果）
-    /// 当后台线程仍持有 `Arc<Deps>`（`strong_count > 1`）时，延迟入队的增量依赖更新，
-    /// 彻底避免 UI 线程调用 `Arc::make_mut(&mut self.deps)` 深拷/CoW 复制大型依赖图。
-    /// 打开大文件后台构建 `Deps` 期间用户提前编辑过的单元格坐标（供 `DepsReady`/`Recalced` 增量套用）
-    /// 后台重算连续编辑防饥饿起点
-    /// 异步打印/打印机枚举/单变量求解/透视表/大剪贴板解析结果回传通道
-    bg_print_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    bg_printers_rx: Option<std::sync::mpsc::Receiver<(Vec<String>, Option<String>)>>,
-    bg_paste: Option<clipboard::BackgroundPaste>,
-    /// 平滑滚轮目标偏移与系统滚动行数缓存
-    scroll_target: Option<Vec2>,
-    wheel_scroll_lines: u32,
-    /// 跨表公式审核箭头（含目标表信息）与双击跳转弹窗
-    /// 公式求值步进对话框
-    eval_formula_dlg: Option<EvalFormulaDlg>,
-    /// Ctrl+[ / Ctrl+] 跳转返回栈
-    /// 上一步可重复操作 `(记录时的 doc_gen, 动作)`：若之后发生未登记的编辑则自动失效，防止 F4 误重复旧操作
-    last_repeat_action: Option<(u64, RepeatAction)>,
-    /// QAT 撤销 / 重做历史下拉弹窗（Some(true)=撤销列表，Some(false)=重做列表）
-    undo_history_popup: Option<(bool, egui::Pos2)>,
-    /// 插入 / 删除单元格移动方向对话框
-    shift_cells_dlg: Option<ShiftCellsDlg>,
-    /// 错误检查绿色三角「!」浮标弹出菜单是否展开
-    error_badge_open: bool,
-    /// 多工作表成组编辑（Ctrl+Click / Shift+Click 页签）
-    selected_sheets: std::collections::BTreeSet<usize>,
-    /// 筛选对话框日期树展开年份集合
-    filter_expanded_years: std::collections::HashSet<i32>,
-    /// 筛选对话框日期树展开 (年, 月) 集合（用于展开到日级勾选）
-    filter_expanded_months: std::collections::HashSet<(i32, u32)>,
-    /// 高级筛选对话框
-    adv_filter_dlg: Option<AdvFilterDlg>,
-    /// 单变量求解预览状态：(sheet, vr, vc, 原始单元格, 求解新值, 目标达成值)
-    goal_preview: Option<(usize, u32, u32, Option<sheetcore::model::Cell>, f64, f64)>,
-    /// 最近一次记忆的窗口几何（用于落盘防抖）
-    last_saved_win_geom: Option<(i32, i32, i32, i32, bool)>,
-    /// 窗口几何变更的防抖计时起点（拖动结束 400ms 后或退出时才写盘，绝不每帧写盘）
-    win_geom_dirty_at: Option<std::time::Instant>,
-    /// 更新完成待重启标志（多标签或协作中不强行重启，改为横幅提示）
-    update_ready_restart: bool,
+    pivot_ui: pivot_ui::PivotUiState,
+    chart_studio: chart_ui::ChartStudioState,
+    comments_panel: comments_panel::CommentsPanelState,
+    print_studio: print_studio::PrintStudioState,
+    // ---- 按生命周期收敛的 10 个独立子状态域（原生字段级 split-borrow）----
+    pub(crate) workspace: AppWorkspaceState,
+    pub(crate) app: AppRuntimeState,
+    pub(crate) editor: EditorSessionState,
+    pub(crate) clipboard: ClipboardState,
+    pub(crate) find_jobs: FindJobsState,
+    pub(crate) interaction: GridInteractionState,
+    pub(crate) chrome: ChromeState,
+    pub(crate) dialogs: DialogsState,
+    pub(crate) caches: RenderCacheState,
+    pub(crate) probes: ProbeState,
 }
 
 #[derive(Clone)]
@@ -2218,7 +1517,7 @@ pub(crate) struct LastFillState {
 }
 
 #[derive(Default)]
-struct DvEditMeta {
+pub(crate) struct DvEditMeta {
     rects: Vec<(u32, u32, u32, u32)>,
     source_rule: Option<sheetcore::dv::DataValidation>,
     has_other_same: bool,
@@ -2228,7 +1527,7 @@ struct DvEditMeta {
 
 /// 最近文件列表的内存缓存项：避免主页与后台页每帧重复读盘和 stat 网络盘路径。
 #[derive(Clone)]
-struct HomeRecentEntry {
+pub(crate) struct HomeRecentEntry {
     path: PathBuf,
     lower_haystack: String,
     name: String,
@@ -2240,7 +1539,7 @@ struct HomeRecentEntry {
 
 /// UI-16：移动或复制工作表对话框的草稿（支持当前工作簿、其他已打开标签或新建工作簿）。
 #[derive(Clone, Copy)]
-struct SheetMoveDlg {
+pub(crate) struct SheetMoveDlg {
     src: usize,
     copy: bool,
     /// 插入位置：0..=len，len 表示末尾
@@ -2250,7 +1549,7 @@ struct SheetMoveDlg {
 }
 
 /// 标签页槽位：一个是当前活动的，其余挂起
-struct XlinkWatchResult {
+pub(crate) struct XlinkWatchResult {
     doc_uid: u64,
     resolved: std::collections::HashMap<usize, Option<PathBuf>>,
     updates: Vec<(
@@ -2277,7 +1576,7 @@ enum RevisionWriteCmd {
 /// Keeps single-cell Enter/Tab commits free of synchronous disk I/O while guaranteeing
 /// linearizability via `flush()` before `reload_revisions()` or `Drop`.
 #[derive(Default)]
-struct RevisionLogWriter {
+pub(crate) struct RevisionLogWriter {
     tx: Option<std::sync::mpsc::Sender<RevisionWriteCmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -2640,7 +1939,7 @@ enum CtxKind {
 }
 
 /// 右键菜单状态
-struct CtxMenuState {
+pub(crate) struct CtxMenuState {
     pos: egui::Pos2,
     /// 打开这一帧的帧号：同一帧的点击不算「点到外面」
     frame: u64,
@@ -2885,7 +2184,7 @@ fn ctx_row_top(rows: &[CtxRow], idx: usize, start: f32) -> f32 {
     y
 }
 
-struct FrameProbe {
+pub(crate) struct FrameProbe {
     limit: usize,
     previous_start: Option<std::time::Instant>,
     builds: Vec<f64>,
@@ -2940,14 +2239,14 @@ impl SheetApp {
         sheetcore::formula::prepare_workers();
         system_fonts::async_loader();
         disposal_worker();
-        self.diagnostics.prepare_worker();
-        if self.revision_writer.tx.is_none() {
-            self.revision_writer.spawn_worker();
+        self.caches.diagnostics.prepare_worker();
+        if self.app.revision_writer.tx.is_none() {
+            self.app.revision_writer.spawn_worker();
         }
-        self.session_monitor.get_or_insert_with(|| {
+        self.app.session_monitor.get_or_insert_with(|| {
             SessionMonitor::start(SessionMonitorConfig::default(), ctx.clone())
         });
-        self.tree.prepare_readers(ctx);
+        self.app.tree.prepare_readers(ctx);
     }
 
     fn new_with_context_paths(ctx: &egui::Context, initial_paths: Vec<PathBuf>) -> Self {
@@ -3010,16 +2309,8 @@ impl SheetApp {
         }
         initial_doc.compare.compare_window = debug_flags::is_set("SC_WIN");
         let mut app = Self {
-            doc: initial_doc,
-            replace_broadcast: std::collections::VecDeque::new(),
-            wps_data_dialog: None,
             wb: initial_wb,
-            dropped_workbooks: Default::default(),
-            dropped_images: Default::default(),
-            drop_waits_for_edit: false,
-            last_grid_hit: None,
-            csv_dlg: None,
-            csv_job: None,
+            undo: sheetcore::undo::UndoStack::new(),
             sheet_idx: 0,
             sel: {
                 let mut se = (0u32, 0u32);
@@ -3044,42 +2335,278 @@ impl SheetApp {
                 }
                 se
             },
-            last_view: Vec2::new(800.0, 600.0),
-            reveal_probe_selection: false,
-            last_pane: egui::Pos2::ZERO,
-            dump_once: true,
-            dump_accum: String::new(),
-            a11y_step: None,
-            cf_stats: sheetcore::cf::CfStats::default(),
-            paint_merges: Default::default(),
-            cf_stats_gen: u64::MAX,
-            cf_v1: "100".into(),
-            cf_v2: "0".into(),
-            dv_edit: None,
-            dv_edit_meta: DvEditMeta::default(),
-            spark_dlg: None,
-            tb_sel: None,
-            tb_drag: None,
-            tb_insert: false,
-            tb_dlg: None,
-            fc_dlg: None,
-            a11y_open: false,
-            a11y_list: Vec::new(),
-            async_save_fired: false,
-            clear_grid_focus: false,
-            view_new: None,
-            views_open: false,
-            unhide_open: false,
-            sheet_list_open: debug_flags::var_eq("SC_SHEET_LIST", "1"),
-            sheet_list_query: debug_flags::var("SC_SHEET_LIST_Q").unwrap_or_default(),
-            sheet_move_dlg: None,
-            st_dlg: None,
-            ff_dlg: None,
-            cs_dlg: None,
-            dv_open: None,
-            dv_query: String::new(),
-            dv_hilite: 0,
-            key_seq: debug_flags::var("SC_KEYSEQ")
+            doc_gen: 0,
+            doc_uid: next_doc_uid(),
+            tasks: DocumentTasks::default(),
+            net: None,
+            doc: initial_doc,
+            status: "就绪".into(),
+            editing: None,
+            find: FindState::default(),
+            ai: ai_agent::AiState::default(),
+            pivot_ui: pivot_ui::PivotUiState::default(),
+            chart_studio: chart_ui::ChartStudioState::default(),
+            comments_panel: comments_panel::CommentsPanelState::default(),
+            print_studio: print_studio::PrintStudioState::default(),
+            workspace: AppWorkspaceState {
+                tabs: vec![TabSlot::Active],
+                active_tab: 0,
+                has_open_workbook: cfg!(test),
+                show_start: false,
+                wb_epoch: 0,
+                confirm_close_target: None,
+                resume_exit_after_close_choice: false,
+                tab_close_confirm: None,
+                pending_tab_closes: Vec::new(),
+                close_save_error: None,
+                save_all_before_exit: false,
+                close_confirmed_uids: std::collections::HashSet::new(),
+                prompt_next_dirty_on_exit: false,
+                pending_tab_switch: None,
+                pending_home_join_doc: None,
+                dropped_workbooks: Default::default(),
+                dropped_images: Default::default(),
+                drop_waits_for_edit: false,
+                detached_canvas: false,
+                detached_pick: None,
+                workbook_windows: Vec::new(),
+                split_grids: HashMap::new(),
+            },
+            app: AppRuntimeState {
+                prefs: loaded_prefs,
+                ec: ErrorCheckOptions::load(),
+                my_name: init_my_name,
+                autosave: false,
+                text_spill: true,
+                show_formula_bar: true,
+                show_all_comments: false,
+                auto_show_selected_comment: true,
+                theme_applied: None,
+                wheel_scroll_lines: win_chrome::system_wheel_scroll_lines(),
+                sheet_tab_split_ratio: 0.55,
+                t0: std::time::Instant::now(),
+                last_title: String::new(),
+                last_saved_win_geom: None,
+                win_geom_dirty_at: None,
+                status_at: 0.0,
+                status_seen: String::new(),
+                unhandled_action: None,
+                last_typing_input: None,
+                multipass_nav_streak: 0,
+                open_requests: None,
+                shared_instance_state: None,
+                allow_instance_handoff: true,
+                last_instance_fp: None,
+                update_done: false,
+                update_ui: UpdateUiState::default(),
+                update_ready_restart: false,
+                session_monitor: None,
+                audit_keypair: None,
+                revision_writer: RevisionLogWriter::default(),
+                backstage: debug_flags::is_set("SC_BACKSTAGE"),
+                backstage_page: 0,
+                tree: {
+                let mut t = FileTree::new();
+                t.set_recent(recent::load());
+                t
+            },
+                tree_open: false,
+                home_query: String::new(),
+                home_thumbs: std::collections::HashMap::new(),
+                recent_cache: None,
+                recent_fns_cache: None,
+                recent_metadata: recent::MetadataWorker::new(ctx),
+                recent_prune_rx: recent_prune_rx,
+                recovery_worker: None,
+                recovery_last_tick: std::time::Instant::now(),
+                recovery_saved_gen: std::collections::HashMap::new(),
+                recovery_inflight_gen: std::collections::HashMap::new(),
+                recovery_orphans: Vec::new(),
+                recovery_dlg_open: false,
+                recovery_pw: None,
+                recovery_open: None,
+                version_history: Default::default(),
+                xlink_last_check: None,
+                xlink_stamps: std::collections::HashMap::new(),
+                xlink_resolved: std::collections::HashMap::new(),
+                xlink_tab_gens: std::collections::HashMap::new(),
+                xlink_tab_uids: std::collections::HashMap::new(),
+                xlink_bg_rx: None,
+                xlinks_trusted_docs: std::collections::HashSet::new(),
+                bg_print_rx: None,
+                bg_printers_rx: None,
+                macro_run_rx: None,
+                import_wb_rx: None,
+                csv_job: None,
+            },
+            editor: EditorSessionState {
+                edit_doc_uid: None,
+                edit_sheet: None,
+                edit_sel: None,
+                edit_origin_locks: None,
+                edit_picked_books: std::collections::HashMap::new(),
+                pick_rect: None,
+                pick_anchor: None,
+                pick_header_axis: None,
+                pick_span: None,
+                pick_drag: grid::FormulaPickDrag::None,
+                wiz_pick: None,
+                wiz_pick_time: 0.0,
+                wiz_pick_armed: false,
+                cse_pending: false,
+                fx_expanded: false,
+                name_buf: String::new(),
+                name_edit: false,
+                name_dropdown: false,
+                name_focus_request: false,
+                last_fill: None,
+                last_paste: None,
+                last_flash_fill: None,
+                last_repeat_action: None,
+                merge_pending: None,
+                dv_alert: None,
+                dv_force_once: false,
+            },
+            clipboard: ClipboardState {
+                clip: None,
+                clip_notes: Vec::new(),
+                clip_threads: Vec::new(),
+                clip_metadata_captured: false,
+                clip_cf: Default::default(),
+                clip_dv: Default::default(),
+                clip_dynamic: Default::default(),
+                clip_pic: None,
+                pic_clip_obj: None,
+                eager_cut_source: None,
+                clip_stamp: None,
+                clip_generation: 0,
+                clip_seq: None,
+                clip_seq_pending_sync: false,
+                clip_outline: Default::default(),
+                clip_copied_at: None,
+                clipboard_owner: None,
+                grid_paste: None,
+                bg_paste: None,
+                format_painter: None,
+                painter_double: false,
+                border_brush: None,
+                border_brush_style: 1,
+                border_brush_start: None,
+                last_border_action: "BordersAll".into(),
+                last_border_color: [0, 0, 0],
+                last_fill_color: [255, 242, 0],
+                last_font_color: [216, 59, 1],
+                recent_colors: Vec::new(),
+            },
+            find_jobs: FindJobsState {
+                find_scan: None,
+                find_navigation: None,
+                replace_broadcast: std::collections::VecDeque::new(),
+            },
+            interaction: GridInteractionState {
+                nav_rect: None,
+                selected_sheets: std::collections::BTreeSet::new(),
+                clear_grid_focus: false,
+                grid_press: None,
+                grid_press_mode: grid::GridPressMode::None,
+                cell_move: None,
+                cell_move_armed: None,
+                drag_cancelled_until_release: false,
+                header_move: None,
+                header_sel_drag: None,
+                fill_drag: None,
+                col_drag: None,
+                row_drag: None,
+                layout_drag_target: None,
+                split_drag: None,
+                tb_sel: None,
+                tb_drag: None,
+                tb_insert: false,
+                chart_sel: None,
+                chart_drag: None,
+                pic_sel: None,
+                pic_drag: None,
+                ctx_menu: None,
+                ctx_rects: Vec::new(),
+                dv_open: None,
+                dv_query: String::new(),
+                dv_hilite: 0,
+                note_hover_hold: None,
+                last_comment_callout_rects: Vec::new(),
+                callout_scroll_cmds: std::collections::HashMap::new(),
+                last_view: Vec2::new(800.0, 600.0),
+                last_pane: egui::Pos2::ZERO,
+                last_grid_hit: None,
+                last_sel_cell_rect: None,
+                scroll_target: None,
+                paint_scale: 1.0,
+            },
+            chrome: ChromeState {
+                ribbon: ribbon::load(),
+                ribbon_tab: debug_flags::var("SC_TAB").and_then(|v| v.parse().ok()).unwrap_or(1),
+                ribbon_popup: None,
+                ribbon_sub: None,
+                ribbon_collapsed: debug_flags::is_set("SC_RIB_COLLAPSE"),
+                ribbon_group_w: std::collections::HashMap::new(),
+                ribbon_compact: false,
+                keytips: debug_flags::is_set("SC_KEYTIPS"),
+                keytip_tab: None,
+                keytip_prefix: String::new(),
+                alt_down: false,
+                file_menu_open: false,
+                file_menu_anchor: None,
+                font_buf: String::new(),
+                size_buf: String::new(),
+                font_menu: false,
+                size_menu: false,
+                color_popup: None,
+                color_popup_pos: None,
+                palette_open: false,
+                palette_q: String::new(),
+                palette_idx: 0,
+                dialog_modal: false,
+                undo_history_popup: None,
+                error_badge_open: false,
+            },
+            caches: RenderCacheState {
+                view_axes_cache: Default::default(),
+                cf_stats: sheetcore::cf::CfStats::default(),
+                cf_stats_gen: u64::MAX,
+                paint_merges: Default::default(),
+                normal_page_breaks: Default::default(),
+                cf_inputs: Default::default(),
+                outline_cache: None,
+                page_geometry: None,
+                cf_cache: None,
+                stat_cache: None,
+                diagnostics: Default::default(),
+                error_marks: std::collections::HashSet::new(),
+                error_marks_rev: 0,
+                cycles: Vec::new(),
+                dv_cache: Vec::new(),
+                dv_source: None,
+                dv_filtered: None,
+                name_box_match_cache: std::cell::RefCell::new(None),
+                page_scale_cache: std::cell::RefCell::new(None),
+                invalid_cells: Default::default(),
+                invalid_view: None,
+                invalid_job: None,
+                validation_cells: Vec::new(),
+                validation_doc_gen: 0,
+                validation_gen: 0,
+                invalid_gen: u64::MAX,
+                stats_job: None,
+                stats_worker: None,
+                img_cache: ImgCache::default(),
+                image_links: Default::default(),
+            },
+            probes: ProbeState {
+                reveal_probe_selection: false,
+                dump_once: true,
+                dump_accum: String::new(),
+                a11y_step: None,
+                async_save_fired: false,
+                key_seq: debug_flags::var("SC_KEYSEQ")
                 .map(|v| {
                     v.split(',')
                         .map(|x| x.trim().to_string())
@@ -3087,8 +2614,8 @@ impl SheetApp {
                         .collect()
                 })
                 .unwrap_or_default(),
-            key_frames: 0,
-            type_seq: debug_flags::var("SC_TYPE")
+                key_frames: 0,
+                type_seq: debug_flags::var("SC_TYPE")
                 .map(|v| {
                     v.split(';')
                         .filter_map(|part| {
@@ -3098,8 +2625,8 @@ impl SheetApp {
                         .collect()
                 })
                 .unwrap_or_default(),
-            type_frames: 0,
-            cmd_seq: debug_flags::var("SC_CMD")
+                type_frames: 0,
+                cmd_seq: debug_flags::var("SC_CMD")
                 .map(|v| {
                     v.split(';')
                         .filter_map(|part| {
@@ -3109,413 +2636,225 @@ impl SheetApp {
                         .collect()
                 })
                 .unwrap_or_default(),
-            cmd_frames: 0,
-            note_edit: None,
-            note_edit_sheet: 0,
-            note_focus_requested: false,
-            note_edit_anchor: None,
-            note_editor_ui: comments_panel::NoteEditorUiState::default(),
-            last_sel_cell_rect: None,
-            clip_notes: Vec::new(),
-            clip_threads: Vec::new(),
-            clip_metadata_captured: false,
-            clip_cf: Default::default(),
-            clip_dv: Default::default(),
-            clip_dynamic: Default::default(),
-            eager_cut_source: None,
-            comments_panel: comments_panel::CommentsPanelState::default(),
-            link_dlg: None,
-            macro_run_dlg: None,
-            macro_run_rx: None,
-            macro_ran: false,
-            import_wb_rx: None,
-            last_title: String::new(),
-            open_requests: None,
-            shared_instance_state: None,
-            allow_instance_handoff: true,
-            show_start: false,
-            text_spill: true,
-            confirm_close_target: None,
-            resume_exit_after_close_choice: false,
-            tab_close_confirm: None,
-            pending_tab_closes: Vec::new(),
-            close_save_error: None,
-            save_all_before_exit: false,
-            tabs_done: false,
-            paste_done: false,
-            pending_tab_switch: None,
-            update_done: false,
-            update_ui: UpdateUiState::default(),
-            filter_popup: None,
-            undo: sheetcore::undo::UndoStack::new(),
-            autosave: false,
-            zoom_dlg: None,
-            watch_open: false,
-            hf_dlg: false,
-            tabs: vec![TabSlot::Active],
-            active_tab: 0,
-            t0: std::time::Instant::now(),
-            probe_done: false,
-            style_done: false,
-            struct_done: false,
-            macro_done: false,
-            a_done: false,
-            b5_done: false,
-            b6_done: false,
-            c2_done: false,
-            b3_done: false,
-            b1_done: false,
-            d3_done: false,
-            b4_done: false,
-            wb_epoch: 0,
-            doc_uid: next_doc_uid(),
-            probe_at: std::time::Instant::now(),
-            clip: None,
-            find: FindState::default(),
-            find_scan: None,
-            find_navigation: None,
-            view_axes_cache: Default::default(),
-            dialog_modal: false,
-            dv_alert: None,
-            dv_force_once: false,
-            ribbon_tab: debug_flags::var("SC_TAB").and_then(|v| v.parse().ok()).unwrap_or(1),
-            ribbon: ribbon::load(),
-            ribbon_popup: None,
-            ribbon_sub: None,
-            ribbon_probe_done: false,
-            format_painter: None,
-            painter_double: false,
-            clip_stamp: None,
-            clip_generation:0,
-            clip_seq: None,
-            clip_seq_pending_sync: false,
-            clip_outline: Default::default(),
-            clip_copied_at: None,
-            clipboard_owner: None,
-            grid_paste: None,
-            merge_pending: None,
-            fmt_merge_pending: None,
-            color_popup: None,
-            fx_expanded: false,
-            keytips: debug_flags::is_set("SC_KEYTIPS"),
-            keytip_tab: None,
-            keytip_prefix: String::new(),
-            alt_down: false,
-            show_formula_bar: true,
-            about_open: false,
-            help_open: false,
-            profile_open: false,
-            profile_draft: String::new(),
-            profile_msg: String::new(),
-            symbol_dlg: false,
-            error_dlg: false,
-            error_list: Vec::new(),
-            goal_dlg: false,
-            solver: None,
-            goal_target: String::new(),
-            goal_goal: String::new(),
-            goal_input: String::new(),
-            goal_msg: String::new(),
-            scen_dlg: false,
-            scen_name: String::new(),
-            scen_comment: String::new(),
-            scen_range: String::new(),
-            scen_result: String::new(),
-            scen_msg: String::new(),
-            scen_sel: None,
-            dtable_dlg: false,
-            dtable_row: String::new(),
-            dtable_col: String::new(),
-            dtable_msg: String::new(),
-            ec: ErrorCheckOptions::load(),
-            ec_options: false,
-            zh_preview_dlg: false,
-            zh_preview: Vec::new(),
-            zh_preview_all_sheets: false,
-            zh_preview_sheet: None,
-            zh_preview_variant: init_zh_variant,
-            prefs: loaded_prefs,
-            outline_set_dlg: false,
-            proof_dlg: false,
-            proof_list: Vec::new(),
-            proof_rules: sheetcore::proof::ProofRules::default(),
-            proof_only_sel: false,
-            error_marks: std::collections::HashSet::new(),
-            error_marks_rev: 0,
-            cycles: Vec::new(),
-            has_open_workbook: cfg!(test),
-            pending_home_join_doc: None,
-            members_join_error: None,
-            recent_cache: None,
-            recent_fns_cache: None,
-            recent_metadata: recent::MetadataWorker::new(ctx),
-            cf_cache: None,
-            frame_probe: FrameProbe::from_env(),
-            normal_page_breaks: Default::default(), cf_inputs: Default::default(),
-            outline_cache: None,
-            page_geometry: None,
-            stat_cache: None,
-            diagnostics: Default::default(),
-            ribbon_collapsed: debug_flags::is_set("SC_RIB_COLLAPSE"),
-            name_dropdown: false,
-            dv_cache: Vec::new(),
-            dv_source: None,
-            dv_filtered: None,
-            name_focus_request: false,
-            chart_sel: None,
-            chart_drag: None,
-            pic_sel: None,
-            pic_drag: None,
-            pic_crop_dlg: None,
-            pic_clip_obj: None,
-            show_all_comments: false,
-            note_hover_hold: None,
-            last_comment_callout_rects: Vec::new(),
-            callout_scroll_cmds: std::collections::HashMap::new(),
-            auto_show_selected_comment: true,
-            note_reply_buf: String::new(),
-            csv_export_dlg: None,
-            protect_dlg: None,
-            name_box_match_cache: std::cell::RefCell::new(None),
-            page_scale_cache: std::cell::RefCell::new(None),
-            pw_prompt: None,
-            modify_password_prompt: None,
-            resign_dialog: None,
-            native_edit_dialog: None,
-            enc_dlg: None,
-            rich_dlg: None,
-            name_mgr: false,
-            paste_special: false,
-            hyper_dlg: None,
-            link_err: String::new(),
-            ps_kind: 0,
-            ps_transpose: false,
-            ps_op: 0,
-            name_new: String::new(),
-            name_refers: String::new(),
-            name_edit_idx: None,
-            name_scope_local: false,
-            name_err: String::new(),
-            pivot_ui: pivot_ui::PivotUiState::default(),
-            fmt_pending: false,
-            paint_scale: 1.0,
-            stats_job: None,
-            stats_worker: None,
-            nav_rect: None,
-            grid_press: None,
-            grid_press_mode: grid::GridPressMode::None,
-            pick_rect: None,
-            pick_anchor: None,
-            pick_header_axis: None,
-            pick_span: None,
-            pick_drag: grid::FormulaPickDrag::None,
-            wiz_pick: None,
-            wiz_pick_time: 0.0,
-            wiz_pick_armed: false,
-            edit_doc_uid: None,
-            edit_sheet: None,
-            edit_sel: None,
-            edit_origin_locks: None,
-            edit_picked_books: std::collections::HashMap::new(),
-            ctx_menu: None,
-            ctx_rects: Vec::new(),
-            cell_move: None,
-            cell_move_armed: None,
-            drag_cancelled_until_release: false,
-            header_move: None,
-            pending_autofit: None,
-            chart_auto: debug_flags::is_set("SC_CHART"),
-            size_dlg: None,
-            col_drag: None,
-            layout_drag_target: None,
-            row_drag: None,
-            backstage: debug_flags::is_set("SC_BACKSTAGE"),
-            backstage_page: 0,
-            fmt_dlg: false,
-            fmt_state: FmtState::default(),
-            fmt_orig: FmtState::default(),
-            fmt_mixed: FmtMixed::default(),
-            fmt_touched: FmtTouched::default(),
-            fmt_tab: 0,
-            xlink_dlg: false,
-            xlink_last_check: None,
-            xlink_stamps: std::collections::HashMap::new(),
-            xlink_resolved: std::collections::HashMap::new(),
-            xlink_tab_gens: std::collections::HashMap::new(),
-            xlink_tab_uids: std::collections::HashMap::new(),
-            xlink_bg_rx: None,
-            xlinks_trusted_docs: std::collections::HashSet::new(),
-            fn_wizard: None,
-            rev_open: false,
-            rev_msg: String::new(),
-            rev_filter_who: String::new(),
-            rev_filter_kw: String::new(),
-            audit_keypair: None,
-            revision_writer: RevisionLogWriter::default(),
-            audit_blame_popup: None,
-            audit_archive_msg: None,
-            tree_open: false,
-            shot_path: debug_flags::var("SC_SHOT").map(PathBuf::from),
-            shot_frames: 0,
-            shot_sent: false,
-            name_buf: String::new(),
-            font_buf: String::new(),
-            size_buf: String::new(),
-            font_menu: false,
-            size_menu: false,
-            name_edit: false,
-            rename_sheet: None,
-            fill_drag: None,
-            data_dlg: None,
-            sort_warn_dlg: None,
-            split_confirm: None,
-            dedup_dlg: None,
-            palette_open: false,
-            palette_q: String::new(),
-            palette_idx: 0,
-            ribbon_group_w: std::collections::HashMap::new(),
-            ribbon_compact: false,
-            home_query: String::new(),
-            home_thumbs: std::collections::HashMap::new(),
-            cf_mgr: false,
-            cf_quick: false,
-            dv_quick: false,
-            page_setup_open: false,
-            page_setup_draft: sheetcore::page::PageSetup::default(),
-            page_setup_sheet: 0,
-            page_setup_printers: Vec::new(),
-            page_setup_printer: String::new(),
-            print_copies: 1,
-            print_range: 0,
-            print_from: 1,
-            print_to: 1,
-            print_preview: debug_flags::var_eq("SC_PREVIEW_OPEN", "1"),
-            preview_page: 0,
-            img_cache: ImgCache::default(),
-            image_links: Default::default(),
-            members_open: false,
-            cse_pending: false,
-            invalid_cells: Default::default(),
-            invalid_view: None,
-            invalid_job: None,
-            validation_cells: Vec::new(),
-            validation_doc_gen: 0,
-            validation_gen: 0,
-            invalid_gen: u64::MAX,
-            macro_win: None,
-            chart_edit: None,
-            chart_src: String::new(),
-            chart_reload_src: false,
-            chart_mgr: false,
-            chart_studio: chart_ui::ChartStudioState::default(),
-            detached_canvas: false,
-            detached_pick: None,
-            workbook_windows: Vec::new(),
-            split_grids: HashMap::new(),
-            editing: None,
-            file_menu_open: false,
-            file_menu_anchor: None,
-            header_sel_drag: None,
-            last_fill_color: [255, 242, 0],
-            last_font_color: [216, 59, 1],
-            recent_colors: Vec::new(),
-            color_popup_pos: None,
-            border_brush: None,
-            border_brush_style: 1,
-            border_brush_start: None,
-            last_border_action: "BordersAll".into(),
-            last_border_color: [0, 0, 0],
-            last_fill: None,
-            last_paste: None,
-            sheet_tab_split_ratio: 0.55,
-            split_drag: None,
-            fmt_num_cat: 0,
-            fmt_num_dec: 2,
-            fmt_num_sep: false,
-            fmt_num_neg: 0,
-            fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
-            fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
-            fmt_num_sym_search: String::new(),
-            fmt_lines: [Default::default(); 8],
-            fmt_line_edits: [false; 8],
-            fmt_border_style: 1,
-            fmt_border_color: [0, 0, 0],
-            preview_zoom: 1.0,
-            print_studio: print_studio::PrintStudioState::default(),
-            ai: ai_agent::AiState::default(),
-            ps_skip_blanks: false,
-            clip_pic: None,
-            goto_dlg: None,
-            last_flash_fill: None,
-            fill_series_dlg: None,
-            cf_rule_dlg: None,
-            close_confirmed_uids: std::collections::HashSet::new(),
-            prompt_next_dirty_on_exit: false,
-            recovery_worker: None,
-            recovery_last_tick: std::time::Instant::now(),
-            recovery_saved_gen: std::collections::HashMap::new(),
-            recovery_inflight_gen: std::collections::HashMap::new(),
-            recovery_orphans: Vec::new(),
-            recovery_dlg_open: false,
-            version_history: Default::default(),
-            recovery_pw: None,
-            recovery_open: None,
-            options_dlg_open: false,
-            options_dlg_tab: 0,
-            theme_applied: None,
-            bg_print_rx: None,
-            bg_printers_rx: None,
-            bg_paste: None,
-            scroll_target: None,
-            wheel_scroll_lines: win_chrome::system_wheel_scroll_lines(),
-            eval_formula_dlg: None,
-            last_repeat_action: None,
-            undo_history_popup: None,
-            shift_cells_dlg: None,
-            error_badge_open: false,
-            selected_sheets: std::collections::BTreeSet::new(),
-            filter_expanded_years: std::collections::HashSet::new(),
-            filter_expanded_months: std::collections::HashSet::new(),
-            adv_filter_dlg: None,
-            goal_preview: None,
-            last_saved_win_geom: None,
-            win_geom_dirty_at: None,
-            update_ready_restart: false,
-            status: "就绪".into(),
-            status_at: 0.0,
-            status_seen: String::new(),
-            unhandled_action: None,
-            // 文件树：最近列表只在启动和打开/保存时读，别每帧读盘
-            tree: {
-                let mut t = FileTree::new();
-                t.set_recent(recent::load());
-                t
+                cmd_frames: 0,
+                macro_ran: false,
+                tabs_done: false,
+                paste_done: false,
+                probe_done: false,
+                style_done: false,
+                struct_done: false,
+                macro_done: false,
+                a_done: false,
+                b5_done: false,
+                b6_done: false,
+                c2_done: false,
+                b3_done: false,
+                b1_done: false,
+                d3_done: false,
+                b4_done: false,
+                probe_at: std::time::Instant::now(),
+                ribbon_probe_done: false,
+                frame_probe: FrameProbe::from_env(),
+                pending_autofit: None,
+                chart_auto: debug_flags::is_set("SC_CHART"),
+                shot_path: debug_flags::var("SC_SHOT").map(PathBuf::from),
+                shot_frames: 0,
+                shot_sent: false,
             },
-            net: None,
-            join_addr: String::new(),
-            last_typing_input: None,
-            multipass_nav_streak: 0,
-            my_name: init_my_name,
-            session_monitor: None,
-            recent_prune_rx,
-            last_instance_fp: None,
-            tasks: DocumentTasks::default(),
-            doc_gen: 0,
+            dialogs: DialogsState {
+                format: FormatDialogState {
+                    fmt_dlg: false,
+                    fmt_pending: false,
+                    fmt_merge_pending: None,
+                    fmt_state: FmtState::default(),
+                    fmt_orig: FmtState::default(),
+                    fmt_mixed: FmtMixed::default(),
+                    fmt_touched: FmtTouched::default(),
+                    fmt_tab: 0,
+                    fmt_num_cat: 0,
+                    fmt_num_dec: 2,
+                    fmt_num_sep: false,
+                    fmt_num_neg: 0,
+                    fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
+                    fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
+                    fmt_num_sym_search: String::new(),
+                    fmt_lines: [Default::default(); 8],
+                    fmt_line_edits: [false; 8],
+                    fmt_border_style: 1,
+                    fmt_border_color: [0, 0, 0],
+                },
+                page_setup: PageSetupDialogState {
+                    page_setup_open: false,
+                    page_setup_draft: sheetcore::page::PageSetup::default(),
+                    page_setup_sheet: 0,
+                    page_setup_printers: Vec::new(),
+                    page_setup_printer: String::new(),
+                    print_copies: 1,
+                    print_range: 0,
+                    print_from: 1,
+                    print_to: 1,
+                    print_preview: debug_flags::var_eq("SC_PREVIEW_OPEN", "1"),
+                    preview_page: 0,
+                    preview_zoom: 1.0,
+                    hf_dlg: false,
+                },
+                note: NoteDialogState {
+                    note_edit: None,
+                    note_edit_sheet: 0,
+                    note_focus_requested: false,
+                    note_edit_anchor: None,
+                    note_editor_ui: comments_panel::NoteEditorUiState::default(),
+                    note_reply_buf: String::new(),
+                },
+                data: DataDialogsState {
+                    filter_popup: None,
+                    filter_expanded_years: std::collections::HashSet::new(),
+                    filter_expanded_months: std::collections::HashSet::new(),
+                    data_dlg: None,
+                    sort_warn_dlg: None,
+                    split_confirm: None,
+                    dedup_dlg: None,
+                    adv_filter_dlg: None,
+                    st_dlg: None,
+                    ff_dlg: None,
+                    cs_dlg: None,
+                    fc_dlg: None,
+                    wps_data_dialog: None,
+                    csv_dlg: None,
+                    csv_export_dlg: None,
+                    dv_edit: None,
+                    dv_edit_meta: DvEditMeta::default(),
+                    dv_quick: false,
+                },
+                what_if: WhatIfDialogsState {
+                    goal_dlg: false,
+                    solver: None,
+                    goal_target: String::new(),
+                    goal_goal: String::new(),
+                    goal_input: String::new(),
+                    goal_msg: String::new(),
+                    goal_preview: None,
+                    scen_dlg: false,
+                    scen_name: String::new(),
+                    scen_comment: String::new(),
+                    scen_range: String::new(),
+                    scen_result: String::new(),
+                    scen_msg: String::new(),
+                    scen_sel: None,
+                    dtable_dlg: false,
+                    dtable_row: String::new(),
+                    dtable_col: String::new(),
+                    dtable_msg: String::new(),
+                },
+                formula: FormulaDialogsState {
+                    fn_wizard: None,
+                    eval_formula_dlg: None,
+                    name_mgr: false,
+                    name_new: String::new(),
+                    name_refers: String::new(),
+                    name_edit_idx: None,
+                    name_scope_local: false,
+                    name_err: String::new(),
+                    watch_open: false,
+                    error_dlg: false,
+                    error_list: Vec::new(),
+                    ec_options: false,
+                    link_dlg: None,
+                    link_err: String::new(),
+                    xlink_dlg: false,
+                    outline_set_dlg: false,
+                },
+                cell_sheet: CellSheetDialogsState {
+                    paste_special: false,
+                    ps_kind: 0,
+                    ps_transpose: false,
+                    ps_op: 0,
+                    ps_skip_blanks: false,
+                    cf_mgr: false,
+                    cf_quick: false,
+                    cf_v1: "100".into(),
+                    cf_v2: "0".into(),
+                    cf_rule_dlg: None,
+                    spark_dlg: None,
+                    rich_dlg: None,
+                    hyper_dlg: None,
+                    symbol_dlg: false,
+                    rename_sheet: None,
+                    sheet_move_dlg: None,
+                    size_dlg: None,
+                    zoom_dlg: None,
+                    unhide_open: false,
+                    sheet_list_open: debug_flags::var_eq("SC_SHEET_LIST", "1"),
+                    sheet_list_query: debug_flags::var("SC_SHEET_LIST_Q").unwrap_or_default(),
+                    views_open: false,
+                    view_new: None,
+                    goto_dlg: None,
+                    fill_series_dlg: None,
+                    shift_cells_dlg: None,
+                },
+                review: ReviewDialogsState {
+                    rev_open: false,
+                    rev_msg: String::new(),
+                    rev_filter_who: String::new(),
+                    rev_filter_kw: String::new(),
+                    audit_blame_popup: None,
+                    audit_archive_msg: None,
+                    zh_preview_dlg: false,
+                    zh_preview: Vec::new(),
+                    zh_preview_all_sheets: false,
+                    zh_preview_sheet: None,
+                    zh_preview_variant: init_zh_variant,
+                    proof_dlg: false,
+                    proof_list: Vec::new(),
+                    proof_rules: sheetcore::proof::ProofRules::default(),
+                    proof_only_sel: false,
+                    a11y_open: false,
+                    a11y_list: Vec::new(),
+                },
+                security: SecurityDialogsState {
+                    protect_dlg: None,
+                    pw_prompt: None,
+                    modify_password_prompt: None,
+                    resign_dialog: None,
+                    native_edit_dialog: None,
+                    enc_dlg: None,
+                },
+                collab_chart_app: CollabChartAppDialogsState {
+                    members_open: false,
+                    members_join_error: None,
+                    join_addr: String::new(),
+                    chart_edit: None,
+                    chart_src: String::new(),
+                    chart_reload_src: false,
+                    chart_mgr: false,
+                    tb_dlg: None,
+                    pic_crop_dlg: None,
+                    macro_win: None,
+                    macro_run_dlg: None,
+                    about_open: false,
+                    help_open: false,
+                    profile_open: false,
+                    profile_draft: String::new(),
+                    profile_msg: String::new(),
+                    options_dlg_open: false,
+                    options_dlg_tab: 0,
+                },
+            },
         };
         if canvas_only {
-            app.show_start=false;
-            app.has_open_workbook=true;
-            app.detached_canvas=true;
+            app.workspace.show_start=false;
+            app.workspace.has_open_workbook=true;
+            app.workspace.detached_canvas=true;
             return app;
         }
-        app.autosave = app.prefs.autosave;
-        theme::set_current_theme(theme::AppTheme::from_u8(app.prefs.theme));
+        app.app.autosave = app.app.prefs.autosave;
+        theme::set_current_theme(theme::AppTheme::from_u8(app.app.prefs.theme));
         if !debug_flags::has_any_sc() && !cfg!(test) {
             let orphans = recovery::scan_orphaned_entries();
             if !orphans.is_empty() {
                 let count = orphans.len();
-                app.recovery_orphans = orphans;
-                app.recovery_dlg_open = true;
+                app.app.recovery_orphans = orphans;
+                app.app.recovery_dlg_open = true;
                 app.set_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
                     title: format!("检测到 {count} 份未正常保存的自动恢复草稿"),
@@ -3536,74 +2875,74 @@ impl SheetApp {
             if restored_any {
                 app.open_in_new_tab(p);
             } else {
-                app.has_open_workbook = true;
-                app.show_start = false;
+                app.workspace.has_open_workbook = true;
+                app.workspace.show_start = false;
                 app.open_path(p);
             }
         }
         if let Some(dlg) = debug_flags::var("SC_OPEN_DLG") {
             match dlg.trim() {
                 "account" => {
-                    app.profile_draft = app.my_name.clone();
-                    app.profile_open = true;
+                    app.dialogs.collab_chart_app.profile_draft = app.app.my_name.clone();
+                    app.dialogs.collab_chart_app.profile_open = true;
                 }
                 "about" => {
-                    app.about_open = true;
+                    app.dialogs.collab_chart_app.about_open = true;
                 }
                 "format" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
                     app.open_format_dialog();
                 }
                 "format_border" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
                     app.open_format_dialog();
-                    app.fmt_tab = 3;
+                    app.dialogs.format.fmt_tab = 3;
                 }
                 "find" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
                     app.find.open = true;
                     app.find.tab = 1;
                 }
                 "palette" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
-                    app.palette_open = true;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
+                    app.chrome.palette_open = true;
                 }
                 "members" => {
-                    app.members_open = true;
+                    app.dialogs.collab_chart_app.members_open = true;
                 }
                 "close_confirm" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
-                    app.resume_exit_after_close_choice = true;
-                    app.tab_close_confirm = Some(app.doc_uid);
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
+                    app.workspace.resume_exit_after_close_choice = true;
+                    app.workspace.tab_close_confirm = Some(app.doc_uid);
                 }
                 "print" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
-                    app.print_preview = true;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
+                    app.dialogs.page_setup.print_preview = true;
                 }
                 "filemenu" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
-                    app.file_menu_open = true;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
+                    app.chrome.file_menu_open = true;
                 }
                 "ai" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
                     app.ai.open = true;
                 }
                 "recovery_demo" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    app.recovery_orphans = vec![
+                    app.app.recovery_orphans = vec![
                         recovery::RecoveryEntry {
                             token: "rec-0-101".into(),
                             title: "2026年Q4财务预算汇总表.xlsx".into(),
@@ -3623,7 +2962,7 @@ impl SheetApp {
                             ext: "xlsx".into(),
                         },
                     ];
-                    app.recovery_dlg_open = true;
+                    app.app.recovery_dlg_open = true;
                     app.set_notice(NoticeBanner {
                         level: NoticeLevel::Warn,
                         title: "检测到 2 份未正常保存的自动恢复草稿".into(),
@@ -3634,19 +2973,19 @@ impl SheetApp {
                     });
                 }
                 "files" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
-                    app.tree_open = true;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
+                    app.app.tree_open = true;
                 }
                 "pivot_wizard" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
                     app.seed_pivot_demo_data();
                     app.open_pivot_create_wizard(None);
                 }
                 "pivot_demo" => {
-                    app.has_open_workbook = true;
-                    app.show_start = false;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = false;
                     app.seed_pivot_demo_workbook();
                 }
                 _ => {}
@@ -3665,18 +3004,18 @@ impl SheetApp {
         auto_host: bool,
         auto_join: bool,
     ) {
-        if self.has_open_workbook {
+        if self.workspace.has_open_workbook {
             return;
         }
-        if self.print_preview || auto_host {
-            self.has_open_workbook = true;
-            self.show_start = false;
+        if self.dialogs.page_setup.print_preview || auto_host {
+            self.workspace.has_open_workbook = true;
+            self.workspace.show_start = false;
         } else if initial.is_none() && !auto_join {
-            self.show_start = true;
-            self.has_open_workbook = false;
+            self.workspace.show_start = true;
+            self.workspace.has_open_workbook = false;
         } else {
-            self.show_start = initial.is_none();
-            self.has_open_workbook = initial.is_some();
+            self.workspace.show_start = initial.is_none();
+            self.workspace.has_open_workbook = initial.is_some();
         }
     }
 
@@ -3686,19 +3025,19 @@ impl SheetApp {
 
     /// Ctrl+N / 开始页“新建”：冷启动没有已打开工作簿时直接进空白文档，否则在新标签里开一份空白（不丢失已开文档）。
     fn new_document(&mut self) {
-        if !self.has_open_workbook {
+        if !self.workspace.has_open_workbook {
             self.detach_session_for_navigation();
-            self.show_start = false;
-            self.has_open_workbook = true;
-            self.tabs = vec![TabSlot::Active];
-            self.active_tab = 0;
+            self.workspace.show_start = false;
+            self.workspace.has_open_workbook = true;
+            self.workspace.tabs = vec![TabSlot::Active];
+            self.workspace.active_tab = 0;
             self.install_blank_doc_state(Workbook::new_blank());
             self.reset_editor_state();
-            self.wb_epoch = self.wb_epoch.wrapping_add(1);
+            self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
             self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         } else {
-            self.show_start = false;
+            self.workspace.show_start = false;
             self.open_in_new_tab(PathBuf::new());
         }
     }
@@ -3779,9 +3118,9 @@ impl SheetApp {
                     if self.ai.open || only_dirs {
                         if !self.ai.open {
                             self.ai.open = true;
-                            self.show_start = false;
-                            self.backstage = false;
-                            self.has_open_workbook = true;
+                            self.workspace.show_start = false;
+                            self.app.backstage = false;
+                            self.workspace.has_open_workbook = true;
                         }
                         if self.ai.busy {
                             self.ai.status_hint =
@@ -3813,12 +3152,12 @@ impl SheetApp {
                     }
                 }
                 if !dropped_images.is_empty() {
-                    let target = if self.has_open_workbook && !self.show_start && !self.backstage {
+                    let target = if self.workspace.has_open_workbook && !self.workspace.show_start && !self.app.backstage {
                         drop_pos.and_then(|p| self.grid_cell_at_pos(p))
                     } else {
                         None
                     };
-                    self.dropped_images.push_back(PendingImageDrop {
+                    self.workspace.dropped_images.push_back(PendingImageDrop {
                         paths: dropped_images,
                         target,
                         embed_in_cell,
@@ -3837,39 +3176,39 @@ impl SheetApp {
                             .any(|kind| ext.eq_ignore_ascii_case(kind))
                         });
                     if supported && path.is_file() {
-                        self.dropped_workbooks.push_back(path);
+                        self.workspace.dropped_workbooks.push_back(path);
                     } else {
                         self.status = format!("无法作为工作簿打开 {}", path.display());
                     }
                 }
             }
         }
-        let modal_blocked = self.dialog_modal
-            || self.csv_dlg.is_some()
-            || self.csv_job.is_some()
-            || self.pw_prompt.is_some()
-            || self.dv_alert.is_some()
-            || self.sort_warn_dlg.is_some()
-            || self.tab_close_confirm.is_some()
+        let modal_blocked = self.chrome.dialog_modal
+            || self.dialogs.data.csv_dlg.is_some()
+            || self.app.csv_job.is_some()
+            || self.dialogs.security.pw_prompt.is_some()
+            || self.editor.dv_alert.is_some()
+            || self.dialogs.data.sort_warn_dlg.is_some()
+            || self.workspace.tab_close_confirm.is_some()
             || self.tasks.open_path.is_some();
-        if modal_blocked || (self.dropped_images.is_empty() && self.dropped_workbooks.is_empty()) {
+        if modal_blocked || (self.workspace.dropped_images.is_empty() && self.workspace.dropped_workbooks.is_empty()) {
             return;
         }
         // Let the user finish an invalid cell entry before switching documents or inserting dropped images.
-        if self.drop_waits_for_edit && self.editing.is_some() {
+        if self.workspace.drop_waits_for_edit && self.editing.is_some() {
             return;
         }
         if self.editing.is_some() && !self.finish_pending_edit() {
-            self.drop_waits_for_edit = true;
+            self.workspace.drop_waits_for_edit = true;
             return;
         }
-        self.drop_waits_for_edit = false;
-        if let Some(batch) = self.dropped_images.pop_front() {
-            if !self.has_open_workbook {
+        self.workspace.drop_waits_for_edit = false;
+        if let Some(batch) = self.workspace.dropped_images.pop_front() {
+            if !self.workspace.has_open_workbook {
                 self.new_document();
             }
-            self.show_start = false;
-            self.backstage = false;
+            self.workspace.show_start = false;
+            self.app.backstage = false;
             let anchor = batch.target.unwrap_or(self.sel);
             if batch.embed_in_cell {
                 self.insert_cell_image_files_at(&batch.paths, anchor);
@@ -3878,8 +3217,8 @@ impl SheetApp {
             }
             ctx.request_repaint();
         }
-        if let Some(path) = self.dropped_workbooks.pop_front() {
-            self.backstage = false;
+        if let Some(path) = self.workspace.dropped_workbooks.pop_front() {
+            self.app.backstage = false;
             self.open_any(path);
             ctx.request_repaint();
         }
@@ -3913,35 +3252,35 @@ impl SheetApp {
     pub(crate) fn open_multiple_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut iter = paths.into_iter().filter(|p| !p.as_os_str().is_empty());
         let modal_blocking = |app: &Self| {
-            app.dialog_modal
-                || app.csv_dlg.is_some()
-                || app.csv_job.is_some()
-                || app.pw_prompt.is_some()
-                || app.dv_alert.is_some()
-                || app.tab_close_confirm.is_some()
+            app.chrome.dialog_modal
+                || app.dialogs.data.csv_dlg.is_some()
+                || app.app.csv_job.is_some()
+                || app.dialogs.security.pw_prompt.is_some()
+                || app.editor.dv_alert.is_some()
+                || app.workspace.tab_close_confirm.is_some()
         };
         if modal_blocking(self) {
             for p in iter {
-                self.dropped_workbooks.push_back(p);
+                self.workspace.dropped_workbooks.push_back(p);
             }
             return;
         }
         if self.editing.is_some() && !self.finish_pending_edit() {
-            self.drop_waits_for_edit = true;
+            self.workspace.drop_waits_for_edit = true;
             for p in iter {
-                self.dropped_workbooks.push_back(p);
+                self.workspace.dropped_workbooks.push_back(p);
             }
             return;
         }
-        self.drop_waits_for_edit = false;
+        self.workspace.drop_waits_for_edit = false;
         while let Some(path) = iter.next() {
-            self.backstage = false;
-            self.show_start = false;
-            self.print_preview = false;
+            self.app.backstage = false;
+            self.workspace.show_start = false;
+            self.dialogs.page_setup.print_preview = false;
             self.open_any(path);
             if modal_blocking(self) {
                 for rest in iter {
-                    self.dropped_workbooks.push_back(rest);
+                    self.workspace.dropped_workbooks.push_back(rest);
                 }
                 break;
             }
@@ -3950,7 +3289,7 @@ impl SheetApp {
 
     /// 若目标文件已在当前窗口某个标签页中打开，直接切换到该标签页并保留其中的未保存编辑，绝不重读磁盘旧文件覆盖内存改动。
     pub(crate) fn focus_existing_tab_by_path(&mut self, path: &std::path::Path) -> bool {
-        if !self.has_open_workbook || path.as_os_str().is_empty() {
+        if !self.workspace.has_open_workbook || path.as_os_str().is_empty() {
             return false;
         }
         let fname = path
@@ -3971,12 +3310,12 @@ impl SheetApp {
             if !self.finish_pending_edit() {
                 return true;
             }
-            self.show_start = false;
-            self.backstage = false;
+            self.workspace.show_start = false;
+            self.app.backstage = false;
             self.status = format!("已返回打开中的 {fname}");
             return true;
         }
-        let parked_idx = self.tabs.iter().position(|tab| match tab {
+        let parked_idx = self.workspace.tabs.iter().position(|tab| match tab {
             TabSlot::Parked(doc) => {
                 doc.core.wb
                     .path
@@ -3994,8 +3333,8 @@ impl SheetApp {
             if !self.finish_pending_edit() {
                 return true;
             }
-            self.show_start = false;
-            self.backstage = false;
+            self.workspace.show_start = false;
+            self.app.backstage = false;
             self.switch_tab(idx);
             self.status = format!("已切换到打开中的 {fname}");
             return true;
@@ -4008,24 +3347,24 @@ impl SheetApp {
         if self.focus_existing_tab_by_path(&path) {
             return;
         }
-        let untouched_blank = !self.has_open_workbook
-            || (self.tabs.len() == 1
+        let untouched_blank = !self.workspace.has_open_workbook
+            || (self.workspace.tabs.len() == 1
                 && self.wb.path.is_none()
                 && self.tasks.open_path.is_none()
                 && self.tasks.open_rx.is_none()
                 && self.tasks.saving.is_none()
-                && self.pw_prompt.is_none()
-                && self.csv_dlg.is_none()
-                && self.csv_job.is_none()
+                && self.dialogs.security.pw_prompt.is_none()
+                && self.dialogs.data.csv_dlg.is_none()
+                && self.app.csv_job.is_none()
                 && self.net.is_none()
                 && !self.wb.dirty
                 && self.editing.is_none()
                 && self.wb.sheets.len() == 1
                 && self.wb.sheet(0).used_bounds().is_none());
         if untouched_blank {
-            if self.tabs.is_empty() {
-                self.tabs = vec![TabSlot::Active];
-                self.active_tab = 0;
+            if self.workspace.tabs.is_empty() {
+                self.workspace.tabs = vec![TabSlot::Active];
+                self.workspace.active_tab = 0;
             }
             self.open_path(path);
         } else {
@@ -4040,9 +3379,9 @@ impl SheetApp {
         self.doc.collab.collab_ui_cache = None;
         self.doc.collab.collab_ui_probe_rx = None;
         self.doc.collab.collab_ui_probe_path = None;
-        self.has_open_workbook = true;
-        self.show_start = false;
-        self.recent_cache = None;
+        self.workspace.has_open_workbook = true;
+        self.workspace.show_start = false;
+        self.app.recent_cache = None;
         // 加密探测（尤其 4–14 MB `.xls` 的 CFB FAT/DIFAT 解析）统一在后台打开线程完成，
         // 若需要密码再通过 `OpenMsg::NeedsPassword` 唤起密码框，绝不在 UI 线程同步读盘卡顿。
         self.open_path_plain(path);
@@ -4073,16 +3412,16 @@ impl SheetApp {
             }
             self.doc.audit.audit_state = audit_ui::DocAuditState::new_for_blank(&self.wb);
             self.doc.calc.manual_calc = false;
-            self.wb_epoch = self.wb_epoch.wrapping_add(1);
+            self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
             self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
             recent::touch(&path);
-            self.recent_cache = None;
+            self.app.recent_cache = None;
             self.open_csv_dialog(&path);
             self.status = format!("请选择导入选项：{}", path.display());
             return;
         }
-        self.revision_writer.flush();
+        self.app.revision_writer.flush();
         self.reset_editor_state();
         self.tasks = DocumentTasks::default();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4091,7 +3430,7 @@ impl SheetApp {
         let ctrl_bg = ctrl.clone();
         let wait_hash_for_share = self.doc.collab.auto_share;
         let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
-        let cached_pubkey = self.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+        let cached_pubkey = self.app.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
         let aux_tx = if use_async_aux {
             let (atx, arx) = std::sync::mpsc::channel();
             self.tasks.open_aux_rx = Some(arx);
@@ -4231,14 +3570,14 @@ impl SheetApp {
     }
 
     fn open_path_with_password_inner(&mut self, path: PathBuf, pw: String, reprompt_on_err: bool) {
-        self.revision_writer.flush();
+        self.app.revision_writer.flush();
         self.reset_editor_state();
         self.tasks = DocumentTasks::default();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctrl = std::sync::Arc::new(sheetcore::xlsx::LoadControl::new());
         let ctrl_bg = ctrl.clone();
         let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
-        let cached_pubkey = self.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+        let cached_pubkey = self.app.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
         let aux_tx = if use_async_aux {
             let (atx, arx) = std::sync::mpsc::channel();
             self.tasks.open_aux_rx = Some(arx);
@@ -4337,7 +3676,7 @@ impl SheetApp {
         }
         let wb = self.wb.clone();
         self.tasks.open_recalc_revs = wb.sheets.iter().map(|s| s.cell_revision()).collect();
-        let epoch = self.wb_epoch;
+        let epoch = self.workspace.wb_epoch;
         let doc_gen = self.doc_gen;
         let (tx, rx) = std::sync::mpsc::channel();
         self.tasks.open_rx = Some(rx);
@@ -4568,10 +3907,10 @@ impl SheetApp {
 
     /// 打开密码框：验证后走解密加载
     fn password_prompt_ui(&mut self, ctx: &egui::Context) {
-        if self.modify_password_prompt.as_ref().is_some_and(|p| p.0 != self.doc_uid) {
-            self.modify_password_prompt = None;
+        if self.dialogs.security.modify_password_prompt.as_ref().is_some_and(|p| p.0 != self.doc_uid) {
+            self.dialogs.security.modify_password_prompt = None;
         }
-        if let Some((_, password, wrong)) = &mut self.modify_password_prompt {
+        if let Some((_, password, wrong)) = &mut self.dialogs.security.modify_password_prompt {
             let mut submit = false;
             let mut copy = false;
             let mut open = true;
@@ -4584,35 +3923,35 @@ impl SheetApp {
             });
             if submit {
                 if self.wb.file_sharing.as_mut().is_some_and(|f| f.authorize(password)) {
-                    self.modify_password_prompt = None;
+                    self.dialogs.security.modify_password_prompt = None;
                     self.save(false);
                 } else { *wrong = true; }
             } else if !open || copy {
-                self.modify_password_prompt = None;
+                self.dialogs.security.modify_password_prompt = None;
                 if copy { self.save(true); }
             }
             return;
         }
-        if self.pw_prompt.is_none() {
+        if self.dialogs.security.pw_prompt.is_none() {
             return;
         }
         let mut open = true;
         let mut go = false;
         let mut close = false;
         let path_name = self
-            .pw_prompt
+            .dialogs.security.pw_prompt
             .as_ref()
             .and_then(|(p, _, _)| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let err = self.pw_prompt.as_ref().map(|v| v.2.clone()).unwrap_or_default();
+        let err = self.dialogs.security.pw_prompt.as_ref().map(|v| v.2.clone()).unwrap_or_default();
         ui_kit::window(ctx, "需要打开密码", 360.0)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(format!("{path_name} 设置了打开密码。"));
                 ui.add_space(4.0);
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.pw_prompt.as_mut().unwrap().1)
+                    egui::TextEdit::singleline(&mut self.dialogs.security.pw_prompt.as_mut().unwrap().1)
                         .password(true),
                 );
                 if !err.is_empty() {
@@ -4635,7 +3974,7 @@ impl SheetApp {
                 });
             });
         if go {
-            let (path, pw, _) = self.pw_prompt.take().unwrap();
+            let (path, pw, _) = self.dialogs.security.pw_prompt.take().unwrap();
             self.open_path_with_password_inner(path, pw, true);
             return;
         }
@@ -4643,19 +3982,19 @@ impl SheetApp {
             open = false;
         }
         if !open {
-            self.pw_prompt = None;
+            self.dialogs.security.pw_prompt = None;
         }
     }
 
     /// 文件→信息：设置打开密码
     fn encrypt_dialog_ui(&mut self, ctx: &egui::Context) {
-        if self.enc_dlg.is_none() {
+        if self.dialogs.security.enc_dlg.is_none() {
             return;
         }
         let mut open = true;
         let mut apply = false;
         let mut close = false;
-        let err = self.enc_dlg.as_ref().map(|v| v.2.clone()).unwrap_or_default();
+        let err = self.dialogs.security.enc_dlg.as_ref().map(|v| v.2.clone()).unwrap_or_default();
         ui_kit::window(ctx, "用密码加密", 380.0)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -4663,12 +4002,12 @@ impl SheetApp {
                 ui.add_space(6.0);
                 ui.label("密码");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.enc_dlg.as_mut().unwrap().0)
+                    egui::TextEdit::singleline(&mut self.dialogs.security.enc_dlg.as_mut().unwrap().0)
                         .password(true),
                 );
                 ui.label("确认密码");
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.enc_dlg.as_mut().unwrap().1)
+                    egui::TextEdit::singleline(&mut self.dialogs.security.enc_dlg.as_mut().unwrap().1)
                         .password(true),
                 );
                 if !err.is_empty() {
@@ -4691,19 +4030,19 @@ impl SheetApp {
                 });
             });
         if apply {
-            let (pw, confirm, _) = self.enc_dlg.clone().unwrap();
+            let (pw, confirm, _) = self.dialogs.security.enc_dlg.clone().unwrap();
             if pw.is_empty() {
-                if let Some(v) = self.enc_dlg.as_mut() {
+                if let Some(v) = self.dialogs.security.enc_dlg.as_mut() {
                     v.2 = "密码不能为空".into();
                 }
             } else if pw != confirm {
-                if let Some(v) = self.enc_dlg.as_mut() {
+                if let Some(v) = self.dialogs.security.enc_dlg.as_mut() {
                     v.2 = "两次输入的密码不一致".into();
                 }
             } else {
                 self.set_workbook_open_password(pw);
-                self.enc_dlg = None;
-                self.backstage = false;
+                self.dialogs.security.enc_dlg = None;
+                self.app.backstage = false;
                 return;
             }
         }
@@ -4711,7 +4050,7 @@ impl SheetApp {
             open = false;
         }
         if !open {
-            self.enc_dlg = None;
+            self.dialogs.security.enc_dlg = None;
         }
     }
 
@@ -4769,7 +4108,7 @@ impl SheetApp {
                     self.tasks.checking_open_formulas = checking_formulas;
                     self.tasks.refresh_pivots_on_open = self.wb.pivots.iter()
                         .filter(|p| p.options.refresh_on_load).map(|p| p.id).collect();
-                    self.wb_epoch += 1;
+                    self.workspace.wb_epoch += 1;
                     self.doc_uid = next_doc_uid();
                     self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
                     replace_deps(&mut self.doc.calc.deps, sheetcore::formula::deps::Deps::empty().into());
@@ -4782,25 +4121,25 @@ impl SheetApp {
                     if std::env::var("SC_SEL").is_err() && std::env::var("SC_SEL_STEP").is_err() {
                         self.sel = (0, 0);
                     } else {
-                        self.reveal_probe_selection = std::env::var("SC_SCROLL_Y").is_err();
+                        self.probes.reveal_probe_selection = std::env::var("SC_SCROLL_Y").is_err();
                     }
                     self.doc.view.scroll = Vec2::ZERO;
                     self.cancel_edit();
                     self.doc_gen = 0;
-                    self.audit_archive_msg = None;
+                    self.dialogs.review.audit_archive_msg = None;
                     self.doc.audit.rev.clear();
                     self.doc.analysis.views.clear();
                     self.doc.analysis.view_active = None;
                     if let Some(p) = self.wb.path.clone() {
                         if !self.tasks.open_aux_pending {
                             recent::touch(&p);
-                            self.recent_cache = None;
-                            self.tree.set_recent(recent::load());
+                            self.app.recent_cache = None;
+                            self.app.tree.set_recent(recent::load());
                         }
                         // 命令行可能给的是相对路径，文件树要用绝对路径才能挂到盘符下面
                         let abs = plain_path(&p);
-                        self.tree.set_current(Some(abs.clone()));
-                        self.tree.locate(&abs);
+                        self.app.tree.set_current(Some(abs.clone()));
+                        self.app.tree.locate(&abs);
                     }
                     if self.tasks.open_aux_pending {
                         let p = self.wb.path.clone();
@@ -4853,7 +4192,7 @@ impl SheetApp {
                     }
                     eprintln!(
                         "[open] 已显示缓存值 {n} 格，距启动 {}ms",
-                        self.t0.elapsed().as_millis()
+                        self.app.t0.elapsed().as_millis()
                     );
                     if debug_flags::has_any_sc() {
                     // 无界面验收钩子：SC_FONT=字体名 把字体套到当前选区（走真实的 apply_style，
@@ -4920,7 +4259,7 @@ impl SheetApp {
                             _ => sheetcore::sparkline::SparkKind::Line,
                         };
                         self.spark_open_create(kind);
-                        let d = self.spark_dlg.clone();
+                        let d = self.dialogs.cell_sheet.spark_dlg.clone();
                         match d.map(|d| self.spark_commit(&d)) {
                             Some(Ok(n)) => eprintln!(
                                 "[spark] 新建 {n} 条，表内共 {} 条，dirty={}",
@@ -4930,7 +4269,7 @@ impl SheetApp {
                             Some(Err(e)) => eprintln!("[spark] 失败：{e}"),
                             None => {}
                         }
-                        self.spark_dlg = None;
+                        self.dialogs.cell_sheet.spark_dlg = None;
                     }
                     // 无界面验收：SC_TEXTBOX="x,y,w,h" 在表格原点放一个文本框（文字取 SC_TB_TEXT）
                     if let Ok(spec) = std::env::var("SC_TEXTBOX") {
@@ -4940,7 +4279,7 @@ impl SheetApp {
                             .collect();
                         if v.len() == 4 {
                             self.tb_create(v[0], v[1], v[2], v[3]);
-                            let idx = self.tb_sel.unwrap_or(0);
+                            let idx = self.interaction.tb_sel.unwrap_or(0);
                             if let Ok(t) = std::env::var("SC_TB_TEXT") {
                                 let mut tb = self.wb.sheet(self.sheet_idx).textboxes[idx].clone();
                                 tb.text = t;
@@ -4958,7 +4297,7 @@ impl SheetApp {
                     }
                     if let Ok(v) = std::env::var("SC_PIC_SEL") {
                         if let Ok(i) = v.parse::<usize>() {
-                            self.pic_sel = Some(i);
+                            self.interaction.pic_sel = Some(i);
                             eprintln!("[pic] 选中 {i}");
                         }
                     }
@@ -4987,7 +4326,7 @@ impl SheetApp {
                     }
                     if let Ok(v) = std::env::var("SC_TB_SEL") {
                         if let Ok(i) = v.parse::<usize>() {
-                            self.tb_sel = Some(i);
+                            self.interaction.tb_sel = Some(i);
                             eprintln!("[tb] 选中 {i}");
                         }
                     }
@@ -4998,7 +4337,7 @@ impl SheetApp {
                             .filter_map(|x| x.trim().parse::<f32>().ok())
                             .collect();
                         if v.len() == 4 {
-                            if let Some(i) = self.tb_sel {
+                            if let Some(i) = self.interaction.tb_sel {
                                 let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
                                 let (cols, rows) = self.view_axes();
                                 {
@@ -5078,7 +4417,7 @@ impl SheetApp {
                         eprintln!("[ui25] 隐藏列（1 基）{:?}", cols.iter().map(|c| c + 1).collect::<Vec<_>>());
                     }
                     if std::env::var("SC_UNHIDE").is_ok() {
-                        self.unhide_open = true;
+                        self.dialogs.cell_sheet.unhide_open = true;
                         eprintln!(
                             "[unhide] 隐藏表={:?}",
                             self.wb
@@ -5198,30 +4537,30 @@ impl SheetApp {
                             self.open_format_dialog();
                             // 无界面视觉取证可指定页签；交互验收仍走真实点击。
                             if let Ok(v) = std::env::var("SC_FMT_TAB") {
-                                self.fmt_tab = v.parse::<u8>().unwrap_or(0).min(5);
+                                self.dialogs.format.fmt_tab = v.parse::<u8>().unwrap_or(0).min(5);
                             }
                         }
-                        Ok("revision") => self.rev_open = true,
+                        Ok("revision") => self.dialogs.review.rev_open = true,
                         Ok("protect") => {
                             self.open_protect_sheet_dialog();
                         }
-                        Ok("xlink") => self.xlink_dlg = true,
+                        Ok("xlink") => self.dialogs.formula.xlink_dlg = true,
                         Ok("find") => {
                             self.find_open_new_session();
                         }
-                        Ok("cf") => self.cf_mgr = true,
+                        Ok("cf") => self.dialogs.cell_sheet.cf_mgr = true,
                         Ok("dv") => self.open_dv_dialog(),
                         Ok("chart") => {
-                            self.chart_mgr = true;
+                            self.dialogs.collab_chart_app.chart_mgr = true;
                             self.reload_charts();
                         }
-                        Ok("ps") => self.paste_special = true,
-                        Ok("cf") => self.cf_mgr = true,
-                        Ok("about") => self.about_open = true,
-                        Ok("share") => self.members_open = true,
+                        Ok("ps") => self.dialogs.cell_sheet.paste_special = true,
+                        Ok("cf") => self.dialogs.cell_sheet.cf_mgr = true,
+                        Ok("about") => self.dialogs.collab_chart_app.about_open = true,
+                        Ok("share") => self.dialogs.collab_chart_app.members_open = true,
                         Ok("share_host") => {
                             self.start_host();
-                            self.members_open = true;
+                            self.dialogs.collab_chart_app.members_open = true;
                         }
                         Ok("spark") => self.spark_open_create(
                             sheetcore::sparkline::SparkKind::Line,
@@ -5229,11 +4568,11 @@ impl SheetApp {
                         Ok("sparkedit") => self.spark_open_edit(),
                         Ok("a11y") => {
                             self.a11y_scan();
-                            self.a11y_open = true;
+                            self.dialogs.review.a11y_open = true;
                             eprintln!(
                                 "[a11y] {} 项：{:?}",
-                                self.a11y_list.len(),
-                                self.a11y_list
+                                self.dialogs.review.a11y_list.len(),
+                                self.dialogs.review.a11y_list
                                     .iter()
                                     .take(4)
                                     .map(|i| (i.sheet_name.clone(), i.kind.label(), i.detail.clone()))
@@ -5241,29 +4580,29 @@ impl SheetApp {
                             );
                         }
                         Ok("textbox") => {
-                            if self.tb_sel.is_none() {
-                                self.tb_sel = Some(0);
+                            if self.interaction.tb_sel.is_none() {
+                                self.interaction.tb_sel = Some(0);
                             }
-                            let i = self.tb_sel.unwrap_or(0);
+                            let i = self.interaction.tb_sel.unwrap_or(0);
                             self.tb_open_edit(i);
                         }
-                        Ok("symbol") => self.symbol_dlg = true,
+                        Ok("symbol") => self.dialogs.cell_sheet.symbol_dlg = true,
                         Ok("errors") => {
                             if std::env::var("SC_ECOPTS").is_ok() {
-                                self.ec_options = true;
+                                self.dialogs.formula.ec_options = true;
                             }
                             self.open_error_check();
                             match std::env::var("SC_IGNORE").as_deref() {
                                 Ok("all") => {
                                     let all: Vec<(u32, u32)> =
-                                        self.error_list.iter().map(|i| (i.row, i.col)).collect();
+                                        self.dialogs.formula.error_list.iter().map(|i| (i.row, i.col)).collect();
                                     let sh = self.wb.sheet_mut(self.sheet_idx);
                                     for k in &all {
                                         sh.ignored_errors.insert(*k);
                                     }
                                     sh.ignored_errors_dirty = true;
                                     let n = all.len();
-                                    self.error_list.clear();
+                                    self.dialogs.formula.error_list.clear();
                                     eprintln!("[ignore] all n={n}");
                                 }
                                 Ok("sel") => {
@@ -5271,7 +4610,7 @@ impl SheetApp {
                                     let sh = self.wb.sheet_mut(self.sheet_idx);
                                     sh.ignored_errors.insert((r, c));
                                     sh.ignored_errors_dirty = true;
-                                    self.error_list =
+                                    self.dialogs.formula.error_list =
                                         sheetcore::errors::scan_wb(&self.wb, self.sheet_idx);
                                     eprintln!("[ignore] sel={r},{c}");
                                 }
@@ -5279,9 +4618,9 @@ impl SheetApp {
                                     let sh = self.wb.sheet_mut(self.sheet_idx);
                                     sh.ignored_errors.clear();
                                     sh.ignored_errors_dirty = true;
-                                    self.error_list =
+                                    self.dialogs.formula.error_list =
                                         sheetcore::errors::scan_wb(&self.wb, self.sheet_idx);
-                                    eprintln!("[ignore] reset left={}", self.error_list.len());
+                                    eprintln!("[ignore] reset left={}", self.dialogs.formula.error_list.len());
                                 }
                                 _ => {}
                             }
@@ -5351,24 +4690,24 @@ impl SheetApp {
                                     self.sel_end = s1;
                                 }
                             }
-                            self.zh_preview_all_sheets =
+                            self.dialogs.review.zh_preview_all_sheets =
                                 std::env::var("SC_ZH_ALL").map(|v| v == "1").unwrap_or(false);
-                            self.zh_preview_sheet =
+                            self.dialogs.review.zh_preview_sheet =
                                 std::env::var("SC_ZH_SHEET").ok().and_then(|v| v.parse().ok());
                             // 没显式指定就沿用记住的变体（不覆盖）
                             if let Ok(v) = std::env::var("SC_ZH_VARIANT") {
-                                self.zh_preview_variant = match v.as_str() {
+                                self.dialogs.review.zh_preview_variant = match v.as_str() {
                                     "tw" => sheetcore::zhconv::Variant::Taiwan,
                                     "hk" => sheetcore::zhconv::Variant::HongKong,
                                     _ => sheetcore::zhconv::Variant::Generic,
                                 };
                             }
                             self.zh_preview_scan();
-                            self.zh_preview_dlg = true;
+                            self.dialogs.review.zh_preview_dlg = true;
                             eprintln!(
                                 "[zhpreview] diffs={} variant={:?}",
-                                self.zh_preview.len(),
-                                self.zh_preview_variant
+                                self.dialogs.review.zh_preview.len(),
+                                self.dialogs.review.zh_preview_variant
                             );
                         }
                         Ok("level") => {
@@ -5388,7 +4727,7 @@ impl SheetApp {
                             }
                         }
                         Ok("outline_set") => {
-                            self.outline_set_dlg = true;
+                            self.dialogs.formula.outline_set_dlg = true;
                             if let Ok(spec) = std::env::var("SC_OUTLINE_PR") {
                                 let parts: Vec<&str> = spec.split(',').collect();
                                 if parts.len() >= 3 {
@@ -5477,11 +4816,11 @@ impl SheetApp {
                                     Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
                                 }).unwrap_or(egui::pos2(240.0, 236.0));
                                 // Match the header dropdown's cascading counts and formatted labels.
-                                self.filter_popup = FilterPopup::open_for_range(
+                                self.dialogs.data.filter_popup = FilterPopup::open_for_range(
                                     sh, &self.wb.styles, self.wb.date_system, self.doc_gen,
                                     range, col, anchor, None,
                                 );
-                                if let Some(st) = self.filter_popup.as_mut() {
+                                if let Some(st) = self.dialogs.data.filter_popup.as_mut() {
                                     st.search = std::env::var("SC_FILTER_Q").unwrap_or_default();
                                     st.ops_open = std::env::var("SC_FILTER_OPS").is_ok_and(|v| v == "1");
                                     st.ops_anchor = egui::pos2(482.0, 300.0);
@@ -5503,7 +4842,7 @@ impl SheetApp {
                                         self.sel_end = s1;
                                     }
                                 }
-                                self.proof_only_sel = true;
+                                self.dialogs.review.proof_only_sel = true;
                             }
                             self.open_proof();
                             if let Ok(spec) = std::env::var("SC_PROOF_DBL") {
@@ -5515,7 +4854,7 @@ impl SheetApp {
                                         eprintln!(
                                             "[proof] 双击修 {} -> issues={} status={}",
                                             cell_name(r, c),
-                                            self.proof_list.len(),
+                                            self.dialogs.review.proof_list.len(),
                                             self.status
                                         );
                                     }
@@ -5532,7 +4871,7 @@ impl SheetApp {
                                 }
                                 _ => {}
                             }
-                            eprintln!("[proof] issues={} first={:?}", self.proof_list.len(), self.proof_list.first().map(|i| (i.row, i.col, i.kind)));
+                            eprintln!("[proof] issues={} first={:?}", self.dialogs.review.proof_list.len(), self.dialogs.review.proof_list.first().map(|i| (i.row, i.col, i.kind)));
                         }
                         Ok("zh") => {
                             if let (Ok(sel), Ok(end)) = (
@@ -5601,7 +4940,7 @@ impl SheetApp {
                             }
                         }
                         Ok("scen") => {
-                            self.scen_dlg = true;
+                            self.dialogs.what_if.scen_dlg = true;
                             // SC_SCEN_ADD="名称:A1:B1" 保存方案；SC_SCEN_SHOW=名称 应用；SC_SCEN_SUMMARY=1 生成摘要
                             if let Ok(spec) = std::env::var("SC_SCEN_ADD") {
                                 if let Some((name, range)) = spec.split_once(':') {
@@ -5630,7 +4969,7 @@ impl SheetApp {
                             if let Ok(name) = std::env::var("SC_SCEN_SHOW") {
                                 if let Some(i) = self.wb.sheet(self.sheet_idx).scenarios.iter().position(|sc| sc.name == name) {
                                     self.show_scenario(i);
-                                    eprintln!("[scen] {}", self.scen_msg);
+                                    eprintln!("[scen] {}", self.dialogs.what_if.scen_msg);
                                 } else {
                                     eprintln!("[scen] not found {name}");
                                 }
@@ -5727,7 +5066,7 @@ impl SheetApp {
                                 } else {
                                     self.wb.sheet(self.sheet_idx).rows.size(idx)
                                 };
-                                self.pending_autofit = Some((parts[0].trim() == "c", idx));
+                                self.probes.pending_autofit = Some((parts[0].trim() == "c", idx));
                                 eprintln!("[autofit] 登记 {spec} 原尺寸 {before:.0}");
                             }
                         }
@@ -5738,10 +5077,10 @@ impl SheetApp {
                         static PRINT_ONCE: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
                         if !PRINT_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                            self.page_setup_printer = printer;
+                            self.dialogs.page_setup.page_setup_printer = printer;
                             if let Ok(c) = std::env::var("SC_PRINT_COPIES") {
                                 if let Ok(c) = c.trim().parse::<u32>() {
-                                    self.print_copies = c.clamp(1, 99);
+                                    self.dialogs.page_setup.print_copies = c.clamp(1, 99);
                                 }
                             }
                             self.print_to_printer();
@@ -5778,7 +5117,7 @@ impl SheetApp {
                         self.tasks.pending_host = false;
                         self.start_host();
                     } else if let Some(addr) = self.tasks.pending_join.take() {
-                        self.join_addr = addr;
+                        self.dialogs.collab_chart_app.join_addr = addr;
                         self.join_shared_in_place();
                     } else if self
                         .wb
@@ -5812,7 +5151,7 @@ impl SheetApp {
                     let revs = std::mem::take(&mut self.tasks.open_recalc_revs);
                     // 归属判定：若单元格内容未变（即使期间改了字体/填充/列宽等纯格式导致 doc_gen 递增），
                     // 依然安全采纳 F9 重算结果并保留期间的新格式。
-                    let adopted = if epoch == self.wb_epoch {
+                    let adopted = if epoch == self.workspace.wb_epoch {
                         if doc_gen == self.doc_gen {
                             Self::apply_recalculated_workbook(&mut self.wb, *wb);
                             true
@@ -5836,12 +5175,12 @@ impl SheetApp {
                             self.tasks.dirty_recalc_seeds.clear();
                         }
                         self.doc.calc.manual_calc = self.wb.calc_manual;
-                        self.wb_epoch += 1;
-                        self.doc.collab.history_last_epoch = self.wb_epoch;
+                        self.workspace.wb_epoch += 1;
+                        self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
                         replace_deps(&mut self.doc.calc.deps, deps.into());
                         self.doc.calc.pending_dep_updates.clear();
                         self.doc.calc.deps_built = true;
-                        self.cf_stats_gen = u64::MAX;
+                        self.caches.cf_stats_gen = u64::MAX;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                         self.status = if self.doc.calc.manual_calc {
                             "重算完成（仍为手动计算模式）".into()
@@ -5971,8 +5310,8 @@ impl SheetApp {
                         continue;
                     }
                     let mut deps_slot = Some(deps);
-                    self.wb_epoch += 1;
-                    self.cf_stats_gen = u64::MAX;
+                    self.workspace.wb_epoch += 1;
+                    self.caches.cf_stats_gen = u64::MAX;
                     let xlinks_auto_updated: Vec<String> = wb
                         .links
                         .iter()
@@ -6056,7 +5395,7 @@ impl SheetApp {
                         self.doc.calc.deps_built = true;
                         self.tasks.needs_full = false;
                     }
-                    self.xlink_last_check = None;
+                    self.app.xlink_last_check = None;
                     let xlink_hint = self
                         .tasks
                         .open_untrusted_xlinks
@@ -6104,14 +5443,14 @@ impl SheetApp {
                     self.tasks.open_untrusted_xlinks = None;
                     self.tasks.base_hash_rx = None;
                     self.status = "此文件受密码保护，请输入打开密码".into();
-                    self.pw_prompt = Some((path, String::new(), String::new()));
+                    self.dialogs.security.pw_prompt = Some((path, String::new(), String::new()));
                     finished = true;
                 }
                 OpenMsg::PasswordFailed(path, err) => {
                     self.doc.calc.deps_pending = false;
                     self.tasks.busy = false;
                     self.status = format!("密码验证失败：{err}");
-                    self.pw_prompt = Some((path, String::new(), err));
+                    self.dialogs.security.pw_prompt = Some((path, String::new(), err));
                     if !self.doc.calc.deps_built {
                         self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
                         self.doc.calc.deps_built = true;
@@ -6151,8 +5490,8 @@ impl SheetApp {
                     self.tasks.open_aux_rx = None;
                     self.tasks.open_aux_pending = false;
                     if let Some(paths) = aux.recent_paths {
-                        self.recent_cache = None;
-                        self.tree.set_recent(paths);
+                        self.app.recent_cache = None;
+                        self.app.tree.set_recent(paths);
                     }
                     let live_new_len = self.doc.audit.rev.len();
                     if !aux.revisions.is_empty() {
@@ -6229,7 +5568,7 @@ impl SheetApp {
             self.tasks.open_recalc_revs.clear();
         }
         // 轮询后台挂起标签的打开/重算进度，避免切去别的标签页时加载停滞
-        let parked_needs_sync_audit_pk = self.tabs.iter().any(|t| {
+        let parked_needs_sync_audit_pk = self.workspace.tabs.iter().any(|t| {
             matches!(t, TabSlot::Parked(doc) if doc.core.tasks.open_rx.is_some() && !doc.core.tasks.open_aux_pending)
         });
         let parked_audit_pk = if parked_needs_sync_audit_pk {
@@ -6237,7 +5576,7 @@ impl SheetApp {
         } else {
             None
         };
-        for tab in &mut self.tabs {
+        for tab in &mut self.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
             let mut parked_msgs = Vec::new();
             let mut parked_disconnected = false;
@@ -6469,8 +5808,8 @@ impl SheetApp {
                         doc.core.tasks.open_aux_pending = false;
                         doc.core.tasks.open_untrusted_xlinks = None;
                         doc.core.tasks.base_hash_rx = None;
-                        if self.pw_prompt.is_none() {
-                            self.pw_prompt = Some((path, String::new(), String::new()));
+                        if self.dialogs.security.pw_prompt.is_none() {
+                            self.dialogs.security.pw_prompt = Some((path, String::new(), String::new()));
                         }
                         parked_done = true;
                     }
@@ -6494,8 +5833,8 @@ impl SheetApp {
                         doc.core.tasks.open_aux_rx = None;
                         doc.core.tasks.open_aux_pending = false;
                         if let Some(paths) = aux.recent_paths {
-                            self.recent_cache = None;
-                            self.tree.set_recent(paths);
+                            self.app.recent_cache = None;
+                            self.app.tree.set_recent(paths);
                         }
                         let live_new_len = doc.state.audit.rev.len();
                         if doc.state.analysis.views.is_empty() && !aux.views.is_empty() {
@@ -6759,7 +6098,7 @@ impl SheetApp {
             || self.wb.path.as_deref().is_some_and(|p| !sheetcore::xlsx::can_save_document_to(&self.wb, p));
         if !force_dialog && self.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
             && !self.is_delegated_collab_client() {
-            self.modify_password_prompt = Some((self.doc_uid, String::new(), false));
+            self.dialogs.security.modify_password_prompt = Some((self.doc_uid, String::new(), false));
             return;
         }
         if !force_dialog {
@@ -6780,7 +6119,7 @@ impl SheetApp {
                 }
             }
         }
-        let mut other_paths = self.other_document_paths(self.active_tab);
+        let mut other_paths = self.other_document_paths(self.workspace.active_tab);
         if self.shared_source_requires_host() {
             if !force_dialog {
                 self.status = "请重新连接协作宿主后保存，或另存为副本。".into();
@@ -6831,12 +6170,12 @@ impl SheetApp {
             &self.doc.audit.audit_state,
             &mut self.tasks,
             self.net.as_ref(),
-            &self.my_name,
-            &mut self.audit_keypair,
+            &self.app.my_name,
+            &mut self.app.audit_keypair,
             self.doc.audit.rev.len(),
         );
         let deps_for_save = self.fresh_deps_for_worker();
-        self.revision_writer.flush();
+        self.app.revision_writer.flush();
         self.status = Self::start_document_save_to(
             &mut self.wb, &mut self.tasks, self.doc.load.load_diag.as_ref(), force_dialog, &other_paths,
             host, self.doc_gen, deps_for_save, chosen, certificate,
@@ -6875,7 +6214,7 @@ impl SheetApp {
 
     fn other_document_paths(&self, owner: usize) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        for (index, tab) in self.tabs.iter().enumerate() {
+        for (index, tab) in self.workspace.tabs.iter().enumerate() {
             if index == owner { continue; }
             let (wb, tasks) = match tab {
                 TabSlot::Active => (&self.wb, &self.tasks),
@@ -7069,7 +6408,7 @@ impl SheetApp {
                     if applied {
                         self.cancel_silent_recalc();
                         self.doc.calc.deps_built &= used_dirty_graph;
-                        self.cf_stats_gen = u64::MAX;
+                        self.caches.cf_stats_gen = u64::MAX;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                     }
                     if new_path {
@@ -7078,7 +6417,7 @@ impl SheetApp {
                         if let Some(source) = previous_host_path.as_deref() {
                             self.leave_session_at(Some(source));
                         }
-                        self.recent_cache = None;
+                        self.app.recent_cache = None;
                     }
                     // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
                     // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。
@@ -7098,12 +6437,12 @@ impl SheetApp {
                         }
                     }
                     if !self.wb.dirty {
-                        recovery::retire(self.recovery_worker.as_ref(), self.doc_uid);
-                        self.recovery_inflight_gen.remove(&self.doc_uid);
-                        self.recovery_saved_gen.remove(&self.doc_uid);
-                        self.close_confirmed_uids.remove(&self.doc_uid);
+                        recovery::retire(self.app.recovery_worker.as_ref(), self.doc_uid);
+                        self.app.recovery_inflight_gen.remove(&self.doc_uid);
+                        self.app.recovery_saved_gen.remove(&self.doc_uid);
+                        self.workspace.close_confirmed_uids.remove(&self.doc_uid);
                     }
-                    let my_pk = self.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+                    let my_pk = self.app.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
                     let (audit_note, xls_dropped_audit) = Self::on_audit_save_completed_for(
                         &self.wb,
                         &mut self.doc.audit.audit_state,
@@ -7142,7 +6481,7 @@ impl SheetApp {
                 }
                 Err(error) => {
                     let detail = Self::format_save_error_detail(&self.wb, error);
-                    if self.save_all_before_exit || self.pending_tab_closes.contains(&self.doc_uid) {
+                    if self.workspace.save_all_before_exit || self.workspace.pending_tab_closes.contains(&self.doc_uid) {
                         close_failure = Some((self.doc_uid, detail.clone()));
                     }
                     self.set_notice(NoticeBanner {
@@ -7160,7 +6499,7 @@ impl SheetApp {
             };
         }
         let mut parked_save_err: Option<(u64, String, String)> = None;
-        for tab in &mut self.tabs {
+        for tab in &mut self.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
             let new_path = doc.core.tasks.saving.as_ref().is_some_and(|s| Some(&s.target) != doc.core.wb.path.as_ref());
             let previous_host_path = if new_path && doc.core.net.as_ref().is_some_and(|n| n.hosting) {
@@ -7176,7 +6515,7 @@ impl SheetApp {
                             if let Some(source) = previous_host_path.as_deref() {
                                 Self::stop_parked_doc_session_at(doc, Some(source));
                             }
-                            self.recent_cache = None;
+                            self.app.recent_cache = None;
                         }
                         if applied {
                             doc.state.calc.deps_built &= used_dirty_graph;
@@ -7196,12 +6535,12 @@ impl SheetApp {
                             }
                         }
                         if !doc.core.wb.dirty {
-                            recovery::retire(self.recovery_worker.as_ref(), doc.core.doc_uid);
-                            self.recovery_inflight_gen.remove(&doc.core.doc_uid);
-                            self.recovery_saved_gen.remove(&doc.core.doc_uid);
-                            self.close_confirmed_uids.remove(&doc.core.doc_uid);
+                            recovery::retire(self.app.recovery_worker.as_ref(), doc.core.doc_uid);
+                            self.app.recovery_inflight_gen.remove(&doc.core.doc_uid);
+                            self.app.recovery_saved_gen.remove(&doc.core.doc_uid);
+                            self.workspace.close_confirmed_uids.remove(&doc.core.doc_uid);
                         }
-                        let my_pk = self.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
+                        let my_pk = self.app.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
                         let (_note, xls_dropped_audit) = Self::on_audit_save_completed_for(
                             &doc.core.wb,
                             &mut doc.state.audit.audit_state,
@@ -7229,7 +6568,7 @@ impl SheetApp {
                     }
                     Err(error) => {
                         let detail = Self::format_save_error_detail(&doc.core.wb, error);
-                        if self.save_all_before_exit || self.pending_tab_closes.contains(&doc.core.doc_uid) {
+                        if self.workspace.save_all_before_exit || self.workspace.pending_tab_closes.contains(&doc.core.doc_uid) {
                             close_failure.get_or_insert((doc.core.doc_uid, detail.clone()));
                         }
                         let banner = NoticeBanner {
@@ -7262,13 +6601,13 @@ impl SheetApp {
                 target_doc_uid: Some(uid),
             });
         }
-        if let Some((uid, error)) = close_failure.filter(|_| self.tab_close_confirm.is_none()) {
+        if let Some((uid, error)) = close_failure.filter(|_| self.workspace.tab_close_confirm.is_none()) {
             self.pause_close(uid, Some(error));
         }
     }
 
     fn has_pending_save(&self) -> bool {
-        self.pivot_ui.save_after_refresh.is_some() || self.tasks.saving.is_some() || self.tabs.iter().any(|tab| {
+        self.pivot_ui.save_after_refresh.is_some() || self.tasks.saving.is_some() || self.workspace.tabs.iter().any(|tab| {
             matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.saving.is_some())
         })
     }
@@ -7284,16 +6623,16 @@ impl SheetApp {
         if self.net.as_ref().is_some_and(|n| n.hosting) {
             self.tasks.autosave_after_detach = None;
         }
-        for index in 0..self.tabs.len() {
-            let active = index == self.active_tab;
-            let (uid, enabled) = match &self.tabs[index] {
+        for index in 0..self.workspace.tabs.len() {
+            let active = index == self.workspace.active_tab;
+            let (uid, enabled) = match &self.workspace.tabs[index] {
                 TabSlot::Active => {
-                    let enabled = self.autosave || self.tasks.manual_save_queued;
+                    let enabled = self.app.autosave || self.tasks.manual_save_queued;
                     let allowed = match &self.net {
-                        Some(n) if n.hosting => self.tasks.manual_save_queued || self.tasks.shared_autosave.unwrap_or(self.autosave),
+                        Some(n) if n.hosting => self.tasks.manual_save_queued || self.tasks.shared_autosave.unwrap_or(self.app.autosave),
                         Some(_) => enabled && self.wb.dirty && self.guest_can_save_local_copy(),
                         None => self.tasks.autosave_after_detach.unwrap_or(self.tasks.manual_save_queued
-                            || self.tasks.shared_autosave.unwrap_or(self.autosave)),
+                            || self.tasks.shared_autosave.unwrap_or(self.app.autosave)),
                     };
                     (self.doc_uid, allowed)
                 }
@@ -7301,12 +6640,12 @@ impl SheetApp {
                     let allowed = match &doc.core.net {
                         Some(n) if n.hosting => {
                             doc.core.tasks.manual_save_queued
-                                || doc.core.tasks.shared_autosave.unwrap_or(self.autosave)
+                                || doc.core.tasks.shared_autosave.unwrap_or(self.app.autosave)
                         }
                         Some(_) => false,
                         None => doc.core.tasks.autosave_after_detach.unwrap_or(
                             doc.core.tasks.manual_save_queued
-                                || doc.core.tasks.shared_autosave.unwrap_or(self.autosave),
+                                || doc.core.tasks.shared_autosave.unwrap_or(self.app.autosave),
                         ),
                     };
                     (doc.core.doc_uid, allowed)
@@ -7316,8 +6655,8 @@ impl SheetApp {
                 continue;
             }
             let is_editing = self.editing.is_some();
-            let last_typing = self.last_typing_input;
-            let due = match &mut self.tabs[index] {
+            let last_typing = self.app.last_typing_input;
+            let due = match &mut self.workspace.tabs[index] {
                 TabSlot::Active => self.tasks.autosave_due_while_editing(
                     &self.wb,
                     ctx,
@@ -7336,15 +6675,15 @@ impl SheetApp {
             }
             let other_paths = self.other_document_paths(index);
             let host = if active { self.save_host() } else { None };
-            let active_deps_for_save = if matches!(self.tabs[index], TabSlot::Active) {
+            let active_deps_for_save = if matches!(self.workspace.tabs[index], TabSlot::Active) {
                 self.fresh_deps_for_worker()
             } else {
                 None
             };
-            self.revision_writer.flush();
-            let my_name = self.my_name.clone();
-            let mut kp_cache = self.audit_keypair.clone();
-            let (wb, tasks, diagnostic, generation, deps) = match &mut self.tabs[index] {
+            self.app.revision_writer.flush();
+            let my_name = self.app.my_name.clone();
+            let mut kp_cache = self.app.audit_keypair.clone();
+            let (wb, tasks, diagnostic, generation, deps) = match &mut self.workspace.tabs[index] {
                 TabSlot::Active => {
                     Self::prepare_audit_save_ctx_for(
                         &self.wb,
@@ -7370,8 +6709,8 @@ impl SheetApp {
                     (&mut doc.core.wb, &mut doc.core.tasks, doc.state.load.load_diag.as_ref(), doc.core.doc_gen, doc.state.calc.deps_built.then(|| doc.state.calc.deps.clone()))
                 }
             };
-            if self.audit_keypair.is_none() && kp_cache.is_some() {
-                self.audit_keypair = kp_cache;
+            if self.app.audit_keypair.is_none() && kp_cache.is_some() {
+                self.app.audit_keypair = kp_cache;
             }
             tasks.automatic_history_save = !tasks.manual_save_queued;
             let save_result = Self::start_document_save(wb, tasks, diagnostic, false, &other_paths, host, generation, deps);
@@ -7398,7 +6737,7 @@ impl SheetApp {
     }
 
     fn closing_document(&self, uid: u64) -> bool {
-        self.save_all_before_exit || self.tab_close_confirm == Some(uid) || self.pending_tab_closes.contains(&uid)
+        self.workspace.save_all_before_exit || self.workspace.tab_close_confirm == Some(uid) || self.workspace.pending_tab_closes.contains(&uid)
     }
 
     fn commit_edit_before_close(&mut self, ctx: &egui::Context) {
@@ -7411,14 +6750,14 @@ impl SheetApp {
             self.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
             return;
         }
-        if self.win_geom_dirty_at.take().is_some() {
-            self.prefs.save();
+        if self.app.win_geom_dirty_at.take().is_some() {
+            self.app.prefs.save();
         }
         if !self.finish_pending_edit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
-        if let Some(idx)=(0..self.tabs.len()).find(|&idx|self.tab_has_queued_edits(idx)) {
+        if let Some(idx)=(0..self.workspace.tabs.len()).find(|&idx|self.tab_has_queued_edits(idx)) {
             self.request_close_tab(idx);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
@@ -7426,15 +6765,15 @@ impl SheetApp {
         let headless_exit = ["SC_SHOT", "SC_DUMP", "SC_EXIT_AFTER_SHOT", "SC_FRAME_EXIT",
             "SC_SAVE_EXIT", "SC_RECALC_EXIT", "SC_NO_CLOSE_PROMPT", "SC_LOCK", "SC_LOCK_TRY"]
             .iter().any(|key| std::env::var_os(key).is_some());
-        let dirty = self.has_open_workbook && (self.wb.dirty || self.tasks.reorder.is_some() || self.pivot_ui.bg_rx.is_some() || self.tabs.iter().any(
+        let dirty = self.workspace.has_open_workbook && (self.wb.dirty || self.tasks.reorder.is_some() || self.pivot_ui.bg_rx.is_some() || self.workspace.tabs.iter().any(
             |t| matches!(t, TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some())));
-        if !headless_exit && (dirty || self.has_pending_save() || self.tab_close_confirm.is_some()) {
+        if !headless_exit && (dirty || self.has_pending_save() || self.workspace.tab_close_confirm.is_some()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.tab_close_confirm.is_some() {
-                self.resume_exit_after_close_choice = true;
+            if self.workspace.tab_close_confirm.is_some() {
+                self.workspace.resume_exit_after_close_choice = true;
             } else {
-                self.prompt_next_dirty_on_exit = true;
-                self.save_all_before_exit = true;
+                self.workspace.prompt_next_dirty_on_exit = true;
+                self.workspace.save_all_before_exit = true;
             }
             ctx.request_repaint();
         }
@@ -7443,29 +6782,29 @@ impl SheetApp {
     // A missing path or failed write pauses the close on its owning document.
     // The same decision UI serves Ctrl+W, a tab's × and a whole-window close.
     fn pause_close(&mut self, uid: u64, error: Option<String>) {
-        self.resume_exit_after_close_choice |= self.save_all_before_exit;
-        self.save_all_before_exit = false;
-        self.pending_tab_closes.retain(|&pending| pending != uid);
-        self.tab_close_confirm = Some(uid);
+        self.workspace.resume_exit_after_close_choice |= self.workspace.save_all_before_exit;
+        self.workspace.save_all_before_exit = false;
+        self.workspace.pending_tab_closes.retain(|&pending| pending != uid);
+        self.workspace.tab_close_confirm = Some(uid);
         if let Some(message) = &error {
             self.status = message.clone();
         }
-        self.close_save_error = error;
+        self.workspace.close_save_error = error;
     }
 
     fn tab_close_confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some(uid) = self.tab_close_confirm else { return };
+        let Some(uid) = self.workspace.tab_close_confirm else { return };
         let Some(idx) = self.find_tab_by_uid(uid) else {
-            self.tab_close_confirm = None;
-            self.save_all_before_exit = std::mem::take(&mut self.resume_exit_after_close_choice);
-            self.close_save_error = None;
+            self.workspace.tab_close_confirm = None;
+            self.workspace.save_all_before_exit = std::mem::take(&mut self.workspace.resume_exit_after_close_choice);
+            self.workspace.close_save_error = None;
             return;
         };
         let mut open = true;
         let mut action = 0;
         let title = self.tab_title(idx);
-        let retry = self.close_save_error.is_some();
-        let has_saveable_path = match &mut self.tabs[idx] {
+        let retry = self.workspace.close_save_error.is_some();
+        let has_saveable_path = match &mut self.workspace.tabs[idx] {
             TabSlot::Active => self.tasks.can_save_original(&self.wb),
             TabSlot::Parked(doc) => doc.core.tasks.can_save_original(&doc.core.wb),
         };
@@ -7485,7 +6824,7 @@ impl SheetApp {
             .show(ctx, |ui| {
                 ui_kit::state_banner(ui, ui_kit::StateKind::Warn,
                     &format!("是否保存对「{title}」的更改？"),
-                    self.close_save_error.as_deref().unwrap_or(default_detail));
+                    self.workspace.close_save_error.as_deref().unwrap_or(default_detail));
                 ui.add_space(12.0);
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::secondary_button(ui, "取消").clicked() { action = 3; }
@@ -7496,25 +6835,25 @@ impl SheetApp {
             });
         if !open { action = 3; }
         if action == 0 { return; }
-        let exiting = std::mem::take(&mut self.resume_exit_after_close_choice);
-        self.tab_close_confirm = None;
-        self.close_save_error = None;
+        let exiting = std::mem::take(&mut self.workspace.resume_exit_after_close_choice);
+        self.workspace.tab_close_confirm = None;
+        self.workspace.close_save_error = None;
         if action == 3 {
-            self.prompt_next_dirty_on_exit = false;
-            self.close_confirmed_uids.remove(&uid);
+            self.workspace.prompt_next_dirty_on_exit = false;
+            self.workspace.close_confirmed_uids.remove(&uid);
             return;
         }
-        self.save_all_before_exit = exiting;
+        self.workspace.save_all_before_exit = exiting;
         if action == 2 {
-            self.close_confirmed_uids.remove(&uid);
-            recovery::retire(self.recovery_worker.as_ref(), uid);
-            self.recovery_inflight_gen.remove(&uid);
-            self.recovery_saved_gen.remove(&uid);
+            self.workspace.close_confirmed_uids.remove(&uid);
+            recovery::retire(self.app.recovery_worker.as_ref(), uid);
+            self.app.recovery_inflight_gen.remove(&uid);
+            self.app.recovery_saved_gen.remove(&uid);
             self.force_close_tab(idx);
         } else {
-            self.close_confirmed_uids.insert(uid);
-            if !exiting && !self.pending_tab_closes.contains(&uid) {
-                self.pending_tab_closes.push(uid);
+            self.workspace.close_confirmed_uids.insert(uid);
+            if !exiting && !self.workspace.pending_tab_closes.contains(&uid) {
+                self.workspace.pending_tab_closes.push(uid);
             }
             let choose_path = action == 4 || (!retry && !has_saveable_path);
             self.save_closing_document(idx, choose_path);
@@ -7539,14 +6878,14 @@ impl SheetApp {
 
     /// 轮询已移出主线程的异步交互作业（打印、打印机枚举、单变量求解、大透视表、大剪贴板解析）。
     fn poll_async_ui_jobs(&mut self) {
-        if let Some(rx) = &self.bg_print_rx {
+        if let Some(rx) = &self.app.bg_print_rx {
             match rx.try_recv() {
                 Ok(Ok(msg)) => {
-                    self.bg_print_rx = None;
+                    self.app.bg_print_rx = None;
                     self.status = msg;
                 }
                 Ok(Err(err)) => {
-                    self.bg_print_rx = None;
+                    self.app.bg_print_rx = None;
                     self.set_notice(NoticeBanner {
                         level: NoticeLevel::Error,
                         title: "打印失败".into(),
@@ -7557,24 +6896,24 @@ impl SheetApp {
                     });
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.bg_print_rx = None;
+                    self.app.bg_print_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.bg_printers_rx {
+        if let Some(rx) = &self.app.bg_printers_rx {
             match rx.try_recv() {
                 Ok((printers, default_name)) => {
-                    self.bg_printers_rx = None;
-                    self.page_setup_printers = printers;
-                    if self.page_setup_printer.is_empty() {
+                    self.app.bg_printers_rx = None;
+                    self.dialogs.page_setup.page_setup_printers = printers;
+                    if self.dialogs.page_setup.page_setup_printer.is_empty() {
                         if let Some(def) = default_name {
-                            self.page_setup_printer = def;
+                            self.dialogs.page_setup.page_setup_printer = def;
                         }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.bg_printers_rx = None;
+                    self.app.bg_printers_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -7602,15 +6941,15 @@ impl SheetApp {
                                 self.wb.dirty = true;
                                 self.doc_gen = self.doc_gen.wrapping_add(1);
                                 self.sheet_idx = saved_si;
-                                self.goal_msg = format!(
+                                self.dialogs.what_if.goal_msg = format!(
                                     "求解成功：{} = {:.6}",
                                     sheetcore::model::cell_name(vr, vc),
                                     x
                                 );
-                                self.status = self.goal_msg.clone();
+                                self.status = self.dialogs.what_if.goal_msg.clone();
                             }
                             Err(e) => {
-                                self.goal_msg = e.clone();
+                                self.dialogs.what_if.goal_msg = e.clone();
                                 self.status = format!("单变量求解：{e}");
                             }
                         }
@@ -7627,7 +6966,7 @@ impl SheetApp {
 
 
     pub(crate) fn draw_notice_banner(&mut self, ctx: &egui::Context) {
-        if self.show_start {
+        if self.workspace.show_start {
             return;
         }
         let Some(banner) = self.doc.load.notice.clone() else { return };
@@ -7757,11 +7096,11 @@ impl SheetApp {
                 }
                 NoticeAction::ReconnectCollab => {
                     if switch_to_target(self) {
-                        self.members_open = true;
+                        self.dialogs.collab_chart_app.members_open = true;
                     }
                 }
                 NoticeAction::OpenRecovery => {
-                    self.recovery_dlg_open = true;
+                    self.app.recovery_dlg_open = true;
                 }
                 NoticeAction::RestartForUpdate => {
                     self.doc.load.notice = None;
@@ -7784,74 +7123,74 @@ impl SheetApp {
     // An entire window saves one document per receipt. Later edits, including
     // edits made during serialization, remain dirty and get their own receipt.
     fn advance_save_and_exit(&mut self, ctx: &egui::Context) {
-        if self.tab_close_confirm.is_some() || self.resign_dialog.is_some() { return; }
-        if self.save_all_before_exit {
+        if self.workspace.tab_close_confirm.is_some() || self.dialogs.security.resign_dialog.is_some() { return; }
+        if self.workspace.save_all_before_exit {
             if self.has_pending_save() { return; }
             if !self.finish_pending_edit() {
-                self.save_all_before_exit = false;
-                self.prompt_next_dirty_on_exit = false;
+                self.workspace.save_all_before_exit = false;
+                self.workspace.prompt_next_dirty_on_exit = false;
                 return;
             }
             let owner = if self.wb.dirty || self.tasks.reorder.is_some() || self.pivot_ui.bg_rx.is_some() {
-                Some(self.active_tab)
+                Some(self.workspace.active_tab)
             } else {
-                self.tabs.iter().position(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some()))
+                self.workspace.tabs.iter().position(|tab| matches!(tab, TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some()))
             };
             if let Some(owner) = owner {
-                let owner_uid = match &self.tabs[owner] {
+                let owner_uid = match &self.workspace.tabs[owner] {
                     TabSlot::Active => self.doc_uid,
                     TabSlot::Parked(doc) => doc.core.doc_uid,
                 };
-                if self.prompt_next_dirty_on_exit && !self.close_confirmed_uids.contains(&owner_uid) {
+                if self.workspace.prompt_next_dirty_on_exit && !self.workspace.close_confirmed_uids.contains(&owner_uid) {
                     self.pause_close(owner_uid, None);
                     return;
                 }
                 self.save_closing_document(owner, false);
             } else {
-                self.save_all_before_exit = false;
-                self.prompt_next_dirty_on_exit = false;
+                self.workspace.save_all_before_exit = false;
+                self.workspace.prompt_next_dirty_on_exit = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-        } else if let Some(&uid) = self.pending_tab_closes.first() {
+        } else if let Some(&uid) = self.workspace.pending_tab_closes.first() {
             if let Some(idx) = self.find_tab_by_uid(uid) {
                 self.save_closing_document(idx, false);
             } else {
-                self.pending_tab_closes.remove(0);
+                self.workspace.pending_tab_closes.remove(0);
             }
         }
-        if self.save_all_before_exit || !self.pending_tab_closes.is_empty() {
+        if self.workspace.save_all_before_exit || !self.workspace.pending_tab_closes.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
 
     fn save_closing_document(&mut self, idx: usize, choose_path: bool) {
-        if idx == self.active_tab && self.pivot_ui.bg_rx.is_some() {
+        if idx == self.workspace.active_tab && self.pivot_ui.bg_rx.is_some() {
             self.poll_pivot_model_bg();
             return;
         }
-        if idx == self.active_tab && !self.finish_pending_edit() {
-            self.save_all_before_exit = false;
-            self.pending_tab_closes.retain(|&uid| uid != self.doc_uid);
+        if idx == self.workspace.active_tab && !self.finish_pending_edit() {
+            self.workspace.save_all_before_exit = false;
+            self.workspace.pending_tab_closes.retain(|&uid| uid != self.doc_uid);
             return;
         }
-        let (wb, tasks, uid) = match &self.tabs[idx] {
+        let (wb, tasks, uid) = match &self.workspace.tabs[idx] {
             TabSlot::Active => (&self.wb, &self.tasks, self.doc_uid),
             TabSlot::Parked(doc) => (&doc.core.wb, &doc.core.tasks, doc.core.doc_uid),
         };
         if tasks.reorder.is_some() {
-            if idx != self.active_tab { self.switch_tab(idx); }
+            if idx != self.workspace.active_tab { self.switch_tab(idx); }
             self.poll_reorder();
             return;
         }
         if tasks.saving.is_some() { return; }
         if !wb.dirty {
-            self.pending_tab_closes.retain(|&pending| pending != uid);
-            if !self.save_all_before_exit {
+            self.workspace.pending_tab_closes.retain(|&pending| pending != uid);
+            if !self.workspace.save_all_before_exit {
                 self.force_close_tab(idx);
             }
             return;
         }
-        let delegated_started = match &self.tabs[idx] {
+        let delegated_started = match &self.workspace.tabs[idx] {
             TabSlot::Active => self.doc.collab.delegated_save_pending,
             TabSlot::Parked(doc) => doc.state.collab.delegated_save_pending,
         }
@@ -7865,7 +7204,7 @@ impl SheetApp {
             }
             if let Some(started) = delegated_started {
                 if started.elapsed() >= std::time::Duration::from_secs(8) {
-                    match &mut self.tabs[idx] {
+                    match &mut self.workspace.tabs[idx] {
                         TabSlot::Active => self.doc.collab.delegated_save_pending = None,
                         TabSlot::Parked(doc) => doc.state.collab.delegated_save_pending = None,
                     }
@@ -7873,7 +7212,7 @@ impl SheetApp {
                 }
                 return;
             }
-            if idx == self.active_tab && self.is_delegated_collab_client() {
+            if idx == self.workspace.active_tab && self.is_delegated_collab_client() {
                 if !self.host_receipt_covers_workbook() {
                     self.pause_close(uid, Some("本地改动超出了宿主可确认的单元格内容，请另存副本。".into()));
                     return;
@@ -7885,7 +7224,7 @@ impl SheetApp {
                     return;
                 }
             }
-            let requires_host = if idx == self.active_tab {
+            let requires_host = if idx == self.workspace.active_tab {
                 self.shared_source_requires_host()
             } else {
                 tasks.autosave_after_detach == Some(false)
@@ -7896,9 +7235,9 @@ impl SheetApp {
             }
         }
         if !choose_path && wb.document_signature_source.is_some() {
-            if idx != self.active_tab { self.switch_tab(idx); }
+            if idx != self.workspace.active_tab { self.switch_tab(idx); }
             self.save(false);
-            if self.resign_dialog.is_none() && self.tasks.saving.is_none() {
+            if self.dialogs.security.resign_dialog.is_none() && self.tasks.saving.is_none() {
                 self.pause_close(uid, Some(self.status.clone()));
             }
             return;
@@ -7908,16 +7247,16 @@ impl SheetApp {
         if choose_path {
             paths.extend(original);
         }
-        let host = if idx == self.active_tab { self.save_host() } else { None };
-        let active_deps_for_save = if matches!(self.tabs[idx], TabSlot::Active) {
+        let host = if idx == self.workspace.active_tab { self.save_host() } else { None };
+        let active_deps_for_save = if matches!(self.workspace.tabs[idx], TabSlot::Active) {
             self.fresh_deps_for_worker()
         } else {
             None
         };
-        self.revision_writer.flush();
-        let my_name = self.my_name.clone();
-        let mut kp_cache = self.audit_keypair.clone();
-        let result = match &mut self.tabs[idx] {
+        self.app.revision_writer.flush();
+        let my_name = self.app.my_name.clone();
+        let mut kp_cache = self.app.audit_keypair.clone();
+        let result = match &mut self.workspace.tabs[idx] {
             TabSlot::Active => {
                 Self::prepare_audit_save_ctx_for(
                     &self.wb,
@@ -7944,12 +7283,12 @@ impl SheetApp {
                     &mut doc.core.wb, &mut doc.core.tasks, doc.state.load.load_diag.as_ref(), choose_path, &paths, host, doc.core.doc_gen, doc.state.calc.deps_built.then(|| doc.state.calc.deps.clone()))
             }
         };
-        if self.audit_keypair.is_none() && kp_cache.is_some() {
-            self.audit_keypair = kp_cache;
+        if self.app.audit_keypair.is_none() && kp_cache.is_some() {
+            self.app.audit_keypair = kp_cache;
         }
         match result {
             Ok(_) => {
-                let tasks = match &mut self.tabs[idx] {
+                let tasks = match &mut self.workspace.tabs[idx] {
                     TabSlot::Active => &mut self.tasks,
                     TabSlot::Parked(doc) => &mut doc.core.tasks,
                 };
@@ -7991,12 +7330,12 @@ impl SheetApp {
                 self.release_lock();
                 if std::env::var("SC_LOCK").is_ok() {
                     eprintln!("[lock] released");
-                    self.probe_done = true;
+                    self.probes.probe_done = true;
                 }
             }
             return;
         }
-        if self.probe_done {
+        if self.probes.probe_done {
             return;
         }
         if self.doc.collab.lock_first_at.is_none() {
@@ -8010,11 +7349,11 @@ impl SheetApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
             return;
         }
-        if self.probe_at.elapsed().as_secs() < 2 {
+        if self.probes.probe_at.elapsed().as_secs() < 2 {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
             return;
         }
-        self.probe_at = std::time::Instant::now();
+        self.probes.probe_at = std::time::Instant::now();
         self.sel = (parts[0], parts[1]);
         self.begin_edit(None);
         self.editing = None; // 只验租约，不开编辑框
@@ -8029,11 +7368,11 @@ impl SheetApp {
     }
 
     fn run_csv_refresh_probe(&mut self) {
-        if self.tasks.open_rx.is_some() || self.b4_done {
+        if self.tasks.open_rx.is_some() || self.probes.b4_done {
             return;
         }
         let Some(dir) = Self::probe_dir() else { return };
-        self.b4_done = true;
+        self.probes.b4_done = true;
         self.sel = (0, 0);
         self.sel_end = (0, 0);
         let csv = dir.join("import.csv");
@@ -8079,10 +7418,10 @@ impl SheetApp {
 
     /// 无界面自检：图表改颜色/轴标题 → 写盘 → 重读
     fn d3_probe(&mut self) {
-        if std::env::var("SC_D3").is_err() || self.tasks.open_rx.is_some() || self.d3_done {
+        if std::env::var("SC_D3").is_err() || self.tasks.open_rx.is_some() || self.probes.d3_done {
             return;
         }
-        self.d3_done = true;
+        self.probes.d3_done = true;
         let charts = self.wb.sheet(self.sheet_idx).charts.clone();
         let Some(mut ch) = charts.first().cloned() else {
             eprintln!("[D3] 当前表没有图表");
@@ -8116,11 +7455,11 @@ impl SheetApp {
 
     /// 无界面自检：选区转表格 + 结构化引用 + 存盘
     fn b1_probe(&mut self) {
-        if std::env::var("SC_B1").is_err() || self.tasks.open_rx.is_some() || self.b1_done {
+        if std::env::var("SC_B1").is_err() || self.tasks.open_rx.is_some() || self.probes.b1_done {
             return;
         }
         let Some(dir) = Self::probe_dir() else { return };
-        self.b1_done = true;
+        self.probes.b1_done = true;
         self.sel = (0, 0);
         self.sel_end = (5, 2);
         self.make_table();
@@ -8142,15 +7481,15 @@ impl SheetApp {
 
     /// 无界面自检：Ctrl+Shift+Enter 数组公式 → 存盘带 t="array"
     fn b3_probe(&mut self) {
-        if std::env::var("SC_B3").is_err() || self.tasks.open_rx.is_some() || self.b3_done {
+        if std::env::var("SC_B3").is_err() || self.tasks.open_rx.is_some() || self.probes.b3_done {
             return;
         }
         let Some(dir) = Self::probe_dir() else { return };
-        self.b3_done = true;
+        self.probes.b3_done = true;
         self.sel = (1, 1);
         self.sel_end = (1, 3);
         self.begin_edit(Some("=SUM(A1:A3*C1:C3)".to_string()));
-        self.cse_pending = true;
+        self.editor.cse_pending = true;
         self.commit_edit(None);
         eprintln!("[B3] 状态={} 数组={:?}", self.status, self.wb.sheet(self.sheet_idx).arrays);
         let out = dir.join("b3_out.xlsx");
@@ -8172,10 +7511,10 @@ impl SheetApp {
         if std::env::var("SC_C2").is_err() || self.net.is_none() {
             return;
         }
-        if self.t0.elapsed().as_secs() < 6 || self.c2_done {
+        if self.app.t0.elapsed().as_secs() < 6 || self.probes.c2_done {
             return;
         }
-        self.c2_done = true;
+        self.probes.c2_done = true;
         let mut members: Vec<String> = Vec::new();
         for (site, name, _) in self.doc.collab.peers_list.iter() {
             let pos = self.doc.collab.remote.get(site).map(|(_, _, _, r, c, _, _)| format!("({r},{c})"));
@@ -8186,14 +7525,14 @@ impl SheetApp {
 
     /// 无界面自检：圈释无效 + 输入提示
     fn b6_probe(&mut self, ctx: &egui::Context) {
-        if std::env::var("SC_B6").is_err() || self.tasks.open_rx.is_some() || self.b6_done {
+        if std::env::var("SC_B6").is_err() || self.tasks.open_rx.is_some() || self.probes.b6_done {
             return;
         }
-        self.b6_done = true;
+        self.probes.b6_done = true;
         self.doc.analysis.circle_invalid = true;
-        self.invalid_gen = u64::MAX;
+        self.caches.invalid_gen = u64::MAX;
         self.compute_invalid();
-        let mut cells: Vec<(u32, u32)> = self.invalid_cells.iter().copied().collect();
+        let mut cells: Vec<(u32, u32)> = self.caches.invalid_cells.iter().copied().collect();
         cells.sort();
         eprintln!("[B6] 无效格 {:?}", cells);
         // 选中 A2 看提示
@@ -8210,10 +7549,10 @@ impl SheetApp {
 
     /// 无界面自检：条件格式管理器（描述文本 + 删规则 + 调顺序）
     fn b5_probe(&mut self) {
-        if std::env::var("SC_B5").is_err() || self.tasks.open_rx.is_some() || self.b5_done {
+        if std::env::var("SC_B5").is_err() || self.tasks.open_rx.is_some() || self.probes.b5_done {
             return;
         }
-        self.b5_done = true;
+        self.probes.b5_done = true;
         let sheet = self.wb.sheet(self.sheet_idx);
         let before: Vec<String> = sheet
             .cf
@@ -8254,10 +7593,10 @@ impl SheetApp {
 
     /// 无界面自检：A 组（剪贴板/查找替换/工作表）
     fn a_group_probe(&mut self, ctx: &egui::Context) {
-        if std::env::var("SC_A_TEST").is_err() || self.tasks.open_rx.is_some() || self.a_done {
+        if std::env::var("SC_A_TEST").is_err() || self.tasks.open_rx.is_some() || self.probes.a_done {
             return;
         }
-        self.a_done = true;
+        self.probes.a_done = true;
         // 剪贴板：A1:B2 -> D1
         self.sel = (0, 0);
         self.sel_end = (1, 1);
@@ -8362,12 +7701,12 @@ impl SheetApp {
 
     /// 无界面自检：打开宏窗口并打印读到的模块
     fn macro_probe(&mut self) {
-        if std::env::var("SC_MACRO").is_err() || self.tasks.open_rx.is_some() || self.macro_done {
+        if std::env::var("SC_MACRO").is_err() || self.tasks.open_rx.is_some() || self.probes.macro_done {
             return;
         }
-        self.macro_done = true;
+        self.probes.macro_done = true;
         self.open_macro_view();
-        if let Some((mods, _)) = &self.macro_win {
+        if let Some((mods, _)) = &self.dialogs.collab_chart_app.macro_win {
             for m in mods {
                 eprintln!(
                     "[macro] {} [{}] {} 行，首行={:?}",
@@ -8384,20 +7723,20 @@ impl SheetApp {
 
     /// 无界面自检：在顶部插两行，验证协作同步
     fn struct_probe(&mut self) {
-        if std::env::var("SC_STRUCT_TEST").is_err() || self.tasks.open_rx.is_some() || self.struct_done {
+        if std::env::var("SC_STRUCT_TEST").is_err() || self.tasks.open_rx.is_some() || self.probes.struct_done {
             return;
         }
-        self.struct_done = true;
+        self.probes.struct_done = true;
         self.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 2 });
         eprintln!("[struct] 已插入 2 行");
     }
 
     /// 无界面自检：给 B2 加粗并广播，用来验格式同步
     fn style_probe(&mut self) {
-        if std::env::var("SC_STYLE_TEST").is_err() || self.tasks.open_rx.is_some() || self.style_done {
+        if std::env::var("SC_STYLE_TEST").is_err() || self.tasks.open_rx.is_some() || self.probes.style_done {
             return;
         }
-        self.style_done = true;
+        self.probes.style_done = true;
         self.sel = (1, 1);
         self.sel_end = (1, 1);
         self.apply_style(|st| st.bold = true);
@@ -8406,7 +7745,7 @@ impl SheetApp {
 
     /// 无界面自检：按 XML 命令直接触发一次（截图验证功能区连线用）
     fn ribbon_probe(&mut self, ctx: &egui::Context) {
-        if self.ribbon_probe_done || self.tasks.open_rx.is_some() {
+        if self.probes.ribbon_probe_done || self.tasks.open_rx.is_some() {
             return;
         }
         if let Ok(v) = std::env::var("SC_RIBBON_SEL") {
@@ -8420,7 +7759,7 @@ impl SheetApp {
             }
         }
         if let Ok(list) = std::env::var("SC_RIBBON_ACTION") {
-            self.ribbon_probe_done = true;
+            self.probes.ribbon_probe_done = true;
             for one in list.split(';').filter(|s| !s.is_empty()) {
                 self.ribbon_action(one, ctx);
                 if std::env::var("SC_RIBBON_LOG").is_ok() {
@@ -8433,7 +7772,7 @@ impl SheetApp {
             }
         }
         if std::env::var("SC_RIBBON_CHART").is_ok() {
-            self.ribbon_probe_done = true;
+            self.probes.ribbon_probe_done = true;
             if let Some((i, _)) = self
                 .wb
                 .sheets
@@ -8442,16 +7781,16 @@ impl SheetApp {
                 .find(|(_, sh)| !sh.charts.is_empty())
             {
                 self.sheet_idx = i;
-                self.chart_sel = Some(0);
-                self.ribbon_tab = 101;
+                self.interaction.chart_sel = Some(0);
+                self.chrome.ribbon_tab = 101;
             } else {
                 eprintln!("[ribbon] 整簿没有图表");
             }
         }
         if let Ok(id) = std::env::var("SC_RIBBON_ITEMS") {
-            self.ribbon_probe_done = true;
-            if let Some(items) = self.ribbon.find_dropdown(&id) {
-                self.ribbon_popup = Some(ribbon::ui::Popup {
+            self.probes.ribbon_probe_done = true;
+            if let Some(items) = self.chrome.ribbon.find_dropdown(&id) {
+                self.chrome.ribbon_popup = Some(ribbon::ui::Popup {
                     kind: ribbon::ui::PopupKind::Items(items),
                     pos: egui::pos2(200.0, 200.0),
                     opened_at: 0.0,
@@ -8461,8 +7800,8 @@ impl SheetApp {
             }
         }
         if let Ok(m) = std::env::var("SC_RIBBON_MENU") {
-            self.ribbon_probe_done = true;
-            if std::env::var("SC_SEED_CLIP").is_ok() && self.clip.is_none() {
+            self.probes.ribbon_probe_done = true;
+            if std::env::var("SC_SEED_CLIP").is_ok() && self.clipboard.clip.is_none() {
                 let mut cells = Vec::new();
                 for r in 0..=1u32 {
                     let mut row = Vec::new();
@@ -8476,7 +7815,7 @@ impl SheetApp {
                     }
                     cells.push(row);
                 }
-                self.clip = Some(Clip { deferred: None,
+                self.clipboard.clip = Some(Clip { deferred: None,
                     sheet: self.sheet_idx,
                     source_rows: None,
                     source_cols: None,
@@ -8504,15 +7843,15 @@ impl SheetApp {
                 };
                 (m, p)
             };
-            if let Some(menu) = self.ribbon.find_menu(&menu_id) {
-                self.ribbon_popup = Some(ribbon::ui::Popup {
+            if let Some(menu) = self.chrome.ribbon.find_menu(&menu_id) {
+                self.chrome.ribbon_popup = Some(ribbon::ui::Popup {
                     kind: ribbon::ui::PopupKind::Menu(menu),
                     pos,
                     opened_at: 0.0,
                 });
                 if let Ok(sub_id) = std::env::var("SC_RIBBON_SUB") {
-                    if let Some(sub_menu) = self.ribbon.find_menu(&sub_id) {
-                        self.ribbon_sub = Some((
+                    if let Some(sub_menu) = self.chrome.ribbon.find_menu(&sub_id) {
+                        self.chrome.ribbon_sub = Some((
                             menu_id,
                             sub_menu,
                             egui::pos2(pos.x + 220.0, pos.y + 4.0),
@@ -8527,10 +7866,10 @@ impl SheetApp {
 
     /// 无界面自检：编辑 → 撤销 → 重做 → 格式撤销
     fn undo_probe(&mut self) {
-        if std::env::var("SC_UNDO_TEST").is_err() || self.tasks.open_rx.is_some() || self.probe_done {
+        if std::env::var("SC_UNDO_TEST").is_err() || self.tasks.open_rx.is_some() || self.probes.probe_done {
             return;
         }
-        self.probe_done = true;
+        self.probes.probe_done = true;
         let (r, c) = (1u32, 1u32);
         let orig = self
             .wb
@@ -8591,13 +7930,13 @@ impl SheetApp {
 
     fn retire_struct_history(&mut self) {
         self.doc.collab.history_planted = self.doc.collab.struct_history.len();
-        self.doc.collab.history_last_epoch = self.wb_epoch;
+        self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
     }
 
     fn reset_struct_history(&mut self) {
         self.doc.collab.struct_history.clear();
         self.doc.collab.history_planted = 0;
-        self.doc.collab.history_last_epoch = self.wb_epoch;
+        self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
     }
 
     /// 把远端做过的结构改动套到当前工作簿上。
@@ -8608,9 +7947,9 @@ impl SheetApp {
         if self.doc.collab.in_snapshot || self.doc.collab.struct_history.is_empty() {
             return;
         }
-        if self.wb_epoch != self.doc.collab.history_last_epoch {
+        if self.workspace.wb_epoch != self.doc.collab.history_last_epoch {
             self.doc.collab.history_planted = 0;
-            self.doc.collab.history_last_epoch = self.wb_epoch;
+            self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
         }
         if self.doc.collab.history_planted >= self.doc.collab.struct_history.len() {
             return;
@@ -8633,7 +7972,7 @@ impl SheetApp {
     }
 
     fn lock_now(&self) -> u64 {
-        self.t0.elapsed().as_millis() as u64
+        self.app.t0.elapsed().as_millis() as u64
     }
 
     /// 这个格子现在能不能由我编辑
@@ -8863,7 +8202,7 @@ impl SheetApp {
     pub(crate) fn open_protect_sheet_dialog(&mut self) {
         let lock_wb = self.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
         let sh=self.wb.sheet(self.sheet_idx);
-        self.protect_dlg = Some(ProtectDlg {
+        self.dialogs.security.protect_dlg = Some(ProtectDlg {
             scope:(self.doc_uid,sh.identity),
             ranges:sh.protected_ranges.clone(),
             unprotect: sh.protection.is_some(),
@@ -9004,7 +8343,7 @@ impl SheetApp {
         }
         self.doc.collab.lock_renew = std::time::Instant::now();
         if let (Some(net), Some((sheet, row, col))) = (self.net.as_ref(), self.doc.collab.my_lock) {
-            let name = self.my_name.clone();
+            let name = self.app.my_name.clone();
             net.request_lock(sheet, row, col, &name);
         }
     }
@@ -9086,7 +8425,7 @@ impl SheetApp {
     }
 
     fn reload_revisions(&mut self) {
-        self.revision_writer.flush();
+        self.app.revision_writer.flush();
         if self.protected_workbook() {
             return;
         }
@@ -9103,7 +8442,7 @@ impl SheetApp {
     fn add_revision(&mut self, path: &std::path::Path, entry: sheetcore::revision::Entry) {
         if !self.protected_workbook() {
             let legacy = !entry.remote && debug_flags::is_set("SC_REV_REVERT");
-            self.revision_writer
+            self.app.revision_writer
                 .enqueue(path.to_path_buf(), entry.clone(), legacy);
         }
         self.doc.audit.rev.push(entry);
@@ -9223,7 +8562,7 @@ impl SheetApp {
         let sheet_idx = deltas.first().map(|d| d.sheet).unwrap_or(self.sheet_idx);
         let sheet = self.wb.sheet(sheet_idx).name.clone();
         let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
-        let mut e = sheetcore::revision::Entry::new(&self.my_name, my_site, label, &sheet);
+        let mut e = sheetcore::revision::Entry::new(&self.app.my_name, my_site, label, &sheet);
         let mut only_style = true;
         for d in deltas.iter().take(sheetcore::revision::MAX_CELLS) {
             if d.before.value != d.after.value || d.before.formula != d.after.formula {
@@ -9294,7 +8633,7 @@ impl SheetApp {
         if self.doc.calc.bg_deps_rx.is_none() {
             let sk = self.wb.clone();
             let uid = self.doc_uid;
-            let epoch = self.wb_epoch;
+            let epoch = self.workspace.wb_epoch;
             let generation = self.doc_gen;
             let (tx, rx) = std::sync::mpsc::channel();
             self.doc.calc.bg_deps_rx = Some(rx);
@@ -9392,7 +8731,7 @@ impl SheetApp {
         if let Some(rx) = &self.doc.calc.bg_deps_rx {
             match rx.try_recv() {
                 Ok((uid, epoch, _generation, mut deps)) => {
-                    if uid == self.doc_uid && epoch == self.wb_epoch {
+                    if uid == self.doc_uid && epoch == self.workspace.wb_epoch {
                         // 即使期间有小批量编辑或改格式，只增量更新并发改动过的单元，绝不丢弃整份依赖图
                         for &k in &self.doc.calc.bg_recalc_concurrent_edits {
                             if deps.cell_needs_update(&self.wb, k) {
@@ -9424,7 +8763,7 @@ impl SheetApp {
                     self.doc.calc.bg_recalc_cancel = None;
                     let concurrent = std::mem::take(&mut self.doc.calc.bg_recalc_concurrent_edits);
                     // 按单元版本与依赖闭包增量采纳：纯格式变更与无关单元格的并发编辑不再丢弃整份后台重算结果！
-                    if uid == self.doc_uid && epoch == self.wb_epoch {
+                    if uid == self.doc_uid && epoch == self.workspace.wb_epoch {
                         let graph_ref = d.as_deref().or_else(|| self.doc.calc.deps_built.then_some(self.doc.calc.deps.as_ref()));
                         let outcome = calculated.apply_with_deps_and_edits(
                             &mut self.wb,
@@ -9454,7 +8793,7 @@ impl SheetApp {
                                 self.tasks.dirty_recalc_seeds.clear();
                                 self.doc.calc.bg_recalc_first_dirty = None;
                                 self.doc.calc.deps_built = true;
-                                self.cf_stats_gen = u64::MAX;
+                                self.caches.cf_stats_gen = u64::MAX;
                                 let same_gen = gen_at == self.doc_gen;
                                 self.doc_gen = self.doc_gen.wrapping_add(1);
                                 if same_gen {
@@ -9542,7 +8881,7 @@ impl SheetApp {
                                         }
                                     }
                                 }
-                                self.cf_stats_gen = u64::MAX;
+                                self.caches.cf_stats_gen = u64::MAX;
                                 self.doc_gen = self.doc_gen.wrapping_add(1);
                             }
                             _ => {
@@ -9555,7 +8894,7 @@ impl SheetApp {
                                     self.doc.calc.deps_built = false;
                                     self.request_silent_bg_recalc();
                                 }
-                                self.cf_stats_gen = u64::MAX;
+                                self.caches.cf_stats_gen = u64::MAX;
                                 self.doc_gen = self.doc_gen.wrapping_add(1);
                             }
                         }
@@ -9600,7 +8939,7 @@ impl SheetApp {
             .filter(|s| s.generation == self.doc_gen)
             .cloned();
         let uid = self.doc_uid;
-        let epoch = self.wb_epoch;
+        let epoch = self.workspace.wb_epoch;
         let doc_gen = self.doc_gen;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.doc.calc.bg_recalc_cancel = Some(cancel.clone());
@@ -10146,7 +9485,7 @@ impl SheetApp {
                         None,
                         refs,
                     );
-                    self.invalid_gen = u64::MAX;
+                    self.caches.invalid_gen = u64::MAX;
                 } else {
                     self.txn_end(label, txn);
                 }
@@ -10307,7 +9646,7 @@ impl SheetApp {
                     let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
                     let col_style_changed = before_sheet.col_styles != self.wb.sheet(si).col_styles;
                     if dv_changed {
-                        self.invalid_gen = u64::MAX;
+                        self.caches.invalid_gen = u64::MAX;
                     }
                     if changed > 0 || dv_changed || col_style_changed {
                         if !sample.is_empty() {
@@ -10434,7 +9773,7 @@ impl SheetApp {
                         None,
                         refs,
                     );
-                    self.invalid_gen = u64::MAX;
+                    self.caches.invalid_gen = u64::MAX;
                 } else {
                     self.txn_end(label, txn);
                 }
@@ -10782,7 +10121,7 @@ impl SheetApp {
             }
             let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
             if dv_changed {
-                self.invalid_gen = u64::MAX;
+                self.caches.invalid_gen = u64::MAX;
             }
             if changed > 0 || dv_changed {
                 if !sample.is_empty() {
@@ -10940,7 +10279,7 @@ impl SheetApp {
                 None,
                 refs,
             );
-            self.invalid_gen = u64::MAX;
+            self.caches.invalid_gen = u64::MAX;
         } else {
             self.record_deltas(label, changes);
         }
@@ -10964,35 +10303,35 @@ impl SheetApp {
 
     #[cfg(test)]
     fn dv_visible_items(&self, r: u32, c: u32) -> Vec<String> {
-        filter_dv_items(&self.dv_items(r, c), &self.dv_query)
+        filter_dv_items(&self.dv_items(r, c), &self.interaction.dv_query)
     }
 
     fn refresh_dv_source(&mut self, r: u32, c: u32) {
         let generation = self.validation_generation();
-        let key = (self.doc_uid, self.wb_epoch, self.wb.sheet(self.sheet_idx).identity, generation, r, c);
-        if self.dv_source != Some(key) {
-            self.dv_cache = self.dv_items(r, c);
-            self.dv_source = Some(key);
-            self.dv_filtered = None;
+        let key = (self.doc_uid, self.workspace.wb_epoch, self.wb.sheet(self.sheet_idx).identity, generation, r, c);
+        if self.caches.dv_source != Some(key) {
+            self.caches.dv_cache = self.dv_items(r, c);
+            self.caches.dv_source = Some(key);
+            self.caches.dv_filtered = None;
         }
     }
 
     fn refresh_dv_filter(&mut self) {
-        let query = self.dv_query.trim();
+        let query = self.interaction.dv_query.trim();
         if query.is_empty() {
-            self.dv_filtered = None;
-        } else if !self.dv_filtered.as_ref().is_some_and(|(old, _)| old == query) {
-            self.dv_filtered = Some((query.to_owned(), dv_matching_indices(&self.dv_cache, query)));
+            self.caches.dv_filtered = None;
+        } else if !self.caches.dv_filtered.as_ref().is_some_and(|(old, _)| old == query) {
+            self.caches.dv_filtered = Some((query.to_owned(), dv_matching_indices(&self.caches.dv_cache, query)));
         }
     }
 
     fn dv_item_count(&self) -> usize {
-        self.dv_filtered.as_ref().map_or(self.dv_cache.len(), |(_, indices)| indices.len())
+        self.caches.dv_filtered.as_ref().map_or(self.caches.dv_cache.len(), |(_, indices)| indices.len())
     }
 
     fn dv_item_at(&self, index: usize) -> &String {
-        let i = self.dv_filtered.as_ref().map_or(index, |(_, matches)| matches[index]);
-        &self.dv_cache[i]
+        let i = self.caches.dv_filtered.as_ref().map_or(index, |(_, matches)| matches[index]);
+        &self.caches.dv_cache[i]
     }
 
     fn dv_items(&self, r: u32, c: u32) -> Vec<String> {
@@ -11155,7 +10494,7 @@ impl SheetApp {
     /// 记忆式键入（AutoComplete）：扫描同列连续文本区域，若存在唯一前缀匹配则返回 `(完整原文, 待虚显后缀)`。
     fn autocomplete_column_match(&self, r: u32, c: u32, prefix: &str) -> Option<(String, String)> {
         Self::autocomplete_column_match_in(
-            self.prefs.autocomplete,
+            self.app.prefs.autocomplete,
             self.wb.sheet(self.sheet_idx),
             r,
             c,
@@ -11170,15 +10509,15 @@ impl SheetApp {
             return;
         }
         self.refresh_dv_source(r, c);
-        if self.dv_cache.is_empty() {
+        if self.caches.dv_cache.is_empty() {
             self.status = "当前单元格没有可用的序列来源".into();
             return;
         }
         let cur = self.wb.sheet(self.sheet_idx).value(r, c).display();
-        self.dv_query.clear();
-        self.dv_filtered = None;
-        self.dv_hilite = self.dv_cache.iter().position(|it| *it == cur).unwrap_or(0);
-        self.dv_open = Some((r, c));
+        self.interaction.dv_query.clear();
+        self.caches.dv_filtered = None;
+        self.interaction.dv_hilite = self.caches.dv_cache.iter().position(|it| *it == cur).unwrap_or(0);
+        self.interaction.dv_open = Some((r, c));
     }
 
     /// 验证下拉选中一项后真正写入：和手输同一套门禁、撤销事务与广播。
@@ -11188,7 +10527,7 @@ impl SheetApp {
 
     fn dv_apply_choice(&mut self, dr: u32, dc: u32, v: &str, replace_stale: bool) -> bool {
         if !self.write_preflight(&[(dr, dc)], "选择验证下拉值") {
-            self.dv_open = None;
+            self.interaction.dv_open = None;
             return false;
         }
         let sheet = self.wb.sheet(self.sheet_idx);
@@ -11223,7 +10562,7 @@ impl SheetApp {
         if let Some((new_sid, _)) = &style_update {
             self.wb.sheet_mut(self.sheet_idx).set_style(dr, dc, *new_sid);
         }
-        self.cf_inputs.grid.mark_cells_dirty([(dr, dc)]);
+        self.caches.cf_inputs.grid.mark_cells_dirty([(dr, dc)]);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.txn_end("选择验证下拉值", txn);
@@ -11456,7 +10795,7 @@ impl SheetApp {
                 keys.push((c, true, false));
             }
         }
-        self.data_dlg = Some(DataDlg {
+        self.dialogs.data.data_dlg = Some(DataDlg {
             tab,
             keys,
             header,
@@ -11598,11 +10937,11 @@ impl SheetApp {
     fn command_palette(&mut self, ctx: &egui::Context) {
         let shortcut = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q));
         if shortcut {
-            self.palette_open = true;
-            self.palette_q.clear();
-            self.palette_idx = 0;
+            self.chrome.palette_open = true;
+            self.chrome.palette_q.clear();
+            self.chrome.palette_idx = 0;
         }
-        if !self.palette_open {
+        if !self.chrome.palette_open {
             return;
         }
         let session_id = egui::Id::new("command_search_active");
@@ -11610,14 +10949,14 @@ impl SheetApp {
             ctx.data_mut(|d| !std::mem::replace(d.get_temp_mut_or_default::<bool>(session_id), true));
         let reset = opening || shortcut;
         if reset {
-            self.palette_idx = 0;
+            self.chrome.palette_idx = 0;
         }
         let pal = theme::palette();
         let screen = ctx.screen_rect();
         let pw = 516.0f32.min((screen.width() - 24.0).max(1.0));
         let px = screen.center().x - pw * 0.5;
         let py = screen.top() + if screen.height() < 500.0 { 12.0 } else { 56.0 };
-        self.dialog_modal = true;
+        self.chrome.dialog_modal = true;
         let mut dismiss = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         // Single-line TextEdit stops at Enter, even if the same frame contains more input.
         // Submit after the field has processed every text event from this frame.
@@ -11697,7 +11036,7 @@ impl SheetApp {
                             ctx.memory_mut(|m| m.request_focus(input_id));
                         }
                         let input = field_ui.add(
-                            egui::TextEdit::singleline(&mut self.palette_q)
+                            egui::TextEdit::singleline(&mut self.chrome.palette_q)
                                 .id(input_id)
                                 .frame(false)
                                 .font(FontId::proportional(13.0))
@@ -11710,22 +11049,22 @@ impl SheetApp {
 
                         // Read the query after TextEdit consumes this frame's text, including IME commits.
                         let all = palette::entries(self);
-                        let mut hits = palette::filter(&all, &self.palette_q);
+                        let mut hits = palette::filter(&all, &self.chrome.palette_q);
                         crate::cmdusage::rank(&mut hits, &crate::cmdusage::load());
                         let down = ctx.input(|i| i.key_pressed(Key::ArrowDown));
                         let up = ctx.input(|i| i.key_pressed(Key::ArrowUp));
                         if down || up {
                             input.request_focus();
                         }
-                        self.palette_idx = if input.changed() {
+                        self.chrome.palette_idx = if input.changed() {
                             0
                         } else {
-                            palette::step_index(self.palette_idx, hits.len(), down as isize - up as isize)
+                            palette::step_index(self.chrome.palette_idx, hits.len(), down as isize - up as isize)
                         };
                         if debug_flags::is_set("SC_PALETTE_LOG") {
                             eprintln!(
                                 "[palette] down={down} up={up} idx={} hits={}",
-                                self.palette_idx,
+                                self.chrome.palette_idx,
                                 hits.len()
                             );
                         }
@@ -11767,7 +11106,7 @@ impl SheetApp {
                                 if down || up {
                                     let stride = row_height + ui.spacing().item_spacing.y;
                                     let y = ui.cursor().top()
-                                        + (self.palette_idx as f32 - rows.start as f32) * stride;
+                                        + (self.chrome.palette_idx as f32 - rows.start as f32) * stride;
                                     let target = Rect::from_min_size(
                                         egui::pos2(ui.cursor().left(), y),
                                         Vec2::new(1.0, row_height),
@@ -11782,7 +11121,7 @@ impl SheetApp {
                                 let (selected_fill, selected_ink) = ui_kit::active_dialog_tab_colors(pal);
                                 for index in rows {
                                     let entry = &hits[index];
-                                    let selected = index == self.palette_idx;
+                                    let selected = index == self.chrome.palette_idx;
                                     let path = entry.path();
                                     let (rect, resp) = ui.allocate_exact_size(
                                         Vec2::new(ui.available_width(), row_height),
@@ -11829,7 +11168,7 @@ impl SheetApp {
                                     ui_kit::a11y_name(&resp, &entry.label, true, Some(selected));
                                     ui_kit::tab_focus_ring(ui, &resp, rect, 5.0, selected);
                                     if resp.gained_focus() && !down && !up {
-                                        self.palette_idx = index;
+                                        self.chrome.palette_idx = index;
                                     }
                                     if resp.on_hover_text(format!("{} · {path}", entry.label)).clicked() {
                                         run = Some(entry.action.clone());
@@ -11838,18 +11177,18 @@ impl SheetApp {
                             });
                         }
                         if run.is_none() && submit {
-                            if let Some(entry) = hits.get(self.palette_idx) {
+                            if let Some(entry) = hits.get(self.chrome.palette_idx) {
                                 run = Some(entry.action.clone());
                             }
                         }
                     });
             });
         if dismiss || run.is_some() {
-            self.palette_open = false;
+            self.chrome.palette_open = false;
             ctx.data_mut(|d| d.remove::<bool>(session_id));
             ctx.memory_mut(|m| m.stop_text_input());
             if dismiss {
-                self.clear_grid_focus = true;
+                self.interaction.clear_grid_focus = true;
             }
         }
         if !dismiss {
@@ -11929,15 +11268,15 @@ impl SheetApp {
         if !self.write_preflight(&keys, "分列") {
             return;
         }
-        if dry.overwritten > 0 && self.split_confirm != Some((self.doc_gen, dry.overwritten)) {
-            self.split_confirm = Some((self.doc_gen, dry.overwritten));
+        if dry.overwritten > 0 && self.dialogs.data.split_confirm != Some((self.doc_gen, dry.overwritten)) {
+            self.dialogs.data.split_confirm = Some((self.doc_gen, dry.overwritten));
             self.status = format!(
                 "分列会覆盖右侧 {} 个非空格子，再点一次「执行」确认",
                 dry.overwritten
             );
             return;
         }
-        self.split_confirm = None;
+        self.dialogs.data.split_confirm = None;
         let txn = self.txn_begin(&keys);
         let report = sheetcore::data_tools::text_to_columns_ex(
             self.wb.sheet_mut(self.sheet_idx),
@@ -11973,14 +11312,14 @@ impl SheetApp {
     /// 打印页码范围（0 基闭区间）。None=全部；单页返回 (p,p)。
     fn print_page_span(&self, total: usize) -> Option<(usize, usize)> {
         let total = total.max(1);
-        match self.print_range {
+        match self.dialogs.page_setup.print_range {
             1 => {
-                let p = self.preview_page.min(total - 1);
+                let p = self.dialogs.page_setup.preview_page.min(total - 1);
                 Some((p, p))
             }
             2 => {
-                let a = (self.print_from.max(1) as usize - 1).min(total - 1);
-                let b = (self.print_to.max(1) as usize - 1).min(total - 1);
+                let a = (self.dialogs.page_setup.print_from.max(1) as usize - 1).min(total - 1);
+                let b = (self.dialogs.page_setup.print_to.max(1) as usize - 1).min(total - 1);
                 Some((a.min(b), b.max(a)))
             }
             _ => None,
@@ -12072,7 +11411,7 @@ impl SheetApp {
 impl SheetApp {
     /// 导出 CSV / TSV（支持 UTF-8 BOM / UTF-8 / GB18030(GBK) / UTF-16LE 与自定义分隔符）
     fn csv_export_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.csv_export_dlg.take() else { return };
+        let Some(mut d) = self.dialogs.data.csv_export_dlg.take() else { return };
         let mut open = true;
         let mut do_export = false;
         ui_kit::window(ctx, "导出 CSV / 文本", 380.0)
@@ -12150,10 +11489,10 @@ impl SheetApp {
                 };
                 let target = match approval {
                     Ok(Some(target)) => target,
-                    Ok(None) => { self.csv_export_dlg = Some(d); return; }
+                    Ok(None) => { self.dialogs.data.csv_export_dlg = Some(d); return; }
                     Err(e) => {
                         d.msg = format!("无法核验导出目标：{e:#}");
-                        self.csv_export_dlg = Some(d);
+                        self.dialogs.data.csv_export_dlg = Some(d);
                         return;
                     }
                 };
@@ -12188,7 +11527,7 @@ impl SheetApp {
             }
         }
         if open {
-            self.csv_export_dlg = Some(d);
+            self.dialogs.data.csv_export_dlg = Some(d);
         }
     }
 
@@ -12267,7 +11606,7 @@ impl SheetApp {
 
     /// 选一个工作簿，把它的每张表复制到当前工作簿末尾（后台读取不冻结界面，值 + 公式 + 样式重映射 + 图表/表格保真）
     fn import_workbook(&mut self) {
-        if self.import_wb_rx.is_some() {
+        if self.app.import_wb_rx.is_some() {
             self.status = "正在导入外部工作簿，请稍候…".into();
             return;
         }
@@ -12278,7 +11617,7 @@ impl SheetApp {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        self.import_wb_rx = Some(rx);
+        self.app.import_wb_rx = Some(rx);
         self.status = format!("正在后台读取要导入的工作簿 {}…", path.display());
         std::thread::spawn(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -12377,20 +11716,20 @@ impl SheetApp {
     }
 
     fn poll_bg_import_and_macro(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.import_wb_rx {
+        if let Some(rx) = &self.app.import_wb_rx {
             match rx.try_recv() {
                 Ok(Ok(other)) => {
-                    self.import_wb_rx = None;
+                    self.app.import_wb_rx = None;
                     self.finish_import_workbook(other);
                     ctx.request_repaint();
                 }
                 Ok(Err(e)) => {
-                    self.import_wb_rx = None;
+                    self.app.import_wb_rx = None;
                     self.status = e;
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.import_wb_rx = None;
+                    self.app.import_wb_rx = None;
                     self.status = "导入工作簿任务意外中断".into();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -12398,15 +11737,15 @@ impl SheetApp {
                 }
             }
         }
-        if let Some(rx) = &self.macro_run_rx {
+        if let Some(rx) = &self.app.macro_run_rx {
             match rx.try_recv() {
                 Ok(status) => {
-                    self.macro_run_rx = None;
+                    self.app.macro_run_rx = None;
                     self.status = status;
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.macro_run_rx = None;
+                    self.app.macro_run_rx = None;
                     self.status = "宏执行后台线程意外中断".into();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -12418,12 +11757,12 @@ impl SheetApp {
 
     /// C09：选文件后先打开选项对话框（编码/引号/表头/文本列 + 真实预览）
     fn open_csv_dialog(&mut self, path: &std::path::Path) {
-        self.csv_job = None;
-        self.csv_dlg = Some(CsvDlg::new(path, sheet_edit_target::SheetEditTarget::current(self, self.sel), self.wb.sheet(self.sheet_idx).reorder_snapshot()));
+        self.app.csv_job = None;
+        self.dialogs.data.csv_dlg = Some(CsvDlg::new(path, sheet_edit_target::SheetEditTarget::current(self, self.sel), self.wb.sheet(self.sheet_idx).reorder_snapshot()));
     }
 
     fn csv_dlg_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.csv_dlg.take() else { return };
+        let Some(mut dlg) = self.dialogs.data.csv_dlg.take() else { return };
         if !dlg.valid(self) { self.status = "目标表已改变，已关闭 CSV 导入向导".into(); return; }
         let loading = dlg.poll_loading();
         if loading {
@@ -12530,7 +11869,7 @@ impl SheetApp {
             if changed {
                 dlg.reload();
             }
-            self.csv_dlg = Some(dlg);
+            self.dialogs.data.csv_dlg = Some(dlg);
         }
     }
 
@@ -12732,7 +12071,7 @@ impl SheetApp {
                         .map(|i| i.host)
                 })
                 .or_else(|| {
-                    let a = self.join_addr.trim();
+                    let a = self.dialogs.collab_chart_app.join_addr.trim();
                     (!a.is_empty()).then(|| a.to_string())
                 })
         };
@@ -12741,7 +12080,7 @@ impl SheetApp {
 
     /// 局域网实时协作中心：单文件一键局域网共享（不暴露同目录其他文件）、粘贴邀请码秒加、在线成员与锁定定位
     fn members_window(&mut self, ctx: &egui::Context) {
-        if !self.members_open {
+        if !self.dialogs.collab_chart_app.members_open {
             return;
         }
         let mut open = true;
@@ -12807,7 +12146,7 @@ impl SheetApp {
             .unwrap_or((std::time::Instant::now(), None, false, false));
         let (active_addr, share_secret) = self.active_share_addr_and_secret();
         let host_addr = active_addr.or(cached_lock_host);
-        let current_doc_name = self.tab_title(self.active_tab);
+        let current_doc_name = self.tab_title(self.workspace.active_tab);
         let remote_doc_name = self
             .net
             .as_ref()
@@ -12825,14 +12164,14 @@ impl SheetApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         let mut folder_opts_open = ctx.data(|d| d.get_temp::<bool>(folder_opts_id).unwrap_or(false));
-        let join_err = self.members_join_error.clone().unwrap_or_default();
+        let join_err = self.dialogs.collab_chart_app.members_join_error.clone().unwrap_or_default();
         let mut clear_join_err = false;
         let mut do_cancel_home_join = false;
 
-        let from_home_join_only = self.show_start || !self.has_open_workbook;
+        let from_home_join_only = self.workspace.show_start || !self.workspace.has_open_workbook;
         let home_joining = from_home_join_only
             && self
-                .pending_home_join_doc
+                .workspace.pending_home_join_doc
                 .is_some_and(|(uid, _, _)| uid == self.doc_uid)
             && self.net.is_some()
             && !hosting
@@ -12889,7 +12228,7 @@ impl SheetApp {
                                     |ui| {
                                         let r = ui_kit::text_input(
                                             ui,
-                                            &mut self.join_addr,
+                                            &mut self.dialogs.collab_chart_app.join_addr,
                                             "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
                                         );
                                         if r.changed() {
@@ -12918,7 +12257,7 @@ impl SheetApp {
                                     if ui_kit::primary_button(ui, "粘贴并加入").clicked() {
                                         do_paste_join = true;
                                     }
-                                    ui.add_enabled_ui(!self.join_addr.trim().is_empty(), |ui| {
+                                    ui.add_enabled_ui(!self.dialogs.collab_chart_app.join_addr.trim().is_empty(), |ui| {
                                         if ui_kit::secondary_button(ui, "加入").clicked() {
                                             do_join = true;
                                         }
@@ -13037,7 +12376,7 @@ impl SheetApp {
                         |ui| {
                             let r = ui_kit::text_input(
                                 ui,
-                                &mut self.join_addr,
+                                &mut self.dialogs.collab_chart_app.join_addr,
                                 "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
                             );
                             if r.changed() {
@@ -13056,7 +12395,7 @@ impl SheetApp {
                         {
                             do_paste_join = true;
                         }
-                        ui.add_enabled_ui(!self.join_addr.trim().is_empty(), |ui| {
+                        ui.add_enabled_ui(!self.dialogs.collab_chart_app.join_addr.trim().is_empty(), |ui| {
                             if ui_kit::secondary_button(ui, "加入").clicked() {
                                 do_join = true;
                             }
@@ -13450,7 +12789,7 @@ impl SheetApp {
             }
         }
         if clear_join_err || !open || do_host {
-            self.members_join_error = None;
+            self.dialogs.collab_chart_app.members_join_error = None;
         }
         if do_cancel_home_join {
             self.leave_session();
@@ -13468,9 +12807,9 @@ impl SheetApp {
             if clip.trim().is_empty() {
                 let msg = "剪贴板为空，请先复制其他用户发来的邀请消息或邀请码".to_string();
                 self.status = msg.clone();
-                self.members_join_error = Some(msg);
+                self.dialogs.collab_chart_app.members_join_error = Some(msg);
             } else {
-                self.join_addr = clip;
+                self.dialogs.collab_chart_app.join_addr = clip;
                 do_join = true;
             }
         }
@@ -13479,12 +12818,12 @@ impl SheetApp {
                 self.leave_session();
                 self.revert_pending_home_join(None);
             }
-            self.members_open = false;
+            self.dialogs.collab_chart_app.members_open = false;
         }
         if do_join {
             self.join_shared();
-            if self.net.is_none() && self.members_join_error.is_none() {
-                self.members_join_error = Some(self.status.clone());
+            if self.net.is_none() && self.dialogs.collab_chart_app.members_join_error.is_none() {
+                self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
             }
         }
         if do_leave {
@@ -13564,7 +12903,7 @@ impl SheetApp {
 
     /// UI-30：把旧菜单里的快捷规则原样放进窗口（规则数/数据条/图标集/色阶都在这里）
     fn cf_quick_window(&mut self, ctx: &egui::Context) {
-        if !self.cf_quick {
+        if !self.dialogs.cell_sheet.cf_quick {
             return;
         }
         let mut open = true;
@@ -13574,12 +12913,12 @@ impl SheetApp {
             .show(ctx, |ui| {
                 self.toolbar_cf_items(ui);
             });
-        self.cf_quick = open;
+        self.dialogs.cell_sheet.cf_quick = open;
     }
 
     /// UI-30：数据验证快捷菜单（圈释无效、清除验证等）
     fn dv_quick_window(&mut self, ctx: &egui::Context) {
-        if !self.dv_quick {
+        if !self.dialogs.data.dv_quick {
             return;
         }
         let mut open = true;
@@ -13589,11 +12928,11 @@ impl SheetApp {
             .show(ctx, |ui| {
                 self.toolbar_dv_items(ui);
             });
-        self.dv_quick = open;
+        self.dialogs.data.dv_quick = open;
     }
 
     fn cf_manager(&mut self, ctx: &egui::Context) {
-        if !self.cf_mgr {
+        if !self.dialogs.cell_sheet.cf_mgr {
             return;
         }
         let mut open = true;
@@ -13812,11 +13151,11 @@ impl SheetApp {
             self.sel_end = (r2, c2);
             self.ensure_visible();
         }
-        self.cf_mgr = open;
+        self.dialogs.cell_sheet.cf_mgr = open;
     }
 
     fn sort_warn_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.sort_warn_dlg.take() else { return };
+        let Some(mut dlg) = self.dialogs.data.sort_warn_dlg.take() else { return };
         let sh = self.wb.sheet(self.sheet_idx);
         if dlg.owner != (self.doc_uid, sh.identity) {
             return;
@@ -13866,12 +13205,12 @@ impl SheetApp {
         if run {
             self.apply_sort_warn(dlg);
         } else if open {
-            self.sort_warn_dlg = Some(dlg);
+            self.dialogs.data.sort_warn_dlg = Some(dlg);
         }
     }
 
     fn data_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.data_dlg.take() else { return };
+        let Some(mut dlg) = self.dialogs.data.data_dlg.take() else { return };
         let mut open = true;
         let mut run = false;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -14203,7 +13542,7 @@ impl SheetApp {
                 self.run_split(&dlg);
             }
         } else if open {
-            self.data_dlg = Some(dlg);
+            self.dialogs.data.data_dlg = Some(dlg);
         }
     }
 
@@ -14285,7 +13624,7 @@ impl SheetApp {
             self.find.auto_selection_scope = true;
             self.find.session_rect = None;
             self.find.session_rects.clear();
-            self.find_navigation = None;
+            self.find_jobs.find_navigation = None;
             self.find.results_dirty = has_query;
         } else if sheet_changed {
             if self.find.scope == 2 {
@@ -14295,7 +13634,7 @@ impl SheetApp {
                     self.find.scope = self.find.non_selection_scope.min(1);
                     self.find.auto_selection_scope = false;
                 }
-                self.find_navigation = None;
+                self.find_jobs.find_navigation = None;
                 self.find.results_dirty = has_query;
             } else if self.find.scope == 0 {
                 self.find.results_dirty = has_query;
@@ -14306,7 +13645,7 @@ impl SheetApp {
         {
             self.find.scope = self.find.non_selection_scope.min(1);
             self.find.auto_selection_scope = false;
-            self.find_navigation = None;
+            self.find_jobs.find_navigation = None;
             self.find.results_dirty = has_query;
         }
     }
@@ -14319,7 +13658,7 @@ impl SheetApp {
     /// 连续 Next 不走这里，会话内定位继续使用已锁定快照。
     fn find_open_new_session(&mut self) {
         let was_open = self.find.open;
-        self.find_navigation = None;
+        self.find_jobs.find_navigation = None;
         self.find.session_rect = None;
         self.find.session_rects.clear();
         self.find.find_all = Default::default();
@@ -14404,8 +13743,8 @@ impl SheetApp {
     }
 
     fn cancel_find_scan(&mut self) {
-        if self.find_scan.take().is_some() || self.indexing_find_summary() {
-            self.find_navigation = None;
+        if self.find_jobs.find_scan.take().is_some() || self.indexing_find_summary() {
+            self.find_jobs.find_navigation = None;
             self.status = "已取消扫描".into();
         }
     }
@@ -14804,7 +14143,7 @@ impl SheetApp {
 
     fn finish_sheet_change(&mut self) {
         // Operations without an inverse can invalidate indices and old formula qualifiers.
-        self.selected_sheets.clear();
+        self.interaction.selected_sheets.clear();
         self.undo = sheetcore::undo::UndoStack::new();
         self.refresh_after_sheet_change();
     }
@@ -14815,8 +14154,8 @@ impl SheetApp {
         self.tasks.last_edit = Some(std::time::Instant::now());
         self.clear_internal_clip();
         self.recalc_all_and_deps_adaptive();
-        self.cf_stats_gen = u64::MAX;
-        self.invalid_gen = u64::MAX;
+        self.caches.cf_stats_gen = u64::MAX;
+        self.caches.invalid_gen = u64::MAX;
     }
 
     fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool {
@@ -14951,17 +14290,17 @@ impl SheetApp {
     /// 登记「上一步可重复操作」并绑定当前 `doc_gen`：一旦后续发生了未登记的编辑使 `doc_gen` 推进，
     /// 旧动作自动失效，杜绝 F4/Ctrl+Y 错把更早的清除等破坏性操作重演一遍。
     pub(crate) fn set_repeat_action(&mut self, act: RepeatAction) {
-        self.last_repeat_action = Some((self.doc_gen, act));
+        self.editor.last_repeat_action = Some((self.doc_gen, act));
     }
 
     /// F4 / Ctrl+Y（重做栈为空时）：重复上一步操作（Excel 同款）。
     fn repeat_last_action(&mut self, ctx: &egui::Context) {
-        let Some((saved_gen, act)) = self.last_repeat_action.clone() else {
+        let Some((saved_gen, act)) = self.editor.last_repeat_action.clone() else {
             self.status = "没有可重复的操作".into();
             return;
         };
         if saved_gen != self.doc_gen {
-            self.last_repeat_action = None;
+            self.editor.last_repeat_action = None;
             self.status = "上一步操作不可重复".into();
             return;
         }
@@ -15321,7 +14660,7 @@ impl SheetApp {
         self.doc.view.extra_sel.clear();
         self.sel = (row, col);
         self.sel_end = (row, col);
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
 
         if applied.touched_count() > 0 && self.wb.sheets.get(sheet).is_some_and(|sh| {
             !sh.tables.is_empty() && sh.filters().any(|f| f.has_any_active())
@@ -15590,8 +14929,8 @@ impl SheetApp {
         let (r, c) = self.sel;
         let id = self.wb.sheet(self.sheet_idx).style_of(r, c);
         let st = self.wb.styles.get(id).clone();
-        self.fmt_tab = 0;
-        self.fmt_state = FmtState {
+        self.dialogs.format.fmt_tab = 0;
+        self.dialogs.format.fmt_state = FmtState {
             font: st.font.clone(),
             bold: st.bold,
             italic: st.italic,
@@ -15622,48 +14961,48 @@ impl SheetApp {
             hidden: st.hidden,
         };
         let insp = sheetcore::currency::inspect_number_format(&st.format);
-        self.fmt_num_cat = insp.category;
-        self.fmt_num_dec = insp.decimals;
-        self.fmt_num_sep = insp.thousands_sep;
-        self.fmt_num_neg = insp.neg_style;
-        self.fmt_num_sym = insp.currency_idx;
-        self.fmt_num_cur_mode = insp.currency_mode;
-        self.fmt_num_sym_search.clear();
-        self.fmt_border_style = 1;
-        self.fmt_border_color = [0, 0, 0];
+        self.dialogs.format.fmt_num_cat = insp.category;
+        self.dialogs.format.fmt_num_dec = insp.decimals;
+        self.dialogs.format.fmt_num_sep = insp.thousands_sep;
+        self.dialogs.format.fmt_num_neg = insp.neg_style;
+        self.dialogs.format.fmt_num_sym = insp.currency_idx;
+        self.dialogs.format.fmt_num_cur_mode = insp.currency_mode;
+        self.dialogs.format.fmt_num_sym_search.clear();
+        self.dialogs.format.fmt_border_style = 1;
+        self.dialogs.format.fmt_border_color = [0, 0, 0];
         self.read_border_draft();
-        self.fmt_orig = self.fmt_state.clone();
-        self.fmt_touched = FmtTouched::default();
+        self.dialogs.format.fmt_orig = self.dialogs.format.fmt_state.clone();
+        self.dialogs.format.fmt_touched = FmtTouched::default();
         let (r1, c1, r2, c2) = self.sel_rect();
-        self.fmt_mixed = self.fmt_mixed_for_rect(r1, c1, r2, c2);
-        self.fmt_merge_pending = None;
-        self.fmt_dlg = true;
+        self.dialogs.format.fmt_mixed = self.fmt_mixed_for_rect(r1, c1, r2, c2);
+        self.dialogs.format.fmt_merge_pending = None;
+        self.dialogs.format.fmt_dlg = true;
     }
 
     /// 打开单元格格式对话框并直接切到指定的数字分类（如 `2`=货币、`3`=会计专用）。
     pub(crate) fn open_format_dialog_on_cat(&mut self, cat: u8) {
         self.open_format_dialog();
-        if self.fmt_num_cat != cat {
-            self.fmt_num_cat = cat;
+        if self.dialogs.format.fmt_num_cat != cat {
+            self.dialogs.format.fmt_num_cat = cat;
             if cat == 2 || cat == 3 {
-                if self.fmt_num_sym == sheetcore::currency::CURRENCY_NONE_IDX {
-                    self.fmt_num_sym = sheetcore::currency::CURRENCY_CNY_IDX;
+                if self.dialogs.format.fmt_num_sym == sheetcore::currency::CURRENCY_NONE_IDX {
+                    self.dialogs.format.fmt_num_sym = sheetcore::currency::CURRENCY_CNY_IDX;
                 }
-                self.fmt_state.format = if cat == 2 {
+                self.dialogs.format.fmt_state.format = if cat == 2 {
                     sheetcore::currency::build_currency_format(
-                        self.fmt_num_sym,
-                        self.fmt_num_cur_mode,
-                        self.fmt_num_dec,
-                        self.fmt_num_neg,
+                        self.dialogs.format.fmt_num_sym,
+                        self.dialogs.format.fmt_num_cur_mode,
+                        self.dialogs.format.fmt_num_dec,
+                        self.dialogs.format.fmt_num_neg,
                     )
                 } else {
                     sheetcore::currency::build_accounting_format(
-                        self.fmt_num_sym,
-                        self.fmt_num_cur_mode,
-                        self.fmt_num_dec,
+                        self.dialogs.format.fmt_num_sym,
+                        self.dialogs.format.fmt_num_cur_mode,
+                        self.dialogs.format.fmt_num_dec,
                     )
                 };
-                self.fmt_touched.format = true;
+                self.dialogs.format.fmt_touched.format = true;
             }
         }
     }
@@ -15723,19 +15062,19 @@ impl SheetApp {
             .sheet(self.sheet_idx)
             .value(self.sel.0, self.sel.1)
             .clone();
-        sheetcore::style::format_value_in(self.wb.date_system, &v, &self.fmt_state.format)
+        sheetcore::style::format_value_in(self.wb.date_system, &v, &self.dialogs.format.fmt_state.format)
     }
 
     /// 取消格式对话框：草稿只存在于 `fmt_state`，不碰文档/撤销/脏标记。
     fn cancel_format_dialog(&mut self) {
-        self.fmt_merge_pending = None;
-        self.fmt_dlg = false;
+        self.dialogs.format.fmt_merge_pending = None;
+        self.dialogs.format.fmt_dlg = false;
     }
 
     fn apply_format_dialog(&mut self) {
-        let st = self.fmt_state.clone();
-        let orig = self.fmt_orig.clone();
-        let touched = self.fmt_touched.clone();
+        let st = self.dialogs.format.fmt_state.clone();
+        let orig = self.dialogs.format.fmt_orig.clone();
+        let touched = self.dialogs.format.fmt_touched.clone();
         let border_changed = st.border != orig.border || touched.border.iter().any(|x| *x);
         let want_font = st.font != orig.font || touched.font;
         let want_bold = st.bold != orig.bold || touched.bold;
@@ -15759,7 +15098,7 @@ impl SheetApp {
         let want_hidden = st.hidden != orig.hidden || touched.hidden;
         let inside_h_changed = touched.border_inside_h;
         let inside_v_changed = touched.border_inside_v;
-        let style_changed = self.fmt_line_edits[6] || self.fmt_line_edits[7] || border_changed
+        let style_changed = self.dialogs.format.fmt_line_edits[6] || self.dialogs.format.fmt_line_edits[7] || border_changed
             || inside_h_changed
             || inside_v_changed
             || want_font
@@ -15791,11 +15130,11 @@ impl SheetApp {
                 st.border[2] != orig.border[2] || touched.border[2],
                 st.border[3] != orig.border[3] || touched.border[3],
             ];
-            let edited = self.fmt_line_edits;
-            let mut lines = self.fmt_lines;
+            let edited = self.dialogs.format.fmt_line_edits;
+            let mut lines = self.dialogs.format.fmt_lines;
             let pen = sheetcore::style::Border {
-                style: self.fmt_border_style,
-                color: self.fmt_border_color,
+                style: self.dialogs.format.fmt_border_style,
+                color: self.dialogs.format.fmt_border_color,
             };
             for (i, on) in borders
                 .into_iter()
@@ -15884,7 +15223,7 @@ impl SheetApp {
         } else {
             self.status = "格式未修改".into();
         }
-        self.fmt_dlg = false;
+        self.dialogs.format.fmt_dlg = false;
         self.commit_fmt_merge();
     }
 
@@ -16164,7 +15503,7 @@ impl SheetApp {
         if text.is_empty() {
             return Err("请输入引用位置、名称或表名".into());
         }
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         if !self.finish_pending_edit() {
             return Err("当前单元格编辑尚未完成".into());
         }
@@ -16224,13 +15563,13 @@ impl SheetApp {
         let cur = self.sel_rect();
         let cache_key: NameBoxMatchKey = (
             self.doc_uid,
-            self.wb_epoch,
+            self.workspace.wb_epoch,
             self.doc_gen,
             self.sheet_idx,
             cur,
             self.wb.names.len(),
         );
-        if let Some((k, cached)) = self.name_box_match_cache.borrow().as_ref() {
+        if let Some((k, cached)) = self.caches.name_box_match_cache.borrow().as_ref() {
             if *k == cache_key {
                 return cached.clone();
             }
@@ -16264,18 +15603,18 @@ impl SheetApp {
             }
         }
         let hit = local_hit.or(global_hit);
-        *self.name_box_match_cache.borrow_mut() = Some((cache_key, hit.clone()));
+        *self.caches.name_box_match_cache.borrow_mut() = Some((cache_key, hit.clone()));
         hit
     }
 
     /// 名称框：支持 `$A$1`、`$A$1:$B$2`、`Sheet2!A1`、`A:C`、`1:5`、已有定义名称，
     /// 以及输入合法新标识符时直接为当前选区新建工作簿定义名称（支持撤销）。
     fn goto_name(&mut self) {
-        let text = self.name_buf.trim().to_string();
+        let text = self.editor.name_buf.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         if !self.finish_pending_edit() {
             return;
         }
@@ -16355,12 +15694,12 @@ impl SheetApp {
 
     #[inline]
     pub(crate) fn is_on_edit_origin_doc(&self) -> bool {
-        self.edit_doc_uid.is_none_or(|u| u == self.doc_uid)
+        self.editor.edit_doc_uid.is_none_or(|u| u == self.doc_uid)
     }
 
     #[inline]
     pub(crate) fn is_on_edit_origin(&self) -> bool {
-        self.is_on_edit_origin_doc() && self.edit_sheet.is_none_or(|es| es == self.sheet_idx)
+        self.is_on_edit_origin_doc() && self.editor.edit_sheet.is_none_or(|es| es == self.sheet_idx)
     }
 
     pub(crate) fn current_doc_book_name(&self) -> String {
@@ -16383,7 +15722,7 @@ impl SheetApp {
         if self.doc_uid == uid {
             return Some(self.current_doc_book_name());
         }
-        for tab in &self.tabs {
+        for tab in &self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab
                 && doc.core.doc_uid == uid
             {
@@ -16404,7 +15743,7 @@ impl SheetApp {
     pub(crate) fn note_current_picked_book(&mut self) {
         if !self.is_on_edit_origin_doc() {
             let book = self.current_doc_book_name();
-            self.edit_picked_books.insert(book.to_lowercase(), self.doc_uid);
+            self.editor.edit_picked_books.insert(book.to_lowercase(), self.doc_uid);
         }
     }
 
@@ -16418,7 +15757,7 @@ impl SheetApp {
                 .map(|s| s.name.as_str())
                 .unwrap_or("Sheet1");
             (Some(external_sheet_ref_name(&book, sheet)), true)
-        } else if self.edit_sheet.is_some_and(|es| es != self.sheet_idx) {
+        } else if self.editor.edit_sheet.is_some_and(|es| es != self.sheet_idx) {
             let sheet = self
                 .wb
                 .sheets
@@ -16450,10 +15789,10 @@ impl SheetApp {
     }
 
     fn edit_origin_label(&self) -> String {
-        let Some((r, c)) = self.edit_sel else {
+        let Some((r, c)) = self.editor.edit_sel else {
             return String::new();
         };
-        let Some(es) = self.edit_sheet else {
+        let Some(es) = self.editor.edit_sheet else {
             return cell_name(r, c);
         };
         if self.is_on_edit_origin_doc() {
@@ -16464,14 +15803,14 @@ impl SheetApp {
                 .map(|s| format!("{}!{}", sheet_ref_name(&s.name), cell_name(r, c)))
                 .unwrap_or_else(|| cell_name(r, c));
         }
-        let Some(origin_uid) = self.edit_doc_uid else {
+        let Some(origin_uid) = self.editor.edit_doc_uid else {
             return cell_name(r, c);
         };
         let book = self
             .doc_book_name_by_uid(origin_uid)
             .unwrap_or_else(|| "未命名".into());
         let sheet_name = self
-            .tabs
+            .workspace.tabs
             .iter()
             .find_map(|tab| match tab {
                 TabSlot::Parked(doc) if doc.core.doc_uid == origin_uid => {
@@ -16500,21 +15839,21 @@ impl SheetApp {
         if !formula_edit {
             return self.switch_sheet_view(idx);
         }
-        self.edit_doc_uid.get_or_insert(self.doc_uid);
-        self.edit_sheet.get_or_insert(self.sheet_idx);
-        self.edit_sel.get_or_insert(self.sel);
+        self.editor.edit_doc_uid.get_or_insert(self.doc_uid);
+        self.editor.edit_sheet.get_or_insert(self.sheet_idx);
+        self.editor.edit_sel.get_or_insert(self.sel);
         self.remember_sheet_view();
         self.load_sheet_view(idx);
         let back = self.edit_origin_label();
         // 跨表后原锚点在别的表上，引用区间不能横跨两张表：
         // 清掉锚点，让这张表上的第一次点选/拖动重新立锚（Excel 同样把新表当起点）
-        self.pick_anchor = None;
-        self.pick_header_axis = None;
-        self.pick_span = None;
-        self.pick_rect = None;
-        self.pick_drag = grid::FormulaPickDrag::None;
+        self.editor.pick_anchor = None;
+        self.editor.pick_header_axis = None;
+        self.editor.pick_span = None;
+        self.editor.pick_rect = None;
+        self.editor.pick_drag = grid::FormulaPickDrag::None;
         // 切离源表时将焦点平滑切到顶部编辑栏（Excel 同款），防止格内编辑框悬浮遮挡目标表 A1 等格子
-        let move_to_fx = self.show_formula_bar && !self.is_on_edit_origin();
+        let move_to_fx = self.app.show_formula_bar && !self.is_on_edit_origin();
         if let Some(ed) = self.editing.as_mut() {
             if move_to_fx && ed.spot == EditSpot::Grid {
                 ed.spot = EditSpot::FormulaBar;
@@ -16535,18 +15874,18 @@ impl SheetApp {
     }
 
     pub(crate) fn ensure_recent_fns(&mut self) {
-        if self.recent_fns_cache.is_none() {
+        if self.app.recent_fns_cache.is_none() {
             let list = if cfg!(test) && !debug_flags::fnrecent_record() {
                 Vec::new()
             } else {
                 fnrecent::load()
             };
-            self.recent_fns_cache = Some(list);
+            self.app.recent_fns_cache = Some(list);
         }
     }
 
     pub(crate) fn recent_fns_slice(&self) -> &[String] {
-        self.recent_fns_cache.as_deref().unwrap_or(&[])
+        self.app.recent_fns_cache.as_deref().unwrap_or(&[])
     }
 
     pub(crate) fn record_recent_fn_use(&mut self, name: &str) {
@@ -16555,7 +15894,7 @@ impl SheetApp {
             return;
         }
         self.ensure_recent_fns();
-        if let Some(list) = self.recent_fns_cache.as_mut() {
+        if let Some(list) = self.app.recent_fns_cache.as_mut() {
             list.retain(|n| n != &up);
             list.insert(0, up.clone());
             list.truncate(fnrecent::MAX);
@@ -16569,7 +15908,7 @@ impl SheetApp {
         let fns = fnrecent::formula_functions(text);
         if !fns.is_empty() {
             self.ensure_recent_fns();
-            if let Some(list) = self.recent_fns_cache.as_mut() {
+            if let Some(list) = self.app.recent_fns_cache.as_mut() {
                 for name in fns {
                     list.retain(|n| n != &name);
                     list.insert(0, name);
@@ -16581,19 +15920,19 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_formula_pick_state(&mut self) {
-        self.pick_span = None;
-        self.pick_anchor = None;
-        self.pick_header_axis = None;
-        self.pick_rect = None;
-        self.pick_drag = grid::FormulaPickDrag::None;
+        self.editor.pick_span = None;
+        self.editor.pick_anchor = None;
+        self.editor.pick_header_axis = None;
+        self.editor.pick_rect = None;
+        self.editor.pick_drag = grid::FormulaPickDrag::None;
     }
 
     /// 手动在输入框内点击定位或拖选文字后，仅退出交互式拾取会话，保留公式自身的彩色引用高亮。
     pub(crate) fn clear_formula_pick_interaction(&mut self) {
-        self.pick_span = None;
-        self.pick_anchor = None;
-        self.pick_header_axis = None;
-        self.pick_drag = grid::FormulaPickDrag::None;
+        self.editor.pick_span = None;
+        self.editor.pick_anchor = None;
+        self.editor.pick_header_axis = None;
+        self.editor.pick_drag = grid::FormulaPickDrag::None;
     }
 
     /// 接受公式自动补全候选并同步 egui `TextEdit` 光标与焦点（同时适配键盘 `Tab`/`Enter` 与鼠标单击）。
@@ -16698,10 +16037,10 @@ impl SheetApp {
             ed.focus_requested = true;
             span = Some((caret.saturating_sub(label.chars().count()), caret));
         }
-        self.pick_anchor = Some((r, c));
-        self.pick_header_axis = None;
-        self.pick_span = span;
-        self.pick_rect = Some((r, c, r, c));
+        self.editor.pick_anchor = Some((r, c));
+        self.editor.pick_header_axis = None;
+        self.editor.pick_span = span;
+        self.editor.pick_rect = Some((r, c, r, c));
         let _ = self.qualify_ref("");
         self.status = format!("已插入引用 {label}");
         label
@@ -16709,10 +16048,10 @@ impl SheetApp {
 
     /// 公式「点选模式」（输入 `=` 后按方向键）：从当前格或已有选区出发移动/扩展引用并实时写回公式文本。
     fn step_formula_point_ref(&mut self, dr: i32, dc: i32, shift: bool, ctrl: bool) {
-        let base_anchor = self.pick_anchor.unwrap_or(self.sel);
+        let base_anchor = self.editor.pick_anchor.unwrap_or(self.sel);
         let cur_end = self
-            .pick_rect
-            .filter(|_| self.pick_anchor.is_some())
+            .editor.pick_rect
+            .filter(|_| self.editor.pick_anchor.is_some())
             .map(|(r1, c1, r2, c2)| {
                 let er = if base_anchor.0 == r1 { r2 } else { r1 };
                 let ec = if base_anchor.1 == c1 { c2 } else { c1 };
@@ -16742,7 +16081,7 @@ impl SheetApp {
             };
             (r, c)
         };
-        let (anchor, rect) = if shift && self.pick_anchor.is_some() {
+        let (anchor, rect) = if shift && self.editor.pick_anchor.is_some() {
             let a = base_anchor;
             (a, (a.0.min(nr), a.1.min(nc), a.0.max(nr), a.1.max(nc)))
         } else {
@@ -16750,7 +16089,7 @@ impl SheetApp {
         };
         let ref_txt = self.qualify_pick_range((rect.0, rect.1), (rect.2, rect.3));
         if let Some(ed) = self.editing.as_mut() {
-            if let Some((start, end)) = self.pick_span {
+            if let Some((start, end)) = self.editor.pick_span {
                 let chars: Vec<char> = ed.buf.chars().collect();
                 let s = start.min(chars.len());
                 let e = end.min(chars.len());
@@ -16762,7 +16101,7 @@ impl SheetApp {
                 ed.caret = new_caret;
                 ed.caret_override = Some(new_caret);
                 ed.mode = EditMode::Point;
-                self.pick_span = Some((s, new_caret));
+                self.editor.pick_span = Some((s, new_caret));
             } else {
                 let (buf, caret) = insert_reference(&ed.buf, ed.caret, &ref_txt);
                 let start = caret.saturating_sub(ref_txt.chars().count());
@@ -16770,13 +16109,13 @@ impl SheetApp {
                 ed.caret = caret;
                 ed.caret_override = Some(caret);
                 ed.mode = EditMode::Point;
-                self.pick_span = Some((start, caret));
+                self.editor.pick_span = Some((start, caret));
             }
             ed.focus_requested = true;
         }
-        self.pick_anchor = Some(anchor);
-        self.pick_header_axis = None;
-        self.pick_rect = Some(rect);
+        self.editor.pick_anchor = Some(anchor);
+        self.editor.pick_header_axis = None;
+        self.editor.pick_rect = Some(rect);
     }
 
     /// 求当前活动单元格所在的连续非空块矩形（与 Excel「当前区域」一致）。
@@ -16997,7 +16336,7 @@ impl SheetApp {
         self.sel = (first.0, first.1);
         self.sel_end = (first.2, first.3);
         self.doc.view.extra_sel = on_sheet.into_iter().skip(1).take(1024).collect();
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         self.ensure_visible();
         self.status = format!(
             "已跳转到{}{} {}（按 Ctrl+G / F5 回车可返回原位）",
@@ -17021,9 +16360,9 @@ impl SheetApp {
 
     /// 仅在纵向滚动使第 `r` 行留在可视范围内（整行 Shift 扩选时不碰水平滚动，防止跳到 XFD 列）。
     fn ensure_row_visible(&mut self, r: u32) {
-        self.scroll_target = None;
+        self.interaction.scroll_target = None;
         let (_, rows) = self.view_axes();
-        let view_h = (self.last_view.y - HEAD_H).max(44.0);
+        let view_h = (self.interaction.last_view.y - HEAD_H).max(44.0);
         let top = rows.pos(r);
         let bot = top + rows.size(r);
         if top < self.doc.view.scroll.y {
@@ -17035,9 +16374,9 @@ impl SheetApp {
 
     /// 仅在横向滚动使第 `c` 列留在可视范围内（整列 Shift 扩选时不碰纵向滚动，防止跳到 1048576 行）。
     fn ensure_col_visible(&mut self, c: u32) {
-        self.scroll_target = None;
+        self.interaction.scroll_target = None;
         let (cols, _) = self.view_axes();
-        let view_w = (self.last_view.x - HEAD_W).max(64.0);
+        let view_w = (self.interaction.last_view.x - HEAD_W).max(64.0);
         let left = cols.pos(c);
         let right = left + cols.size(c);
         if left < self.doc.view.scroll.x {
@@ -17096,7 +16435,7 @@ impl SheetApp {
     /// 当前视口实际可见的数据行数（跳过隐藏行；含底部部分可见行）。
     fn visible_page_rows(&self) -> u32 {
         let (_, rows) = self.view_axes();
-        let view_h = (self.last_view.y - HEAD_H).max(44.0);
+        let view_h = (self.interaction.last_view.y - HEAD_H).max(44.0);
         let top = self.doc.view.scroll.y;
         let start = rows.index_at(top);
         let n = rows
@@ -17117,7 +16456,7 @@ impl SheetApp {
     /// 当前视口首/末可见数据行；和活动格无关，用来按原视口边界翻页。
     fn visible_page_bounds(&self) -> (u32, u32) {
         let (_, rows) = self.view_axes();
-        let view_h = (self.last_view.y - HEAD_H).max(44.0);
+        let view_h = (self.interaction.last_view.y - HEAD_H).max(44.0);
         let top = self.doc.view.scroll.y;
         let start = rows.index_at(top);
         let mut first = None;
@@ -17179,7 +16518,7 @@ impl SheetApp {
             }
             self.doc.view.scroll.y = rows.pos(top);
         }
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         if extend {
             self.sel_end = (r, c);
             if whole_rows {
@@ -17268,8 +16607,8 @@ impl SheetApp {
         self.doc.view.split_scroll = view.split_scroll;
         self.doc.view.show_gridlines = persisted_grid;
         self.doc.view.show_headings = persisted_head;
-        self.nav_rect = None;
-        self.dv_open = None;
+        self.interaction.nav_rect = None;
+        self.interaction.dv_open = None;
     }
 
     /// Ctrl+PageUp/PageDown：在当前文档内切换可见工作表，跳过隐藏表。
@@ -17293,15 +16632,15 @@ impl SheetApp {
 
     /// 开始区域的 Tab/Enter 循环：多格选区记下原始矩形，单格不启用。
     fn begin_nav_rect(&mut self) {
-        if let Some((r1, c1, r2, c2)) = self.nav_rect {
+        if let Some((r1, c1, r2, c2)) = self.interaction.nav_rect {
             if self.sel.0 < r1 || self.sel.0 > r2 || self.sel.1 < c1 || self.sel.1 > c2 {
-                self.nav_rect = None;
+                self.interaction.nav_rect = None;
             }
         }
-        if self.nav_rect.is_none() {
+        if self.interaction.nav_rect.is_none() {
             let rect = self.sel_rect();
             if rect.0 < rect.2 || rect.1 < rect.3 {
-                self.nav_rect = Some(rect);
+                self.interaction.nav_rect = Some(rect);
             }
         }
     }
@@ -17315,7 +16654,7 @@ impl SheetApp {
     /// Enter/Tab 的活动格推进：多格选区在区域内循环，单格跳到下一个可见行/列。
     fn advance_active(&mut self, dr: i32, dc: i32) {
         self.begin_nav_rect();
-        if let Some((r1, c1, r2, c2)) = self.nav_rect {
+        if let Some((r1, c1, r2, c2)) = self.interaction.nav_rect {
             if dr == 0 && dc == 0 {
                 return;
             }
@@ -17491,7 +16830,7 @@ impl SheetApp {
         let cur = self.sel_rect();
         let already = cur == (r1, c1, r2, c2);
         self.doc.view.extra_sel.clear();
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         if already {
             self.sel = (0, 0);
             self.sel_end = (1_048_575, 16_383);
@@ -17512,7 +16851,7 @@ impl SheetApp {
     fn select_whole_row(&mut self) {
         let (r1, _, r2, _) = self.sel_rect();
         self.doc.view.extra_sel.clear();
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         self.sel = (r1, 0);
         self.sel_end = (r2, 16_383);
         self.ensure_visible();
@@ -17526,7 +16865,7 @@ impl SheetApp {
     fn select_whole_col(&mut self) {
         let (_, c1, _, c2) = self.sel_rect();
         self.doc.view.extra_sel.clear();
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         self.sel = (0, c1);
         self.sel_end = (1_048_575, c2);
         self.ensure_visible();
@@ -17539,7 +16878,7 @@ impl SheetApp {
 
     /// 当前 KeyTips 页签下所有带 keytip 的可见命令（序列 → onAction）。
     fn keytip_actions(&self) -> Vec<(String, String)> {
-        let Some(tab) = self.keytip_tab.and_then(|i| self.ribbon.tabs.get(i)) else {
+        let Some(tab) = self.chrome.keytip_tab.and_then(|i| self.chrome.ribbon.tabs.get(i)) else {
             return Vec::new();
         };
         fn collect_menu(items: &[ribbon::MenuNode], out: &mut Vec<(String, String, String)>) {
@@ -17636,16 +16975,16 @@ impl SheetApp {
         if !ed.buf.starts_with('=') {
             return false;
         }
-        if let Some(span) = self.pick_span {
+        if let Some(span) = self.editor.pick_span {
             if ed.caret >= span.0 && ed.caret <= span.1 {
                 if let Some(new_span) = cycle_formula_ref_span(&mut ed.buf, span) {
-                    self.pick_span = Some(new_span);
+                    self.editor.pick_span = Some(new_span);
                     ed.caret = new_span.1;
                     ed.caret_override = Some(new_span.1);
                     return true;
                 }
             } else {
-                self.pick_span = None;
+                self.editor.pick_span = None;
             }
         }
         if let Some(new_caret) = cycle_formula_ref_at(&mut ed.buf, ed.caret) {
@@ -17662,7 +17001,7 @@ impl SheetApp {
         // （见 `handle_command_keys`），这里只剩网格自身的按键。
         // Ctrl+F1：和 Excel 一样收起/展开功能区
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F1)) {
-            self.ribbon_collapsed = !self.ribbon_collapsed;
+            self.chrome.ribbon_collapsed = !self.chrome.ribbon_collapsed;
         }
         // F4：编辑公式时按光标位置循环所在引用的绝对/相对形式；非编辑态重复上一步操作（Excel 同款）
         if ctx.input(|i| i.key_pressed(Key::F4)) {
@@ -17670,15 +17009,15 @@ impl SheetApp {
                 if self.handle_f4_in_edit() {
                     return;
                 }
-            } else if !self.dialog_modal && !ctx.wants_keyboard_input() {
+            } else if !self.chrome.dialog_modal && !ctx.wants_keyboard_input() {
                 self.repeat_last_action(ctx);
                 return;
             }
         }
         // F3 / Shift+F3：查找下一个 / 上一个（即使关闭查找对话框后仍可直接使用）
         if self.editing.is_none()
-            && !self.dialog_modal
-            && !self.palette_open
+            && !self.chrome.dialog_modal
+            && !self.chrome.palette_open
             && !self.ai.open
             && ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::F3))
         {
@@ -17712,7 +17051,7 @@ impl SheetApp {
         }
         // Shift+F2：新建/编辑批注；Shift+F11：插入新工作表（Excel 同款高频快捷键）
         if self.editing.is_none()
-            && !self.dialog_modal
+            && !self.chrome.dialog_modal
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::F2))
         {
@@ -17720,7 +17059,7 @@ impl SheetApp {
             return;
         }
         if self.editing.is_none()
-            && !self.dialog_modal
+            && !self.chrome.dialog_modal
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::F11))
         {
@@ -17729,16 +17068,16 @@ impl SheetApp {
         }
         // Shift+F10：在当前对象上打开单元格右键菜单（Excel 同款键盘入口）
         if self.editing.is_none()
-            && self.ctx_menu.is_none()
+            && self.interaction.ctx_menu.is_none()
             && ctx.input(|i| i.modifiers.shift && i.key_pressed(Key::F10))
         {
             let pos = ctx
                 .input(|i| i.pointer.hover_pos())
                 .filter(|p| ctx.screen_rect().contains(*p))
                 .unwrap_or_else(|| ctx.screen_rect().center());
-            self.keytips = false;
-            self.keytip_tab = None;
-            self.ctx_menu = Some(CtxMenuState {
+            self.chrome.keytips = false;
+            self.chrome.keytip_tab = None;
+            self.interaction.ctx_menu = Some(CtxMenuState {
                 pos,
                 frame: ctx.cumulative_pass_nr(),
                 sub: None,
@@ -17751,48 +17090,48 @@ impl SheetApp {
             return;
         }
         // 右键菜单打开时，方向键/Enter/Esc 由菜单自己处理，不能穿透到网格
-        if self.ctx_menu.is_some() {
+        if self.interaction.ctx_menu.is_some() {
             return;
         }
 
         if self.editing.is_none()
-            && !self.dialog_modal
-            && (self.cell_move.is_some()
-                || self.cell_move_armed.is_some()
-                || self.fill_drag.is_some()
-                || self.header_move.is_some())
+            && !self.chrome.dialog_modal
+            && (self.interaction.cell_move.is_some()
+                || self.interaction.cell_move_armed.is_some()
+                || self.interaction.fill_drag.is_some()
+                || self.interaction.header_move.is_some())
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
-            let msg = if self.cell_move.is_some() || self.cell_move_armed.is_some() {
+            let msg = if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
                 "已取消移动单元格"
-            } else if self.fill_drag.is_some() {
+            } else if self.interaction.fill_drag.is_some() {
                 "已取消自动填充"
             } else {
                 "已取消移动行/列"
             };
-            self.cell_move = None;
-            self.cell_move_armed = None;
-            self.fill_drag = None;
-            self.header_move = None;
+            self.interaction.cell_move = None;
+            self.interaction.cell_move_armed = None;
+            self.interaction.fill_drag = None;
+            self.interaction.header_move = None;
             self.clear_grid_press();
             if ctx.input(|i| i.pointer.any_down()) {
-                self.drag_cancelled_until_release = true;
+                self.interaction.drag_cancelled_until_release = true;
             }
             self.status = msg.into();
             return;
         }
 
         if self.editing.is_none()
-            && !self.dialog_modal
-            && (self.format_painter.is_some()
-                || self.merge_pending.is_some()
-                || self.fmt_merge_pending.is_some())
+            && !self.chrome.dialog_modal
+            && (self.clipboard.format_painter.is_some()
+                || self.editor.merge_pending.is_some()
+                || self.dialogs.format.fmt_merge_pending.is_some())
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
-            let had_painter = self.format_painter.is_some();
-            let had_merge = self.merge_pending.is_some() || self.fmt_merge_pending.is_some();
-            self.format_painter = None;
-            self.painter_double = false;
+            let had_painter = self.clipboard.format_painter.is_some();
+            let had_merge = self.editor.merge_pending.is_some() || self.dialogs.format.fmt_merge_pending.is_some();
+            self.clipboard.format_painter = None;
+            self.clipboard.painter_double = false;
             self.drop_merge_confirmation();
             self.status = match (had_painter, had_merge) {
                 (true, true) => "格式刷与未确认的合并已取消".into(),
@@ -17803,15 +17142,15 @@ impl SheetApp {
         }
 
         if self.editing.is_none()
-            && !self.dialog_modal
-            && (!self.doc.view.extra_sel.is_empty() || self.clip.is_some())
+            && !self.chrome.dialog_modal
+            && (!self.doc.view.extra_sel.is_empty() || self.clipboard.clip.is_some())
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
-            let had_clip = self.clip.is_some();
+            let had_clip = self.clipboard.clip.is_some();
             let had_extra = !self.doc.view.extra_sel.is_empty();
             if had_clip {
                 self.clear_internal_clip();
-                self.clip_copied_at = None;
+                self.clipboard.clip_copied_at = None;
                 self.retire_previous_clipboard();
             }
             if had_extra {
@@ -17824,7 +17163,7 @@ impl SheetApp {
             };
             return;
         }
-        if !self.dialog_modal
+        if !self.chrome.dialog_modal
             && ctx.input(|i| i.modifiers.command && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::A))
         {
             self.toggle_ai_assistant(None);
@@ -17835,16 +17174,16 @@ impl SheetApp {
             // egui 的 Tab 会先把焦点交给第一个可聚焦控件；网格不是控件，
             // 所以本帧先让 Tab 完成移动，帧末再把这次“顺带”得到的焦点清掉。
             if ctx.input(|i| i.key_pressed(Key::Tab))
-                && !self.palette_open
+                && !self.chrome.palette_open
                 && !self.find.open
-                && !self.dialog_modal
+                && !self.chrome.dialog_modal
                 && !self.ai.open
             {
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
                 }
                 ctx.memory_mut(|m| m.stop_text_input());
-                self.clear_grid_focus = true;
+                self.interaction.clear_grid_focus = true;
             } else {
                 return;
             }
@@ -17887,14 +17226,14 @@ impl SheetApp {
                     }
                     ctx.memory_mut(|m| m.stop_text_input());
                 }
-            } else if self.tabs.len() > 1
+            } else if self.workspace.tabs.len() > 1
                 && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
                 && ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab))
                 && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
             {
-                let n = self.tabs.len();
+                let n = self.workspace.tabs.len();
                 let rev = ctx.input(|i| i.modifiers.shift);
-                let next = (self.active_tab + if rev { n - 1 } else { 1 }) % n;
+                let next = (self.workspace.active_tab + if rev { n - 1 } else { 1 }) % n;
                 ctx.input_mut(|i| {
                     i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Tab, pressed: true, .. }));
                 });
@@ -17919,7 +17258,7 @@ impl SheetApp {
                         ctx.memory_mut(|m| m.surrender_focus(id));
                     }
                 }
-                if self.editing.is_none() && self.dv_alert.is_none() {
+                if self.editing.is_none() && self.editor.dv_alert.is_none() {
                     self.flash_fill_from_shortcut();
                 }
             }
@@ -17928,40 +17267,40 @@ impl SheetApp {
         // 模态对话框自己消费 Enter/Esc；不能把同一次按键再漏给网格。
         // `dialog_modal` 只覆盖查找/数据验证/函数向导，格式对话框用独立
         // `fmt_dlg` 开关，必须在 handle_keys 这里一并挡住。
-        if self.dialog_modal
-            || self.fmt_dlg
-            || self.profile_open
-            || self.about_open
-            || self.help_open
+        if self.chrome.dialog_modal
+            || self.dialogs.format.fmt_dlg
+            || self.dialogs.collab_chart_app.profile_open
+            || self.dialogs.collab_chart_app.about_open
+            || self.dialogs.collab_chart_app.help_open
             || self.pivot_ui.grid_filter.is_some()
         {
             return;
         }
 
         // 序列下拉打开时键盘接管：↑↓ 移动、Enter 选、Esc 关（Excel 的下拉键盘行为）
-        if let Some((dr, dc)) = self.dv_open {
+        if let Some((dr, dc)) = self.interaction.dv_open {
             self.refresh_dv_source(dr, dc);
             self.refresh_dv_filter();
             let count = self.dv_item_count();
-            if self.dv_cache.is_empty() {
-                self.dv_open = None;
+            if self.caches.dv_cache.is_empty() {
+                self.interaction.dv_open = None;
             } else {
                 if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                    self.dv_open = None;
+                    self.interaction.dv_open = None;
                     self.status = "已关闭序列下拉（未写入）".into();
                     return;
                 }
                 if count > 0 && ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-                    self.dv_hilite = (self.dv_hilite + 1) % count;
+                    self.interaction.dv_hilite = (self.interaction.dv_hilite + 1) % count;
                     return;
                 }
                 if count > 0 && ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-                    self.dv_hilite = (self.dv_hilite + count - 1) % count;
+                    self.interaction.dv_hilite = (self.interaction.dv_hilite + count - 1) % count;
                     return;
                 }
                 if count > 0 && ctx.input(|i| i.key_pressed(Key::Enter)) {
-                    let v = self.dv_item_at(self.dv_hilite.min(count - 1)).clone();
-                    if !sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, dr, dc).is_some_and(|d| d.multi_select) { self.dv_open = None; }
+                    let v = self.dv_item_at(self.interaction.dv_hilite.min(count - 1)).clone();
+                    if !sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, dr, dc).is_some_and(|d| d.multi_select) { self.interaction.dv_open = None; }
                     self.dv_pick_apply(dr, dc, &v);
                     return;
                 }
@@ -18025,10 +17364,10 @@ impl SheetApp {
             self.ribbon_action("InsertTable", ctx);
             return;
         }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab)) && self.tabs.len() > 1 {
-            let n = self.tabs.len();
+        if ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab)) && self.workspace.tabs.len() > 1 {
+            let n = self.workspace.tabs.len();
             let rev = ctx.input(|i| i.modifiers.shift);
-            let next = (self.active_tab + if rev { n - 1 } else { 1 }) % n;
+            let next = (self.workspace.active_tab + if rev { n - 1 } else { 1 }) % n;
             self.switch_tab_for_ref(next);
             return;
         }
@@ -18056,14 +17395,14 @@ impl SheetApp {
         }
         // Alt+;：选中可见单元格（必须在 KeyTips 之前拦截，避免 Alt 弹出菜单提示）
         if ctx.input(|i| i.modifiers.alt && !i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Semicolon)) {
-            self.keytips = false;
-            self.keytip_tab = None;
+            self.chrome.keytips = false;
+            self.chrome.keytip_tab = None;
             self.select_special(wps_menus::SpecialTarget::VisibleCells);
             return;
         }
         if ctx.input(|i| i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::F5)) {
-            self.keytips = false;
-            self.keytip_tab = None;
+            self.chrome.keytips = false;
+            self.chrome.keytip_tab = None;
             let all = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
             self.run_pivot_command(if all { "PivotRefreshAll" } else { "PivotRefresh" });
             return;
@@ -18110,7 +17449,7 @@ impl SheetApp {
                 });
                 self.set_repeat_action(RepeatAction::DeleteCols);
             } else {
-                self.shift_cells_dlg = Some(ShiftCellsDlg { insert: false, choice: 0 });
+                self.dialogs.cell_sheet.shift_cells_dlg = Some(ShiftCellsDlg { insert: false, choice: 0 });
             }
             return;
         }
@@ -18135,7 +17474,7 @@ impl SheetApp {
                 });
                 self.set_repeat_action(RepeatAction::InsertCols);
             } else {
-                self.shift_cells_dlg = Some(ShiftCellsDlg { insert: true, choice: 1 });
+                self.dialogs.cell_sheet.shift_cells_dlg = Some(ShiftCellsDlg { insert: true, choice: 1 });
             }
             return;
         }
@@ -18151,9 +17490,9 @@ impl SheetApp {
                 }
             });
             if let Some(do_group) = group_dir {
-                self.keytips = false;
-                self.keytip_tab = None;
-                self.keytip_prefix.clear();
+                self.chrome.keytips = false;
+                self.chrome.keytip_tab = None;
+                self.chrome.keytip_prefix.clear();
                 if self.pivot_at_sel().is_some() {
                     self.run_pivot_command(if do_group {
                         "PivotGroupSelection"
@@ -18220,7 +17559,7 @@ impl SheetApp {
 
         // 选中文本框时 Delete/Backspace 删掉它（Excel 同款）
         if self.editing.is_none() && !ctx.wants_keyboard_input() {
-            if let Some(i) = self.tb_sel {
+            if let Some(i) = self.interaction.tb_sel {
                 if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
                     self.tb_delete(i);
                     return;
@@ -18230,53 +17569,53 @@ impl SheetApp {
 
         // Alt：显示页签字母提示（KeyTips）；再按页签字母进入命令级 KeyTips
         let alt_now = ctx.input(|i| i.modifiers.alt);
-        if alt_now && !self.alt_down {
-            self.keytips = true;
-            self.keytip_tab = None;
-            self.keytip_prefix.clear();
+        if alt_now && !self.chrome.alt_down {
+            self.chrome.keytips = true;
+            self.chrome.keytip_tab = None;
+            self.chrome.keytip_prefix.clear();
         }
-        self.alt_down = alt_now;
-        if self.keytips {
+        self.chrome.alt_down = alt_now;
+        if self.chrome.keytips {
             // Esc 逐级返回：命令前缀 → 命令级 → 页签级 → 关闭
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if !self.keytip_prefix.is_empty() {
-                    self.keytip_prefix.clear();
-                } else if self.keytip_tab.take().is_some() {
-                    self.keytips = true;
+                if !self.chrome.keytip_prefix.is_empty() {
+                    self.chrome.keytip_prefix.clear();
+                } else if self.chrome.keytip_tab.take().is_some() {
+                    self.chrome.keytips = true;
                 } else {
-                    self.keytips = false;
-                    self.keytip_prefix.clear();
+                    self.chrome.keytips = false;
+                    self.chrome.keytip_prefix.clear();
                 }
             } else if ctx.input(|i| i.pointer.any_click()) {
-                self.keytips = false;
-                self.keytip_tab = None;
-                self.keytip_prefix.clear();
-            } else if self.keytip_tab.is_some() {
+                self.chrome.keytips = false;
+                self.chrome.keytip_tab = None;
+                self.chrome.keytip_prefix.clear();
+            } else if self.chrome.keytip_tab.is_some() {
                 // 第二阶段：当前页签内按控件 keytip 序列执行命令。
                 // Excel 的 "F" 后面还有组内字母（如 FP），所以先按前缀收窄，
                 // 恰好命中完整序列才执行；Backspace 退回上一级。
                 let actions = self.keytip_actions();
                 if ctx.input(|i| i.key_pressed(Key::Backspace))
-                    && !self.keytip_prefix.is_empty()
+                    && !self.chrome.keytip_prefix.is_empty()
                 {
-                    self.keytip_prefix.pop();
+                    self.chrome.keytip_prefix.pop();
                     return;
                 }
                 if let Some(ch) = pressed_key_char(ctx) {
-                    let cand = format!("{}{}", self.keytip_prefix, ch);
+                    let cand = format!("{}{}", self.chrome.keytip_prefix, ch);
                     let exact = actions
                         .iter()
                         .find(|(k, _)| k == &cand)
                         .map(|(_, a)| a.clone());
                     if let Some(action) = exact {
-                        self.keytips = false;
-                        self.keytip_tab = None;
-                        self.keytip_prefix.clear();
+                        self.chrome.keytips = false;
+                        self.chrome.keytip_tab = None;
+                        self.chrome.keytip_prefix.clear();
                         self.ribbon_action(&action, ctx);
                         return;
                     }
                     if actions.iter().any(|(k, _)| k.starts_with(&cand)) {
-                        self.keytip_prefix = cand;
+                        self.chrome.keytip_prefix = cand;
                         return;
                     }
                 }
@@ -18305,22 +17644,22 @@ impl SheetApp {
                 });
                 if let Some(idx) = chosen {
                     if idx == 0 {
-                        self.keytips = false;
-                        self.backstage = true;
-                        self.backstage_page = 0;
+                        self.chrome.keytips = false;
+                        self.app.backstage = true;
+                        self.app.backstage_page = 0;
                     } else {
-                        self.ribbon_tab = idx;
-                        self.ribbon_collapsed = false;
-                        self.keytip_tab = Some(idx);
-                        self.keytip_prefix.clear();
+                        self.chrome.ribbon_tab = idx;
+                        self.chrome.ribbon_collapsed = false;
+                        self.chrome.keytip_tab = Some(idx);
+                        self.chrome.keytip_prefix.clear();
                     }
                 }
             }
         }
-        if debug_flags::keytip_log() && (self.keytips || self.keytip_tab.is_some()) {
+        if debug_flags::keytip_log() && (self.chrome.keytips || self.chrome.keytip_tab.is_some()) {
             eprintln!(
                 "[keytip] active={} tab={:?} ribbon_tab={}",
-                self.keytips, self.keytip_tab, self.ribbon_tab
+                self.chrome.keytips, self.chrome.keytip_tab, self.chrome.ribbon_tab
             );
         }
         let show_f_k = ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Backtick));
@@ -18349,31 +17688,31 @@ impl SheetApp {
                 i.modifiers.command && i.key_pressed(Key::H),
             )
         });
-        if let Some(values_only) = self.grid_paste.as_ref().and_then(|hook| hook.take()) {
+        if let Some(values_only) = self.clipboard.grid_paste.as_ref().and_then(|hook| hook.take()) {
             self.clip_paste(values_only, None);
             return;
         }
         if copy_k || copy_evt {
-            if let Some(pi) = self.pic_sel {
+            if let Some(pi) = self.interaction.pic_sel {
                 if let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
-                    self.pic_clip_obj = Some(pic);
+                    self.clipboard.pic_clip_obj = Some(pic);
                     self.clear_internal_clip();
                     self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
                     return;
                 }
             }
-            self.pic_clip_obj = None;
+            self.clipboard.pic_clip_obj = None;
             self.clip_copy(false, ctx);
             return;
         }
         if cut_k || cut_evt {
-            self.pic_clip_obj = None;
+            self.clipboard.pic_clip_obj = None;
             self.clip_copy(true, ctx);
             return;
         }
         if paste_k || paste_v_k || paste_evt {
-            if !paste_v_k && self.clip.is_none() {
-                if let Some(mut pic) = self.pic_clip_obj.clone() {
+            if !paste_v_k && self.clipboard.clip.is_none() {
+                if let Some(mut pic) = self.clipboard.pic_clip_obj.clone() {
                     if !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "粘贴图片")
                         && !self.block_unsynced_guest_edit("粘贴图片")
                     {
@@ -18388,7 +17727,7 @@ impl SheetApp {
                             sh.pictures.push(pic);
                             sh.pictures.len() - 1
                         };
-                        self.pic_sel = Some(new_idx);
+                        self.interaction.pic_sel = Some(new_idx);
                         self.pic_commit("粘贴图片", before);
                         self.status = "已粘贴图片（可撤销）".into();
                     }
@@ -18411,7 +17750,7 @@ impl SheetApp {
             return;
         }
         if ctx.input(|i| i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::V)) {
-            self.paste_special = true;
+            self.dialogs.cell_sheet.paste_special = true;
             return;
         }
         // Ctrl+方向：跳到数据边缘；Ctrl+Home/End：回到 A1 / 已用区域末尾
@@ -18575,9 +17914,9 @@ impl SheetApp {
         });
 
         if del_clear || bksp_edit {
-            if del_clear && self.chart_sel.is_some() {
+            if del_clear && self.interaction.chart_sel.is_some() {
                 self.delete_selected_chart();
-            } else if let Some(i) = self.pic_sel {
+            } else if let Some(i) = self.interaction.pic_sel {
                 self.pic_delete(i);
             } else {
                 let had_pivot = self.cell_in_any_pivot(self.sheet_idx, self.sel.0, self.sel.1);
@@ -18595,7 +17934,7 @@ impl SheetApp {
                 // Enter/Tab：有矩形选区时在区域内循环；单格跳到下一个可见行/列。
                 self.advance_active(dr as i32, dc as i32);
             } else {
-                self.nav_rect = None;
+                self.interaction.nav_rect = None;
                 let extend = ctx.input(|i| i.modifiers.shift);
                 let whole_rows = extend
                     && self.sel.1 == 0
@@ -18736,7 +18075,7 @@ impl SheetApp {
                     target,
                     before_sel,
                     before_sel_end,
-                    self.nav_rect,
+                    self.interaction.nav_rect,
                     &before_extra,
                 );
                 return true;
@@ -18748,7 +18087,7 @@ impl SheetApp {
         } else if !add {
             self.doc.view.extra_sel.clear();
         }
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         self.sel = new_sel;
         self.sel_end = new_end;
         self.status = if columns {
@@ -18770,13 +18109,13 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_grid_press(&mut self) {
-        self.grid_press = None;
-        self.grid_press_mode = grid::GridPressMode::None;
+        self.interaction.grid_press = None;
+        self.interaction.grid_press_mode = grid::GridPressMode::None;
     }
 
     pub(crate) fn expand_single_merge_rect(&self, rect: grid::CellRect) -> grid::CellRect {
         if rect.0 == rect.2 && rect.1 == rect.3 {
-            self.cf_inputs
+            self.caches.cf_inputs
                 .merges
                 .at(rect.0, rect.1)
                 .or_else(|| self.wb.sheet(self.sheet_idx).merge_at(rect.0, rect.1))
@@ -18805,7 +18144,7 @@ impl SheetApp {
     ) {
         let mut remaining = grid::subtract_rect_from_all(before_rects, cut);
         if remaining.is_empty() {
-            self.nav_rect = before_nav_rect;
+            self.interaction.nav_rect = before_nav_rect;
             self.sel = before_sel;
             self.sel_end = before_sel_end;
             self.doc.view.extra_sel = before_extra.to_vec();
@@ -18834,7 +18173,7 @@ impl SheetApp {
             .rposition(|&(r1, c1, r2, c2)| before_sel == (r1, c1) || before_sel == (r2, c2))
             .unwrap_or(remaining.len() - 1);
         let (r1, c1, r2, c2) = remaining.remove(active_idx);
-        self.nav_rect = None;
+        self.interaction.nav_rect = None;
         if before_sel == (r2, c2) {
             self.sel = (r2, c2);
             self.sel_end = (r1, c1);
@@ -18907,7 +18246,7 @@ impl SheetApp {
 
     /// 规范化后的选区 (r1, c1, r2, c2)
     fn sel_rect(&self) -> (u32, u32, u32, u32) {
-        if let Some((r1, c1, r2, c2)) = self.nav_rect {
+        if let Some((r1, c1, r2, c2)) = self.interaction.nav_rect {
             // 活动格已经离开矩形（查找/撤销/外部跳转）时，即使某个入口忘了清
             // nav_rect，也不能再把旧矩形当成当前选区。
             if self.sel.0 >= r1 && self.sel.0 <= r2 && self.sel.1 >= c1 && self.sel.1 <= c2 {
@@ -19233,8 +18572,8 @@ fn clear_values(&mut self) {
             }
             let dv_changed = carry_dv && before_sheet.dv != self.wb.sheet(si).dv;
             if dv_changed {
-                self.invalid_gen = u64::MAX;
-                self.last_fill = None;
+                self.caches.invalid_gen = u64::MAX;
+                self.editor.last_fill = None;
             }
             let recalc = if part != ClearPart::Formats && cells_removed > 0 {
                 sheetcore::tx::RecalcScope::Full
@@ -19297,10 +18636,10 @@ fn clear_values(&mut self) {
             keys.sort_unstable();
             keys.dedup();
         }
-        let extra_sheets: Vec<usize> = if self.selected_sheets.len() > 1
-            && self.selected_sheets.contains(&self.sheet_idx)
+        let extra_sheets: Vec<usize> = if self.interaction.selected_sheets.len() > 1
+            && self.interaction.selected_sheets.contains(&self.sheet_idx)
         {
-            self.selected_sheets
+            self.interaction.selected_sheets
                 .iter()
                 .copied()
                 .filter(|&si| si != self.sheet_idx && si < self.wb.sheets.len())
@@ -19460,7 +18799,7 @@ fn clear_values(&mut self) {
         if let Some(original) = room_original {
             if self.submit_room_paste(original, false, false) {
                 self.set_repeat_action(RepeatAction::Clear(part));
-                self.last_fill = None;
+                self.editor.last_fill = None;
             }
             return;
         }
@@ -19499,8 +18838,8 @@ fn clear_values(&mut self) {
                 (!clear_note_edit.is_empty()).then_some(clear_note_edit),
                 dv_refs,
             );
-            self.invalid_gen = u64::MAX;
-            self.last_fill = None;
+            self.caches.invalid_gen = u64::MAX;
+            self.editor.last_fill = None;
         } else if !all_deltas.is_empty() {
             self.record_deltas(what, all_deltas);
             if !clear_note_edit.is_empty() {
@@ -19711,7 +19050,7 @@ fn clear_values(&mut self) {
                 None,
                 refs,
             );
-            self.invalid_gen = u64::MAX;
+            self.caches.invalid_gen = u64::MAX;
         } else {
             self.txn_end("填充", txn);
         }
@@ -20204,7 +19543,7 @@ fn clear_values(&mut self) {
             );
             if let Some(old_dv) = before_dv {
                 refs.record_pasted_dv(self.wb.sheet(si), old_dv);
-                self.invalid_gen = u64::MAX;
+                self.caches.invalid_gen = u64::MAX;
             }
         }
         if let Some(original) = room_original {
@@ -20675,7 +20014,7 @@ fn clear_values(&mut self) {
                 (!copy_note_edit.is_empty()).then_some(copy_note_edit),
                 refs,
             );
-            self.invalid_gen = u64::MAX;
+            self.caches.invalid_gen = u64::MAX;
         } else {
             let undo_before = self.undo.depth().0;
             self.txn_end("复制单元格", txn);
@@ -20729,7 +20068,7 @@ fn clear_values(&mut self) {
 
     /// 算一遍简转繁的差异（不动数据），供预览对话框显示
     fn zh_preview_scan(&mut self) {
-        let v = self.zh_preview_variant;
+        let v = self.dialogs.review.zh_preview_variant;
         let mut rows = Vec::new();
         let scan_sheet = |si: usize,
                           r1: u32,
@@ -20751,8 +20090,8 @@ fn clear_values(&mut self) {
                 }
             }
         };
-        if self.zh_preview_all_sheets {
-            let only = self.zh_preview_sheet;
+        if self.dialogs.review.zh_preview_all_sheets {
+            let only = self.dialogs.review.zh_preview_sheet;
             for si in 0..self.wb.sheets.len() {
                 if let Some(only) = only {
                     if si != only {
@@ -20775,16 +20114,16 @@ fn clear_values(&mut self) {
                 scan_sheet(self.sheet_idx, r1, c1, r2, c2, &mut rows);
             }
         }
-        self.zh_preview = rows;
+        self.dialogs.review.zh_preview = rows;
     }
 
     /// 按预览列表逐条写入（跨表也用这个，一个撤销事务）
     fn zh_apply_preview(&mut self) {
-        if self.edit_blocked() || self.zh_preview.is_empty() {
+        if self.edit_blocked() || self.dialogs.review.zh_preview.is_empty() {
             return;
         }
-        let v = self.zh_preview_variant;
-        let items = self.zh_preview.clone();
+        let v = self.dialogs.review.zh_preview_variant;
+        let items = self.dialogs.review.zh_preview.clone();
         let cur = self.sheet_idx;
         let txn = self.txn_begin(&[(0, 0)]);
         let mut n = 0usize;
@@ -20814,11 +20153,11 @@ fn clear_values(&mut self) {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.status = format!("简转繁：{n} 个单元格（{} 张表）", touched.len());
-        self.zh_preview_dlg = false;
+        self.dialogs.review.zh_preview_dlg = false;
     }
 
     fn zh_preview_window(&mut self, ctx: &egui::Context) {
-        if !self.zh_preview_dlg {
+        if !self.dialogs.review.zh_preview_dlg {
             return;
         }
         let mut open = true;
@@ -20829,14 +20168,14 @@ fn clear_values(&mut self) {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .checkbox(&mut self.zh_preview_all_sheets, "所有工作表")
+                        .checkbox(&mut self.dialogs.review.zh_preview_all_sheets, "所有工作表")
                         .changed()
                     {
-                        self.zh_preview_sheet = None;
+                        self.dialogs.review.zh_preview_sheet = None;
                         variant_changed = true;
                     }
-                    if self.zh_preview_all_sheets {
-                        let mut label = match self.zh_preview_sheet {
+                    if self.dialogs.review.zh_preview_all_sheets {
+                        let mut label = match self.dialogs.review.zh_preview_sheet {
                             Some(i) => self.wb.sheet(i).name.clone(),
                             None => "全部表".to_string(),
                         };
@@ -20845,7 +20184,7 @@ fn clear_values(&mut self) {
                             .width(96.0)
                             .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_value(&mut self.zh_preview_sheet, None, "全部表")
+                                    .selectable_value(&mut self.dialogs.review.zh_preview_sheet, None, "全部表")
                                     .clicked()
                                 {
                                     variant_changed = true;
@@ -20855,7 +20194,7 @@ fn clear_values(&mut self) {
                                     let name = self.wb.sheet(i).name.clone();
                                     if ui
                                         .selectable_value(
-                                            &mut self.zh_preview_sheet,
+                                            &mut self.dialogs.review.zh_preview_sheet,
                                             Some(i),
                                             &name,
                                         )
@@ -20871,21 +20210,21 @@ fn clear_values(&mut self) {
                     ui.label("目标:");
                     variant_changed |= ui
                         .radio_value(
-                            &mut self.zh_preview_variant,
+                            &mut self.dialogs.review.zh_preview_variant,
                             sheetcore::zhconv::Variant::Generic,
                             "通用繁体",
                         )
                         .changed();
                     variant_changed |= ui
                         .radio_value(
-                            &mut self.zh_preview_variant,
+                            &mut self.dialogs.review.zh_preview_variant,
                             sheetcore::zhconv::Variant::Taiwan,
                             "台湾正体",
                         )
                         .changed();
                     variant_changed |= ui
                         .radio_value(
-                            &mut self.zh_preview_variant,
+                            &mut self.dialogs.review.zh_preview_variant,
                             sheetcore::zhconv::Variant::HongKong,
                             "香港繁体",
                         )
@@ -20895,31 +20234,31 @@ fn clear_values(&mut self) {
                 ui.label(
                     egui::RichText::new(format!(
                         "{} {} 个单元格会被改动（只列有差异的）",
-                        if self.zh_preview_all_sheets {
+                        if self.dialogs.review.zh_preview_all_sheets {
                             "整簿内"
                         } else {
                             "选区内"
                         },
-                        self.zh_preview.len()
+                        self.dialogs.review.zh_preview.len()
                     ))
                     .size(11.0)
                     .color(theme::palette().text_weak),
                 );
                 ui.add_space(2.0);
-                if self.zh_preview.is_empty() {
+                if self.dialogs.review.zh_preview.is_empty() {
                     ui.label(egui::RichText::new("选区里没有需要转换的内容。").size(12.0));
                 } else {
-                    let all_sheets = self.zh_preview_all_sheets;
+                    let all_sheets = self.dialogs.review.zh_preview_all_sheets;
                     egui::ScrollArea::vertical()
                         .max_height(330.0)
                         .auto_shrink([false, true])
                         .show_rows(
                         ui,
                         20.0,
-                        self.zh_preview.len(),
+                        self.dialogs.review.zh_preview.len(),
                         |ui, row_range| {
                             for idx in row_range {
-                                let (si, r, c, ref old, ref new) = self.zh_preview[idx];
+                                let (si, r, c, ref old, ref new) = self.dialogs.review.zh_preview[idx];
                                 ui.horizontal(|ui| {
                                     let addr = if all_sheets {
                                         let name = &self.wb.sheet(si).name;
@@ -20959,7 +20298,7 @@ fn clear_values(&mut self) {
                 ui_kit::footer(ui, |ui| {
                     if ui
                         .add_enabled(
-                            !self.zh_preview.is_empty(),
+                            !self.dialogs.review.zh_preview.is_empty(),
                             egui::Button::new("应用转换"),
                         )
                         .clicked()
@@ -20967,15 +20306,15 @@ fn clear_values(&mut self) {
                         apply = true;
                     }
                     if ui_kit::primary_button(ui, "取消").clicked() {
-                        self.zh_preview_dlg = false;
+                        self.dialogs.review.zh_preview_dlg = false;
                     }
                 });
             });
         if variant_changed {
-            let v = ui_prefs::variant_to_u8(self.zh_preview_variant);
-            if self.prefs.zh_variant != v {
-                self.prefs.zh_variant = v;
-                self.prefs.save();
+            let v = ui_prefs::variant_to_u8(self.dialogs.review.zh_preview_variant);
+            if self.app.prefs.zh_variant != v {
+                self.app.prefs.zh_variant = v;
+                self.app.prefs.save();
             }
             self.zh_preview_scan();
         }
@@ -20983,7 +20322,7 @@ fn clear_values(&mut self) {
             self.zh_apply_preview();
         }
         if !open {
-            self.zh_preview_dlg = false;
+            self.dialogs.review.zh_preview_dlg = false;
         }
     }
 
@@ -21004,7 +20343,7 @@ fn clear_values(&mut self) {
             let sheetcore::model::Value::Text(t) = &cell.value else {
                 continue;
             };
-            let fixed = sheetcore::proof::fix_text(t, &self.proof_rules);
+            let fixed = sheetcore::proof::fix_text(t, &self.dialogs.review.proof_rules);
             if fixed.as_str() == t.as_ref() {
                 continue;
             }
@@ -21028,13 +20367,13 @@ fn clear_values(&mut self) {
         }
         let mut targets: Vec<(u32, u32)> = if only_sel {
             let (r, c) = self.sel;
-            self.proof_list
+            self.dialogs.review.proof_list
                 .iter()
                 .filter(|i| i.row == r && i.col == c)
                 .map(|i| (i.row, i.col))
                 .collect()
         } else {
-            self.proof_list.iter().map(|i| (i.row, i.col)).collect()
+            self.dialogs.review.proof_list.iter().map(|i| (i.row, i.col)).collect()
         };
         targets.sort();
         targets.dedup();
@@ -21057,7 +20396,7 @@ fn clear_values(&mut self) {
             let sheetcore::model::Value::Text(t) = &cell.value else {
                 continue;
             };
-            let fixed = sheetcore::proof::fix_text(t, &self.proof_rules);
+            let fixed = sheetcore::proof::fix_text(t, &self.dialogs.review.proof_rules);
             if fixed.as_str() == t.as_ref() {
                 continue;
             }
@@ -21076,7 +20415,7 @@ fn clear_values(&mut self) {
 
     /// 分级显示设置：明细位置（上/下、左/右）+ 是否显示分级符号
     fn outline_settings_window(&mut self, ctx: &egui::Context) {
-        if !self.outline_set_dlg {
+        if !self.dialogs.formula.outline_set_dlg {
             return;
         }
         let mut open = true;
@@ -21114,7 +20453,7 @@ fn clear_values(&mut self) {
                 });
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::primary_button(ui, "确定").clicked() {
-                        self.outline_set_dlg = false;
+                        self.dialogs.formula.outline_set_dlg = false;
                     }
                 });
                 if do_auto {
@@ -21142,36 +20481,36 @@ fn clear_values(&mut self) {
             );
         }
         if !open {
-            self.outline_set_dlg = false;
+            self.dialogs.formula.outline_set_dlg = false;
         }
     }
 
     /// 按当前范围重扫：整表或选区
     fn proof_rescan(&mut self) {
-        let all = sheetcore::proof::scan(self.wb.sheet(self.sheet_idx), &self.proof_rules);
-        if self.proof_only_sel {
+        let all = sheetcore::proof::scan(self.wb.sheet(self.sheet_idx), &self.dialogs.review.proof_rules);
+        if self.dialogs.review.proof_only_sel {
             let (r1, c1, r2, c2) = self.sel_rect();
-            self.proof_list = all
+            self.dialogs.review.proof_list = all
                 .into_iter()
                 .filter(|i| i.row >= r1 && i.row <= r2 && i.col >= c1 && i.col <= c2)
                 .collect();
         } else {
-            self.proof_list = all;
+            self.dialogs.review.proof_list = all;
         }
     }
 
     fn open_proof(&mut self) {
         self.proof_rescan();
-        self.proof_dlg = true;
-        self.status = if self.proof_list.is_empty() {
+        self.dialogs.review.proof_dlg = true;
+        self.status = if self.dialogs.review.proof_list.is_empty() {
             "没有发现排版问题".into()
         } else {
-            format!("发现 {} 处排版问题", self.proof_list.len())
+            format!("发现 {} 处排版问题", self.dialogs.review.proof_list.len())
         };
     }
 
     fn proof_window(&mut self, ctx: &egui::Context) {
-        if !self.proof_dlg {
+        if !self.dialogs.review.proof_dlg {
             return;
         }
         let mut open = true;
@@ -21185,52 +20524,52 @@ fn clear_values(&mut self) {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     changed |= ui
-                        .checkbox(&mut self.proof_only_sel, "只查选区")
+                        .checkbox(&mut self.dialogs.review.proof_only_sel, "只查选区")
                         .on_hover_text("不勾就查整张表")
                         .changed();
                     if ui
-                        .checkbox(&mut self.prefs.proof_group, "按类型分组")
+                        .checkbox(&mut self.app.prefs.proof_group, "按类型分组")
                         .changed()
                     {
-                        self.prefs.save();
+                        self.app.prefs.save();
                         changed = true;
                     }
                     ui.separator();
                     changed |= ui
-                        .checkbox(&mut self.proof_rules.double_space, "多个空格")
+                        .checkbox(&mut self.dialogs.review.proof_rules.double_space, "多个空格")
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.proof_rules.edge_space, "首尾空格")
+                        .checkbox(&mut self.dialogs.review.proof_rules.edge_space, "首尾空格")
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.proof_rules.full_width, "全角字母数字")
+                        .checkbox(&mut self.dialogs.review.proof_rules.full_width, "全角字母数字")
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.proof_rules.repeat_punct, "重复标点")
+                        .checkbox(&mut self.dialogs.review.proof_rules.repeat_punct, "重复标点")
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.proof_rules.half_punct, "中文里的半角标点")
+                        .checkbox(&mut self.dialogs.review.proof_rules.half_punct, "中文里的半角标点")
                         .changed();
                 });
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!(
                         "当前表共 {} 处（点一行跳到那个单元格）",
-                        self.proof_list.len()
+                        self.dialogs.review.proof_list.len()
                     ))
                     .size(11.0)
                     .color(theme::palette().text_weak),
                 );
                 ui.add_space(2.0);
-                if self.proof_list.is_empty() {
+                if self.dialogs.review.proof_list.is_empty() {
                     ui.label(egui::RichText::new("没有发现排版问题。").size(12.0));
                 } else {
                     enum ProofRow {
                         Header(sheetcore::proof::ProofKind, usize),
                         Item(usize),
                     }
-                    let group_mode = self.prefs.proof_group;
-                    let mut order_idx: Vec<usize> = (0..self.proof_list.len()).collect();
+                    let group_mode = self.app.prefs.proof_group;
+                    let mut order_idx: Vec<usize> = (0..self.dialogs.review.proof_list.len()).collect();
                     if group_mode {
                         let order = |k: sheetcore::proof::ProofKind| -> u8 {
                             use sheetcore::proof::ProofKind::*;
@@ -21243,7 +20582,7 @@ fn clear_values(&mut self) {
                             }
                         };
                         order_idx.sort_by_key(|&idx| {
-                            let i = &self.proof_list[idx];
+                            let i = &self.dialogs.review.proof_list[idx];
                             (order(i.kind), i.row, i.col)
                         });
                     }
@@ -21251,7 +20590,7 @@ fn clear_values(&mut self) {
                         Vec::with_capacity(order_idx.len() + if group_mode { 5 } else { 0 });
                     if group_mode {
                         let mut counts = [0usize; 5];
-                        for it in &self.proof_list {
+                        for it in &self.dialogs.review.proof_list {
                             let k = match it.kind {
                                 sheetcore::proof::ProofKind::EdgeSpace => 0,
                                 sheetcore::proof::ProofKind::DoubleSpace => 1,
@@ -21263,7 +20602,7 @@ fn clear_values(&mut self) {
                         }
                         let mut last_kind: Option<sheetcore::proof::ProofKind> = None;
                         for idx in order_idx {
-                            let k = self.proof_list[idx].kind;
+                            let k = self.dialogs.review.proof_list[idx].kind;
                             if last_kind != Some(k) {
                                 let ki = match k {
                                     sheetcore::proof::ProofKind::EdgeSpace => 0,
@@ -21300,7 +20639,7 @@ fn clear_values(&mut self) {
                                         );
                                     }
                                     ProofRow::Item(idx) => {
-                                        let it = &self.proof_list[idx];
+                                        let it = &self.dialogs.review.proof_list[idx];
                                         let row_resp = ui.horizontal(|ui| {
                                             if ui
                                                 .add_sized(
@@ -21369,7 +20708,7 @@ fn clear_values(&mut self) {
                 ui_kit::footer(ui, |ui| {
                     if ui
                         .add_enabled(
-                            !self.proof_list.is_empty(),
+                            !self.dialogs.review.proof_list.is_empty(),
                             egui::Button::new("修正全部"),
                         )
                         .on_hover_text("按当前规则修掉列表里的所有问题（可撤销）")
@@ -21379,7 +20718,7 @@ fn clear_values(&mut self) {
                     }
                     if ui
                         .add_enabled(
-                            !self.proof_list.is_empty(),
+                            !self.dialogs.review.proof_list.is_empty(),
                             egui::Button::new("修正此单元格"),
                         )
                         .clicked()
@@ -21390,7 +20729,7 @@ fn clear_values(&mut self) {
                         self.proof_rescan();
                     }
                     if ui_kit::primary_button(ui, "关闭").clicked() {
-                        self.proof_dlg = false;
+                        self.dialogs.review.proof_dlg = false;
                     }
                 });
             });
@@ -21402,8 +20741,8 @@ fn clear_values(&mut self) {
         } else if fix_one {
             self.proof_apply_fix(true);
         } else if changed {
-            self.proof_list =
-                sheetcore::proof::scan(self.wb.sheet(self.sheet_idx), &self.proof_rules);
+            self.dialogs.review.proof_list =
+                sheetcore::proof::scan(self.wb.sheet(self.sheet_idx), &self.dialogs.review.proof_rules);
         }
         if let Some((r, c)) = jump {
             self.sel = (r, c);
@@ -21411,15 +20750,15 @@ fn clear_values(&mut self) {
             self.ensure_visible();
         }
         if !open {
-            self.proof_dlg = false;
+            self.dialogs.review.proof_dlg = false;
         }
     }
 
     /// 中文简繁转换：把选区里的文本单元格整段转换（词组优先，见 core::zhconv）
     fn zh_convert(&mut self, to_trad: bool, variant: sheetcore::zhconv::Variant) {
-        if to_trad && self.prefs.zh_variant != ui_prefs::variant_to_u8(variant) {
-            self.prefs.zh_variant = ui_prefs::variant_to_u8(variant);
-            self.prefs.save();
+        if to_trad && self.app.prefs.zh_variant != ui_prefs::variant_to_u8(variant) {
+            self.app.prefs.zh_variant = ui_prefs::variant_to_u8(variant);
+            self.app.prefs.save();
         }
         if self.edit_blocked() {
             return;
@@ -21917,10 +21256,10 @@ fn clear_selection(&mut self) {
         } else {
             self.write_preflight(&keys, "设置格式")
         };
-        let extra_sheets: Vec<usize> = if self.selected_sheets.len() > 1
-            && self.selected_sheets.contains(&self.sheet_idx)
+        let extra_sheets: Vec<usize> = if self.interaction.selected_sheets.len() > 1
+            && self.interaction.selected_sheets.contains(&self.sheet_idx)
         {
-            self.selected_sheets
+            self.interaction.selected_sheets
                 .iter()
                 .copied()
                 .filter(|&si| si != self.sheet_idx && si < self.wb.sheets.len())
@@ -22031,12 +21370,12 @@ fn clear_selection(&mut self) {
                 })
                 .collect();
             if matching_merges.is_empty() {
-                self.merge_pending = None;
+                self.editor.merge_pending = None;
                 self.status = "所选区域没有合并单元格".into();
                 return;
             }
             if rects.iter().any(|&r| self.rect_overlaps_pivot_merges(self.sheet_idx, r)) {
-                self.merge_pending = None;
+                self.editor.merge_pending = None;
                 self.status = "不能取消数据透视表内置的合并单元格".into();
                 return;
             }
@@ -22068,7 +21407,7 @@ fn clear_selection(&mut self) {
             if !self.write_preflight(&gate_keys, "取消合并") {
                 return;
             }
-            self.merge_pending = None;
+            self.editor.merge_pending = None;
             let before_merges = self.wb.sheet(self.sheet_idx).merges.clone();
             let single_anchor_merge = if self.sel == self.sel_end && self.doc.view.extra_sel.is_empty() {
                 self.wb.sheet(self.sheet_idx).merge_at(self.sel.0, self.sel.1)
@@ -22144,7 +21483,7 @@ fn clear_selection(&mut self) {
             .iter()
             .any(|&m| m == (r1, c1, r2, c2))
         {
-            self.merge_pending = None;
+            self.editor.merge_pending = None;
             self.status = "所选区域已是合并单元格".into();
             return;
         }
@@ -22170,9 +21509,9 @@ fn clear_selection(&mut self) {
             }
         }
         let confirmed = loss > 0
-            && self.merge_pending.as_ref().is_some_and(|p| {
+            && self.editor.merge_pending.as_ref().is_some_and(|p| {
                 !p.across
-                    && p.wb_epoch == self.wb_epoch
+                    && p.wb_epoch == self.workspace.wb_epoch
                     && p.doc_gen == self.doc_gen
                     && p.sheet == self.sheet_idx
                     && p.rect == (r1, c1, r2, c2)
@@ -22186,8 +21525,8 @@ fn clear_selection(&mut self) {
             } else {
                 anchor_disp
             };
-            self.merge_pending = Some(MergePending {
-                wb_epoch: self.wb_epoch,
+            self.editor.merge_pending = Some(MergePending {
+                wb_epoch: self.workspace.wb_epoch,
                 doc_gen: self.doc_gen,
                 sheet: self.sheet_idx,
                 rect: (r1, c1, r2, c2),
@@ -22200,7 +21539,7 @@ fn clear_selection(&mut self) {
             );
             return;
         }
-        self.merge_pending = None;
+        self.editor.merge_pending = None;
         let before_merges = self.wb.sheet(self.sheet_idx).merges.clone();
         let delta_keys: Vec<(u32, u32)> = removed_cells.iter().map(|(r, c, _)| (*r, *c)).collect();
         let deltas = self.txn_begin(&delta_keys);
@@ -22338,9 +21677,9 @@ fn clear_selection(&mut self) {
         }
         let loss = removed_cells.len();
         let confirmed = loss > 0
-            && self.merge_pending.as_ref().is_some_and(|p| {
+            && self.editor.merge_pending.as_ref().is_some_and(|p| {
                 p.across
-                    && p.wb_epoch == self.wb_epoch
+                    && p.wb_epoch == self.workspace.wb_epoch
                     && p.doc_gen == self.doc_gen
                     && p.sheet == self.sheet_idx
                     && p.rect == (r1, c1, r2, c2)
@@ -22348,8 +21687,8 @@ fn clear_selection(&mut self) {
                     && p.removed == removed_cells
             });
         if loss > 0 && !confirmed {
-            self.merge_pending = Some(MergePending {
-                wb_epoch: self.wb_epoch,
+            self.editor.merge_pending = Some(MergePending {
+                wb_epoch: self.workspace.wb_epoch,
                 doc_gen: self.doc_gen,
                 sheet: self.sheet_idx,
                 rect: (r1, c1, r2, c2),
@@ -22362,7 +21701,7 @@ fn clear_selection(&mut self) {
             );
             return;
         }
-        self.merge_pending = None;
+        self.editor.merge_pending = None;
         let before_merges = self.wb.sheet(self.sheet_idx).merges.clone();
         let deltas = self.txn_begin(&keys);
         let mut cleared_keys: Vec<(u32, u32)> = Vec::new();
@@ -22458,7 +21797,7 @@ fn clear_selection(&mut self) {
         if !self.write_preflight(&keys, "合并内容") {
             return;
         }
-        self.merge_pending = None;
+        self.editor.merge_pending = None;
         let mut parts: Vec<String> = Vec::new();
         {
             let sh = self.wb.sheet(self.sheet_idx);
@@ -22610,7 +21949,7 @@ fn clear_selection(&mut self) {
         if !self.write_preflight(&keys, "拆分并填充内容") {
             return;
         }
-        self.merge_pending = None;
+        self.editor.merge_pending = None;
         let before_merges = self.wb.sheet(self.sheet_idx).merges.clone();
         let deltas = self.txn_begin(&keys);
         let mut filled_cells: Vec<(u32, u32)> = Vec::new();
@@ -22707,7 +22046,7 @@ fn clear_selection(&mut self) {
 
     /// 格式对话框点「确定」：先落格式，再执行挂起的合并动作。
     fn commit_fmt_merge(&mut self) {
-        if let Some(on) = self.fmt_merge_pending.take() {
+        if let Some(on) = self.dialogs.format.fmt_merge_pending.take() {
             self.toggle_merge(on);
         }
     }
@@ -22911,10 +22250,10 @@ fn clear_selection(&mut self) {
 
     /// 格式刷：把源区域样式（含同簿跨表、合并格与条件格式）按行列重复铺到当前选区，支持撤销。
     fn apply_format_painter(&mut self) {
-        let Some(p) = self.format_painter.clone() else { return };
-        if p.wb_epoch != self.wb_epoch {
-            self.format_painter = None;
-            self.painter_double = false;
+        let Some(p) = self.clipboard.format_painter.clone() else { return };
+        if p.wb_epoch != self.workspace.wb_epoch {
+            self.clipboard.format_painter = None;
+            self.clipboard.painter_double = false;
             self.status = "文档已切换，格式刷已取消".into();
             return;
         }
@@ -22931,7 +22270,7 @@ fn clear_selection(&mut self) {
         let sh = (sr2 - sr1 + 1) as u32;
         let sw = (sc2 - sc1 + 1) as u32;
         if sh == 0 || sw == 0 {
-            self.format_painter = None;
+            self.clipboard.format_painter = None;
             return;
         }
         let si = self.sheet_idx;
@@ -22978,7 +22317,7 @@ fn clear_selection(&mut self) {
             if p.continuous {
                 self.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
             } else {
-                self.format_painter = None;
+                self.clipboard.format_painter = None;
                 self.status = "已套用格式".into();
             }
             return;
@@ -23070,7 +22409,7 @@ fn clear_selection(&mut self) {
         if p.continuous {
             self.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
         } else {
-            self.format_painter = None;
+            self.clipboard.format_painter = None;
             self.status = "已套用格式".into();
         }
     }
@@ -23082,7 +22421,7 @@ fn clear_selection(&mut self) {
     /// 打开时盖住功能区和表格，标题栏保留。
     /// 富文本：选中文字后加粗/斜体/下划线/删除线/上下标/改色/改字号，带实时预览、保护守卫与撤销
     fn rich_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.rich_dlg.take() else { return };
+        let Some(mut d) = self.dialogs.cell_sheet.rich_dlg.take() else { return };
         let mut open = true;
         let mut apply = false;
         ui_kit::window(ctx, "富文本", 480.0).open(&mut open).show(ctx, |ui| {
@@ -23269,7 +22608,7 @@ fn clear_selection(&mut self) {
                 sheet.rich_dirty = true;
             }
             if let Some(original) = original {
-                if !self.submit_room_paste(original, false, true) { self.rich_dlg = Some(d); }
+                if !self.submit_room_paste(original, false, true) { self.dialogs.cell_sheet.rich_dlg = Some(d); }
                 return;
             }
             self.commit_meta_tx(
@@ -23289,7 +22628,7 @@ fn clear_selection(&mut self) {
             open = false;
         }
         if open {
-            self.rich_dlg = Some(d);
+            self.dialogs.cell_sheet.rich_dlg = Some(d);
         }
     }
 
@@ -23312,8 +22651,8 @@ fn clear_selection(&mut self) {
         } else {
             (String::new(), String::new())
         };
-        self.link_err.clear();
-        self.hyper_dlg = Some((url, text, tooltip));
+        self.dialogs.formula.link_err.clear();
+        self.dialogs.cell_sheet.hyper_dlg = Some((url, text, tooltip));
     }
 
     /// 提取 `=HYPERLINK(link_location, [friendly_name])` 公式单元格的可跳转目标
@@ -23413,7 +22752,7 @@ fn clear_selection(&mut self) {
 
     /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）
     fn hyperlink_dialog(&mut self, ctx: &egui::Context) {
-        let Some((mut url, mut text, mut tooltip)) = self.hyper_dlg.take() else { return };
+        let Some((mut url, mut text, mut tooltip)) = self.dialogs.cell_sheet.hyper_dlg.take() else { return };
         let has_existing = self.wb.sheet(self.sheet_idx).hyperlinks.contains_key(&self.sel);
         let mut open = true;
         let mut apply = false;
@@ -23441,8 +22780,8 @@ fn clear_selection(&mut self) {
                             .hint_text("可选：悬停时显示的提示文字"),
                     );
                 });
-                if !self.link_err.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(190, 40, 40), &self.link_err);
+                if !self.dialogs.formula.link_err.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(190, 40, 40), &self.dialogs.formula.link_err);
                 }
                 ui_kit::footer(ui, |ui| {
                     if has_existing && ui_kit::secondary_button(ui, "移除链接").clicked() {
@@ -23485,22 +22824,22 @@ fn clear_selection(&mut self) {
                     self.status = format!("已移除 {} 的超链接", cell_name(r, c));
                 }
             }
-            self.hyper_dlg = None;
-            self.link_err.clear();
+            self.dialogs.cell_sheet.hyper_dlg = None;
+            self.dialogs.formula.link_err.clear();
             return;
         }
         if apply {
             let url = url.trim().to_string();
             if url.is_empty() {
-                self.link_err = "地址不能为空".into();
+                self.dialogs.formula.link_err = "地址不能为空".into();
             } else {
                 let (r, c) = self.sel;
                 let si = self.sheet_idx;
                 let show = if text.trim().is_empty() { url.clone() } else { text.trim().to_string() };
                 let tip = tooltip.trim().to_string();
                 if !self.write_preflight(&[(r, c)], "插入超链接") {
-                    self.hyper_dlg = None;
-                    self.link_err.clear();
+                    self.dialogs.cell_sheet.hyper_dlg = None;
+                    self.dialogs.formula.link_err.clear();
                     return;
                 }
                 let before_link = self.wb.sheet(si).hyperlinks.get(&(r, c)).cloned();
@@ -23549,16 +22888,16 @@ fn clear_selection(&mut self) {
                 );
                 self.recalc_and_broadcast(&[(si, r, c)]);
                 self.status = format!("已插入超链接 {}", url);
-                self.hyper_dlg = None;
-                self.link_err.clear();
+                self.dialogs.cell_sheet.hyper_dlg = None;
+                self.dialogs.formula.link_err.clear();
                 return;
             }
         }
         if close || !open {
-            self.hyper_dlg = None;
-            self.link_err.clear();
+            self.dialogs.cell_sheet.hyper_dlg = None;
+            self.dialogs.formula.link_err.clear();
         } else {
-            self.hyper_dlg = Some((url, text, tooltip));
+            self.dialogs.cell_sheet.hyper_dlg = Some((url, text, tooltip));
         }
     }
 
@@ -23696,25 +23035,25 @@ fn clear_selection(&mut self) {
         sheetcore::errors::scan_wb(&self.wb, self.sheet_idx)
             .into_iter()
             .filter(|i| match i.kind {
-                sheetcore::errors::IssueKind::NumberAsText => self.ec.check_text,
-                _ => self.ec.check_errors,
+                sheetcore::errors::IssueKind::NumberAsText => self.app.ec.check_text,
+                _ => self.app.ec.check_errors,
             })
             .collect()
     }
 
     /// 打开错误检查：重扫一遍当前表
     fn open_error_check(&mut self) {
-        self.error_list = self.scan_issues();
-        self.error_dlg = true;
-        self.status = if self.error_list.is_empty() {
+        self.dialogs.formula.error_list = self.scan_issues();
+        self.dialogs.formula.error_dlg = true;
+        self.status = if self.dialogs.formula.error_list.is_empty() {
             "这张表没发现错误".into()
         } else {
-            format!("找到 {} 处问题", self.error_list.len())
+            format!("找到 {} 处问题", self.dialogs.formula.error_list.len())
         };
     }
 
     fn error_window(&mut self, ctx: &egui::Context) {
-        if !self.error_dlg {
+        if !self.dialogs.formula.error_dlg {
             return;
         }
         let mut open = true;
@@ -23730,26 +23069,26 @@ fn clear_selection(&mut self) {
                 ui.label(
                     egui::RichText::new(format!(
                         "当前表共 {} 处（点一行跳到那个单元格）",
-                        self.error_list.len()
+                        self.dialogs.formula.error_list.len()
                     ))
                     .size(11.0)
                     .color(theme::palette().text_weak),
                 );
                 ui.add_space(4.0);
-                if self.error_list.is_empty() {
+                if self.dialogs.formula.error_list.is_empty() {
                     ui.label(egui::RichText::new("没有发现错误。").size(12.0));
                 }
-                if !self.error_list.is_empty() {
+                if !self.dialogs.formula.error_list.is_empty() {
                     egui::ScrollArea::vertical()
                         .max_height(320.0)
                         .auto_shrink([false, true])
                         .show_rows(
                         ui,
                         20.0,
-                        self.error_list.len(),
+                        self.dialogs.formula.error_list.len(),
                         |ui, row_range| {
                             for idx in row_range {
-                                let it = &self.error_list[idx];
+                                let it = &self.dialogs.formula.error_list[idx];
                                 ui.horizontal(|ui| {
                                     let addr = cell_name(it.row, it.col);
                                     if ui
@@ -23788,7 +23127,7 @@ fn clear_selection(&mut self) {
                 }
                 ui.add_space(6.0);
                 let has_num_as_text = self
-                    .error_list
+                    .dialogs.formula.error_list
                     .iter()
                     .any(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText);
                 ui_kit::footer(ui, |ui| {
@@ -23808,10 +23147,10 @@ fn clear_selection(&mut self) {
                         options_clicked = true;
                     }
                     if ui.button("重新检查").clicked() {
-                        self.error_list = self.scan_issues();
+                        self.dialogs.formula.error_list = self.scan_issues();
                     }
                     if ui_kit::primary_button(ui, "关闭").clicked() {
-                        self.error_dlg = false;
+                        self.dialogs.formula.error_dlg = false;
                     }
                 });
             });
@@ -23822,13 +23161,13 @@ fn clear_selection(&mut self) {
         }
         if convert_nums {
             let targets: Vec<(u32, u32)> = self
-                .error_list
+                .dialogs.formula.error_list
                 .iter()
                 .filter(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText)
                 .map(|it| (it.row, it.col))
                 .collect();
             self.convert_text_cells_to_numbers(&targets);
-            self.error_list = self.scan_issues();
+            self.dialogs.formula.error_list = self.scan_issues();
         }
         if ignore_sel {
             let (r, c) = self.sel;
@@ -23851,15 +23190,15 @@ fn clear_selection(&mut self) {
                     Vec::new(),
                 );
             }
-            if self.error_marks.remove(&(r, c)) {
-                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            if self.caches.error_marks.remove(&(r, c)) {
+                self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
             }
-            self.error_list = self.scan_issues();
+            self.dialogs.formula.error_list = self.scan_issues();
             self.status = format!("已忽略 {} 的错误", sheetcore::model::cell_name(r, c));
         }
         if ignore_all {
             let si = self.sheet_idx;
-            let all: Vec<(u32, u32)> = self.error_list.iter().map(|i| (i.row, i.col)).collect();
+            let all: Vec<(u32, u32)> = self.dialogs.formula.error_list.iter().map(|i| (i.row, i.col)).collect();
             let mut diffs = Vec::new();
             {
                 let sh = self.wb.sheet_mut(si);
@@ -23890,15 +23229,15 @@ fn clear_selection(&mut self) {
                 self.doc_gen = self.doc_gen.wrapping_add(1);
             }
             let n = all.len();
-            if !self.error_marks.is_empty() {
-                self.error_marks.clear();
-                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            if !self.caches.error_marks.is_empty() {
+                self.caches.error_marks.clear();
+                self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
             }
-            self.error_list.clear();
+            self.dialogs.formula.error_list.clear();
             self.status = format!("已忽略 {n} 处错误");
         }
         if options_clicked {
-            self.ec_options = true;
+            self.dialogs.formula.ec_options = true;
         }
         if reset_ignored {
             let si = self.sheet_idx;
@@ -23931,19 +23270,19 @@ fn clear_selection(&mut self) {
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
             }
-            self.error_list = self.scan_issues();
+            self.dialogs.formula.error_list = self.scan_issues();
             self.status = "已重置忽略的错误".into();
         }
         if !open {
-            self.error_dlg = false;
+            self.dialogs.formula.error_dlg = false;
         }
     }
 
     /// O(1) 检查单个单元格的错误检查类型（供网格「!」浮标使用，不扫描整表）。
     fn issue_at_cell(&self, r: u32, c: u32) -> Option<sheetcore::errors::IssueKind> {
         sheetcore::errors::issue_at(&self.wb,self.sheet_idx,r,c).filter(|kind| match kind {
-            sheetcore::errors::IssueKind::NumberAsText => self.ec.check_text,
-            _ => self.ec.check_errors,
+            sheetcore::errors::IssueKind::NumberAsText => self.app.ec.check_text,
+            _ => self.app.ec.check_errors,
         })
     }
 
@@ -24033,8 +23372,8 @@ fn clear_selection(&mut self) {
                 self.wb.sheet_mut(si).set_style(r, c, new_sid);
                 style_wire.push((r, c, st));
             }
-            if self.error_marks.remove(&(r, c)) {
-                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            if self.caches.error_marks.remove(&(r, c)) {
+                self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
             }
             converted.push((si, r, c));
         }
@@ -24051,7 +23390,7 @@ fn clear_selection(&mut self) {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
-        self.error_badge_open = false;
+        self.chrome.error_badge_open = false;
         self.status = format!("已将 {} 个文本型数字转换为数值", converted.len());
         converted.len()
     }
@@ -24059,7 +23398,7 @@ fn clear_selection(&mut self) {
     /// 活动单元格带错误检查绿三角时，在旁绘出可点击的黄色「!」浮标与快捷处理菜单。
     fn draw_error_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
         let Some(kind) = self.issue_at_cell(self.sel.0, self.sel.1) else {
-            self.error_badge_open = false;
+            self.chrome.error_badge_open = false;
             return;
         };
         let screen = ctx.screen_rect();
@@ -24068,7 +23407,7 @@ fn clear_selection(&mut self) {
             anchor.y.clamp(screen.top() + 40.0, (screen.bottom() - 32.0).max(40.0)),
         );
         let mut toggle = false;
-        let is_open = self.error_badge_open;
+        let is_open = self.chrome.error_badge_open;
         egui::Area::new(egui::Id::new("err_check_badge"))
             .order(egui::Order::Foreground)
             .fixed_pos(btn_pos)
@@ -24098,10 +23437,10 @@ fn clear_selection(&mut self) {
                 }
             });
         if toggle {
-            self.error_badge_open = !self.error_badge_open;
+            self.chrome.error_badge_open = !self.chrome.error_badge_open;
             return;
         }
-        if !self.error_badge_open {
+        if !self.chrome.error_badge_open {
             return;
         }
         let pop_pos = egui::pos2(
@@ -24137,7 +23476,7 @@ fn clear_selection(&mut self) {
         match act {
             1 => {
                 self.convert_selection_text_to_numbers();
-                self.error_badge_open = false;
+                self.chrome.error_badge_open = false;
             }
             2 => {
                 let si = self.sheet_idx;
@@ -24149,12 +23488,12 @@ fn clear_selection(&mut self) {
                     }
                     for r in r1..=r2 {
                         for c in c1..=c2 {
-                            if self.error_marks.contains(&(r, c)) || (r, c) == self.sel {
+                            if self.caches.error_marks.contains(&(r, c)) || (r, c) == self.sel {
                                 if self.wb.sheet_mut(si).ignored_errors.insert((r, c)) {
                                     diffs.push(((r, c), false, true));
                                 }
-                                if self.error_marks.remove(&(r, c)) {
-                                    self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+                                if self.caches.error_marks.remove(&(r, c)) {
+                                    self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
                                 }
                             }
                         }
@@ -24177,11 +23516,11 @@ fn clear_selection(&mut self) {
                     );
                     self.status = format!("已忽略 {n} 处错误");
                 }
-                self.error_badge_open = false;
+                self.chrome.error_badge_open = false;
             }
             3 => {
-                self.ec_options = true;
-                self.error_badge_open = false;
+                self.dialogs.formula.ec_options = true;
+                self.chrome.error_badge_open = false;
             }
             _ => {
                 if ctx.input(|i| i.key_pressed(Key::Escape))
@@ -24190,7 +23529,7 @@ fn clear_selection(&mut self) {
                             .input(|i| i.pointer.interact_pos())
                             .is_some_and(|p| !area.response.rect.contains(p)))
                 {
-                    self.error_badge_open = false;
+                    self.chrome.error_badge_open = false;
                 }
             }
         }
@@ -24690,7 +24029,7 @@ fn clear_selection(&mut self) {
 
     /// QAT 撤销 / 重做历史列表弹出窗
     fn draw_undo_history_popup(&mut self, ctx: &egui::Context) {
-        let Some((is_undo, pos)) = self.undo_history_popup else {
+        let Some((is_undo, pos)) = self.chrome.undo_history_popup else {
             return;
         };
         let labels = if is_undo {
@@ -24699,7 +24038,7 @@ fn clear_selection(&mut self) {
             self.undo.redo_labels(30)
         };
         if labels.is_empty() {
-            self.undo_history_popup = None;
+            self.chrome.undo_history_popup = None;
             return;
         }
         let mut pick: Option<usize> = None;
@@ -24753,7 +24092,7 @@ fn clear_selection(&mut self) {
                 });
             });
         if let Some(steps) = pick {
-            self.undo_history_popup = None;
+            self.chrome.undo_history_popup = None;
             self.apply_undo_steps(!is_undo, steps);
         } else if ctx.input(|i| i.key_pressed(Key::Escape))
             || (ctx.input(|i| i.pointer.any_click())
@@ -24761,13 +24100,13 @@ fn clear_selection(&mut self) {
                     .input(|i| i.pointer.interact_pos())
                     .is_some_and(|p| !area.response.rect.contains(p)))
         {
-            self.undo_history_popup = None;
+            self.chrome.undo_history_popup = None;
         }
     }
 
     /// 插入 / 删除单元格移动方向选择对话框（Ctrl+Shift+= / Ctrl+- / 右键单元格…）
     fn shift_cells_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.shift_cells_dlg.clone() else {
+        let Some(mut dlg) = self.dialogs.cell_sheet.shift_cells_dlg.clone() else {
             return;
         };
         let mut open = true;
@@ -24797,7 +24136,7 @@ fn clear_selection(&mut self) {
             });
         });
         if apply {
-            self.shift_cells_dlg = None;
+            self.dialogs.cell_sheet.shift_cells_dlg = None;
             let (r1, c1, r2, c2) = self.sel_rect();
             match (dlg.insert, dlg.choice) {
                 (true, 0) => self.shift_cells(true, true),
@@ -24819,9 +24158,9 @@ fn clear_selection(&mut self) {
                 }),
             }
         } else if !open {
-            self.shift_cells_dlg = None;
+            self.dialogs.cell_sheet.shift_cells_dlg = None;
         } else {
-            self.shift_cells_dlg = Some(dlg);
+            self.dialogs.cell_sheet.shift_cells_dlg = Some(dlg);
         }
     }
 
@@ -24852,7 +24191,7 @@ fn clear_selection(&mut self) {
             c,
             &f,
         );
-        self.eval_formula_dlg = Some(EvalFormulaDlg {
+        self.dialogs.formula.eval_formula_dlg = Some(EvalFormulaDlg {
             sheet_idx: self.sheet_idx,
             row: r,
             col: c,
@@ -24927,7 +24266,7 @@ fn clear_selection(&mut self) {
 
     /// 错误检查选项：背景检查开关、标记颜色、两条规则的开关（Excel「错误检查选项」那一页）
     fn ec_options_window(&mut self, ctx: &egui::Context) {
-        if !self.ec_options {
+        if !self.dialogs.formula.ec_options {
             return;
         }
         let mut open = true;
@@ -24937,7 +24276,7 @@ fn clear_selection(&mut self) {
             .open(&mut open)
             .show(ctx, |ui| {
                 if ui
-                    .checkbox(&mut self.ec.background, "启用背景错误检查（在单元格左上角标出来）")
+                    .checkbox(&mut self.app.ec.background, "启用背景错误检查（在单元格左上角标出来）")
                     .changed()
                 {
                     changed = true;
@@ -24950,9 +24289,9 @@ fn clear_selection(&mut self) {
                         ("蓝", [40, 80, 200]),
                         ("橙", [210, 120, 20]),
                     ] {
-                        let on = self.ec.color == rgb;
+                        let on = self.app.ec.color == rgb;
                         if ui.selectable_label(on, name).clicked() {
-                            self.ec.color = rgb;
+                            self.app.ec.color = rgb;
                             changed = true;
                         }
                         let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
@@ -24968,13 +24307,13 @@ fn clear_selection(&mut self) {
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new("检查规则").font(ui_kit::bold(ui_kit::T_BODY)));
                 if ui
-                    .checkbox(&mut self.ec.check_errors, "公式错误（#DIV/0!、#N/A、#NAME? 等）")
+                    .checkbox(&mut self.app.ec.check_errors, "公式错误（#DIV/0!、#N/A、#NAME? 等）")
                     .changed()
                 {
                     changed = true;
                 }
                 if ui
-                    .checkbox(&mut self.ec.check_text, "数字以文本形式存储")
+                    .checkbox(&mut self.app.ec.check_text, "数字以文本形式存储")
                     .changed()
                 {
                     changed = true;
@@ -24985,7 +24324,7 @@ fn clear_selection(&mut self) {
                 }
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::primary_button(ui, "确定").clicked() {
-                        self.ec_options = false;
+                        self.dialogs.formula.ec_options = false;
                     }
                 });
             });
@@ -25000,20 +24339,20 @@ fn clear_selection(&mut self) {
             self.status = "已重置本表忽略的错误".into();
         }
         if changed {
-            self.ec.save();
-            self.diagnostics.reset_marks();
-            if self.error_dlg {
-                self.error_list = self.scan_issues();
+            self.app.ec.save();
+            self.caches.diagnostics.reset_marks();
+            if self.dialogs.formula.error_dlg {
+                self.dialogs.formula.error_list = self.scan_issues();
             }
         }
         if !open {
-            self.ec_options = false;
+            self.dialogs.formula.ec_options = false;
         }
     }
 
     /// 方案管理器：保存/显示/删除/摘要
     fn scenario_window(&mut self, ctx: &egui::Context) {
-        if !self.scen_dlg {
+        if !self.dialogs.what_if.scen_dlg {
             return;
         }
         let mut open = true;
@@ -25022,7 +24361,7 @@ fn clear_selection(&mut self) {
         let mut do_del = false;
         let mut do_summary = false;
         let list = &self.wb.sheet(self.sheet_idx).scenarios;
-        let mut sel = self.scen_sel;
+        let mut sel = self.dialogs.what_if.scen_sel;
         ui_kit::window(ctx, "方案管理器", 580.0)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -25046,8 +24385,8 @@ fn clear_selection(&mut self) {
                         }
                         if ui.selectable_label(sel == Some(i), label).clicked() {
                             sel = Some(i);
-                            self.scen_name = sc.name.clone();
-                            self.scen_comment = sc.comment.clone();
+                            self.dialogs.what_if.scen_name = sc.name.clone();
+                            self.dialogs.what_if.scen_comment = sc.comment.clone();
                         }
                     }
                 });
@@ -25055,15 +24394,15 @@ fn clear_selection(&mut self) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.add_sized([76.0, 20.0], egui::Label::new("名称:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.scen_name).desired_width(240.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_name).desired_width(240.0));
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([76.0, 20.0], egui::Label::new("备注:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.scen_comment).desired_width(240.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_comment).desired_width(240.0));
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([76.0, 20.0], egui::Label::new("可变单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.scen_range).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_range).desired_width(120.0));
                     ui.label(
                         egui::RichText::new("例如 A1:C3")
                             .size(11.0)
@@ -25072,16 +24411,16 @@ fn clear_selection(&mut self) {
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([76.0, 20.0], egui::Label::new("结果单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.scen_result).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.scen_result).desired_width(120.0));
                     ui.label(
                         egui::RichText::new("可选；摘要里额外列出这些格子在每个方案下的值")
                             .size(11.0)
                             .color(theme::palette().text_weak),
                     );
                 });
-                if !self.scen_msg.is_empty() {
+                if !self.dialogs.what_if.scen_msg.is_empty() {
                     ui.add_space(3.0);
-                    ui.label(egui::RichText::new(&self.scen_msg).size(11.0));
+                    ui.label(egui::RichText::new(&self.dialogs.what_if.scen_msg).size(11.0));
                 }
                 ui_kit::footer(ui, |ui| {
                     if ui.button("添加/修改").clicked() {
@@ -25097,21 +24436,21 @@ fn clear_selection(&mut self) {
                         do_summary = true;
                     }
                     if ui_kit::primary_button(ui, "关闭").clicked() {
-                        self.scen_dlg = false;
+                        self.dialogs.what_if.scen_dlg = false;
                     }
                 });
             });
-        self.scen_sel = sel;
+        self.dialogs.what_if.scen_sel = sel;
         if (do_add || do_del) && !self.write_preflight_op(&[], "编辑方案", sheetcore::protection::ProtOp::EditScenarios) {
-            self.scen_msg = self.status.clone();
+            self.dialogs.what_if.scen_msg = self.status.clone();
             return;
         }
-        let rect = Self::parse_rect(&self.scen_range);
+        let rect = Self::parse_rect(&self.dialogs.what_if.scen_range);
         if do_add {
-            match (rect, self.scen_name.trim().is_empty()) {
+            match (rect, self.dialogs.what_if.scen_name.trim().is_empty()) {
                 (Some(r), false) => {
-                    let name = self.scen_name.trim().to_string();
-                    let comment = self.scen_comment.trim().to_string();
+                    let name = self.dialogs.what_if.scen_name.trim().to_string();
+                    let comment = self.dialogs.what_if.scen_comment.trim().to_string();
                     let sc = match sheetcore::scenarios::capture(
                         self.wb.sheet(self.sheet_idx),
                         &name,
@@ -25119,7 +24458,7 @@ fn clear_selection(&mut self) {
                         r,
                     ) {
                         Ok(sc) => sc,
-                        Err(err) => { self.scen_msg = err.to_string(); return; }
+                        Err(err) => { self.dialogs.what_if.scen_msg = err.to_string(); return; }
                     };
                     let n = sc.cells.len();
                     {
@@ -25136,18 +24475,18 @@ fn clear_selection(&mut self) {
                             self.wb.dirty = true;
                         }
                     }
-                    self.scen_msg = format!("已保存方案「{name}」（{n} 个单元格）");
+                    self.dialogs.what_if.scen_msg = format!("已保存方案「{name}」（{n} 个单元格）");
                     self.status = format!("方案「{name}」已保存");
                 }
-                (None, _) => self.scen_msg = "可变单元格地址写错了（例如 A1:C3）".into(),
-                (_, true) => self.scen_msg = "名称不能为空".into(),
+                (None, _) => self.dialogs.what_if.scen_msg = "可变单元格地址写错了（例如 A1:C3）".into(),
+                (_, true) => self.dialogs.what_if.scen_msg = "名称不能为空".into(),
             }
         }
-        if do_show && let Some(i) = self.scen_sel {
+        if do_show && let Some(i) = self.dialogs.what_if.scen_sel {
             self.show_scenario(i);
         }
         if do_del {
-            if let Some(i) = self.scen_sel {
+            if let Some(i) = self.dialogs.what_if.scen_sel {
                 let removed = {
                     let sh = self.wb.sheet_mut(self.sheet_idx);
                     if i < sh.scenarios.len() {
@@ -25161,23 +24500,23 @@ fn clear_selection(&mut self) {
                 };
                 if let Some(n) = removed {
                     self.wb.dirty = true;
-                    self.scen_sel = None;
-                    self.scen_msg = format!("已删除方案「{n}」");
+                    self.dialogs.what_if.scen_sel = None;
+                    self.dialogs.what_if.scen_msg = format!("已删除方案「{n}」");
                 }
             }
         }
         if do_summary {
-            let res = self.scen_result.trim().to_owned();
+            let res = self.dialogs.what_if.scen_result.trim().to_owned();
             match self.build_scenario_summary(&res) {
                 Ok(name) => {
-                    self.scen_msg = format!("已在「{name}」里生成摘要");
+                    self.dialogs.what_if.scen_msg = format!("已在「{name}」里生成摘要");
                     self.status = format!("方案摘要已生成：{name}");
                 }
-                Err(e) => self.scen_msg = e,
+                Err(e) => self.dialogs.what_if.scen_msg = e,
             }
         }
         if !open {
-            self.scen_dlg = false;
+            self.dialogs.what_if.scen_dlg = false;
         }
     }
 
@@ -25188,7 +24527,7 @@ fn clear_selection(&mut self) {
         keys.sort_unstable();
         keys.dedup();
         if !self.write_preflight(&keys, "显示方案") {
-            self.scen_msg = self.status.clone();
+            self.dialogs.what_if.scen_msg = self.status.clone();
             return;
         }
         let before = self.txn_begin(&keys);
@@ -25207,8 +24546,8 @@ fn clear_selection(&mut self) {
             self.wb.dirty = true;
             self.recalc_and_broadcast(&changed);
         }
-        self.scen_msg = format!("已显示方案「{}」",sc.name);
-        self.status = self.scen_msg.clone();
+        self.dialogs.what_if.scen_msg = format!("已显示方案「{}」",sc.name);
+        self.status = self.dialogs.what_if.scen_msg.clone();
     }
 
     /// "A1:C3" / "A1" → (r1, c1, r2, c2)
@@ -25335,32 +24674,32 @@ fn clear_selection(&mut self) {
     }
 
     fn goal_window(&mut self, ctx: &egui::Context) {
-        if !self.goal_dlg {
+        if !self.dialogs.what_if.goal_dlg {
             return;
         }
         let mut open = true;
         let mut solve = false;
         let mut accept_preview = false;
         let mut revert_preview = false;
-        let has_preview = self.goal_preview.is_some();
+        let has_preview = self.dialogs.what_if.goal_preview.is_some();
         ui_kit::window(ctx, "单变量求解", 430.0)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_sized([84.0, 20.0], egui::Label::new("目标单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.goal_target).desired_width(150.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.goal_target).desired_width(150.0));
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([84.0, 20.0], egui::Label::new("目标值:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.goal_goal).desired_width(150.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.goal_goal).desired_width(150.0));
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([84.0, 20.0], egui::Label::new("可变单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.goal_input).desired_width(150.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.goal_input).desired_width(150.0));
                 });
-                if !self.goal_msg.is_empty() {
+                if !self.dialogs.what_if.goal_msg.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&self.goal_msg).size(11.0));
+                    ui.label(egui::RichText::new(&self.dialogs.what_if.goal_msg).size(11.0));
                 }
                 ui_kit::footer(ui, |ui| {
                     if has_preview {
@@ -25375,13 +24714,13 @@ fn clear_selection(&mut self) {
                             solve = true;
                         }
                         if ui_kit::secondary_button(ui, "取消").clicked() {
-                            self.goal_dlg = false;
+                            self.dialogs.what_if.goal_dlg = false;
                         }
                     }
                 });
             });
         if accept_preview {
-            if let Some((si, vr, vc, orig, found_x, _)) = self.goal_preview.take() {
+            if let Some((si, vr, vc, orig, found_x, _)) = self.dialogs.what_if.goal_preview.take() {
                 let after = self.wb.sheet(si).get(vr, vc).map(|c| c.into_owned()).unwrap_or_default();
                 let st_id = self.wb.sheet(si).style_of(vr, vc);
                 let delta = sheetcore::undo::CellDelta {
@@ -25398,12 +24737,12 @@ fn clear_selection(&mut self) {
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.status = format!("已接受单变量求解：{} = {:.6}", sheetcore::model::cell_name(vr, vc), found_x);
-                self.goal_dlg = false;
+                self.dialogs.what_if.goal_dlg = false;
             }
             return;
         }
-        if revert_preview || (!open && self.goal_preview.is_some()) {
-            if let Some((si, vr, vc, orig, _, _)) = self.goal_preview.take() {
+        if revert_preview || (!open && self.dialogs.what_if.goal_preview.is_some()) {
+            if let Some((si, vr, vc, orig, _, _)) = self.dialogs.what_if.goal_preview.take() {
                 let sh = self.wb.sheet_mut(si);
                 match orig {
                     Some(c) => sh.set(vr, vc, c),
@@ -25413,25 +24752,25 @@ fn clear_selection(&mut self) {
                 }
                 self.recalc_all_and_deps_adaptive();
                 self.doc_gen = self.doc_gen.wrapping_add(1);
-                self.goal_msg = "已还原可变单元格原值".into();
+                self.dialogs.what_if.goal_msg = "已还原可变单元格原值".into();
                 self.status = "单变量求解已取消并还原原值".into();
             }
             if !open {
-                self.goal_dlg = false;
+                self.dialogs.what_if.goal_dlg = false;
             }
             return;
         }
         if solve {
-            let t = Self::parse_addr(&self.goal_target);
-            let v = Self::parse_addr(&self.goal_input);
-            let goal = self.goal_goal.trim().parse::<f64>();
+            let t = Self::parse_addr(&self.dialogs.what_if.goal_target);
+            let v = Self::parse_addr(&self.dialogs.what_if.goal_input);
+            let goal = self.dialogs.what_if.goal_goal.trim().parse::<f64>();
             match (t, v, goal) {
                 (Some((tr, tc)), Some((vr, vc)), Ok(g)) => {
                     let big_wb = !cfg!(test)
                         && self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() > 2_000;
                     if big_wb {
                         let Some(orig) = self.cell_num(vr, vc) else {
-                            self.goal_msg = "可变单元格里必须是一个数字".into();
+                            self.dialogs.what_if.goal_msg = "可变单元格里必须是一个数字".into();
                             return;
                         };
                         let uid = self.doc_uid;
@@ -25444,7 +24783,7 @@ fn clear_selection(&mut self) {
                         };
                         let (tx, rx) = std::sync::mpsc::channel();
                         self.doc.calc.bg_goal_seek_rx = Some(rx);
-                        self.goal_msg = "正在后台迭代求解…".into();
+                        self.dialogs.what_if.goal_msg = "正在后台迭代求解…".into();
                         self.status = "正在后台执行单变量求解…".into();
                         let wake = ctx.clone();
                         std::thread::spawn(move || {
@@ -25531,8 +24870,8 @@ fn clear_selection(&mut self) {
                                     Value::Number(v) => v,
                                     _ => g,
                                 };
-                                self.goal_preview = Some((si, vr, vc, orig_cell, x, achieved));
-                                self.goal_msg = format!(
+                                self.dialogs.what_if.goal_preview = Some((si, vr, vc, orig_cell, x, achieved));
+                                self.dialogs.what_if.goal_msg = format!(
                                     "求解预览：{} = {:.6}（目标值 {:.6}，当前值 {:.6}）。请点击「接受结果」或「还原原值」。",
                                     sheetcore::model::cell_name(vr, vc),
                                     x,
@@ -25542,15 +24881,15 @@ fn clear_selection(&mut self) {
                                 self.doc_gen = self.doc_gen.wrapping_add(1);
                                 self.status = format!("单变量求解预览：{} = {:.6}", sheetcore::model::cell_name(vr, vc), x);
                             }
-                            Err(e) => self.goal_msg = e,
+                            Err(e) => self.dialogs.what_if.goal_msg = e,
                         }
                     }
                 }
-                _ => self.goal_msg = "单元格地址或目标值写错了".into(),
+                _ => self.dialogs.what_if.goal_msg = "单元格地址或目标值写错了".into(),
             }
         }
         if !open {
-            self.goal_dlg = false;
+            self.dialogs.what_if.goal_dlg = false;
         }
     }
 
@@ -25657,7 +24996,7 @@ fn clear_selection(&mut self) {
     }
 
     fn dtable_window(&mut self, ctx: &egui::Context) {
-        if !self.dtable_dlg {
+        if !self.dialogs.what_if.dtable_dlg {
             return;
         }
         let mut open = true;
@@ -25677,53 +25016,53 @@ fn clear_selection(&mut self) {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add_sized([110.0, 20.0], egui::Label::new("行输入单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dtable_row).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.dtable_row).desired_width(120.0));
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([110.0, 20.0], egui::Label::new("列输入单元格:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dtable_col).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.what_if.dtable_col).desired_width(120.0));
                 });
-                if !self.dtable_msg.is_empty() {
+                if !self.dialogs.what_if.dtable_msg.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&self.dtable_msg).size(11.0));
+                    ui.label(egui::RichText::new(&self.dialogs.what_if.dtable_msg).size(11.0));
                 }
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::primary_button(ui, "确定").clicked() {
                         run = true;
                     }
                     if ui_kit::secondary_button(ui, "取消").clicked() {
-                        self.dtable_dlg = false;
+                        self.dialogs.what_if.dtable_dlg = false;
                     }
                 });
             });
         if run {
-            let rin = if self.dtable_row.trim().is_empty() {
+            let rin = if self.dialogs.what_if.dtable_row.trim().is_empty() {
                 None
             } else {
-                Self::parse_addr(&self.dtable_row)
+                Self::parse_addr(&self.dialogs.what_if.dtable_row)
             };
-            let cin = if self.dtable_col.trim().is_empty() {
+            let cin = if self.dialogs.what_if.dtable_col.trim().is_empty() {
                 None
             } else {
-                Self::parse_addr(&self.dtable_col)
+                Self::parse_addr(&self.dialogs.what_if.dtable_col)
             };
             match self.data_table_run(rin, cin) {
                 Ok((label, n)) => {
-                    self.dtable_msg = format!("{label}：已填 {n} 个结果");
+                    self.dialogs.what_if.dtable_msg = format!("{label}：已填 {n} 个结果");
                     self.wb.dirty = true;
                     self.doc_gen = self.doc_gen.wrapping_add(1);
                     self.status = format!("模拟运算表（{label}）：已填 {n} 个结果");
                 }
-                Err(e) => self.dtable_msg = e,
+                Err(e) => self.dialogs.what_if.dtable_msg = e,
             }
         }
         if !open {
-            self.dtable_dlg = false;
+            self.dialogs.what_if.dtable_dlg = false;
         }
     }
 
     fn symbol_window(&mut self, ctx: &egui::Context) {
-        if !self.symbol_dlg {
+        if !self.dialogs.cell_sheet.symbol_dlg {
             return;
         }
         let mut open = true;
@@ -25867,7 +25206,7 @@ fn clear_selection(&mut self) {
             self.status = format!("已插入 {ch}");
         }
         if !open {
-            self.symbol_dlg = false;
+            self.dialogs.cell_sheet.symbol_dlg = false;
         }
     }
 
@@ -25878,17 +25217,17 @@ fn clear_selection(&mut self) {
     fn apply_display_name(&mut self, raw: &str) -> bool {
         let name = clean_user_name(raw);
         if name.is_empty() {
-            self.profile_msg = "显示名称不能为空".into();
+            self.dialogs.collab_chart_app.profile_msg = "显示名称不能为空".into();
             return false;
         }
-        if name == self.my_name {
-            self.profile_msg.clear();
+        if name == self.app.my_name {
+            self.dialogs.collab_chart_app.profile_msg.clear();
             self.status = "显示名称未改变".into();
             return true;
         }
-        self.my_name = name.clone();
-        self.prefs.user_name = name.clone();
-        self.prefs.save();
+        self.app.my_name = name.clone();
+        self.app.prefs.user_name = name.clone();
+        self.app.prefs.save();
         // 名字变了，下一帧必须重发光标，否则别人看到的还是旧名字。
         self.doc.collab.last_cursor = None;
         if let Some(me) = self.doc.collab.peer.as_ref().map(|p| p.site) {
@@ -25903,7 +25242,7 @@ fn clear_selection(&mut self) {
         // 宿主刷新占用卡，后加入的人从卡里读到的也是新名字（优先通知后台心跳线程，避免阻塞 UI 或与后台心跳竞态）。
         if hosting {
             if let Some(hb) = self.doc.collab.host_heartbeat.as_ref() {
-                hb.update_user_name(self.my_name.clone());
+                hb.update_user_name(self.app.my_name.clone());
             } else if let (Some(path), Some(net)) = (self.wb.path.clone(), self.net.as_ref()) {
                 let ips = session_lock::local_lan_ips();
                 let addr = format!("{}:{}", ips[0], net.port);
@@ -25912,7 +25251,7 @@ fn clear_selection(&mut self) {
                     &path,
                     &addr,
                     &hosts,
-                    &self.my_name,
+                    &self.app.my_name,
                     &net.session_id,
                     net.started_ms,
                     &net.lock_secret,
@@ -25922,28 +25261,28 @@ fn clear_selection(&mut self) {
                 self.doc.collab.lock_beat = Some(std::time::Instant::now());
             }
         }
-        for tab in &mut self.tabs {
+        for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
                 if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
-                    hb.update_user_name(self.my_name.clone());
+                    hb.update_user_name(self.app.my_name.clone());
                 }
             }
         }
-        self.profile_msg.clear();
+        self.dialogs.collab_chart_app.profile_msg.clear();
         self.status = format!("显示名称已改为「{name}」");
         true
     }
 
     /// 右上角账户窗口：设置本机在协作/修订里显示的名字。
     fn account_window(&mut self, ctx: &egui::Context) {
-        if !self.profile_open {
+        if !self.dialogs.collab_chart_app.profile_open {
             return;
         }
         let mut open = true;
         let mut save = false;
         let mut about = false;
         let initial = self
-            .my_name
+            .app.my_name
             .chars()
             .next()
             .unwrap_or('U')
@@ -25977,7 +25316,7 @@ fn clear_selection(&mut self) {
                     egui::pos2(card_r.left() + 60.0, card_r.top() + 8.0),
                     egui::pos2(card_r.right() - 14.0, card_r.bottom() - 8.0),
                 );
-                let cur_disp = Self::elide(&self.my_name, 30);
+                let cur_disp = Self::elide(&self.app.my_name, 30);
                 p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(
                     egui::pos2(card_r.left() + 60.0, card_r.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -25996,12 +25335,12 @@ fn clear_selection(&mut self) {
                     12.0,
                     pal.text,
                 );
-                let resp = ui_kit::text_input(ui, &mut self.profile_draft, "输入显示名称");
+                let resp = ui_kit::text_input(ui, &mut self.dialogs.collab_chart_app.profile_draft, "输入显示名称");
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     save = true;
                 }
-                if !self.profile_msg.is_empty() {
-                    ui.colored_label(pal.err_fg, &self.profile_msg);
+                if !self.dialogs.collab_chart_app.profile_msg.is_empty() {
+                    ui.colored_label(pal.err_fg, &self.dialogs.collab_chart_app.profile_msg);
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     open = false;
@@ -26050,21 +25389,21 @@ fn clear_selection(&mut self) {
                     },
                 );
             });
-        let draft = self.profile_draft.clone();
+        let draft = self.dialogs.collab_chart_app.profile_draft.clone();
         if save && self.apply_display_name(&draft) {
-            self.profile_open = false;
+            self.dialogs.collab_chart_app.profile_open = false;
         }
         if about {
-            self.profile_open = false;
-            self.about_open = true;
+            self.dialogs.collab_chart_app.profile_open = false;
+            self.dialogs.collab_chart_app.about_open = true;
         }
         if !open {
-            self.profile_open = false;
+            self.dialogs.collab_chart_app.profile_open = false;
         }
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
-        if !self.about_open {
+        if !self.dialogs.collab_chart_app.about_open {
             return;
         }
         let mut open = true;
@@ -26245,13 +25584,13 @@ fn clear_selection(&mut self) {
                 });
             });
         if !open || close {
-            self.about_open = false;
+            self.dialogs.collab_chart_app.about_open = false;
         }
     }
 
     /// 使用帮助与快捷键指南窗口（独立于「关于」对话框）
     fn help_window(&mut self, ctx: &egui::Context) {
-        if !self.help_open {
+        if !self.dialogs.collab_chart_app.help_open {
             return;
         }
         let mut open = true;
@@ -26360,10 +25699,10 @@ fn clear_selection(&mut self) {
                 );
             });
         if !open || close || open_about {
-            self.help_open = false;
+            self.dialogs.collab_chart_app.help_open = false;
         }
         if open_about {
-            self.about_open = true;
+            self.dialogs.collab_chart_app.about_open = true;
         }
     }
     /// Submit a workbook defined-name edit (Define / Update / Remove / ReplaceAll),
@@ -26390,10 +25729,10 @@ fn clear_selection(&mut self) {
 
     /// 名称管理器：列出/新建/修改/删除定义名称
     fn name_manager_window(&mut self, ctx: &egui::Context) {
-        if !self.name_mgr {
+        if !self.dialogs.formula.name_mgr {
             return;
         }
-        let mut open = self.name_mgr;
+        let mut open = self.dialogs.formula.name_mgr;
         let mut close = false;
         let mut del: Option<usize> = None;
         let mut start_edit: Option<usize> = None;
@@ -26441,16 +25780,16 @@ fn clear_selection(&mut self) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("名称");
-                    ui.add(egui::TextEdit::singleline(&mut self.name_new).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.formula.name_new).desired_width(120.0));
                     ui.label("引用");
-                    ui.add(egui::TextEdit::singleline(&mut self.name_refers).desired_width(200.0));
-                    ui.checkbox(&mut self.name_scope_local, "仅当前工作表");
-                    if ui.button(if self.name_edit_idx.is_some() { "保存" } else { "新建" }).clicked() {
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.formula.name_refers).desired_width(200.0));
+                    ui.checkbox(&mut self.dialogs.formula.name_scope_local, "仅当前工作表");
+                    if ui.button(if self.dialogs.formula.name_edit_idx.is_some() { "保存" } else { "新建" }).clicked() {
                         submit = true;
                     }
                 });
-                if !self.name_err.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(190, 40, 40), &self.name_err);
+                if !self.dialogs.formula.name_err.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(190, 40, 40), &self.dialogs.formula.name_err);
                 }
                 ui.weak("引用写法：Sheet1!$A$1:$B$3，或常量 ={\"甲\";\"乙\"}");
                 ui_kit::footer(ui, |ui| {
@@ -26459,14 +25798,14 @@ fn clear_selection(&mut self) {
                     }
                 });
             });
-        self.name_mgr = open && !close;
+        self.dialogs.formula.name_mgr = open && !close;
         if let Some(i) = start_edit {
             let item = self.wb.names.get(i).cloned();
             if let Some((name, sheet, refers)) = item {
-                self.name_new = name;
-                self.name_refers = refers;
-                self.name_scope_local = sheet == Some(self.sheet_idx);
-                self.name_edit_idx = Some(i);
+                self.dialogs.formula.name_new = name;
+                self.dialogs.formula.name_refers = refers;
+                self.dialogs.formula.name_scope_local = sheet == Some(self.sheet_idx);
+                self.dialogs.formula.name_edit_idx = Some(i);
             }
         }
         if let Some(i) = del {
@@ -26480,18 +25819,18 @@ fn clear_selection(&mut self) {
             }
         }
         if submit {
-            let name = self.name_new.trim().to_string();
-            let refers = self.name_refers.trim().to_string();
+            let name = self.dialogs.formula.name_new.trim().to_string();
+            let refers = self.dialogs.formula.name_refers.trim().to_string();
             let valid = Self::valid_defined_name(&name) && self.valid_name_refers(&refers);
             if !valid {
-                self.name_err = "名称要以字母/下划线开头且不能是 A1/R1C1；引用要写成 Sheet1!$A$1:$B$3、={...} 或 =SUM(...)".into();
+                self.dialogs.formula.name_err = "名称要以字母/下划线开头且不能是 A1/R1C1；引用要写成 Sheet1!$A$1:$B$3、={...} 或 =SUM(...)".into();
             } else {
-                let scope = if self.name_scope_local {
+                let scope = if self.dialogs.formula.name_scope_local {
                     Some(self.sheet_idx)
                 } else {
                     None
                 };
-                let edit_idx = self.name_edit_idx.filter(|&i| i < self.wb.names.len());
+                let edit_idx = self.dialogs.formula.name_edit_idx.filter(|&i| i < self.wb.names.len());
                 let intent = match edit_idx {
                     Some(index) => sheetcore::tx::DefinedNameIntent::Update {
                         index,
@@ -26512,22 +25851,22 @@ fn clear_selection(&mut self) {
                 ) {
                     Ok(changed) => {
                         if changed || self.net.is_none() {
-                            self.name_edit_idx = None;
-                            self.name_err.clear();
-                            self.name_new.clear();
-                            self.name_refers.clear();
+                            self.dialogs.formula.name_edit_idx = None;
+                            self.dialogs.formula.name_err.clear();
+                            self.dialogs.formula.name_new.clear();
+                            self.dialogs.formula.name_refers.clear();
                             if self.net.is_none() {
                                 self.status = "名称已保存".into();
                             }
                         } else {
-                            self.name_err = self.status.clone();
+                            self.dialogs.formula.name_err = self.status.clone();
                         }
                     }
                     Err(sheetcore::tx::TxError::DuplicateDefinedName) => {
-                        self.name_err = "名称已存在".into();
+                        self.dialogs.formula.name_err = "名称已存在".into();
                     }
                     Err(err) => {
-                        self.name_err = err.message().into();
+                        self.dialogs.formula.name_err = err.message().into();
                     }
                 }
             }
@@ -26536,7 +25875,7 @@ fn clear_selection(&mut self) {
 
     /// 工作表保护：设置/撤销密码
     fn protect_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.protect_dlg.take() else { return };
+        let Some(mut d) = self.dialogs.security.protect_dlg.take() else { return };
         if d.scope != (self.doc_uid,self.wb.sheet(self.sheet_idx).identity) { return; }
         let mut open = true;
         let mut apply = false;
@@ -26686,12 +26025,12 @@ fn clear_selection(&mut self) {
         if apply {
             if !d.unprotect && d.pw != d.confirm {
                 d.err = "两次输入的密码不一致".into();
-                self.protect_dlg = Some(d);
+                self.dialogs.security.protect_dlg = Some(d);
                 return;
             }
             if d.unprotect && !self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p|p.verify(&d.pw)) {
                 d.err = "工作表密码不正确".into();
-                self.protect_dlg = Some(d);
+                self.dialogs.security.protect_dlg = Some(d);
                 return;
             }
             let prior_lock = self.wb.protection.as_ref().is_some_and(|p|p.lock_structure);
@@ -26699,7 +26038,7 @@ fn clear_selection(&mut self) {
                 if let Some(wp)=self.wb.protection.as_mut() {
                     if !wp.verify(&d.wb_pw) {
                         d.err = "工作簿结构保护密码不正确".into();
-                        self.protect_dlg = Some(d);
+                        self.dialogs.security.protect_dlg = Some(d);
                         return;
                     }
                     wp.lock_structure=d.lock_wb_structure;
@@ -26737,7 +26076,7 @@ fn clear_selection(&mut self) {
             open = false;
         }
         if open {
-            self.protect_dlg = Some(d);
+            self.dialogs.security.protect_dlg = Some(d);
         }
     }
 
@@ -26780,7 +26119,7 @@ fn clear_selection(&mut self) {
     }
 
     fn view_new_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut name) = self.view_new.clone() else { return };
+        let Some(mut name) = self.dialogs.cell_sheet.view_new.clone() else { return };
         let mut open = true;
         let mut ok = false;
         ui_kit::window(ctx, "新建工作表视图", 360.0)
@@ -26820,14 +26159,14 @@ fn clear_selection(&mut self) {
             }
             ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
             self.status = format!("已保存工作表视图「{}」", name.trim());
-            self.view_new = None;
+            self.dialogs.cell_sheet.view_new = None;
             return;
         }
-        self.view_new = if open { Some(name) } else { None };
+        self.dialogs.cell_sheet.view_new = if open { Some(name) } else { None };
     }
 
     fn views_window(&mut self, ctx: &egui::Context) {
-        if !self.views_open {
+        if !self.dialogs.cell_sheet.views_open {
             return;
         }
         let mut open = true;
@@ -26878,12 +26217,12 @@ fn clear_selection(&mut self) {
             ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
             self.status = "已删除视图".into();
         }
-        self.views_open = open;
+        self.dialogs.cell_sheet.views_open = open;
     }
 
     /// 取消隐藏：列出所有隐藏的表
     fn unhide_window(&mut self, ctx: &egui::Context) {
-        if !self.unhide_open {
+        if !self.dialogs.cell_sheet.unhide_open {
             return;
         }
         let mut open = true;
@@ -26917,7 +26256,7 @@ fn clear_selection(&mut self) {
         if let Some(i) = show_idx {
             if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
                 self.status = "工作簿结构已受保护，无法取消隐藏工作表".into();
-                self.unhide_open = false;
+                self.dialogs.cell_sheet.unhide_open = false;
                 return;
             }
             let sh = self.wb.sheet_mut(i);
@@ -26925,10 +26264,10 @@ fn clear_selection(&mut self) {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.status = format!("已取消隐藏「{}」", self.wb.sheet(i).name);
-            self.unhide_open = false;
+            self.dialogs.cell_sheet.unhide_open = false;
             return;
         }
-        self.unhide_open = open;
+        self.dialogs.cell_sheet.unhide_open = open;
     }
 
     /// UI-16：把工作表移到指定插入位置（0..=len，len 为末尾），可 Ctrl+Z 撤销。
@@ -27108,23 +26447,23 @@ fn clear_selection(&mut self) {
             self.release_lock();
             self.cancel_bg_recalc_on_switch();
             let parked = self.park_current();
-            self.tabs[self.active_tab] = TabSlot::Parked(parked);
-            self.tabs.push(TabSlot::Active);
-            self.active_tab = self.tabs.len() - 1;
+            self.workspace.tabs[self.workspace.active_tab] = TabSlot::Parked(parked);
+            self.workspace.tabs.push(TabSlot::Active);
+            self.workspace.active_tab = self.workspace.tabs.len() - 1;
             self.install_blank_doc_state(new_wb);
             self.reset_editor_state();
             self.doc_uid = next_doc_uid();
             self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
-            self.wb_epoch = self.wb_epoch.wrapping_add(1);
+            self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
             self.load_sheet_view(0);
             self.recalc_all_and_deps_adaptive();
             self.status = format!("已将「{placed}」{}到新工作簿", if copy { "复制" } else { "移动" });
             return true;
         }
-        if target_doc >= self.tabs.len() || target_doc == self.active_tab {
+        if target_doc >= self.workspace.tabs.len() || target_doc == self.workspace.active_tab {
             return false;
         }
-        if let TabSlot::Parked(doc) = &mut self.tabs[target_doc] {
+        if let TabSlot::Parked(doc) = &mut self.workspace.tabs[target_doc] {
             if doc.core.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
                 self.status = format!("目标工作簿「{}」结构已受保护，无法写入工作表", doc.title);
                 return false;
@@ -27148,15 +26487,15 @@ fn clear_selection(&mut self) {
 
     /// UI-16：移动或复制工作表的对话框（支持当前工作簿、其他已打开工作簿及新工作簿）。
     fn sheet_move_window(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.sheet_move_dlg else {
+        let Some(mut d) = self.dialogs.cell_sheet.sheet_move_dlg else {
             return;
         };
         let len = self.wb.sheets.len();
         let src_name = self.wb.sheets.get(d.src).map(|s| s.name.clone()).unwrap_or_default();
         let names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
         let mut doc_choices: Vec<(Option<usize>, String)> = vec![(None, format!("当前工作簿 ({})", self.wb.title()))];
-        for (ti, slot) in self.tabs.iter().enumerate() {
-            if ti != self.active_tab {
+        for (ti, slot) in self.workspace.tabs.iter().enumerate() {
+            if ti != self.workspace.active_tab {
                 if let TabSlot::Parked(p) = slot {
                     doc_choices.push((Some(ti), p.title.clone()));
                 }
@@ -27227,10 +26566,10 @@ fn clear_selection(&mut self) {
             } else {
                 self.move_sheet_to(d.src, d.target)
             };
-            self.sheet_move_dlg = if open && !ok { Some(d) } else { None };
+            self.dialogs.cell_sheet.sheet_move_dlg = if open && !ok { Some(d) } else { None };
             return;
         }
-        self.sheet_move_dlg = if open { Some(d) } else { None };
+        self.dialogs.cell_sheet.sheet_move_dlg = if open { Some(d) } else { None };
     }
 
     /// 标签栏和列表共用的单选行为。公式编辑与向导拾取保留原位置以便跨表取引用。
@@ -27238,7 +26577,7 @@ fn clear_selection(&mut self) {
         if self.wb.sheets.get(idx).is_none_or(|sheet| sheet.hidden) {
             return false;
         }
-        if self.wiz_pick.is_some() {
+        if self.editor.wiz_pick.is_some() {
             if idx != self.sheet_idx {
                 self.remember_sheet_view();
                 self.load_sheet_view(idx);
@@ -27251,8 +26590,8 @@ fn clear_selection(&mut self) {
         if !self.finish_pending_edit() || !self.switch_sheet_view(idx) {
             return false;
         }
-        if !self.selected_sheets.contains(&idx) {
-            self.selected_sheets.clear();
+        if !self.interaction.selected_sheets.contains(&idx) {
+            self.interaction.selected_sheets.clear();
         }
         true
     }
@@ -27272,11 +26611,11 @@ fn clear_selection(&mut self) {
 
     /// UI-16：工作表列表，带搜索定位；大量工作表时不用横向找标签。
     fn sheet_list_window(&mut self, ctx: &egui::Context) {
-        if !self.sheet_list_open {
+        if !self.dialogs.cell_sheet.sheet_list_open {
             return;
         }
         let mut open = true;
-        let mut query = self.sheet_list_query.clone();
+        let mut query = self.dialogs.cell_sheet.sheet_list_query.clone();
         let mut pick: Option<usize> = None;
         ui_kit::window(ctx, "工作表列表", 360.0)
             .open(&mut open)
@@ -27323,7 +26662,7 @@ fn clear_selection(&mut self) {
                     });
                 });
             });
-        self.sheet_list_query = query;
+        self.dialogs.cell_sheet.sheet_list_query = query;
         if let Some(i) = pick {
             if self.activate_sheet_tab(i) {
                 if self.editing.is_none() {
@@ -27332,7 +26671,7 @@ fn clear_selection(&mut self) {
                 open = false;
             }
         }
-        self.sheet_list_open = open;
+        self.dialogs.cell_sheet.sheet_list_open = open;
     }
 
     /// 隐藏当前工作表（至少留一张可见）
@@ -27384,18 +26723,18 @@ fn clear_selection(&mut self) {
     // ---------------------------------------------------------------- 辅助功能 / 批注导航
 
     fn a11y_scan(&mut self) {
-        self.a11y_list = sheetcore::a11y::scan(&self.wb);
-        self.status = format!("辅助功能检查器：{} 项", self.a11y_list.len());
+        self.dialogs.review.a11y_list = sheetcore::a11y::scan(&self.wb);
+        self.status = format!("辅助功能检查器：{} 项", self.dialogs.review.a11y_list.len());
     }
 
     fn a11y_window(&mut self, ctx: &egui::Context) {
-        if !self.a11y_open {
+        if !self.dialogs.review.a11y_open {
             return;
         }
         let mut open = true;
         let mut jump: Option<(usize, (u32, u32))> = None;
         let mut rescan = false;
-        let list = self.a11y_list.clone();
+        let list = self.dialogs.review.a11y_list.clone();
         ui_kit::window(ctx, "辅助功能检查器", 560.0)
             .open(&mut open)
             .resizable(true)
@@ -27461,14 +26800,14 @@ fn clear_selection(&mut self) {
         if let Some((si, (r, c))) = jump {
             let target = si.min(self.wb.sheets.len() - 1);
             if target != self.sheet_idx && !self.switch_sheet_view(target) {
-                self.a11y_open = open;
+                self.dialogs.review.a11y_open = open;
                 return;
             }
             self.sel = (r, c);
             self.sel_end = (r, c);
             self.ensure_visible();
         }
-        self.a11y_open = open;
+        self.dialogs.review.a11y_open = open;
     }
 
     fn broadcast_note_meta(
@@ -27683,8 +27022,8 @@ fn clear_selection(&mut self) {
         if sh.merges.is_empty() {
             return None;
         }
-        if self.cf_inputs.merges.matches(sh) {
-            self.cf_inputs.merges.at(r, c)
+        if self.caches.cf_inputs.merges.matches(sh) {
+            self.caches.cf_inputs.merges.at(r, c)
         } else {
             sh.merge_at(r, c)
         }
@@ -27696,10 +27035,10 @@ fn clear_selection(&mut self) {
             return false;
         }
         let rects = self.sel_rects();
-        if self.cf_inputs.merges.matches(sh) {
+        if self.caches.cf_inputs.merges.matches(sh) {
             return rects
                 .iter()
-                .any(|&(sr1, sc1, sr2, sc2)| self.cf_inputs.merges.has_overlap(sr1, sc1, sr2, sc2));
+                .any(|&(sr1, sc1, sr2, sc2)| self.caches.cf_inputs.merges.has_overlap(sr1, sc1, sr2, sc2));
         }
         sh.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
             rects
@@ -27756,7 +27095,7 @@ fn clear_selection(&mut self) {
     /// 统一打开批注编辑窗口（右键菜单、功能区、顶栏按钮、交互浮签共用）：
     /// 提交挂起格内编辑 -> 合并锚点归一化 -> 锁与保护门禁 -> 锚定到目标格旁自动聚焦 + 请求立即重绘。
     pub(crate) fn open_note_editor(&mut self, ctx: Option<&egui::Context>) {
-        let anchor = self.last_sel_cell_rect.map(|rect| rect.right_top());
+        let anchor = self.interaction.last_sel_cell_rect.map(|rect| rect.right_top());
         self.open_note_editor_at(ctx, anchor);
     }
 
@@ -27779,12 +27118,12 @@ fn clear_selection(&mut self) {
             .and_then(|tc| tc.entries.first().map(|e| e.text.clone()))
             .or_else(|| sh.notes.get(&key).map(|n| n.text.clone()))
             .unwrap_or_default();
-        self.note_edit = Some((r, c, cur));
-        self.note_edit_sheet = self.sheet_idx;
-        self.note_edit_anchor = anchor;
-        self.note_editor_ui.reset();
-        self.note_reply_buf.clear();
-        self.note_focus_requested = true;
+        self.dialogs.note.note_edit = Some((r, c, cur));
+        self.dialogs.note.note_edit_sheet = self.sheet_idx;
+        self.dialogs.note.note_edit_anchor = anchor;
+        self.dialogs.note.note_editor_ui.reset();
+        self.dialogs.note.note_reply_buf.clear();
+        self.dialogs.note.note_focus_requested = true;
         if let Some(ctx) = ctx {
             ctx.request_repaint();
         }
@@ -27828,8 +27167,8 @@ fn clear_selection(&mut self) {
             sh.notes.contains_key(&key) || sh.threads.contains_key(&key)
         };
         if has_cur {
-            if self.show_all_comments {
-                self.show_all_comments = false;
+            if self.app.show_all_comments {
+                self.app.show_all_comments = false;
                 let sid = self.wb.sheet(si).identity;
                 self.doc.comments.pinned_comments.remove(&(sid, key));
                 self.status = format!("已关闭全部显示并隐藏批注 {}", cell_name(r, c));
@@ -28188,7 +27527,7 @@ fn clear_selection(&mut self) {
             aux_col,
         )?;
         let filled = self.apply_flash_fill_plan(si, &plan, "快速填充")?;
-        self.last_flash_fill = Some(FlashFillSession {
+        self.editor.last_flash_fill = Some(FlashFillSession {
             sheet_id: self.wb.sheet(si).identity,
             dst_col: plan.dst_col,
             r1: plan.r1,
@@ -28222,7 +27561,7 @@ fn clear_selection(&mut self) {
 
         // 1) 二次修正迭代：若用户改了上一次 Ctrl+E 填充出的某个单元格再按 Ctrl+E，
         //    自动把“原示例 + 用户修正格”合并为多示例重新推断，覆盖其余自动填充格。
-        if let Some(sess) = self.last_flash_fill.clone() {
+        if let Some(sess) = self.editor.last_flash_fill.clone() {
             if sess.sheet_id == sheet_id
                 && sess.dst_col == anchor.1
                 && anchor.0 >= sess.r1
@@ -28275,7 +27614,7 @@ fn clear_selection(&mut self) {
                                 for w in &plan.writes {
                                     merged_filled.insert(w.row, w.text.clone());
                                 }
-                                self.last_flash_fill = Some(FlashFillSession {
+                                self.editor.last_flash_fill = Some(FlashFillSession {
                                     sheet_id,
                                     dst_col: plan.dst_col,
                                     r1: plan.r1,
@@ -28308,7 +27647,7 @@ fn clear_selection(&mut self) {
                     return;
                 }
                 if let Ok(n) = self.apply_flash_fill_plan(si, &plan, "快速填充") {
-                    self.last_flash_fill = Some(FlashFillSession {
+                    self.editor.last_flash_fill = Some(FlashFillSession {
                         sheet_id,
                         dst_col: plan.dst_col,
                         r1: plan.r1,
@@ -28336,7 +27675,7 @@ fn clear_selection(&mut self) {
                             c2 = c2.min(uc2.max(c1));
                         }
                     }
-                    self.ff_dlg = Some(FlashDlg {
+                    self.dialogs.data.ff_dlg = Some(FlashDlg {
                         range: format!(
                             "{}:{}",
                             sheetcore::model::cell_name(r1, c1),
@@ -28438,7 +27777,7 @@ fn clear_selection(&mut self) {
 
     /// 监视窗口：列出当前表的公式单元格
     fn watch_window(&mut self, ctx: &egui::Context) {
-        if !self.watch_open {
+        if !self.dialogs.formula.watch_open {
             return;
         }
         let mut open = true;
@@ -28504,12 +27843,12 @@ fn clear_selection(&mut self) {
             self.sel_end = (r, c);
             self.ensure_visible();
         }
-        self.watch_open = open;
+        self.dialogs.formula.watch_open = open;
     }
 
     /// 缩放对话框
     fn zoom_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut z) = self.zoom_dlg else { return };
+        let Some(mut z) = self.dialogs.cell_sheet.zoom_dlg else { return };
         let mut open = true;
         let mut ok = false;
         ui_kit::window(ctx, "缩放", 240.0)
@@ -28533,17 +27872,17 @@ fn clear_selection(&mut self) {
             });
         if ok {
             self.set_zoom(z);
-            self.zoom_dlg = None;
+            self.dialogs.cell_sheet.zoom_dlg = None;
         } else if open {
-            self.zoom_dlg = Some(z);
+            self.dialogs.cell_sheet.zoom_dlg = Some(z);
         } else {
-            self.zoom_dlg = None;
+            self.dialogs.cell_sheet.zoom_dlg = None;
         }
     }
 
     /// 列宽/行高对话框（表头右键 → 列宽…/行高…）
     fn size_dialog(&mut self, ctx: &egui::Context) {
-        let Some((is_col, mut value)) = self.size_dlg else { return };
+        let Some((is_col, mut value)) = self.dialogs.cell_sheet.size_dlg else { return };
         let mut open = true;
         let mut apply = false;
         let title = if is_col { "列宽" } else { "行高" };
@@ -28579,7 +27918,7 @@ fn clear_selection(&mut self) {
                         self.set_rows_hidden_undoable(lo, hi, true);
                     }
                 }
-                self.size_dlg = None;
+                self.dialogs.cell_sheet.size_dlg = None;
                 return;
             }
             let (prot_op, prot_label) = if is_col {
@@ -28588,7 +27927,7 @@ fn clear_selection(&mut self) {
                 (sheetcore::protection::ProtOp::FormatRows, "调整行高")
             };
             if self.prot_denied(prot_op, prot_label) {
-                self.size_dlg = None;
+                self.dialogs.cell_sheet.size_dlg = None;
                 return;
             }
             let total_len = targets.len();
@@ -28679,7 +28018,7 @@ fn clear_selection(&mut self) {
                             if (old - value).abs() > 0.01 {
                                 if diffs.len() >= MAX_COLLAB_ROW_META {
                                     self.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
-                                    self.size_dlg = None;
+                                    self.dialogs.cell_sheet.size_dlg = None;
                                     return;
                                 }
                                 diffs.push((r, Some(old), Some(value)));
@@ -28687,7 +28026,7 @@ fn clear_selection(&mut self) {
                             if sh.hidden_rows_user.contains(&r) {
                                 if unhide_rows.len() >= MAX_COLLAB_ROW_META {
                                     self.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
-                                    self.size_dlg = None;
+                                    self.dialogs.cell_sheet.size_dlg = None;
                                     return;
                                 }
                                 unhide_rows.push((r, true, false));
@@ -28767,14 +28106,14 @@ fn clear_selection(&mut self) {
             open = false;
         }
         if !open {
-            self.size_dlg = None;
+            self.dialogs.cell_sheet.size_dlg = None;
         } else {
-            self.size_dlg = Some((is_col, value));
+            self.dialogs.cell_sheet.size_dlg = Some((is_col, value));
         }
     }
 
     fn backstage_ui(&mut self, ctx: &egui::Context) {
-        if !self.backstage {
+        if !self.app.backstage {
             return;
         }
         let screen = ctx.screen_rect();
@@ -28841,7 +28180,7 @@ fn clear_selection(&mut self) {
                         Vec2::new(nav.width() - 20.0, 34.0),
                     );
                     let resp = ui.interact(r, egui::Id::new(("bs_nav", page)), Sense::click());
-                    let active = self.backstage_page == page;
+                    let active = self.app.backstage_page == page;
                     ui_kit::a11y_name(&resp, label, true, Some(active));
                     if active {
                         ui.painter().rect_filled(r, 6.0, selected_fill);
@@ -28879,7 +28218,7 @@ fn clear_selection(&mut self) {
                         } else if page == 8 {
                             action = Some(8);
                         } else {
-                            self.backstage_page = page;
+                            self.app.backstage_page = page;
                         }
                     }
                     y += if page == 7 { 42.0 } else { 37.0 };
@@ -28902,7 +28241,7 @@ fn clear_selection(&mut self) {
                             .and_then(|p| p.file_name())
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_else(|| "未命名.xlsx".into());
-                        match self.backstage_page {
+                        match self.app.backstage_page {
                             0 => {
                                 ui.label(egui::RichText::new("信息").size(26.0).color(bs_pal.text));
                                 ui.add_space(6.0);
@@ -28946,12 +28285,12 @@ fn clear_selection(&mut self) {
                                         .clicked()
                                         && let Some(path) = self.wb.path.as_deref()
                                     {
-                                        self.version_history.open(ctx, path);
+                                        self.app.version_history.open(ctx, path);
                                         close = true;
                                     }
                                     if ui_kit::secondary_button(ui, "文档恢复…").clicked() {
-                                        self.recovery_orphans = recovery::scan_orphaned_entries();
-                                        self.recovery_dlg_open = true;
+                                        self.app.recovery_orphans = recovery::scan_orphaned_entries();
+                                        self.app.recovery_dlg_open = true;
                                         close = true;
                                     }
                                     if ui_kit::secondary_button(ui, "另存为…").clicked() {
@@ -28986,7 +28325,7 @@ fn clear_selection(&mut self) {
                                         self.status = "已取消打开密码，保存后生效".into();
                                     }
                                 } else if ui.button("用密码加密…").clicked() {
-                                    self.enc_dlg = Some((String::new(), String::new(), String::new()));
+                                    self.dialogs.security.enc_dlg = Some((String::new(), String::new(), String::new()));
                                 }
                                 self.draw_backstage_audit_section(ui, &mut close);
 
@@ -29055,8 +28394,8 @@ fn clear_selection(&mut self) {
                                 ui.label(egui::RichText::new("打印").size(26.0).color(bs_pal.text));
                                 ui.add_space(10.0);
                                 if ui_kit::primary_button(ui, "打印预览").clicked() {
-                                    self.preview_page = 0;
-                                    self.print_preview = true;
+                                    self.dialogs.page_setup.preview_page = 0;
+                                    self.dialogs.page_setup.print_preview = true;
                                     close = true;
                                 }
                             }
@@ -29093,18 +28432,18 @@ fn clear_selection(&mut self) {
                                     ui.horizontal(|ui| {
                                         if ui_kit::primary_button(ui, "共享当前文件").clicked() {
                                             self.start_host();
-                                            self.members_open = true;
+                                            self.dialogs.collab_chart_app.members_open = true;
                                             close = true;
                                         }
                                         if ui_kit::secondary_button(ui, "加入其他用户共享的表格…").clicked() {
-                                            self.members_open = true;
+                                            self.dialogs.collab_chart_app.members_open = true;
                                             close = true;
                                         }
                                     });
                                 } else {
                                     let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
                                     let (addr, sec) = self.active_share_addr_and_secret();
-                                    let doc_name = self.tab_title(self.active_tab);
+                                    let doc_name = self.tab_title(self.workspace.active_tab);
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "{} · 在线 {} 人",
@@ -29140,7 +28479,7 @@ fn clear_selection(&mut self) {
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         if ui_kit::primary_button(ui, "打开协作面板").clicked() {
-                                            self.members_open = true;
+                                            self.dialogs.collab_chart_app.members_open = true;
                                             close = true;
                                         }
                                         if ui_kit::secondary_button(ui, if hosting { "停止共享" } else { "断开协作" }).clicked() {
@@ -29176,18 +28515,18 @@ fn clear_selection(&mut self) {
                 close = true;
             }
             Some(6) => {
-                let idx = self.active_tab;
+                let idx = self.workspace.active_tab;
                 self.request_close_tab(idx);
                 close = true;
             }
             Some(7) => {
                 if self.finish_pending_edit() {
-                    self.show_start = true;
+                    self.workspace.show_start = true;
                     close = true;
                 }
             }
             Some(8) => {
-                self.options_dlg_open = true;
+                self.dialogs.collab_chart_app.options_dlg_open = true;
                 close = true;
             }
             Some(k @ 10..=19) => {
@@ -29198,14 +28537,14 @@ fn clear_selection(&mut self) {
             _ => {}
         }
         if close {
-            self.backstage = false;
-            self.ribbon_tab = 1;
+            self.app.backstage = false;
+            self.chrome.ribbon_tab = 1;
         }
     }
 
     /// 「选项」统一偏好设置对话框（主题 / 自动保存与恢复 / 公式与错误检查 / 编辑与滚动 / 协作与更新）
     fn options_dialog(&mut self, ctx: &egui::Context) {
-        if !self.options_dlg_open {
+        if !self.dialogs.collab_chart_app.options_dlg_open {
             return;
         }
         let mut open = true;
@@ -29222,11 +28561,11 @@ fn clear_selection(&mut self) {
                 let pal = theme::palette();
                 ui_kit::dialog_tabs(
                     ui,
-                    &mut self.options_dlg_tab,
+                    &mut self.dialogs.collab_chart_app.options_dlg_tab,
                     &["常规与主题", "保存与恢复", "公式与检查", "更新与协作"],
                 );
                 ui.add_space(6.0);
-                match self.options_dlg_tab {
+                match self.dialogs.collab_chart_app.options_dlg_tab {
                     0 => {
                         dlg_section(ui, "界面主题");
                         let gap = 8.0;
@@ -29237,7 +28576,7 @@ fn clear_selection(&mut self) {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for &t in row {
                                     let sample = theme::palette_for(t);
-                                    let selected = self.prefs.theme == t as u8;
+                                    let selected = self.app.prefs.theme == t as u8;
                                     let (card, resp) = ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
                                     let fill = if selected { pal.accent_tint } else if resp.hovered() { pal.hover } else { pal.card_bg };
                                     ui.painter().rect(card, 5.0, fill,
@@ -29260,7 +28599,7 @@ fn clear_selection(&mut self) {
                                     ui_kit::a11y_name(&resp, t.label(), true, Some(selected));
                                     ui_kit::focus_ring(ui, &resp, card, 5.0);
                                     if resp.clicked() && !selected {
-                                        self.prefs.theme = t as u8;
+                                        self.app.prefs.theme = t as u8;
                                         prefs_dirty = true;
                                     }
                                 }
@@ -29269,13 +28608,13 @@ fn clear_selection(&mut self) {
                         ui.add_space(8.0);
                         dlg_section(ui, "编辑与浏览");
                         if ui
-                            .checkbox(&mut self.prefs.autocomplete, "输入时自动补全本列已有内容")
+                            .checkbox(&mut self.app.prefs.autocomplete, "输入时自动补全本列已有内容")
                             .changed()
                         {
                             prefs_dirty = true;
                         }
                         if ui
-                            .checkbox(&mut self.prefs.smooth_scroll, "使用平滑滚动")
+                            .checkbox(&mut self.app.prefs.smooth_scroll, "使用平滑滚动")
                             .changed()
                         {
                             prefs_dirty = true;
@@ -29283,10 +28622,10 @@ fn clear_selection(&mut self) {
                         ui.label(
                             egui::RichText::new(format!(
                                 "Windows 滚轮设置：{}",
-                                if self.wheel_scroll_lines == u32::MAX {
+                                if self.app.wheel_scroll_lines == u32::MAX {
                                     "每次滚动一屏".to_string()
                                 } else {
-                                    format!("每次滚动 {} 行", self.wheel_scroll_lines)
+                                    format!("每次滚动 {} 行", self.app.wheel_scroll_lines)
                                 }
                             ))
                             .size(11.0)
@@ -29297,18 +28636,18 @@ fn clear_selection(&mut self) {
                         dlg_section(ui, "保存与恢复");
                         if ui
                             .checkbox(
-                                &mut self.prefs.autorecover,
+                                &mut self.app.prefs.autorecover,
                                 "自动保存恢复草稿（含未命名工作簿）",
                             )
                             .changed()
                         {
                             prefs_dirty = true;
                         }
-                        ui.add_enabled_ui(self.prefs.autorecover, |ui| ui.horizontal(|ui| {
+                        ui.add_enabled_ui(self.app.prefs.autorecover, |ui| ui.horizontal(|ui| {
                             ui.label("恢复草稿保存间隔");
-                            let mut secs = self.prefs.autorecover_secs as f64;
+                            let mut secs = self.app.prefs.autorecover_secs as f64;
                             if ui_kit::spin(ui, &mut secs, 10.0, 600.0, 10.0, 72.0) {
-                                self.prefs.autorecover_secs = secs as u32;
+                                self.app.prefs.autorecover_secs = secs as u32;
                                 prefs_dirty = true;
                             }
                             ui.label("秒");
@@ -29316,12 +28655,12 @@ fn clear_selection(&mut self) {
                         ui.add_space(4.0);
                         if ui
                             .checkbox(
-                                &mut self.autosave,
+                                &mut self.app.autosave,
                                 "自动将修改写回已保存的工作簿",
                             )
                             .changed()
                         {
-                            self.prefs.autosave = self.autosave;
+                            self.app.prefs.autosave = self.app.autosave;
                             prefs_dirty = true;
                         }
                         ui.add_space(6.0);
@@ -29331,7 +28670,7 @@ fn clear_selection(&mut self) {
                             do_open_recovery = true;
                         }
                         ui.separator();
-                        if ui.checkbox(&mut self.prefs.local_history, "保存本地版本历史").changed() {
+                        if ui.checkbox(&mut self.app.prefs.local_history, "保存本地版本历史").changed() {
                             prefs_dirty = true;
                         }
                         if ui.add_enabled(self.wb.path.is_some(), egui::Button::new("查看当前工作簿版本历史…")).clicked() {
@@ -29357,26 +28696,26 @@ fn clear_selection(&mut self) {
                         });
                         ui.add_space(8.0);
                         dlg_section(ui, "错误检查");
-                        if ui.checkbox(&mut self.ec.background, "启用后台错误检查").changed() {
+                        if ui.checkbox(&mut self.app.ec.background, "启用后台错误检查").changed() {
                             ec_dirty = true;
                         }
-                        if ui.checkbox(&mut self.ec.check_errors, "检查公式错误值（#DIV/0!、#REF! 等）").changed() {
+                        if ui.checkbox(&mut self.app.ec.check_errors, "检查公式错误值（#DIV/0!、#REF! 等）").changed() {
                             ec_dirty = true;
                         }
-                        if ui.checkbox(&mut self.ec.check_text, "检查以文本形式存储的数字").changed() {
+                        if ui.checkbox(&mut self.app.ec.check_text, "检查以文本形式存储的数字").changed() {
                             ec_dirty = true;
                         }
                     }
                     _ => {
                         dlg_section(ui, "协作显示名");
                         ui.horizontal(|ui| {
-                            let name = egui::RichText::new(&self.my_name).color(pal.text);
+                            let name = egui::RichText::new(&self.app.my_name).color(pal.text);
                             if ui_kit::secondary_button(ui, "修改显示名…").clicked() {
-                                self.profile_draft = self.my_name.clone();
-                                self.profile_msg.clear();
-                                self.profile_open = true;
+                                self.dialogs.collab_chart_app.profile_draft = self.app.my_name.clone();
+                                self.dialogs.collab_chart_app.profile_msg.clear();
+                                self.dialogs.collab_chart_app.profile_open = true;
                             }
-                            ui.add(egui::Label::new(name).truncate()).on_hover_text(&self.my_name);
+                            ui.add(egui::Label::new(name).truncate()).on_hover_text(&self.app.my_name);
                         });
                         ui.add_space(8.0);
                         dlg_section(ui, "版本更新");
@@ -29386,19 +28725,19 @@ fn clear_selection(&mut self) {
                                 do_check_update = true;
                             }
                         });
-                        if !self.prefs.update_snoozed_version.is_empty() {
+                        if !self.app.prefs.update_snoozed_version.is_empty() {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "已暂缓提醒版本 v{}",
-                                        self.prefs.update_snoozed_version
+                                        self.app.prefs.update_snoozed_version
                                     ))
                                     .size(11.0)
                                     .color(pal.text_weak),
                                 );
                                 if ui.small_button("恢复提醒").clicked() {
-                                    self.prefs.update_snoozed_version.clear();
-                                    self.prefs.update_snoozed_until = 0;
+                                    self.app.prefs.update_snoozed_version.clear();
+                                    self.app.prefs.update_snoozed_until = 0;
                                     prefs_dirty = true;
                                 }
                             });
@@ -29413,10 +28752,10 @@ fn clear_selection(&mut self) {
                 });
             });
         if prefs_dirty {
-            self.prefs.save();
+            self.app.prefs.save();
         }
         if ec_dirty {
-            self.ec.save();
+            self.app.ec.save();
             self.doc_gen = self.doc_gen.wrapping_add(1);
         }
         if do_recalc {
@@ -29426,16 +28765,16 @@ fn clear_selection(&mut self) {
             self.check_update();
         }
         if do_open_recovery {
-            self.recovery_orphans = recovery::scan_orphaned_entries();
-            self.recovery_dlg_open = true;
-            self.options_dlg_open = false;
+            self.app.recovery_orphans = recovery::scan_orphaned_entries();
+            self.app.recovery_dlg_open = true;
+            self.dialogs.collab_chart_app.options_dlg_open = false;
         }
         if do_open_history && let Some(path) = self.wb.path.as_deref() {
-            self.version_history.open(ctx, path);
-            self.options_dlg_open = false;
+            self.app.version_history.open(ctx, path);
+            self.dialogs.collab_chart_app.options_dlg_open = false;
         }
         if !open {
-            self.options_dlg_open = false;
+            self.dialogs.collab_chart_app.options_dlg_open = false;
         }
     }
 
@@ -29642,7 +28981,7 @@ fn clear_selection(&mut self) {
 
 
     fn chart_at_sel(&self) -> Option<&sheetcore::charts::Chart> {
-        let i = self.chart_sel?;
+        let i = self.interaction.chart_sel?;
         self.wb.sheet(self.sheet_idx).charts.get(i)
     }
 
@@ -29737,9 +29076,9 @@ fn clear_selection(&mut self) {
             ui.menu_button("突出显示单元格规则", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("大于");
-                    ui.add(egui::TextEdit::singleline(&mut self.cf_v1).desired_width(60.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(60.0));
                     if ui.button("应用").clicked() {
-                        let v = self.cf_v1.clone();
+                        let v = self.dialogs.cell_sheet.cf_v1.clone();
                         let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
                         self.add_cf(sheetcore::cf::CfKind::CellIs {
                             op: sheetcore::cf::CfOp::Greater,
@@ -29752,9 +29091,9 @@ fn clear_selection(&mut self) {
                 });
                 ui.horizontal(|ui| {
                     ui.label("小于");
-                    ui.add(egui::TextEdit::singleline(&mut self.cf_v1).desired_width(60.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(60.0));
                     if ui.button("应用").clicked() {
-                        let v = self.cf_v1.clone();
+                        let v = self.dialogs.cell_sheet.cf_v1.clone();
                         let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
                         self.add_cf(sheetcore::cf::CfKind::CellIs {
                             op: sheetcore::cf::CfOp::Less,
@@ -29767,9 +29106,9 @@ fn clear_selection(&mut self) {
                 });
                 ui.horizontal(|ui| {
                     ui.label("等于");
-                    ui.add(egui::TextEdit::singleline(&mut self.cf_v1).desired_width(60.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(60.0));
                     if ui.button("应用").clicked() {
-                        let v = self.cf_v1.clone();
+                        let v = self.dialogs.cell_sheet.cf_v1.clone();
                         let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
                         self.add_cf(sheetcore::cf::CfKind::CellIs {
                             op: sheetcore::cf::CfOp::Equal,
@@ -29782,11 +29121,11 @@ fn clear_selection(&mut self) {
                 });
                 ui.horizontal(|ui| {
                     ui.label("介于");
-                    ui.add(egui::TextEdit::singleline(&mut self.cf_v1).desired_width(50.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v1).desired_width(50.0));
                     ui.label("与");
-                    ui.add(egui::TextEdit::singleline(&mut self.cf_v2).desired_width(50.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.dialogs.cell_sheet.cf_v2).desired_width(50.0));
                     if ui.button("应用").clicked() {
-                        let (a, b) = (self.cf_v1.clone(), self.cf_v2.clone());
+                        let (a, b) = (self.dialogs.cell_sheet.cf_v1.clone(), self.dialogs.cell_sheet.cf_v2.clone());
                         let d = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
                         self.add_cf(sheetcore::cf::CfKind::CellIs {
                             op: sheetcore::cf::CfOp::Between,
@@ -29906,7 +29245,7 @@ fn clear_selection(&mut self) {
                 ui.close_menu();
             }
             if ui.button("管理规则...").clicked() {
-                self.cf_mgr = true;
+                self.dialogs.cell_sheet.cf_mgr = true;
                 ui.close_menu();
             }
             if ui.button("清除所选范围的条件格式").clicked() {
@@ -29933,7 +29272,7 @@ fn clear_selection(&mut self) {
             }
             if ui.button("清除圈释").clicked() {
                 self.doc.analysis.circle_invalid = false;
-                self.invalid_cells.clear();
+                self.caches.invalid_cells.clear();
                 ui.close_menu();
             }
             ui.separator();
@@ -29959,7 +29298,7 @@ fn clear_selection(&mut self) {
     }
 
     pub(crate) fn open_dv_dialog(&mut self) {
-        self.dv_open = None;
+        self.interaction.dv_open = None;
         let rects = self.sel_rects();
         let (r1, c1, _, _) = self.sel_rect();
         let sh = self.wb.sheet(self.sheet_idx);
@@ -30009,8 +29348,8 @@ fn clear_selection(&mut self) {
             }
         }
         draft.ranges = rects;
-        self.dv_edit_meta = meta;
-        self.dv_edit = Some(draft);
+        self.dialogs.data.dv_edit_meta = meta;
+        self.dialogs.data.dv_edit = Some(draft);
     }
 
     fn resolve_dv_dialog_target_rects(
@@ -30153,7 +29492,7 @@ fn clear_selection(&mut self) {
 
     /// 数据验证对话框
     fn dv_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.dv_edit.take() else { return };
+        let Some(mut draft) = self.dialogs.data.dv_edit.take() else { return };
         let tab_id = egui::Id::new("data_validation_tab");
         let mut export_copy = false;
         let mut open = true;
@@ -30173,7 +29512,7 @@ fn clear_selection(&mut self) {
                     match tab {
                         0 => {
                             use sheetcore::dv::{DvKind, DvOp};
-                            if self.dv_edit_meta.extend_notice {
+                            if self.dialogs.data.dv_edit_meta.extend_notice {
                                 ui.colored_label(
                                     theme::palette().accent,
                                     "选区包含已有验证规则，点击「确定」将扩展到整个选区",
@@ -30219,9 +29558,9 @@ fn clear_selection(&mut self) {
                                 DvKind::Any => {}
                             }
                             ui.checkbox(&mut draft.allow_blank, "忽略空值");
-                            if self.dv_edit_meta.has_other_same {
+                            if self.dialogs.data.dv_edit_meta.has_other_same {
                                 ui.checkbox(
-                                    &mut self.dv_edit_meta.apply_to_same,
+                                    &mut self.dialogs.data.dv_edit_meta.apply_to_same,
                                     "对有同样设置的其它所有单元格应用这些更改",
                                 );
                             }
@@ -30256,7 +29595,7 @@ fn clear_selection(&mut self) {
                 ranges,
                 ..Default::default()
             };
-            self.dv_edit_meta.extend_notice = false;
+            self.dialogs.data.dv_edit_meta.extend_notice = false;
         }
         let export_path = if export_copy { self.pick_excel_multiselect_copy_path() } else { None };
         apply |= export_path.is_some();
@@ -30264,7 +29603,7 @@ fn clear_selection(&mut self) {
             ctx.data_mut(|d| d.remove::<u8>(tab_id));
         }
         if apply {
-            let meta = std::mem::take(&mut self.dv_edit_meta);
+            let meta = std::mem::take(&mut self.dialogs.data.dv_edit_meta);
             if draft.kind == sheetcore::dv::DvKind::List {
                 draft.f1 = self.normalize_dv_list_source(&draft.f1);
             }
@@ -30284,9 +29623,9 @@ fn clear_selection(&mut self) {
                 }
             }
         } else if cancel || !open {
-            self.dv_edit_meta = DvEditMeta::default();
+            self.dialogs.data.dv_edit_meta = DvEditMeta::default();
         } else {
-            self.dv_edit = Some(draft);
+            self.dialogs.data.dv_edit = Some(draft);
         }
     }
 
@@ -30296,11 +29635,11 @@ fn clear_selection(&mut self) {
     /// 就地便签式批注与线程会话编辑器（紧贴目标单元格右上角弹出，可拖拽缩放；
     /// 支持 Esc 取消、Ctrl+Enter 快速保存、Alt+↑/↓ 连续审阅、回复框 Enter 提交、一键删除/复制、完整撤销与协作广播）
     fn note_dialog(&mut self, ctx: &egui::Context) {
-        let Some((r, c, mut text)) = self.note_edit.take() else { return };
-        let target_sheet = self.note_edit_sheet;
+        let Some((r, c, mut text)) = self.dialogs.note.note_edit.take() else { return };
+        let target_sheet = self.dialogs.note.note_edit_sheet;
         if target_sheet >= self.wb.sheets.len() {
-            self.note_focus_requested = false;
-            self.note_edit_anchor = None;
+            self.dialogs.note.note_focus_requested = false;
+            self.dialogs.note.note_edit_anchor = None;
             return;
         }
         let (r, c) = self
@@ -30319,10 +29658,10 @@ fn clear_selection(&mut self) {
                 .filter(|a| !a.is_empty())
                 .or_else(|| sh.notes.get(&key).map(|n| n.author.clone()).filter(|a| !a.is_empty()))
                 .unwrap_or_else(|| {
-                    if self.my_name.trim().is_empty() {
+                    if self.app.my_name.trim().is_empty() {
                         "CELLAN".to_string()
                     } else {
-                        self.my_name.trim().to_string()
+                        self.app.my_name.trim().to_string()
                     }
                 });
             let exists = tc.is_some() || sh.notes.contains_key(&key);
@@ -30345,7 +29684,7 @@ fn clear_selection(&mut self) {
         self.comments_panel.ensure_phrases_loaded();
         let default_author_for_stamp = self.comment_author_default();
         let mut inserted_snippet = false;
-        let want_focus = self.note_focus_requested;
+        let want_focus = self.dialogs.note.note_focus_requested;
         let title = format!("批注 {}  ·  {}", cell_name(r, c), existing_author);
         let te_id = egui::Id::new("note_dialog_text");
         let reply_id = egui::Id::new("note_dialog_reply");
@@ -30359,7 +29698,7 @@ fn clear_selection(&mut self) {
         let is_long_note = line_count > 8 || char_count > 260;
         let max_w = (screen.width() - 24.0).max(320.0);
         let max_h = (screen.height() - 48.0).max(260.0);
-        let init_w = if self.note_editor_ui.expanded {
+        let init_w = if self.dialogs.note.note_editor_ui.expanded {
             540.0f32.min(max_w - 28.0)
         } else if is_long_note {
             432.0f32.min(max_w - 28.0)
@@ -30367,17 +29706,17 @@ fn clear_selection(&mut self) {
             368.0f32.min(max_w - 28.0)
         }
         .max(300.0);
-        let show_meta_bar = line_count > 1 || self.note_editor_ui.find_open || is_long_note;
+        let show_meta_bar = line_count > 1 || self.dialogs.note.note_editor_ui.find_open || is_long_note;
         let chrome_overhead = 64.0
             + 26.0
             + if show_meta_bar { 24.0 } else { 0.0 }
-            + if self.note_editor_ui.find_open { 34.0 } else { 0.0 }
+            + if self.dialogs.note.note_editor_ui.find_open { 34.0 } else { 0.0 }
             + 78.0
             + if self.comments_panel.phrases_manage_open { 68.0 } else { 0.0 }
             + if thread_snap.is_some() { 184.0 } else { 0.0 }
             + 118.0;
         let hard_editor_cap = (max_h - chrome_overhead).max(96.0);
-        let editor_max_h = if self.note_editor_ui.expanded {
+        let editor_max_h = if self.dialogs.note.note_editor_ui.expanded {
             hard_editor_cap
         } else {
             hard_editor_cap.min(320.0)
@@ -30394,7 +29733,7 @@ fn clear_selection(&mut self) {
         let est_outer_w = (init_w + 28.0).min(max_w);
 
         // 优先紧贴目标单元格右上角外侧弹出便签式编辑框（屏幕放不下自动左翻/上提）
-        let default_pos = if let Some(anchor) = self.note_edit_anchor {
+        let default_pos = if let Some(anchor) = self.dialogs.note.note_edit_anchor {
             let mut x = anchor.x + 14.0;
             if x + est_outer_w > screen.right() - 12.0 {
                 x = (anchor.x - est_outer_w - 80.0).max(screen.left() + 12.0);
@@ -30430,7 +29769,7 @@ fn clear_selection(&mut self) {
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(12, 10));
 
-        let min_w = if self.note_editor_ui.expanded {
+        let min_w = if self.dialogs.note.note_editor_ui.expanded {
             init_w.min(520.0).max(300.0)
         } else {
             300.0
@@ -30452,14 +29791,14 @@ fn clear_selection(&mut self) {
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
                         || i.consume_key(egui::Modifiers::CTRL, egui::Key::F)
                 }) {
-                    self.note_editor_ui.find_open = true;
-                    self.note_editor_ui.find_focus_requested = true;
+                    self.dialogs.note.note_editor_ui.find_open = true;
+                    self.dialogs.note.note_editor_ui.find_focus_requested = true;
                 }
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                    if self.note_editor_ui.find_open {
-                        self.note_editor_ui.find_open = false;
-                        self.note_editor_ui.find_query.clear();
-                        self.note_editor_ui.find_idx = 0;
+                    if self.dialogs.note.note_editor_ui.find_open {
+                        self.dialogs.note.note_editor_ui.find_open = false;
+                        self.dialogs.note.note_editor_ui.find_query.clear();
+                        self.dialogs.note.note_editor_ui.find_idx = 0;
                         ui.ctx().memory_mut(|m| m.request_focus(te_id));
                     } else {
                         cancel = true;
@@ -30520,7 +29859,7 @@ fn clear_selection(&mut self) {
                 });
 
                 // 多行/超长批注阅读辅助条：行数统计 + 一键回顶/到底 + 批注内查找 + 大窗阅读切换
-                let mut scroll_cmd = self.note_editor_ui.scroll_cmd.take();
+                let mut scroll_cmd = self.dialogs.note.note_editor_ui.scroll_cmd.take();
                 if show_meta_bar {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -30534,8 +29873,8 @@ fn clear_selection(&mut self) {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let exp_lbl = if self.note_editor_ui.expanded { "还原" } else { "大窗" };
-                            if (editor_needs_scroll || is_long_note || self.note_editor_ui.expanded)
+                            let exp_lbl = if self.dialogs.note.note_editor_ui.expanded { "还原" } else { "大窗" };
+                            if (editor_needs_scroll || is_long_note || self.dialogs.note.note_editor_ui.expanded)
                                 && ui
                                     .add(
                                         egui::Button::new(egui::RichText::new(exp_lbl).size(11.0))
@@ -30544,12 +29883,12 @@ fn clear_selection(&mut self) {
                                     .on_hover_text("切换大窗口查看更多批注行")
                                     .clicked()
                             {
-                                self.note_editor_ui.expanded = !self.note_editor_ui.expanded;
+                                self.dialogs.note.note_editor_ui.expanded = !self.dialogs.note.note_editor_ui.expanded;
                             }
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(if self.note_editor_ui.find_open {
+                                        egui::RichText::new(if self.dialogs.note.note_editor_ui.find_open {
                                             "收起查找"
                                         } else {
                                             "查找"
@@ -30561,12 +29900,12 @@ fn clear_selection(&mut self) {
                                 .on_hover_text("在当前批注内快速查找定位 (Ctrl+F)")
                                 .clicked()
                             {
-                                self.note_editor_ui.find_open = !self.note_editor_ui.find_open;
-                                if self.note_editor_ui.find_open {
-                                    self.note_editor_ui.find_focus_requested = true;
+                                self.dialogs.note.note_editor_ui.find_open = !self.dialogs.note.note_editor_ui.find_open;
+                                if self.dialogs.note.note_editor_ui.find_open {
+                                    self.dialogs.note.note_editor_ui.find_focus_requested = true;
                                 } else {
-                                    self.note_editor_ui.find_query.clear();
-                                    self.note_editor_ui.find_idx = 0;
+                                    self.dialogs.note.note_editor_ui.find_query.clear();
+                                    self.dialogs.note.note_editor_ui.find_idx = 0;
                                 }
                             }
                             if editor_needs_scroll || line_count > 10 {
@@ -30596,15 +29935,15 @@ fn clear_selection(&mut self) {
                 }
 
                 // 批注内快速查找条（按需展开，不占默认空间）
-                let find_matches = if self.note_editor_ui.find_open {
+                let find_matches = if self.dialogs.note.note_editor_ui.find_open {
                     let mut matches = comments_panel::find_comment_matches(
                         &text,
-                        &self.note_editor_ui.find_query,
+                        &self.dialogs.note.note_editor_ui.find_query,
                     );
                     if !matches.is_empty() {
-                        self.note_editor_ui.find_idx %= matches.len();
+                        self.dialogs.note.note_editor_ui.find_idx %= matches.len();
                     } else {
-                        self.note_editor_ui.find_idx = 0;
+                        self.dialogs.note.note_editor_ui.find_idx = 0;
                     }
                     let mut close_find = false;
                     let mut step_find: Option<isize> = None;
@@ -30632,30 +29971,30 @@ fn clear_selection(&mut self) {
                             {
                                 step_find = Some(-1);
                             }
-                            if !self.note_editor_ui.find_query.trim().is_empty() {
+                            if !self.dialogs.note.note_editor_ui.find_query.trim().is_empty() {
                                 let badge = if matches.is_empty() {
                                     "0/0".to_string()
                                 } else {
-                                    format!("{}/{}", self.note_editor_ui.find_idx + 1, matches.len())
+                                    format!("{}/{}", self.dialogs.note.note_editor_ui.find_idx + 1, matches.len())
                                 };
                                 ui.label(egui::RichText::new(badge).size(11.0).weak());
                             }
                             let f_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.note_editor_ui.find_query)
+                                egui::TextEdit::singleline(&mut self.dialogs.note.note_editor_ui.find_query)
                                     .id(find_id)
                                     .desired_width(f32::INFINITY)
                                     .hint_text("在当前批注内查找关键词（如单号、日期）…"),
                             );
-                            if self.note_editor_ui.find_focus_requested {
+                            if self.dialogs.note.note_editor_ui.find_focus_requested {
                                 f_resp.request_focus();
-                                self.note_editor_ui.find_focus_requested = false;
+                                self.dialogs.note.note_editor_ui.find_focus_requested = false;
                             }
                             if f_resp.changed() {
                                 matches = comments_panel::find_comment_matches(
                                     &text,
-                                    &self.note_editor_ui.find_query,
+                                    &self.dialogs.note.note_editor_ui.find_query,
                                 );
-                                self.note_editor_ui.find_idx = 0;
+                                self.dialogs.note.note_editor_ui.find_idx = 0;
                                 if !matches.is_empty() {
                                     scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
                                 }
@@ -30674,21 +30013,21 @@ fn clear_selection(&mut self) {
                         });
                     });
                     if close_find {
-                        self.note_editor_ui.find_open = false;
-                        self.note_editor_ui.find_query.clear();
-                        self.note_editor_ui.find_idx = 0;
+                        self.dialogs.note.note_editor_ui.find_open = false;
+                        self.dialogs.note.note_editor_ui.find_query.clear();
+                        self.dialogs.note.note_editor_ui.find_idx = 0;
                         matches.clear();
                     } else if let Some(dir) = step_find
                         && !matches.is_empty()
                     {
                         let len = matches.len();
-                        self.note_editor_ui.find_idx = if dir < 0 {
-                            (self.note_editor_ui.find_idx + len - 1) % len
+                        self.dialogs.note.note_editor_ui.find_idx = if dir < 0 {
+                            (self.dialogs.note.note_editor_ui.find_idx + len - 1) % len
                         } else {
-                            (self.note_editor_ui.find_idx + 1) % len
+                            (self.dialogs.note.note_editor_ui.find_idx + 1) % len
                         };
                         scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(
-                            self.note_editor_ui.find_idx,
+                            self.dialogs.note.note_editor_ui.find_idx,
                         ));
                     }
                     matches
@@ -30749,7 +30088,7 @@ fn clear_selection(&mut self) {
                                 // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
                                 if !find_matches.is_empty() {
                                     let painter = ui.painter();
-                                    let active_idx = self.note_editor_ui.find_idx.min(find_matches.len() - 1);
+                                    let active_idx = self.dialogs.note.note_editor_ui.find_idx.min(find_matches.len() - 1);
                                     for (mi, &(cs, ce)) in find_matches.iter().enumerate() {
                                         let col = if mi == active_idx {
                                             Color32::from_rgba_unmultiplied(245, 158, 11, 128)
@@ -30909,9 +30248,9 @@ fn clear_selection(&mut self) {
                         .cursor
                         .set_char_range(Some(egui::text::CCursorRange::one(end)));
                     state.store(ui.ctx(), out.response.id);
-                    self.note_focus_requested = false;
+                    self.dialogs.note.note_focus_requested = false;
                     if inserted_snippet {
-                        self.note_editor_ui.scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
+                        self.dialogs.note.note_editor_ui.scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
                         ui.ctx().request_repaint();
                     }
                 }
@@ -30968,7 +30307,7 @@ fn clear_selection(&mut self) {
                     |ui| {
                         let reply_clicked = ui_kit::secondary_button(ui, "回复").clicked();
                         let r_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.note_reply_buf)
+                            egui::TextEdit::singleline(&mut self.dialogs.note.note_reply_buf)
                                 .id(reply_id)
                                 .desired_width(f32::INFINITY)
                                 .hint_text("添加线程回复（Enter 发送）…"),
@@ -30980,7 +30319,7 @@ fn clear_selection(&mut self) {
                                     && !i.modifiers.command
                             });
                         if (reply_clicked || enter_in_reply)
-                            && !self.note_reply_buf.trim().is_empty()
+                            && !self.dialogs.note.note_reply_buf.trim().is_empty()
                         {
                             send_reply = true;
                         }
@@ -30988,8 +30327,8 @@ fn clear_selection(&mut self) {
                 );
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.show_all_comments, "显示全部批注");
-                    ui.checkbox(&mut self.auto_show_selected_comment, "选中自动展开")
+                    ui.checkbox(&mut self.app.show_all_comments, "显示全部批注");
+                    ui.checkbox(&mut self.app.auto_show_selected_comment, "选中自动展开")
                         .on_hover_text("关闭后仅鼠标悬停或固定时显示批注卡片，方向键扫表不遮挡");
                 });
                 ui.add_space(4.0);
@@ -31021,7 +30360,7 @@ fn clear_selection(&mut self) {
         }
 
         // 从目标单元格右上角画一根轻柔引导线到便签编辑器，明确视觉归属
-        if let (Some(anchor), Some(ir)) = (self.note_edit_anchor, win_resp.as_ref()) {
+        if let (Some(anchor), Some(ir)) = (self.dialogs.note.note_edit_anchor, win_resp.as_ref()) {
             let wr = ir.response.rect;
             let tp = if wr.left() >= anchor.x {
                 egui::pos2(wr.left(), (wr.top() + 16.0).min(wr.bottom() - 6.0))
@@ -31050,24 +30389,24 @@ fn clear_selection(&mut self) {
             self.comments_panel.open = true;
         }
 
-        let default_author = if self.my_name.trim().is_empty() {
+        let default_author = if self.app.my_name.trim().is_empty() {
             "CELLAN".to_string()
         } else {
-            self.my_name.trim().to_string()
+            self.app.my_name.trim().to_string()
         };
 
         if toggle_resolved {
             if let Some(cur_resolved) = self.wb.sheet(target_sheet).threads.get(&key).map(|tc| tc.resolved) {
                 let _ = self.set_comment_resolved(target_sheet, r, c, !cur_resolved);
             }
-            self.note_edit = Some((r, c, text));
+            self.dialogs.note.note_edit = Some((r, c, text));
             ctx.request_repaint();
             return;
         }
 
         if send_reply {
-            let reply_text = self.note_reply_buf.trim().to_string();
-            self.note_reply_buf.clear();
+            let reply_text = self.dialogs.note.note_reply_buf.trim().to_string();
+            self.dialogs.note.note_reply_buf.clear();
             if !reply_text.is_empty() && self.write_preflight_on(target_sheet, &[(r, c)], "回复批注") {
                 let old_note = self.wb.sheet(target_sheet).notes.get(&key).cloned();
                 let old_thread = self.wb.sheet(target_sheet).threads.get(&key).cloned();
@@ -31198,16 +30537,16 @@ fn clear_selection(&mut self) {
                     }
                 }
             }
-            self.note_edit = Some((r, c, text));
+            self.dialogs.note.note_edit = Some((r, c, text));
             ctx.request_repaint();
             return;
         }
 
         if delete_now {
-            self.note_focus_requested = false;
-            self.note_reply_buf.clear();
-            self.note_edit_anchor = None;
-            self.note_editor_ui.reset();
+            self.dialogs.note.note_focus_requested = false;
+            self.dialogs.note.note_reply_buf.clear();
+            self.dialogs.note.note_edit_anchor = None;
+            self.dialogs.note.note_editor_ui.reset();
             if self.thread_change_allowed(self.wb.sheet(target_sheet).threads.contains_key(&key))
                 && self.write_preflight_on(target_sheet, &[(r, c)], "删除批注") {
                 let sheet_id = self.wb.sheet(target_sheet).identity;
@@ -31253,8 +30592,8 @@ fn clear_selection(&mut self) {
 
         let commit_current = apply || step_dir.is_some();
         if commit_current {
-            self.note_focus_requested = false;
-            self.note_reply_buf.clear();
+            self.dialogs.note.note_focus_requested = false;
+            self.dialogs.note.note_reply_buf.clear();
             if self.thread_change_allowed(self.wb.sheet(target_sheet).threads.contains_key(&key))
                 && self.write_preflight_on(target_sheet, &[(r, c)], "编辑批注") {
                 let old_note = self.wb.sheet(target_sheet).notes.get(&key).cloned();
@@ -31365,24 +30704,24 @@ fn clear_selection(&mut self) {
             if let Some(forward) = step_dir {
                 if target_sheet == self.sheet_idx {
                     self.note_step(forward);
-                    self.note_edit_anchor = None;
+                    self.dialogs.note.note_edit_anchor = None;
                     self.open_note_editor_at(Some(ctx), None);
                 } else {
-                    self.note_edit_anchor = None;
-                    self.note_editor_ui.reset();
+                    self.dialogs.note.note_edit_anchor = None;
+                    self.dialogs.note.note_editor_ui.reset();
                 }
             } else {
-                self.note_edit_anchor = None;
-                self.note_editor_ui.reset();
+                self.dialogs.note.note_edit_anchor = None;
+                self.dialogs.note.note_editor_ui.reset();
             }
             ctx.request_repaint();
         } else if !cancel && open {
-            self.note_edit = Some((r, c, text));
+            self.dialogs.note.note_edit = Some((r, c, text));
         } else {
-            self.note_focus_requested = false;
-            self.note_reply_buf.clear();
-            self.note_edit_anchor = None;
-            self.note_editor_ui.reset();
+            self.dialogs.note.note_focus_requested = false;
+            self.dialogs.note.note_reply_buf.clear();
+            self.dialogs.note.note_edit_anchor = None;
+            self.dialogs.note.note_editor_ui.reset();
             ctx.request_repaint();
         }
     }
@@ -31401,7 +30740,7 @@ fn clear_selection(&mut self) {
 
     fn spill_clip_indexed(&self, r: u32, c: u32, rect: Rect, align: egui::Align2, merges: &sheetcore::merges::MergeIndex, pane: Rect) -> Rect {
         let sh = self.wb.sheet(self.sheet_idx);
-        let scale = self.paint_scale;
+        let scale = self.interaction.paint_scale;
         let (mr1, mc1, mr2, mc2) = merges.at(r, c).unwrap_or((r, c, r, c));
         let zoom_scale = self.doc.view.zoom * scale;
         let blocked_right = |cc: u32| -> bool {
@@ -31466,7 +30805,7 @@ impl SheetApp {
     /// 从另一张表取数：输入 "表名!A1:C10"，结果贴到当前选区左上角，
     /// 并登记成可刷新的数据源
     fn link_dialog(&mut self, ctx: &egui::Context) {
-        let Some((target, mut text)) = self.link_dlg.take() else { return };
+        let Some((target, mut text)) = self.dialogs.formula.link_dlg.take() else { return };
         if !target.valid(self) {
             self.status = "目标工作表已改变，请重新取数".into();
             return;
@@ -31501,7 +30840,7 @@ impl SheetApp {
         if apply {
             self.start_sheet_link(&text, target);
         } else if open && !cancel {
-            self.link_dlg = Some((target, text));
+            self.dialogs.formula.link_dlg = Some((target, text));
         }
     }
 
@@ -31511,7 +30850,7 @@ impl SheetApp {
     /// 我们不做 VBA 解释器（那是一个编译器的工程量），但用户的宏本来就在 Excel 里
     /// 能跑：这里把文件交给本机 Excel 的 COM 接口执行，跑完把结果存回同一个文件。
     fn run_macro_via_excel(&mut self, macro_name: &str) {
-        if self.macro_run_rx.is_some() {
+        if self.app.macro_run_rx.is_some() {
             self.status = "上一个宏仍在后台执行中，请稍候…".into();
             return;
         }
@@ -31546,7 +30885,7 @@ impl SheetApp {
             m = macro_trimmed.replace('\'', "''")
         );
         let (tx, rx) = std::sync::mpsc::channel();
-        self.macro_run_rx = Some(rx);
+        self.app.macro_run_rx = Some(rx);
         self.status = format!("正在后台隔离副本中执行宏 {macro_trimmed}（最长等待 60 秒）…");
         std::thread::spawn(move || {
             let msg = match hidden_console_cmd("powershell")
@@ -31609,7 +30948,7 @@ impl SheetApp {
 
     /// 运行宏的输入框
     fn macro_run_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut text) = self.macro_run_dlg.take() else { return };
+        let Some(mut text) = self.dialogs.collab_chart_app.macro_run_dlg.take() else { return };
         let mut open = true;
         let mut apply = false;
         ui_kit::window(ctx, "用本机 Excel 执行宏", 380.0)
@@ -31648,7 +30987,7 @@ impl SheetApp {
             return;
         }
         if open {
-            self.macro_run_dlg = Some(text);
+            self.dialogs.collab_chart_app.macro_run_dlg = Some(text);
         }
     }
 
@@ -31656,10 +30995,10 @@ impl SheetApp {
     /// 自检：用本机 Excel 跑一个宏
     fn macro_run_probe(&mut self) {
         let Ok(name) = std::env::var("SC_RUNMACRO") else { return };
-        if self.tasks.open_rx.is_some() || self.macro_ran {
+        if self.tasks.open_rx.is_some() || self.probes.macro_ran {
             return;
         }
-        self.macro_ran = true;
+        self.probes.macro_ran = true;
         self.run_macro_via_excel(&name);
         eprintln!("[MACRO] {}", self.status);
         if let Some(p) = self.wb.path.clone() {
@@ -31806,7 +31145,7 @@ impl SheetApp {
             if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
                 return;
             }
-            self.sort_warn_dlg = Some(SortWarnDlg {
+            self.dialogs.data.sort_warn_dlg = Some(SortWarnDlg {
                 owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
                 current_rect,
                 expanded_rect,
@@ -31829,7 +31168,7 @@ impl SheetApp {
             if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
                 return;
             }
-            self.sort_warn_dlg = Some(SortWarnDlg {
+            self.dialogs.data.sort_warn_dlg = Some(SortWarnDlg {
                 owner: (self.doc_uid, self.wb.sheet(self.sheet_idx).identity),
                 current_rect,
                 expanded_rect,
@@ -32353,18 +31692,18 @@ impl SheetApp {
         let saved_scroll = self.doc.view.scroll;
         let saved_sel = self.sel;
         let saved_sel_end = self.sel_end;
-        let mut cmp_cf_gen = self.normal_page_breaks.compare_cf_gen;
-        let mut cmp_cf_stats = std::mem::take(&mut self.normal_page_breaks.compare_cf_stats);
-        let mut cmp_cf_cache = self.normal_page_breaks.compare_cf_cache.take();
+        let mut cmp_cf_gen = self.caches.normal_page_breaks.compare_cf_gen;
+        let mut cmp_cf_stats = std::mem::take(&mut self.caches.normal_page_breaks.compare_cf_stats);
+        let mut cmp_cf_cache = self.caches.normal_page_breaks.compare_cf_cache.take();
         let mut cmp_cf_inputs = self
-            .normal_page_breaks
+            .caches.normal_page_breaks
             .compare_cf_inputs
             .take()
             .unwrap_or_default();
-        std::mem::swap(&mut self.cf_stats_gen, &mut cmp_cf_gen);
-        std::mem::swap(&mut self.cf_stats, &mut cmp_cf_stats);
-        std::mem::swap(&mut self.cf_cache, &mut cmp_cf_cache);
-        std::mem::swap(&mut self.cf_inputs, &mut cmp_cf_inputs);
+        std::mem::swap(&mut self.caches.cf_stats_gen, &mut cmp_cf_gen);
+        std::mem::swap(&mut self.caches.cf_stats, &mut cmp_cf_stats);
+        std::mem::swap(&mut self.caches.cf_cache, &mut cmp_cf_cache);
+        std::mem::swap(&mut self.caches.cf_inputs, &mut cmp_cf_inputs);
         self.sheet_idx = cmp_sheet;
         self.doc.view.scroll = cmp_scroll;
         self.sel = (0, 0);
@@ -32380,14 +31719,14 @@ impl SheetApp {
         self.doc.view.scroll = saved_scroll;
         self.sel = saved_sel;
         self.sel_end = saved_sel_end;
-        std::mem::swap(&mut self.cf_stats_gen, &mut cmp_cf_gen);
-        std::mem::swap(&mut self.cf_stats, &mut cmp_cf_stats);
-        std::mem::swap(&mut self.cf_cache, &mut cmp_cf_cache);
-        std::mem::swap(&mut self.cf_inputs, &mut cmp_cf_inputs);
-        self.normal_page_breaks.compare_cf_gen = cmp_cf_gen;
-        self.normal_page_breaks.compare_cf_stats = cmp_cf_stats;
-        self.normal_page_breaks.compare_cf_cache = cmp_cf_cache;
-        self.normal_page_breaks.compare_cf_inputs = Some(cmp_cf_inputs);
+        std::mem::swap(&mut self.caches.cf_stats_gen, &mut cmp_cf_gen);
+        std::mem::swap(&mut self.caches.cf_stats, &mut cmp_cf_stats);
+        std::mem::swap(&mut self.caches.cf_cache, &mut cmp_cf_cache);
+        std::mem::swap(&mut self.caches.cf_inputs, &mut cmp_cf_inputs);
+        self.caches.normal_page_breaks.compare_cf_gen = cmp_cf_gen;
+        self.caches.normal_page_breaks.compare_cf_stats = cmp_cf_stats;
+        self.caches.normal_page_breaks.compare_cf_cache = cmp_cf_cache;
+        self.caches.normal_page_breaks.compare_cf_inputs = Some(cmp_cf_inputs);
         self.doc.compare.compare = Some(cmp);
     }
 
@@ -32451,7 +31790,7 @@ impl SheetApp {
         if closed {
             self.doc.compare.compare_window = false;
             self.doc.compare.compare = None;
-            self.normal_page_breaks.reset_compare_cache();
+            self.caches.normal_page_breaks.reset_compare_cache();
             self.status = "已关闭比较窗口".into();
         }
     }
@@ -32467,7 +31806,7 @@ impl SheetApp {
             Ok(wb) => {
                 let n = wb.sheets.len();
                 self.doc.compare.compare = Some((wb, 0, Vec2::ZERO));
-                self.normal_page_breaks.reset_compare_cache();
+                self.caches.normal_page_breaks.reset_compare_cache();
                 self.status = format!("并排比较：{}（{n} 张表，只读）", path.display());
             }
             Err(e) => self.status = format!("打开失败：{e}"),
@@ -32781,7 +32120,7 @@ impl SheetApp {
         match sheetcore::vba_src::read_modules(&bytes) {
             Ok(mods) => {
                 self.status = format!("读到 {} 个宏模块（只读）", mods.len());
-                self.macro_win = Some((mods, 0));
+                self.dialogs.collab_chart_app.macro_win = Some((mods, 0));
             }
             Err(e) => self.status = format!("解析宏失败：{e:#}"),
         }
@@ -32789,10 +32128,10 @@ impl SheetApp {
 
     /// 统一编辑与防篡改记录窗口：单页展示待保存修改与已签名不可篡改提交，支持动态用户下拉筛选、跳转单元格、撤回与导出
     fn revision_panel(&mut self, ctx: &egui::Context) {
-        if !self.rev_open {
+        if !self.dialogs.review.rev_open {
             return;
         }
-        let mut open = self.rev_open;
+        let mut open = self.dialogs.review.rev_open;
         let mut jump: Option<(String, u32, u32)> = None;
         let mut revert: Option<usize> = None;
         ui_kit::window(ctx, "编辑与防篡改记录", 820.0)
@@ -32829,24 +32168,24 @@ impl SheetApp {
             self.revert_revision(i);
         }
         if !open {
-            self.rev_open = false;
+            self.dialogs.review.rev_open = false;
         }
     }
 
     /// 撤回一条本地修订：先确认这些格子还是它改成的样子，再按 before 写回
     fn revert_revision(&mut self, idx: usize) {
         let Some(e) = self.doc.audit.rev.get(idx).cloned() else {
-            self.rev_msg = "这条记录已经不在列表里了，点「重新读取」再看".into();
+            self.dialogs.review.rev_msg = "这条记录已经不在列表里了，点「重新读取」再看".into();
             return;
         };
         let Some(si) = self.wb.sheets.iter().position(|s| s.name == e.sheet) else {
             self.status = "那张工作表已经不在了".into();
-            self.rev_msg = self.status.clone();
+            self.dialogs.review.rev_msg = self.status.clone();
             return;
         };
         if e.cells.is_empty() {
             self.status = "这条没有可撤回的格子".into();
-            self.rev_msg = self.status.clone();
+            self.dialogs.review.rev_msg = self.status.clone();
             return;
         }
         // 值和格式都要对得上：只看值会让“只改格式”的记录在文件重开后静默空转
@@ -32873,7 +32212,7 @@ impl SheetApp {
             .count();
         if conflict > 0 {
             self.status = format!("有 {conflict} 格之后又被改过，不能整条撤回");
-            self.rev_msg = format!(
+            self.dialogs.review.rev_msg = format!(
                 "这条不能撤回：有 {conflict} 格在它之后又被改过。先撤回更新的记录，或手动改回。"
             );
             return;
@@ -32896,7 +32235,7 @@ impl SheetApp {
         let fkeys: Vec<(usize, u32, u32)> = keys.iter().map(|(r, c)| (si, *r, *c)).collect();
         self.fast_recalc_cells(&fkeys);
         self.status = format!("已撤回 {} 的「{}」", e.who, e.label);
-        self.rev_msg = format!("已撤回 {} 的「{}」（记录已刷新）", e.who, e.label);
+        self.dialogs.review.rev_msg = format!("已撤回 {} 的「{}」（记录已刷新）", e.who, e.label);
         self.reload_revisions();
     }
 
@@ -32963,7 +32302,7 @@ impl SheetApp {
         ed.caret = caret_new;
         ed.caret_override = Some(caret_new);
         ed.focus_requested = true;
-        self.pick_span = None;
+        self.editor.pick_span = None;
     }
 
     /// 收集可用于自动匹配外部链接源文件的候选路径（同窗口已打开标签页 + 最近打开记录）
@@ -32978,14 +32317,14 @@ impl SheetApp {
 
     pub(crate) fn xlink_hint_paths(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for tab in &self.tabs {
+        for tab in &self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
                 if let Some(ref p) = doc.core.wb.path {
                     out.push(p.clone());
                 }
             }
         }
-        if let Some(ref cached) = self.recent_cache {
+        if let Some(ref cached) = self.app.recent_cache {
             for e in cached {
                 if !out.contains(&e.path) {
                     out.push(e.path.clone());
@@ -33035,7 +32374,7 @@ impl SheetApp {
 
     fn candidate_link_path_in_memory(&self, link: &sheetcore::xlinks::ExternalBook) -> Option<PathBuf> {
         if let Some(p) = self
-            .xlink_resolved
+            .app.xlink_resolved
             .get(&(self.doc_uid, link.index))
             .and_then(|o| o.as_ref())
         {
@@ -33075,15 +32414,15 @@ impl SheetApp {
 
     /// 查找同窗口其它已打开标签页中与某条外部链接匹配的文档下标（纯内存匹配，绝不在 UI 线程做 `Path::exists()`）
     fn find_open_tab_for_link(&self, link: &sheetcore::xlinks::ExternalBook) -> Option<usize> {
-        if let Some(&src_uid) = self.xlink_tab_uids.get(&(self.doc_uid, link.index)) {
-            if let Some(ti) = self.tabs.iter().position(|tab| {
+        if let Some(&src_uid) = self.app.xlink_tab_uids.get(&(self.doc_uid, link.index)) {
+            if let Some(ti) = self.workspace.tabs.iter().position(|tab| {
                 matches!(tab, TabSlot::Parked(doc) if doc.core.doc_uid == src_uid)
             }) {
                 return Some(ti);
             }
         }
         if let Some(want_path) = self.candidate_link_path_in_memory(link) {
-            if let Some(ti) = self.tabs.iter().position(|tab| match tab {
+            if let Some(ti) = self.workspace.tabs.iter().position(|tab| match tab {
                 TabSlot::Parked(doc) => doc
                     .core.wb
                     .path
@@ -33099,7 +32438,7 @@ impl SheetApp {
         if want_name.is_empty() {
             return None;
         }
-        for (ti, tab) in self.tabs.iter().enumerate() {
+        for (ti, tab) in self.workspace.tabs.iter().enumerate() {
             let TabSlot::Parked(doc) = tab else { continue };
             let matches_name = doc
                 .core.wb
@@ -33135,12 +32474,12 @@ impl SheetApp {
             let Some(ti) = self.find_open_tab_for_link(&self.wb.links[li]) else {
                 continue;
             };
-            let TabSlot::Parked(ref src_doc) = self.tabs[ti] else {
+            let TabSlot::Parked(ref src_doc) = self.workspace.tabs[ti] else {
                 continue;
             };
-            self.xlink_tab_uids.insert((uid, link_idx), src_doc.core.doc_uid);
+            self.app.xlink_tab_uids.insert((uid, link_idx), src_doc.core.doc_uid);
             if let Some(ref p) = src_doc.core.wb.path {
-                self.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
+                self.app.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
                 if self.wb.links[li].abs.is_none() || self.wb.links[li].target == "未命名" {
                     if let Some((target, abs)) = Self::xlink_file_targets(wb_path.as_deref(), p) {
                         self.wb.links[li].target = target;
@@ -33150,12 +32489,12 @@ impl SheetApp {
             }
             let filter_fp = bf.fingerprint();
             let src_stamp = (src_doc.core.doc_uid, src_doc.core.doc_gen, filter_fp);
-            if self.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp)
+            if self.app.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp)
                 && self.wb.links[li].refreshed
             {
                 continue;
             }
-            self.xlink_tab_gens.insert((uid, link_idx), src_stamp);
+            self.app.xlink_tab_gens.insert((uid, link_idx), src_stamp);
             if !bf.any_ref {
                 if self.wb.links[li].sheets.is_empty() {
                     self.wb.links[li].sheets =
@@ -33197,7 +32536,7 @@ impl SheetApp {
     ) -> Vec<String> {
         if !changed_names.is_empty() {
             self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.cf_stats_gen = u64::MAX;
+            self.caches.cf_stats_gen = u64::MAX;
             self.tasks.last_edit = None;
             self.request_silent_bg_recalc();
             self.status = format!("外部链接已自动从已打开标签页同步：{}", changed_names.join("、"));
@@ -33224,15 +32563,15 @@ impl SheetApp {
                 .next()
                 .unwrap_or(&name)
                 .to_lowercase();
-            let picked_uid = self.edit_picked_books.get(&name_lower).copied();
+            let picked_uid = self.editor.edit_picked_books.get(&name_lower).copied();
             let matched_tab = picked_uid
                 .and_then(|suid| {
-                    self.tabs
+                    self.workspace.tabs
                         .iter()
                         .position(|tab| matches!(tab, TabSlot::Parked(d) if d.core.doc_uid == suid))
                 })
                 .or_else(|| {
-                    self.tabs.iter().position(|tab| {
+                    self.workspace.tabs.iter().position(|tab| {
                         let TabSlot::Parked(doc) = tab else {
                             return false;
                         };
@@ -33251,29 +32590,29 @@ impl SheetApp {
                     })
                 });
             let existing = matched_tab
-                .and_then(|ti| match &self.tabs[ti] {
+                .and_then(|ti| match &self.workspace.tabs[ti] {
                     TabSlot::Parked(d) => Some(d.core.doc_uid),
                     _ => None,
                 })
                 .and_then(|suid| {
                     self.wb.links.iter().position(|l| {
-                        self.xlink_tab_uids.get(&(uid, l.index)) == Some(&suid)
+                        self.app.xlink_tab_uids.get(&(uid, l.index)) == Some(&suid)
                     })
                 })
                 .or_else(|| sheetcore::xlinks::resolve_book(&self.wb, &name));
 
             if let Some(li) = existing {
                 if let Some(ti) = matched_tab
-                    && let TabSlot::Parked(ref src_doc) = self.tabs[ti]
+                    && let TabSlot::Parked(ref src_doc) = self.workspace.tabs[ti]
                 {
                     let link_idx = self.wb.links[li].index;
-                    self.xlink_tab_uids.insert((uid, link_idx), src_doc.core.doc_uid);
+                    self.app.xlink_tab_uids.insert((uid, link_idx), src_doc.core.doc_uid);
                     if self.wb.links[li].sheets.is_empty() {
                         self.wb.links[li].sheets =
                             src_doc.core.wb.sheets.iter().map(|s| s.name.clone()).collect();
                     }
                     if let Some(ref p) = src_doc.core.wb.path {
-                        self.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
+                        self.app.xlink_resolved.insert((uid, link_idx), Some(p.clone()));
                         if self.wb.links[li].abs.is_none() || self.wb.links[li].target == "未命名" {
                             if let Some((target, abs)) =
                                 Self::xlink_file_targets(wb_path.as_deref(), p)
@@ -33289,10 +32628,10 @@ impl SheetApp {
 
             let new_idx = self.wb.links.len() + 1;
             if let Some(ti) = matched_tab
-                && let TabSlot::Parked(ref src_doc) = self.tabs[ti]
+                && let TabSlot::Parked(ref src_doc) = self.workspace.tabs[ti]
             {
                 let (target, abs) = if let Some(ref p) = src_doc.core.wb.path {
-                    self.xlink_resolved.insert((uid, new_idx), Some(p.clone()));
+                    self.app.xlink_resolved.insert((uid, new_idx), Some(p.clone()));
                     Self::xlink_file_targets(wb_path.as_deref(), p)
                         .map(|(t, a)| (t, Some(a)))
                         .unwrap_or_else(|| {
@@ -33307,7 +32646,7 @@ impl SheetApp {
                 };
                 let sheets = src_doc.core.wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let defined_names = src_doc.core.wb.names.clone();
-                self.xlink_tab_uids.insert((uid, new_idx), src_doc.core.doc_uid);
+                self.app.xlink_tab_uids.insert((uid, new_idx), src_doc.core.doc_uid);
                 self.wb.links.push(sheetcore::xlinks::ExternalBook {
                     index: new_idx,
                     target,
@@ -33340,14 +32679,14 @@ impl SheetApp {
     /// 非阻塞收集当前内存中的候选路径（已打开标签页 + 已缓存的最近列表），绝不在 UI 线程同步读 `recent.txt`。
     fn xlink_hint_paths_cached_only(&self) -> (Vec<PathBuf>, bool) {
         let mut out = Vec::new();
-        for tab in &self.tabs {
+        for tab in &self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
                 if let Some(ref p) = doc.core.wb.path {
                     out.push(p.clone());
                 }
             }
         }
-        if let Some(ref cached) = self.recent_cache {
+        if let Some(ref cached) = self.app.recent_cache {
             for e in cached {
                 if !out.contains(&e.path) {
                     out.push(e.path.clone());
@@ -33364,11 +32703,11 @@ impl SheetApp {
         filters: &[sheetcore::xlinks::BookFilter],
         wake: Option<egui::Context>,
     ) {
-        if self.xlink_bg_rx.is_some() || self.wb.links.is_empty() {
+        if self.app.xlink_bg_rx.is_some() || self.wb.links.is_empty() {
             return;
         }
         let uid = self.doc_uid;
-        let trusted = self.xlinks_trusted_docs.contains(&uid);
+        let trusted = self.app.xlinks_trusted_docs.contains(&uid);
         let base = self
             .wb
             .path
@@ -33405,14 +32744,14 @@ impl SheetApp {
                     cache: sheetcore::xlinks::ExternalCache::default(),
                     refreshed: l.refreshed,
                 };
-                let prev_stamp = self.xlink_stamps.get(&(uid, l.index)).cloned().flatten();
-                let prev_res = self.xlink_resolved.get(&(uid, l.index)).cloned().flatten();
+                let prev_stamp = self.app.xlink_stamps.get(&(uid, l.index)).cloned().flatten();
+                let prev_res = self.app.xlink_resolved.get(&(uid, l.index)).cloned().flatten();
                 Some((l.index, slim, bf.clone(), prev_stamp, prev_res))
             })
             .collect();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.xlink_bg_rx = Some(rx);
+        self.app.xlink_bg_rx = Some(rx);
         std::thread::spawn(move || {
             if load_recent_in_bg {
                 for p in recent::load() {
@@ -33497,18 +32836,18 @@ impl SheetApp {
             let filter_fp = bf.fingerprint();
             !(link.refreshed
                 && self
-                    .xlink_stamps
+                    .app.xlink_stamps
                     .get(&(uid, link.index))
                     .and_then(|o| o.as_ref())
                     .is_some_and(|(_, _, _, fp)| *fp == filter_fp))
         });
         if need_disk_load {
-            if self.xlink_bg_rx.is_none() {
+            if self.app.xlink_bg_rx.is_none() {
                 let wake = self.doc.calc.bg_recalc_wake.clone();
                 self.spawn_xlink_bg_watch(&filters, wake);
             } else {
                 // 已有后台探测在进行：清空节流时间戳，待本轮结束后立刻重新拉取新公式引用范围
-                self.xlink_last_check = None;
+                self.app.xlink_last_check = None;
             }
         }
     }
@@ -33518,7 +32857,7 @@ impl SheetApp {
     /// 2) 每 1.5 秒在后台线程检测磁盘/共享盘源文件（含同目录、子目录、最近打开路径）的修改时间与大小，
     ///    仅按被引用区域重读外部数据并触发静默重算，不读入未引用数据、不误标未编辑文档为脏。
     fn maybe_show_untrusted_xlink_banner_with_hint(&mut self, worker_hint: u8) {
-        if self.wb.links.is_empty() || self.xlinks_trusted_docs.contains(&self.doc_uid) {
+        if self.wb.links.is_empty() || self.app.xlinks_trusted_docs.contains(&self.doc_uid) {
             return;
         }
         match worker_hint {
@@ -33610,7 +32949,7 @@ impl SheetApp {
     }
 
     fn trust_and_refresh_xlinks(&mut self, ctx: &egui::Context) {
-        self.xlinks_trusted_docs.insert(self.doc_uid);
+        self.app.xlinks_trusted_docs.insert(self.doc_uid);
         if self
             .doc.load.notice
             .as_ref()
@@ -33621,9 +32960,9 @@ impl SheetApp {
         let hints = self.xlink_hint_paths();
         let tab_synced = self.sync_xlinks_from_open_tabs(Some(ctx));
         let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &hints);
-        self.xlink_last_check = None;
+        self.app.xlink_last_check = None;
         self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.cf_stats_gen = u64::MAX;
+        self.caches.cf_stats_gen = u64::MAX;
         self.tasks.last_edit = None;
         self.request_silent_bg_recalc();
         self.status = if rep.failed.is_empty() {
@@ -33638,17 +32977,17 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_auto_xlinks(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.xlink_bg_rx {
+        if let Some(rx) = &self.app.xlink_bg_rx {
             match rx.try_recv() {
                 Ok(res) => {
-                self.xlink_bg_rx = None;
+                self.app.xlink_bg_rx = None;
                 if res.doc_uid == self.doc_uid {
                     let uid = self.doc_uid;
                     for (link_idx, path_opt) in res.resolved {
                         if path_opt.is_none() {
-                            self.xlink_stamps.insert((uid, link_idx), None);
+                            self.app.xlink_stamps.insert((uid, link_idx), None);
                         }
-                        self.xlink_resolved.insert((uid, link_idx), path_opt);
+                        self.app.xlink_resolved.insert((uid, link_idx), path_opt);
                     }
                     let filters = if res.updates.is_empty() {
                         Vec::new()
@@ -33657,13 +32996,13 @@ impl SheetApp {
                     };
                     let mut changed_names = Vec::new();
                     for (link_idx, stamp, (new_sheets, new_cache, new_dnames)) in res.updates {
-                        self.xlink_stamps.insert((uid, link_idx), Some(stamp));
+                        self.app.xlink_stamps.insert((uid, link_idx), Some(stamp));
                         let Some(pos) = self.wb.links.iter().position(|l| l.index == link_idx) else {
                             continue;
                         };
                         // 若该源文件正作为未保存脏标签页在本窗口编辑中，以内存实时版本为准，不被磁盘旧版倒灌
                         if let Some(ti) = self.find_open_tab_for_link(&self.wb.links[pos]) {
-                            if matches!(&self.tabs[ti], TabSlot::Parked(d) if d.core.wb.dirty) {
+                            if matches!(&self.workspace.tabs[ti], TabSlot::Parked(d) if d.core.wb.dirty) {
                                 continue;
                             }
                         }
@@ -33688,7 +33027,7 @@ impl SheetApp {
                     }
                     if !changed_names.is_empty() {
                         self.doc_gen = self.doc_gen.wrapping_add(1);
-                        self.cf_stats_gen = u64::MAX;
+                        self.caches.cf_stats_gen = u64::MAX;
                         self.tasks.last_edit = None;
                         self.request_silent_bg_recalc();
                         self.status = format!("外部链接已自动同步更新：{}", changed_names.join("、"));
@@ -33697,7 +33036,7 @@ impl SheetApp {
                 }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.xlink_bg_rx = None;
+                    self.app.xlink_bg_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -33716,19 +33055,19 @@ impl SheetApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(1500));
 
         let due = self
-            .xlink_last_check
+            .app.xlink_last_check
             .map(|t| t.elapsed() >= std::time::Duration::from_millis(1500))
             .unwrap_or(true);
         if !due {
             return;
         }
-        self.xlink_last_check = Some(std::time::Instant::now());
+        self.app.xlink_last_check = Some(std::time::Instant::now());
 
         let filters = sheetcore::xlinks::build_book_filters(&self.wb);
         let changed = self.sync_xlinks_from_open_tabs_inline_with_filters(&filters);
         let _ = self.apply_open_tab_xlink_changes(changed, Some(ctx));
 
-        if self.xlink_bg_rx.is_some() {
+        if self.app.xlink_bg_rx.is_some() {
             return;
         }
 
@@ -33740,7 +33079,7 @@ impl SheetApp {
     }
 
     fn rename_dialog(&mut self, ctx: &egui::Context) {
-        let Some((idx, mut name)) = self.rename_sheet.take() else { return };
+        let Some((idx, mut name)) = self.dialogs.cell_sheet.rename_sheet.take() else { return };
         let mut open = true;
         let mut ok = false;
         ui_kit::window(ctx, "重命名工作表", 420.0)
@@ -33764,7 +33103,7 @@ impl SheetApp {
             return;
         }
         if open {
-            self.rename_sheet = Some((idx, name));
+            self.dialogs.cell_sheet.rename_sheet = Some((idx, name));
         }
     }
 
@@ -33918,8 +33257,8 @@ impl SheetApp {
                     if !self.find.has_query() {
                         self.find.debounce_since = None;
                         self.find.results_dirty = false;
-                        if self.find_scan.is_none() {
-                            self.find_navigation = None;
+                        if self.find_jobs.find_scan.is_none() {
+                            self.find_jobs.find_navigation = None;
                         }
                         self.find.hits = 0;
                         self.find.find_all = Default::default();
@@ -34030,7 +33369,7 @@ impl SheetApp {
                     self.find.auto_selection_scope = false;
                     self.find.session_rect = None;
                     self.find.session_rects.clear();
-                    self.find_navigation = None;
+                    self.find_jobs.find_navigation = None;
                     self.find.results_dirty = has_query_before_opts;
                 } else if self.find.scope != prev_scope {
                     self.find.auto_selection_scope = false;
@@ -34039,7 +33378,7 @@ impl SheetApp {
                     }
                     self.find.session_rect = None;
                     self.find.session_rects.clear();
-                    self.find_navigation = None;
+                    self.find_jobs.find_navigation = None;
                     self.find.results_dirty = has_query_before_opts;
                 }
                 if self.find.in_formula != prev_in_formula || self.find.order_column != prev_order_column {
@@ -34183,8 +33522,8 @@ impl SheetApp {
                     } else {
                         self.find.debounce_since = None;
                         self.find.results_dirty = false;
-                        if self.find_scan.is_none() {
-                            self.find_navigation = None;
+                        if self.find_jobs.find_scan.is_none() {
+                            self.find_jobs.find_navigation = None;
                         }
                         self.find.hits = 0;
                         self.find.find_all = Default::default();
@@ -34194,7 +33533,7 @@ impl SheetApp {
                 // 自动刷新内嵌结果列表（键入过程走 180ms 防抖；切范围/选项立即刷新）
                 if has_query
                     && !self.find.results_collapsed
-                    && self.find_scan.is_none()
+                    && self.find_jobs.find_scan.is_none()
                     && !do_find
                     && !do_prev
                 {
@@ -34214,8 +33553,8 @@ impl SheetApp {
                     }
                 }
 
-                if self.find_scan.is_some() || self.indexing_find_summary() {
-                    let message = if self.find_scan.is_some() { "正在查找可替换的单元格…" } else { "正在统计查找结果…" };
+                if self.find_jobs.find_scan.is_some() || self.indexing_find_summary() {
+                    let message = if self.find_jobs.find_scan.is_some() { "正在查找可替换的单元格…" } else { "正在统计查找结果…" };
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(message);
@@ -34398,7 +33737,7 @@ impl SheetApp {
             self.find.auto_selection_scope = false;
             self.find.session_rect = None;
             self.find.session_rects.clear();
-            self.find_navigation = None;
+            self.find_jobs.find_navigation = None;
             self.find.debounce_since = None;
             self.find.results_dirty = false;
             self.refresh_inline_find_hits();
@@ -34406,7 +33745,7 @@ impl SheetApp {
         let now_open = open && !close;
         self.find.open = now_open;
         if !now_open {
-            self.find_navigation = None;
+            self.find_jobs.find_navigation = None;
             self.find.find_all_open = false;
             self.find.debounce_since = None;
             self.find.dialog_kb_active = false;
@@ -34806,7 +34145,7 @@ impl SheetApp {
     }
 
     fn macro_window(&mut self, ctx: &egui::Context) {
-        let Some((mods, mut sel)) = self.macro_win.take() else { return };
+        let Some((mods, mut sel)) = self.dialogs.collab_chart_app.macro_win.take() else { return };
         let mut open = true;
         ui_kit::window(ctx, "宏代码（只读）", 420.0)
             .open(&mut open)
@@ -34846,7 +34185,7 @@ impl SheetApp {
                 }
             });
         if open {
-            self.macro_win = Some((mods, sel));
+            self.dialogs.collab_chart_app.macro_win = Some((mods, sel));
         }
     }
 
@@ -34880,12 +34219,12 @@ impl SheetApp {
 
     fn outline_groups(&mut self) -> std::sync::Arc<OutlineGroups> {
         let sheet = self.wb.sheet(self.sheet_idx);
-        let key = (sheet.identity, self.wb_epoch, self.doc_gen);
-        if let Some((_, groups)) = self.outline_cache.as_ref().filter(|(k, _)| *k == key) {
+        let key = (sheet.identity, self.workspace.wb_epoch, self.doc_gen);
+        if let Some((_, groups)) = self.caches.outline_cache.as_ref().filter(|(k, _)| *k == key) {
             return groups.clone();
         }
         let groups = std::sync::Arc::new(OutlineGroups::from_sheet(sheet));
-        self.outline_cache = Some((key, groups.clone()));
+        self.caches.outline_cache = Some((key, groups.clone()));
         groups
     }
 
@@ -35459,37 +34798,37 @@ impl SheetApp {
             CtxAct::Copy => self.clip_copy(false, ctx),
             CtxAct::Paste => self.clip_paste(false, None),
             CtxAct::PasteValues => {
-                self.ps_kind = 1;
-                self.ps_op = 0;
-                self.ps_skip_blanks = false;
-                self.ps_transpose = false;
+                self.dialogs.cell_sheet.ps_kind = 1;
+                self.dialogs.cell_sheet.ps_op = 0;
+                self.dialogs.cell_sheet.ps_skip_blanks = false;
+                self.dialogs.cell_sheet.ps_transpose = false;
                 self.paste_special_apply(ctx);
             }
             CtxAct::PasteFormulas => {
-                self.ps_kind = 2;
-                self.ps_op = 0;
-                self.ps_skip_blanks = false;
-                self.ps_transpose = false;
+                self.dialogs.cell_sheet.ps_kind = 2;
+                self.dialogs.cell_sheet.ps_op = 0;
+                self.dialogs.cell_sheet.ps_skip_blanks = false;
+                self.dialogs.cell_sheet.ps_transpose = false;
                 self.paste_special_apply(ctx);
             }
             CtxAct::PasteFormats => {
-                self.ps_kind = 3;
-                self.ps_op = 0;
-                self.ps_skip_blanks = false;
-                self.ps_transpose = false;
+                self.dialogs.cell_sheet.ps_kind = 3;
+                self.dialogs.cell_sheet.ps_op = 0;
+                self.dialogs.cell_sheet.ps_skip_blanks = false;
+                self.dialogs.cell_sheet.ps_transpose = false;
                 self.paste_special_apply(ctx);
             }
             CtxAct::PasteTranspose => {
-                self.ps_kind = 0;
-                self.ps_op = 0;
-                self.ps_skip_blanks = false;
-                self.ps_transpose = true;
+                self.dialogs.cell_sheet.ps_kind = 0;
+                self.dialogs.cell_sheet.ps_op = 0;
+                self.dialogs.cell_sheet.ps_skip_blanks = false;
+                self.dialogs.cell_sheet.ps_transpose = true;
                 self.paste_special_apply(ctx);
             }
             CtxAct::PasteAsPicture => self.paste_as_picture(ctx),
-            CtxAct::PasteSpecial => self.paste_special = true,
+            CtxAct::PasteSpecial => self.dialogs.cell_sheet.paste_special = true,
             CtxAct::InsertCells => {
-                self.shift_cells_dlg = Some(ShiftCellsDlg { insert: true, choice: 1 });
+                self.dialogs.cell_sheet.shift_cells_dlg = Some(ShiftCellsDlg { insert: true, choice: 1 });
             }
             CtxAct::InsertRows => self.structural(sheetcore::structural::Structural::InsertRows {
                 at: r1,
@@ -35539,7 +34878,7 @@ impl SheetApp {
             }
             CtxAct::CellAuditBlame => {
                 let sheet_name = self.wb.sheet(self.sheet_idx).name.clone();
-                self.audit_blame_popup = Some((sheet_name, self.sel.0, self.sel.1));
+                self.dialogs.review.audit_blame_popup = Some((sheet_name, self.sel.0, self.sel.1));
             }
             CtxAct::MergeCells => self.toggle_merge(true),
             CtxAct::UnmergeCells => self.toggle_merge(false),
@@ -35550,11 +34889,11 @@ impl SheetApp {
             CtxAct::FilterByCellFontColor => self.filter_by_cell_font_color(),
             CtxAct::SetRowHeight => {
                 let h = self.wb.sheet(self.sheet_idx).rows.size(self.sel.0);
-                self.size_dlg = Some((false, h));
+                self.dialogs.cell_sheet.size_dlg = Some((false, h));
             }
             CtxAct::SetColWidth => {
                 let w = self.wb.sheet(self.sheet_idx).cols.size(self.sel.1);
-                self.size_dlg = Some((true, w));
+                self.dialogs.cell_sheet.size_dlg = Some((true, w));
             }
             CtxAct::AutofitRows => self.autofit_sel_rows(ctx),
             CtxAct::AutofitCols => self.autofit_sel_cols(ctx),
@@ -35578,12 +34917,12 @@ impl SheetApp {
             CtxAct::DeleteSheet => self.delete_sheet(idx),
             CtxAct::RenameSheet => {
                 if let Some(name) = self.wb.sheets.get(idx).map(|s| s.name.clone()) {
-                    self.rename_sheet = Some((idx, name));
+                    self.dialogs.cell_sheet.rename_sheet = Some((idx, name));
                 }
             }
             CtxAct::CopySheet => self.duplicate_sheet(idx),
             CtxAct::MoveSheet => {
-                self.sheet_move_dlg = Some(SheetMoveDlg {
+                self.dialogs.cell_sheet.sheet_move_dlg = Some(SheetMoveDlg {
                     src: idx.min(self.wb.sheets.len().saturating_sub(1)),
                     copy: false,
                     target: idx.min(self.wb.sheets.len()),
@@ -35599,10 +34938,10 @@ impl SheetApp {
                 }
                 self.hide_current_sheet();
             }
-            CtxAct::UnhideSheet => self.unhide_open = true,
+            CtxAct::UnhideSheet => self.dialogs.cell_sheet.unhide_open = true,
             CtxAct::SheetList => {
-                self.sheet_list_open = true;
-                self.sheet_list_query.clear();
+                self.dialogs.cell_sheet.sheet_list_open = true;
+                self.dialogs.cell_sheet.sheet_list_query.clear();
             }
             CtxAct::ProtectSheet => {
                 if self.sheet_idx != idx
@@ -35711,7 +35050,7 @@ impl SheetApp {
             }
             CtxAct::PivotNumberFormat => {
                 self.open_format_dialog();
-                self.fmt_tab = 0;
+                self.dialogs.format.fmt_tab = 0;
             }
             CtxAct::PivotToggleFieldList => {
                 self.run_pivot_command("PivotFieldList");
@@ -35729,11 +35068,11 @@ impl SheetApp {
     }
     /// 窗口标题：文件名 + 未保存 + 谁在编辑
     fn update_window_title(&mut self, ctx: &egui::Context) {
-        if self.show_start {
+        if self.workspace.show_start {
             let t = update::APP_NAME.to_string();
-            if t != self.last_title {
+            if t != self.app.last_title {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
-                self.last_title = t;
+                self.app.last_title = t;
             }
             return;
         }
@@ -35771,33 +35110,33 @@ impl SheetApp {
             title.push_str(&format!(" · {who} 正在编辑"));
         }
         title.push_str(" - CELLAN");
-        if title != self.last_title {
+        if title != self.app.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             eprintln!("[title] {title}");
-            self.last_title = title;
+            self.app.last_title = title;
         }
     }
 
 
     fn sync_instance_state(&mut self, ctx: &egui::Context) {
-        let Some(shared) = &self.shared_instance_state else { return };
+        let Some(shared) = &self.app.shared_instance_state else { return };
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.allow_instance_handoff.hash(&mut h);
+        self.app.allow_instance_handoff.hash(&mut h);
         self.wb.path.hash(&mut h);
         self.tasks.open_path.hash(&mut h);
-        self.tabs.len().hash(&mut h);
-        for tab in &self.tabs {
+        self.workspace.tabs.len().hash(&mut h);
+        for tab in &self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
                 doc.core.wb.path.hash(&mut h);
                 doc.core.tasks.open_path.hash(&mut h);
             }
         }
         let fp = h.finish();
-        if self.last_instance_fp == Some(fp) {
+        if self.app.last_instance_fp == Some(fp) {
             return;
         }
-        self.last_instance_fp = Some(fp);
+        self.app.last_instance_fp = Some(fp);
         let mut files = Vec::new();
         if let Some(p) = &self.wb.path {
             files.push(p.clone());
@@ -35805,7 +35144,7 @@ impl SheetApp {
         if let Some(p) = &self.tasks.open_path {
             files.push(p.clone());
         }
-        for tab in &self.tabs {
+        for tab in &self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
                 if let Some(p) = &doc.core.wb.path {
                     files.push(p.clone());
@@ -35817,7 +35156,7 @@ impl SheetApp {
         }
         if let Ok(mut st) = shared.lock() {
             st.open_files = files;
-            st.accept_new_tab = self.allow_instance_handoff;
+            st.accept_new_tab = self.app.allow_instance_handoff;
             st.wake_ctx = Some(ctx.clone());
         }
     }
@@ -35825,7 +35164,7 @@ impl SheetApp {
     /// 别的进程双击文件转交给已有窗口：同一文件切到对应标签页，新文件并在新标签打开并唤醒窗口
     fn poll_open_requests(&mut self, ctx: &egui::Context) {
         self.sync_instance_state(ctx);
-        let Some(rx) = &self.open_requests else { return };
+        let Some(rx) = &self.app.open_requests else { return };
         let mut forwarded = Vec::new();
         while let Ok(path) = rx.try_recv() {
             forwarded.push(path);
@@ -35865,31 +35204,31 @@ impl SheetApp {
 
     /// 自检：多标签
     fn tabs_probe(&mut self) {
-        if let Some(idx) = self.pending_tab_switch {
+        if let Some(idx) = self.workspace.pending_tab_switch {
             if self.tasks.open_rx.is_none() {
-                self.pending_tab_switch = None;
-                eprintln!("[tabs] 切回前 标签数={} 活动={}", self.tabs.len(), self.active_tab);
+                self.workspace.pending_tab_switch = None;
+                eprintln!("[tabs] 切回前 标签数={} 活动={}", self.workspace.tabs.len(), self.workspace.active_tab);
                 self.switch_tab(idx);
                 eprintln!(
                     "[tabs] 切回后 活动={} 文档={:?} 标题={}",
-                    self.active_tab,
+                    self.workspace.active_tab,
                     self.wb.path,
-                    self.tab_title(self.active_tab)
+                    self.tab_title(self.workspace.active_tab)
                 );
             }
         }
-        if self.tabs_done {
+        if self.probes.tabs_done {
             return;
         }
         if let Ok(p) = std::env::var("SC_TABS") {
             if self.tasks.open_rx.is_some() || p.is_empty() {
                 return;
             }
-            self.tabs_done = true;
-            eprintln!("[tabs] 当前标签 {} 文档 {:?}", self.active_tab, self.wb.path);
+            self.probes.tabs_done = true;
+            eprintln!("[tabs] 当前标签 {} 文档 {:?}", self.workspace.active_tab, self.wb.path);
             self.open_in_new_tab(PathBuf::from(p));
             if let Ok(idx) = std::env::var("SC_SWITCH_TAB") {
-                self.pending_tab_switch = idx.parse().ok();
+                self.workspace.pending_tab_switch = idx.parse().ok();
             }
             return;
         }
@@ -35897,11 +35236,11 @@ impl SheetApp {
             if self.tasks.open_rx.is_some() {
                 return;
             }
-            self.tabs_done = true;
+            self.probes.tabs_done = true;
             let i: usize = idx.parse().unwrap_or(0);
-            eprintln!("[tabs] 切换前 标签数={} 活动={} 文档={:?}", self.tabs.len(), self.active_tab, self.wb.path);
+            eprintln!("[tabs] 切换前 标签数={} 活动={} 文档={:?}", self.workspace.tabs.len(), self.workspace.active_tab, self.wb.path);
             self.switch_tab(i);
-            eprintln!("[tabs] 切换后 活动={} 文档={:?} 标题={}", self.active_tab, self.wb.path, self.tab_title(self.active_tab));
+            eprintln!("[tabs] 切换后 活动={} 文档={:?} 标题={}", self.workspace.active_tab, self.wb.path, self.tab_title(self.workspace.active_tab));
         }
     }
 
@@ -35934,7 +35273,7 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 载入并缓存最近文件列表及文件元信息；打开/保存文件时失效重刷，网络共享盘跳过阻塞 stat。
     fn ensure_recent_cache(&mut self) -> &[HomeRecentEntry] {
-        if self.recent_cache.is_none() {
+        if self.app.recent_cache.is_none() {
             let entries = recent::load_entries()
                 .into_iter()
                 .map(|rec| {
@@ -35962,7 +35301,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                             }
                         })
                         .unwrap_or_default();
-                    self.recent_metadata.request(&path);
+                    self.app.recent_metadata.request(&path);
                     HomeRecentEntry {
                         path,
                         lower_haystack,
@@ -35974,9 +35313,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                     }
                 })
                 .collect();
-            self.recent_cache = Some(entries);
+            self.app.recent_cache = Some(entries);
         }
-        self.recent_cache.as_deref().unwrap_or(&[])
+        self.app.recent_cache.as_deref().unwrap_or(&[])
     }
 
     /// 从内置模板（0 = 空白工作簿）创建文档：若当前已有工作簿且非空，则自动挂起并开新标签，绝不覆盖用户已开文件。
@@ -35984,13 +35323,13 @@ fn elide(s: &str, max_chars: usize) -> String {
         if k >= templates::ALL.len() {
             return;
         }
-        if self.has_open_workbook {
+        if self.workspace.has_open_workbook {
             if !self.finish_pending_edit() {
                 return;
             }
             self.drop_merge_confirmation();
             self.cancel_bg_recalc_on_switch();
-            let untouched_blank = self.tabs.len() == 1
+            let untouched_blank = self.workspace.tabs.len() == 1
                 && self.wb.path.is_none()
                 && !self.wb.dirty
                 && self.editing.is_none()
@@ -35999,16 +35338,16 @@ fn elide(s: &str, max_chars: usize) -> String {
             if !untouched_blank {
                 self.release_lock();
                 let parked = self.park_current();
-                self.tabs[self.active_tab] = TabSlot::Parked(parked);
-                self.tabs.push(TabSlot::Active);
-                self.active_tab = self.tabs.len() - 1;
+                self.workspace.tabs[self.workspace.active_tab] = TabSlot::Parked(parked);
+                self.workspace.tabs.push(TabSlot::Active);
+                self.workspace.active_tab = self.workspace.tabs.len() - 1;
             } else {
                 self.detach_session_for_navigation();
             }
         } else {
             self.detach_session_for_navigation();
-            self.tabs = vec![TabSlot::Active];
-            self.active_tab = 0;
+            self.workspace.tabs = vec![TabSlot::Active];
+            self.workspace.active_tab = 0;
         }
         self.install_blank_doc_state(templates::build(k));
         self.reset_editor_state();
@@ -36017,11 +35356,11 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.sel_end = (6, 0);
         }
         self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
-        self.wb_epoch = self.wb_epoch.wrapping_add(1);
+        self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
         self.doc_uid = next_doc_uid();
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
-        self.has_open_workbook = true;
-        self.show_start = false;
+        self.workspace.has_open_workbook = true;
+        self.workspace.show_start = false;
         self.status = if k == 0 {
             "已新建空白工作簿".into()
         } else {
@@ -36058,18 +35397,18 @@ fn elide(s: &str, max_chars: usize) -> String {
         let mut pick = false;
         let mut return_to_wb = false;
         let mut new_template: Option<usize> = None;
-        if self.home_query.is_empty() {
+        if self.app.home_query.is_empty() {
             if let Ok(q) = std::env::var("SC_HOME_QUERY") {
                 if !q.is_empty() {
-                    self.home_query = q;
+                    self.app.home_query = q;
                 }
             }
         }
-        if self.has_open_workbook
-            && self.home_query.is_empty()
-            && !self.about_open
-            && !self.help_open
-            && !self.profile_open
+        if self.workspace.has_open_workbook
+            && self.app.home_query.is_empty()
+            && !self.dialogs.collab_chart_app.about_open
+            && !self.dialogs.collab_chart_app.help_open
+            && !self.dialogs.collab_chart_app.profile_open
             && ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             return_to_wb = true;
@@ -36167,7 +35506,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             }
             y += 42.0;
         }
-        if self.has_open_workbook {
+        if self.workspace.has_open_workbook {
             y += 6.0;
             p.line_segment(
                 [
@@ -36248,7 +35587,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
         ui_kit::focus_ring(ui, &rf, foot_card, 8.0);
         if rf.clicked() {
-            self.about_open = true;
+            self.dialogs.collab_chart_app.about_open = true;
         }
 
         // ---------------- 主区 ----------------
@@ -36258,7 +35597,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         let left = main.center().x - content_w * 0.5;
         let top = main.top() + margin;
 
-        let query = self.home_query.trim().to_lowercase();
+        let query = self.app.home_query.trim().to_lowercase();
         let filtered: Vec<HomeRecentEntry> = self
             .ensure_recent_cache()
             .iter()
@@ -36451,7 +35790,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 pal.text_weak,
                 true,
             );
-            let te_right = if self.home_query.is_empty() {
+            let te_right = if self.app.home_query.is_empty() {
                 sb.right() - 8.0
             } else {
                 sb.right() - 28.0
@@ -36460,7 +35799,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 egui::pos2(sb.left() + 26.0, sb.top() + 2.0),
                 egui::pos2(te_right, sb.bottom() - 2.0),
             );
-            let te = egui::TextEdit::singleline(&mut self.home_query)
+            let te = egui::TextEdit::singleline(&mut self.app.home_query)
                 .frame(false)
                 .margin(egui::Margin::symmetric(0, 4))
                 .font(egui::FontId::proportional(12.0))
@@ -36478,7 +35817,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     egui::StrokeKind::Inside,
                 );
             }
-            if !self.home_query.is_empty() {
+            if !self.app.home_query.is_empty() {
                 let xr = Rect::from_center_size(
                     egui::pos2(sb.right() - 15.0, sb.center().y),
                     Vec2::splat(18.0),
@@ -36509,13 +35848,13 @@ fn elide(s: &str, max_chars: usize) -> String {
                     egui::Stroke::new(1.2, pal.text_weak),
                 );
                 if x.clicked() {
-                    self.home_query.clear();
+                    self.app.home_query.clear();
                 }
             }
-            if !self.home_query.is_empty()
+            if !self.app.home_query.is_empty()
                 && ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
-                self.home_query.clear();
+                self.app.home_query.clear();
             }
         }
 
@@ -36581,7 +35920,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 if query.is_empty() {
                     new_blank = true;
                 } else {
-                    self.home_query.clear();
+                    self.app.home_query.clear();
                 }
             }
         } else {
@@ -36671,7 +36010,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     continue;
                 }
                 let path = &ent.path;
-                if !self.home_thumbs.contains_key(path) {
+                if !self.app.home_thumbs.contains_key(path) {
                     let thumb = if ent.size_txt == "共享盘" {
                         None
                     } else {
@@ -36689,7 +36028,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                                 )
                             })
                     };
-                    self.home_thumbs.insert(path.clone(), thumb);
+                    self.app.home_thumbs.insert(path.clone(), thumb);
                 }
 
                 let interact_rect = row.intersect(body_rect);
@@ -36724,7 +36063,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     egui::pos2(row.left() + 18.0, row.center().y - 17.0),
                     Vec2::new(38.0, 34.0),
                 );
-                if let Some(Some(tex)) = self.home_thumbs.get(path) {
+                if let Some(Some(tex)) = self.app.home_thumbs.get(path) {
                     let inner_box = box_r.shrink(2.5);
                     let s = (inner_box.width() / tex.size()[0] as f32)
                         .min(inner_box.height() / tex.size()[1] as f32)
@@ -36908,38 +36247,38 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
         if let Some(p) = pin_wanted {
             recent::toggle_pin(&p);
-            self.recent_cache = None;
-            self.tree.set_recent(recent::load());
+            self.app.recent_cache = None;
+            self.app.tree.set_recent(recent::load());
         } else if let Some(p) = remove_wanted {
             recent::forget(&p);
-            self.recent_cache = None;
-            self.tree.set_recent(recent::load());
+            self.app.recent_cache = None;
+            self.app.tree.set_recent(recent::load());
         } else if prune_wanted {
             let removed = recent::prune_missing_manual();
-            self.recent_cache = None;
-            self.tree.set_recent(recent::load());
+            self.app.recent_cache = None;
+            self.app.tree.set_recent(recent::load());
             self.status = if removed > 0 {
                 format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
             } else {
                 "没有可清理的失效本地文件记录".into()
             };
         } else if open_ai_from_home {
-            if !self.has_open_workbook {
+            if !self.workspace.has_open_workbook {
                 self.new_document();
             } else {
-                self.show_start = false;
+                self.workspace.show_start = false;
             }
             self.toggle_ai_assistant(Some(true));
         } else if open_members_from_home {
-            self.members_open = true;
+            self.dialogs.collab_chart_app.members_open = true;
         } else if return_to_wb {
-            self.show_start = false;
+            self.workspace.show_start = false;
         } else if let Some(path) = open_wanted {
-            if self.has_open_workbook {
+            if self.workspace.has_open_workbook {
                 self.open_any(path);
             } else {
-                self.tabs = vec![TabSlot::Active];
-                self.active_tab = 0;
+                self.workspace.tabs = vec![TabSlot::Active];
+                self.workspace.active_tab = 0;
                 self.open_path(path);
             }
         } else if let Some(k) = new_template {
@@ -37172,14 +36511,14 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 检查更新（手动点击入口）：零弹窗选目录，后台异步探测发版源，发现签名新版则打开一键更新面板
     fn check_update(&mut self) {
-        if self.update_ui.installed_ready_version.is_some()
-            || self.update_ui.downloading
-            || self.update_ui.available.is_some()
+        if self.app.update_ui.installed_ready_version.is_some()
+            || self.app.update_ui.downloading
+            || self.app.update_ui.available.is_some()
         {
-            self.update_ui.dialog_open = true;
+            self.app.update_ui.dialog_open = true;
             return;
         }
-        if self.update_ui.checking {
+        if self.app.update_ui.checking {
             self.status = "正在检查更新…".into();
             return;
         }
@@ -37188,10 +36527,10 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
 
     fn spawn_update_check(&mut self, manual: bool, wake: Option<egui::Context>) {
-        self.update_ui.checking = true;
-        self.update_ui.error = None;
+        self.app.update_ui.checking = true;
+        self.app.update_ui.error = None;
         let (tx, rx) = std::sync::mpsc::channel();
-        self.update_ui.rx = Some(rx);
+        self.app.update_ui.rx = Some(rx);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 update::probe_all_sources,
@@ -37205,28 +36544,28 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
 
     fn start_update_install(&mut self, ctx: &egui::Context) {
-        if self.update_ui.downloading {
+        if self.app.update_ui.downloading {
             return;
         }
-        let Some(avail) = self.update_ui.available.clone() else {
+        let Some(avail) = self.app.update_ui.available.clone() else {
             return;
         };
         if !avail.can_auto_install() {
             return;
         }
-        self.update_ui.error = None;
-        self.update_ui.downloading = true;
-        self.update_ui.progress = Some((0, avail.manifest.size.max(1)));
+        self.app.update_ui.error = None;
+        self.app.update_ui.downloading = true;
+        self.app.update_ui.progress = Some((0, avail.manifest.size.max(1)));
 
         if let update::UpdateSource::CollabPeer { peer_site, .. } = &avail.source {
             let Some(net) = &self.net else {
-                self.update_ui.downloading = false;
-                self.update_ui.error = Some("当前已离开协作会话，无法从协作成员拉取更新".into());
+                self.app.update_ui.downloading = false;
+                self.app.update_ui.error = Some("当前已离开协作会话，无法从协作成员拉取更新".into());
                 return;
             };
             if let Err(e) = net.request_peer_update(*peer_site, &avail.manifest) {
-                self.update_ui.downloading = false;
-                self.update_ui.error = Some(e);
+                self.app.update_ui.downloading = false;
+                self.app.update_ui.error = Some(e);
             } else {
                 self.status = format!("正在从协作成员同步 v{} 更新包…", avail.manifest.version);
             }
@@ -37234,7 +36573,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.update_ui.rx = Some(rx);
+        self.app.update_ui.rx = Some(rx);
         let wake = ctx.clone();
         let ver = avail.manifest.version.clone();
         self.status = format!("正在下载并校验 v{ver} 更新包…");
@@ -37274,14 +36613,14 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.editing.is_none()
             && self.doc.collab.pending_edit.is_none()
             && self.doc.collab.delegated_save_pending.is_none()
-            && self.dv_alert.is_none()
+            && self.editor.dv_alert.is_none()
             && !self.has_pending_save()
             && self.net.is_none()
-            && self.tabs.len() <= 1
+            && self.workspace.tabs.len() <= 1
             && !self.ai.busy
-            && (!self.has_open_workbook
+            && (!self.workspace.has_open_workbook
                 || (!self.wb.dirty
-                    && !self.tabs.iter().any(|t| {
+                    && !self.workspace.tabs.iter().any(|t| {
                         matches!(
                             t,
                             TabSlot::Parked(d)
@@ -37296,11 +36635,11 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.editing.is_none()
             && self.doc.collab.pending_edit.is_none()
             && self.doc.collab.delegated_save_pending.is_none()
-            && self.dv_alert.is_none()
+            && self.editor.dv_alert.is_none()
             && !self.has_pending_save()
-            && (!self.has_open_workbook
+            && (!self.workspace.has_open_workbook
                 || (!self.wb.dirty
-                    && !self.tabs.iter().any(|t| {
+                    && !self.workspace.tabs.iter().any(|t| {
                         matches!(
                             t,
                             TabSlot::Parked(d)
@@ -37335,8 +36674,8 @@ fn elide(s: &str, max_chars: usize) -> String {
         if paths.is_empty() {
             return false;
         }
-        self.has_open_workbook = true;
-        self.show_start = false;
+        self.workspace.has_open_workbook = true;
+        self.workspace.show_start = false;
         for (i, p) in paths.iter().enumerate() {
             if i == 0 {
                 self.open_path(p.clone());
@@ -37344,19 +36683,19 @@ fn elide(s: &str, max_chars: usize) -> String {
                 self.open_in_new_tab(p.clone());
             }
         }
-        if active_idx < self.tabs.len() && active_idx != self.active_tab {
+        if active_idx < self.workspace.tabs.len() && active_idx != self.workspace.active_tab {
             self.switch_tab(active_idx);
         }
         true
     }
 
     fn save_restart_session(&self) -> bool {
-        if !self.has_open_workbook {
+        if !self.workspace.has_open_workbook {
             return false;
         }
         let mut lines = Vec::new();
-        lines.push(format!("active={}", self.active_tab));
-        for tab in &self.tabs {
+        lines.push(format!("active={}", self.workspace.active_tab));
+        for tab in &self.workspace.tabs {
             let path = match tab {
                 TabSlot::Active => self.wb.path.as_ref(),
                 TabSlot::Parked(d) => d.core.wb.path.as_ref(),
@@ -37389,7 +36728,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 // 重启更新前先优雅停止活动与后台标签页的宿主心跳并撤下 `.lock`/`.elect`，
                 // 避免新启动进程撞上旧进程的残留卡片或端口占锁。
                 self.detach_session_for_navigation();
-                for tab in &mut self.tabs {
+                for tab in &mut self.workspace.tabs {
                     if let TabSlot::Parked(doc) = tab {
                         Self::stop_parked_doc_session(doc);
                     }
@@ -37397,7 +36736,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(e) => {
-                self.update_ui.error = Some(format!(
+                self.app.update_ui.error = Some(format!(
                     "自动重启失败（{e}）。新版本已完成替换，请手动关闭并重新打开 CELLAN 即可生效。"
                 ));
             }
@@ -37413,10 +36752,10 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 启动后后台静默检查一次更新（绝不阻塞首帧、离线静默不报错）并轮询更新任务结果
     fn update_probe(&mut self, ctx: &egui::Context) {
-        if !self.update_done {
+        if !self.app.update_done {
             let force_probe = debug_flags::is_set("SC_UPDATE_CHECK");
             if force_probe || (!is_headless_probe_env() && !cfg!(test)) {
-                self.update_done = true;
+                self.app.update_done = true;
                 std::thread::spawn(|| {
                     update::cleanup_old_exe();
                     sheetcore::xlsx::cleanup_stale_workbook_temp_dirs();
@@ -37426,13 +36765,13 @@ fn elide(s: &str, max_chars: usize) -> String {
                     self.spawn_update_check(force_probe, Some(ctx.clone()));
                 }
             } else {
-                self.update_done = true;
+                self.app.update_done = true;
             }
         }
 
         let mut msgs = Vec::new();
         let mut update_rx_disconnected = false;
-        if let Some(rx) = &self.update_ui.rx {
+        if let Some(rx) = &self.app.update_ui.rx {
             loop {
                 match rx.try_recv() {
                     Ok(m) => msgs.push(m),
@@ -37445,18 +36784,18 @@ fn elide(s: &str, max_chars: usize) -> String {
             }
         }
         if update_rx_disconnected {
-            self.update_ui.rx = None;
-            if msgs.is_empty() && (self.update_ui.checking || self.update_ui.downloading) {
-                self.update_ui.checking = false;
-                self.update_ui.downloading = false;
-                self.update_ui.progress = None;
-                self.update_ui.error = Some("更新后台线程意外中止".into());
+            self.app.update_ui.rx = None;
+            if msgs.is_empty() && (self.app.update_ui.checking || self.app.update_ui.downloading) {
+                self.app.update_ui.checking = false;
+                self.app.update_ui.downloading = false;
+                self.app.update_ui.progress = None;
+                self.app.update_ui.error = Some("更新后台线程意外中止".into());
             }
         }
         for msg in msgs {
             match msg {
                 UpdateWorkerMsg::CheckDone { manual, result } => {
-                    self.update_ui.checking = false;
+                    self.app.update_ui.checking = false;
                     match result {
                         Ok(None) => {
                             if manual {
@@ -37476,19 +36815,19 @@ fn elide(s: &str, max_chars: usize) -> String {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_secs())
                                     .unwrap_or(0);
-                                let snoozed = self.prefs.update_snoozed_version
+                                let snoozed = self.app.prefs.update_snoozed_version
                                     == avail.manifest.version
-                                    && now_secs < self.prefs.update_snoozed_until;
+                                    && now_secs < self.app.prefs.update_snoozed_until;
                                 let dismissed = snoozed
-                                    || self.update_ui.dismissed_version.as_deref()
+                                    || self.app.update_ui.dismissed_version.as_deref()
                                         == Some(avail.manifest.version.as_str());
                                 self.status = format!(
                                     "发现新版本 v{}，可在「检查更新」中一键升级",
                                     avail.manifest.version
                                 );
-                                self.update_ui.available = Some(avail);
+                                self.app.update_ui.available = Some(avail);
                                 if manual || !dismissed {
-                                    self.update_ui.dialog_open = true;
+                                    self.app.update_ui.dialog_open = true;
                                 }
                             }
                         },
@@ -37500,13 +36839,13 @@ fn elide(s: &str, max_chars: usize) -> String {
                     }
                 }
                 UpdateWorkerMsg::Progress { received, total } => {
-                    self.update_ui.progress = Some((received, total));
+                    self.app.update_ui.progress = Some((received, total));
                 }
                 UpdateWorkerMsg::InstalledInPlace { version } => {
-                    self.update_ui.downloading = false;
-                    self.update_ui.progress = None;
-                    self.update_ui.installed_ready_version = Some(version.clone());
-                    self.update_ready_restart = true;
+                    self.app.update_ui.downloading = false;
+                    self.app.update_ui.progress = None;
+                    self.app.update_ui.installed_ready_version = Some(version.clone());
+                    self.app.update_ready_restart = true;
                     if self.safe_to_restart_after_update() && !is_headless_probe_env() {
                         self.status = format!("v{version} 更新已完成，正在自动重启…");
                         self.trigger_restart_into_updated_exe(ctx);
@@ -37519,22 +36858,22 @@ fn elide(s: &str, max_chars: usize) -> String {
                             tag: Some("update_ready"),
                             target_doc_uid: None,
                         });
-                        self.update_ui.dialog_open = true;
+                        self.app.update_ui.dialog_open = true;
                     }
                 }
                 UpdateWorkerMsg::Failed(err) => {
-                    self.update_ui.downloading = false;
-                    self.update_ui.progress = None;
+                    self.app.update_ui.downloading = false;
+                    self.app.update_ui.progress = None;
                     self.status = format!("更新失败：{err}");
-                    self.update_ui.error = Some(err);
-                    self.update_ui.dialog_open = true;
+                    self.app.update_ui.error = Some(err);
+                    self.app.update_ui.dialog_open = true;
                 }
             }
         }
     }
 
     fn update_dialog(&mut self, ctx: &egui::Context) {
-        if !self.update_ui.dialog_open {
+        if !self.app.update_ui.dialog_open {
             return;
         }
         let mut open = true;
@@ -37544,17 +36883,17 @@ fn elide(s: &str, max_chars: usize) -> String {
 
         ui_kit::window(ctx, "软件更新", 456.0)
             .open(&mut open)
-            .block_background(!self.update_ui.downloading)
+            .block_background(!self.app.update_ui.downloading)
             .resizable(false)
             .show(ctx, |ui| {
-                if let Some(ready_ver) = self.update_ui.installed_ready_version.clone() {
+                if let Some(ready_ver) = self.app.update_ui.installed_ready_version.clone() {
                     ui_kit::state_banner(
                         ui,
                         ui_kit::StateKind::Info,
                         &format!("{} v{ready_ver} 已安装就绪", update::APP_NAME),
                         "完成编辑并保存所有工作簿后，即可点击「立即重启生效」（重启后自动恢复所有已打开的标签页）。",
                     );
-                    if let Some(err) = &self.update_ui.error {
+                    if let Some(err) = &self.app.update_ui.error {
                         ui.add_space(8.0);
                         ui_kit::state_banner(ui, ui_kit::StateKind::Error, "重启提示", err);
                     }
@@ -37572,7 +36911,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     return;
                 }
 
-                let Some(avail) = self.update_ui.available.clone() else {
+                let Some(avail) = self.app.update_ui.available.clone() else {
                     do_dismiss = true;
                     return;
                 };
@@ -37616,10 +36955,10 @@ fn elide(s: &str, max_chars: usize) -> String {
                         });
                 }
 
-                if self.update_ui.downloading {
+                if self.app.update_ui.downloading {
                     ui.add_space(10.0);
                     let (done, total) = self
-                        .update_ui
+                        .app.update_ui
                         .progress
                         .unwrap_or((0, avail.manifest.size.max(1)));
                     let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
@@ -37637,24 +36976,24 @@ fn elide(s: &str, max_chars: usize) -> String {
                     );
                 }
 
-                if let Some(err) = &self.update_ui.error {
+                if let Some(err) = &self.app.update_ui.error {
                     ui.add_space(8.0);
                     ui_kit::state_banner(ui, ui_kit::StateKind::Error, "更新遇到问题", err);
                 }
 
                 ui.add_space(12.0);
                 ui_kit::footer(ui, |ui| {
-                    if !self.update_ui.downloading {
+                    if !self.app.update_ui.downloading {
                         if ui_kit::secondary_button(ui, "稍后提醒").clicked() {
                             let now_secs = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs())
                                 .unwrap_or(0);
-                            self.update_ui.dismissed_version =
+                            self.app.update_ui.dismissed_version =
                                 Some(avail.manifest.version.clone());
-                            self.prefs.update_snoozed_version = avail.manifest.version.clone();
-                            self.prefs.update_snoozed_until = now_secs + 24 * 3600;
-                            self.prefs.save();
+                            self.app.prefs.update_snoozed_version = avail.manifest.version.clone();
+                            self.app.prefs.update_snoozed_until = now_secs + 24 * 3600;
+                            self.app.prefs.save();
                             do_dismiss = true;
                         }
                         if ui_kit::primary_button(ui, "立即更新").clicked() {
@@ -37673,11 +37012,11 @@ fn elide(s: &str, max_chars: usize) -> String {
         if do_install {
             self.start_update_install(ctx);
         } else if do_restart {
-            self.update_ui.dialog_open = false;
+            self.app.update_ui.dialog_open = false;
             self.restart_for_update_now(ctx);
         } else if do_dismiss || !open {
-            if !self.update_ui.downloading {
-                self.update_ui.dialog_open = false;
+            if !self.app.update_ui.downloading {
+                self.app.update_ui.dialog_open = false;
             }
         }
     }
@@ -37706,199 +37045,18 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.pivot_ui.clear_transient_on_doc_switch();
         self.cancel_layout_drags();
         self.drop_merge_confirmation();
-        // 交互与对象选区/拖拽态
-        self.selected_sheets.clear();
-        self.nav_rect = None;
-        self.dv_open = None;
-        self.dv_query.clear();
-        self.dv_hilite = 0;
-        self.tb_sel = None;
-        self.tb_drag = None;
-        self.tb_insert = false;
-        self.chart_sel = None;
-        self.chart_drag = None;
-        self.pic_sel = None;
-        self.pic_drag = None;
-        self.ctx_menu = None;
-        self.ctx_rects.clear();
-        self.grid_press = None;
-        self.grid_press_mode = grid::GridPressMode::None;
-        self.cell_move = None;
-        self.cell_move_armed = None;
-        self.drag_cancelled_until_release = false;
-        self.header_move = None;
-        self.fill_drag = None;
-        self.header_sel_drag = None;
-        self.split_drag = None;
-        self.scroll_target = None;
-        self.note_hover_hold = None;
-        self.last_comment_callout_rects.clear();
-        self.callout_scroll_cmds.clear();
-        self.last_grid_hit = None;
-        self.last_sel_cell_rect = None;
-        // 编辑瞬态与重复动作
-        self.last_fill = None;
-        self.last_paste = None;
-        self.last_flash_fill = None;
-        self.last_repeat_action = None;
-        self.dv_alert = None;
-        self.dv_force_once = false;
-        self.cse_pending = false;
-        self.name_edit = false;
-        self.name_dropdown = false;
-        self.name_focus_request = false;
-        self.clear_formula_pick_state();
-        if !preserve_edit {
-            self.edit_doc_uid = None;
-            self.edit_sheet = None;
-            self.edit_sel = None;
-            self.edit_origin_locks = None;
-            self.edit_picked_books.clear();
-            self.wiz_pick = None;
-            self.wiz_pick_armed = false;
-            self.fn_wizard = None;
-        }
-        // 剪贴板画刷工具（保留 clip 剪贴板数据以支持跨工作簿复制粘贴）
-        self.format_painter = None;
-        self.painter_double = false;
-        self.border_brush = None;
-        self.border_brush_start = None;
-        // 查找替换后台任务与大替换协作广播队列
-        self.find_scan = None;
-        self.find_navigation = None;
-        self.replace_broadcast.clear();
+        self.interaction.on_doc_switch_reset();
+        self.editor.on_doc_switch_reset(preserve_edit);
+        self.clipboard.on_doc_switch_reset();
+        self.find_jobs.on_doc_switch_reset();
         self.find.clear_session_transient();
-        // Chrome 瞬态浮层
-        self.ribbon_popup = None;
-        self.ribbon_sub = None;
-        self.color_popup = None;
-        self.font_menu = false;
-        self.size_menu = false;
-        self.file_menu_open = false;
-        self.undo_history_popup = None;
-        self.error_badge_open = false;
-        self.keytips = false;
-        self.keytip_tab = None;
-        self.keytip_prefix.clear();
-        // 关闭全部单文档绑定对话框（防止跨标签静默误写目标文档）
-        self.note_edit = None;
-        self.note_edit_sheet = 0;
-        self.note_focus_requested = false;
-        self.note_edit_anchor = None;
-        self.note_reply_buf.clear();
-        self.filter_popup = None;
-        self.filter_expanded_years.clear();
-        self.filter_expanded_months.clear();
-        self.dv_edit = None;
-        self.dv_edit_meta = DvEditMeta::default();
-        self.goal_preview = None;
-        self.goal_dlg = false;
-        self.solver = None;
-        self.goal_msg.clear();
-        self.tb_dlg = None;
-        self.pic_crop_dlg = None;
-        self.chart_edit = None;
-        self.chart_mgr = false;
-        self.chart_reload_src = false;
-        self.fmt_dlg = false;
-        self.fmt_pending = false;
-        self.protect_dlg = None;
-        self.modify_password_prompt = None;
-        self.resign_dialog = None;
-        self.native_edit_dialog = None;
-        self.enc_dlg = None;
-        self.rich_dlg = None;
-        self.hyper_dlg = None;
-        self.link_dlg = None;
-        self.link_err.clear();
-        self.name_mgr = false;
-        self.name_edit_idx = None;
-        self.name_err.clear();
-        self.paste_special = false;
-        self.rename_sheet = None;
-        self.sheet_move_dlg = None;
-        self.size_dlg = None;
-        self.unhide_open = false;
-        self.sheet_list_open = false;
-        self.views_open = false;
-        self.view_new = None;
-        self.data_dlg = None;
-        self.sort_warn_dlg = None;
-        self.split_confirm = None;
-        self.dedup_dlg = None;
-        self.adv_filter_dlg = None;
-        self.st_dlg = None;
-        self.ff_dlg = None;
-        self.cs_dlg = None;
-        self.fc_dlg = None;
-        self.spark_dlg = None;
-        self.wps_data_dialog = None;
-        self.csv_export_dlg = None;
-        self.fill_series_dlg = None;
-        self.goto_dlg = None;
-        self.shift_cells_dlg = None;
-        self.cf_mgr = false;
-        self.cf_quick = false;
-        self.cf_rule_dlg = None;
-        self.dv_quick = false;
-        self.scen_dlg = false;
-        self.scen_sel = None;
-        self.dtable_dlg = false;
-        self.eval_formula_dlg = None;
-        self.watch_open = false;
-        self.error_dlg = false;
-        self.error_list.clear();
-        self.zh_preview_dlg = false;
-        self.zh_preview.clear();
-        self.proof_dlg = false;
-        self.proof_list.clear();
-        self.a11y_open = false;
-        self.a11y_list.clear();
-        self.outline_set_dlg = false;
-        self.page_setup_open = false;
-        self.hf_dlg = false;
-        self.zoom_dlg = None;
-        self.print_preview = false;
-        self.rev_open = false;
-        self.rev_msg.clear();
-        self.audit_blame_popup = None;
-        self.audit_archive_msg = None;
-        self.macro_win = None;
-        self.macro_run_dlg = None;
-        self.symbol_dlg = false;
-        self.members_join_error = None;
+        self.chrome.on_doc_switch_reset();
+        self.dialogs.close_doc_bound_on_switch(preserve_edit);
     }
 
     /// 切换文档或重置工作簿时统一失效所有派生渲染、布局、条件格式与校验缓存。
     pub(crate) fn invalidate_caches_on_doc_switch(&mut self) {
-        self.cf_stats_gen = u64::MAX;
-        self.cf_stats = sheetcore::cf::CfStats::default();
-        self.cf_cache = None;
-        self.cf_inputs = grid_render_cache::Rules::default();
-        self.paint_merges = Default::default();
-        *self.view_axes_cache.borrow_mut() = None;
-        self.normal_page_breaks.invalidate_layout_and_pivot_caches();
-        self.normal_page_breaks.reset_compare_cache();
-        self.outline_cache = None;
-        self.page_geometry = None;
-        self.stat_cache = None;
-        *self.name_box_match_cache.borrow_mut() = None;
-        *self.page_scale_cache.borrow_mut() = None;
-        self.diagnostics = Default::default();
-        self.error_marks.clear();
-        self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
-        self.cycles.clear();
-        self.dv_cache.clear();
-        self.dv_source = None;
-        self.dv_filtered = None;
-        self.invalid_cells.clear();
-        self.invalid_view = None;
-        self.invalid_job = None;
-        self.validation_cells.clear();
-        self.validation_doc_gen = 0;
-        self.validation_gen = 0;
-        self.invalid_gen = u64::MAX;
-        self.stats_job = None;
+        self.caches.invalidate_on_doc_switch();
     }
 
     /// 把当前文档从 self 上"取下来"，打包为统一 `DocSession`。
@@ -38022,13 +37180,13 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.net = net;
         self.doc = state;
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
-        self.wb_epoch = self.wb_epoch.wrapping_add(1);
-        self.doc.collab.history_last_epoch = self.wb_epoch;
+        self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
+        self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
         self.doc.calc.last_seen_coord_epoch = self.wb.coord_epoch();
         if !preserve_edit {
             self.cancel_edit();
         }
-        self.confirm_close_target = None;
+        self.workspace.confirm_close_target = None;
         if !preserve_edit && self.net.is_none() {
             self.try_auto_join();
         }
@@ -38036,61 +37194,61 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 跨工作簿公式点选 / 向导拾取期间切换活动文档槽位（不中断编辑态，并妥善保存/恢复源文档单元格协作锁）。
     pub(crate) fn swap_active_tab_preserving_edit(&mut self, idx: usize) -> bool {
-        if idx >= self.tabs.len() {
+        if idx >= self.workspace.tabs.len() {
             return false;
         }
-        if idx == self.active_tab {
+        if idx == self.workspace.active_tab {
             return true;
         }
-        if self.edit_doc_uid == Some(self.doc_uid) {
-            self.edit_origin_locks = Some((self.doc.collab.my_lock.take(), self.doc.collab.requested_lock.take()));
+        if self.editor.edit_doc_uid == Some(self.doc_uid) {
+            self.editor.edit_origin_locks = Some((self.doc.collab.my_lock.take(), self.doc.collab.requested_lock.take()));
         }
         self.drop_merge_confirmation();
         self.cancel_bg_recalc_on_switch();
         let parked = self.park_current_inner(true);
-        self.tabs[self.active_tab] = TabSlot::Parked(parked);
-        let target = std::mem::replace(&mut self.tabs[idx], TabSlot::Active);
-        self.active_tab = idx;
+        self.workspace.tabs[self.workspace.active_tab] = TabSlot::Parked(parked);
+        let target = std::mem::replace(&mut self.workspace.tabs[idx], TabSlot::Active);
+        self.workspace.active_tab = idx;
         if let TabSlot::Parked(doc) = target {
             self.activate_parked_inner(doc, true);
         }
-        if self.edit_doc_uid == Some(self.doc_uid) {
-            if let Some((my_l, req_l)) = self.edit_origin_locks.take() {
+        if self.editor.edit_doc_uid == Some(self.doc_uid) {
+            if let Some((my_l, req_l)) = self.editor.edit_origin_locks.take() {
                 self.doc.collab.my_lock = my_l;
                 self.doc.collab.requested_lock = req_l;
             }
         }
-        self.xlink_bg_rx = None;
-        self.xlink_last_check = None;
+        self.app.xlink_bg_rx = None;
+        self.app.xlink_last_check = None;
         true
     }
 
     /// 顶部工作簿标签点击与 `Ctrl+Tab` 入口：
     /// 公式编辑中（以 `=` 开头）或函数向导区域拾取中切换标签页时保持编辑态，进入跨工作簿点选引用模式。
     pub(crate) fn switch_tab_for_ref(&mut self, idx: usize) {
-        if idx == self.active_tab || idx >= self.tabs.len() {
+        if idx == self.workspace.active_tab || idx >= self.workspace.tabs.len() {
             return;
         }
         let formula_edit = self
             .editing
             .as_ref()
             .is_some_and(|ed| ed.buf.starts_with('='));
-        let wiz_picking = self.wiz_pick.is_some();
+        let wiz_picking = self.editor.wiz_pick.is_some();
         if !formula_edit && !wiz_picking {
             self.switch_tab(idx);
             return;
         }
         if formula_edit {
-            self.edit_doc_uid.get_or_insert(self.doc_uid);
-            self.edit_sheet.get_or_insert(self.sheet_idx);
-            self.edit_sel.get_or_insert(self.sel);
+            self.editor.edit_doc_uid.get_or_insert(self.doc_uid);
+            self.editor.edit_sheet.get_or_insert(self.sheet_idx);
+            self.editor.edit_sel.get_or_insert(self.sel);
         }
         if !self.swap_active_tab_preserving_edit(idx) {
             return;
         }
         self.clear_formula_pick_state();
         if formula_edit {
-            let move_to_fx = self.show_formula_bar && !self.is_on_edit_origin();
+            let move_to_fx = self.app.show_formula_bar && !self.is_on_edit_origin();
             if let Some(ed) = self.editing.as_mut() {
                 if move_to_fx && ed.spot == EditSpot::Grid {
                     ed.spot = EditSpot::FormulaBar;
@@ -38142,7 +37300,7 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
 
     fn switch_tab(&mut self, idx: usize) {
-        if idx == self.active_tab || idx >= self.tabs.len() {
+        if idx == self.workspace.active_tab || idx >= self.workspace.tabs.len() {
             return;
         }
         if !self.finish_pending_edit() {
@@ -38153,14 +37311,14 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.drop_merge_confirmation();
         self.cancel_bg_recalc_on_switch();
         let parked = self.park_current();
-        self.tabs[self.active_tab] = TabSlot::Parked(parked);
-        let target = std::mem::replace(&mut self.tabs[idx], TabSlot::Active);
-        self.active_tab = idx;
+        self.workspace.tabs[self.workspace.active_tab] = TabSlot::Parked(parked);
+        let target = std::mem::replace(&mut self.workspace.tabs[idx], TabSlot::Active);
+        self.workspace.active_tab = idx;
         if let TabSlot::Parked(doc) = target {
             self.activate_parked(doc);
         }
-        self.xlink_bg_rx = None;
-        self.xlink_last_check = None;
+        self.app.xlink_bg_rx = None;
+        self.app.xlink_last_check = None;
         let synced = self.sync_xlinks_from_open_tabs(None);
         let title = self.tab_title(idx);
         if synced.is_empty() {
@@ -38171,7 +37329,7 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
 
     fn tab_title(&self, idx: usize) -> String {
-        match self.tabs.get(idx) {
+        match self.workspace.tabs.get(idx) {
             Some(TabSlot::Active) => self
                 .wb
                 .path
@@ -38194,7 +37352,7 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
 
     pub(crate) fn tab_uid(&self, idx: usize) -> Option<u64> {
-        match self.tabs.get(idx)? {
+        match self.workspace.tabs.get(idx)? {
             TabSlot::Active => Some(self.doc_uid),
             TabSlot::Parked(p) => Some(p.core.doc_uid),
         }
@@ -38202,17 +37360,17 @@ fn elide(s: &str, max_chars: usize) -> String {
 
     /// 拖拽重排顶部文档标签页（仅调整槽位顺序，不切换当前文档，也不触碰工作簿内容或撤销栈）。
     pub(crate) fn move_tab(&mut self, from: usize, to: usize) -> bool {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+        if from == to || from >= self.workspace.tabs.len() || to >= self.workspace.tabs.len() {
             return false;
         }
-        let slot = self.tabs.remove(from);
-        self.tabs.insert(to, slot);
-        if self.active_tab == from {
-            self.active_tab = to;
-        } else if from < self.active_tab && self.active_tab <= to {
-            self.active_tab -= 1;
-        } else if to <= self.active_tab && self.active_tab < from {
-            self.active_tab += 1;
+        let slot = self.workspace.tabs.remove(from);
+        self.workspace.tabs.insert(to, slot);
+        if self.workspace.active_tab == from {
+            self.workspace.active_tab = to;
+        } else if from < self.workspace.active_tab && self.workspace.active_tab <= to {
+            self.workspace.active_tab -= 1;
+        } else if to <= self.workspace.active_tab && self.workspace.active_tab < from {
+            self.workspace.active_tab += 1;
         }
         true
     }
@@ -38228,22 +37386,22 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.release_lock();
         self.drop_merge_confirmation();
         self.cancel_bg_recalc_on_switch();
-        self.show_start = false;
-        if !self.has_open_workbook {
+        self.workspace.show_start = false;
+        if !self.workspace.has_open_workbook {
             self.detach_session_for_navigation();
-            self.has_open_workbook = true;
-            self.tabs = vec![TabSlot::Active];
-            self.active_tab = 0;
+            self.workspace.has_open_workbook = true;
+            self.workspace.tabs = vec![TabSlot::Active];
+            self.workspace.active_tab = 0;
         } else {
             let parked = self.park_current();
-            self.tabs[self.active_tab] = TabSlot::Parked(parked);
-            self.tabs.push(TabSlot::Active);
-            self.active_tab = self.tabs.len() - 1;
+            self.workspace.tabs[self.workspace.active_tab] = TabSlot::Parked(parked);
+            self.workspace.tabs.push(TabSlot::Active);
+            self.workspace.active_tab = self.workspace.tabs.len() - 1;
         }
         if path.as_os_str().is_empty() {
             self.install_blank_doc_state(Workbook::new_blank());
             self.reset_editor_state();
-            self.wb_epoch = self.wb_epoch.wrapping_add(1);
+            self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
             self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
             self.status = "已新建标签".into();
@@ -38254,7 +37412,7 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
 
     fn find_tab_by_uid(&self, uid: u64) -> Option<usize> {
-        self.tabs.iter().position(|tab| match tab {
+        self.workspace.tabs.iter().position(|tab| match tab {
             TabSlot::Active => self.doc_uid == uid,
             TabSlot::Parked(doc) => doc.core.doc_uid == uid,
         })
@@ -38263,7 +37421,7 @@ fn elide(s: &str, max_chars: usize) -> String {
     /// UI 入口（顶栏文档标签 ×、Ctrl+W、文件菜单/功能区关闭）调用的标签关闭请求：
     /// 存在未保存更改时弹出“保存 / 不保存 / 取消”确认（不静默覆盖原文件）；正在保存中的标签待落盘后关闭。
     pub(crate) fn request_close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
+        if idx >= self.workspace.tabs.len() {
             return;
         }
         if self.workbook_draft_window(self.tab_uid(idx)).is_some() {
@@ -38271,11 +37429,11 @@ fn elide(s: &str, max_chars: usize) -> String {
             return;
         }
         if self.tab_has_queued_edits(idx) {
-            if idx != self.active_tab { self.switch_tab(idx); }
+            if idx != self.workspace.active_tab { self.switch_tab(idx); }
             self.status="此工作簿有待宿主确认的编辑，确认后可关闭，也可在状态栏处理排队的编辑".into();
             return;
         }
-        let (uid, dirty, saving, has_reorder) = match &self.tabs[idx] {
+        let (uid, dirty, saving, has_reorder) = match &self.workspace.tabs[idx] {
             TabSlot::Active => (
                 self.doc_uid,
                 self.wb.dirty,
@@ -38289,21 +37447,21 @@ fn elide(s: &str, max_chars: usize) -> String {
                 doc.core.tasks.reorder.is_some(),
             ),
         };
-        if self.tab_close_confirm == Some(uid) {
+        if self.workspace.tab_close_confirm == Some(uid) {
             return;
         }
         if saving {
-            self.close_confirmed_uids.insert(uid);
+            self.workspace.close_confirmed_uids.insert(uid);
         }
         if !dirty && !saving && !has_reorder {
             self.force_close_tab(idx);
             return;
         }
         if !saving
-            && !self.close_confirmed_uids.contains(&uid)
+            && !self.workspace.close_confirmed_uids.contains(&uid)
             && std::env::var_os("SC_NO_CLOSE_PROMPT").is_none()
         {
-            let err = if idx == self.active_tab
+            let err = if idx == self.workspace.active_tab
                 && self.is_delegated_collab_client()
                 && !self.host_receipt_covers_workbook()
             {
@@ -38314,34 +37472,34 @@ fn elide(s: &str, max_chars: usize) -> String {
             self.pause_close(uid, err);
             return;
         }
-        if !self.pending_tab_closes.contains(&uid) {
-            self.pending_tab_closes.push(uid);
+        if !self.workspace.pending_tab_closes.contains(&uid) {
+            self.workspace.pending_tab_closes.push(uid);
         }
-        if self.tab_close_confirm.is_none() && self.pending_tab_closes.first() == Some(&uid) {
+        if self.workspace.tab_close_confirm.is_none() && self.workspace.pending_tab_closes.first() == Some(&uid) {
             self.save_closing_document(idx, false);
         }
     }
 
     /// 关掉某个标签（供底层测试钩子与二次确认复用）
     fn close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
+        if idx >= self.workspace.tabs.len() {
             return;
         }
-        let saving = if idx == self.active_tab {
+        let saving = if idx == self.workspace.active_tab {
             self.tasks.saving.is_some()
         } else {
-            matches!(&self.tabs[idx], TabSlot::Parked(doc) if doc.core.tasks.saving.is_some())
+            matches!(&self.workspace.tabs[idx], TabSlot::Parked(doc) if doc.core.tasks.saving.is_some())
         };
         if saving {
             self.status = "此文件仍在保存，完成后再关闭标签".into();
             return;
         }
-        if idx == self.active_tab {
+        if idx == self.workspace.active_tab {
             if !self.finish_pending_edit() {
                 return;
             }
         }
-        let (dirty, generation) = match &self.tabs[idx] {
+        let (dirty, generation) = match &self.workspace.tabs[idx] {
             TabSlot::Active => (self.wb.dirty, self.doc_gen),
             TabSlot::Parked(doc) => (doc.core.wb.dirty, doc.core.doc_gen),
         };
@@ -38352,7 +37510,7 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
 
     pub(crate) fn force_close_tab(&mut self, mut idx: usize) {
-        if idx >= self.tabs.len() {
+        if idx >= self.workspace.tabs.len() {
             return;
         }
         if self.workbook_draft_window(self.tab_uid(idx)).is_some() {
@@ -38360,21 +37518,21 @@ fn elide(s: &str, max_chars: usize) -> String {
             return;
         }
         if let Some(closing_uid) = self.tab_uid(idx) {
-            if self.edit_doc_uid == Some(closing_uid) {
+            if self.editor.edit_doc_uid == Some(closing_uid) {
                 self.cancel_edit();
-            } else if idx == self.active_tab && self.editing.is_some() && !self.is_on_edit_origin_doc() {
+            } else if idx == self.workspace.active_tab && self.editing.is_some() && !self.is_on_edit_origin_doc() {
                 self.return_to_edit_origin();
-                self.edit_doc_uid = Some(self.doc_uid);
-                self.edit_sheet = Some(self.sheet_idx);
-                self.edit_sel = Some(self.sel);
+                self.editor.edit_doc_uid = Some(self.doc_uid);
+                self.editor.edit_sheet = Some(self.sheet_idx);
+                self.editor.edit_sel = Some(self.sel);
             }
-            if self.fn_wizard.as_ref().is_some_and(|w| w.orig_doc_uid == closing_uid) {
-                self.fn_wizard = None;
-                self.wiz_pick = None;
-                self.wiz_pick_armed = false;
-            } else if idx == self.active_tab
-                && self.wiz_pick.is_some()
-                && let Some(orig_uid) = self.fn_wizard.as_ref().map(|w| w.orig_doc_uid)
+            if self.dialogs.formula.fn_wizard.as_ref().is_some_and(|w| w.orig_doc_uid == closing_uid) {
+                self.dialogs.formula.fn_wizard = None;
+                self.editor.wiz_pick = None;
+                self.editor.wiz_pick_armed = false;
+            } else if idx == self.workspace.active_tab
+                && self.editor.wiz_pick.is_some()
+                && let Some(orig_uid) = self.dialogs.formula.fn_wizard.as_ref().map(|w| w.orig_doc_uid)
                 && orig_uid != closing_uid
                 && let Some(orig_ti) = self.find_tab_by_uid(orig_uid)
             {
@@ -38384,79 +37542,79 @@ fn elide(s: &str, max_chars: usize) -> String {
                 return;
             };
             idx = new_idx;
-            self.split_grids.retain(|(doc, _), _| *doc != closing_uid);
-            self.image_links.forget(closing_uid);
+            self.workspace.split_grids.retain(|(doc, _), _| *doc != closing_uid);
+            self.caches.image_links.forget(closing_uid);
             self.doc.collab.synced_tables.retain(|&(doc, _), _| doc != closing_uid);
             self.doc.collab.synced_validations.retain(|&(doc, _), _| doc != closing_uid);
             self.doc.collab.synced_record_metadata.retain(|&(doc, _), _| doc != closing_uid);
             self.doc.collab.rejoin_pivot_outbox.retain(|e| e.doc_uid != closing_uid);
-            self.xlink_stamps.retain(|&(doc, _), _| doc != closing_uid);
-            self.xlink_resolved.retain(|&(doc, _), _| doc != closing_uid);
-            self.xlink_tab_gens
+            self.app.xlink_stamps.retain(|&(doc, _), _| doc != closing_uid);
+            self.app.xlink_resolved.retain(|&(doc, _), _| doc != closing_uid);
+            self.app.xlink_tab_gens
                 .retain(|&(doc, _), (src, _, _)| doc != closing_uid && *src != closing_uid);
-            self.xlink_tab_uids
+            self.app.xlink_tab_uids
                 .retain(|&(doc, _), src| doc != closing_uid && *src != closing_uid);
-            self.xlinks_trusted_docs.remove(&closing_uid);
+            self.app.xlinks_trusted_docs.remove(&closing_uid);
         }
-        if idx == self.active_tab {
+        if idx == self.workspace.active_tab {
             self.clear_cancelled_offline_drafts();
             self.detach_session_for_navigation();
         }
-        if self.tabs.len() == 1 {
+        if self.workspace.tabs.len() == 1 {
             self.cancel_bg_recalc_on_switch();
             self.install_blank_doc_state(Workbook::new_blank());
             self.reset_editor_state();
-            self.wb_epoch = self.wb_epoch.wrapping_add(1);
+            self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
             self.doc_uid = next_doc_uid();
             self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
-            self.has_open_workbook = false;
-            self.show_start = true;
-            self.confirm_close_target = None;
-            self.tab_close_confirm = None;
-            self.pending_tab_closes.clear();
+            self.workspace.has_open_workbook = false;
+            self.workspace.show_start = true;
+            self.workspace.confirm_close_target = None;
+            self.workspace.tab_close_confirm = None;
+            self.workspace.pending_tab_closes.clear();
             self.status = "已关闭工作簿".into();
             return;
         }
-        if idx == self.active_tab {
+        if idx == self.workspace.active_tab {
             let old_wb = std::mem::replace(&mut self.wb, Workbook::new_blank());
             drop_large_workbook_and_collect(old_wb);
-            self.tabs.remove(idx);
-            if self.active_tab > idx || self.active_tab >= self.tabs.len() {
-                self.active_tab = self.active_tab.saturating_sub(1);
+            self.workspace.tabs.remove(idx);
+            if self.workspace.active_tab > idx || self.workspace.active_tab >= self.workspace.tabs.len() {
+                self.workspace.active_tab = self.workspace.active_tab.saturating_sub(1);
             }
             // 装载新活动标签
-            let target = std::mem::replace(&mut self.tabs[self.active_tab], TabSlot::Active);
+            let target = std::mem::replace(&mut self.workspace.tabs[self.workspace.active_tab], TabSlot::Active);
             if let TabSlot::Parked(doc) = target {
                 self.activate_parked(doc);
             }
         } else {
-            let removed = self.tabs.remove(idx);
+            let removed = self.workspace.tabs.remove(idx);
             if let TabSlot::Parked(mut doc) = removed {
                 Self::stop_parked_doc_session(&mut doc);
                 drop_large_workbook_and_collect(doc.core.wb);
             }
-            if self.active_tab > idx {
-                self.active_tab -= 1;
+            if self.workspace.active_tab > idx {
+                self.workspace.active_tab -= 1;
             }
         }
-        self.confirm_close_target = None;
+        self.workspace.confirm_close_target = None;
     }
 
     /// 关标签前的未保存确认（暂时用状态栏提示 + 二次点击）
     fn confirm_discard(&mut self, idx: usize, generation: u64) -> bool {
-        if self.confirm_close_target == Some((idx, generation)) {
-            self.confirm_close_target = None;
+        if self.workspace.confirm_close_target == Some((idx, generation)) {
+            self.workspace.confirm_close_target = None;
             return true;
         }
-        self.confirm_close_target = Some((idx, generation));
+        self.workspace.confirm_close_target = Some((idx, generation));
         self.status = format!("{} 有未保存的改动，再点一次此标签的 × 确认丢弃", self.tab_title(idx));
         false
     }
 
     /// 合并确认与格式对话框里的待执行合并都不能跨文档/表/操作残留。
     fn drop_merge_confirmation(&mut self) {
-        self.merge_pending = None;
-        self.fmt_merge_pending = None;
+        self.editor.merge_pending = None;
+        self.dialogs.format.fmt_merge_pending = None;
     }
 
 }
@@ -38880,7 +38038,7 @@ enum SessionMonitorEvent {
     AutoHost { prev_expired: Option<String> },
 }
 
-struct SessionMonitor {
+pub(crate) struct SessionMonitor {
     cmd_tx: std::sync::mpsc::Sender<SessionMonitorCmd>,
     evt_rx: std::sync::mpsc::Receiver<(SessionMonitorConfig, SessionMonitorEvent)>,
     last_cfg: SessionMonitorConfig,
@@ -39200,7 +38358,7 @@ fn local_ip_hint() -> String {
 
 impl Drop for SheetApp {
     fn drop(&mut self) {
-        if let Some(mon) = self.session_monitor.take() {
+        if let Some(mon) = self.app.session_monitor.take() {
             mon.stop();
         }
         if let Some(mut hb) = self.doc.collab.host_heartbeat.take() {
@@ -39224,7 +38382,7 @@ impl Drop for SheetApp {
             }
         }
         // 同时停掉并清理所有后台挂起标签页的宿主心跳与占用卡，防止关窗残留死卡或线程泄漏
-        for tab in &mut self.tabs {
+        for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
                 Self::stop_parked_doc_session(doc);
             }
@@ -39282,31 +38440,31 @@ impl SheetApp {
     /// 紧凑枚举所有对话框、浮窗、菜单、侧边栏与 KeyTips 状态，用于 `CenterChromeKey` 检测快捷键或网格交互在
     /// `CentralPanel` 内切开/切关任意浮层，以及判断当前是否处于纯净网格打字热路径。
     fn has_any_non_grid_overlay(&self) -> bool {
-        self.show_start
-            || self.backstage
-            || self.dialog_modal
-            || self.print_preview
-            || self.palette_open
-            || self.keytips
-            || self.file_menu_open
-            || self.ribbon_popup.is_some()
-            || self.ribbon_sub.is_some()
-            || self.ctx_menu.is_some()
-            || self.dv_open.is_some()
-            || self.filter_popup.is_some()
-            || self.color_popup.is_some()
-            || self.undo_history_popup.is_some()
-            || self.name_dropdown
-            || self.name_edit
-            || self.name_focus_request
-            || self.font_menu
-            || self.size_menu
-            || self.error_badge_open
+        self.workspace.show_start
+            || self.app.backstage
+            || self.chrome.dialog_modal
+            || self.dialogs.page_setup.print_preview
+            || self.chrome.palette_open
+            || self.chrome.keytips
+            || self.chrome.file_menu_open
+            || self.chrome.ribbon_popup.is_some()
+            || self.chrome.ribbon_sub.is_some()
+            || self.interaction.ctx_menu.is_some()
+            || self.interaction.dv_open.is_some()
+            || self.dialogs.data.filter_popup.is_some()
+            || self.chrome.color_popup.is_some()
+            || self.chrome.undo_history_popup.is_some()
+            || self.editor.name_dropdown
+            || self.editor.name_edit
+            || self.editor.name_focus_request
+            || self.chrome.font_menu
+            || self.chrome.size_menu
+            || self.chrome.error_badge_open
             || self.find.open
             || self.find.find_all_open
             || self.ai.open
             || self.comments_panel.open
-            || self.tree_open
+            || self.app.tree_open
             || self.pivot_ui.sidebar_open
             || self.pivot_ui.grid_filter.is_some()
             || self.pivot_ui.create_wizard.is_some()
@@ -39323,85 +38481,85 @@ impl SheetApp {
             || self.pivot_ui.slicer_picker_pivot_id.is_some()
             || self.chart_studio.sidebar_open
             || self.chart_studio.wizard.is_some()
-            || self.chart_edit.is_some()
-            || self.chart_mgr
+            || self.dialogs.collab_chart_app.chart_edit.is_some()
+            || self.dialogs.collab_chart_app.chart_mgr
             || self.doc.compare.compare.is_some()
-            || self.fmt_dlg
-            || self.paste_special
-            || self.name_mgr
-            || self.page_setup_open
-            || self.members_open
-            || self.watch_open
-            || self.rev_open
-            || self.a11y_open
-            || self.views_open
-            || self.view_new.is_some()
-            || self.unhide_open
-            || self.sheet_list_open
-            || self.sheet_move_dlg.is_some()
-            || self.options_dlg_open
-            || self.about_open
-            || self.help_open
-            || self.profile_open
-            || self.recovery_dlg_open
-            || self.recovery_pw.is_some()
+            || self.dialogs.format.fmt_dlg
+            || self.dialogs.cell_sheet.paste_special
+            || self.dialogs.formula.name_mgr
+            || self.dialogs.page_setup.page_setup_open
+            || self.dialogs.collab_chart_app.members_open
+            || self.dialogs.formula.watch_open
+            || self.dialogs.review.rev_open
+            || self.dialogs.review.a11y_open
+            || self.dialogs.cell_sheet.views_open
+            || self.dialogs.cell_sheet.view_new.is_some()
+            || self.dialogs.cell_sheet.unhide_open
+            || self.dialogs.cell_sheet.sheet_list_open
+            || self.dialogs.cell_sheet.sheet_move_dlg.is_some()
+            || self.dialogs.collab_chart_app.options_dlg_open
+            || self.dialogs.collab_chart_app.about_open
+            || self.dialogs.collab_chart_app.help_open
+            || self.dialogs.collab_chart_app.profile_open
+            || self.app.recovery_dlg_open
+            || self.app.recovery_pw.is_some()
             || self.doc.load.show_load_diag
-            || self.xlink_dlg
-            || self.cf_mgr
-            || self.cf_quick
-            || self.dv_quick
-            || self.dv_edit.is_some()
-            || self.dv_alert.is_some()
-            || self.symbol_dlg
-            || self.error_dlg
-            || self.proof_dlg
-            || self.ec_options
-            || self.zh_preview_dlg
-            || self.outline_set_dlg
-            || self.goal_dlg
-            || self.solver.is_some()
-            || self.scen_dlg
-            || self.dtable_dlg
-            || self.hf_dlg
-            || self.zoom_dlg.is_some()
-            || self.size_dlg.is_some()
-            || self.note_edit.is_some()
-            || self.link_dlg.is_some()
-            || self.hyper_dlg.is_some()
-            || self.goto_dlg.is_some()
-            || self.shift_cells_dlg.is_some()
-            || self.eval_formula_dlg.is_some()
+            || self.dialogs.formula.xlink_dlg
+            || self.dialogs.cell_sheet.cf_mgr
+            || self.dialogs.cell_sheet.cf_quick
+            || self.dialogs.data.dv_quick
+            || self.dialogs.data.dv_edit.is_some()
+            || self.editor.dv_alert.is_some()
+            || self.dialogs.cell_sheet.symbol_dlg
+            || self.dialogs.formula.error_dlg
+            || self.dialogs.review.proof_dlg
+            || self.dialogs.formula.ec_options
+            || self.dialogs.review.zh_preview_dlg
+            || self.dialogs.formula.outline_set_dlg
+            || self.dialogs.what_if.goal_dlg
+            || self.dialogs.what_if.solver.is_some()
+            || self.dialogs.what_if.scen_dlg
+            || self.dialogs.what_if.dtable_dlg
+            || self.dialogs.page_setup.hf_dlg
+            || self.dialogs.cell_sheet.zoom_dlg.is_some()
+            || self.dialogs.cell_sheet.size_dlg.is_some()
+            || self.dialogs.note.note_edit.is_some()
+            || self.dialogs.formula.link_dlg.is_some()
+            || self.dialogs.cell_sheet.hyper_dlg.is_some()
+            || self.dialogs.cell_sheet.goto_dlg.is_some()
+            || self.dialogs.cell_sheet.shift_cells_dlg.is_some()
+            || self.dialogs.formula.eval_formula_dlg.is_some()
             || self.doc.analysis.cross_trace_popup.is_some()
-            || self.audit_blame_popup.is_some()
-            || self.fn_wizard.is_some()
-            || self.data_dlg.is_some()
-            || self.sort_warn_dlg.is_some()
-            || self.dedup_dlg.is_some()
-            || self.adv_filter_dlg.is_some()
-            || self.spark_dlg.is_some()
-            || self.tb_dlg.is_some()
-            || self.fc_dlg.is_some()
-            || self.st_dlg.is_some()
-            || self.ff_dlg.is_some()
-            || self.cs_dlg.is_some()
-            || self.protect_dlg.is_some()
-            || self.pw_prompt.is_some()
-            || self.modify_password_prompt.is_some()
-            || self.enc_dlg.is_some()
-            || self.rich_dlg.is_some()
-            || self.resign_dialog.is_some()
-            || self.native_edit_dialog.is_some()
-            || self.wps_data_dialog.is_some()
-            || self.csv_dlg.is_some()
-            || self.csv_export_dlg.is_some()
-            || self.pic_crop_dlg.is_some()
-            || self.macro_run_dlg.is_some()
-            || self.macro_win.is_some()
-            || self.rename_sheet.is_some()
-            || self.fill_series_dlg.is_some()
-            || self.cf_rule_dlg.is_some()
-            || self.tab_close_confirm.is_some()
-            || self.update_ui.dialog_open
+            || self.dialogs.review.audit_blame_popup.is_some()
+            || self.dialogs.formula.fn_wizard.is_some()
+            || self.dialogs.data.data_dlg.is_some()
+            || self.dialogs.data.sort_warn_dlg.is_some()
+            || self.dialogs.data.dedup_dlg.is_some()
+            || self.dialogs.data.adv_filter_dlg.is_some()
+            || self.dialogs.cell_sheet.spark_dlg.is_some()
+            || self.dialogs.collab_chart_app.tb_dlg.is_some()
+            || self.dialogs.data.fc_dlg.is_some()
+            || self.dialogs.data.st_dlg.is_some()
+            || self.dialogs.data.ff_dlg.is_some()
+            || self.dialogs.data.cs_dlg.is_some()
+            || self.dialogs.security.protect_dlg.is_some()
+            || self.dialogs.security.pw_prompt.is_some()
+            || self.dialogs.security.modify_password_prompt.is_some()
+            || self.dialogs.security.enc_dlg.is_some()
+            || self.dialogs.cell_sheet.rich_dlg.is_some()
+            || self.dialogs.security.resign_dialog.is_some()
+            || self.dialogs.security.native_edit_dialog.is_some()
+            || self.dialogs.data.wps_data_dialog.is_some()
+            || self.dialogs.data.csv_dlg.is_some()
+            || self.dialogs.data.csv_export_dlg.is_some()
+            || self.dialogs.collab_chart_app.pic_crop_dlg.is_some()
+            || self.dialogs.collab_chart_app.macro_run_dlg.is_some()
+            || self.dialogs.collab_chart_app.macro_win.is_some()
+            || self.dialogs.cell_sheet.rename_sheet.is_some()
+            || self.dialogs.cell_sheet.fill_series_dlg.is_some()
+            || self.dialogs.cell_sheet.cf_rule_dlg.is_some()
+            || self.workspace.tab_close_confirm.is_some()
+            || self.app.update_ui.dialog_open
             || (self.tasks.busy && self.tasks.open_rx.is_some())
     }
 
@@ -39414,28 +38572,28 @@ impl SheetApp {
             h ^= v;
             h = h.wrapping_mul(0x100000001b3);
         };
-        let bits1: u64 = (self.print_preview as u64)
-            | ((self.palette_open as u64) << 1)
-            | ((self.keytips as u64) << 2)
-            | ((self.file_menu_open as u64) << 3)
-            | ((self.ribbon_popup.is_some() as u64) << 4)
-            | ((self.ribbon_sub.is_some() as u64) << 5)
-            | ((self.ctx_menu.is_some() as u64) << 6)
-            | ((self.dv_open.is_some() as u64) << 7)
-            | ((self.filter_popup.is_some() as u64) << 8)
-            | ((self.color_popup.is_some() as u64) << 9)
-            | ((self.undo_history_popup.is_some() as u64) << 10)
-            | ((self.name_dropdown as u64) << 11)
-            | ((self.name_edit as u64) << 12)
-            | ((self.name_focus_request as u64) << 13)
-            | ((self.font_menu as u64) << 14)
-            | ((self.size_menu as u64) << 15)
-            | ((self.error_badge_open as u64) << 16)
+        let bits1: u64 = (self.dialogs.page_setup.print_preview as u64)
+            | ((self.chrome.palette_open as u64) << 1)
+            | ((self.chrome.keytips as u64) << 2)
+            | ((self.chrome.file_menu_open as u64) << 3)
+            | ((self.chrome.ribbon_popup.is_some() as u64) << 4)
+            | ((self.chrome.ribbon_sub.is_some() as u64) << 5)
+            | ((self.interaction.ctx_menu.is_some() as u64) << 6)
+            | ((self.interaction.dv_open.is_some() as u64) << 7)
+            | ((self.dialogs.data.filter_popup.is_some() as u64) << 8)
+            | ((self.chrome.color_popup.is_some() as u64) << 9)
+            | ((self.chrome.undo_history_popup.is_some() as u64) << 10)
+            | ((self.editor.name_dropdown as u64) << 11)
+            | ((self.editor.name_edit as u64) << 12)
+            | ((self.editor.name_focus_request as u64) << 13)
+            | ((self.chrome.font_menu as u64) << 14)
+            | ((self.chrome.size_menu as u64) << 15)
+            | ((self.chrome.error_badge_open as u64) << 16)
             | ((self.find.open as u64) << 17)
             | ((self.find.find_all_open as u64) << 18)
             | ((self.ai.open as u64) << 19)
             | ((self.comments_panel.open as u64) << 20)
-            | ((self.tree_open as u64) << 21)
+            | ((self.app.tree_open as u64) << 21)
             | ((self.pivot_ui.sidebar_open as u64) << 22)
             | ((self.pivot_ui.grid_filter.is_some() as u64) << 23)
             | ((self.pivot_ui.create_wizard.is_some() as u64) << 24)
@@ -39452,96 +38610,96 @@ impl SheetApp {
             | ((self.pivot_ui.slicer_picker_pivot_id.is_some() as u64) << 35)
             | ((self.chart_studio.sidebar_open as u64) << 36)
             | ((self.chart_studio.wizard.is_some() as u64) << 37)
-            | ((self.chart_edit.is_some() as u64) << 38)
-            | ((self.chart_mgr as u64) << 39)
+            | ((self.dialogs.collab_chart_app.chart_edit.is_some() as u64) << 38)
+            | ((self.dialogs.collab_chart_app.chart_mgr as u64) << 39)
             | ((self.doc.compare.compare.is_some() as u64) << 40)
-            | ((self.fmt_dlg as u64) << 41)
-            | ((self.paste_special as u64) << 42)
-            | ((self.name_mgr as u64) << 43)
-            | ((self.page_setup_open as u64) << 44)
-            | ((self.members_open as u64) << 45)
-            | ((self.watch_open as u64) << 46)
-            | ((self.rev_open as u64) << 47)
-            | ((self.a11y_open as u64) << 48)
-            | ((self.views_open as u64) << 49)
-            | ((self.view_new.is_some() as u64) << 50)
-            | ((self.unhide_open as u64) << 51)
-            | ((self.sheet_list_open as u64) << 52)
-            | ((self.sheet_move_dlg.is_some() as u64) << 53)
-            | ((self.options_dlg_open as u64) << 54)
-            | ((self.about_open as u64) << 55)
-            | ((self.help_open as u64) << 56)
-            | ((self.profile_open as u64) << 57)
-            | ((self.recovery_dlg_open as u64) << 58)
-            | ((self.recovery_pw.is_some() as u64) << 59)
+            | ((self.dialogs.format.fmt_dlg as u64) << 41)
+            | ((self.dialogs.cell_sheet.paste_special as u64) << 42)
+            | ((self.dialogs.formula.name_mgr as u64) << 43)
+            | ((self.dialogs.page_setup.page_setup_open as u64) << 44)
+            | ((self.dialogs.collab_chart_app.members_open as u64) << 45)
+            | ((self.dialogs.formula.watch_open as u64) << 46)
+            | ((self.dialogs.review.rev_open as u64) << 47)
+            | ((self.dialogs.review.a11y_open as u64) << 48)
+            | ((self.dialogs.cell_sheet.views_open as u64) << 49)
+            | ((self.dialogs.cell_sheet.view_new.is_some() as u64) << 50)
+            | ((self.dialogs.cell_sheet.unhide_open as u64) << 51)
+            | ((self.dialogs.cell_sheet.sheet_list_open as u64) << 52)
+            | ((self.dialogs.cell_sheet.sheet_move_dlg.is_some() as u64) << 53)
+            | ((self.dialogs.collab_chart_app.options_dlg_open as u64) << 54)
+            | ((self.dialogs.collab_chart_app.about_open as u64) << 55)
+            | ((self.dialogs.collab_chart_app.help_open as u64) << 56)
+            | ((self.dialogs.collab_chart_app.profile_open as u64) << 57)
+            | ((self.app.recovery_dlg_open as u64) << 58)
+            | ((self.app.recovery_pw.is_some() as u64) << 59)
             | ((self.doc.load.show_load_diag as u64) << 60)
-            | ((self.xlink_dlg as u64) << 61)
-            | ((self.cf_mgr as u64) << 62)
-            | ((self.cf_quick as u64) << 63);
+            | ((self.dialogs.formula.xlink_dlg as u64) << 61)
+            | ((self.dialogs.cell_sheet.cf_mgr as u64) << 62)
+            | ((self.dialogs.cell_sheet.cf_quick as u64) << 63);
         mix(bits1);
-        let bits2: u64 = (self.dv_quick as u64)
-            | ((self.dv_edit.is_some() as u64) << 1)
-            | ((self.dv_alert.is_some() as u64) << 2)
-            | ((self.symbol_dlg as u64) << 3)
-            | ((self.error_dlg as u64) << 4)
-            | ((self.proof_dlg as u64) << 5)
-            | ((self.ec_options as u64) << 6)
-            | ((self.zh_preview_dlg as u64) << 7)
-            | ((self.outline_set_dlg as u64) << 8)
-            | ((self.goal_dlg as u64) << 9)
-            | ((self.solver.is_some() as u64) << 10)
-            | ((self.scen_dlg as u64) << 11)
-            | ((self.dtable_dlg as u64) << 12)
-            | ((self.hf_dlg as u64) << 13)
-            | ((self.zoom_dlg.is_some() as u64) << 14)
-            | ((self.size_dlg.is_some() as u64) << 15)
-            | ((self.note_edit.is_some() as u64) << 16)
-            | ((self.link_dlg.is_some() as u64) << 17)
-            | ((self.hyper_dlg.is_some() as u64) << 18)
-            | ((self.goto_dlg.is_some() as u64) << 19)
-            | ((self.shift_cells_dlg.is_some() as u64) << 20)
-            | ((self.eval_formula_dlg.is_some() as u64) << 21)
+        let bits2: u64 = (self.dialogs.data.dv_quick as u64)
+            | ((self.dialogs.data.dv_edit.is_some() as u64) << 1)
+            | ((self.editor.dv_alert.is_some() as u64) << 2)
+            | ((self.dialogs.cell_sheet.symbol_dlg as u64) << 3)
+            | ((self.dialogs.formula.error_dlg as u64) << 4)
+            | ((self.dialogs.review.proof_dlg as u64) << 5)
+            | ((self.dialogs.formula.ec_options as u64) << 6)
+            | ((self.dialogs.review.zh_preview_dlg as u64) << 7)
+            | ((self.dialogs.formula.outline_set_dlg as u64) << 8)
+            | ((self.dialogs.what_if.goal_dlg as u64) << 9)
+            | ((self.dialogs.what_if.solver.is_some() as u64) << 10)
+            | ((self.dialogs.what_if.scen_dlg as u64) << 11)
+            | ((self.dialogs.what_if.dtable_dlg as u64) << 12)
+            | ((self.dialogs.page_setup.hf_dlg as u64) << 13)
+            | ((self.dialogs.cell_sheet.zoom_dlg.is_some() as u64) << 14)
+            | ((self.dialogs.cell_sheet.size_dlg.is_some() as u64) << 15)
+            | ((self.dialogs.note.note_edit.is_some() as u64) << 16)
+            | ((self.dialogs.formula.link_dlg.is_some() as u64) << 17)
+            | ((self.dialogs.cell_sheet.hyper_dlg.is_some() as u64) << 18)
+            | ((self.dialogs.cell_sheet.goto_dlg.is_some() as u64) << 19)
+            | ((self.dialogs.cell_sheet.shift_cells_dlg.is_some() as u64) << 20)
+            | ((self.dialogs.formula.eval_formula_dlg.is_some() as u64) << 21)
             | ((self.doc.analysis.cross_trace_popup.is_some() as u64) << 22)
-            | ((self.audit_blame_popup.is_some() as u64) << 23)
-            | ((self.fn_wizard.is_some() as u64) << 24)
-            | ((self.data_dlg.is_some() as u64) << 25)
-            | ((self.sort_warn_dlg.is_some() as u64) << 26)
-            | ((self.dedup_dlg.is_some() as u64) << 27)
-            | ((self.adv_filter_dlg.is_some() as u64) << 28)
-            | ((self.spark_dlg.is_some() as u64) << 29)
-            | ((self.tb_dlg.is_some() as u64) << 30)
-            | ((self.fc_dlg.is_some() as u64) << 31)
-            | ((self.st_dlg.is_some() as u64) << 32)
-            | ((self.ff_dlg.is_some() as u64) << 33)
-            | ((self.cs_dlg.is_some() as u64) << 34)
-            | ((self.protect_dlg.is_some() as u64) << 35)
-            | ((self.pw_prompt.is_some() as u64) << 36)
-            | ((self.modify_password_prompt.is_some() as u64) << 37)
-            | ((self.enc_dlg.is_some() as u64) << 38)
-            | ((self.rich_dlg.is_some() as u64) << 39)
-            | ((self.resign_dialog.is_some() as u64) << 40)
-            | ((self.native_edit_dialog.is_some() as u64) << 41)
-            | ((self.wps_data_dialog.is_some() as u64) << 42)
-            | ((self.csv_dlg.is_some() as u64) << 43)
-            | ((self.csv_export_dlg.is_some() as u64) << 44)
-            | ((self.pic_crop_dlg.is_some() as u64) << 45)
-            | ((self.macro_run_dlg.is_some() as u64) << 46)
-            | ((self.macro_win.is_some() as u64) << 47)
-            | ((self.rename_sheet.is_some() as u64) << 48)
-            | ((self.fill_series_dlg.is_some() as u64) << 49)
-            | ((self.cf_rule_dlg.is_some() as u64) << 50)
-            | ((self.tab_close_confirm.is_some() as u64) << 51)
-            | ((self.update_ui.dialog_open as u64) << 52);
+            | ((self.dialogs.review.audit_blame_popup.is_some() as u64) << 23)
+            | ((self.dialogs.formula.fn_wizard.is_some() as u64) << 24)
+            | ((self.dialogs.data.data_dlg.is_some() as u64) << 25)
+            | ((self.dialogs.data.sort_warn_dlg.is_some() as u64) << 26)
+            | ((self.dialogs.data.dedup_dlg.is_some() as u64) << 27)
+            | ((self.dialogs.data.adv_filter_dlg.is_some() as u64) << 28)
+            | ((self.dialogs.cell_sheet.spark_dlg.is_some() as u64) << 29)
+            | ((self.dialogs.collab_chart_app.tb_dlg.is_some() as u64) << 30)
+            | ((self.dialogs.data.fc_dlg.is_some() as u64) << 31)
+            | ((self.dialogs.data.st_dlg.is_some() as u64) << 32)
+            | ((self.dialogs.data.ff_dlg.is_some() as u64) << 33)
+            | ((self.dialogs.data.cs_dlg.is_some() as u64) << 34)
+            | ((self.dialogs.security.protect_dlg.is_some() as u64) << 35)
+            | ((self.dialogs.security.pw_prompt.is_some() as u64) << 36)
+            | ((self.dialogs.security.modify_password_prompt.is_some() as u64) << 37)
+            | ((self.dialogs.security.enc_dlg.is_some() as u64) << 38)
+            | ((self.dialogs.cell_sheet.rich_dlg.is_some() as u64) << 39)
+            | ((self.dialogs.security.resign_dialog.is_some() as u64) << 40)
+            | ((self.dialogs.security.native_edit_dialog.is_some() as u64) << 41)
+            | ((self.dialogs.data.wps_data_dialog.is_some() as u64) << 42)
+            | ((self.dialogs.data.csv_dlg.is_some() as u64) << 43)
+            | ((self.dialogs.data.csv_export_dlg.is_some() as u64) << 44)
+            | ((self.dialogs.collab_chart_app.pic_crop_dlg.is_some() as u64) << 45)
+            | ((self.dialogs.collab_chart_app.macro_run_dlg.is_some() as u64) << 46)
+            | ((self.dialogs.collab_chart_app.macro_win.is_some() as u64) << 47)
+            | ((self.dialogs.cell_sheet.rename_sheet.is_some() as u64) << 48)
+            | ((self.dialogs.cell_sheet.fill_series_dlg.is_some() as u64) << 49)
+            | ((self.dialogs.cell_sheet.cf_rule_dlg.is_some() as u64) << 50)
+            | ((self.workspace.tab_close_confirm.is_some() as u64) << 51)
+            | ((self.app.update_ui.dialog_open as u64) << 52);
         mix(bits2);
         mix(self.find.tab as u64);
-        mix(self.backstage_page as u64);
-        mix(self.keytip_tab.map_or(u64::MAX, |t| t as u64));
-        for &b in self.keytip_prefix.as_bytes() {
+        mix(self.app.backstage_page as u64);
+        mix(self.chrome.keytip_tab.map_or(u64::MAX, |t| t as u64));
+        for &b in self.chrome.keytip_prefix.as_bytes() {
             mix(b as u64);
         }
-        if let Some((r, c)) = self.dv_open {
+        if let Some((r, c)) = self.interaction.dv_open {
             mix(((r as u64) << 32) | (c as u64));
-            mix(self.dv_hilite as u64);
+            mix(self.interaction.dv_hilite as u64);
         }
         h
     }
@@ -39556,12 +38714,12 @@ impl SheetApp {
             doc_gen: self.doc_gen,
             edit_spot: self.editing.as_ref().map(|e| e.spot),
             edit_mode: self.editing.as_ref().map(|e| e.mode),
-            ribbon_tab: self.ribbon_tab,
-            ribbon_collapsed: self.ribbon_collapsed,
-            show_start: self.show_start,
+            ribbon_tab: self.chrome.ribbon_tab,
+            ribbon_collapsed: self.chrome.ribbon_collapsed,
+            show_start: self.workspace.show_start,
             show_formulas: self.doc.view.show_formulas,
-            backstage: self.backstage,
-            dialog_modal: self.dialog_modal,
+            backstage: self.app.backstage,
+            dialog_modal: self.chrome.dialog_modal,
             overlay_fp: self.overlay_state_fingerprint(),
         }
     }
@@ -39601,20 +38759,20 @@ impl eframe::App for SheetApp {
         }
         let _cell_cursor_guard = CellCursorFrameGuard(ctx);
 
-        self.recent_metadata.poll(self.recent_cache.as_mut());
+        self.app.recent_metadata.poll(self.app.recent_cache.as_mut());
         // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比）；首次启动仅初始化视觉样式，不递增 doc_gen
-        if self.theme_applied != Some(self.prefs.theme) {
-            let switched = self.theme_applied.is_some();
-            let app_theme = theme::AppTheme::from_u8(self.prefs.theme);
+        if self.app.theme_applied != Some(self.app.prefs.theme) {
+            let switched = self.app.theme_applied.is_some();
+            let app_theme = theme::AppTheme::from_u8(self.app.prefs.theme);
             theme::apply_app_theme(ctx, app_theme);
             #[cfg(windows)]
             win_chrome::apply_frame_theme(
                 app_theme.is_dark(),
                 theme::palette_for(app_theme).card_border,
             );
-            self.theme_applied = Some(self.prefs.theme);
+            self.app.theme_applied = Some(self.app.prefs.theme);
             if switched {
-                self.cf_inputs.grid.cells.clear();
+                self.caches.cf_inputs.grid.cells.clear();
                 self.doc_gen = self.doc_gen.wrapping_add(1);
             }
         }
@@ -39638,42 +38796,42 @@ impl eframe::App for SheetApp {
                     let iw = (inn.width() * os_scale).round() as i32;
                     let ih = (inn.height() * os_scale).round() as i32;
                     let geom = if maximized {
-                        let prev = self.last_saved_win_geom.unwrap_or((
-                            self.prefs.win_x.map(|v| v.round() as i32).unwrap_or(ox),
-                            self.prefs.win_y.map(|v| v.round() as i32).unwrap_or(oy),
-                            self.prefs.win_w.map(|v| v.round() as i32).unwrap_or(iw).max(760),
-                            self.prefs.win_h.map(|v| v.round() as i32).unwrap_or(ih).max(420),
+                        let prev = self.app.last_saved_win_geom.unwrap_or((
+                            self.app.prefs.win_x.map(|v| v.round() as i32).unwrap_or(ox),
+                            self.app.prefs.win_y.map(|v| v.round() as i32).unwrap_or(oy),
+                            self.app.prefs.win_w.map(|v| v.round() as i32).unwrap_or(iw).max(760),
+                            self.app.prefs.win_h.map(|v| v.round() as i32).unwrap_or(ih).max(420),
                             false,
                         ));
                         (prev.0, prev.1, prev.2, prev.3, true)
                     } else if iw >= 760 && ih >= 420 {
                         (ox, oy, iw, ih, false)
                     } else {
-                        self.last_saved_win_geom.unwrap_or((0, 0, 1440, 900, false))
+                        self.app.last_saved_win_geom.unwrap_or((0, 0, 1440, 900, false))
                     };
-                    if self.last_saved_win_geom != Some(geom) && geom.2 >= 760 && geom.3 >= 420 {
-                        self.last_saved_win_geom = Some(geom);
-                        self.prefs.win_x = Some(geom.0 as f32);
-                        self.prefs.win_y = Some(geom.1 as f32);
-                        self.prefs.win_w = Some(geom.2 as f32);
-                        self.prefs.win_h = Some(geom.3 as f32);
-                        self.prefs.win_maximized = geom.4;
-                        self.win_geom_dirty_at = Some(std::time::Instant::now());
+                    if self.app.last_saved_win_geom != Some(geom) && geom.2 >= 760 && geom.3 >= 420 {
+                        self.app.last_saved_win_geom = Some(geom);
+                        self.app.prefs.win_x = Some(geom.0 as f32);
+                        self.app.prefs.win_y = Some(geom.1 as f32);
+                        self.app.prefs.win_w = Some(geom.2 as f32);
+                        self.app.prefs.win_h = Some(geom.3 as f32);
+                        self.app.prefs.win_maximized = geom.4;
+                        self.app.win_geom_dirty_at = Some(std::time::Instant::now());
                     }
                 }
             }
-            if let Some(dirty_at) = self.win_geom_dirty_at {
+            if let Some(dirty_at) = self.app.win_geom_dirty_at {
                 let debounce = std::time::Duration::from_millis(400);
                 if dirty_at.elapsed() >= debounce {
-                    self.win_geom_dirty_at = None;
-                    self.prefs.save();
+                    self.app.win_geom_dirty_at = None;
+                    self.app.prefs.save();
                 } else {
                     ctx.request_repaint_after(debounce.saturating_sub(dirty_at.elapsed()));
                 }
             }
         }
         let mut compacting = self.undo.poll_compaction();
-        for tab in &mut self.tabs {
+        for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab { compacting |= doc.core.undo.poll_compaction(); }
         }
         if compacting { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
@@ -39693,9 +38851,9 @@ impl eframe::App for SheetApp {
             })
         });
         if has_typing_input {
-            self.last_typing_input = Some(frame_start);
+            self.app.last_typing_input = Some(frame_start);
         }
-        if let Some(hook) = &self.grid_paste { hook.begin_frame(); }
+        if let Some(hook) = &self.clipboard.grid_paste { hook.begin_frame(); }
         // UI-25.1 无界面验收：SC_FRAME_TIMES=<path> 逐帧记「距上一帧的毫秒数」，
         // 用来量百万格密集选区时状态栏分帧统计有没有把一帧卡死。
         if debug_flags::has_any_sc() {
@@ -39721,7 +38879,7 @@ impl eframe::App for SheetApp {
             ctx.request_repaint();
         }
         // UI-24.3 无界面验收：SC_SEL_STEP=毫秒:r,c;r,c;… 定时移动选区
-        if self.a11y_step.is_none() {
+        if self.probes.a11y_step.is_none() {
             if let Some(v) = debug_flags::var("SC_SEL_STEP") {
                 if let Some((ms, rest)) = v.split_once(':') {
                     if let Ok(ms) = ms.trim().parse::<u64>() {
@@ -39733,7 +38891,7 @@ impl eframe::App for SheetApp {
                             })
                             .collect();
                         if !path.is_empty() {
-                            self.a11y_step = Some(A11yStep {
+                            self.probes.a11y_step = Some(A11yStep {
                                 t0: std::time::Instant::now(),
                                 idx: 0,
                                 path,
@@ -39746,15 +38904,15 @@ impl eframe::App for SheetApp {
             }
         }
         }
-        if let Some(st) = self.a11y_step.as_mut() {
+        if let Some(st) = self.probes.a11y_step.as_mut() {
             let want = (st.t0.elapsed().as_millis() as u64 / st.ms.max(1)) as usize;
             if want >= st.path.len() {
-                self.a11y_step = None;
+                self.probes.a11y_step = None;
             } else if want > st.idx {
                 let (r, c) = st.path[want];
                 self.sel = (r, c);
                 self.sel_end = (r, c);
-                self.nav_rect = None;
+                self.interaction.nav_rect = None;
                 st.idx = want;
                 ctx.request_repaint();
             }
@@ -39797,8 +38955,8 @@ impl eframe::App for SheetApp {
         }
         }
         system_fonts::begin_frame(ctx);
-        if std::mem::take(&mut self.clip_seq_pending_sync) {
-            self.clip_seq = current_os_clipboard_seq();
+        if std::mem::take(&mut self.clipboard.clip_seq_pending_sync) {
+            self.clipboard.clip_seq = current_os_clipboard_seq();
         }
         if ctx.cumulative_pass_nr() == 1 && debug_flags::is_set("SC_LOAD_PROF") {
             eprintln!("[boot] first_frame {:.3}s", since_start());
@@ -39938,8 +39096,8 @@ impl eframe::App for SheetApp {
         }
         {
             let scan_key = (self.doc_uid, self.wb.styles.len());
-            if self.normal_page_breaks.last_font_scan != Some(scan_key) {
-                self.normal_page_breaks.last_font_scan = Some(scan_key);
+            if self.caches.normal_page_breaks.last_font_scan != Some(scan_key) {
+                self.caches.normal_page_breaks.last_font_scan = Some(scan_key);
                 let mut seen = std::collections::HashSet::new();
                 let names: Vec<String> = self
                     .wb
@@ -39960,9 +39118,9 @@ impl eframe::App for SheetApp {
         // 验收探针：SC_KEYSEQ="alt+down,down,enter,ctrl+s" 按帧注入按键事件。
         // 本机是断开的 RDP 会话（前台窗口 hwnd 0x0），系统级按键投递不进去；
         // 这个探针让事件走真实窗口循环里的同一个 handle_keys，而不是另写一条路径。
-        if !self.key_seq.is_empty() {
-            self.key_frames += 1;
-            let seq = self.key_seq.clone();
+        if !self.probes.key_seq.is_empty() {
+            self.probes.key_frames += 1;
+            let seq = self.probes.key_seq.clone();
             let mut all_done = true;
             for (i, raw) in seq.iter().enumerate() {
                 // 支持 "120:escape" 指定帧；没写帧号就按 START + STEP*i 顺序发
@@ -39972,10 +39130,10 @@ impl eframe::App for SheetApp {
                     }
                     _ => (6 + 6 * i as u32, raw.trim().to_string()),
                 };
-                if self.key_frames == at {
+                if self.probes.key_frames == at {
                     match parse_key_spec(&spec) {
                         Some((mods, key)) => {
-                            eprintln!("[keyseq] frame {} -> {spec}", self.key_frames);
+                            eprintln!("[keyseq] frame {} -> {spec}", self.probes.key_frames);
                             let ev = egui::Event::Key {
                                 key,
                                 physical_key: None,
@@ -39993,76 +39151,76 @@ impl eframe::App for SheetApp {
                         None => eprintln!("[keyseq] 无法解析 {spec}"),
                     }
                 }
-                if self.key_frames <= at {
+                if self.probes.key_frames <= at {
                     all_done = false;
                 }
             }
             if all_done {
-                self.key_seq.clear();
+                self.probes.key_seq.clear();
                 eprintln!("[keyseq] 结束");
             }
         }
 
-        if !self.type_seq.is_empty() {
-            self.type_frames += 1;
+        if !self.probes.type_seq.is_empty() {
+            self.probes.type_frames += 1;
             let mut hits = Vec::new();
-            for (at, text) in &self.type_seq {
-                if *at == self.type_frames {
+            for (at, text) in &self.probes.type_seq {
+                if *at == self.probes.type_frames {
                     hits.push(text.clone());
                 }
             }
             for text in hits {
-                eprintln!("[types] frame {} -> {text:?}", self.type_frames);
+                eprintln!("[types] frame {} -> {text:?}", self.probes.type_frames);
                 ctx.input_mut(|inp| inp.events.push(egui::Event::Text(text)));
             }
-            let last = self.type_seq.iter().map(|(f, _)| *f).max().unwrap_or(0);
-            if self.type_frames > last {
-                self.type_seq.clear();
+            let last = self.probes.type_seq.iter().map(|(f, _)| *f).max().unwrap_or(0);
+            if self.probes.type_frames > last {
+                self.probes.type_seq.clear();
                 eprintln!("[types] 结束");
             }
         }
 
-        if !self.cmd_seq.is_empty() {
-            self.cmd_frames += 1;
+        if !self.probes.cmd_seq.is_empty() {
+            self.probes.cmd_frames += 1;
             let mut hits = Vec::new();
-            for (at, cmd) in &self.cmd_seq {
-                if *at == self.cmd_frames {
+            for (at, cmd) in &self.probes.cmd_seq {
+                if *at == self.probes.cmd_frames {
                     hits.push(cmd.clone());
                 }
             }
             for cmd in hits {
-                eprintln!("[cmd] frame {} -> {cmd}", self.cmd_frames);
+                eprintln!("[cmd] frame {} -> {cmd}", self.probes.cmd_frames);
                 let ctx2 = ctx.clone();
                 self.ribbon_action(&cmd, &ctx2);
             }
-            let last = self.cmd_seq.iter().map(|(f, _)| *f).max().unwrap_or(0);
-            if self.cmd_frames > last {
-                self.cmd_seq.clear();
+            let last = self.probes.cmd_seq.iter().map(|(f, _)| *f).max().unwrap_or(0);
+            if self.probes.cmd_frames > last {
+                self.probes.cmd_seq.clear();
                 eprintln!("[cmd] 结束");
             }
         }
         ui_kit::reset_dialog_blocking(ctx);
         // 模态对话框打开时网格只画不响应；查找/替换、监视窗口与协作面板为非模态悬浮窗，不锁死主网格。
-        self.dialog_modal = self.note_edit.is_some()
-            || self.dv_alert.is_some()
-            || self.sort_warn_dlg.is_some()
-            || self.fmt_dlg
-            || self.profile_open
-            || self.about_open
-            || self.help_open
-            || self.tab_close_confirm.is_some()
+        self.chrome.dialog_modal = self.dialogs.note.note_edit.is_some()
+            || self.editor.dv_alert.is_some()
+            || self.dialogs.data.sort_warn_dlg.is_some()
+            || self.dialogs.format.fmt_dlg
+            || self.dialogs.collab_chart_app.profile_open
+            || self.dialogs.collab_chart_app.about_open
+            || self.dialogs.collab_chart_app.help_open
+            || self.workspace.tab_close_confirm.is_some()
             || self.doc.load.show_load_diag
-            || self.xlink_dlg
-            || self.link_dlg.is_some()
-            || self.shift_cells_dlg.is_some()
-            || self.eval_formula_dlg.is_some()
+            || self.dialogs.formula.xlink_dlg
+            || self.dialogs.formula.link_dlg.is_some()
+            || self.dialogs.cell_sheet.shift_cells_dlg.is_some()
+            || self.dialogs.formula.eval_formula_dlg.is_some()
             || self.doc.analysis.cross_trace_popup.is_some()
-            || self.options_dlg_open
-            || self.csv_export_dlg.is_some()
-            || self.pic_crop_dlg.is_some()
-            || (self.fn_wizard.is_some() && self.wiz_pick.is_none())
-            || self.goto_dlg.is_some()
-            || self.ff_dlg.is_some()
+            || self.dialogs.collab_chart_app.options_dlg_open
+            || self.dialogs.data.csv_export_dlg.is_some()
+            || self.dialogs.collab_chart_app.pic_crop_dlg.is_some()
+            || (self.dialogs.formula.fn_wizard.is_some() && self.editor.wiz_pick.is_none())
+            || self.dialogs.cell_sheet.goto_dlg.is_some()
+            || self.dialogs.data.ff_dlg.is_some()
             || self.pivot_ui.field_settings.is_some()
             || self.pivot_ui.options_pivot_id.is_some()
             || self.pivot_ui.group_dialog.is_some()
@@ -40164,7 +39322,7 @@ impl eframe::App for SheetApp {
                     let idx = debug_flags::var("SC_CTX_IDX")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
-                    self.ctx_menu = Some(CtxMenuState {
+                    self.interaction.ctx_menu = Some(CtxMenuState {
                         pos: egui::pos2(v[0], v[1]),
                         frame: 0,
                         sub,
@@ -40183,7 +39341,7 @@ impl eframe::App for SheetApp {
             let at = debug_flags::var("SC_PUT_AT")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            let ready = self.tasks.open_rx.is_none() && self.t0.elapsed().as_secs() >= at;
+            let ready = self.tasks.open_rx.is_none() && self.app.t0.elapsed().as_secs() >= at;
             if ready && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let parts: Vec<&str> = spec.splitn(3, ',').collect();
                 if parts.len() == 3 {
@@ -40220,7 +39378,7 @@ impl eframe::App for SheetApp {
             let at = debug_flags::var("SC_DV_TRY_AT")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            let ready = self.tasks.open_rx.is_none() && self.t0.elapsed().as_secs() >= at;
+            let ready = self.tasks.open_rx.is_none() && self.app.t0.elapsed().as_secs() >= at;
             if ready && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let parts: Vec<&str> = spec.splitn(3, ',').collect();
                 if parts.len() == 3 {
@@ -40235,7 +39393,7 @@ impl eframe::App for SheetApp {
                             "[dv-try] ({r},{c})={:?} wrote={} alert={} status={:?}",
                             parts[2],
                             wrote,
-                            self.dv_alert.is_some(),
+                            self.editor.dv_alert.is_some(),
                             self.status
                         );
                     }
@@ -40305,8 +39463,8 @@ impl eframe::App for SheetApp {
         }
         // 性能验收：SC_SAVE_ASYNC=path 走真实的异步保存（和 Ctrl+S 同一条路径）
         if let Some(out) = debug_flags::var("SC_SAVE_ASYNC") {
-            if !self.async_save_fired && self.tasks.open_rx.is_none() && !self.wb.sheets.is_empty() {
-                self.async_save_fired = true;
+            if !self.probes.async_save_fired && self.tasks.open_rx.is_none() && !self.wb.sheets.is_empty() {
+                self.probes.async_save_fired = true;
                 let ts = std::time::Instant::now();
                 self.tasks.start_save(&mut self.wb, PathBuf::from(&out));
                 eprintln!(
@@ -40345,7 +39503,7 @@ impl eframe::App for SheetApp {
                     cell_name(r1, c1)
                 };
                 if let Some(ed) = self.editing.as_mut() {
-                    let (buf, caret) = match self.pick_span {
+                    let (buf, caret) = match self.editor.pick_span {
                         Some(span) => replace_char_span(&ed.buf, span, &label),
                         None => insert_reference(&ed.buf, ed.caret, &label),
                     };
@@ -40353,20 +39511,20 @@ impl eframe::App for SheetApp {
                     ed.caret = caret;
                     ed.caret_override = Some(caret);
                 }
-                self.pick_span = Some((
+                self.editor.pick_span = Some((
                     self.editing
                         .as_ref()
                         .map(|e| e.caret.saturating_sub(label.chars().count()))
                         .unwrap_or(0),
                     self.editing.as_ref().map(|e| e.caret).unwrap_or(0),
                 ));
-                self.pick_rect = Some((
+                self.editor.pick_rect = Some((
                     r1.min(r2),
                     c1.min(c2),
                     r1.max(r2),
                     c1.max(c2),
                 ));
-                self.pick_anchor = Some((r1, c1));
+                self.editor.pick_anchor = Some((r1, c1));
             }
             if f == at + 2 {
                 let buf = self
@@ -40380,7 +39538,7 @@ impl eframe::App for SheetApp {
                     .collect();
                 eprintln!(
                     "[refsim] buf={:?} pick={:?} sel={:?} spans={:?}",
-                    buf, self.pick_rect, self.sel, spans
+                    buf, self.editor.pick_rect, self.sel, spans
                 );
             }
         }
@@ -40418,7 +39576,7 @@ impl eframe::App for SheetApp {
             static DRAGGED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !DRAGGED.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some(i) = self.tb_sel {
+                if let Some(i) = self.interaction.tb_sel {
                     let v: Vec<f32> = spec
                         .split(',')
                         .filter_map(|x| x.trim().parse().ok())
@@ -40453,7 +39611,7 @@ impl eframe::App for SheetApp {
             }
         }
         }
-        if let Some((is_col, idx)) = self.pending_autofit.take() {
+        if let Some((is_col, idx)) = self.probes.pending_autofit.take() {
             if is_col {
                 let before = self.wb.sheet(self.sheet_idx).cols.size(idx);
                 self.autofit_col(ctx, idx);
@@ -40473,23 +39631,23 @@ impl eframe::App for SheetApp {
                 }
             }
         }
-        if self.chart_auto && !self.wb.sheet(self.sheet_idx).charts.is_empty() {
-            self.chart_sel = Some(0);
-            self.ribbon_tab = 101;
-            self.chart_auto = false;
+        if self.probes.chart_auto && !self.wb.sheet(self.sheet_idx).charts.is_empty() {
+            self.interaction.chart_sel = Some(0);
+            self.chrome.ribbon_tab = 101;
+            self.probes.chart_auto = false;
         }
         if let Some(net) = self.net.as_ref() {
             net.set_wake_ctx(ctx);
         }
-        if let Some(rx) = &self.recent_prune_rx {
+        if let Some(rx) = &self.app.recent_prune_rx {
             match rx.try_recv() {
                 Ok(pruned) => {
-                    self.tree.set_recent(pruned);
-                    self.recent_prune_rx = None;
+                    self.app.tree.set_recent(pruned);
+                    self.app.recent_prune_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.recent_prune_rx = None;
+                    self.app.recent_prune_rx = None;
                 }
             }
         }
@@ -40511,11 +39669,11 @@ impl eframe::App for SheetApp {
         // 绝不占用 tasks.busy / open_rx，彻底杜绝弹出「正在重算」模态遮罩打断连续输入！
         self.start_silent_recalc(ctx);
         // 有 dump 待写时也要保持刷新，否则窗口静止就永远等不到那一帧
-        if debug_flags::dump() && self.dump_once {
+        if debug_flags::dump() && self.probes.dump_once {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         // 网络事件主动唤醒界面；仅轮询没有完成通知的后台工作（含后台加载/保存中的标签页）。
-        let parked_busy = self.tabs.iter().any(|tab| {
+        let parked_busy = self.workspace.tabs.iter().any(|tab| {
             matches!(
                 tab,
                 TabSlot::Parked(doc)
@@ -40575,7 +39733,7 @@ impl eframe::App for SheetApp {
         self.draw_modern_chart_manager(ctx);
         self.macro_window(ctx);
         self.poll_find_scan();
-        if !self.replace_broadcast.is_empty() {
+        if !self.find_jobs.replace_broadcast.is_empty() {
             ctx.request_repaint();
         }
         self.poll_navigation(ctx);
@@ -40587,7 +39745,7 @@ impl eframe::App for SheetApp {
         self.cf_quick_window(ctx);
         self.dv_quick_window(ctx);
         if debug_flags::is_set("SC_PREVIEW") && self.tasks.open_rx.is_none() {
-            self.print_preview = true;
+            self.dialogs.page_setup.print_preview = true;
         }
         self.page_setup_dialog(ctx);
         self.print_preview_window(ctx);
@@ -40617,11 +39775,11 @@ impl eframe::App for SheetApp {
         // 在右键菜单与功能区渲染前先同步透视表焦点与上下文页签（折叠功能区时也确保及时退回开始页签）
         self.sync_pivot_sidebar_selection();
         if self.tasks.open_rx.is_none()
-            && (self.ribbon_tab == 103 || self.ribbon_tab == 104)
+            && (self.chrome.ribbon_tab == 103 || self.chrome.ribbon_tab == 104)
             && self.active_pivot().is_none()
             && self.external_pivot_at(self.sel).is_none()
         {
-            self.ribbon_tab = 1;
+            self.chrome.ribbon_tab = 1;
         }
         self.draw_pivot_create_wizard(ctx);
         self.draw_pivot_field_settings_popup(ctx);
@@ -40637,7 +39795,7 @@ impl eframe::App for SheetApp {
         self.draw_pivot_more_sort_dialog(ctx);
         self.draw_pivot_grid_filter_popup(ctx);
         self.draw_pivot_slicer_picker(ctx);
-        if !self.show_start && !self.backstage {
+        if !self.workspace.show_start && !self.app.backstage {
             self.draw_modern_pivot_slicers(ctx);
         }
         self.forecast_dialog(ctx);
@@ -40693,7 +39851,7 @@ impl eframe::App for SheetApp {
                 data.insert_temp(wheel_zoom, (display, desired - display));
                 display
             });
-            self.normal_page_breaks.wheel_zoom_until =
+            self.caches.normal_page_breaks.wheel_zoom_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(90));
             ctx.request_repaint_after(std::time::Duration::from_millis(95));
             self.set_zoom(zoom);
@@ -40705,10 +39863,10 @@ impl eframe::App for SheetApp {
         self.draw_file_menu(ctx);
 
         // ---- WPS 第 2 排：文件▾ | 自动保存 | QAT | 功能区页签 | 右侧 批注/共享/折叠 ^/v ----
-        if !self.show_start {
+        if !self.workspace.show_start {
         let ribbon_pal = theme::palette();
         let ribbon_dark = ribbon_pal.theme.is_dark();
-        let panel_h = if self.ribbon_collapsed {
+        let panel_h = if self.chrome.ribbon_collapsed {
             ui_kit::TAB_H + 6.0
         } else {
             2.0 + ui_kit::TAB_H + 3.0 + ui_kit::RIBBON_BODY_H + 6.0
@@ -40737,7 +39895,7 @@ impl eframe::App for SheetApp {
                 // 自动保存开关 + QAT（保存/撤销/重做）移入第 2 排
                 let shared_host = self.net.as_ref().is_some_and(|n| n.hosting) && self.doc.collab.peers_list.len() > 1;
                 let delegated = self.is_delegated_collab_client();
-                let pill_on = delegated || self.tasks.shared_autosave.unwrap_or(self.autosave);
+                let pill_on = delegated || self.tasks.shared_autosave.unwrap_or(self.app.autosave);
                 let (as_r, as_resp) = tab_ui.allocate_exact_size(Vec2::new(if full.width() >= 1120.0 { 78.0 } else { 34.0 }, 20.0), Sense::click());
                 let as_pill = Rect::from_min_size(egui::pos2(as_r.left(), as_r.center().y - 8.0), Vec2::new(28.0, 16.0));
                 let on_t = ui_kit::anim_toggle(ctx, as_resp.id.with("autosave_on"), pill_on);
@@ -40779,9 +39937,9 @@ impl eframe::App for SheetApp {
                         self.tasks.shared_autosave = Some(!pill_on);
                     } else {
                         self.tasks.shared_autosave = None;
-                        self.autosave = !pill_on;
-                        self.prefs.autosave = self.autosave;
-                        self.prefs.save();
+                        self.app.autosave = !pill_on;
+                        self.app.prefs.autosave = self.app.autosave;
+                        self.app.prefs.save();
                     }
                 }
                 tab_ui.add_space(6.0);
@@ -40812,7 +39970,7 @@ impl eframe::App for SheetApp {
                     ui_icons::draw_excel(tab_ui.painter(), b.shrink(4.0), *icon, col, on);
                     let tip = crate::command::by_action(action).map(|c| c.tip()).unwrap_or_default();
                     if resp.on_hover_text(tip).clicked() && on {
-                        self.undo_history_popup = None;
+                        self.chrome.undo_history_popup = None;
                         self.command_exec(action, ctx);
                     }
                     if *action == "Undo" || *action == "Redo" {
@@ -40832,10 +39990,10 @@ impl eframe::App for SheetApp {
                         let htip = if is_undo { "撤销历史列表" } else { "重做历史列表" };
                         if dresp.on_hover_text(htip).clicked() && on {
                             let next = (is_undo, egui::pos2(b.left(), b.bottom() + 2.0));
-                            if self.undo_history_popup.is_some_and(|(u, _)| u == is_undo) {
-                                self.undo_history_popup = None;
+                            if self.chrome.undo_history_popup.is_some_and(|(u, _)| u == is_undo) {
+                                self.chrome.undo_history_popup = None;
                             } else {
-                                self.undo_history_popup = Some(next);
+                                self.chrome.undo_history_popup = Some(next);
                             }
                         }
                     }
@@ -40855,7 +40013,7 @@ impl eframe::App for SheetApp {
                         ui.add_space(4.0);
                         // 显式折叠 / 展开功能区按钮 (^ / v)
                         let (cb, cresp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
-                        ui_kit::a11y_name(&cresp, if self.ribbon_collapsed { "展开功能区" } else { "折叠功能区" }, true, Some(!self.ribbon_collapsed));
+                        ui_kit::a11y_name(&cresp, if self.chrome.ribbon_collapsed { "展开功能区" } else { "折叠功能区" }, true, Some(!self.chrome.ribbon_collapsed));
                         let c_hov = ui_kit::anim_hover(ctx, cresp.id.with("col_hov"), cresp.hovered());
                         let c_bg = if cresp.is_pointer_button_down_on() {
                             ribbon_pal.pressed
@@ -40867,17 +40025,17 @@ impl eframe::App for SheetApp {
                         }
                         let cc = cb.center();
                         let st = Stroke::new(1.25, ui_kit::lerp_color(ribbon_pal.text_weak, ribbon_pal.text, c_hov));
-                        if self.ribbon_collapsed {
+                        if self.chrome.ribbon_collapsed {
                             ui.painter().line_segment([egui::pos2(cc.x - 4.0, cc.y - 2.0), egui::pos2(cc.x, cc.y + 2.5)], st);
                             ui.painter().line_segment([egui::pos2(cc.x, cc.y + 2.5), egui::pos2(cc.x + 4.0, cc.y - 2.0)], st);
                         } else {
                             ui.painter().line_segment([egui::pos2(cc.x - 4.0, cc.y + 2.0), egui::pos2(cc.x, cc.y - 2.5)], st);
                             ui.painter().line_segment([egui::pos2(cc.x, cc.y - 2.5), egui::pos2(cc.x + 4.0, cc.y + 2.0)], st);
                         }
-                        if cresp.on_hover_text(if self.ribbon_collapsed { "展开功能区" } else { "收起功能区（双击页签也可切换）" }).clicked() {
-                            self.ribbon_collapsed = !self.ribbon_collapsed;
-                            self.ribbon_popup = None;
-                            self.ribbon_sub = None;
+                        if cresp.on_hover_text(if self.chrome.ribbon_collapsed { "展开功能区" } else { "收起功能区（双击页签也可切换）" }).clicked() {
+                            self.chrome.ribbon_collapsed = !self.chrome.ribbon_collapsed;
+                            self.chrome.ribbon_popup = None;
+                            self.chrome.ribbon_sub = None;
                         }
                         ui.add_space(4.0);
                         let (sep_right, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
@@ -40905,7 +40063,7 @@ impl eframe::App for SheetApp {
                 )
                 .clicked()
                 {
-                    self.members_open = !self.members_open;
+                    self.dialogs.collab_chart_app.members_open = !self.dialogs.collab_chart_app.members_open;
                 }
             } else if ui_kit::labeled_tint(
                 ui,
@@ -40917,7 +40075,7 @@ impl eframe::App for SheetApp {
             )
             .clicked()
             {
-                self.members_open = true;
+                self.dialogs.collab_chart_app.members_open = true;
             }
         } else if ui_kit::labeled_tint(
                             ui,
@@ -40929,7 +40087,7 @@ impl eframe::App for SheetApp {
                         )
                         .clicked()
                         {
-                            self.members_open = !self.members_open;
+                            self.dialogs.collab_chart_app.members_open = !self.dialogs.collab_chart_app.members_open;
                         }
                         let cmt_bg = ui.painter().add(egui::Shape::Noop);
                         let cmt_resp = ui_kit::labeled_w(
@@ -41007,7 +40165,7 @@ impl eframe::App for SheetApp {
                     Rect::from_min_max(full.min, egui::pos2(full.right(), tab_row.bottom())),
                     egui::Sense::hover(),
                 );
-                if !self.ribbon_collapsed {
+                if !self.chrome.ribbon_collapsed {
                     let ribbon_shadow = if ribbon_pal.theme == theme::AppTheme::HighContrast {
                         egui::epaint::Shadow::NONE
                     } else {
@@ -41065,7 +40223,7 @@ impl eframe::App for SheetApp {
             });
         }
 
-        if !self.show_start {
+        if !self.workspace.show_start {
             if let Some(peer_who) = self.doc.collab.fw_blocked_peer.clone() {
                 let fw_pal = theme::palette();
                 egui::TopBottomPanel::top("fw_assist_bar")
@@ -41102,10 +40260,10 @@ impl eframe::App for SheetApp {
 
         // ---- 编辑栏：名称框 + ×/✓/fx + 输入行（34px 全宽通栏，与下方工作表画布无缝对齐） ----
         let mut fx_grid_preview: Option<(Rect, egui::LayerId, Color32, egui::Id, egui::FontId)> = None;
-        if self.show_formula_bar && !self.show_start {
+        if self.app.show_formula_bar && !self.workspace.show_start {
         let fx_pal = theme::palette();
         let fx_dark = fx_pal.theme.is_dark();
-        let fx_card_h = if self.fx_expanded { 82.0 } else { ui_kit::FX_H };
+        let fx_card_h = if self.editor.fx_expanded { 82.0 } else { ui_kit::FX_H };
         egui::TopBottomPanel::top("formula")
             .show_separator_line(false)
             .exact_height(fx_card_h)
@@ -41125,12 +40283,12 @@ impl eframe::App for SheetApp {
                     Stroke::new(fx_hairline, fx_pal.chrome_separator()),
                 );
                 let (r, c) = self.sel;
-                if !self.name_edit {
+                if !self.editor.name_edit {
                     if let Some(def_name) = self.matching_defined_name_for_sel() {
-                        self.name_buf = def_name;
+                        self.editor.name_buf = def_name;
                     } else {
                         let (r1, c1, r2, c2) = self.sel_rect();
-                        self.name_buf = if (r1, c1) == (r2, c2) {
+                        self.editor.name_buf = if (r1, c1) == (r2, c2) {
                             cell_name(r, c)
                         } else {
                             format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
@@ -41143,10 +40301,10 @@ impl eframe::App for SheetApp {
                     Vec2::new(96.0, 24.0),
                 );
                 let name_hot = ui.rect_contains_pointer(nb);
-                let name_active = self.name_edit || self.name_dropdown || fx_pal.theme == theme::AppTheme::HighContrast;
+                let name_active = self.editor.name_edit || self.editor.name_dropdown || fx_pal.theme == theme::AppTheme::HighContrast;
                 let name_hov_t = ui_kit::anim_hover(ctx, egui::Id::new("name_box_hov"), name_hot && !name_active);
                 if name_active {
-                    let stroke = if self.name_edit { fx_pal.accent } else { fx_pal.card_border };
+                    let stroke = if self.editor.name_edit { fx_pal.accent } else { fx_pal.card_border };
                     painter.rect(nb, 4.0, fx_pal.card_bg, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
                 } else if name_hov_t > 0.01 {
                     let fill = ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.card_bg, name_hov_t);
@@ -41164,22 +40322,22 @@ impl eframe::App for SheetApp {
                 );
                 let nb_resp = child.add_sized(
                     Vec2::new(inner.width(), 20.0),
-                    egui::TextEdit::singleline(&mut self.name_buf).frame(false),
+                    egui::TextEdit::singleline(&mut self.editor.name_buf).frame(false),
                 );
                 // UI-24.2：名称框在 UIA 里要有名字（否则只念「编辑 A1」）
                 let _ = ui.ctx().accesskit_node_builder(nb_resp.id, |node| {
                     node.set_label("名称框".to_string());
                 });
-                if self.name_focus_request {
+                if self.editor.name_focus_request {
                     nb_resp.request_focus();
-                    self.name_focus_request = false;
+                    self.editor.name_focus_request = false;
                 }
                 if nb_resp.gained_focus() {
-                    self.name_edit = true;
+                    self.editor.name_edit = true;
                 }
                 if nb_resp.lost_focus() {
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    self.name_edit = false;
+                    self.editor.name_edit = false;
                     if enter {
                         // 名称框的回车已经用于定位；不能让同一个 Enter 再被
                         // 网格 handle_keys 当成“下移一格”。
@@ -41205,12 +40363,12 @@ impl eframe::App for SheetApp {
                     nb.right_bottom(),
                 );
                 let cresp = ui.interact(caret_btn, egui::Id::new("name_caret"), Sense::click());
-                ui_kit::a11y_name(&cresp, "名称列表", true, Some(self.name_dropdown));
+                ui_kit::a11y_name(&cresp, "名称列表", true, Some(self.editor.name_dropdown));
                 ui_kit::focus_ring(ui, &cresp, caret_btn, 3.0);
                 if cresp.clone().on_hover_text("名称列表").clicked() {
-                    self.name_dropdown = !self.name_dropdown;
+                    self.editor.name_dropdown = !self.editor.name_dropdown;
                 }
-                if self.name_dropdown {
+                if self.editor.name_dropdown {
                     let mut close = false;
                     let mut pick: Option<String> = None;
                     let pop_pos = egui::pos2(nb.left(), nb.bottom() + 2.0);
@@ -41239,8 +40397,8 @@ impl eframe::App for SheetApp {
                             .map(|p| area.response.rect.contains(p))
                             .unwrap_or(false);
                     if let Some(n) = pick {
-                        self.name_buf = n;
-                        self.name_dropdown = false;
+                        self.editor.name_buf = n;
+                        self.editor.name_dropdown = false;
                         self.goto_name();
                         close = true;
                     }
@@ -41248,7 +40406,7 @@ impl eframe::App for SheetApp {
                         close = true;
                     }
                     if close {
-                        self.name_dropdown = false;
+                        self.editor.name_dropdown = false;
                     }
                 }
 
@@ -41347,18 +40505,18 @@ impl eframe::App for SheetApp {
                 }
                 let cc = chev.center();
                 let cst = Stroke::new(1.1, ui_kit::lerp_color(fx_pal.text_weak, fx_pal.text, exp_hov));
-                if self.fx_expanded {
+                if self.editor.fx_expanded {
                     painter.line_segment([egui::pos2(cc.x - 4.0, cc.y + 2.0), egui::pos2(cc.x, cc.y - 2.0)], cst);
                     painter.line_segment([egui::pos2(cc.x, cc.y - 2.0), egui::pos2(cc.x + 4.0, cc.y + 2.0)], cst);
                 } else {
                     painter.line_segment([egui::pos2(cc.x - 4.0, cc.y - 2.0), egui::pos2(cc.x, cc.y + 2.0)], cst);
                     painter.line_segment([egui::pos2(cc.x, cc.y + 2.0), egui::pos2(cc.x + 4.0, cc.y - 2.0)], cst);
                 }
-                let expand_tip = if self.fx_expanded { "折叠编辑栏" } else { "展开编辑栏" };
-                ui_kit::a11y_name(&cresp, expand_tip, true, Some(self.fx_expanded));
+                let expand_tip = if self.editor.fx_expanded { "折叠编辑栏" } else { "展开编辑栏" };
+                ui_kit::a11y_name(&cresp, expand_tip, true, Some(self.editor.fx_expanded));
                 ui_kit::focus_ring(ui, &cresp, chev, 3.0);
                 if cresp.on_hover_text(expand_tip).clicked() {
-                    self.fx_expanded = !self.fx_expanded;
+                    self.editor.fx_expanded = !self.editor.fx_expanded;
                 }
 
                 // 输入行（若当前格被其他用户锁定编辑，切换为醒目的只读禁用状态并显示锁定者 ID）
@@ -41616,7 +40774,7 @@ impl eframe::App for SheetApp {
                                 ed.caret += 1;
                                 ed.caret_override = Some(ed.caret);
                                 ed.alt_frame = pass;
-                                self.fx_expanded = true;
+                                self.editor.fx_expanded = true;
                             }
                         }
                         ui.ctx().input_mut(|i| {
@@ -41722,7 +40880,7 @@ impl eframe::App for SheetApp {
                             ));
                             g
                         };
-                        let use_multiline = self.fx_expanded || ed.buf.contains('\n');
+                        let use_multiline = self.editor.fx_expanded || ed.buf.contains('\n');
                         let mut buffer = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
                         let te = if use_multiline {
                             child.add_sized(
@@ -41815,7 +40973,7 @@ impl eframe::App for SheetApp {
                         if !alt_enter && !ime_active && (te.has_focus() || te.lost_focus()) {
                             if !picked && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 if ctrl && shift {
-                                    self.cse_pending = true;
+                                    self.editor.cse_pending = true;
                                     commit = true;
                                     commit_adv = None;
                                 } else if ctrl {
@@ -41931,12 +41089,12 @@ impl eframe::App for SheetApp {
                         row: r,
                         col: c,
                         doc_gen: self.doc_gen,
-                        wb_epoch: self.wb_epoch,
+                        wb_epoch: self.workspace.wb_epoch,
                         cells: sh.cell_version().clone(),
                         style_rev: sh.display_style_revision(),
                         protected: sh.protection.is_some(),
                     };
-                    let cur: std::sync::Arc<str> = match &self.normal_page_breaks.formula_bar {
+                    let cur: std::sync::Arc<str> = match &self.caches.normal_page_breaks.formula_bar {
                         Some((k, text)) if *k == fb_key => text.clone(),
                         _ => {
                             let sh = self.wb.sheet(self.sheet_idx);
@@ -41949,7 +41107,7 @@ impl eframe::App for SheetApp {
                                 self.format_cell_edit_text(r, c)
                             };
                             let arc: std::sync::Arc<str> = s.into();
-                            self.normal_page_breaks.formula_bar = Some((fb_key, arc.clone()));
+                            self.caches.normal_page_breaks.formula_bar = Some((fb_key, arc.clone()));
                             arc
                         }
                     };
@@ -42032,10 +41190,10 @@ impl eframe::App for SheetApp {
         let status_pal = theme::palette();
         egui::TopBottomPanel::bottom("statusbar")
             .show_separator_line(false)
-            .exact_height(if self.show_start { 0.0 } else { crate::tokens::size::STATUS_H })
+            .exact_height(if self.workspace.show_start { 0.0 } else { crate::tokens::size::STATUS_H })
             .frame(egui::Frame::NONE.fill(status_pal.status_bg))
             .show(ctx, |ui| {
-                if self.show_start {
+                if self.workspace.show_start {
                     return;
                 }
                 let bar = ui.max_rect();
@@ -42057,7 +41215,7 @@ impl eframe::App for SheetApp {
                             * (c2.saturating_sub(c1) + 1) as u64
                     })
                     .sum();
-                let mut stat_mask = self.prefs.stat_mask;
+                let mut stat_mask = self.app.prefs.stat_mask;
                 let stat = self.selection_stats_label(ui.ctx(), &rects, area, stat_mask);
                 // UI-25 证据：无界面验收时把状态栏这一帧的统计文本、选区与隐藏标记落盘，
                 // 用于对照 Excel UIA 实测口径（截图在 RDP 下不可用）。
@@ -42078,7 +41236,7 @@ impl eframe::App for SheetApp {
                     let _ = std::fs::write(path, body);
                 }
                 let mut tools_rect = bar;
-                let has_alert_actions = self.doc.calc.manual_calc || !self.cycles.is_empty()
+                let has_alert_actions = self.doc.calc.manual_calc || !self.caches.cycles.is_empty()
                     || !self.doc.collab.cancelled_offline_drafts.is_empty() || self.doc.collab.cancelled_offline_drafts_dropped > 0;
                 tools_rect.min.x += if has_alert_actions { 172.0 } else { 132.0 };
                 let tools = ui.scope_builder(
@@ -42127,7 +41285,7 @@ impl eframe::App for SheetApp {
                             self.set_zoom(self.doc.view.zoom - 0.1);
                         }
                         // 一键切换主题（浅色 / 护眼 / 深色 / 高对比）
-                        let cur_theme = theme::AppTheme::from_u8(self.prefs.theme);
+                        let cur_theme = theme::AppTheme::from_u8(self.app.prefs.theme);
                         let theme_short = match cur_theme {
                             theme::AppTheme::Light => "浅色",
                             theme::AppTheme::EyeCare => "护眼",
@@ -42156,8 +41314,8 @@ impl eframe::App for SheetApp {
                         if theme_response.on_hover_text(format!(
                             "当前主题：{}（点击切换下一主题，或在「文件 → 选项」中设置）", cur_theme.label()
                         )).clicked() {
-                            self.prefs.theme = (self.prefs.theme + 1) % 4;
-                            self.prefs.save();
+                            self.app.prefs.theme = (self.app.prefs.theme + 1) % 4;
+                            self.app.prefs.save();
                         }
                         ui.add_space(6.0);
                         // 三个视图按钮（紧凑 28×20，选中态采用柔和主题绿胶囊）
@@ -42248,7 +41406,7 @@ impl eframe::App for SheetApp {
                         let (sep_v, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
                         ui.painter().rect_filled(sep_v, 0.0, status_pal.card_border);
                         ui.add_space(6.0);
-                        let spot_on = self.prefs.spotlight;
+                        let spot_on = self.app.prefs.spotlight;
                         let compact = bar.width() < 760.0;
                         let (sb_r, sb_resp) = ui.allocate_exact_size(Vec2::new(if compact { 22.0 } else { 58.0 }, 18.0), Sense::click());
                         let spot_hov = ui_kit::anim_hover(ui.ctx(), sb_resp.id.with("hov"), !spot_on && sb_resp.hovered());
@@ -42300,7 +41458,7 @@ impl eframe::App for SheetApp {
                                 .on_hover_text("点击管理外部工作簿链接（更新 / 更改源 / 断开）")
                                 .clicked()
                             {
-                                self.xlink_dlg = true;
+                                self.dialogs.formula.xlink_dlg = true;
                             }
                         }
                         if let Some(d) = self.doc.load.load_diag.as_ref().filter(|d| !d.is_complete()) {
@@ -42441,13 +41599,13 @@ impl eframe::App for SheetApp {
                         }
                     }
                     // 循环引用：Excel 在状态栏用红字提示「循环引用: C3」，点一下可以跳过去
-                    if !self.cycles.is_empty() {
-                        let c0 = self.cycles[0];
-                        let txt = if self.cycles.len() > 1 {
+                    if !self.caches.cycles.is_empty() {
+                        let c0 = self.caches.cycles[0];
+                        let txt = if self.caches.cycles.len() > 1 {
                             format!(
                                 "循环引用: {} 等 {} 格",
                                 cell_name(c0.0, c0.1),
-                                self.cycles.len()
+                                self.caches.cycles.len()
                             )
                         } else {
                             format!("循环引用: {}", cell_name(c0.0, c0.1))
@@ -42473,9 +41631,9 @@ impl eframe::App for SheetApp {
                     // 消息区：Excel 只在刚操作完显示提示，几秒后淡出；
                     // 常驻一行「已打开并重算完成…」会像调试日志。
                     let now_t = ui.input(|i| i.time);
-                    if self.status != self.status_seen {
-                        self.status_seen = self.status.clone();
-                        self.status_at = now_t;
+                    if self.status != self.app.status_seen {
+                        self.app.status_seen = self.status.clone();
+                        self.app.status_at = now_t;
                     }
                     let sticky = self.status.contains("失败")
                         || self.status.contains("错误")
@@ -42483,7 +41641,7 @@ impl eframe::App for SheetApp {
                         || self.status.contains("冲突");
                     let show_msg = !self.status.is_empty()
                         && self.status != "就绪"
-                        && (sticky || now_t - self.status_at < 8.0);
+                        && (sticky || now_t - self.app.status_at < 8.0);
                     if show_msg && ui.cursor().left() + 18.0 < left_rect.right() {
                         ui.add_space(6.0);
                         let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
@@ -42495,15 +41653,15 @@ impl eframe::App for SheetApp {
                         ).on_hover_text(&self.status);
                     }
                 }));
-                if stat_mask != self.prefs.stat_mask {
-                    self.prefs.stat_mask = stat_mask;
-                    self.prefs.save();
+                if stat_mask != self.app.prefs.stat_mask {
+                    self.app.prefs.stat_mask = stat_mask;
+                    self.app.prefs.save();
                 }
             });
 
         // ---- WPS 32px 单行合体底栏（工作表标签 + 分割条 + 横向滚动条） ----
         self.draw_wps_bottom_bar(ctx);
-        self.tree.pump();
+        self.app.tree.pump();
         self.poll_ai(ctx);
         // 选区或工作表变化时把光标及多格选区范围广播出去（支持多表跨页实时追踪）
         if let (Some(net), Some(peer)) = (self.net.as_ref(), self.doc.collab.peer.as_ref()) {
@@ -42513,7 +41671,7 @@ impl eframe::App for SheetApp {
                 net.broadcast_cursor(Cursor {
                     sheet: self.sheet_idx,
                     site: peer.site,
-                    name: self.my_name.clone(),
+                    name: self.app.my_name.clone(),
                     color: (peer.site % 7) as u8,
                     row: self.sel.0,
                     col: self.sel.1,
@@ -42524,67 +41682,67 @@ impl eframe::App for SheetApp {
         }
         let mut to_open: Option<PathBuf> = None;
         let mut close_tree = false;
-        if self.tree_open && !self.show_start && !self.backstage {
+        if self.app.tree_open && !self.workspace.show_start && !self.app.backstage {
             let tree_pal = theme::palette();
             ui_kit::left_side_panel_card("files", 252.0, 200.0..=420.0)
                 .fill(tree_pal.surface_subtle())
                 .show(ctx, |ui, _inner_w| {
-                    let (picked, closed) = self.tree.ui_in_card(ui, true);
+                    let (picked, closed) = self.app.tree.ui_in_card(ui, true);
                     to_open = picked;
                     close_tree = closed;
                 });
         }
         if close_tree {
-            self.tree_open = false;
+            self.app.tree_open = false;
         }
         if let Some(p) = to_open {
             self.open_any(p);
         }
-        if !self.backstage {
+        if !self.app.backstage {
             self.recovery_dialog(ctx);
-            self.version_history.show(ctx);
+            self.app.version_history.show(ctx);
         }
-        if !self.show_start && !self.backstage && self.ai.open {
+        if !self.workspace.show_start && !self.app.backstage && self.ai.open {
             self.draw_ai_panel(ctx);
         } else {
             self.ai.ai_panel_rect = None;
         }
-        if !self.show_start && !self.backstage && self.comments_panel.open {
+        if !self.workspace.show_start && !self.app.backstage && self.comments_panel.open {
             self.draw_comments_panel(ctx);
         }
-        if !self.show_start && !self.backstage {
+        if !self.workspace.show_start && !self.app.backstage {
             self.draw_pivot_sidebar(ctx);
             self.draw_chart_studio_sidebar(ctx);
         }
 
         // 先汇总本帧所有已渲染的 ui_kit 模态对话框标记，避免 `pre_center_chrome.dialog_modal` 与
         // `CentralPanel` 内更新后的 `self.dialog_modal` 不一致导致非表内对话框打开时反复 discard。
-        self.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
+        self.chrome.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
         let clean_typing_surface_before = self.is_clean_grid_typing_surface(ctx);
         let pre_center_chrome = self.center_chrome_key();
         let pre_editing_some = self.editing.is_some();
 
         let center_pal = theme::palette();
         egui::CentralPanel::default()
-            .frame(if self.show_start {
+            .frame(if self.workspace.show_start {
                 egui::Frame::NONE
             } else {
                 egui::Frame::NONE.fill(center_pal.grid_bg)
             })
             .show(ctx, |ui| {
-                let cmd_consumed = if !self.backstage {
+                let cmd_consumed = if !self.app.backstage {
                     // 应用级命令（保存/打开/新建/打印/撤销）先过命令表：
                     // 开始页也要能用 Ctrl+N / Ctrl+O，模态对话框与编辑态则让路。
                     self.handle_command_keys(ctx)
                 } else {
                     false
                 };
-                if self.show_start {
+                if self.workspace.show_start {
                     self.home_page(ui);
                 } else {
                     // 汇总所有本帧已渲染的 ui_kit 模态对话框，彻底防止未手写进布尔表的弹窗键盘/点击穿透到网格
-                    self.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
-                    if !self.backstage && !self.dialog_modal && !cmd_consumed {
+                    self.chrome.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
+                    if !self.app.backstage && !self.chrome.dialog_modal && !cmd_consumed {
                         // 对话框打开/本帧刚由 Enter 关闭、或应用级快捷键已在本帧执行时，键盘不能落到网格；
                         // 否则 Ctrl+Z/Y/S 会二次触发，或焦点在关闭按钮上按 Enter 推进选区。
                         self.handle_keys(ctx);
@@ -42615,12 +41773,12 @@ impl eframe::App for SheetApp {
                     );
                     // 父 ui 只占位、不注册控件：Sense::hover 的整块矩形会盖在网格上面抢 hover
                     ui.advance_cursor_after_rect(avail);
-                    if self.clear_grid_focus {
+                    if self.interaction.clear_grid_focus {
                         if let Some(id) = ctx.memory(|m| m.focused()) {
                             ctx.memory_mut(|m| m.surrender_focus(id));
                         }
                         ctx.memory_mut(|m| m.stop_text_input());
-                        self.clear_grid_focus = false;
+                        self.interaction.clear_grid_focus = false;
                     }
                 }
             });
@@ -42684,38 +41842,38 @@ impl eframe::App for SheetApp {
                 || pre_center_chrome.ribbon_collapsed != post_center_chrome.ribbon_collapsed
                 || pre_center_chrome.ribbon_tab != post_center_chrome.ribbon_tab;
             if immediate_sync {
-                self.multipass_nav_streak = 0;
+                self.app.multipass_nav_streak = 0;
                 ctx.request_discard("edit_transition_sync");
-            } else if self.multipass_nav_streak < 2 {
-                self.multipass_nav_streak = self.multipass_nav_streak.saturating_add(1);
+            } else if self.app.multipass_nav_streak < 2 {
+                self.app.multipass_nav_streak = self.app.multipass_nav_streak.saturating_add(1);
                 ctx.request_discard("chrome_sync_after_center");
             } else {
                 // 连续 3+ 帧长按方向键导航时避免每帧双 pass，回退到单帧末同步
                 ctx.request_repaint();
             }
         } else if ctx.output(|o| o.num_completed_passes) == 0 && !ctx.will_discard() {
-            self.multipass_nav_streak = 0;
+            self.app.multipass_nav_streak = 0;
         }
 
         self.backstage_ui(ctx);
 
         // 自截图：等界面稳定两帧再抓，避免抓到第一帧的半成品
-        if let Some(path) = self.shot_path.clone() {
-            self.shot_frames += 1;
+        if let Some(path) = self.probes.shot_path.clone() {
+            self.probes.shot_frames += 1;
             let at = debug_flags::var("SC_SHOT_FRAMES")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(8);
             let delay_ms = debug_flags::var("SC_SHOT_DELAY_MS")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            if self.shot_frames >= at
-                && !self.shot_sent
-                && self.t0.elapsed().as_millis() as u64 >= delay_ms
+            if self.probes.shot_frames >= at
+                && !self.probes.shot_sent
+                && self.app.t0.elapsed().as_millis() as u64 >= delay_ms
             {
-                self.shot_sent = true;
+                self.probes.shot_sent = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-            } else if self.shot_frames >= at + 40 && (self.shot_frames - at) % 40 == 0 {
-                self.shot_sent = false;
+            } else if self.probes.shot_frames >= at + 40 && (self.probes.shot_frames - at) % 40 == 0 {
+                self.probes.shot_sent = false;
             }
             let shot = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
@@ -42728,7 +41886,7 @@ impl eframe::App for SheetApp {
                     Ok(()) => eprintln!("[shot] 已保存 {} ({}×{})", path.display(), img.size[0], img.size[1]),
                     Err(e) => eprintln!("[shot] 保存失败: {e:#}"),
                 }
-                self.shot_path = None;
+                self.probes.shot_path = None;
                 if debug_flags::is_set("SC_SHOT_EXIT") {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -42745,13 +41903,13 @@ impl eframe::App for SheetApp {
             || self.tasks.recalc_cancel.is_some()
             || self.doc.calc.bg_deps_rx.is_some()
             || self.doc.calc.bg_recalc_rx.is_some()
-            || self.bg_print_rx.is_some()
-            || self.bg_printers_rx.is_some()
+            || self.app.bg_print_rx.is_some()
+            || self.app.bg_printers_rx.is_some()
             || self.pivot_ui.bg_rx.is_some()
             || self.tasks.audit_verify_rx.is_some()
             || self.tasks.audit_sync_rx.is_some()
             || self.tasks.open_aux_rx.is_some()
-            || self.tabs.iter().any(|t| {
+            || self.workspace.tabs.iter().any(|t| {
                 matches!(
                     t,
                     TabSlot::Parked(d)
@@ -42761,12 +41919,12 @@ impl eframe::App for SheetApp {
                 )
             })
             || self.ai.busy;
-        let ants_animating = !self.show_start
-            && !self.backstage
-            && self.clip.as_ref().is_some_and(|c| c.sheet == self.sheet_idx)
+        let ants_animating = !self.workspace.show_start
+            && !self.app.backstage
+            && self.clipboard.clip.as_ref().is_some_and(|c| c.sheet == self.sheet_idx)
             && ctx.input(|i| i.focused)
             && self
-                .clip_copied_at
+                .clipboard.clip_copied_at
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20));
         if busy_ui {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -43098,17 +42256,17 @@ impl eframe::App for SheetApp {
             }
         }
         }
-        if let Some(hook) = &self.grid_paste {
-            hook.end_frame(!self.show_start && !self.backstage && !self.dialog_modal
-                && self.editing.is_none() && self.ctx_menu.is_none() && self.dv_open.is_none()
-                && !self.fmt_dlg && !self.profile_open && !self.about_open && !self.help_open && !self.keytips
+        if let Some(hook) = &self.clipboard.grid_paste {
+            hook.end_frame(!self.workspace.show_start && !self.app.backstage && !self.chrome.dialog_modal
+                && self.editing.is_none() && self.interaction.ctx_menu.is_none() && self.interaction.dv_open.is_none()
+                && !self.dialogs.format.fmt_dlg && !self.dialogs.collab_chart_app.profile_open && !self.dialogs.collab_chart_app.about_open && !self.dialogs.collab_chart_app.help_open && !self.chrome.keytips
                 && !ctx.wants_keyboard_input());
         }
-        if let Some(probe) = self.frame_probe.as_mut() {
+        if let Some(probe) = self.probes.frame_probe.as_mut() {
             if self.tasks.open_rx.is_some() && !debug_flags::is_set("SC_FRAME_ALL") {
                 probe.previous_start = None;
             } else if probe.sample(frame_start, _frame.info().cpu_usage) {
-                self.frame_probe = None;
+                self.probes.frame_probe = None;
                 if debug_flags::is_set("SC_FRAME_EXIT") {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -43116,7 +42274,7 @@ impl eframe::App for SheetApp {
             ctx.request_repaint();
         }
 
-        if !self.key_seq.is_empty() || !self.type_seq.is_empty() || !self.cmd_seq.is_empty() {
+        if !self.probes.key_seq.is_empty() || !self.probes.type_seq.is_empty() || !self.probes.cmd_seq.is_empty() {
             ctx.request_repaint();
         }
         // 仅在纯净网格 / 格内编辑 / 编辑栏打字热路径上清空已消费的 Key/Text/Ime 事件：
@@ -44979,20 +44137,20 @@ fn run_app(
                 let mut app = SheetApp::new_with_paths(cc, initial_paths.clone());
                 grid_paste.attach(cc);
                 win_chrome::install_snap_layouts(cc);
-                app.grid_paste = Some(grid_paste);
-                app.open_requests = open_requests.borrow_mut().take();
-                app.allow_instance_handoff = !auto_host && auto_join.is_none();
+                app.clipboard.grid_paste = Some(grid_paste);
+                app.app.open_requests = open_requests.borrow_mut().take();
+                app.app.allow_instance_handoff = !auto_host && auto_join.is_none();
                 app.apply_cold_start_mode(first_initial.as_deref(), auto_host, auto_join.is_some());
                 if std::env::var("SC_SHOW_HOME").is_ok() {
                     app.wb = templates::build(0);
                     app.doc.calc.deps = sheetcore::formula::deps::Deps::build(&app.wb).into();
-                    app.has_open_workbook = true;
-                    app.show_start = true;
+                    app.workspace.has_open_workbook = true;
+                    app.workspace.show_start = true;
                 }
                 if let Ok(mut st) = instance_state.lock() {
                     st.wake_ctx = Some(cc.egui_ctx.clone());
                 }
-                app.shared_instance_state = Some(instance_state.clone());
+                app.app.shared_instance_state = Some(instance_state.clone());
                 if let Some(pw) = auto_pass.clone() {
                     app.doc.collab.room_password = pw;
                 }
@@ -45004,7 +44162,7 @@ fn run_app(
                 } else if auto_host {
                     app.start_host();
                 } else if let Some(addr) = auto_join.clone() {
-                    app.join_addr = addr;
+                    app.dialogs.collab_chart_app.join_addr = addr;
                     app.join_shared();
                 }
                 Ok(Box::new(app))
@@ -45254,7 +44412,7 @@ mod wave5_ui_tests {
             (ctx.zoom_factor() - 1.0).abs() < 1e-6,
             "interactive zoom must never mutate global egui::Context::zoom_factor"
         );
-        let (quantized, debouncing) = app.normal_page_breaks.effective_font_zoom(app.doc.view.zoom);
+        let (quantized, debouncing) = app.caches.normal_page_breaks.effective_font_zoom(app.doc.view.zoom);
         assert!(debouncing);
         assert!((quantized - 1.35).abs() < 1e-4);
     }
@@ -45335,10 +44493,10 @@ mod wave5_ui_tests {
         app.sel = (0, 0);
         app.sel_end = (0, 0);
         app.clip_copy(false, &ctx);
-        assert!(app.clip.is_some());
-        assert!(app.clip_copied_at.is_some());
+        assert!(app.clipboard.clip.is_some());
+        assert!(app.clipboard.clip_copied_at.is_some());
 
-        app.clip_seq = Some(777);
+        app.clipboard.clip_seq = Some(777);
         assert!(!app.clipboard_seq_changed_now(Some(777)));
         assert!(app.clipboard_seq_changed_now(Some(778)));
         #[cfg(windows)]
@@ -45674,7 +44832,7 @@ mod wave5_ui_tests {
         app2.fast_recalc_cells(&[(0, 0, 0)]);
         assert!(!app2.doc.calc.open_edited_keys.is_empty());
 
-        app2.has_open_workbook = true;
+        app2.workspace.has_open_workbook = true;
         app2.open_in_new_tab(std::path::PathBuf::new());
         app2.switch_tab(0);
         assert!(
@@ -45746,7 +44904,7 @@ mod wave5_ui_tests {
         app2.doc.calc.bg_recalc_rx = Some(rx);
         tx.send((
             app2.doc_uid,
-            app2.wb_epoch,
+            app2.workspace.wb_epoch,
             app2.doc_gen,
             CalculatedSnapshot {
                 revisions: base_revs,
@@ -46442,8 +45600,8 @@ mod perf_typing_input_tests {
         let _env = crate::test_env::TestEnv::new("perf-typing-vsync-and-commit");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
 
         // Warm up initial egui startup passes (`outstanding = 1` on pass 0)
         for _ in 0..3 {
@@ -46457,7 +45615,7 @@ mod perf_typing_input_tests {
             vec![key_event(Key::A, true), egui::Event::Text("a".into())],
         );
         assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("a"));
-        assert!(app.last_typing_input.is_some());
+        assert!(app.app.last_typing_input.is_some());
         assert!(
             !out_a.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero(),
             "KeyDown 不得触发 0ms 级联重绘风暴"
@@ -46542,8 +45700,8 @@ mod perf_typing_input_tests {
         let _env = crate::test_env::TestEnv::new("perf-typing-fx-commit");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         // Simulate steady-state editing (already dirty so OS title-bar ViewportCommand::Title doesn't fire)
         app.wb.dirty = true;
         for _ in 0..3 {
@@ -46573,8 +45731,8 @@ mod perf_typing_input_tests {
         let _env = crate::test_env::TestEnv::new("perf-typing-ime-first-key");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         for _ in 0..2 {
             let _ = run_app_frame(&mut app, &ctx, vec![]);
         }
@@ -46626,8 +45784,8 @@ mod perf_typing_input_tests {
         let _env = crate::test_env::TestEnv::new("perf-typing-autocomplete");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
 
         // Unique Unicode + ASCII + mixed ASCII-prefix-on-CJK matches and ambiguous early-exit
         app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("财务报表".into()), formula: None });
@@ -46683,8 +45841,8 @@ mod perf_typing_input_tests {
         let _env = crate::test_env::TestEnv::new("perf-typing-xlinks");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.wb.path = Some(PathBuf::from("Z:\\nonexistent_dir\\summary.xlsx"));
 
         // Open a second tab with a non-existent virtual path to verify pure in-memory path matching
@@ -46705,11 +45863,11 @@ mod perf_typing_input_tests {
 
         // While editing, poll_auto_xlinks must pause and not spawn background watcher
         app.wb.links.push(link);
-        app.xlink_last_check = None;
+        app.app.xlink_last_check = None;
         app.begin_edit(Some("=1+1".into()));
         app.poll_auto_xlinks(&ctx);
         assert!(
-            app.xlink_bg_rx.is_none(),
+            app.app.xlink_bg_rx.is_none(),
             "单元格编辑期间 poll_auto_xlinks 必须暂停后台探测"
         );
     }
@@ -46719,8 +45877,8 @@ mod perf_typing_input_tests {
         let _env = crate::test_env::TestEnv::new("perf-typing-dialog-gate");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         for _ in 0..3 {
             let _ = run_app_frame(&mut app, &ctx, vec![]);
         }
@@ -46784,7 +45942,7 @@ mod perf_typing_input_tests {
             ..Default::default()
         };
         let _ = ctx.run(raw_ctrl_1, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
-        assert!(app.fmt_dlg, "Ctrl+1 必须打开单元格格式对话框");
+        assert!(app.dialogs.format.fmt_dlg, "Ctrl+1 必须打开单元格格式对话框");
         assert!(
             ui_kit::is_dialog_blocking(&ctx),
             "Ctrl+1 打开格式对话框后必须同帧渲染并激活模态遮罩"
@@ -46802,8 +45960,8 @@ mod perf_typing_input_tests {
         let _env = crate::test_env::TestEnv::new("perf-typing-collab-dynamic-watch");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
 
         // Populate >1,200 cells so commit_edit exercises the budgeted interactive path (not small-sheet recalc_dirty)
         {

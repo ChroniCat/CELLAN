@@ -286,7 +286,7 @@ impl SheetApp {
             self.status = "不能剪切数据透视表区域（可复制数值，或右键「删除透视表」）".into();
             return;
         }
-        self.clip_generation=self.clip_generation.wrapping_add(1);
+        self.clipboard.clip_generation=self.clipboard.clip_generation.wrapping_add(1);
         // 多区域复制（Excel / WPS 语义：同行、同列或行列同时隐藏形成的笛卡尔网格可见块，均自动压紧为连续矩形复制）
         if !self.doc.view.extra_sel.is_empty() {
             if cut {
@@ -373,13 +373,13 @@ impl SheetApp {
             let w = cells[0].len() as u32;
             ctx.copy_text(tsv.clone());
             self.retire_previous_clipboard();
-            self.clip_stamp = Some(tsv);
-            self.clip_seq = None;
-            self.clip_seq_pending_sync = true;
-            self.clip_outline = super::CopyOutline::from_areas(&rects, same_cols);
-            self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
-            self.clip_copied_at = Some(std::time::Instant::now());
-            self.clip_pic = None;
+            self.clipboard.clip_stamp = Some(tsv);
+            self.clipboard.clip_seq = None;
+            self.clipboard.clip_seq_pending_sync = true;
+            self.clipboard.clip_outline = super::CopyOutline::from_areas(&rects, same_cols);
+            self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
+            self.clipboard.clip_copied_at = Some(std::time::Instant::now());
+            self.clipboard.clip_pic = None;
             let r_min = rects.iter().map(|x| x.0).min().unwrap_or(0);
             let c_min = rects.iter().map(|x| x.1).min().unwrap_or(0);
             self.capture_clip_metadata(
@@ -388,7 +388,7 @@ impl SheetApp {
                 Some(&source_rows),
                 source_cols.as_deref(),
             );
-            self.clip = Some(Clip {
+            self.clipboard.clip = Some(Clip {
                 deferred: None,
                 sheet: si,
                 rect: (r_min, c_min, r_min + h - 1, c_min + w - 1),
@@ -492,25 +492,25 @@ impl SheetApp {
                 self.status = "系统剪贴板正忙，请重新复制整列".into();
                 return;
             }
-            self.clip_stamp = if owner.is_none() {
+            self.clipboard.clip_stamp = if owner.is_none() {
                 let plain = range.text();
                 ctx.copy_text(plain.clone());
                 Some(plain)
             } else { None };
             self.retire_previous_clipboard();
             if owner.is_some() {
-                self.clip_seq = current_os_clipboard_seq();
-                self.clip_seq_pending_sync = false;
+                self.clipboard.clip_seq = current_os_clipboard_seq();
+                self.clipboard.clip_seq_pending_sync = false;
             } else {
-                self.clip_seq = None;
-                self.clip_seq_pending_sync = true;
+                self.clipboard.clip_seq = None;
+                self.clipboard.clip_seq_pending_sync = true;
             }
-            self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
-            self.clip_copied_at = Some(std::time::Instant::now());
-            self.clipboard_owner = owner;
-            self.clip_pic = None;
+            self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
+            self.clipboard.clip_copied_at = Some(std::time::Instant::now());
+            self.clipboard.clipboard_owner = owner;
+            self.clipboard.clip_pic = None;
             self.capture_clip_metadata(si, rect, source_rows.as_deref(), None);
-            self.clip = Some(Clip { sheet: si, rect, deferred: Some(range), cells: Vec::new(), merges, source_rows, source_cols: None, cut });
+            self.clipboard.clip = Some(Clip { sheet: si, rect, deferred: Some(range), cells: Vec::new(), merges, source_rows, source_cols: None, cut });
             self.status = status_msg;
             return;
         }
@@ -539,18 +539,18 @@ impl SheetApp {
             // 压紧成纯文本，保证粘贴不把隐藏行带回来，也不让 Excel 误用带隐藏行的块。
             ctx.copy_text(tsv.clone());
             self.retire_previous_clipboard();
-            self.clip_stamp = Some(tsv);
-            self.clip_seq = None;
-            self.clip_seq_pending_sync = true;
-            self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
-            self.clip_copied_at = Some(std::time::Instant::now());
+            self.clipboard.clip_stamp = Some(tsv);
+            self.clipboard.clip_seq = None;
+            self.clipboard.clip_seq_pending_sync = true;
+            self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
+            self.clipboard.clip_copied_at = Some(std::time::Instant::now());
             let visible_count = visible_rows.len();
-            self.clip_pic = None;
-            self.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new_filtered(
+            self.clipboard.clip_pic = None;
+            self.clipboard.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new_filtered(
                 &self.wb, si, rect, visible_rows.clone(),
             )));
             self.capture_clip_metadata(si, (r1, c1, r2, c2), Some(&visible_rows), None);
-            self.clip = Some(Clip { deferred: None,
+            self.clipboard.clip = Some(Clip { deferred: None,
                 sheet: si,
                 rect: (r1, c1, r2, c2),
                 source_rows: Some(visible_rows),
@@ -586,24 +586,24 @@ impl SheetApp {
             ctx.copy_text(tsv.clone());
         }
         self.retire_previous_clipboard();
-        self.clip_stamp = Some(tsv);
+        self.clipboard.clip_stamp = Some(tsv);
         if html_ok {
-            self.clip_seq = current_os_clipboard_seq();
-            self.clip_seq_pending_sync = false;
+            self.clipboard.clip_seq = current_os_clipboard_seq();
+            self.clipboard.clip_seq_pending_sync = false;
         } else {
-            self.clip_seq = None;
-            self.clip_seq_pending_sync = true;
+            self.clipboard.clip_seq = None;
+            self.clipboard.clip_seq_pending_sync = true;
         }
-        self.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
-        self.clip_copied_at = Some(std::time::Instant::now());
+        self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
+        self.clipboard.clip_copied_at = Some(std::time::Instant::now());
         let merges = self.wb.sheet(si).merges.iter()
             .filter(|(a, b, c, d)| *a >= r1 && *b >= c1 && *c <= r2 && *d <= c2)
             .copied()
             .collect();
-        self.clip_pic = None;
-        self.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new(&self.wb, si, rect)));
+        self.clipboard.clip_pic = None;
+        self.clipboard.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new(&self.wb, si, rect)));
         self.capture_clip_metadata(si, (r1, c1, r2, c2), None, None);
-        self.clip = Some(Clip { deferred: None, sheet: si, rect: (r1, c1, r2, c2), source_rows: None, source_cols: None, cells, merges, cut });
+        self.clipboard.clip = Some(Clip { deferred: None, sheet: si, rect: (r1, c1, r2, c2), source_rows: None, source_cols: None, cells, merges, cut });
         self.status = format!(
             "已{} {:?}（{} 行 × {} 列）",
             if cut { "剪切" } else { "复制" },

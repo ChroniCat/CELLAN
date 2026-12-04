@@ -12205,8 +12205,8 @@ mod integrity_tests {
         });
 
         host.editing = Some(crate::EditState::new("10".into()));
-        host.edit_sheet = Some(0);
-        host.edit_sel = Some((0, 0));
+        host.editor.edit_sheet = Some(0);
+        host.editor.edit_sel = Some((0, 0));
         host.net.as_ref().unwrap().request_lock(0, 0, 0, "Host");
         // Guest has not polled Host's lock yet -> attempts descending sort optimistically.
         guest.sort_region((0, 0, 2, 1), 0, false);

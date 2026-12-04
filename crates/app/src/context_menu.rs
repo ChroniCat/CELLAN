@@ -467,8 +467,8 @@ impl MenuPanel<'_> {
 
 impl SheetApp {
     pub(super) fn ctx_menu_window(&mut self, ctx: &egui::Context) {
-        self.ctx_rects.clear();
-        let Some(menu) = self.ctx_menu.as_ref() else {
+        self.interaction.ctx_rects.clear();
+        let Some(menu) = self.interaction.ctx_menu.as_ref() else {
             return;
         };
         let (kind, idx, opened, anchor) = (menu.kind, menu.idx, menu.frame, menu.pos);
@@ -505,7 +505,7 @@ impl SheetApp {
         let reveal_parent = child.is_none() && pressed.is_some();
         match pressed {
             Some(Key::Escape) if child.is_none() => {
-                self.ctx_menu = None;
+                self.interaction.ctx_menu = None;
                 ctx.request_repaint();
                 return;
             }
@@ -566,7 +566,7 @@ impl SheetApp {
             tab_color,
         }
         .show(ctx);
-        self.ctx_rects.push(parent);
+        self.interaction.ctx_rects.push(parent);
         if let Some((i, part)) = root.clicked {
             key = i;
             match part {
@@ -642,7 +642,7 @@ impl SheetApp {
                     tab_color,
                 }
                 .show(ctx);
-                self.ctx_rects.push(panel);
+                self.interaction.ctx_rects.push(panel);
                 if let Some((k, _)) = result.pointed.filter(|_| pressed.is_none()) {
                     sub_key = k;
                 }
@@ -660,16 +660,16 @@ impl SheetApp {
             i.pointer.any_click()
                 && i.pointer
                     .interact_pos()
-                    .is_some_and(|p| !self.ctx_rects.iter().any(|r| r.contains(p)))
+                    .is_some_and(|p| !self.interaction.ctx_rects.iter().any(|r| r.contains(p)))
         });
         if let Some(a) = action {
-            self.ctx_menu = None;
+            self.interaction.ctx_menu = None;
             self.ctx_menu_run(a, idx, ctx);
             ctx.request_repaint();
         } else if outside && ctx.cumulative_pass_nr() != opened {
-            self.ctx_menu = None;
+            self.interaction.ctx_menu = None;
             ctx.request_repaint();
-        } else if let Some(menu) = &mut self.ctx_menu {
+        } else if let Some(menu) = &mut self.interaction.ctx_menu {
             if (menu.key, menu.sub, menu.sub_key) != (key, child, sub_key) {
                 (menu.key, menu.sub, menu.sub_key) = (key, child, sub_key);
                 ctx.request_repaint();

@@ -36,7 +36,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             app.refresh_invalid(ctx);
-            if app.invalid_job.is_none() && app.invalid_gen == app.validation_gen { break; }
+            if app.caches.invalid_job.is_none() && app.caches.invalid_gen == app.caches.validation_gen { break; }
             assert!(std::time::Instant::now() < deadline, "validation worker did not complete");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -57,23 +57,23 @@ mod tests {
         });
         app.wb.sheets[0].set(900_000, 0, text("old"));
         app.show_invalid(&ctx);
-        assert!(app.invalid_job.is_some());
+        assert!(app.caches.invalid_job.is_some());
         // Cached formula results can change with no user edit generation.
         app.wb.sheets[1].set_formula_cache(0, 0, Value::Text("new".into()));
         poll_until_checked(&mut app, &ctx);
-        assert!(app.invalid_cells.contains(&(900_000, 0)));
+        assert!(app.caches.invalid_cells.contains(&(900_000, 0)));
         app.sheet_idx = 1;
         poll_until_checked(&mut app, &ctx);
-        assert!(app.invalid_cells.is_empty());
+        assert!(app.caches.invalid_cells.is_empty());
         app.sheet_idx = 0;
         app.refresh_invalid(&ctx);
         app.doc.analysis.circle_invalid = false;
         app.refresh_invalid(&ctx);
-        assert!(app.invalid_job.as_ref().is_none_or(|job| job.cancel.load(Ordering::Relaxed)));
+        assert!(app.caches.invalid_job.as_ref().is_none_or(|job| job.cancel.load(Ordering::Relaxed)));
         app.wb.sheets[0].set(900_000, 0, text("new"));
         app.show_invalid(&ctx);
         poll_until_checked(&mut app, &ctx);
-        assert!(app.invalid_cells.is_empty());
+        assert!(app.caches.invalid_cells.is_empty());
     }
 
     #[test]
@@ -151,14 +151,14 @@ mod tests {
         app.replace_validation_rule(rect, Some(rule("\"old\"")));
         app.show_invalid(&ctx);
         app.dv_open_for_selection();
-        assert_eq!(app.dv_cache, ["old"]);
+        assert_eq!(app.caches.dv_cache, ["old"]);
         let path = env.root().join("rules.xlsx");
         app.tasks.start_save(&mut app.wb, path.clone());
         app.replace_validation_rule(rect, Some(rule("\"new\"")));
         app.refresh_dv_source(0, 0);
         app.refresh_invalid(&ctx);
-        assert_eq!(app.dv_cache, ["new"]);
-        assert!(app.invalid_cells.contains(&(0, 0)));
+        assert_eq!(app.caches.dv_cache, ["new"]);
+        assert!(app.caches.invalid_cells.contains(&(0, 0)));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(done) = app.tasks.poll_save(&mut app.wb) {
@@ -173,8 +173,8 @@ mod tests {
         app.clear_dv_in_sel();
         app.refresh_dv_source(0, 0);
         app.refresh_invalid(&ctx);
-        assert!(app.invalid_cells.is_empty());
-        assert!(app.dv_cache.is_empty());
+        assert!(app.caches.invalid_cells.is_empty());
+        assert!(app.caches.dv_cache.is_empty());
         sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
         assert!(sheetcore::xlsx::load(&path).unwrap().sheet(0).dv.is_empty());
     }
@@ -334,18 +334,18 @@ mod tests {
         app.sel = (11, 14);
         app.sel_end = (17, 14);
         app.open_dv_dialog();
-        let draft = app.dv_edit.as_ref().expect("draft opened");
+        let draft = app.dialogs.data.dv_edit.as_ref().expect("draft opened");
         assert_eq!(draft.kind, dv::DvKind::List);
         assert_eq!(draft.f1, "普通常规,普通常规1", "outer quotes should be stripped for clean editing");
-        assert!(app.dv_edit_meta.extend_notice);
-        assert!(!app.dv_edit_meta.has_other_same);
+        assert!(app.dialogs.data.dv_edit_meta.extend_notice);
+        assert!(!app.dialogs.data.dv_edit_meta.has_other_same);
 
         // Selecting O13 inside O13:O18 flags has_other_same (for apply-to-all-same checkbox).
         app.sel = (12, 14);
         app.sel_end = (12, 14);
         app.open_dv_dialog();
-        assert!(!app.dv_edit_meta.extend_notice);
-        assert!(app.dv_edit_meta.has_other_same);
+        assert!(!app.dialogs.data.dv_edit_meta.extend_notice);
+        assert!(app.dialogs.data.dv_edit_meta.has_other_same);
 
         // Literal lists with parentheses / colons / exclamation marks get quoted properly; refs stay unquoted.
         assert_eq!(
@@ -368,13 +368,13 @@ mod tests {
         }));
         assert!(dv::find(&app.wb.sheet(0).dv, 0, 0).is_some());
         assert!(dv::find(&app.wb.sheet(0).dv, 2, 2).is_some());
-        assert!(app.last_fill.is_none());
+        assert!(app.editor.last_fill.is_none());
 
         // Sheet switch clears dv_open.
         app.wb.sheets.push(Sheet::new("Sheet2"));
-        app.dv_open = Some((0, 0));
+        app.interaction.dv_open = Some((0, 0));
         assert!(app.switch_sheet_view(1));
-        assert!(app.dv_open.is_none());
+        assert!(app.interaction.dv_open.is_none());
 
         // Restricted-compat .xls save message clarifies DV edits.
         app.wb.sheet_mut(0).dv_dirty = true;
@@ -403,10 +403,10 @@ mod tests {
         app.sel = (14, 14);
         app.sel_end = (14, 14);
         app.open_dv_dialog();
-        assert!(app.dv_edit_meta.has_other_same);
-        app.dv_edit_meta.apply_to_same = true;
-        let meta = std::mem::take(&mut app.dv_edit_meta);
-        let mut draft = app.dv_edit.take().unwrap();
+        assert!(app.dialogs.data.dv_edit_meta.has_other_same);
+        app.dialogs.data.dv_edit_meta.apply_to_same = true;
+        let meta = std::mem::take(&mut app.dialogs.data.dv_edit_meta);
+        let mut draft = app.dialogs.data.dv_edit.take().unwrap();
         draft.f1 = "=A12>=10".into();
         let target_rects = app.resolve_dv_dialog_target_rects(&meta, &draft.ranges);
         assert!(app.replace_validation_rules(&target_rects, Some(draft)));
@@ -418,11 +418,11 @@ mod tests {
         app.sel = (10, 14);
         app.sel_end = (14, 14);
         app.open_dv_dialog();
-        assert!(app.dv_edit_meta.extend_notice);
-        assert!(app.dv_edit_meta.has_other_same);
-        app.dv_edit_meta.apply_to_same = true;
-        let meta2 = std::mem::take(&mut app.dv_edit_meta);
-        let draft2 = app.dv_edit.take().unwrap();
+        assert!(app.dialogs.data.dv_edit_meta.extend_notice);
+        assert!(app.dialogs.data.dv_edit_meta.has_other_same);
+        app.dialogs.data.dv_edit_meta.apply_to_same = true;
+        let meta2 = std::mem::take(&mut app.dialogs.data.dv_edit_meta);
+        let draft2 = app.dialogs.data.dv_edit.take().unwrap();
         let target_rects2 = app.resolve_dv_dialog_target_rects(&meta2, &draft2.ranges);
         assert!(app.replace_validation_rules(&target_rects2, Some(draft2)));
         assert_eq!(app.wb.sheet(0).dv.len(), 1);
@@ -507,7 +507,7 @@ mod tests {
         app.sel = (0, 1);
         app.sel_end = app.sel;
         app.open_dv_dialog();
-        let mut draft = app.dv_edit.take().unwrap();
+        let mut draft = app.dialogs.data.dv_edit.take().unwrap();
         draft.f1 = app.normalize_dv_list_source(&draft.f1);
         draft.prompt_msg = "选择类别".into();
         assert!(app.replace_validation_rule((0, 1, 0, 1), Some(draft)));
@@ -563,10 +563,10 @@ mod tests {
         // Literal "A1" resembles a cell ref -> keep outer quotes and close active dv_open popup.
         app.sel = (0, 0);
         app.sel_end = (0, 0);
-        app.dv_open = Some((0, 0));
+        app.interaction.dv_open = Some((0, 0));
         app.open_dv_dialog();
-        assert!(app.dv_open.is_none(), "opening DV dialog must close open dropdown");
-        let f1_a1 = app.dv_edit.as_ref().unwrap().f1.clone();
+        assert!(app.interaction.dv_open.is_none(), "opening DV dialog must close open dropdown");
+        let f1_a1 = app.dialogs.data.dv_edit.as_ref().unwrap().f1.clone();
         assert_eq!(f1_a1, r#""A1""#);
         assert_eq!(app.normalize_dv_list_source(&f1_a1), r#""A1""#);
 
@@ -574,7 +574,7 @@ mod tests {
         app.sel = (0, 1);
         app.sel_end = (0, 1);
         app.open_dv_dialog();
-        let f1_name = app.dv_edit.as_ref().unwrap().f1.clone();
+        let f1_name = app.dialogs.data.dv_edit.as_ref().unwrap().f1.clone();
         assert_eq!(f1_name, r#""Choices""#);
         assert_eq!(app.normalize_dv_list_source(&f1_name), r#""Choices""#);
 
@@ -582,7 +582,7 @@ mod tests {
         app.sel = (0, 2);
         app.sel_end = (0, 2);
         app.open_dv_dialog();
-        let f1_plain = app.dv_edit.as_ref().unwrap().f1.clone();
+        let f1_plain = app.dialogs.data.dv_edit.as_ref().unwrap().f1.clone();
         assert_eq!(f1_plain, "普通常规,普通常规1");
         assert_eq!(app.normalize_dv_list_source(&f1_plain), r#""普通常规,普通常规1""#);
     }
@@ -750,13 +750,13 @@ impl SheetApp {
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste(original, false, false);
             if submitted {
-                self.last_fill = None;
+                self.editor.last_fill = None;
             }
             return submitted;
         }
         let after_dv = sheet.dv.clone();
-        self.last_fill = None;
-        self.invalid_gen = u64::MAX;
+        self.editor.last_fill = None;
+        self.caches.invalid_gen = u64::MAX;
         self.commit_meta_tx(
             label,
             (si, clean_rects[0].0, clean_rects[0].1),
@@ -794,13 +794,13 @@ impl SheetApp {
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste(original, false, false);
             if submitted {
-                self.last_fill = None;
+                self.editor.last_fill = None;
             }
             return submitted;
         }
         let after_dv = sheet.dv.clone();
-        self.last_fill = None;
-        self.invalid_gen = u64::MAX;
+        self.editor.last_fill = None;
+        self.caches.invalid_gen = u64::MAX;
         let focus = (si, self.sel.0, self.sel.1);
         self.commit_meta_tx(
             "清除数据验证",
@@ -821,59 +821,59 @@ impl SheetApp {
         // List sources and custom rules may read any sheet, including formula
         // results installed by a worker without a user edit to the target sheet.
         let revisions = || self.wb.sheets.iter().map(|s| (s.identity, s.cell_revision()));
-        if self.validation_doc_gen != self.doc_gen || self.validation_cells.iter().copied().ne(revisions()) {
-            self.validation_doc_gen = self.doc_gen;
-            self.validation_cells.clear();
-            self.validation_cells.extend(revisions());
-            self.validation_gen = self.validation_gen.wrapping_add(1);
+        if self.caches.validation_doc_gen != self.doc_gen || self.caches.validation_cells.iter().copied().ne(revisions()) {
+            self.caches.validation_doc_gen = self.doc_gen;
+            self.caches.validation_cells.clear();
+            self.caches.validation_cells.extend(revisions());
+            self.caches.validation_gen = self.caches.validation_gen.wrapping_add(1);
         }
-        self.validation_gen
+        self.caches.validation_gen
     }
 
     fn install_circles(&mut self, result: Circles) {
-        self.invalid_gen = self.validation_gen;
-        self.invalid_cells = result.cells;
+        self.caches.invalid_gen = self.caches.validation_gen;
+        self.caches.invalid_cells = result.cells;
         if let Some(error) = result.config_error {
             self.status = format!("数据验证配置无效：{error}");
         } else if self.status == "正在检查无效数据…" {
-            self.status = format!("已圈出 {} 个不合规单元格", self.invalid_cells.len());
+            self.status = format!("已圈出 {} 个不合规单元格", self.caches.invalid_cells.len());
         }
     }
 
     /// Used by deterministic probes and tests that read the result immediately.
     pub(super) fn compute_invalid(&mut self) {
-        self.invalid_job = None;
+        self.caches.invalid_job = None;
         let result = find_invalid(&self.wb, self.sheet_idx, &AtomicBool::new(false)).unwrap();
         self.install_circles(result);
     }
 
     pub(super) fn show_invalid(&mut self, ctx: &egui::Context) {
         self.doc.analysis.circle_invalid = true;
-        self.invalid_gen = u64::MAX;
+        self.caches.invalid_gen = u64::MAX;
         self.status = "正在检查无效数据…".into();
         self.refresh_invalid(ctx);
     }
 
     pub(super) fn refresh_invalid(&mut self, ctx: &egui::Context) {
         if !self.doc.analysis.circle_invalid {
-            if let Some(job) = &self.invalid_job {
+            if let Some(job) = &self.caches.invalid_job {
                 job.cancel.store(true, Ordering::Relaxed);
                 // Keep the worker slot until a long formula or sort has returned,
                 // even if the user switches circles off and back on immediately.
                 if !matches!(job.rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    self.invalid_job = None;
+                    self.caches.invalid_job = None;
                 }
             }
             return;
         }
-        let view = (self.doc_uid, self.wb_epoch, self.wb.sheet(self.sheet_idx).identity);
+        let view = (self.doc_uid, self.workspace.wb_epoch, self.wb.sheet(self.sheet_idx).identity);
         let generation = self.validation_generation();
-        if self.invalid_view != Some(view) {
-            self.invalid_view = Some(view);
-            self.invalid_gen = u64::MAX;
-            self.invalid_cells.clear();
+        if self.caches.invalid_view != Some(view) {
+            self.caches.invalid_view = Some(view);
+            self.caches.invalid_gen = u64::MAX;
+            self.caches.invalid_cells.clear();
         }
-        if let Some(job) = &self.invalid_job {
+        if let Some(job) = &self.caches.invalid_job {
             let current = job.view == view && job.generation == generation && !job.cancel.load(Ordering::Relaxed);
             if !current { job.cancel.store(true, Ordering::Relaxed); }
             match job.rx.try_recv() {
@@ -881,9 +881,9 @@ impl SheetApp {
                 Err(mpsc::TryRecvError::Empty) => return,
                 _ => {}
             }
-            self.invalid_job = None;
+            self.caches.invalid_job = None;
         }
-        if self.invalid_gen == generation { return; }
+        if self.caches.invalid_gen == generation { return; }
         if self.wb.sheet(self.sheet_idx).dv.is_empty() {
             self.install_circles(Circles::default());
             return;
@@ -895,7 +895,7 @@ impl SheetApp {
         if self.editing.is_some() {
             return;
         }
-        if let Some(t) = self.last_typing_input {
+        if let Some(t) = self.app.last_typing_input {
             let elapsed = t.elapsed();
             if elapsed < VALIDATION_DEBOUNCE {
                 ctx.request_repaint_after(VALIDATION_DEBOUNCE - elapsed);
@@ -920,7 +920,7 @@ impl SheetApp {
         let si = self.sheet_idx;
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        self.invalid_job = Some(InvalidJob { view, generation, cancel: cancel.clone(), rx });
+        self.caches.invalid_job = Some(InvalidJob { view, generation, cancel: cancel.clone(), rx });
         let wake = ctx.clone();
         std::thread::spawn(move || {
             if let Some(result) = find_invalid(&wb, si, &cancel) { let _ = tx.send(result); }

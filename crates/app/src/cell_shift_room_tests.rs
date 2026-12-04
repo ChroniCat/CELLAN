@@ -742,8 +742,8 @@ fn live_cell_shift_committed_updates_remote_cursors_and_clears_stale_edit_and_lo
     guest.doc.collab.locks.request(0, 0, 5, 9, "Other", now);
     guest.doc.collab.my_lock = Some((0, 2, 0));
     guest.doc.collab.requested_lock = Some((0, 2, 0));
-    guest.edit_sheet = Some(0);
-    guest.edit_sel = Some((2, 0));
+    guest.editor.edit_sheet = Some(0);
+    guest.editor.edit_sel = Some((2, 0));
     guest.editing = Some(Default::default());
     guest.doc.collab.pending_edit = Some("draft".into());
 
@@ -757,8 +757,8 @@ fn live_cell_shift_committed_updates_remote_cursors_and_clears_stale_edit_and_lo
     });
 
     assert!(guest.editing.is_none(), "active edit in shifted band must cancel");
-    assert!(guest.edit_sel.is_none());
-    assert!(guest.edit_sheet.is_none());
+    assert!(guest.editor.edit_sel.is_none());
+    assert!(guest.editor.edit_sheet.is_none());
     assert!(guest.doc.collab.pending_edit.is_none());
     assert!(guest.doc.collab.my_lock.is_none());
     assert!(guest.doc.collab.requested_lock.is_none());
@@ -776,8 +776,8 @@ fn live_cell_shift_committed_updates_remote_cursors_and_clears_stale_edit_and_lo
     //    outside the shifted band stays intact.
     let seq_before = guest.doc.collab.shift_intro.applied_seq;
     guest.doc.collab.remote.insert(12, (0, "DeletedCell".into(), 4, 2, 0, 2, 0));
-    guest.edit_sheet = Some(0);
-    guest.edit_sel = Some((0, 5));
+    guest.editor.edit_sheet = Some(0);
+    guest.editor.edit_sel = Some((0, 5));
     guest.editing = Some(Default::default());
     host.sel = (2, 0);
     host.sel_end = (2, 0);
@@ -793,7 +793,7 @@ fn live_cell_shift_committed_updates_remote_cursors_and_clears_stale_edit_and_lo
         "remote cursor on deleted cell should be removed"
     );
     assert!(
-        guest.editing.is_some() && guest.edit_sel == Some((0, 5)),
+        guest.editing.is_some() && guest.editor.edit_sel == Some((0, 5)),
         "active edit outside shifted band must stay intact"
     );
 }
@@ -982,7 +982,7 @@ fn room_change_discards_stale_rejoin_outboxes_instead_of_replaying_onto_new_room
         old_host.shutdown();
     }
     guest.doc.collab.room_password = "sort".into();
-    guest.join_addr = host2_addr;
+    guest.dialogs.collab_chart_app.join_addr = host2_addr;
     guest.join_shared();
     until(&mut host2, &mut guest, |_, g| {
         g.doc.collab.joined_doc && !g.doc.collab.in_snapshot && !g.doc.collab.room_lost
@@ -1166,10 +1166,10 @@ fn phase3_tx_room_cell_shift_tx_patch_wire_compat_undo_redo_and_conflict_guard()
     assert_eq!(roundtrip, tx_patch);
 
     // Guest executes room CellShift (goes through WorkbookTx::preflight + TxPatch::prepare + apply_tx_effects).
-    guest.cf_stats_gen = 64;
-    guest.invalid_gen = 64;
-    host.cf_stats_gen = 64;
-    host.invalid_gen = 64;
+    guest.caches.cf_stats_gen = 64;
+    guest.caches.invalid_gen = 64;
+    host.caches.cf_stats_gen = 64;
+    host.caches.invalid_gen = 64;
     guest.sel = (1, 0);
     guest.sel_end = (1, 0);
     guest.shift_cells(true, false);
@@ -1178,10 +1178,10 @@ fn phase3_tx_room_cell_shift_tx_patch_wire_compat_undo_redo_and_conflict_guard()
             && g.wb.sheet(0).value(2, 0) == Value::Number(1.0)
             && g.undo.depth() == (1, 0)
     });
-    assert_eq!(guest.cf_stats_gen, u64::MAX);
-    assert_eq!(guest.invalid_gen, u64::MAX);
-    assert_eq!(host.cf_stats_gen, u64::MAX);
-    assert_eq!(host.invalid_gen, u64::MAX);
+    assert_eq!(guest.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(guest.caches.invalid_gen, u64::MAX);
+    assert_eq!(host.caches.cf_stats_gen, u64::MAX);
+    assert_eq!(host.caches.invalid_gen, u64::MAX);
     for peer in [&host, &guest] {
         let sh = peer.wb.sheet(0);
         assert_eq!(sh.value(1, 0), Value::Empty);
@@ -1398,8 +1398,8 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
     // 1) Host holds an active cell lock on row 0 -> guest AxisPermute across row 0 must be rejected!
     host.sel = (0, 0);
     host.sel_end = (0, 0);
-    host.edit_sheet = Some(0);
-    host.edit_sel = Some((0, 0));
+    host.editor.edit_sheet = Some(0);
+    host.editor.edit_sel = Some((0, 0));
     host.doc.collab.pending_edit = Some("2".into());
     host.net.as_ref().unwrap().request_lock(0, 0, 0, "H");
     until(&mut host, &mut guest, |h, g| {
@@ -1413,8 +1413,8 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
     );
     host.editing = None;
     host.doc.collab.pending_edit = None;
-    host.edit_sel = None;
-    host.edit_sheet = None;
+    host.editor.edit_sel = None;
+    host.editor.edit_sheet = None;
     host.doc.collab.my_lock = None;
     host.doc.collab.locks.release(0, 0, 0, 1);
     host.net.as_ref().unwrap().release_lock(0, 0, 0);
@@ -2630,7 +2630,7 @@ fn phase7_r1_same_batch_full_snapshot_with_structural_history_and_v1_overlay_no_
     assert_eq!(array_rect_at(guest.wb.sheet(0), 1, 3), Some((1, 3, 2, 4)));
     assert!(guest.wb.sheet(0).spilled.contains(&sheetcore::model::CellRef { row: 2, col: 4 }));
     assert_eq!(guest.doc.collab.history_planted, guest.doc.collab.struct_history.len());
-    assert_eq!(guest.doc.collab.history_last_epoch, guest.wb_epoch);
+    assert_eq!(guest.doc.collab.history_last_epoch, guest.workspace.wb_epoch);
 
     // Additional UI frames must remain completely idempotent.
     for _ in 0..3 {
@@ -3647,7 +3647,7 @@ fn conditional_paste_room_copies_cuts_undo_redo_and_late_join() {
         guest.sel = (0, 0);
         guest.sel_end = guest.sel;
         guest.clip_copy(cut, &eframe::egui::Context::default());
-        let text = guest.clip_stamp.clone();
+        let text = guest.clipboard.clip_stamp.clone();
         guest.switch_sheet_view(1);
         guest.sel = (2, 2);
         guest.sel_end = guest.sel;
@@ -3717,7 +3717,7 @@ fn conditional_paste_room_retains_offline_request_across_reconnect() {
     guest.sel = (0, 0);
     guest.sel_end = guest.sel;
     guest.clip_copy(false, &eframe::egui::Context::default());
-    let text = guest.clip_stamp.clone();
+    let text = guest.clipboard.clip_stamp.clone();
     guest.sel = (3, 2);
     guest.sel_end = guest.sel;
     guest.clip_paste(false, text);
@@ -4127,7 +4127,7 @@ fn room_data_validation_set_copy_paste_whole_column_fill_move_and_undo_converge(
     host.clip_copy(false, &ctx);
     host.sel = (12, 14);
     host.sel_end = (14, 14);
-    host.clip_paste(false, host.clip_stamp.clone());
+    host.clip_paste(false, host.clipboard.clip_stamp.clone());
     until(&mut host, &mut guest, |h, g| {
         (12..=14).all(|r| dv::find(&h.wb.sheet(0).dv, r, 14).is_some_and(|d| d.same_rule(&rule)))
             && h.wb.sheet(0).dv == g.wb.sheet(0).dv
@@ -4157,7 +4157,7 @@ fn room_data_validation_set_copy_paste_whole_column_fill_move_and_undo_converge(
     host.clip_copy(false, &ctx);
     host.sel = (17, 14);
     host.sel_end = (1_048_575, 14);
-    host.clip_paste(false, host.clip_stamp.clone());
+    host.clip_paste(false, host.clipboard.clip_stamp.clone());
     until(&mut host, &mut guest, |h, g| {
         dv::find(&h.wb.sheet(0).dv, 1_048_575, 14).is_some_and(|d| d.same_rule(&rule))
             && h.wb.sheet(0).dv == g.wb.sheet(0).dv

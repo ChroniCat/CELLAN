@@ -159,13 +159,13 @@ impl SheetApp {
             return Vec::new();
         }
         let count = (c2 - c1 + 1) as usize;
-        self.cf_inputs
+        self.caches.cf_inputs
             .merges
-            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.wb_epoch);
+            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.workspace.wb_epoch);
         let sh = &self.wb.sheets[self.sheet_idx];
         let styles = &self.wb.styles;
         let date_system = self.wb.date_system;
-        let merges = &self.cf_inputs.merges;
+        let merges = &self.caches.cf_inputs.merges;
         let Some((_, _, r2, _)) = sh.used_bounds() else {
             return (c1..=c2).map(|col| (col, 72.0)).collect();
         };

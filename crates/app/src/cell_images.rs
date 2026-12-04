@@ -346,9 +346,9 @@ impl SheetApp {
             self.sel = first_target;
             self.sel_end = first_target;
             self.doc.view.extra_sel.clear();
-            self.pic_sel = None;
-            self.chart_sel = None;
-            self.tb_sel = None;
+            self.interaction.pic_sel = None;
+            self.interaction.chart_sel = None;
+            self.interaction.tb_sel = None;
             self.status = if count == 1 && failed == 0 {
                 format!(
                     "已将图片嵌入单元格 {}",
@@ -386,9 +386,9 @@ impl SheetApp {
             self.sel = first_target;
             self.sel_end = first_target;
             self.doc.view.extra_sel.clear();
-            self.pic_sel = None;
-            self.chart_sel = None;
-            self.tb_sel = None;
+            self.interaction.pic_sel = None;
+            self.interaction.chart_sel = None;
+            self.interaction.tb_sel = None;
             let total_failed = paths.len().saturating_sub(inserted);
             self.status = if inserted == 1 && total_failed == 0 {
                 format!(
@@ -415,13 +415,13 @@ impl SheetApp {
         inserted
     }
     pub(super) fn enable_image_links(&mut self) {
-        self.image_links.allowed.insert(self.doc_uid);
-        self.image_links
+        self.caches.image_links.allowed.insert(self.doc_uid);
+        self.caches.image_links
             .ready
             .retain(|(doc, _), res| *doc != self.doc_uid || res.is_ok());
-        self.image_links
+        self.caches.image_links
             .order
-            .retain(|k| self.image_links.ready.contains_key(k));
+            .retain(|k| self.caches.image_links.ready.contains_key(k));
         self.status = "已允许此工作簿从 HTTPS 来源加载 IMAGE 图片".into();
     }
     pub(super) fn paint_cell_image(
@@ -434,7 +434,7 @@ impl SheetApp {
         dump: bool,
     ) {
         let asset = if spec.remote {
-            match self.image_links.request(self.doc_uid, &spec.source, ctx) {
+            match self.caches.image_links.request(self.doc_uid, &spec.source, ctx) {
                 Ok(img) => img,
                 Err(status) => {
                     let clip = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
@@ -669,13 +669,13 @@ mod tests {
         .unwrap();
         assert!(spec.remote);
         assert!(matches!(
-            app.image_links.request(app.doc_uid, url, &ctx),
+            app.caches.image_links.request(app.doc_uid, url, &ctx),
             Err("#BLOCKED!")
         ));
         app.enable_image_links();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         let asset = loop {
-            if let Some(a) = app.image_links.request(app.doc_uid, url, &ctx).unwrap() {
+            if let Some(a) = app.caches.image_links.request(app.doc_uid, url, &ctx).unwrap() {
                 break a;
             }
             assert!(
@@ -707,17 +707,17 @@ mod tests {
         let source = "https://example.invalid/product.png";
         let doc = app.doc_uid;
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap_err(),
             "#BLOCKED!"
         );
-        assert!(app.image_links.pending.is_empty());
+        assert!(app.caches.image_links.pending.is_empty());
         app.enable_image_links();
         let k = (doc, source.to_string());
-        app.image_links
+        app.caches.image_links
             .ready
             .insert(k.clone(), Err("offline".into()));
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap_err(),
             "#CONNECT!"
         );
         let asset = CellImage {
@@ -727,19 +727,19 @@ mod tests {
             height: 1,
             alt: "sample".into(),
         };
-        app.image_links.ready.insert(k, Ok(asset.clone()));
+        app.caches.image_links.ready.insert(k, Ok(asset.clone()));
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap(),
             Some(asset)
         );
         assert_eq!(
-            app.image_links.request(doc + 1, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc + 1, source, &ctx).unwrap_err(),
             "#BLOCKED!"
         );
-        app.image_links.forget(doc);
-        assert!(app.image_links.ready.is_empty());
+        app.caches.image_links.forget(doc);
+        assert!(app.caches.image_links.ready.is_empty());
         assert_eq!(
-            app.image_links.request(doc, source, &ctx).unwrap_err(),
+            app.caches.image_links.request(doc, source, &ctx).unwrap_err(),
             "#BLOCKED!"
         );
     }

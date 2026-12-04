@@ -20,7 +20,7 @@ impl SheetApp {
         let wb = &self.wb;
         let sh = wb.sheet(si);
         let doc_gen = self.doc_gen;
-        let wb_epoch = self.wb_epoch;
+        let wb_epoch = self.workspace.wb_epoch;
         let cell_key = grid_render_cache::CellA11yKey {
             sheet_id: sh.identity,
             wb_epoch,
@@ -36,12 +36,12 @@ impl SheetApp {
             hidden_cols_rev: sh.hidden_cols.revision(),
         };
         let cell_cache_hit = self
-            .cf_inputs
+            .caches.cf_inputs
             .cell_a11y_cache
             .as_ref()
             .is_some_and(|cached| cached.key == cell_key);
         if !cell_cache_hit {
-            self.cf_inputs.merges.ensure(sh, doc_gen, wb_epoch);
+            self.caches.cf_inputs.merges.ensure(sh, doc_gen, wb_epoch);
             let addr = format!("{}{}", sheetcore::model::col_label(c), r + 1);
             let mut label = addr;
             if let Some(cell) = sh.get(r, c) {
@@ -74,7 +74,7 @@ impl SheetApp {
             }
             let mut desc = Vec::new();
             let (mut rspan, mut cspan) = (1usize, 1usize);
-            if let Some((mr1, mc1, mr2, mc2)) = self.cf_inputs.merges.at(r, c) {
+            if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
                 rspan = (mr2 - mr1 + 1) as usize;
                 cspan = (mc2 - mc1 + 1) as usize;
                 if rspan > 1 || cspan > 1 {
@@ -101,7 +101,7 @@ impl SheetApp {
             let desc_str = format!("第 {} 行，第 {} 列", r + 1, c + 1)
                 + if desc.is_empty() { "" } else { "，" }
                 + &desc.join("，");
-            self.cf_inputs.cell_a11y_cache = Some(grid_render_cache::CellA11yCache {
+            self.caches.cf_inputs.cell_a11y_cache = Some(grid_render_cache::CellA11yCache {
                 key: cell_key,
                 label,
                 desc: desc_str,
@@ -110,7 +110,7 @@ impl SheetApp {
             });
         }
         let cell_id = egui::Id::new(("sheets_cell_a11y", si, r, c));
-        if let Some(cached) = self.cf_inputs.cell_a11y_cache.as_ref() {
+        if let Some(cached) = self.caches.cf_inputs.cell_a11y_cache.as_ref() {
             let _ = ctx.accesskit_node_builder(cell_id, |node| {
                 node.set_role(egui::accesskit::Role::Cell);
                 node.set_label(cached.label.as_str());
@@ -141,7 +141,7 @@ impl SheetApp {
             c1n,
         };
         let grid_cache_hit = self
-            .cf_inputs
+            .caches.cf_inputs
             .grid_a11y_cache
             .as_ref()
             .is_some_and(|cached| cached.key == grid_key && cached.sheet_name == sh.name);
@@ -160,13 +160,13 @@ impl SheetApp {
                 r1n - r0 + 1,
                 c1n - c0 + 1
             );
-            self.cf_inputs.grid_a11y_cache = Some(grid_render_cache::GridA11yCache {
+            self.caches.cf_inputs.grid_a11y_cache = Some(grid_render_cache::GridA11yCache {
                 key: grid_key,
                 sheet_name: sh.name.clone(),
                 summary,
             });
         }
-        if let Some(cached) = self.cf_inputs.grid_a11y_cache.as_ref() {
+        if let Some(cached) = self.caches.cf_inputs.grid_a11y_cache.as_ref() {
             let _ = ctx.accesskit_node_builder(resp.id, |node| {
                 node.set_role(egui::accesskit::Role::Grid);
                 node.set_label(cached.summary.as_str());

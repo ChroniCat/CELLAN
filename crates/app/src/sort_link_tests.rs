@@ -12,8 +12,8 @@ fn sort_invoice_links_save_and_history() {
     let ctx = eframe::egui::Context::default();
     for last_row in [1, 10_000] {
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         let sheet = app.wb.sheet_mut(0);
         for (row, invoice) in [(0, "200"), (1, "100")] {
             set_text(sheet, row, 0, format!("INV-{invoice}"));
@@ -146,7 +146,7 @@ fn cut_invoice_link_across_sheets_preserves_source_and_destination_on_undo() {
     }
     crate::clear_test_clipboard();
     app.sel=(0,0); app.sel_end=app.sel; app.clip_copy(true,&ctx);
-    let stamp=app.clip_stamp.clone();
+    let stamp=app.clipboard.clip_stamp.clone();
     app.switch_sheet_view(1);
     app.clip_paste(false,stamp);
     assert!(app.wb.sheet(0).hyperlinks.is_empty());

@@ -520,13 +520,13 @@ impl SheetApp {
             self.wb.path.clone(),
         );
         let hit = self
-            .normal_page_breaks
+            .caches.normal_page_breaks
             .print_preview
             .as_ref()
             .is_some_and(|c| c.key == cache_key);
         if !hit {
             let built = std::sync::Arc::new(paginate(sheet, setup));
-            self.normal_page_breaks.print_preview =
+            self.caches.normal_page_breaks.print_preview =
                 Some(crate::grid_render_cache::PrintPreviewCache {
                     key: cache_key,
                     layout: built,
@@ -534,7 +534,7 @@ impl SheetApp {
                 });
         }
         let layout = self
-            .normal_page_breaks
+            .caches.normal_page_breaks
             .print_preview
             .as_ref()
             .unwrap()
@@ -552,7 +552,7 @@ impl SheetApp {
         page_no: usize,
     ) -> std::sync::Arc<Out> {
         if let Some(ops) = self
-            .normal_page_breaks
+            .caches.normal_page_breaks
             .print_preview
             .as_ref()
             .and_then(|c| c.page_ops.get(&page_no))
@@ -567,7 +567,7 @@ impl SheetApp {
             page_no,
             self.wb.path.as_deref(),
         ));
-        if let Some(cache) = self.normal_page_breaks.print_preview.as_mut() {
+        if let Some(cache) = self.caches.normal_page_breaks.print_preview.as_mut() {
             if cache.page_ops.len() >= 64 {
                 cache.page_ops.clear();
             }
@@ -578,14 +578,14 @@ impl SheetApp {
 
     fn printer_options(&self) -> native_print::NativePrintOptions {
         native_print::NativePrintOptions {
-            printer: self.page_setup_printer.clone(),
-            copies: self.print_copies.clamp(1, 999) as u16,
+            printer: self.dialogs.page_setup.page_setup_printer.clone(),
+            copies: self.dialogs.page_setup.print_copies.clamp(1, 999) as u16,
             duplex: self.print_studio.duplex,
             collate: self.print_studio.collate,
             // 整本作业由各表的页面渲染器分别处理黑白，保留彩色工作表。
             color: self.print_studio.scope == 1 || !self.wb.sheet(self.sheet_idx).page.black_and_white,
             devmode_override: self.print_studio.devmode_override.as_ref()
-                .filter(|d| d.printer == self.page_setup_printer).cloned(),
+                .filter(|d| d.printer == self.dialogs.page_setup.page_setup_printer).cloned(),
         }
     }
 
@@ -595,13 +595,13 @@ impl SheetApp {
             Ok(Some(selection)) => {
                 match selection.settings.job_controls() {
                     Ok((copies, duplex, collate)) => {
-                        self.print_copies = copies.into();
+                        self.dialogs.page_setup.print_copies = copies.into();
                         self.print_studio.duplex = duplex;
                         self.print_studio.collate = collate;
                     }
                     Err(err) => { self.status = err.to_string(); return; }
                 }
-                self.page_setup_printer = selection.settings.printer.clone();
+                self.dialogs.page_setup.page_setup_printer = selection.settings.printer.clone();
                 self.print_studio.devmode_override = Some(selection.settings);
                 if selection.print {
                     self.print_to_printer_native();
@@ -616,14 +616,14 @@ impl SheetApp {
 
     /// 原生 Windows GDI 硬件矢量打印（支持当前工作表 / 整个工作簿 / 选区 + 非连续页码 + 双面/逐份/黑白）
     pub(crate) fn print_to_printer_native(&mut self) {
-        if self.bg_print_rx.is_some() { return; }
+        if self.app.bg_print_rx.is_some() { return; }
         let opts = self.printer_options();
         let scope = self.print_studio.scope;
         let sel_rect = self.sel_rect();
-        let print_range = self.print_range;
-        let preview_page = self.preview_page;
-        let print_from = self.print_from;
-        let print_to = self.print_to;
+        let print_range = self.dialogs.page_setup.print_range;
+        let preview_page = self.dialogs.page_setup.preview_page;
+        let print_from = self.dialogs.page_setup.print_from;
+        let print_to = self.dialogs.page_setup.print_to;
         let range_text = self.print_studio.page_range_text.clone();
         let wb_snap = self.wb.clone();
         let si = self.sheet_idx;
@@ -706,7 +706,7 @@ impl SheetApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.bg_print_rx = Some(rx);
+        self.app.bg_print_rx = Some(rx);
         self.status = "正在通过原生矢量驱动提交打印任务…".into();
         std::thread::spawn(move || {
             let _ = tx.send(run_print());
@@ -797,14 +797,14 @@ impl SheetApp {
             .pages
             .len()
             .max(1);
-        let indices = if self.print_range == 0 {
+        let indices = if self.dialogs.page_setup.print_range == 0 {
             None
         } else {
             let list = selected_page_indices(
-                self.print_range,
-                self.preview_page,
-                self.print_from,
-                self.print_to,
+                self.dialogs.page_setup.print_range,
+                self.dialogs.page_setup.preview_page,
+                self.dialogs.page_setup.print_from,
+                self.dialogs.page_setup.print_to,
                 &self.print_studio.page_range_text,
                 total,
             );
@@ -845,7 +845,7 @@ impl SheetApp {
 
     /// 导出当前预览页为 150/300 DPI 出版级高清 PNG
     pub(crate) fn export_current_page_png_dialog(&mut self) {
-        let page_no = self.preview_page + 1;
+        let page_no = self.dialogs.page_setup.preview_page + 1;
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{}_第{}页.png", self.wb.title(), page_no))
             .add_filter("PNG 高清图片", &["png"])
@@ -859,7 +859,7 @@ impl SheetApp {
         let sheet = self.wb.sheet(self.sheet_idx);
         let setup = effective_setup_for_scope(sheet, &eff_base, self.print_studio.scope, self.sel_rect());
         let layout = paginate(sheet, &setup);
-        let pi = self.preview_page.min(layout.pages.len().saturating_sub(1));
+        let pi = self.dialogs.page_setup.preview_page.min(layout.pages.len().saturating_sub(1));
         let out = page_ops_with(&self.wb, self.sheet_idx, &layout, pi, self.wb.path.as_deref());
         let (pw, ph) = layout.page_size;
         match native_print::render_out_to_png_bytes(pw, ph, dpi, &out)
@@ -876,7 +876,7 @@ impl SheetApp {
 
     /// 超越 Excel / WPS 的一体化打印与出版工作室 (`Ctrl+P`)
     pub(crate) fn draw_print_studio(&mut self, ctx: &egui::Context) {
-        if !self.print_preview {
+        if !self.dialogs.page_setup.print_preview {
             return;
         }
         let mut open = true;
@@ -891,12 +891,12 @@ impl SheetApp {
         if !self.print_studio.printers_requested {
             self.refresh_printers();
         }
-        let printing_now = self.bg_print_rx.is_some();
+        let printing_now = self.app.bg_print_rx.is_some();
 
         let base_setup = {
             let sheet = self.wb.sheet(self.sheet_idx);
-            if self.page_setup_open && self.page_setup_sheet == sheet.identity {
-                self.page_setup_draft.clone()
+            if self.dialogs.page_setup.page_setup_open && self.dialogs.page_setup.page_setup_sheet == sheet.identity {
+                self.dialogs.page_setup.page_setup_draft.clone()
             } else {
                 sheet.page.clone()
             }
@@ -912,8 +912,8 @@ impl SheetApp {
                 sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx).title_rows;
         }
         let (layout, ops_cur, total) =
-            self.cached_preview_layout_and_ops(&eff_setup, self.preview_page);
-        let page_no = self.preview_page.min(total - 1);
+            self.cached_preview_layout_and_ops(&eff_setup, self.dialogs.page_setup.preview_page);
+        let page_no = self.dialogs.page_setup.preview_page.min(total - 1);
         let (pw, ph) = layout.page_size;
         let margins = eff_setup.margins;
 
@@ -1013,23 +1013,23 @@ impl SheetApp {
                                 // 1. 打印机与硬件属性
                                 crate::dlg_section(ui, "打印机与作业");
                                 ui.horizontal(|ui| {
-                                    let cur_prn = if self.page_setup_printer.is_empty() {
+                                    let cur_prn = if self.dialogs.page_setup.page_setup_printer.is_empty() {
                                         "系统默认打印机"
                                     } else {
-                                        self.page_setup_printer.as_str()
+                                        self.dialogs.page_setup.page_setup_printer.as_str()
                                     };
                                     egui::ComboBox::from_id_salt("studio_printer")
                                         .width(172.0)
                                         .selected_text(cur_prn)
                                         .show_ui(ui, |ui| {
                                             ui.selectable_value(
-                                                &mut self.page_setup_printer,
+                                                &mut self.dialogs.page_setup.page_setup_printer,
                                                 String::new(),
                                                 "系统默认打印机",
                                             );
-                                            for p in &self.page_setup_printers {
+                                            for p in &self.dialogs.page_setup.page_setup_printers {
                                                 ui.selectable_value(
-                                                    &mut self.page_setup_printer,
+                                                    &mut self.dialogs.page_setup.page_setup_printer,
                                                     p.clone(),
                                                     p,
                                                 );
@@ -1052,9 +1052,9 @@ impl SheetApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("份数：");
-                                    let mut cp = self.print_copies as f64;
+                                    let mut cp = self.dialogs.page_setup.print_copies as f64;
                                     if ui_kit::spin(ui, &mut cp, 1.0, 999.0, 1.0, 56.0) {
-                                        self.print_copies = cp as u32;
+                                        self.dialogs.page_setup.print_copies = cp as u32;
                                     }
                                     ui.checkbox(&mut self.print_studio.collate, "逐份打印");
                                 });
@@ -1107,11 +1107,11 @@ impl SheetApp {
                                 if self.print_studio.scope != 1 {
                                     ui.horizontal(|ui| {
                                         ui.label("页码：");
-                                        ui.selectable_value(&mut self.print_range, 0, "全部");
-                                        ui.selectable_value(&mut self.print_range, 1, "当前页");
-                                        ui.selectable_value(&mut self.print_range, 2, "自定义");
+                                        ui.selectable_value(&mut self.dialogs.page_setup.print_range, 0, "全部");
+                                        ui.selectable_value(&mut self.dialogs.page_setup.print_range, 1, "当前页");
+                                        ui.selectable_value(&mut self.dialogs.page_setup.print_range, 2, "自定义");
                                     });
-                                    if self.print_range == 2 {
+                                    if self.dialogs.page_setup.print_range == 2 {
                                         ui.horizontal(|ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(
@@ -1121,10 +1121,10 @@ impl SheetApp {
                                                 .hint_text("如 1, 3-5, 8（留空按起止页）"),
                                             );
                                             let cnt = selected_page_indices(
-                                                self.print_range,
+                                                self.dialogs.page_setup.print_range,
                                                 page_no,
-                                                self.print_from,
-                                                self.print_to,
+                                                self.dialogs.page_setup.print_from,
+                                                self.dialogs.page_setup.print_to,
                                                 &self.print_studio.page_range_text,
                                                 total,
                                             )
@@ -1443,7 +1443,7 @@ impl SheetApp {
                                 });
                                 ui.horizontal(|ui| {
                                     if ui_kit::secondary_button(ui, "页眉/页脚设计…").clicked() {
-                                        self.hf_dlg = true;
+                                        self.dialogs.page_setup.hf_dlg = true;
                                         self.print_studio.hf_draft = None;
                                     }
                                     if ui_kit::secondary_button(ui, "高级页面设置…").clicked() {
@@ -1487,11 +1487,11 @@ impl SheetApp {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add(
-                                    egui::Slider::new(&mut self.preview_zoom, 0.45..=2.2)
+                                    egui::Slider::new(&mut self.dialogs.page_setup.preview_zoom, 0.45..=2.2)
                                         .show_value(false),
                                 );
                                 if ui.small_button("100%").clicked() {
-                                    self.preview_zoom = 1.0;
+                                    self.dialogs.page_setup.preview_zoom = 1.0;
                                 }
                             });
                         });
@@ -1588,7 +1588,7 @@ impl SheetApp {
                                             } else {
                                                 510.0
                                             };
-                                            let page_h = base_h * self.preview_zoom.clamp(0.45, 2.2);
+                                            let page_h = base_h * self.dialogs.page_setup.preview_zoom.clamp(0.45, 2.2);
                                             let page_w = page_h * pw / ph.max(1.0);
                                             let show_guides = self.print_studio.show_margin_guides;
 
@@ -1740,10 +1740,10 @@ impl SheetApp {
             open = false;
         }
         if let Some(p) = goto_page {
-            self.preview_page = p;
+            self.dialogs.page_setup.preview_page = p;
         }
         if do_refresh_printers {
-            self.page_setup_printers.clear();
+            self.dialogs.page_setup.page_setup_printers.clear();
             self.refresh_printers();
         }
         if do_system_print {
@@ -1761,12 +1761,12 @@ impl SheetApp {
         if do_page_setup {
             self.open_page_setup();
         }
-        self.print_preview = open;
+        self.dialogs.page_setup.print_preview = open;
     }
 
     /// 可视化三区页眉与页脚设计器（左 / 中 / 右独立输入 + 一键令牌芯片 + 首页/奇偶页差异 + 实时预览）
     pub(crate) fn draw_modern_header_footer_dialog(&mut self, ctx: &egui::Context) {
-        if !self.hf_dlg {
+        if !self.dialogs.page_setup.hf_dlg {
             self.print_studio.hf_draft = None;
             return;
         }
@@ -1961,11 +1961,11 @@ impl SheetApp {
             sh.page.even_footer = compose_hf_zones(&draft.even_footer);
             sh.page_dirty = true;
             self.wb.dirty = true;
-            self.hf_dlg = false;
+            self.dialogs.page_setup.hf_dlg = false;
             self.print_studio.hf_draft = None;
             self.status = "已更新页眉页脚".into();
         } else if !open {
-            self.hf_dlg = false;
+            self.dialogs.page_setup.hf_dlg = false;
             self.print_studio.hf_draft = None;
         }
     }
@@ -2040,14 +2040,14 @@ mod tests {
         app.wb.sheets.push(sheetcore::Sheet::new("现金流量表"));
         app.wb.sheets[1].set(0, 0, Cell { value: Value::Text("经营现金流".into()), formula: None });
 
-        app.print_preview = true;
+        app.dialogs.page_setup.print_preview = true;
         app.print_studio.facing_pages = true;
         app.print_studio.show_thumbnails = true;
         app.print_studio.show_margin_guides = true;
         let _ = ctx.run(egui::RawInput::default(), |c| {
             app.draw_print_studio(c);
         });
-        assert!(app.print_preview);
+        assert!(app.dialogs.page_setup.print_preview);
 
         // 验证整簿 PDF 导出生成合法 PDF 与书签目录（TestEnv 已隔离 TEMP）
         let out_pdf = std::env::temp_dir().join("workbook_studio.pdf");
@@ -2076,7 +2076,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.wb.sheets[0].page.header = "&L左&C中&R右".into();
-        app.hf_dlg = true;
+        app.dialogs.page_setup.hf_dlg = true;
         let _ = ctx.run(egui::RawInput::default(), |c| {
             app.draw_modern_header_footer_dialog(c);
         });

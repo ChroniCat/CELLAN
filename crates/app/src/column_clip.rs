@@ -370,8 +370,8 @@ impl SheetApp {
             return;
         }
         let size = (ROWS,last-first+1);
-        let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,dest,size,size,|i|i,false,None);
-        let carry_dv = !values_only && self.clip_dv.touches(self.wb.sheet(si), dest, size, size, |i| i, false, None);
+        let carry_cf = !values_only && self.clipboard.clip_cf.touches(&self.wb.sheet(si).cf,dest,size,size,|i|i,false,None);
+        let carry_dv = !values_only && self.clipboard.clip_dv.touches(self.wb.sheet(si), dest, size, size, |i| i, false, None);
         if !self.can_paste_validations(carry_dv) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
         let changes = match plan(&self.wb, si, copied, first, last, dest, values_only) {
@@ -381,7 +381,7 @@ impl SheetApp {
                 return;
             }
         };
-        self.last_paste = None;
+        self.editor.last_paste = None;
         let count = changes.len();
         if count > 0 || carry_cf || carry_dv {
             let room_original = self.room_paste_original(carry_cf || carry_dv);
@@ -404,10 +404,10 @@ impl SheetApp {
                 }
             }
             if carry_cf {
-                self.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
+                self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
             }
             if carry_dv {
-                self.clip_dv.paste(self.wb.sheet_mut(si), dest, size, size, |i| i, false, None);
+                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), dest, size, size, |i| i, false, None);
             }
             if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
@@ -515,7 +515,7 @@ mod tests {
         app.sel_end = (ROWS - 1, 2);
         app.clip_copy(false, &ctx);
         assert!(
-            app.clip.as_ref().is_some_and(|c| c.deferred.is_some()),
+            app.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_some()),
             "{}",
             app.status
         );
@@ -585,7 +585,7 @@ mod tests {
             .push((sheetcore::CellRef::new(0, 0), (0, 0, 4, 1)));
         app.clip_copy(false, &ctx);
         assert!(app.status.contains("数组公式"));
-        assert!(app.clip.is_none());
+        assert!(app.clipboard.clip.is_none());
     }
 
     #[test]

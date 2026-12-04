@@ -935,7 +935,7 @@ impl SheetApp {
         self.pivot_ui.active_pivot_id = Some(new_id);
         self.pivot_ui.sidebar_open = true;
         self.pivot_ui.sidebar_dismissed_id = None;
-        self.ribbon_tab = 103; // 自动切到「透视表分析」上下文页签
+        self.chrome.ribbon_tab = 103; // 自动切到「透视表分析」上下文页签
         self.status = format!(
             "已创建数据透视表「{pivot_name}」（可在右侧拖拽字段实时调整，支持 Ctrl+Z 撤销）"
         );
@@ -2043,7 +2043,7 @@ impl SheetApp {
         if let Some(ctx) = ctx {
             const PIVOT_AUTO_REFRESH_DEBOUNCE: std::time::Duration =
                 std::time::Duration::from_millis(200);
-            let last_activity = match (self.tasks.last_edit, self.last_typing_input) {
+            let last_activity = match (self.tasks.last_edit, self.app.last_typing_input) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
@@ -2246,7 +2246,7 @@ impl SheetApp {
             self.status = format!("下钻明细失败：无法创建工作表「{sh_name}」");
             return true;
         }
-        self.selected_sheets.clear();
+        self.interaction.selected_sheets.clear();
         self.clear_internal_clip();
         self.commit_pivot_tx(
             format!("下钻明细「{sh_name}」"),
@@ -2608,9 +2608,9 @@ impl SheetApp {
                 true
             }
             "PivotToggleGenerateGetPivotData" => {
-                self.prefs.generate_getpivotdata = !self.prefs.generate_getpivotdata;
-                self.prefs.save();
-                self.status = if self.prefs.generate_getpivotdata {
+                self.app.prefs.generate_getpivotdata = !self.app.prefs.generate_getpivotdata;
+                self.app.prefs.save();
+                self.status = if self.app.prefs.generate_getpivotdata {
                     "已开启：点选透视表数值格时自动生成 GETPIVOTDATA 公式".into()
                 } else {
                     "已关闭：点选透视表数值格时改用普通单元格引用".into()
@@ -3014,7 +3014,7 @@ impl SheetApp {
 
         // 拾取模式：收起为非模态悬浮条，放行工作表拖选与切换工作表标签
         if let Some(target) = wiz.pick_target {
-            if self.grid_press.is_some() {
+            if self.interaction.grid_press.is_some() {
                 wiz.pick_saw_grid_press = true;
             }
             if self.sheet_idx != wiz.pick_last_sheet {
@@ -5483,7 +5483,7 @@ impl SheetApp {
 
         // 拾取模式：非模态悬浮条，支持切换工作表拖选新数据源区域
         if dlg.picking {
-            if self.grid_press.is_some() {
+            if self.interaction.grid_press.is_some() {
                 dlg.pick_saw_grid_press = true;
             }
             if self.sheet_idx != dlg.pick_last_sheet {
@@ -6451,9 +6451,9 @@ impl SheetApp {
 
         // 5. WPS 悬停数据格提示（仅在开启 show_tooltips、未拖动且指针未落在覆盖按钮上时展示）
         if self.editing.is_none()
-            && self.ctx_menu.is_none()
+            && self.interaction.ctx_menu.is_none()
             && self.pivot_ui.grid_filter.is_none()
-            && !self.dialog_modal
+            && !self.chrome.dialog_modal
             && let Some(ptr) = ui.ctx().input(|i| {
                 (!i.pointer.any_down()).then_some(i.pointer.hover_pos()).flatten()
             })
@@ -7603,7 +7603,7 @@ impl SheetApp {
         self.sheet_idx = 0;
         self.sel = (1, 0);
         self.sel_end = (1, 0);
-        self.has_open_workbook = true;
+        self.workspace.has_open_workbook = true;
     }
 
     /// 调试/视觉验收用：构造完整的现代化透视表场景（多级行、列、数据条、极值高亮、切片器、侧边栏、上下文功能区）。
@@ -7646,7 +7646,7 @@ impl SheetApp {
                 self.sel_end = self.sel;
                 self.pivot_ui.active_pivot_id = Some(pid);
                 self.pivot_ui.sidebar_open = true;
-                self.ribbon_tab = 103;
+                self.chrome.ribbon_tab = 103;
             }
         }
     }
@@ -7659,8 +7659,8 @@ mod tests {
 
     fn new_test_app(ctx: &egui::Context) -> SheetApp {
         let mut app = SheetApp::new_with_context(ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app
     }
 
@@ -7700,7 +7700,7 @@ mod tests {
         assert_eq!(app.wb.pivots.len(), 1);
         assert_eq!(app.wb.pivots[0].target_sheet, 0);
         assert_eq!(app.wb.pivots[0].anchor, (0, 9));
-        assert_eq!(app.ribbon_tab, 103, "创建后应自动激活「透视表分析」上下文页签");
+        assert_eq!(app.chrome.ribbon_tab, 103, "创建后应自动激活「透视表分析」上下文页签");
         assert!(app.pivot_ui.sidebar_open, "右侧字段面板应自动展开");
         assert!(app.active_pivot().is_some());
         assert!(app.ctl_state("PivotFieldList").checked);
@@ -8042,7 +8042,7 @@ mod tests {
             (7, 2),
         ] {
             let cell = app
-                .cf_inputs
+                .caches.cf_inputs
                 .grid
                 .cells
                 .get(&(r, c))
@@ -8051,26 +8051,26 @@ mod tests {
         }
         // 2. C2/C3、空行 Row 4、明细行 Row 7 必须保持无底色
         for (r, c) in [(1, 2), (2, 2), (3, 0), (3, 1), (3, 2), (6, 0), (6, 1), (6, 2)] {
-            let cell = app.cf_inputs.grid.cells.get(&(r, c)).unwrap();
+            let cell = app.caches.cf_inputs.grid.cells.get(&(r, c)).unwrap();
             assert_eq!(cell.bg_fill, None, "单元格 ({r},{c}) 不应被错误着色");
         }
         // 3. 关键分隔边框：A3/B3 底边、A6/B6/C6 底边、A8/B8/C8 顶边
         for (r, c) in [(2, 0), (2, 1), (5, 0), (5, 1), (5, 2)] {
-            let b = app.cf_inputs.grid.cells.get(&(r, c)).unwrap().borders[BorderSide::Bottom.idx()];
+            let b = app.caches.cf_inputs.grid.cells.get(&(r, c)).unwrap().borders[BorderSide::Bottom.idx()];
             assert_eq!((b.style, b.color), (1, expected_border_rgb), "({r},{c}) 应有底边框");
         }
         for (r, c) in [(7, 0), (7, 1), (7, 2)] {
-            let b = app.cf_inputs.grid.cells.get(&(r, c)).unwrap().borders[BorderSide::Top.idx()];
+            let b = app.caches.cf_inputs.grid.cells.get(&(r, c)).unwrap().borders[BorderSide::Top.idx()];
             assert_eq!((b.style, b.color), (1, expected_border_rgb), "({r},{c}) 应有顶边框");
         }
 
         // 4. 修改透视表样式后必须立即使视口缓存键失效并刷新底色
-        let key_before = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let key_before = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         app.wb.pivots[0].options.style_name = Some("PivotStyleMedium7".into());
         run_frame(&mut app);
-        let key_after = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let key_after = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         assert!(key_before != key_after, "切换透视表样式名必须触发视口缓存失效");
-        let med_fill = app.cf_inputs.grid.cells.get(&(4, 0)).unwrap().bg_fill;
+        let med_fill = app.caches.cf_inputs.grid.cells.get(&(4, 0)).unwrap().bg_fill;
         assert_ne!(med_fill, Some(expected_fill), "切换为 Medium7 后表头底色应立即更新");
         assert!(med_fill.is_some());
 
@@ -8082,7 +8082,7 @@ mod tests {
         app.wb.sheet_mut(0).set_style(4, 0, yellow_sid);
         run_frame(&mut app);
         assert_eq!(
-            app.cf_inputs.grid.cells.get(&(4, 0)).unwrap().bg_fill,
+            app.caches.cf_inputs.grid.cells.get(&(4, 0)).unwrap().bg_fill,
             Some(Color32::from_rgb(255, 255, 0)),
             "用户显式单元格底色不应被透视表样式覆盖"
         );
@@ -8699,7 +8699,7 @@ mod tests {
         );
 
         // 模拟在 Sheet 0 拖选 A1:F10 并松开鼠标
-        app.grid_press = Some((0, 0));
+        app.interaction.grid_press = Some((0, 0));
         app.sel = (0, 0);
         app.sel_end = (9, 5);
         let release = egui::Event::PointerButton {
@@ -8894,7 +8894,7 @@ mod tests {
         let _ = run_dlg(&mut app, 1.2, vec![]);
         assert!(app.pivot_ui.change_source.as_ref().unwrap().picking);
 
-        app.grid_press = Some((0, 0));
+        app.interaction.grid_press = Some((0, 0));
         app.sel = (0, 0);
         app.sel_end = (1, 1);
         let release = egui::Event::PointerButton {
@@ -9104,7 +9104,7 @@ mod tests {
         app.clear_rects(crate::ClearPart::Contents);
         assert_eq!(app.wb.pivots.len(), 1, "局部按 Delete 不得删除或破坏透视表");
         app.clip_copy(true, &ctx);
-        assert!(app.clip.is_none(), "透视表区域禁止剪切");
+        assert!(app.clipboard.clip.is_none(), "透视表区域禁止剪切");
         app.sel = (p_rect.0, p_rect.1);
         app.sel_end = (p_rect.0, p_rect.1 + 1);
         app.toggle_merge(true);

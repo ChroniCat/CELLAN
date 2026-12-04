@@ -295,8 +295,8 @@ mod tests {
 
     fn report() -> (SheetApp, u64) {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.wb.sheets[0].name = "East".into();
         let mut source = Sheet::new("Data");
         for (col, header) in ["Region", "Brand", "Sales"].into_iter().enumerate() {

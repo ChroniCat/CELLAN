@@ -359,7 +359,7 @@ mod sheet_tab_tests {
         let _env = crate::test_env::TestEnv::new("title-command-search");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
+        app.workspace.show_start = false;
         let draw = |app: &mut SheetApp, events| {
             let _ = ctx.run(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 690.0))),
@@ -372,16 +372,16 @@ mod sheet_tab_tests {
         for pos in [rect.left_center() + Vec2::new(15.0, 0.0), rect.right_center() - Vec2::new(9.0, 0.0)] {
             draw(&mut app, button_event(pos, true));
             draw(&mut app, button_event(pos, false));
-            assert!(app.palette_open);
-            app.palette_open = false;
+            assert!(app.chrome.palette_open);
+            app.chrome.palette_open = false;
         }
         ctx.memory_mut(|m| m.request_focus(id));
         draw(&mut app, vec![]);
-        assert!(!app.palette_open);
+        assert!(!app.chrome.palette_open);
         draw(&mut app, vec![egui::Event::Key {
             key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         }]);
-        assert!(app.palette_open);
+        assert!(app.chrome.palette_open);
     }
 
     fn text_rect(out: &egui::FullOutput, label: &str) -> Option<(Rect, Rect, bool)> {
@@ -427,8 +427,8 @@ mod sheet_tab_tests {
         assert_eq!(app.sheet_idx, 11);
         frame(&ctx, &mut app, button_event(list.center(), true));
         frame(&ctx, &mut app, button_event(list.center(), false));
-        assert!(app.sheet_list_open);
-        app.sheet_list_open = false;
+        assert!(app.dialogs.cell_sheet.sheet_list_open);
+        app.dialogs.cell_sheet.sheet_list_open = false;
         app.switch_sheet_relative(1);
         let home = frame(&ctx, &mut app, Vec::new());
         let (text, clip, _) = text_rect(&home, &app.wb.sheets[0].name).unwrap();
@@ -456,7 +456,7 @@ mod sheet_tab_tests {
                     events, ..Default::default()
                 }, |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()))
             };
-            app.sheet_list_open = true;
+            app.dialogs.cell_sheet.sheet_list_open = true;
             draw(app, vec![]);
             let out = draw(app, vec![]);
             let text = out.shapes.iter().find_map(|s| match &s.shape {
@@ -469,22 +469,22 @@ mod sheet_tab_tests {
             let pos = egui::pos2(text.left() + 160.0, text.center().y);
             draw(app, button_event(pos, true));
             draw(app, button_event(pos, false));
-            assert!(!app.sheet_list_open);
+            assert!(!app.dialogs.cell_sheet.sheet_list_open);
             draw(app, vec![]);
         };
 
-        app.selected_sheets.extend([0, 1]);
+        app.interaction.selected_sheets.extend([0, 1]);
         pick(&mut app, "二月");
         assert_eq!(app.sheet_idx, 1);
-        assert_eq!(app.selected_sheets.len(), 2);
+        assert_eq!(app.interaction.selected_sheets.len(), 2);
         pick(&mut app, "三月");
         assert_eq!(app.sheet_idx, 2);
-        assert!(app.selected_sheets.is_empty());
+        assert!(app.interaction.selected_sheets.is_empty());
 
         app.begin_edit(Some("=1+".into()));
         pick(&mut app, "一月");
         assert_eq!(app.sheet_idx, 0);
-        assert_eq!(app.edit_sheet, Some(2));
+        assert_eq!(app.editor.edit_sheet, Some(2));
         assert_eq!(app.editing.as_ref().unwrap().buf, "=1+");
         assert!(app.status.contains("点选引用"));
         app.insert_pick_reference(4, 2);
@@ -498,7 +498,7 @@ mod sheet_tab_tests {
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.new_document();
         app.wb.sheets = ["一月", "二月", "三月"].map(sheetcore::Sheet::new).into();
-        app.selected_sheets.extend([0, 1]);
+        app.interaction.selected_sheets.extend([0, 1]);
         app.wb.sheets[1].tab_color = Some([230, 81, 0]);
         for active_custom in [None, Some([255, 255, 255])] {
             app.wb.sheets[0].tab_color = active_custom;
@@ -577,16 +577,16 @@ mod sheet_tab_tests {
         let _env = crate::test_env::TestEnv::new("doc-tab-drag");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.has_open_workbook = true;
-        app.tabs = vec![TabSlot::Active];
-        app.active_tab = 0;
+        app.workspace.has_open_workbook = true;
+        app.workspace.tabs = vec![TabSlot::Active];
+        app.workspace.active_tab = 0;
         app.wb.path = Some(PathBuf::from("Alpha.xlsx"));
         app.open_in_new_tab(PathBuf::new());
         app.wb.path = Some(PathBuf::from("Beta.xlsx"));
         app.open_in_new_tab(PathBuf::new());
         app.wb.path = Some(PathBuf::from("Gamma.xlsx"));
         app.switch_tab(0); // Alpha active
-        app.show_start = false;
+        app.workspace.show_start = false;
 
         let alpha_uid = app.tab_uid(0).unwrap();
         let beta_uid = app.tab_uid(1).unwrap();
@@ -602,7 +602,7 @@ mod sheet_tab_tests {
                 |ctx| app.draw_wps_title_bar(ctx),
             )
         };
-        let tab_titles = |app: &SheetApp| (0..app.tabs.len()).map(|i| app.tab_title(i)).collect::<Vec<_>>();
+        let tab_titles = |app: &SheetApp| (0..app.workspace.tabs.len()).map(|i| app.tab_title(i)).collect::<Vec<_>>();
         let tab_center = |uid: u64| ctx.read_response(egui::Id::new(("wps_doctab", uid))).unwrap().rect.center();
         let settle = |app: &mut SheetApp| {
             for _ in 0..20 {
@@ -612,7 +612,7 @@ mod sheet_tab_tests {
 
         title_frame(&mut app, Vec::new());
         assert_eq!(tab_titles(&app), ["Alpha.xlsx", "Beta.xlsx", "Gamma.xlsx"]);
-        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.workspace.active_tab, 0);
 
         // 1. 拖动当前活动标签 Alpha 越过 Beta 和 Gamma → [Beta, Gamma, Alpha]，active_tab 同步跟随至 2
         let a = tab_center(alpha_uid);
@@ -623,8 +623,8 @@ mod sheet_tab_tests {
         title_frame(&mut app, vec![egui::Event::PointerMoved(g + Vec2::new(20.0, 0.0))]);
         title_frame(&mut app, button_event(g + Vec2::new(20.0, 0.0), false));
         assert_eq!(tab_titles(&app), ["Beta.xlsx", "Gamma.xlsx", "Alpha.xlsx"]);
-        assert_eq!(app.active_tab, 2);
-        assert_eq!(app.tab_uid(app.active_tab), Some(alpha_uid));
+        assert_eq!(app.workspace.active_tab, 2);
+        assert_eq!(app.tab_uid(app.workspace.active_tab), Some(alpha_uid));
         assert_eq!(app.doc_uid, alpha_uid);
         // 兄弟标签 Beta 在松手后应先平滑滑向左侧新槽位，再完整落位
         let beta_mid_x = tab_center(beta_uid).x;
@@ -643,7 +643,7 @@ mod sheet_tab_tests {
         title_frame(&mut app, vec![egui::Event::PointerMoved(a_right + Vec2::new(20.0, 0.0))]);
         title_frame(&mut app, button_event(a_right + Vec2::new(20.0, 0.0), false));
         assert_eq!(tab_titles(&app), ["Gamma.xlsx", "Alpha.xlsx", "Beta.xlsx"]);
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.workspace.active_tab, 1);
         assert_eq!(app.doc_uid, alpha_uid);
 
         // 3. 拖动过程中按 Esc 取消，恢复拖动前的顺序
@@ -666,14 +666,14 @@ mod sheet_tab_tests {
         );
         title_frame(&mut app, button_event(g2 - Vec2::new(10.0, 0.0), false));
         assert_eq!(tab_titles(&app), ["Gamma.xlsx", "Alpha.xlsx", "Beta.xlsx"]);
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.workspace.active_tab, 1);
 
         // 4. 短按点击非活动标签正常切换，不误触发拖动
         settle(&mut app);
         let g_click = tab_center(gamma_uid);
         title_frame(&mut app, button_event(g_click, true));
         title_frame(&mut app, button_event(g_click, false));
-        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.workspace.active_tab, 0);
         assert_eq!(app.doc_uid, gamma_uid);
         assert_eq!(tab_titles(&app), ["Gamma.xlsx", "Alpha.xlsx", "Beta.xlsx"]);
 
@@ -715,7 +715,7 @@ mod sheet_tab_tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.new_document();
-        app.show_start = false;
+        app.workspace.show_start = false;
         app.set_notice(crate::NoticeBanner {
             level: crate::NoticeLevel::Warn,
             title: "已暂停自动读取目录外外部链接".into(),
@@ -752,7 +752,7 @@ impl SheetApp {
     pub(crate) fn draw_file_menu(&mut self, ctx: &egui::Context) {
         let pass_id = egui::Id::new("wps_file_menu_pass");
         let sub_id = egui::Id::new("wps_file_menu_sub");
-        if !self.file_menu_open {
+        if !self.chrome.file_menu_open {
             clear_popup_pass(ctx, pass_id);
             ctx.data_mut(|d| d.remove_temp::<u8>(sub_id));
             return;
@@ -760,7 +760,7 @@ impl SheetApp {
 
         let screen = ctx.screen_rect();
         let anchor = self
-            .file_menu_anchor
+            .chrome.file_menu_anchor
             .unwrap_or_else(|| egui::pos2(screen.left() + 12.0, ui_kit::TITLE_H + ui_kit::TAB_H));
         let menu_w = 248.0;
         let pos = egui::pos2(
@@ -1046,20 +1046,20 @@ impl SheetApp {
             match a {
                 FileMenuAction::TogglePinRecent(p) => {
                     crate::recent::toggle_pin(&p);
-                    self.recent_cache = None;
-                    self.tree.set_recent(crate::recent::load());
+                    self.app.recent_cache = None;
+                    self.app.tree.set_recent(crate::recent::load());
                     return;
                 }
                 FileMenuAction::RemoveRecent(p) => {
                     crate::recent::forget(&p);
-                    self.recent_cache = None;
-                    self.tree.set_recent(crate::recent::load());
+                    self.app.recent_cache = None;
+                    self.app.tree.set_recent(crate::recent::load());
                     return;
                 }
                 FileMenuAction::PruneRecent => {
                     let removed = crate::recent::prune_missing_manual();
-                    self.recent_cache = None;
-                    self.tree.set_recent(crate::recent::load());
+                    self.app.recent_cache = None;
+                    self.app.tree.set_recent(crate::recent::load());
                     self.status = if removed > 0 {
                         format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
                     } else {
@@ -1069,25 +1069,25 @@ impl SheetApp {
                 }
                 _ => {}
             }
-            self.file_menu_open = false;
+            self.chrome.file_menu_open = false;
             match a {
                 FileMenuAction::NewBlank => self.new_document(),
                 FileMenuAction::Open => self.open_dialog(),
                 FileMenuAction::OpenPath(p) => {
-                    self.show_start = false;
+                    self.workspace.show_start = false;
                     self.open_any(p);
                 }
                 FileMenuAction::Save => self.save(false),
                 FileMenuAction::SaveAs => self.save(true),
                 FileMenuAction::PrintPreview => {
-                    self.preview_page = 0;
-                    self.print_preview = true;
+                    self.dialogs.page_setup.preview_page = 0;
+                    self.dialogs.page_setup.print_preview = true;
                 }
                 FileMenuAction::ExportPdf => self.export_pdf_dialog(),
                 FileMenuAction::ExportCleanCopy => self.export_clean_copy_dialog(),
                 FileMenuAction::AuditLog => self.open_audit_panel(),
                 FileMenuAction::Encrypt => {
-                    self.enc_dlg = Some((String::new(), String::new(), String::new()));
+                    self.dialogs.security.enc_dlg = Some((String::new(), String::new(), String::new()));
                 }
                 FileMenuAction::Protect => {
                     self.open_protect_sheet_dialog();
@@ -1096,23 +1096,23 @@ impl SheetApp {
                     if self.net.is_none() {
                         self.start_host();
                     }
-                    self.members_open = true;
+                    self.dialogs.collab_chart_app.members_open = true;
                 }
                 FileMenuAction::BackstageInfo => {
-                    self.backstage = true;
-                    self.backstage_page = 0;
+                    self.app.backstage = true;
+                    self.app.backstage_page = 0;
                 }
                 FileMenuAction::GoHome => {
                     if self.finish_pending_edit() {
-                        self.show_start = true;
+                        self.workspace.show_start = true;
                     }
                 }
                 FileMenuAction::CloseDoc => {
-                    let idx = self.active_tab;
+                    let idx = self.workspace.active_tab;
                     self.request_close_tab(idx);
                 }
                 FileMenuAction::Options => {
-                    self.options_dlg_open = true;
+                    self.dialogs.collab_chart_app.options_dlg_open = true;
                 }
                 FileMenuAction::CheckUpdate => self.check_update(),
                 FileMenuAction::DefaultApp => self.register_file_association(true),
@@ -1124,7 +1124,7 @@ impl SheetApp {
         }
 
         if check_outside_dismiss(ctx, pass_id, &rects) {
-            self.file_menu_open = false;
+            self.chrome.file_menu_open = false;
         }
     }
 
@@ -1132,7 +1132,7 @@ impl SheetApp {
     pub(crate) fn draw_wps_color_popup(&mut self, ctx: &egui::Context) {
         let pass_id = egui::Id::new("wps_color_popup_pass");
         let custom_id = egui::Id::new("wps_color_custom_rgb");
-        let Some(for_font) = self.color_popup else {
+        let Some(for_font) = self.chrome.color_popup else {
             clear_popup_pass(ctx, pass_id);
             ctx.data_mut(|d| d.remove_temp::<bool>(custom_id));
             return;
@@ -1141,7 +1141,7 @@ impl SheetApp {
         let screen = ctx.screen_rect();
         let w = 228.0;
         let anchor = self
-            .color_popup_pos
+            .chrome.color_popup_pos
             .unwrap_or_else(|| egui::pos2(screen.center().x - w * 0.5, ui_kit::TITLE_H + ui_kit::RIBBON_H));
         let pos = egui::pos2(
             anchor.x.clamp(screen.left() + 6.0, (screen.right() - w - 8.0).max(6.0)),
@@ -1156,7 +1156,7 @@ impl SheetApp {
         let mut clear_clicked = false;
         let mut picked: Option<[u8; 3]> = None;
         let mut show_custom = ctx.data_mut(|d| d.get_temp::<bool>(custom_id).unwrap_or(false));
-        let recent = self.recent_colors.clone();
+        let recent = self.clipboard.recent_colors.clone();
 
         let pal = crate::theme::palette();
         let color_pop_id = egui::Id::new("wps_color_popup");
@@ -1226,7 +1226,7 @@ impl SheetApp {
             } else {
                 self.apply_fill_color(None);
             }
-            self.color_popup = None;
+            self.chrome.color_popup = None;
             return;
         }
         if let Some(rgb) = picked {
@@ -1235,11 +1235,11 @@ impl SheetApp {
             } else {
                 self.apply_fill_color(Some(rgb));
             }
-            self.color_popup = None;
+            self.chrome.color_popup = None;
             return;
         }
         if check_outside_dismiss(ctx, pass_id, &[area_resp.response.rect]) {
-            self.color_popup = None;
+            self.chrome.color_popup = None;
         }
     }
 
@@ -1269,18 +1269,18 @@ impl SheetApp {
         let chrome_tab_stroke = is_hc.then(|| Stroke::new(1.25, pal.card_border));
 
         let mut tab_metas: Vec<(u64, String, bool, bool)> = Vec::new();
-        if self.has_open_workbook {
-            for i in 0..self.tabs.len() {
+        if self.workspace.has_open_workbook {
+            for i in 0..self.workspace.tabs.len() {
                 let uid = self.tab_uid(i).unwrap_or(i as u64);
                 let mut title = self.tab_title(i);
-                if i == self.active_tab && self.selected_sheets.len() > 1 {
+                if i == self.workspace.active_tab && self.interaction.selected_sheets.len() > 1 {
                     title.push_str(" [工作组]");
                 }
-                let dirty = match &self.tabs[i] {
+                let dirty = match &self.workspace.tabs[i] {
                     TabSlot::Active => self.wb.dirty || self.tasks.saving.is_some() || self.editing.is_some(),
                     TabSlot::Parked(d) => d.core.wb.dirty || d.core.tasks.saving.is_some(),
                 };
-                tab_metas.push((uid, title, dirty, !self.show_start && i == self.active_tab));
+                tab_metas.push((uid, title, dirty, !self.workspace.show_start && i == self.workspace.active_tab));
             }
         }
         let mut do_switch: Option<usize> = None;
@@ -1296,7 +1296,7 @@ impl SheetApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let painter = ui.painter().clone();
-                if self.show_start && !self.has_open_workbook {
+                if self.workspace.show_start && !self.workspace.has_open_workbook {
                     let rail_w = crate::home_rail_width(rect.width());
                     let canvas_bg = pal.page_bg;
                     painter.rect_filled(
@@ -1312,7 +1312,7 @@ impl SheetApp {
                 }
 
                 // 1. Logo + 「⌂ 主页」页签（只要有已打开工作簿，即使正在浏览主页也始终保留主页与全部文档标签！）
-                let logo_cx = if self.show_start && !self.has_open_workbook {
+                let logo_cx = if self.workspace.show_start && !self.workspace.has_open_workbook {
                     rect.left() + 31.0
                 } else {
                     rect.left() + 20.0
@@ -1321,8 +1321,8 @@ impl SheetApp {
                 ui_kit::draw_brand_logo(&painter, ir);
 
                 let mut left_end = rect.left() + 48.0;
-                if self.has_open_workbook {
-                    let home_active = self.show_start;
+                if self.workspace.has_open_workbook {
+                    let home_active = self.workspace.show_start;
                     let hb = Rect::from_min_size(
                         egui::pos2(rect.left() + 38.0, rect.center().y - 13.0),
                         Vec2::new(60.0, 26.0),
@@ -1372,16 +1372,16 @@ impl SheetApp {
                     };
                     if hresp.on_hover_text(tip).clicked() {
                         if home_active {
-                            self.show_start = false;
+                            self.workspace.show_start = false;
                         } else if self.finish_pending_edit() {
-                            self.show_start = true;
+                            self.workspace.show_start = true;
                         }
                     }
                     left_end = hb.right() + 10.0;
                 }
 
                 // 2. 右侧控件尺寸预计算：窗口三键 + 账户 + 搜索框
-                let user = &self.my_name;
+                let user = &self.app.my_name;
                 let acc_limit = if rect.width() >= 1200.0 { 184.0 } else { 140.0 };
                 let mut name_job = egui::text::LayoutJob::simple_singleline(user.clone(), FontId::proportional(ui_kit::T_BODY), fg);
                 name_job.wrap = egui::text::TextWrapping::truncate_at_width(acc_limit - 36.0);
@@ -1391,7 +1391,7 @@ impl SheetApp {
                     egui::pos2(rect.right() - 46.0 * 3.0 - acc_w - 12.0, rect.center().y - 12.0),
                     Vec2::new(acc_w, 24.0),
                 );
-                let show_search = rect.width() >= 960.0 && !self.show_start;
+                let show_search = rect.width() >= 960.0 && !self.workspace.show_start;
                 let search_w = (rect.width() * 0.19).clamp(188.0, 260.0);
                 let sx = acc.left() - search_w - 10.0;
                 let right_limit = if show_search { sx - 10.0 } else { acc.left() - 10.0 };
@@ -1399,8 +1399,8 @@ impl SheetApp {
                 // 3. Chrome 风格文档标签直接融入第 1 排（支持平滑弹簧拖拽重排与悬浮微动效）
                 let mut cur_x = left_end;
                 let doc_anim_id = egui::Id::new("wps_doctab_anim_state");
-                if self.has_open_workbook {
-                    let (visible, width_limit) = document_tab_layout(tab_metas.len(), self.active_tab, right_limit - cur_x);
+                if self.workspace.has_open_workbook {
+                    let (visible, width_limit) = document_tab_layout(tab_metas.len(), self.workspace.active_tab, right_limit - cur_x);
                     let overflow = visible.len() < tab_metas.len();
                     let strip_left = cur_x;
 
@@ -1449,7 +1449,7 @@ impl SheetApp {
                     anim.springs.retain(|uid, _| tab_metas.iter().any(|(u, ..)| u == uid));
                     let can_drag = !vis_items.is_empty()
                         && !self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
-                        && self.wiz_pick.is_none();
+                        && self.editor.wiz_pick.is_none();
                     let (pointer_pos, press_origin, primary_down, esc_pressed) = ctx.input(|i| {
                         (
                             i.pointer.interact_pos(),
@@ -1795,7 +1795,7 @@ impl SheetApp {
                     painter.text(
                         egui::pos2(rect.left() + 50.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        &self.last_title,
+                        &self.app.last_title,
                         ui_kit::ui_bold_in(ctx, 14.0),
                         fg,
                     );
@@ -1827,8 +1827,8 @@ impl SheetApp {
                     ui_kit::a11y_name(&search, "搜索命令", true, None);
                     ui_kit::focus_ring(ui, &search, sr, 6.0);
                     if search.clicked() {
-                        self.palette_q.clear();
-                        self.palette_open = true;
+                        self.chrome.palette_q.clear();
+                        self.chrome.palette_open = true;
                     }
                 }
 
@@ -1862,9 +1862,9 @@ impl SheetApp {
                     ui_kit::a11y_name(&aresp, &format!("账户：{user}"), true, None);
                 }
                 if aresp.on_hover_text(format!("账户：{user}")).clicked() {
-                    self.profile_draft = self.my_name.clone();
-                    self.profile_msg.clear();
-                    self.profile_open = true;
+                    self.dialogs.collab_chart_app.profile_draft = self.app.my_name.clone();
+                    self.dialogs.collab_chart_app.profile_msg.clear();
+                    self.dialogs.collab_chart_app.profile_open = true;
                 }
 
                 // 6. Windows 11 控制三键（最大化按钮上报客户区坐标以启用 Win11 Snap Layouts 贴靠布局浮层）
@@ -1979,7 +1979,7 @@ impl SheetApp {
             self.request_close_tab(i);
         }
         if let Some(i) = do_switch {
-            self.show_start = false;
+            self.workspace.show_start = false;
             self.switch_tab_for_ref(i);
         }
         if new_tab {
@@ -1990,30 +1990,30 @@ impl SheetApp {
     /// WPS 32px 单行合体底栏：左侧 `< >` + 工作表标签 + `+` | 中间可拖分割条 | 右侧表格横向滚动条
     pub(crate) fn draw_wps_bottom_bar(&mut self, ctx: &egui::Context) {
         let (cols, _) = self.view_axes();
-        let view_w = (self.last_view.x - crate::HEAD_W).max(1.0);
+        let view_w = (self.interaction.last_view.x - crate::HEAD_W).max(1.0);
         let hard_max_x = (cols.pos(16_384) - view_w).max(0.0);
         let mut sx = self.doc.view.scroll.x;
-        self.cf_inputs
+        self.caches.cf_inputs
             .merges
-            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.wb_epoch);
+            .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.workspace.wb_epoch);
         let calc_total_w = |app: &SheetApp, cur_sx: f32| -> f32 {
             let sh = app.wb.sheet(app.sheet_idx);
             let used_c2 = sh.used_bounds().map(|(_, _, _, c2)| c2).unwrap_or(0);
-            let merge_c2 = app.cf_inputs.merges.max_col();
+            let merge_c2 = app.caches.cf_inputs.merges.max_col();
             let sel_c2 = app.sel.1.max(app.sel_end.1);
             let view_c2 = cols.index_at((cur_sx + view_w).max(0.0));
             let eff_cols = (used_c2.max(merge_c2).max(sel_c2).max(view_c2) + 16).clamp(32, 16_384);
             cols.pos(eff_cols).max(view_w + 1.0)
         };
-        let ratio = self.sheet_tab_split_ratio.clamp(0.2, 0.8);
+        let ratio = self.app.sheet_tab_split_ratio.clamp(0.2, 0.8);
 
         let pal = crate::theme::palette();
         egui::TopBottomPanel::bottom("tabs")
             .show_separator_line(false)
-            .exact_height(if self.show_start { 0.0 } else { tokens::size::SHEET_TAB_H })
+            .exact_height(if self.workspace.show_start { 0.0 } else { tokens::size::SHEET_TAB_H })
             .frame(egui::Frame::NONE.fill(pal.page_bg))
             .show(ctx, |ui| {
-                if self.show_start {
+                if self.workspace.show_start {
                     return;
                 }
                 let rect = ui.max_rect();
@@ -2243,8 +2243,8 @@ impl SheetApp {
                                 let sid = self.wb.sheets[i].identity;
                                 let name = &self.wb.sheets[i].name;
                                 let tab_color = self.wb.sheets[i].tab_color;
-                                let is_grouped = self.selected_sheets.len() > 1
-                                    && self.selected_sheets.contains(&i);
+                                let is_grouped = self.interaction.selected_sheets.len() > 1
+                                    && self.interaction.selected_sheets.contains(&i);
                                 let is_dragged_tab = active_drag_id == Some(sid);
                                 let visual_dx = if is_dragged_tab {
                                     0.0
@@ -2292,42 +2292,42 @@ impl SheetApp {
                                     } else if !self.finish_pending_edit() {
                                         continue;
                                     } else if ctrl {
-                                        if self.selected_sheets.is_empty() {
-                                            self.selected_sheets.insert(self.sheet_idx);
+                                        if self.interaction.selected_sheets.is_empty() {
+                                            self.interaction.selected_sheets.insert(self.sheet_idx);
                                         }
-                                        if self.selected_sheets.contains(&i) {
-                                            if self.selected_sheets.len() > 1 {
-                                                self.selected_sheets.remove(&i);
+                                        if self.interaction.selected_sheets.contains(&i) {
+                                            if self.interaction.selected_sheets.len() > 1 {
+                                                self.interaction.selected_sheets.remove(&i);
                                                 if i == self.sheet_idx {
-                                                    if let Some(&first) = self.selected_sheets.iter().next() {
+                                                    if let Some(&first) = self.interaction.selected_sheets.iter().next() {
                                                         goto = Some(first);
                                                     }
                                                 }
                                             }
                                         } else {
-                                            self.selected_sheets.insert(i);
+                                            self.interaction.selected_sheets.insert(i);
                                             goto = Some(i);
                                         }
-                                        if self.selected_sheets.len() > 1 {
+                                        if self.interaction.selected_sheets.len() > 1 {
                                             self.status = format!(
                                                 "[工作组] 已选中 {} 张工作表（同步编辑）",
-                                                self.selected_sheets.len()
+                                                self.interaction.selected_sheets.len()
                                             );
                                         } else {
-                                            self.selected_sheets.clear();
+                                            self.interaction.selected_sheets.clear();
                                         }
                                     } else {
-                                        self.selected_sheets.clear();
+                                        self.interaction.selected_sheets.clear();
                                         let lo = self.sheet_idx.min(i);
                                         let hi = self.sheet_idx.max(i);
                                         for s in lo..=hi {
-                                            self.selected_sheets.insert(s);
+                                            self.interaction.selected_sheets.insert(s);
                                         }
                                         goto = Some(i);
-                                        if self.selected_sheets.len() > 1 {
+                                        if self.interaction.selected_sheets.len() > 1 {
                                             self.status = format!(
                                                 "[工作组] 已选中 {} 张工作表（同步编辑）",
-                                                self.selected_sheets.len()
+                                                self.interaction.selected_sheets.len()
                                             );
                                         }
                                     }
@@ -2340,7 +2340,7 @@ impl SheetApp {
                                         return;
                                     }
                                     if let Some(p) = resp.interact_pointer_pos() {
-                                        self.ctx_menu = Some(CtxMenuState {
+                                        self.interaction.ctx_menu = Some(CtxMenuState {
                                             pos: p,
                                             frame: ui.ctx().cumulative_pass_nr(),
                                             sub: None,
@@ -2406,7 +2406,7 @@ impl SheetApp {
                             egui::pos2(pill_x, scroll_rect.top()),
                             Vec2::new(w, tokens::size::SHEET_TAB_H),
                         );
-                        let is_grouped = self.selected_sheets.len() > 1 && self.selected_sheets.contains(&i);
+                        let is_grouped = self.interaction.selected_sheets.len() > 1 && self.interaction.selected_sheets.contains(&i);
                         ui_kit::paint_sheet_tab_face(
                             &overlay_painter,
                             pill_rect,
@@ -2485,8 +2485,8 @@ impl SheetApp {
                     }
                     ui_kit::focus_ring(ui, &resp, list.shrink(2.0), 4.0);
                     if resp.on_hover_text("打开工作表列表，可搜索表名").clicked() {
-                        self.sheet_list_query.clear();
-                        self.sheet_list_open = true;
+                        self.dialogs.cell_sheet.sheet_list_query.clear();
+                        self.dialogs.cell_sheet.sheet_list_open = true;
                     }
                 }
 
@@ -2533,13 +2533,13 @@ impl SheetApp {
                 }
                 if sresp.dragged() {
                     if let Some(p) = sresp.interact_pointer_pos() {
-                        self.sheet_tab_split_ratio = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.2, 0.8);
+                        self.app.sheet_tab_split_ratio = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.2, 0.8);
                     }
                 }
 
                 // 右侧表格横向滚动条（居中 14px 纤细导轨；光标悬停在下方横向滚动条槽区时滚动滚轮同步推动滚动条与网格，对齐 WPS 行为）
-                let hover_hsb = !self.dialog_modal
-                    && self.ctx_menu.is_none()
+                let hover_hsb = !self.chrome.dialog_modal
+                    && self.interaction.ctx_menu.is_none()
                     && ui
                         .ctx()
                         .input(|ip| ip.pointer.hover_pos().is_some_and(|p| hsb_rect.contains(p)));
@@ -2572,7 +2572,7 @@ impl SheetApp {
                     }
                 }
                 if let Some((i, n)) = ren {
-                    self.rename_sheet = Some((i, n));
+                    self.dialogs.cell_sheet.rename_sheet = Some((i, n));
                 }
             });
     }

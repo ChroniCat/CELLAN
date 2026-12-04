@@ -401,7 +401,7 @@ impl SheetApp {
             self.broadcast_cells(&touched);
         }
         self.wb.dirty = true;
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.sel_end = (target_rect.2, target_rect.3);
         self.status = format!("已粘贴 Excel 区域 {rows} 行 × {cols} 列（含格式与合并）");
         if std::env::var_os("SC_CLIP_LOG").is_some() {
@@ -556,10 +556,10 @@ impl SheetApp {
 
     /// 自检：读系统剪贴板里的 HTML 表格并粘贴
     pub(crate) fn paste_probe(&mut self) {
-        if std::env::var("SC_PASTE_HTML").is_err() || self.paste_done || self.tasks.open_rx.is_some() {
+        if std::env::var("SC_PASTE_HTML").is_err() || self.probes.paste_done || self.tasks.open_rx.is_some() {
             return;
         }
-        self.paste_done = true;
+        self.probes.paste_done = true;
         // SC_PASTE_AT="行,列"（0 基）指定粘贴左上角，默认 A1
         let at = std::env::var("SC_PASTE_AT")
             .ok()

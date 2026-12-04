@@ -15,13 +15,13 @@ impl SheetApp {
     /// Invalidate all coordinate-, layout-, conditional-format-, validation-,
     /// formula-bar-, and print-preview render caches after a workbook mutation.
     pub(crate) fn invalidate_render_and_layout_caches(&mut self) {
-        self.cf_stats_gen = u64::MAX;
-        self.invalid_gen = u64::MAX;
-        self.cf_cache = None;
-        self.cf_inputs.grid.invalidate_viewport();
-        self.cf_inputs.clear_sheet_lru();
-        *self.view_axes_cache.borrow_mut() = None;
-        self.normal_page_breaks.invalidate_layout_and_pivot_caches();
+        self.caches.cf_stats_gen = u64::MAX;
+        self.caches.invalid_gen = u64::MAX;
+        self.caches.cf_cache = None;
+        self.caches.cf_inputs.grid.invalidate_viewport();
+        self.caches.cf_inputs.clear_sheet_lru();
+        *self.caches.view_axes_cache.borrow_mut() = None;
+        self.caches.normal_page_breaks.invalidate_layout_and_pivot_caches();
     }
 
     /// Dismiss transient pivot popups and resync the pivot sidebar with the live selection.
@@ -157,7 +157,7 @@ impl SheetApp {
             self.doc.view.sheet_views.remove(&deleted_id);
         }
         if is_sheet_tab {
-            self.selected_sheets.clear();
+            self.interaction.selected_sheets.clear();
             self.clear_internal_clip();
         }
         self.apply_tx_effects_internal(
@@ -438,7 +438,7 @@ impl SheetApp {
                         self.doc.view.extra_sel.clear();
                         self.sel = (row, col);
                         self.sel_end = (row, col);
-                        self.nav_rect = None;
+                        self.interaction.nav_rect = None;
                     }
                 }
                 None => {
@@ -452,7 +452,7 @@ impl SheetApp {
                         self.doc.view.extra_sel.clear();
                         self.sel = (row, col);
                         self.sel_end = (row, col);
-                        self.nav_rect = None;
+                        self.interaction.nav_rect = None;
                     }
                 }
             }

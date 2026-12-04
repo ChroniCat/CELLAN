@@ -141,7 +141,7 @@ impl SheetApp {
         let (tx, result) = mpsc::channel();
         let gate = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, self.sheet_idx)
             .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
-        self.bg_paste = Some(BackgroundPaste {
+        self.clipboard.bg_paste = Some(BackgroundPaste {
             target: SheetEditTarget::current(self, self.sel),
             gate,
             values_only,
@@ -151,19 +151,19 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_background_paste(&mut self) {
-        let Some(paste) = &self.bg_paste else { return };
+        let Some(paste) = &self.clipboard.bg_paste else { return };
         let result = match paste.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.bg_paste = None;
+                self.clipboard.bg_paste = None;
                 self.status = "后台粘贴任务已中断".into();
                 return;
             }
         };
         // A room commit and a parser completion can arrive between two UI polls.
         // Consume queued coordinate changes before validating the saved anchor.
-        let paste = self.bg_paste.take().unwrap();
+        let paste = self.clipboard.bg_paste.take().unwrap();
         if self.net.is_some() { self.poll_net(); }
         let valid = paste.gate.matches_sheet(self.doc_uid, &self.wb) == Some(self.sheet_idx)
             && self.sheet_idx == paste.target.sheet
@@ -200,7 +200,7 @@ impl SheetApp {
         let (r, c) = self.sel;
         let si = self.sheet_idx;
         let (clip_sheet, clip_rect, clip_cut, clip_merges, clip_filtered, range) = {
-            let Some(clip) = self.clip.as_ref() else { return };
+            let Some(clip) = self.clipboard.clip.as_ref() else { return };
             let Some(range) = clip.deferred.clone() else { return };
             (
                 clip.sheet,
@@ -211,7 +211,7 @@ impl SheetApp {
                 range,
             )
         };
-        if clip_cut && self.clip.as_ref().is_none_or(|clip| !self.cut_source_matches(clip)) {
+        if clip_cut && self.clipboard.clip.as_ref().is_none_or(|clip| !self.cut_source_matches(clip)) {
             self.status = "剪切源已更改，请重新剪切".into();
             return;
         }
@@ -232,18 +232,18 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
-        let movement = self.clip.as_ref().filter(|clip| clip.cut)
+        let movement = self.clipboard.clip.as_ref().filter(|clip| clip.cut)
             .map(|clip| super::cut::CutRange::new(clip, &self.wb, si, (r,c),
                 dest_rows.filtered.then(|| (0..h).map(|i|dest_rows.at(i)).collect())));
         if !values_only && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
-            let carries_threads = self.clip.as_ref().is_some_and(|clip| !self.resolve_clip_notes_for_paste(clip).1.is_empty());
+            let carries_threads = self.clipboard.clip.as_ref().is_some_and(|clip| !self.resolve_clip_notes_for_paste(clip).1.is_empty());
             if !self.thread_change_allowed(carries_threads) || !dest_rows.rects(c, target_rect.3).all(|rect| self.thread_rects_allowed(si, &[rect]))
                 || (clip_cut && !self.thread_rects_allowed(clip_sheet, &[clip_rect])) { return; }
         }
-        let carry_cf = !values_only && self.clip_cf.touches(&self.wb.sheet(si).cf,c,(h,w),(h,w),|i|dest_rows.at(i),false,None);
+        let carry_cf = !values_only && self.clipboard.clip_cf.touches(&self.wb.sheet(si).cf,c,(h,w),(h,w),|i|dest_rows.at(i),false,None);
         let at = |i| dest_rows.at(i);
         let size = (h, w);
-        let carry_dv = !values_only && self.clip_dv.touches(self.wb.sheet(si), c, size, size, at, false, None);
+        let carry_dv = !values_only && self.clipboard.clip_dv.touches(self.wb.sheet(si), c, size, size, at, false, None);
         if !self.can_move_validations(carry_dv, clip_cut.then_some(clip_sheet)) { return; }
         if carry_cf && !self.can_cut_rules(clip_cut.then_some(clip_sheet)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
@@ -503,7 +503,7 @@ impl SheetApp {
                         dst_sh.set_style_rect(r1, c1, r2, c2, sid);
                     }
                 }
-                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clip.as_ref().unwrap());
+                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(
                     si,
                     (r, c),
@@ -518,16 +518,16 @@ impl SheetApp {
                 );
             }
             if carry_cf {
-                self.clip_cf
+                self.clipboard.clip_cf
                     .paste(self.wb.sheet_mut(si), c, (h, w), (h, w), |i| dest_rows.at(i), false, None);
             }
             if carry_dv {
-                self.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
+                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
             }
             let label = if values_only { "粘贴数值" } else { "粘贴" };
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
-            self.last_paste = None;
+            self.editor.last_paste = None;
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
@@ -628,20 +628,20 @@ impl SheetApp {
                 }
             }
             if !values_only {
-                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clip.as_ref().unwrap());
+                let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(si, (r,c), Some(super::notes::NoteRows::Sparse(&dest_rows)),
                     h, w, h, w, &notes, &threads, None);
             }
             if carry_cf {
-                self.clip_cf.paste(self.wb.sheet_mut(si),c,(h,w),(h,w),|i| dest_rows.at(i),false,None);
+                self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),c,(h,w),(h,w),|i| dest_rows.at(i),false,None);
             }
             if carry_dv {
-                self.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
+                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), c, size, size, at, false, None);
             }
             let label = if values_only { "粘贴数值" } else { "粘贴" };
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
-            self.last_paste = None;
+            self.editor.last_paste = None;
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
@@ -734,7 +734,7 @@ impl SheetApp {
         let merge_edit = if values_only {
             None
         } else {
-            let cut_clip_ref = self.clip.as_ref().filter(|_| cut_keys.is_some());
+            let cut_clip_ref = self.clipboard.clip.as_ref().filter(|_| cut_keys.is_some());
             match self.paste_merge_edit(target_rect, &pasted_merges, cut_clip_ref, Some(&dest_rows)) {
                 Ok(edit) => edit,
                 Err(message) => {
@@ -853,7 +853,7 @@ impl SheetApp {
             self.paste_validations_with_history(c, size, size, at, movement.as_ref(), &mut move_refs);
         }
         let mut deferred_note_edit = if !values_only {
-            let (cn, ct, cut_rows) = if let Some(clip) = self.clip.as_ref() {
+            let (cn, ct, cut_rows) = if let Some(clip) = self.clipboard.clip.as_ref() {
                 let (cn, ct) = self.resolve_clip_notes_for_paste(clip);
                 (cn, ct, clip.source_rows.clone())
             } else {
@@ -937,7 +937,7 @@ impl SheetApp {
         } else {
             self.recalc_and_broadcast(&touched);
         }
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
@@ -1286,7 +1286,7 @@ impl SheetApp {
             }
         }
 
-        self.last_paste = None;
+        self.editor.last_paste = None;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
         if let Some(before_sheet) = before_cow {

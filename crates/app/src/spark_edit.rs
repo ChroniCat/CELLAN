@@ -97,7 +97,7 @@ impl SheetApp {
         } else {
             cell_name(r2, c2 + 1)
         };
-        self.spark_dlg = Some(SparkDlg {
+        self.dialogs.cell_sheet.spark_dlg = Some(SparkDlg {
             kind,
             source,
             location,
@@ -145,7 +145,7 @@ impl SheetApp {
             };
             (loc, src)
         };
-        self.spark_dlg = Some(SparkDlg {
+        self.dialogs.cell_sheet.spark_dlg = Some(SparkDlg {
             kind: sp.kind,
             source,
             location,
@@ -387,7 +387,7 @@ impl SheetApp {
 
     /// 「创建/编辑迷你图」对话框
     pub(super) fn spark_dialog(&mut self, ctx: &egui::Context) {
-        let Some(d0) = self.spark_dlg.clone() else { return };
+        let Some(d0) = self.dialogs.cell_sheet.spark_dlg.clone() else { return };
         let mut d = d0;
         let mut open = true;
         let mut ok = false;
@@ -537,15 +537,15 @@ impl SheetApp {
                         self.wb.sheet(self.sheet_idx).sparklines.len(),
                         self.wb.sheet(self.sheet_idx).sparklines_dirty
                     );
-                    self.spark_dlg = None;
+                    self.dialogs.cell_sheet.spark_dlg = None;
                 }
                 Err(e) => {
                     d.msg = e;
-                    self.spark_dlg = Some(d);
+                    self.dialogs.cell_sheet.spark_dlg = Some(d);
                 }
             }
         } else {
-            self.spark_dlg = if open { Some(d) } else { None };
+            self.dialogs.cell_sheet.spark_dlg = if open { Some(d) } else { None };
         }
     }
 }

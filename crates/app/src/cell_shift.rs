@@ -851,16 +851,16 @@ impl SheetApp {
                     net.release_lock(ls, lr, lc);
                 }
                 if self.is_on_edit_origin_doc()
-                    && self.edit_sheet.unwrap_or(self.sheet_idx) == ls
-                    && self.edit_sel == Some((lr, lc))
+                    && self.editor.edit_sheet.unwrap_or(self.sheet_idx) == ls
+                    && self.editor.edit_sel == Some((lr, lc))
                 {
                     if self.editing.take().is_some() {
                         cancelled_edit = true;
                     }
                     self.doc.collab.pending_edit = None;
-                    self.edit_doc_uid = None;
-                    self.edit_sel = None;
-                    self.edit_sheet = None;
+                    self.editor.edit_doc_uid = None;
+                    self.editor.edit_sel = None;
+                    self.editor.edit_sheet = None;
                 }
             }
         }
@@ -872,22 +872,22 @@ impl SheetApp {
                     net.release_lock(ls, lr, lc);
                 }
                 if self.is_on_edit_origin_doc()
-                    && self.edit_sheet.unwrap_or(self.sheet_idx) == ls
-                    && self.edit_sel == Some((lr, lc))
+                    && self.editor.edit_sheet.unwrap_or(self.sheet_idx) == ls
+                    && self.editor.edit_sel == Some((lr, lc))
                 {
                     if self.editing.take().is_some() {
                         cancelled_edit = true;
                     }
-                    self.edit_doc_uid = None;
-                    self.edit_sel = None;
-                    self.edit_sheet = None;
+                    self.editor.edit_doc_uid = None;
+                    self.editor.edit_sel = None;
+                    self.editor.edit_sheet = None;
                 }
             }
         }
         if self.is_on_edit_origin_doc() {
-            let edit_sheet = self.edit_sheet.unwrap_or(self.sheet_idx);
+            let edit_sheet = self.editor.edit_sheet.unwrap_or(self.sheet_idx);
             let active_edit_cell = self
-                .edit_sel
+                .editor.edit_sel
                 .or_else(|| self.editing.is_some().then_some(self.sel));
             if let Some((er, ec)) = active_edit_cell {
                 if touched_by_patch(edit_sheet, er, ec) {
@@ -895,9 +895,9 @@ impl SheetApp {
                         cancelled_edit = true;
                     }
                     self.doc.collab.pending_edit = None;
-                    self.edit_doc_uid = None;
-                    self.edit_sel = None;
-                    self.edit_sheet = None;
+                    self.editor.edit_doc_uid = None;
+                    self.editor.edit_sel = None;
+                    self.editor.edit_sheet = None;
                 }
             }
         }
@@ -1378,7 +1378,7 @@ impl SheetApp {
             self.doc.view.extra_sel.clear();
             self.sel = (patch.rect.0, patch.rect.1);
             self.sel_end = self.sel;
-            self.nav_rect = None;
+            self.interaction.nav_rect = None;
             self.ensure_visible();
         }
     }
@@ -1727,7 +1727,7 @@ impl SheetApp {
                 }
                 p.apply_metadata(&mut self.wb, forward, |s, r, c| !newer.contains(&(s, r, c)));
                 if p.uses_validations() {
-                    self.invalid_gen = u64::MAX;
+                    self.caches.invalid_gen = u64::MAX;
                 }
                 if local && !local_deltas.is_empty() {
                     self.record_revision(label, &local_deltas);
@@ -1892,9 +1892,9 @@ impl SheetApp {
                 self.doc.collab.requested_lock = map(lr, lc).map(|(nr, nc)| (ls, nr, nc));
             }
         }
-        if self.is_on_edit_origin_doc() && self.edit_sheet == Some(sheet) {
-            if let Some((er, ec)) = self.edit_sel {
-                self.edit_sel = map(er, ec);
+        if self.is_on_edit_origin_doc() && self.editor.edit_sheet == Some(sheet) {
+            if let Some((er, ec)) = self.editor.edit_sel {
+                self.editor.edit_sel = map(er, ec);
             }
         }
         let old_remote = std::mem::take(&mut self.doc.collab.remote);

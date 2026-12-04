@@ -952,7 +952,7 @@ impl SheetApp {
         if self.ai.bound_doc_uid == Some(self.doc_uid)
             && let Some(turn) = &self.ai.active_round
             && turn.awaiting_write_results
-            && turn.revision == (previous_gen, self.wb_epoch)
+            && turn.revision == (previous_gen, self.workspace.wb_epoch)
             && turn.gate.matches_workbook(self.doc_uid, &self.wb)
         {
             self.refresh_ai_baseline();
@@ -992,7 +992,7 @@ impl SheetApp {
     fn ai_adopt_pure_tab_reorder_if_allowed(&mut self, sheet_revs: &[(u64, String, u64)]) {
         let allow = self.ai.active_round.as_ref().is_some_and(|turn| {
             turn.gate.doc_uid == self.doc_uid
-                && turn.revision.1 == self.wb_epoch
+                && turn.revision.1 == self.workspace.wb_epoch
                 && !turn.gate.matches_workbook(self.doc_uid, &self.wb)
                 && turn.reads.is_empty()
                 && (turn.footprint.is_empty() || turn.awaiting_write_results)
@@ -1052,7 +1052,7 @@ impl SheetApp {
             reads: Vec::new(),
             awaiting_write_results: false,
             retry_check: Default::default(),
-            revision: (self.doc_gen, self.wb_epoch),
+            revision: (self.doc_gen, self.workspace.wb_epoch),
             gate: crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb),
             content_start: 0,
             reasoning_start: 0,
@@ -1100,7 +1100,7 @@ impl SheetApp {
     }
 
     fn launch_ai_round(&mut self) {
-        let revision = (self.doc_gen, self.wb_epoch);
+        let revision = (self.doc_gen, self.workspace.wb_epoch);
         let gate = crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb);
         let Some(turn) = self.ai.active_round.as_mut() else {
             return;
@@ -1197,7 +1197,7 @@ impl SheetApp {
                 if turn.cfg != self.ai.cfg {
                     return false;
                 }
-                let revision = (self.doc_gen, self.wb_epoch, self.wb.coord_epoch());
+                let revision = (self.doc_gen, self.workspace.wb_epoch, self.wb.coord_epoch());
                 if let Some((checked, valid)) = turn.retry_check.get()
                     && checked == revision
                 {
@@ -1215,7 +1215,7 @@ impl SheetApp {
             && self.ai.bound_doc_uid == Some(self.doc_uid)
             && self.ai.active_round.as_ref().is_some_and(|turn| {
                 if turn.cfg != self.ai.cfg
-                    || turn.revision.1 != self.wb_epoch
+                    || turn.revision.1 != self.workspace.wb_epoch
                     || !turn.gate.matches_workbook(self.doc_uid, &self.wb)
                 {
                     return false;
@@ -1223,7 +1223,7 @@ impl SheetApp {
                 if self.ai_sheet_by_identity(turn.view.sheet).is_none() {
                     return false;
                 }
-                let revision = (self.doc_gen, self.wb_epoch, self.wb.coord_epoch());
+                let revision = (self.doc_gen, self.workspace.wb_epoch, self.wb.coord_epoch());
                 if turn.revision == (revision.0, revision.1) {
                     return true;
                 }
@@ -1774,7 +1774,7 @@ impl SheetApp {
     }
 
     fn ai_validation_needs_calculation(&self, turn: &ActiveTurn) -> bool {
-        turn.revision.1 == self.wb_epoch
+        turn.revision.1 == self.workspace.wb_epoch
             && turn.gate.matches_workbook(self.doc_uid, &self.wb)
             && turn.revision.0 != self.doc_gen
             && self.ai_calculated_workbook().is_none()
@@ -2851,7 +2851,7 @@ impl SheetApp {
         let Some(turn) = self.ai.active_round.as_ref() else {
             return;
         };
-        let revision = (self.doc_gen, self.wb_epoch);
+        let revision = (self.doc_gen, self.workspace.wb_epoch);
         let gate = crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb);
         let updated = turn.revision != revision || turn.gate != gate || turn.awaiting_write_results;
         let mut shared_snaps = std::collections::HashMap::new();
@@ -2888,7 +2888,7 @@ impl SheetApp {
 
     /// Why the workbook no longer matches what this turn observed or prepared, if it doesn't.
     fn ai_turn_conflict(&self, turn: &ActiveTurn) -> Option<String> {
-        if turn.gate.doc_uid != self.doc_uid || turn.revision.1 != self.wb_epoch {
+        if turn.gate.doc_uid != self.doc_uid || turn.revision.1 != self.workspace.wb_epoch {
             return Some("工作簿在 AI 处理期间已重新载入".into());
         }
         if !turn.gate.matches_workbook(self.doc_uid, &self.wb) {
@@ -2933,7 +2933,7 @@ impl SheetApp {
         if let Some(conflict) = self.ai.active_round.as_ref().and_then(|t| self.ai_turn_conflict(t)) {
             return Err(conflict);
         }
-        let revision = (self.doc_gen, self.wb_epoch);
+        let revision = (self.doc_gen, self.workspace.wb_epoch);
         let gate = crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb);
         if let Some(turn) = self.ai.active_round.as_mut() {
             turn.revision = revision;
@@ -3353,7 +3353,7 @@ mod tests {
             reads: Vec::new(),
             awaiting_write_results: false,
             retry_check: Default::default(),
-            revision: (app.doc_gen, app.wb_epoch),
+            revision: (app.doc_gen, app.workspace.wb_epoch),
             gate: crate::bg_gate::CoordGate::workbook(app.doc_uid, &app.wb),
             content_start: 0,
             reasoning_start: 0,
@@ -4350,7 +4350,7 @@ impl SheetApp {
             reads: Vec::new(),
             awaiting_write_results: false,
             retry_check: Default::default(),
-            revision: (self.doc_gen, self.wb_epoch),
+            revision: (self.doc_gen, self.workspace.wb_epoch),
             gate: crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb),
             content_start: 0,
             reasoning_start: 0,

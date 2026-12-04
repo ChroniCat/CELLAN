@@ -5,7 +5,7 @@ use crate::*;
 impl SheetApp {
     /// 新建/编辑图表的对话框
     pub(crate) fn chart_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut ch) = self.chart_edit.take() else { return };
+        let Some(mut ch) = self.dialogs.collab_chart_app.chart_edit.take() else { return };
         let mut open = true;
         let mut ok = false;
         let mut cancel = false;
@@ -189,9 +189,9 @@ impl SheetApp {
                     ui.end_row();
                     ui.label("数据区域");
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut self.chart_src);
+                        ui.text_edit_singleline(&mut self.dialogs.collab_chart_app.chart_src);
                         if ui.small_button("重新读取").clicked() {
-                            self.chart_reload_src = true;
+                            self.dialogs.collab_chart_app.chart_reload_src = true;
                         }
                     });
                     ui.end_row();
@@ -245,9 +245,9 @@ impl SheetApp {
                     });
                 });
             });
-        if self.chart_reload_src {
-            self.chart_reload_src = false;
-            if let Some(rect) = sheetcore::table::parse_a1(&self.chart_src) {
+        if self.dialogs.collab_chart_app.chart_reload_src {
+            self.dialogs.collab_chart_app.chart_reload_src = false;
+            if let Some(rect) = sheetcore::table::parse_a1(&self.dialogs.collab_chart_app.chart_src) {
                 let name = self.wb.sheet(self.sheet_idx).name.clone();
                 let mut fresh = sheetcore::chart_write::chart_from_selection(
                     self.wb.sheet(self.sheet_idx),
@@ -271,7 +271,7 @@ impl SheetApp {
                     s2.color = ch.series.get(i).and_then(|x| x.color);
                 });
                 ch = fresh;
-                self.status = format!("已按 {} 重新读取数据", self.chart_src);
+                self.status = format!("已按 {} 重新读取数据", self.dialogs.collab_chart_app.chart_src);
             } else {
                 self.status = "数据区域格式不对，写 A1:C10 这样".into();
             }
@@ -279,13 +279,13 @@ impl SheetApp {
         if ok {
             self.commit_chart(ch);
         } else if !cancel && open {
-            self.chart_edit = Some(ch);
+            self.dialogs.collab_chart_app.chart_edit = Some(ch);
         }
     }
 
     /// 图表管理：改类型、删除
     pub(crate) fn chart_manager(&mut self, ctx: &egui::Context) {
-        if !self.chart_mgr {
+        if !self.dialogs.collab_chart_app.chart_mgr {
             return;
         }
         let mut open = true;
@@ -354,7 +354,7 @@ impl SheetApp {
             }
         }
         if !open {
-            self.chart_mgr = false;
+            self.dialogs.collab_chart_app.chart_mgr = false;
         }
     }
 }

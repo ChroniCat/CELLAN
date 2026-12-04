@@ -32,15 +32,15 @@ fn cell_anchor_in_sheet(sh: &sheetcore::Sheet, r: u32, c: u32) -> (u32, u32) {
 impl SheetApp {
     /// 记录最近颜色（去重，最多保留 8 个）
     pub(crate) fn push_recent_color(&mut self, rgb: [u8; 3]) {
-        self.recent_colors.retain(|x| *x != rgb);
-        self.recent_colors.insert(0, rgb);
-        self.recent_colors.truncate(8);
+        self.clipboard.recent_colors.retain(|x| *x != rgb);
+        self.clipboard.recent_colors.insert(0, rgb);
+        self.clipboard.recent_colors.truncate(8);
     }
 
     /// 立即套用填充颜色并记忆
     pub(crate) fn apply_fill_color(&mut self, rgb: Option<[u8; 3]>) {
         if let Some(c) = rgb {
-            self.last_fill_color = c;
+            self.clipboard.last_fill_color = c;
             self.push_recent_color(c);
         }
         self.apply_style(move |s| s.fill = rgb);
@@ -49,7 +49,7 @@ impl SheetApp {
 
     /// 立即套用字体颜色并记忆
     pub(crate) fn apply_font_color(&mut self, rgb: [u8; 3]) {
-        self.last_font_color = rgb;
+        self.clipboard.last_font_color = rgb;
         self.push_recent_color(rgb);
         self.apply_style(move |s| s.color = rgb);
         self.set_repeat_action(crate::RepeatAction::FontColor(rgb));
@@ -57,9 +57,9 @@ impl SheetApp {
 
     /// 聚光灯（阅读模式）开关，持久化到 UiPrefs
     pub(crate) fn toggle_spotlight(&mut self) {
-        self.prefs.spotlight = !self.prefs.spotlight;
-        self.prefs.save();
-        self.status = if self.prefs.spotlight {
+        self.app.prefs.spotlight = !self.app.prefs.spotlight;
+        self.app.prefs.save();
+        self.status = if self.app.prefs.spotlight {
             "已开启聚光灯（阅读模式）".into()
         } else {
             "已关闭聚光灯".into()
@@ -68,7 +68,7 @@ impl SheetApp {
 
     /// 拆分窗格开关：与冻结窗格互斥
     pub(crate) fn toggle_split_panes(&mut self) {
-        self.split_grids.remove(&(self.doc_uid, self.wb.sheet(self.sheet_idx).identity));
+        self.workspace.split_grids.remove(&(self.doc_uid, self.wb.sheet(self.sheet_idx).identity));
         if self.doc.view.split_panes.is_some() {
             self.doc.view.split_panes = None;
             self.doc.view.split_scroll = egui::Vec2::ZERO;
@@ -699,7 +699,7 @@ impl SheetApp {
             ed.caret = caret;
             ed.caret_override = Some(caret);
         }
-        self.pick_rect = preview_rect;
+        self.editor.pick_rect = preview_rect;
         if let Some((pr1, pc1, pr2, pc2)) = preview_rect {
             self.status = format!("确认汇总区域 {}:{}（按 Enter 提交，或拖动修改区域）", cell_name(pr1, pc1), cell_name(pr2, pc2));
         } else {
@@ -1167,7 +1167,7 @@ impl SheetApp {
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste(original, false, false);
             if submitted {
-                self.last_fill = None;
+                self.editor.last_fill = None;
             }
             return submitted;
         }
@@ -1199,7 +1199,7 @@ impl SheetApp {
                 None,
                 refs,
             );
-            self.invalid_gen = u64::MAX;
+            self.caches.invalid_gen = u64::MAX;
         } else {
             self.txn_end("智能填充", txn);
         }
@@ -1211,7 +1211,7 @@ impl SheetApp {
         self.doc_gen = self.doc_gen.wrapping_add(1);
         if record_last {
             let after_dv = std::sync::Arc::new(self.wb.sheet(si).dv.clone());
-            self.last_fill = Some(LastFillState {
+            self.editor.last_fill = Some(LastFillState {
                 src_rect: (r1, c1, r2, c2),
                 fill_rect,
                 target,
@@ -1230,14 +1230,14 @@ impl SheetApp {
 
     /// 切换「自动填充选项」并重算结果
     pub(crate) fn reapply_last_fill(&mut self, mode: FillMode) {
-        let Some(lf) = self.last_fill.take() else {
+        let Some(lf) = self.editor.last_fill.take() else {
             return;
         };
         if lf.sheet_idx != self.sheet_idx {
             return;
         }
         if !self.fill_source_available(lf.src_rect) {
-            self.last_fill = Some(lf);
+            self.editor.last_fill = Some(lf);
             return;
         }
         let si = self.sheet_idx;
@@ -1246,7 +1246,7 @@ impl SheetApp {
             return;
         }
         let restore_keys: Vec<_> = lf.before.iter().map(|&(r, c, _, _)| (r, c)).collect();
-        if !self.write_preflight(&restore_keys, "填充选项") { self.last_fill = Some(lf); return; }
+        if !self.write_preflight(&restore_keys, "填充选项") { self.editor.last_fill = Some(lf); return; }
         let prev_sel = (self.sel, self.sel_end);
         self.sel = (lf.src_rect.0, lf.src_rect.1);
         self.sel_end = (lf.src_rect.2, lf.src_rect.3);
@@ -1260,14 +1260,14 @@ impl SheetApp {
         if !ok {
             self.sel = prev_sel.0;
             self.sel_end = prev_sel.1;
-            self.last_fill = Some(lf);
+            self.editor.last_fill = Some(lf);
             return;
         }
         if self.net.is_some() || self.doc.collab.room_lost {
             self.sel = prev_sel.0;
             self.sel_end = prev_sel.1;
         } else {
-            self.last_fill = Some(LastFillState {
+            self.editor.last_fill = Some(LastFillState {
                 src_rect: lf.src_rect,
                 fill_rect: lf.fill_rect,
                 target: lf.target,
@@ -1284,7 +1284,7 @@ impl SheetApp {
 
     /// 切换浮动「粘贴选项」：0=保留源格式 1=仅值 2=仅公式 3=仅格式 4=转置 5=值和数字格式 6=值和源格式 7=无边框粘贴 8=保留源列宽 9=仅数据验证
     pub(crate) fn reapply_last_paste(&mut self, mode: u8) {
-        let Some(mut lp) = self.last_paste.take() else {
+        let Some(mut lp) = self.editor.last_paste.take() else {
             return;
         };
         if !lp.is_current(self) || lp.cells.is_empty() {
@@ -1293,7 +1293,7 @@ impl SheetApp {
         let si = lp.target.sheet;
         if mode == 9 && !lp.can_paste_validation_only(self.wb.sheet(si)) {
             self.status = "所选来源和目标均不包含数据验证".into();
-            self.last_paste = Some(lp);
+            self.editor.last_paste = Some(lp);
             return;
         }
         let (r0, c0, _, _) = lp.rect;
@@ -1316,7 +1316,7 @@ impl SheetApp {
         };
         let Some(dst_rows) = dst_rows else {
             self.status = "粘贴选项超出工作表边界".into();
-            self.last_paste = Some(lp);
+            self.editor.last_paste = Some(lp);
             return;
         };
         let keys = dst_rows.keys(c0, c0 + w as u32 - 1);
@@ -1331,7 +1331,7 @@ impl SheetApp {
         affected.sort_unstable();
         affected.dedup();
         if !self.write_preflight(&affected, "粘贴选项") {
-            self.last_paste = Some(lp);
+            self.editor.last_paste = Some(lp);
             return;
         }
         let wants_cf = matches!(mode, 0 | 3 | 4 | 6 | 7 | 8);
@@ -1347,7 +1347,7 @@ impl SheetApp {
             dv.changes(self.wb.sheet(si), c0, size, dst_rows, transpose, wants_dv)
         });
         if !self.can_paste_rules(change_cf) || !self.can_paste_validations_for_paste(change_dv || mode == 9) {
-            self.last_paste = Some(lp);
+            self.editor.last_paste = Some(lp);
             return;
         }
         if change_cf && lp.cf.as_ref().is_some_and(|r| r.expected.as_ref() != &self.wb.sheet(si).cf) {
@@ -1487,7 +1487,7 @@ impl SheetApp {
                 lp.before_declarations = before_declarations;
                 lp.popup_open = false;
                 if !self.submit_room_paste_with_badge(original, false, false, Some(lp)) {
-                    self.last_paste = previous_badge;
+                    self.editor.last_paste = previous_badge;
                 }
                 return;
             }
@@ -1501,7 +1501,7 @@ impl SheetApp {
             self.sel = (r0, c0);
             self.sel_end = (new_rect.2, new_rect.3);
         }
-        self.last_paste = Some(LastPasteState {
+        self.editor.last_paste = Some(LastPasteState {
             before_runs, declarations: lp.declarations,
             before_declarations,
             cf: lp.cf,

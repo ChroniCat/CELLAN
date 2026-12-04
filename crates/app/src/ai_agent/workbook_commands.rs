@@ -177,7 +177,7 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
         .ok_or("未找到指定工作表")?;
     let rect = checked_ai_range(text(args, "range")?).ok_or("range 必须是有效的 A1 范围")?;
     let (r1, c1, r2, c2) = rect;
-    if app.editing.is_some() || app.dv_alert.is_some() {
+    if app.editing.is_some() || app.editor.dv_alert.is_some() {
         return Err("请先完成当前单元格输入，再更改工作簿结构或规则".into());
     }
     let waiting_sync = if name == "manage_pivot" {

@@ -2168,7 +2168,7 @@ mod tests {
         let rect = (0, 0, 1_048_575, 2);
         app.wb.sheets[0].cols.set_many([(0, 74.0), (1, 90.0), (2, 66.0)]);
         let range = Arc::new(office_clipboard::delayed::Range::new(&app.wb, 0, rect));
-        app.clip = Some(Clip {
+        app.clipboard.clip = Some(Clip {
             sheet: 0,
             rect,
             deferred: Some(range),
@@ -2179,7 +2179,7 @@ mod tests {
             cut: false,
         });
         app.wb.sheets[0].cols.set(1, 160.0);
-        app.ps_kind = 5;
+        app.dialogs.cell_sheet.ps_kind = 5;
         app.sel = (80, 6);
         app.paste_special_apply_text(&ctx, None);
         assert_eq!(
@@ -2280,7 +2280,7 @@ mod tests {
         let _env = crate::test_env::TestEnv::new("million-hidden-nav");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.last_view = egui::vec2(1000.0, 720.0);
+        app.interaction.last_view = egui::vec2(1000.0, 720.0);
         {
             let sh = app.wb.sheet_mut(0);
             sh.rows.set_many((1..=600_000).map(|r| (r, 0.0)));
@@ -2434,7 +2434,7 @@ mod tests {
         };
         run_frame(&mut app);
         let key1 = app
-            .cf_inputs
+            .caches.cf_inputs
             .grid
             .viewport
             .key
@@ -2444,7 +2444,7 @@ mod tests {
         app.sel_end = (8, 5);
         run_frame(&mut app);
         let key2 = app
-            .cf_inputs
+            .caches.cf_inputs
             .grid
             .viewport
             .key
@@ -2465,7 +2465,7 @@ mod tests {
         );
         run_frame(&mut app);
         let key3 = app
-            .cf_inputs
+            .caches.cf_inputs
             .grid
             .viewport
             .key
@@ -2505,9 +2505,9 @@ mod tests {
         };
 
         run_frame(&mut app);
-        let k_before_filter = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let k_before_filter = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         let shapes_before: usize = app
-            .cf_inputs
+            .caches.cf_inputs
             .grid
             .viewport
             .body_batches
@@ -2518,9 +2518,9 @@ mod tests {
         app.sel = (0, 0);
         app.start_filter();
         run_frame(&mut app);
-        let k_after_filter = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let k_after_filter = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         let shapes_after: usize = app
-            .cf_inputs
+            .caches.cf_inputs
             .grid
             .viewport
             .body_batches
@@ -2535,10 +2535,10 @@ mod tests {
         // Page Layout mode (`view_mode = 2`): mutating `sh.page` without bumping `doc_gen` must invalidate viewport key
         app.doc.view.view_mode = 2;
         run_frame(&mut app);
-        let k_portrait = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let k_portrait = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         app.wb.sheet_mut(0).page.landscape = !app.wb.sheet(0).page.landscape;
         run_frame(&mut app);
-        let k_landscape = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let k_landscape = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         assert!(
             k_portrait != k_landscape,
             "page setup mutation in page_mode must invalidate ViewportCacheKey"
@@ -2583,11 +2583,11 @@ mod tests {
             });
         };
         run_frame(&mut app);
-        let k1 = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let k1 = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         // Flip header_row in-place without changing tables.len() or doc_gen
         app.wb.sheet_mut(0).tables[0].header_row = false;
         run_frame(&mut app);
-        let k2 = app.cf_inputs.grid.viewport.key.clone().unwrap();
+        let k2 = app.caches.cf_inputs.grid.viewport.key.clone().unwrap();
         assert!(
             k1.cell_epoch != k2.cell_epoch,
             "in-place table header_row flip must invalidate CellCacheEpoch"
@@ -2620,9 +2620,9 @@ mod tests {
             ..Default::default()
         };
         let v1 = app
-            .cf_inputs
+            .caches.cf_inputs
             .sparks
-            .get_or_load(&app.wb, 0, app.doc_gen, app.wb_epoch, &sp);
+            .get_or_load(&app.wb, 0, app.doc_gen, app.workspace.wb_epoch, &sp);
         assert_eq!(&*v1, &[Some(10.0), Some(20.0)]);
 
         app.wb.sheets[1].set(
@@ -2634,9 +2634,9 @@ mod tests {
             },
         );
         let v2 = app
-            .cf_inputs
+            .caches.cf_inputs
             .sparks
-            .get_or_load(&app.wb, 0, app.doc_gen, app.wb_epoch, &sp);
+            .get_or_load(&app.wb, 0, app.doc_gen, app.workspace.wb_epoch, &sp);
         assert_eq!(
             &*v2,
             &[Some(10.0), Some(99.0)],
@@ -2679,7 +2679,7 @@ mod tests {
         };
         run_frame(&mut app);
         let ptr1 = app
-            .cf_inputs
+            .caches.cf_inputs
             .charts
             .values()
             .next()
@@ -2688,7 +2688,7 @@ mod tests {
         app.sel = (4, 4);
         run_frame(&mut app);
         let ptr2 = app
-            .cf_inputs
+            .caches.cf_inputs
             .charts
             .values()
             .next()
@@ -2712,14 +2712,14 @@ mod tests {
         };
         run_compare(&mut app);
         let cmp_ptr1 = app
-            .normal_page_breaks
+            .caches.normal_page_breaks
             .compare_cf_inputs
             .as_ref()
             .map(|b| &**b as *const Rules as usize)
             .expect("compare Rules persisted");
         run_compare(&mut app);
         let cmp_ptr2 = app
-            .normal_page_breaks
+            .caches.normal_page_breaks
             .compare_cf_inputs
             .as_ref()
             .map(|b| &**b as *const Rules as usize)
@@ -2883,7 +2883,7 @@ mod tests {
         let sheet = &app.wb.sheets[0];
         for row in 0..4 {
             let expected = if row % 2 == 1 { "Sample Textiles \nSales" } else { "Sample Textiles  Sales" };
-            let galley = match &app.cf_inputs.grid.cells[&(row, 0)].text {
+            let galley = match &app.caches.cf_inputs.grid.cells[&(row, 0)].text {
                 PreparedText::Single { galley, .. } | PreparedText::Multiline { galley, .. }
                 | PreparedText::Rich { galley, .. } => galley,
                 _ => panic!("missing title at row {row}"),
@@ -2940,7 +2940,7 @@ mod tests {
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
         });
-        let cells = &app.cf_inputs.grid.cells;
+        let cells = &app.caches.cf_inputs.grid.cells;
         for r in 0..3 {
             let number = |col| match &cells[&(r, col)].text {
                 PreparedText::Accounting { right: Some(g), .. } | PreparedText::Single { galley: g, .. } => g.text(),
@@ -2975,7 +2975,7 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
             });
-            let cell = &app.cf_inputs.grid.cells[&(1, 0)];
+            let cell = &app.caches.cf_inputs.grid.cells[&(1, 0)];
             let PreparedText::Single { galley, .. } = &cell.text else { panic!("expected a single text run") };
             galley.clone()
         };
@@ -3159,18 +3159,18 @@ mod tests {
             });
         };
         run_frame(&mut app);
-        let before_count = app.cf_inputs.grid.cells.len();
+        let before_count = app.caches.cf_inputs.grid.cells.len();
         assert!(before_count >= 10, "expected prepared cells cached");
-        let a1_galley_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+        let a1_galley_ptr = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
             PreparedText::Single { galley: g, .. } => Arc::as_ptr(g) as usize,
             _ => panic!("expected single galley for A1"),
         };
 
         // 1. Simulate a background recalc tick (`cf_stats_gen = u64::MAX`) on a sheet with no CF rules.
-        app.cf_stats_gen = u64::MAX;
+        app.caches.cf_stats_gen = u64::MAX;
         app.doc_gen = app.doc_gen.wrapping_add(1);
         run_frame(&mut app);
-        let after_recalc_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+        let after_recalc_ptr = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
             PreparedText::Single { galley: g, .. } => Arc::as_ptr(g) as usize,
             _ => panic!("expected A1 galley retained after no-CF recalc"),
         };
@@ -3186,7 +3186,7 @@ mod tests {
         app.wb.sheet_mut(0).set_style(1, 1, sid);
         app.doc_gen = app.doc_gen.wrapping_add(1);
         run_frame(&mut app);
-        let after_style_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+        let after_style_ptr = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
             PreparedText::Single { galley: g, .. } => Arc::as_ptr(g) as usize,
             _ => panic!("expected A1 galley retained after B2 style edit"),
         };
@@ -3195,7 +3195,7 @@ mod tests {
             "1-cell format edit must retain unaffected PreparedCell galleys"
         );
         assert_eq!(
-            app.cf_inputs.grid.cells.get(&(1, 1)).unwrap().style_id,
+            app.caches.cf_inputs.grid.cells.get(&(1, 1)).unwrap().style_id,
             sid,
             "re-styled cell must rebuild with new style_id"
         );
@@ -3250,7 +3250,7 @@ mod tests {
         };
         run_frame(&mut app);
 
-        let a1 = app.cf_inputs.grid.cells.get(&(0, 0)).unwrap();
+        let a1 = app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap();
         assert!(a1.depends_on_row_neighbors, "long text cell should spill");
         let (a1_ptr, a1_spill_before) = match &a1.text {
             PreparedText::Single {
@@ -3259,14 +3259,14 @@ mod tests {
             _ => panic!("expected Single galley for A1"),
         };
         assert!(a1_spill_before.1 > 0.0, "A1 should spill right into empty B1");
-        let a2 = app.cf_inputs.grid.cells.get(&(1, 0)).unwrap();
+        let a2 = app.caches.cf_inputs.grid.cells.get(&(1, 0)).unwrap();
         assert!(a2.has_rich, "A2 should be marked rich");
         let a2_ptr = match &a2.text {
             PreparedText::Rich { galley, .. } => Arc::as_ptr(galley) as usize,
             _ => panic!("expected Rich galley for A2"),
         };
         assert!(
-            app.cf_inputs.grid.row_occupied_cols.contains_key(&0),
+            app.caches.cf_inputs.grid.row_occupied_cols.contains_key(&0),
             "row 0 occupancy should be cached after spilling cell"
         );
 
@@ -3280,15 +3280,15 @@ mod tests {
                 formula: None,
             },
         );
-        app.cf_inputs.grid.mark_cells_dirty([(5, 0)]);
+        app.caches.cf_inputs.grid.mark_cells_dirty([(5, 0)]);
         app.doc_gen = app.doc_gen.wrapping_add(1);
         run_frame(&mut app);
 
         assert!(
-            app.cf_inputs.grid.row_occupied_cols.contains_key(&0),
+            app.caches.cf_inputs.grid.row_occupied_cols.contains_key(&0),
             "single-cell commit on row 5 must NOT clear row 0 occupancy cache"
         );
-        let a1_ptr_after_r5 = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+        let a1_ptr_after_r5 = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
             PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
             _ => panic!("expected Single galley for A1"),
         };
@@ -3296,7 +3296,7 @@ mod tests {
             a1_ptr, a1_ptr_after_r5,
             "spilling cell on untouched row 0 must retain its Arc<Galley>"
         );
-        let a2_ptr_after_r5 = match &app.cf_inputs.grid.cells.get(&(1, 0)).unwrap().text {
+        let a2_ptr_after_r5 = match &app.caches.cf_inputs.grid.cells.get(&(1, 0)).unwrap().text {
             PreparedText::Rich { galley, .. } => Arc::as_ptr(galley) as usize,
             _ => panic!("expected Rich galley for A2"),
         };
@@ -3313,7 +3313,7 @@ mod tests {
         app.wb.sheet_mut(0).rich.insert((1, 0), vec![run_a2, run_b2]);
         app.doc_gen = app.doc_gen.wrapping_add(1);
         run_frame(&mut app);
-        let a2_ptr_after_rich_edit = match &app.cf_inputs.grid.cells.get(&(1, 0)).unwrap().text {
+        let a2_ptr_after_rich_edit = match &app.caches.cf_inputs.grid.cells.get(&(1, 0)).unwrap().text {
             PreparedText::Rich { galley, .. } => Arc::as_ptr(galley) as usize,
             _ => panic!("expected Rich galley for A2"),
         };
@@ -3335,7 +3335,7 @@ mod tests {
         app.doc_gen = app.doc_gen.wrapping_add(1);
         run_frame(&mut app);
         let (a1_ptr_after_block, a1_spill_after_block) =
-            match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
                 PreparedText::Single {
                     galley, spill_lr, ..
                 } => (Arc::as_ptr(galley) as usize, *spill_lr),
@@ -3363,11 +3363,11 @@ mod tests {
             },
         );
         app.wb.sheet_mut(0).set(0, 1, Cell::default());
-        app.cf_inputs.grid.mark_cells_dirty([(5, 0), (5, 1)]);
+        app.caches.cf_inputs.grid.mark_cells_dirty([(5, 0), (5, 1)]);
         app.doc_gen = app.doc_gen.wrapping_add(1);
         run_frame(&mut app);
         let (a1_ptr_after_unblock, a1_spill_after_unblock) =
-            match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
                 PreparedText::Single {
                     galley, spill_lr, ..
                 } => (Arc::as_ptr(galley) as usize, *spill_lr),
@@ -3418,18 +3418,18 @@ mod tests {
             });
         };
         run_frame(&mut app);
-        let a1_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+        let a1_ptr = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
             PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
             _ => panic!("expected Single galley for A1"),
         };
-        let a3_h_before = app.cf_inputs.grid.cells.get(&(2, 0)).unwrap().height_bits;
+        let a3_h_before = app.caches.cf_inputs.grid.cells.get(&(2, 0)).unwrap().height_bits;
 
         // Grow row 2 height (like autofit_row_for_wrap): row 0 galley stays intact, row 2 updates height!
         app.wb.sheet_mut(0).rows.set(2, 48.0);
         app.doc_gen = app.doc_gen.wrapping_add(1);
         run_frame(&mut app);
 
-        let a1_ptr_after = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+        let a1_ptr_after = match &app.caches.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
             PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
             _ => panic!("expected Single galley for A1"),
         };
@@ -3437,7 +3437,7 @@ mod tests {
             a1_ptr, a1_ptr_after,
             "row height change on row 2 must retain unaffected row 0 PreparedCell galley"
         );
-        let a3_h_after = app.cf_inputs.grid.cells.get(&(2, 0)).unwrap().height_bits;
+        let a3_h_after = app.caches.cf_inputs.grid.cells.get(&(2, 0)).unwrap().height_bits;
         assert_ne!(
             a3_h_before, a3_h_after,
             "resized row 2 must rebuild PreparedCell with updated height"
@@ -3476,7 +3476,7 @@ mod tests {
                 .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
         });
         for r in 0..5u32 {
-            match &app.cf_inputs.grid.cells.get(&(r, 0)).unwrap().text {
+            match &app.caches.cf_inputs.grid.cells.get(&(r, 0)).unwrap().text {
                 PreparedText::Accounting { fits, .. } => {
                     assert!(*fits, "wide accounting cell ({r}, 0) should fit without per-cell clip");
                 }
@@ -3484,7 +3484,7 @@ mod tests {
             }
         }
         assert_eq!(
-            app.cf_inputs.grid.viewport.body_batches.len(),
+            app.caches.cf_inputs.grid.viewport.body_batches.len(),
             1,
             "all 5 fitting accounting cells must batch into a single quadrant clip instead of splitting per cell"
         );

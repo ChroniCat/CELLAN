@@ -431,13 +431,13 @@ impl SheetApp {
         tile: (u32, u32),
     ) -> Option<LastPasteRules> {
         if !internal
-            || (self.clip_cf.is_empty() && self.wb.sheet(self.sheet_idx).cf.blocks.is_empty())
+            || (self.clipboard.clip_cf.is_empty() && self.wb.sheet(self.sheet_idx).cf.blocks.is_empty())
         {
             return None;
         }
         let original = std::sync::Arc::new(self.wb.sheet(self.sheet_idx).cf.clone());
         Some(LastPasteRules {
-            source: self.clip_cf.clone(),
+            source: self.clipboard.clip_cf.clone(),
             original: original.clone(),
             expected: original,
             tile,
@@ -457,7 +457,7 @@ impl SheetApp {
     }
 
     pub(super) fn can_cut_rules(&mut self, source: Option<usize>) -> bool {
-        if !self.clip_cf.is_empty()
+        if !self.clipboard.clip_cf.is_empty()
             && source.is_some_and(|si| {
                 self.wb
                     .sheet(si)
@@ -483,7 +483,7 @@ impl SheetApp {
         let si = self.sheet_idx;
         let before = self.wb.sheet(si).cf.clone();
         let cut = self.cut_rules();
-        self.clip_cf
+        self.clipboard.clip_cf
             .paste(self.wb.sheet_mut(si), col, tile, size, at, false, None);
         if let Some((source, old)) = cut
             && source != si
@@ -494,8 +494,8 @@ impl SheetApp {
     }
 
     pub(super) fn cut_rules(&mut self) -> Option<(usize, CfSheet)> {
-        let clip = self.clip.as_ref()?;
-        if !clip.cut || self.clip_cf.is_empty() {
+        let clip = self.clipboard.clip.as_ref()?;
+        if !clip.cut || self.clipboard.clip_cf.is_empty() {
             return None;
         }
         let (r, c, r2, c2) = clip.rect;

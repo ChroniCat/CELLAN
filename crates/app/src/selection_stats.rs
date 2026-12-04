@@ -558,29 +558,29 @@ impl SheetApp {
         use std::sync::atomic::Ordering;
         let sheet = self.wb.sheet(self.sheet_idx);
         let mut completed: Option<(u64, String)> = None;
-        if let Some(worker) = self.stats_worker.as_ref() {
+        if let Some(worker) = self.caches.stats_worker.as_ref() {
             while let Ok(msg) = worker.rx.try_recv() {
                 completed = Some(msg);
             }
         }
-        if let Some(job) = self.stats_job.as_mut() {
+        if let Some(job) = self.caches.stats_job.as_mut() {
             let current = job.key.current(self.doc_uid, sheet, rects, mask, Some(&job.snapshot));
             if !current {
                 job.cancel.store(true, Ordering::Relaxed);
-                self.stats_job = None;
+                self.caches.stats_job = None;
             } else if let Some((done_id, result)) = completed.filter(|(id, _)| *id == job.id) {
                 let _ = done_id;
-                let finished = self.stats_job.take().unwrap();
+                let finished = self.caches.stats_job.take().unwrap();
                 if !finished.cancel.load(Ordering::Relaxed) {
-                    self.stat_cache = Some((finished.key.clone(), result, Some(finished.snapshot.clone())));
+                    self.caches.stat_cache = Some((finished.key.clone(), result, Some(finished.snapshot.clone())));
                 }
             }
         }
         if mask == 0 || area == 0 { return String::new(); }
-        if let Some((key, result, snapshot)) = self.stat_cache.as_mut() {
+        if let Some((key, result, snapshot)) = self.caches.stat_cache.as_mut() {
             if key.current(self.doc_uid, sheet, rects, mask, snapshot.as_deref()) { return result.clone(); }
         }
-        if area > 4096 && self.stats_job.is_some() { return "计算中…".into(); }
+        if area > 4096 && self.caches.stats_job.is_some() { return "计算中…".into(); }
         let key = StatsKey {
             document: self.doc_uid, sheet: sheet.identity, cells: sheet.cell_version().clone(),
             rows: sheet.rows.revision(), visibility: (sheet.hidden_rows.revision(), sheet.hidden_rows_user.revision()),
@@ -588,13 +588,13 @@ impl SheetApp {
         };
         if area <= 4096 {
             let result = status_stats_rects(sheet, rects, mask);
-            self.stat_cache = Some((key, result.clone(), None));
+            self.caches.stat_cache = Some((key, result.clone(), None));
             return result;
         }
-        if self.stats_job.is_none() {
+        if self.caches.stats_job.is_none() {
             let snapshot = std::sync::Arc::new(sheet.selection_stats_snapshot_with_filter(stats_filters(sheet, rects).next().is_some()));
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let worker = self.stats_worker.get_or_insert_with(StatsWorker::new);
+            let worker = self.caches.stats_worker.get_or_insert_with(StatsWorker::new);
             let id = worker.submit(
                 snapshot.clone(),
                 rects.to_vec(),
@@ -602,7 +602,7 @@ impl SheetApp {
                 cancel.clone(),
                 ctx.clone(),
             );
-            self.stats_job = Some(StatsJob { id, key, snapshot, cancel });
+            self.caches.stats_job = Some(StatsJob { id, key, snapshot, cancel });
         }
         "计算中…".into()
     }

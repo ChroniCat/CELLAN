@@ -48,8 +48,8 @@ fn make_sales_workbook() -> Workbook {
 
 fn make_app_with_wb(wb: Workbook) -> SheetApp {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-    app.show_start = false;
-    app.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
     app.wb = wb;
     app.sheet_idx = 0;
     app.sel = (0, 0);
@@ -77,7 +77,7 @@ fn poll_all(apps: &mut [&mut SheetApp], mut cond: impl FnMut(&mut [&mut SheetApp
 
 fn start_room_host(wb: Workbook, site: u32, name: &str, pw: &str) -> (SheetApp, String) {
     let mut host = make_app_with_wb(wb);
-    host.my_name = name.into();
+    host.app.my_name = name.into();
     host.doc.collab.room_password = pw.into();
     let title = host.wb.title();
     let mut peer = Peer::new(site);
@@ -129,8 +129,8 @@ fn join_room_guest(
     doc_title: &str,
 ) -> SheetApp {
     let mut guest = make_app_with_wb(wb);
-    guest.my_name = name.into();
-    guest.join_addr = addr.into();
+    guest.app.my_name = name.into();
+    guest.dialogs.collab_chart_app.join_addr = addr.into();
     guest.doc.collab.room_password = pw.into();
     let net = net::join(site, name.into(), doc_title.into(), addr, pw.into())
         .expect("join test room");
@@ -627,12 +627,12 @@ fn pivot_collab_guest_delegated_save_covers_existing_and_new_sheet_pivots() {
     sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
 
     let mut host = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap());
-    host.my_name = "Host".into();
+    host.app.my_name = "Host".into();
     host.start_host();
     let info = session_lock::read(&path).expect("host lock card");
 
     let mut guest = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap());
-    guest.my_name = "Guest".into();
+    guest.app.my_name = "Guest".into();
     guest.join_lock(&info);
     poll_all(&mut [&mut host, &mut guest], |apps| {
         apps[1].doc.collab.joined_doc && !apps[1].doc.collab.in_snapshot

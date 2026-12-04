@@ -33,7 +33,7 @@ impl QueuedPaste {
 
 impl SheetApp {
     pub(crate) fn tab_has_queued_edits(&self, idx: usize) -> bool {
-        match &self.tabs[idx] {
+        match &self.workspace.tabs[idx] {
             crate::TabSlot::Active => !self.doc.collab.shift_intro.conditional_queue.is_empty(),
             crate::TabSlot::Parked(doc) => !doc.state.collab.shift_intro.conditional_queue.is_empty(),
         }
@@ -97,7 +97,7 @@ impl SheetApp {
         };
         if p.is_empty() {
             if !rich_edit {
-                self.last_paste = badge;
+                self.editor.last_paste = badge;
             }
             return true;
         }
@@ -182,7 +182,7 @@ impl SheetApp {
             id,
             phase,
             doc: self.doc_uid,
-            clipboard_generation: self.clip_generation,
+            clipboard_generation: self.clipboard.clip_generation,
             preserve_clipboard: false,
             patch,
             coord,
@@ -208,10 +208,10 @@ impl SheetApp {
                 && !pending.preserve_clipboard && !p.rich_edit && p.reorder_rect().is_none()
                 && phase == CellShiftPhase::Forward
             {
-                self.last_paste = pending.badge;
+                self.editor.last_paste = pending.badge;
                 if p.cut
                     && pending.doc == self.doc_uid
-                    && pending.clipboard_generation == self.clip_generation
+                    && pending.clipboard_generation == self.clipboard.clip_generation
                 {
                     self.clear_internal_clip();
                 }

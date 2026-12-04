@@ -65,8 +65,8 @@ fn formula(expression: &str) -> Cell {
 
 fn report_app(auto_refresh: bool) -> SheetApp {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
-    app.show_start = false;
-    app.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
     let data = &mut app.wb.sheets[0];
     data.name = "Data".into();
     data.set(0, 0, text("Region"));
@@ -126,7 +126,7 @@ fn pivot_refresh_keys_keep_fixed_ranges_and_target_the_selected_report() {
             ..Default::default()
         };
         let _ = ctx.run(raw, |ctx| app.handle_keys(ctx));
-        assert!(app.goto_dlg.is_none());
+        assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
     };
     app.sel = (10, 10);
     app.sel_end = app.sel;
@@ -639,7 +639,7 @@ fn pivot_custom_sort_preserves_report_amounts_and_drilldown_when_selection_overl
         app.sel_end = (2, col);
         app.status.clear();
         app.ribbon_action("MultiSort", &ctx);
-        if let Some(mut warn) = app.sort_warn_dlg.take() {
+        if let Some(mut warn) = app.dialogs.data.sort_warn_dlg.take() {
             assert_eq!(warn.current_rect, (1, col, 2, col));
             assert!(app.rect_overlaps_any_pivot(1, warn.expanded_rect));
             warn.expand = expand;
@@ -647,7 +647,7 @@ fn pivot_custom_sort_preserves_report_amounts_and_drilldown_when_selection_overl
         } else {
             assert_eq!(col, 1, "the adjacent ordinary column must offer the range choice");
         }
-        if let Some(mut dlg) = app.data_dlg.take() {
+        if let Some(mut dlg) = app.dialogs.data.data_dlg.take() {
             assert_eq!(dlg.keys[0].0, col);
             dlg.keys[0].1 = false;
             dlg.header = expand;
@@ -1008,7 +1008,7 @@ fn pivot_direct_grid_double_click_collapse_getpivotdata_inline_rename_and_preser
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     assert!(app.run_pivot_command("PivotToggleGenerateGetPivotData"));
-    assert!(!app.prefs.generate_getpivotdata);
+    assert!(!app.app.prefs.generate_getpivotdata);
     app.sel = (1, 6);
     app.sel_end = (1, 6);
     app.begin_edit(Some("=".into()));
@@ -1568,8 +1568,8 @@ fn pivot_default_destination_ignores_full_row_iv_styles_and_still_rejects_real_c
     let _env = TestEnv::new("pivot-ix1-iv-styles");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
-    app.show_start = false;
-    app.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
 
     let style_id = app.wb.styles.intern(sheetcore::style::CellStyle {
         fill: Some([245, 247, 250]),
@@ -1627,8 +1627,8 @@ fn pivot_default_destination_ignores_full_row_iv_styles_and_still_rejects_real_c
 
     // 4) D3:I10 data + full-row explicit styling across A1:IV20 -> must pick K3 (not IX3!)
     let mut app2 = SheetApp::new_with_context(&ctx, None);
-    app2.show_start = false;
-    app2.has_open_workbook = true;
+    app2.workspace.show_start = false;
+    app2.workspace.has_open_workbook = true;
     let st2 = app2.wb.styles.intern(sheetcore::style::CellStyle {
         fill: Some([240, 248, 255]),
         ..sheetcore::style::CellStyle::default_dark()

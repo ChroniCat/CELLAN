@@ -1788,7 +1788,7 @@ impl SheetApp {
                         && i.pointer.interact_pos().is_some_and(|p| hit_rect.contains(p))
                 });
                 if clicked_in_ai {
-                    self.filter_popup = None;
+                    self.dialogs.data.filter_popup = None;
                     if !self.finish_pending_edit() {
                         self.ai.status_hint = self.status.clone();
                         return;
@@ -6025,8 +6025,8 @@ mod grouped_undo_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.ai.open = false;
         assert!(app.ai.ai_panel_rect.is_none());
 
@@ -6052,7 +6052,7 @@ mod grouped_undo_tests {
             "{}",
             app.ai.status_hint
         );
-        assert!(app.dropped_workbooks.is_empty());
+        assert!(app.workspace.dropped_workbooks.is_empty());
         assert!(!app.status.contains("无法作为工作簿打开"), "{}", app.status);
 
         // 2) Hovering a directory over open AI panel renders drop-zone hint without width creep
@@ -6100,14 +6100,14 @@ mod grouped_undo_tests {
         );
 
         // 4) Dropping a regular .xlsx file still routes to workbook loader, NOT sandbox mounts
-        app.dialog_modal = true; // pause open_any so we can inspect dropped_workbooks queue
+        app.chrome.dialog_modal = true; // pause open_any so we can inspect dropped_workbooks queue
         let mut raw_xlsx = egui::RawInput::default();
         raw_xlsx.dropped_files.push(egui::DroppedFile {
             path: Some(wb_file.clone()),
             ..Default::default()
         });
         let _ = ctx.run(raw_xlsx, |ctx| app.open_dropped_workbooks(ctx));
-        assert_eq!(app.dropped_workbooks.front(), Some(&wb_file));
+        assert_eq!(app.workspace.dropped_workbooks.front(), Some(&wb_file));
         assert_eq!(app.ai.sandbox_mounts.len(), 2);
     }
 
@@ -6314,8 +6314,8 @@ mod grouped_undo_tests {
 
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.show_start = false;
-        app.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.ai.open = true;
 
         let base_raw = egui::RawInput {
@@ -6329,7 +6329,7 @@ mod grouped_undo_tests {
         let panel_rect = app.ai.ai_panel_rect.expect("ai_panel_rect populated");
 
         // 1) Dropping .xlsx + .png directly over AI panel attaches BOTH read-only (does NOT open workbook or insert grid image)
-        app.dialog_modal = true;
+        app.chrome.dialog_modal = true;
         let mut drop_ai = base_raw.clone();
         drop_ai.events.push(egui::Event::PointerMoved(panel_rect.center()));
         drop_ai.dropped_files.push(egui::DroppedFile {
@@ -6342,8 +6342,8 @@ mod grouped_undo_tests {
         });
         let _ = ctx.run(drop_ai, |ctx| app.open_dropped_workbooks(ctx));
         assert_eq!(app.ai.sandbox_mounts, vec![img_ai.clone(), wb_ai.clone()]);
-        assert!(app.dropped_workbooks.is_empty());
-        assert!(app.dropped_images.is_empty());
+        assert!(app.workspace.dropped_workbooks.is_empty());
+        assert!(app.workspace.dropped_images.is_empty());
         assert_eq!(app.ai.mount_hint_stats.image_count, 1);
         assert_eq!(app.ai.mount_hint_stats.table_count, 1);
 
@@ -6362,11 +6362,11 @@ mod grouped_undo_tests {
         });
         let _ = ctx.run(drop_grid, |ctx| app.open_dropped_workbooks(ctx));
         assert_eq!(app.ai.sandbox_mounts.len(), 2);
-        assert_eq!(app.dropped_workbooks.front(), Some(&wb_grid));
-        assert_eq!(app.dropped_images.len(), 1);
-        app.dropped_workbooks.clear();
-        app.dropped_images.clear();
-        app.dialog_modal = false;
+        assert_eq!(app.workspace.dropped_workbooks.front(), Some(&wb_grid));
+        assert_eq!(app.workspace.dropped_images.len(), 1);
+        app.workspace.dropped_workbooks.clear();
+        app.workspace.dropped_images.clear();
+        app.chrome.dialog_modal = false;
 
         // 3) Opening the compact `+` popup menu renders file/folder/export options with zero width creep
         app.ai.attach_menu_open = true;

@@ -26,11 +26,11 @@ mod tests {
         loop {
             app.refresh_diagnostics(ctx);
             if app
-                .diagnostics
+                .caches.diagnostics
                 .worker
                 .as_ref()
                 .is_none_or(|w| w.active.is_none())
-                && app.diagnostics.pending.is_none()
+                && app.caches.diagnostics.pending.is_none()
             {
                 break;
             }
@@ -49,32 +49,32 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.prepare_glow_open_workers(&ctx);
-        assert!(!app.diagnostics.is_busy());
-        assert!(app.diagnostics.worker.is_some());
-        let writer = app.revision_writer.handle.as_ref().unwrap().thread().id();
-        let monitor = app.session_monitor.as_ref().unwrap();
+        assert!(!app.caches.diagnostics.is_busy());
+        assert!(app.caches.diagnostics.worker.is_some());
+        let writer = app.app.revision_writer.handle.as_ref().unwrap().thread().id();
+        let monitor = app.app.session_monitor.as_ref().unwrap();
         assert!(monitor.last_cfg.path.is_none());
         app.prepare_glow_open_workers(&ctx);
 
         let path = env.path("first.xlsx");
         app.wb.path = Some(path.clone());
         app.tick_session_monitor(&ctx);
-        let monitor = app.session_monitor.as_ref().unwrap();
+        let monitor = app.app.session_monitor.as_ref().unwrap();
         assert_eq!(monitor.last_cfg.path.as_ref(), Some(&path));
         assert_eq!(monitor.last_cfg.doc_uid, app.doc_uid);
         app.record_revision("first edit", &[]);
-        app.revision_writer.flush();
-        assert_eq!(writer, app.revision_writer.handle.as_ref().unwrap().thread().id());
+        app.app.revision_writer.flush();
+        assert_eq!(writer, app.app.revision_writer.handle.as_ref().unwrap().thread().id());
         assert_eq!(sheetcore::revision::load_audit(&path, 500).len(), 1);
 
         for row in 0..1_000 {
             let value = if row == 3 { Value::Text("123".into()) } else { Value::Number(1.0) };
             app.wb.sheets[0].set(row, 0, Cell { value, formula: None });
         }
-        app.ec.background = true;
-        app.ec.check_text = true;
+        app.app.ec.background = true;
+        app.app.ec.check_text = true;
         settle(&mut app, &ctx);
-        assert!(app.error_marks.contains(&(3, 0)));
+        assert!(app.caches.error_marks.contains(&(3, 0)));
     }
 
     #[test]
@@ -103,11 +103,11 @@ mod tests {
         style.format = "@".into();
         let id = app.wb.styles.intern(style);
         app.wb.sheets[0].set_style(2, 0, id);
-        app.ec.background = true;
-        app.ec.check_text = true;
+        app.app.ec.background = true;
+        app.app.ec.check_text = true;
         for switch_sheet in [false, true] {
             app.refresh_diagnostics(&ctx);
-            let worker = app.diagnostics.worker.as_mut().unwrap();
+            let worker = app.caches.diagnostics.worker.as_mut().unwrap();
             let (deliver, temporary) = mpsc::channel();
             let original = std::mem::replace(&mut worker.outputs, temporary);
             let old = original
@@ -119,7 +119,7 @@ mod tests {
             app.doc_gen += 1;
             app.refresh_diagnostics(&ctx);
             assert!(
-                !app.diagnostics
+                !app.caches.diagnostics
                     .worker
                     .as_ref()
                     .unwrap()
@@ -133,7 +133,7 @@ mod tests {
                 app.sheet_idx = 1;
                 app.wb.sheets[1].set_style(3, 0, id);
                 app.refresh_diagnostics(&ctx); // Small-sheet diagnostics are immediate.
-                assert!(app.error_marks.contains(&(3, 0)));
+                assert!(app.caches.error_marks.contains(&(3, 0)));
             } else {
                 app.wb.names[0].2 = "A2".into();
                 app.wb.sheets[0].ignored_errors.insert((2, 0));
@@ -141,12 +141,12 @@ mod tests {
             }
             deliver.send(old).unwrap();
             app.refresh_diagnostics(&ctx);
-            assert!(!app.error_marks.contains(&(2, 0)));
-            assert!(app.cycles.is_empty());
+            assert!(!app.caches.error_marks.contains(&(2, 0)));
+            assert!(app.caches.cycles.is_empty());
             if switch_sheet {
-                assert!(app.error_marks.contains(&(3, 0)));
+                assert!(app.caches.error_marks.contains(&(3, 0)));
             }
-            app.diagnostics.worker.as_mut().unwrap().outputs = original;
+            app.caches.diagnostics.worker.as_mut().unwrap().outputs = original;
             settle(&mut app, &ctx);
             if !switch_sheet {
                 app.wb.names[0].2 = "A1".into();
@@ -181,10 +181,10 @@ mod tests {
             },
         );
         app.wb.names.push(("Target".into(), None, "A1".into()));
-        app.ec.background = true;
-        app.ec.check_text = true;
+        app.app.ec.background = true;
+        app.app.ec.check_text = true;
         settle(&mut app, &ctx);
-        assert_eq!(app.cycles, [(0, 0)]);
+        assert_eq!(app.caches.cycles, [(0, 0)]);
         app.wb.sheets[1].set(
             0,
             0,
@@ -196,27 +196,27 @@ mod tests {
         app.tasks.last_edit = Some(std::time::Instant::now());
         app.doc_gen += 1;
         settle(&mut app, &ctx);
-        assert!(app.diagnostics.pending.is_none());
+        assert!(app.caches.diagnostics.pending.is_none());
         assert_eq!(
-            app.diagnostics.seen.as_ref().unwrap().document_generation.0,
+            app.caches.diagnostics.seen.as_ref().unwrap().document_generation.0,
             app.doc_gen
         );
         app.wb.names[0].2 = "A2".into();
         app.doc_gen += 1;
         app.refresh_diagnostics(&ctx);
-        assert!(app.diagnostics.pending.is_some());
+        assert!(app.caches.diagnostics.pending.is_some());
         app.tasks.last_edit = None;
         settle(&mut app, &ctx);
-        assert!(app.cycles.is_empty());
+        assert!(app.caches.cycles.is_empty());
         let mut style = app.wb.styles.get(0).clone();
         style.format = "@".into();
         let style = app.wb.styles.intern(style);
         app.wb.sheets[0].set_style(2, 0, style);
         settle(&mut app, &ctx);
-        assert!(app.error_marks.contains(&(2, 0)));
+        assert!(app.caches.error_marks.contains(&(2, 0)));
         app.wb.sheets[0].ignored_errors.insert((2, 0));
         settle(&mut app, &ctx);
-        assert!(!app.error_marks.contains(&(2, 0)));
+        assert!(!app.caches.error_marks.contains(&(2, 0)));
     }
 
     #[test]
@@ -250,12 +250,12 @@ mod tests {
         style.format = "@".into();
         let text_sid = app.wb.styles.intern(style);
         app.wb.sheets[0].set_style(2, 0, text_sid);
-        app.ec.background = true;
-        app.ec.check_text = true;
+        app.app.ec.background = true;
+        app.app.ec.check_text = true;
 
         settle(&mut app, &ctx);
-        assert_eq!(app.cycles, [(0, 0)]);
-        assert!(app.error_marks.contains(&(2, 0)));
+        assert_eq!(app.caches.cycles, [(0, 0)]);
+        assert!(app.caches.error_marks.contains(&(2, 0)));
 
         // Ordinary non-coordinate edit on sheet 1 must NOT invalidate sheet-0 cached diagnostics.
         app.wb.sheets[1].set(
@@ -268,9 +268,9 @@ mod tests {
         );
         app.doc_gen += 1;
         app.refresh_diagnostics(&ctx);
-        assert_eq!(app.cycles, [(0, 0)]);
-        assert!(app.error_marks.contains(&(2, 0)));
-        assert!(app.diagnostics.pending.is_none());
+        assert_eq!(app.caches.cycles, [(0, 0)]);
+        assert!(app.caches.error_marks.contains(&(2, 0)));
+        assert!(app.caches.diagnostics.pending.is_none());
 
         // Trigger a background worker scan, hold its output, then advance wb.coord_epoch() on sheet 1.
         app.wb.sheets[0].set(
@@ -283,7 +283,7 @@ mod tests {
         );
         app.doc_gen += 1;
         app.refresh_diagnostics(&ctx);
-        let worker = app.diagnostics.worker.as_mut().unwrap();
+        let worker = app.caches.diagnostics.worker.as_mut().unwrap();
         let (deliver, temporary) = mpsc::channel();
         let original = std::mem::replace(&mut worker.outputs, temporary);
         let stale_out = original
@@ -296,16 +296,16 @@ mod tests {
         deliver.send(stale_out).unwrap();
         app.refresh_diagnostics(&ctx);
         // Stale cache retired immediately AND stale worker result from the old coord_epoch rejected!
-        assert!(app.cycles.is_empty());
-        assert!(app.error_marks.is_empty());
+        assert!(app.caches.cycles.is_empty());
+        assert!(app.caches.error_marks.is_empty());
 
         // Restoring worker outputs and settling recomputes fresh diagnostics at the new coord_epoch.
-        app.diagnostics.worker.as_mut().unwrap().outputs = original;
+        app.caches.diagnostics.worker.as_mut().unwrap().outputs = original;
         settle(&mut app, &ctx);
-        assert_eq!(app.cycles, [(0, 0)]);
-        assert!(app.error_marks.contains(&(2, 0)));
+        assert_eq!(app.caches.cycles, [(0, 0)]);
+        assert!(app.caches.error_marks.contains(&(2, 0)));
         assert_eq!(
-            app.diagnostics.marks.as_ref().unwrap().source.gate.coord_epoch,
+            app.caches.diagnostics.marks.as_ref().unwrap().source.gate.coord_epoch,
             app.wb.coord_epoch()
         );
     }
@@ -325,16 +325,16 @@ mod tests {
                 formula: Some("=A1".into()),
             },
         );
-        app.ec.background = true;
-        app.ec.check_text = true;
+        app.app.ec.background = true;
+        app.app.ec.check_text = true;
 
         app.refresh_diagnostics(&ctx);
         assert!(
-            app.diagnostics.worker.as_ref().is_some_and(|w| w.active.is_some()),
+            app.caches.diagnostics.worker.as_ref().is_some_and(|w| w.active.is_some()),
             "formula sheet must run diagnostics asynchronously"
         );
         settle(&mut app, &ctx);
-        assert_eq!(app.cycles, [(0, 0)]);
+        assert_eq!(app.caches.cycles, [(0, 0)]);
 
         // Switch to Sheet2 (plain small sheet -> immediate), stashing Sheet0 into LRU.
         app.sheet_idx = 1;
@@ -347,15 +347,15 @@ mod tests {
             },
         );
         app.refresh_diagnostics(&ctx);
-        assert!(app.cycles.is_empty());
-        assert_eq!(app.diagnostics.lru.len(), 1);
+        assert!(app.caches.cycles.is_empty());
+        assert_eq!(app.caches.diagnostics.lru.len(), 1);
 
         // Switch back to Sheet0: must restore directly from LRU with ZERO worker scan!
         app.sheet_idx = 0;
         app.refresh_diagnostics(&ctx);
-        assert_eq!(app.cycles, [(0, 0)]);
+        assert_eq!(app.caches.cycles, [(0, 0)]);
         assert!(
-            app.diagnostics.worker.as_ref().is_none_or(|w| w.active.is_none()),
+            app.caches.diagnostics.worker.as_ref().is_none_or(|w| w.active.is_none()),
             "returning to cached sheet must hit LRU in O(1) without spawning a background scan"
         );
     }
@@ -548,35 +548,35 @@ impl SheetApp {
             cells: sheet.cell_version().clone(),
         };
         let styles = sheet.display_style_revision();
-        let options = (self.ec.check_text, self.ec.check_errors);
+        let options = (self.app.ec.check_text, self.app.ec.check_errors);
         let observed = Observed {
             source: source.clone(),
-            document_generation: (self.doc_gen, self.wb_epoch),
+            document_generation: (self.doc_gen, self.workspace.wb_epoch),
             styles,
-            mark_options: (self.ec.background, options.0, options.1),
+            mark_options: (self.app.ec.background, options.0, options.1),
             ignored_count: sheet.ignored_errors.len(),
         };
         self.poll_diagnostic_worker(&observed);
-        if self.diagnostics.seen.as_ref() == Some(&observed) {
+        if self.caches.diagnostics.seen.as_ref() == Some(&observed) {
             return;
         }
         let stale = self
-            .diagnostics
+            .caches.diagnostics
             .marks
             .as_ref()
             .is_some_and(|m| m.source.gate.is_stale(self.doc_uid, &self.wb))
             || self
-                .diagnostics
+                .caches.diagnostics
                 .cycles
                 .as_ref()
                 .is_some_and(|c| c.source.gate.is_stale(self.doc_uid, &self.wb));
         let switched = self
-            .diagnostics
+            .caches.diagnostics
             .marks
             .as_ref()
             .is_some_and(|m| m.source.gate.sheet_idx != Some(self.sheet_idx))
             || self
-                .diagnostics
+                .caches.diagnostics
                 .cycles
                 .as_ref()
                 .is_some_and(|c| c.source.gate.sheet_idx != Some(self.sheet_idx));
@@ -587,7 +587,7 @@ impl SheetApp {
             self.stash_active_diagnostics_to_lru();
         }
         // Try O(1) LRU restoration when entering a sheet whose diagnostics were previously cached.
-        if self.diagnostics.marks.is_none() && self.diagnostics.cycles.is_none() {
+        if self.caches.diagnostics.marks.is_none() && self.caches.diagnostics.cycles.is_none() {
             self.restore_diagnostics_from_lru(sheet_id, &observed, &source);
         }
         let sheet = self.wb.sheet(self.sheet_idx);
@@ -597,23 +597,23 @@ impl SheetApp {
             || self.wb.names.len() > SYNC_LIMIT;
         // Completion wakes the UI. Its result is checked against live metadata,
         // so idle frames need no repeated name/format comparisons while it runs.
-        if async_scan && self.diagnostics.worker.as_ref().is_some_and(|w| w.active.is_some()) {
+        if async_scan && self.caches.diagnostics.worker.as_ref().is_some_and(|w| w.active.is_some()) {
             return;
         }
-        let need_marks = self.ec.background
+        let need_marks = self.app.ec.background
             && self
-                .diagnostics
+                .caches.diagnostics
                 .marks
                 .as_ref()
                 .is_none_or(|m| !m.matches(&observed, sheet));
         let need_cycles = self
-            .diagnostics
+            .caches.diagnostics
             .cycles
             .as_ref()
             .is_none_or(|c| !c.matches(&source, &self.wb));
         if !need_marks && !need_cycles {
-            self.diagnostics.seen = Some(observed);
-            self.diagnostics.pending = None;
+            self.caches.diagnostics.seen = Some(observed);
+            self.caches.diagnostics.pending = None;
             return;
         }
         let recent_edit = self
@@ -622,15 +622,15 @@ impl SheetApp {
             .is_some_and(|t| t.elapsed().as_millis() < 1_200);
         if (need_marks || need_cycles)
             && self
-                .diagnostics
+                .caches.diagnostics
                 .pending
                 .as_ref()
                 .is_none_or(|(p, _)| *p != source)
         {
-            self.diagnostics.pending = Some((source.clone(), std::time::Instant::now()));
+            self.caches.diagnostics.pending = Some((source.clone(), std::time::Instant::now()));
         }
         let pending_ready = self
-            .diagnostics
+            .caches.diagnostics
             .pending
             .as_ref()
             .is_some_and(|(_, t)| t.elapsed().as_millis() >= 1_200);
@@ -678,11 +678,11 @@ impl SheetApp {
                 stop: stop.clone(),
                 wake: ctx.clone(),
             };
-            let worker = self.diagnostics.worker.get_or_insert_with(Worker::new);
+            let worker = self.caches.diagnostics.worker.get_or_insert_with(Worker::new);
             if worker.input.send(Task::Scan(Box::new(scan))).is_ok() {
                 worker.active = Some((source, stop));
             } else {
-                self.diagnostics.worker = None;
+                self.caches.diagnostics.worker = None;
                 ctx.request_repaint();
             }
             return;
@@ -696,9 +696,9 @@ impl SheetApp {
                 options.1,
                 &AtomicBool::new(false),
             );
-            old.marks = std::mem::replace(&mut self.error_marks, positions);
-            self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
-            old.mark_key = self.diagnostics.marks.replace(Marks {
+            old.marks = std::mem::replace(&mut self.caches.error_marks, positions);
+            self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
+            old.mark_key = self.caches.diagnostics.marks.replace(Marks {
                 source: source.clone(),
                 styles,
                 options,
@@ -707,10 +707,10 @@ impl SheetApp {
         }
         if need_cycles {
             old.cycles = std::mem::replace(
-                &mut self.cycles,
+                &mut self.caches.cycles,
                 sheetcore::errors::find_cycles(&self.wb, self.sheet_idx),
             );
-            old.cycle_key = self.diagnostics.cycles.replace(Cycles {
+            old.cycle_key = self.caches.diagnostics.cycles.replace(Cycles {
                 source,
                 names: self.wb.names.clone(),
                 sheets: self
@@ -722,12 +722,12 @@ impl SheetApp {
             });
         }
         self.dispose_large_diagnostics(old);
-        self.diagnostics.seen = Some(observed);
-        self.diagnostics.pending = None;
+        self.caches.diagnostics.seen = Some(observed);
+        self.caches.diagnostics.pending = None;
     }
 
     fn poll_diagnostic_worker(&mut self, observed: &Observed) {
-        let Some(worker) = self.diagnostics.worker.as_mut() else {
+        let Some(worker) = self.caches.diagnostics.worker.as_mut() else {
             return;
         };
         let Some((source, stop)) = &worker.active else {
@@ -740,7 +740,7 @@ impl SheetApp {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.diagnostics.worker = None;
+                self.caches.diagnostics.worker = None;
                 return;
             }
         };
@@ -751,16 +751,16 @@ impl SheetApp {
                 !m.source.gate.is_stale(self.doc_uid, &self.wb)
                     && m.matches(observed, self.wb.sheet(self.sheet_idx))
             }) {
-                std::mem::swap(&mut out.marks, &mut self.error_marks);
-                self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
-                std::mem::swap(&mut out.mark_key, &mut self.diagnostics.marks);
+                std::mem::swap(&mut out.marks, &mut self.caches.error_marks);
+                self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
+                std::mem::swap(&mut out.mark_key, &mut self.caches.diagnostics.marks);
             }
             if out.cycle_key.as_ref().is_some_and(|c| {
                 !c.source.gate.is_stale(self.doc_uid, &self.wb)
                     && c.matches(&observed.source, &self.wb)
             }) {
-                std::mem::swap(&mut out.cycles, &mut self.cycles);
-                std::mem::swap(&mut out.cycle_key, &mut self.diagnostics.cycles);
+                std::mem::swap(&mut out.cycles, &mut self.caches.cycles);
+                std::mem::swap(&mut out.cycle_key, &mut self.caches.diagnostics.cycles);
             }
         }
         // The same worker drops rejected and replaced large results before it
@@ -770,38 +770,38 @@ impl SheetApp {
 
     fn stash_active_diagnostics_to_lru(&mut self) {
         let old_sheet_id = self
-            .diagnostics
+            .caches.diagnostics
             .marks
             .as_ref()
             .and_then(|m| m.source.gate.sheet_identity)
             .or_else(|| {
-                self.diagnostics
+                self.caches.diagnostics
                     .cycles
                     .as_ref()
                     .and_then(|c| c.source.gate.sheet_identity)
             });
-        let had_marks = !self.error_marks.is_empty();
+        let had_marks = !self.caches.error_marks.is_empty();
         let stashed = Results {
-            marks: std::mem::take(&mut self.error_marks),
-            cycles: std::mem::take(&mut self.cycles),
-            mark_key: self.diagnostics.marks.take(),
-            cycle_key: self.diagnostics.cycles.take(),
+            marks: std::mem::take(&mut self.caches.error_marks),
+            cycles: std::mem::take(&mut self.caches.cycles),
+            mark_key: self.caches.diagnostics.marks.take(),
+            cycle_key: self.caches.diagnostics.cycles.take(),
         };
         if had_marks {
-            self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
         }
-        self.diagnostics.seen = None;
+        self.caches.diagnostics.seen = None;
         let Some(sid) = old_sheet_id else {
             self.dispose_large_diagnostics(stashed);
             return;
         };
-        if let Some(pos) = self.diagnostics.lru.iter().position(|(id, _)| *id == sid) {
-            let (_, replaced) = self.diagnostics.lru.remove(pos);
+        if let Some(pos) = self.caches.diagnostics.lru.iter().position(|(id, _)| *id == sid) {
+            let (_, replaced) = self.caches.diagnostics.lru.remove(pos);
             self.dispose_large_diagnostics(replaced);
         }
-        self.diagnostics.lru.push((sid, stashed));
-        while self.diagnostics.lru.len() > DIAG_LRU_CAP {
-            let (_, evicted) = self.diagnostics.lru.remove(0);
+        self.caches.diagnostics.lru.push((sid, stashed));
+        while self.caches.diagnostics.lru.len() > DIAG_LRU_CAP {
+            let (_, evicted) = self.caches.diagnostics.lru.remove(0);
             self.dispose_large_diagnostics(evicted);
         }
     }
@@ -813,14 +813,14 @@ impl SheetApp {
         source: &SheetCells,
     ) {
         let Some(pos) = self
-            .diagnostics
+            .caches.diagnostics
             .lru
             .iter()
             .position(|(id, _)| *id == sheet_id)
         else {
             return;
         };
-        let (_, mut cached) = self.diagnostics.lru.remove(pos);
+        let (_, mut cached) = self.caches.diagnostics.lru.remove(pos);
         let entry_stale = cached
             .mark_key
             .as_ref()
@@ -831,34 +831,34 @@ impl SheetApp {
                 .is_some_and(|c| c.source.gate.is_stale(self.doc_uid, &self.wb));
         if !entry_stale {
             let sheet = self.wb.sheet(self.sheet_idx);
-            if self.ec.background
+            if self.app.ec.background
                 && cached
                     .mark_key
                     .as_ref()
                     .is_some_and(|m| m.matches(observed, sheet))
             {
-                let will_have = !cached.marks.is_empty() || !self.error_marks.is_empty();
-                std::mem::swap(&mut cached.marks, &mut self.error_marks);
+                let will_have = !cached.marks.is_empty() || !self.caches.error_marks.is_empty();
+                std::mem::swap(&mut cached.marks, &mut self.caches.error_marks);
                 if will_have {
-                    self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+                    self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
                 }
-                self.diagnostics.marks = cached.mark_key.take();
+                self.caches.diagnostics.marks = cached.mark_key.take();
             }
             if cached
                 .cycle_key
                 .as_ref()
                 .is_some_and(|c| c.matches(source, &self.wb))
             {
-                std::mem::swap(&mut cached.cycles, &mut self.cycles);
-                self.diagnostics.cycles = cached.cycle_key.take();
+                std::mem::swap(&mut cached.cycles, &mut self.caches.cycles);
+                self.caches.diagnostics.cycles = cached.cycle_key.take();
             }
         }
         self.dispose_large_diagnostics(cached);
     }
 
     fn purge_stale_diagnostic_lru(&mut self) {
-        let mut kept = Vec::with_capacity(self.diagnostics.lru.len());
-        let drained = std::mem::take(&mut self.diagnostics.lru);
+        let mut kept = Vec::with_capacity(self.caches.diagnostics.lru.len());
+        let drained = std::mem::take(&mut self.caches.diagnostics.lru);
         for (sid, entry) in drained {
             let stale = entry
                 .mark_key
@@ -874,22 +874,22 @@ impl SheetApp {
                 kept.push((sid, entry));
             }
         }
-        self.diagnostics.lru = kept;
+        self.caches.diagnostics.lru = kept;
     }
 
     fn retire_diagnostics(&mut self) {
-        let had_marks = !self.error_marks.is_empty();
+        let had_marks = !self.caches.error_marks.is_empty();
         let old = Results {
-            marks: std::mem::take(&mut self.error_marks),
-            cycles: std::mem::take(&mut self.cycles),
-            mark_key: self.diagnostics.marks.take(),
-            cycle_key: self.diagnostics.cycles.take(),
+            marks: std::mem::take(&mut self.caches.error_marks),
+            cycles: std::mem::take(&mut self.caches.cycles),
+            mark_key: self.caches.diagnostics.marks.take(),
+            cycle_key: self.caches.diagnostics.cycles.take(),
         };
         if had_marks {
-            self.error_marks_rev = self.error_marks_rev.wrapping_add(1);
+            self.caches.error_marks_rev = self.caches.error_marks_rev.wrapping_add(1);
         }
         self.dispose_large_diagnostics(old);
-        self.diagnostics.seen = None;
+        self.caches.diagnostics.seen = None;
     }
 
     fn dispose_large_diagnostics(&self, old: Results) {
@@ -904,7 +904,7 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|c| c.names.len() > SYNC_LIMIT)
         {
-            if let Some(w) = &self.diagnostics.worker {
+            if let Some(w) = &self.caches.diagnostics.worker {
                 let _ = w.input.send(Task::Dispose(old));
             }
         }

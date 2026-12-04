@@ -24,7 +24,7 @@ impl SheetApp {
             )
             .intersect(painter.clip_rect());
             let cell_visual_rect = |rr: u32, cc: u32| -> Rect {
-                if let Some((r1, c1, r2, c2)) = self.cf_inputs.merges.at(rr, cc) {
+                if let Some((r1, c1, r2, c2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                     let x0 = view.x.position(c1);
                     let y0 = view.y.position(r1);
                     let x1 = view.x.position(c2) + cols.size(c2);
@@ -45,7 +45,7 @@ impl SheetApp {
                         let hc = view.x.index_at(hp.x);
                         let hr = view.y.index_at(hp.y);
                         let (ar, ac) = self
-                            .cf_inputs
+                            .caches.cf_inputs
                             .merges
                             .at(hr, hc)
                             .map(|(r1, c1, _, _)| (r1, c1))
@@ -533,8 +533,8 @@ impl SheetApp {
                     view.x.frozen_index,
                     view.x.body_start,
                     view.y.body_start,
-                    self.paint_scale,
-                    readonly || self.dialog_modal,
+                    self.interaction.paint_scale,
+                    readonly || self.chrome.dialog_modal,
                 );
             }
         }

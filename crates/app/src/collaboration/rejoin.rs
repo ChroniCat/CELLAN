@@ -252,9 +252,9 @@ impl SheetApp {
                     sheetcore::sync::shift_structural_coord(lr, lc, op).map(|(nr, nc)| (ls, nr, nc));
             }
         }
-        if self.edit_sheet == Some(sheet) {
-            if let Some((er, ec)) = self.edit_sel {
-                self.edit_sel = sheetcore::sync::shift_structural_coord(er, ec, op);
+        if self.editor.edit_sheet == Some(sheet) {
+            if let Some((er, ec)) = self.editor.edit_sel {
+                self.editor.edit_sel = sheetcore::sync::shift_structural_coord(er, ec, op);
             }
         }
         let old_remote = std::mem::take(&mut self.doc.collab.remote);

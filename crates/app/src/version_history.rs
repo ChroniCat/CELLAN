@@ -577,7 +577,7 @@ impl SheetApp {
         if let Some(notice) = warning(self.doc_uid, &mut self.tasks) {
             self.set_notice(notice);
         }
-        for tab in &mut self.tabs {
+        for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab
                 && let Some(notice) = warning(doc.core.doc_uid, &mut doc.core.tasks)
             {

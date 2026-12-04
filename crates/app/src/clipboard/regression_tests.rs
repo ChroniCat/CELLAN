@@ -29,7 +29,7 @@ fn paste(
     app.sel = (source.0, source.1);
     app.sel_end = (source.2, source.3);
     app.clip_copy(cut, &egui::Context::default());
-    let text = app.clip_stamp.clone();
+    let text = app.clipboard.clip_stamp.clone();
     app.switch_sheet_view(to_sheet);
     app.sel = dest;
     app.sel_end = dest;
@@ -64,8 +64,8 @@ fn clipboard_data_validation_copies_empty_dropdown_and_persists_it() {
         assert!(!dv::validate_wb(&app.wb, 0, pasted, &Value::Text("无效".into()), r, 14, |_, _, _| unreachable!()));
     }
     app.dv_open_for_selection();
-    assert_eq!(app.dv_open, Some((12, 14)));
-    assert_eq!(app.dv_cache, ["普通常规", "普通常规1"]);
+    assert_eq!(app.interaction.dv_open, Some((12, 14)));
+    assert_eq!(app.caches.dv_cache, ["普通常规", "普通常规1"]);
     assert!(app.dv_pick_apply(12, 14, "普通常规1"));
     let path = env.path("dropdown.xlsx");
     sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
@@ -154,11 +154,11 @@ fn clipboard_data_validation_protection_and_room_preflight_precede_cell_writes()
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Empty);
     app.wb.sheet_mut(1).protection = None;
     app.doc.collab.room_lost = true;
-    app.clip_paste(false, app.clip_stamp.clone());
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
     assert!(app.status.contains("协作房间"), "{}", app.status);
     assert!(app.wb.sheet(1).dv.is_empty());
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Empty);
-    app.clip_paste(true, app.clip_stamp.clone());
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(9.0));
     assert!(app.wb.sheet(1).dv.is_empty());
 }
@@ -181,7 +181,7 @@ fn clipboard_dynamic_formula_survives_copy_save_and_undo() {
     app.sel = (0,6);
     app.sel_end = (0,7);
     app.clip_copy(false,&ctx);
-    let text = app.clip_stamp.clone();
+    let text = app.clipboard.clip_stamp.clone();
     app.wb.sheet_mut(0).set_dynamic_formula_declaration(0,6,false);
     app.switch_sheet_view(1);
     app.sel = (0,11);
@@ -236,9 +236,9 @@ fn clipboard_dynamic_formula_preserves_cut_and_transposed_formula_paste() {
     app.clip_copy(false, &ctx);
     app.sel = (2, 0);
     app.sel_end = app.sel;
-    app.ps_transpose = true;
-    app.ps_kind = 2;
-    app.paste_special_apply_text(&ctx, app.clip_stamp.clone());
+    app.dialogs.cell_sheet.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
     assert!(!app.wb.sheet(0).is_declared_dynamic_formula(2, 0));
     assert!(app.wb.sheet(0).is_declared_dynamic_formula(3, 0));
     assert_eq!(app.wb.sheet(0).formula_of(3, 0), Some("=C4+1"));
@@ -284,10 +284,10 @@ fn large_filtered_selection_tiles_only_visible_rows_for_normal_and_special_paste
         app.sel = (0, 1);
         app.sel_end = (last, 1);
         if special {
-            app.ps_kind = 2;
-            app.paste_special_apply_text(&ctx, app.clip_stamp.clone());
+            app.dialogs.cell_sheet.ps_kind = 2;
+            app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
         } else {
-            app.clip_paste(false, app.clip_stamp.clone());
+            app.clip_paste(false, app.clipboard.clip_stamp.clone());
         }
         let sh = app.wb.sheet(0);
         assert_eq!(sh.value(0, 1), Value::Number(19.0), "{}", app.status);
@@ -506,7 +506,7 @@ fn cut_reference_conflicts_leave_values_history_and_clipboard_intact() {
     assert_eq!(app.doc.collab.shift_intro.conditional_queue.len(),1,"{}",app.status);
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.0));
     assert_eq!(app.undo.depth(), history);
-    assert!(app.clip.as_ref().is_some_and(|clip| clip.cut));
+    assert!(app.clipboard.clip.as_ref().is_some_and(|clip| clip.cut));
     drop(app);
     // A previous local cut still requires its exact source/target values to undo.
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
@@ -564,11 +564,11 @@ fn eager_cut_does_not_clear_peer_edits_and_ignores_formula_cache_changes() {
     app.sel = (0, 1);
     app.sel_end = app.sel;
     let history = app.undo.depth();
-    app.clip_paste(false, app.clip_stamp.clone());
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(99.0));
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
     assert_eq!(app.undo.depth(), history);
-    assert!(app.clip.as_ref().is_some_and(|c| c.cut));
+    assert!(app.clipboard.clip.as_ref().is_some_and(|c| c.cut));
     assert!(app.status.contains("剪切源已更改"));
 
     app.net = None;
@@ -583,7 +583,7 @@ fn eager_cut_does_not_clear_peer_edits_and_ignores_formula_cache_changes() {
     app.recalc_all_and_deps_adaptive();
     app.sel = (0, 1);
     app.sel_end = app.sel;
-    app.clip_paste(false, app.clip_stamp.clone());
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(2.0));
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
 }
@@ -621,7 +621,7 @@ fn filtered_eager_cut_validates_visible_notes_and_explicit_styles_before_clearin
         }
         app.sel = (5, 1);
         app.sel_end = app.sel;
-        app.clip_paste(false, app.clip_stamp.clone());
+        app.clip_paste(false, app.clipboard.clip_stamp.clone());
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.0));
         assert_eq!(app.wb.sheet(0).value(5, 1), Value::Empty);
         assert!(app.status.contains("剪切源已更改"));
@@ -647,7 +647,7 @@ fn filtered_menu_paste_and_floating_options_preserve_skipped_rows() {
     app.clip_copy(false, &ctx);
     app.sel = (2, 2);
     app.sel_end = app.sel;
-    app.apply_wps_paste_variant_rich(PasteMode::Formulas, app.clip_stamp.clone(), None);
+    app.apply_wps_paste_variant_rich(PasteMode::Formulas, app.clipboard.clip_stamp.clone(), None);
     assert_eq!(app.wb.sheet(0).formula_of(4, 2), Some("=C4"));
     assert_eq!(app.sel_end, (4, 2));
     // A floating option switches the cells actually pasted, even if the gap becomes visible.
@@ -680,7 +680,7 @@ fn filtered_menu_paste_and_floating_options_preserve_skipped_rows() {
     app.wb.sheet_mut(0).hidden_rows.insert(last);
     app.sel = (last - 1, 1);
     app.sel_end = app.sel;
-    app.apply_wps_paste_variant_rich(PasteMode::Values, app.clip_stamp.clone(), None);
+    app.apply_wps_paste_variant_rich(PasteMode::Values, app.clipboard.clip_stamp.clone(), None);
     assert!(app.status.contains("上限"));
     assert_eq!(app.wb.sheet(0).value(last - 1, 1), Value::Empty);
 }
@@ -798,7 +798,7 @@ fn filtered_cut_tracks_reordered_source_and_refuses_removed_or_replaced_sheet() 
             app.sel=(0,0); app.sel_end=(height-1,0);
             crate::clear_test_clipboard();
             app.clip_copy(true,&ctx);
-            let stamp=app.clip_stamp.clone();
+            let stamp=app.clipboard.clip_stamp.clone();
             if removed {
                 let mut replacement=Sheet::new("Sheet1");
                 replacement.set(0,0,number(11.0));
@@ -833,7 +833,7 @@ fn filtered_cut_refuses_rows_hidden_after_cut() {
     app.sel=(0,0); app.sel_end=(2,0);
     crate::clear_test_clipboard();
     app.clip_copy(true,&ctx);
-    let stamp=app.clip_stamp.clone();
+    let stamp=app.clipboard.clip_stamp.clone();
     app.wb.sheet_mut(0).hidden_rows.insert(2);
     app.sel=(3,2); app.sel_end=app.sel;
     app.clip_paste(false,stamp);
@@ -879,7 +879,7 @@ fn rich_cut_moves_runs_and_restores_same_text_destination_with_undo_and_redo() {
         crate::clear_test_clipboard();
         app.sel=(0,0);app.sel_end=(height-1,0);
         app.clip_copy(true,&ctx);
-        let stamp=app.clip_stamp.clone();
+        let stamp=app.clipboard.clip_stamp.clone();
         app.wb.sheet_mut(1).rich.insert((0,0),runs(false));
         app.sel=(0,4);app.sel_end=app.sel;
         app.clip_paste(false,stamp);
@@ -984,9 +984,9 @@ fn paste_plain_source_removes_destination_rules_only_for_written_cells() {
         if special {
             app.sel=(0,0); app.sel_end=(2,0);
             app.clip_copy(false,&ctx);
-            let stamp = app.clip_stamp.clone();
+            let stamp = app.clipboard.clip_stamp.clone();
             app.switch_sheet_view(1); app.sel=(0,3); app.sel_end=app.sel;
-            app.ps_kind=3; app.ps_skip_blanks=true;
+            app.dialogs.cell_sheet.ps_kind=3; app.dialogs.cell_sheet.ps_skip_blanks=true;
             app.paste_special_apply_text(&ctx,stamp);
         } else { paste(&mut app,(0,0,2,0),1,(0,3),false); }
         let remaining=&app.wb.sheet(1).cf.blocks[0];
@@ -1084,7 +1084,7 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
     app.clip_copy(false, &ctx);
     app.sel = (1, 1);
     app.sel_end = app.sel;
-    app.clip_paste(true, app.clip_stamp.clone());
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
     check(&app, 1, &plain);
     for (mode, expected) in [(6, &source), (1, &plain), (2, &plain), (0, &source), (5, &plain)] {
         app.reapply_last_paste(mode);
@@ -1098,15 +1098,15 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
         let row = 2 + i as u32;
         app.sel = (row, 1);
         app.sel_end = app.sel;
-        app.apply_wps_paste_variant_rich(mode, app.clip_stamp.clone(), None);
+        app.apply_wps_paste_variant_rich(mode, app.clipboard.clip_stamp.clone(), None);
         check(&app, row, expected);
     }
     for (i, kind) in [1, 2, 6, 7].into_iter().enumerate() {
         let row = 10 + i as u32;
         app.sel = (row, 1);
         app.sel_end = app.sel;
-        app.ps_kind = kind;
-        app.paste_special_apply_text(&ctx, app.clip_stamp.clone());
+        app.dialogs.cell_sheet.ps_kind = kind;
+        app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
         check(&app, row, &plain);
     }
 
@@ -1120,7 +1120,7 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
     };
     app.sel = (20, 1);
     app.sel_end = app.sel;
-    app.clip_paste(true, app.clip_stamp.clone());
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
     check(&app, 20, &plain);
     app.do_undo(false);
     check(&app, 20, &source);
@@ -1143,7 +1143,7 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
     app.wb.sheet_mut(0).rich.insert((21, 1), edited_runs.clone());
     app.sel = (21, 1);
     app.sel_end = app.sel;
-    app.clip_paste(true, app.clip_stamp.clone());
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
     app.reapply_last_paste(3);
     assert_eq!(app.wb.sheet(0).rich.get(&(21, 1)), Some(&edited_runs));
     app.do_undo(false);
@@ -1155,7 +1155,7 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
     app.wb.sheet_mut(0).set(22, 1, source.clone());
     app.sel = (22, 1);
     app.sel_end = app.sel;
-    app.clip_paste(true, app.clip_stamp.clone());
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
     let newer = vec![RichRun { italic: true, ..RichRun::plain("日本") }];
     app.wb.sheet_mut(0).rich.insert((22, 1), newer.clone());
     app.do_undo(false);
@@ -1168,7 +1168,7 @@ fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() 
     app.wb.sheet_mut(0).rich.insert((23, 1), newer.clone());
     app.sel = (23, 1);
     app.sel_end = app.sel;
-    app.clip_paste(false, app.clip_stamp.clone());
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
     check(&app, 23, &source);
     app.do_undo(false);
     assert!(app.wb.sheet(0).get(23, 1).unwrap().same_input(&plain));
@@ -1358,10 +1358,10 @@ fn data_validation_copies_via_whole_column_paste_ribbon_variants_and_drag_move()
     // Paste Special -> Validation (ps_kind = 9) onto whole column P:P (1,048,576 rows).
     app.sel = (0, 15);
     app.sel_end = (1_048_575, 15);
-    app.ps_kind = 9;
-    app.ps_op = 0;
-    app.ps_skip_blanks = false;
-    app.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_kind = 9;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+    app.dialogs.cell_sheet.ps_transpose = false;
     app.paste_special_apply_text(&ctx, None);
     assert!(dv::find(&app.wb.sheet(0).dv, 0, 15).is_some_and(|d| d.same_rule(&list_rule)));
     assert!(dv::find(&app.wb.sheet(0).dv, 15, 15).is_none(), "filtered hidden row must be skipped");
@@ -1372,7 +1372,7 @@ fn data_validation_copies_via_whole_column_paste_ribbon_variants_and_drag_move()
     // Ribbon Paste Variants (NoBorders / ColWidths) tile onto multi-cell selection.
     app.sel = (12, 16);
     app.sel_end = (14, 16);
-    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clip_stamp.clone(), None);
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clipboard.clip_stamp.clone(), None);
     for r in 12..=14 {
         assert!(dv::find(&app.wb.sheet(0).dv, r, 16).is_some_and(|d| d.same_rule(&list_rule)), "row {r}");
     }
@@ -1653,7 +1653,7 @@ fn paste_special_wps_variant_and_clear_dv_edge_guards() {
     app.clip_copy(false, &ctx);
     app.sel = (0, 14);
     app.sel_end = (1_048_575, 14);
-    app.ps_kind = 9;
+    app.dialogs.cell_sheet.ps_kind = 9;
     app.paste_special_apply_text(&ctx, None);
     assert!(app.status.contains("选择性粘贴范围过大"), "{}", app.status);
     assert!(sheetcore::dv::find(&app.wb.sheet(0).dv, 0, 14).is_none());
@@ -1665,7 +1665,7 @@ fn paste_special_wps_variant_and_clear_dv_edge_guards() {
     for kind in [0u8, 4] {
         app.sel = (0, 14);
         app.sel_end = (1_048_575, 14);
-        app.ps_kind = kind;
+        app.dialogs.cell_sheet.ps_kind = kind;
         app.paste_special_apply_text(&ctx, None);
         assert!(app.status.contains("选择性粘贴范围过大"), "kind={kind}: {}", app.status);
         assert_eq!(app.wb.sheet(0).value(0, 14), Value::Empty);
@@ -1676,14 +1676,14 @@ fn paste_special_wps_variant_and_clear_dv_edge_guards() {
     app.wb.sheet_mut(0).hidden_rows.insert(6);
     app.sel = (5, 2);
     app.sel_end = (6, 2);
-    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clip_stamp.clone(), None);
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clipboard.clip_stamp.clone(), None);
     assert!(app.status.contains("没有可粘贴的可见单元格"), "{}", app.status);
     assert_eq!(app.wb.sheet(0).value(7, 2), Value::Empty);
 
     // 4) WPS paste variant on >200k selection emits error instead of 1x1 fallback.
     app.sel = (0, 15);
     app.sel_end = (1_048_575, 15);
-    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clip_stamp.clone(), None);
+    app.apply_wps_paste_variant_rich(PasteMode::NoBorders, app.clipboard.clip_stamp.clone(), None);
     assert!(app.status.contains("20 万"), "{}", app.status);
     assert_eq!(app.wb.sheet(0).value(0, 15), Value::Empty);
 
@@ -1697,7 +1697,7 @@ fn paste_special_wps_variant_and_clear_dv_edge_guards() {
     app.wb.sheet_mut(0).protection = Some(Default::default());
     app.sel = (10, 11);
     app.sel_end = (10, 11);
-    app.ps_kind = 9;
+    app.dialogs.cell_sheet.ps_kind = 9;
     app.paste_special_apply_text(&ctx, None);
     assert!(app.status.contains("受保护") && app.status.contains("仅粘贴值"), "{}", app.status);
     app.clear_dv_in_sel();
@@ -1804,7 +1804,7 @@ fn reject_duplicates_carves_existing_fill_reapply_guards_dv_and_badge_modes() {
     app3.clip_copy(false, &ctx);
     app3.sel = (5, 0);
     app3.sel_end = (5, 0);
-    app3.clip_paste(false, app3.clip_stamp.clone());
+    app3.clip_paste(false, app3.clipboard.clip_stamp.clone());
     assert_eq!(app3.wb.sheet(0).value(5, 0), Value::Number(10.0));
     assert_eq!(app3.wb.sheet(0).style_of(5, 0), src_sid);
 
@@ -1850,7 +1850,7 @@ fn cross_tab_eager_clip_falls_back_and_table_growth_extends_dv() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.clip_copy(false, &ctx);
-    let stamp = app.clip_stamp.clone();
+    let stamp = app.clipboard.clip_stamp.clone();
     assert!(app.internal_clip_for(stamp.as_deref(), false).is_some());
 
     // Simulate switching to another workbook tab (different doc_uid, fresh styles table).
@@ -1962,8 +1962,8 @@ fn cross_tab_deferred_clip_remaps_styles_and_badge_hides_unrelated_dv() {
     app.sel = (0, 0);
     app.sel_end = (39, 29);
     app.clip_copy(false, &ctx);
-    let stamp = app.clip_stamp.clone();
-    assert!(app.clip.as_ref().is_some_and(|c| c.deferred.is_some()));
+    let stamp = app.clipboard.clip_stamp.clone();
+    assert!(app.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_some()));
 
     // Switch to Tab B whose style table has a completely different style at the same raw StyleId.
     app.doc_uid = app.doc_uid.wrapping_add(1);
@@ -1988,10 +1988,10 @@ fn cross_tab_deferred_clip_remaps_styles_and_badge_hides_unrelated_dv() {
     // 2) Paste Special remaps deferred Tab A styles into Tab B.
     app.sel = (50, 0);
     app.sel_end = (50, 0);
-    app.ps_kind = 3; // Formats
-    app.ps_op = 0;
-    app.ps_skip_blanks = false;
-    app.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_kind = 3; // Formats
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+    app.dialogs.cell_sheet.ps_transpose = false;
     app.paste_special_apply_text(&ctx, stamp.clone());
     let ps_st = app.wb.styles.get(app.wb.sheet(0).style_of(50, 0));
     assert!(ps_st.bold && !ps_st.italic && ps_st.fill == Some([200, 220, 255]));
@@ -2022,10 +2022,10 @@ fn cross_tab_deferred_clip_remaps_styles_and_badge_hides_unrelated_dv() {
     app_b.clip_copy(false, &ctx);
     app_b.sel = (0, 1);
     app_b.sel_end = (0, 1);
-    app_b.clip_paste(false, app_b.clip_stamp.clone());
+    app_b.clip_paste(false, app_b.clipboard.clip_stamp.clone());
     assert!(
         !app_b
-            .last_paste
+            .editor.last_paste
             .as_ref()
             .expect("badge present")
             .can_paste_validation_only(app_b.wb.sheet(0)),
@@ -2041,10 +2041,10 @@ fn cross_tab_deferred_clip_remaps_styles_and_badge_hides_unrelated_dv() {
     app_b.clip_copy(false, &ctx);
     app_b.sel = (0, 1);
     app_b.sel_end = (0, 1);
-    app_b.clip_paste(true, app_b.clip_stamp.clone());
+    app_b.clip_paste(true, app_b.clipboard.clip_stamp.clone());
     assert!(
         app_b
-            .last_paste
+            .editor.last_paste
             .as_ref()
             .expect("badge present")
             .can_paste_validation_only(app_b.wb.sheet(0))
