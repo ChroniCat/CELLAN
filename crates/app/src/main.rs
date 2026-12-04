@@ -2205,7 +2205,9 @@ struct SheetApp {
     fmt_num_dec: u8,
     fmt_num_sep: bool,
     fmt_num_neg: u8,
-    fmt_num_sym: u8,
+    fmt_num_sym: usize,
+    fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode,
+    fmt_num_sym_search: String,
     fmt_lines: [sheetcore::style::Border; 8],
     fmt_line_edits: [bool; 8],
     fmt_border_style: u8,
@@ -3668,7 +3670,9 @@ impl SheetApp {
             fmt_num_dec: 2,
             fmt_num_sep: false,
             fmt_num_neg: 0,
-            fmt_num_sym: 0,
+            fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
+            fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
+            fmt_num_sym_search: String::new(),
             fmt_lines: [Default::default(); 8],
             fmt_line_edits: [false; 8],
             fmt_border_style: 1,
@@ -15870,32 +15874,14 @@ impl SheetApp {
             locked: st.locked,
             hidden: st.hidden,
         };
-        let fl = st.format.to_ascii_lowercase();
-        self.fmt_num_cat = if st.format.is_empty() {
-            0
-        } else if st.format == "@" {
-            9
-        } else if fl.contains("[dbnum") {
-            10
-        } else if fl.contains('%') {
-            6
-        } else if fl.contains("e+") {
-            8
-        } else if fl.contains("hh") || fl.contains("mm:ss") {
-            5
-        } else if fl.contains("yy") || fl.contains("dd") {
-            4
-        } else if fl.contains('?') {
-            7
-        } else if st.format.contains("_*") {
-            3
-        } else if st.format.contains('¥') || st.format.contains('$') || st.format.contains('€') {
-            2
-        } else if st.format.contains("#,##0") || st.format.contains('0') {
-            1
-        } else {
-            11
-        };
+        let insp = sheetcore::currency::inspect_number_format(&st.format);
+        self.fmt_num_cat = insp.category;
+        self.fmt_num_dec = insp.decimals;
+        self.fmt_num_sep = insp.thousands_sep;
+        self.fmt_num_neg = insp.neg_style;
+        self.fmt_num_sym = insp.currency_idx;
+        self.fmt_num_cur_mode = insp.currency_mode;
+        self.fmt_num_sym_search.clear();
         self.fmt_border_style = 1;
         self.fmt_border_color = [0, 0, 0];
         self.read_border_draft();
@@ -15905,6 +15891,34 @@ impl SheetApp {
         self.fmt_mixed = self.fmt_mixed_for_rect(r1, c1, r2, c2);
         self.fmt_merge_pending = None;
         self.fmt_dlg = true;
+    }
+
+    /// 打开单元格格式对话框并直接切到指定的数字分类（如 `2`=货币、`3`=会计专用）。
+    pub(crate) fn open_format_dialog_on_cat(&mut self, cat: u8) {
+        self.open_format_dialog();
+        if self.fmt_num_cat != cat {
+            self.fmt_num_cat = cat;
+            if cat == 2 || cat == 3 {
+                if self.fmt_num_sym == sheetcore::currency::CURRENCY_NONE_IDX {
+                    self.fmt_num_sym = sheetcore::currency::CURRENCY_CNY_IDX;
+                }
+                self.fmt_state.format = if cat == 2 {
+                    sheetcore::currency::build_currency_format(
+                        self.fmt_num_sym,
+                        self.fmt_num_cur_mode,
+                        self.fmt_num_dec,
+                        self.fmt_num_neg,
+                    )
+                } else {
+                    sheetcore::currency::build_accounting_format(
+                        self.fmt_num_sym,
+                        self.fmt_num_cur_mode,
+                        self.fmt_num_dec,
+                    )
+                };
+                self.fmt_touched.format = true;
+            }
+        }
     }
 
     /// 比较选中矩形内各格样式，供格式对话框显示“混合”。最多采样 20000 格，
@@ -25957,49 +25971,103 @@ fn clear_selection(&mut self) {
                         .color(theme::palette().text_weak),
                 );
                 ui.add_space(4.0);
-                let cats: [(&str, &[&str]); 6] = [
+                let cats: [(&str, &[(&str, &str)]); 7] = [
                     (
                         "常用",
                         &[
-                            "×", "÷", "±", "≈", "≠", "≤", "≥", "∞", "√", "∑",
-                            "∏", "∫", "°", "′", "″", "℃", "¥", "$", "€", "£",
-                            "‰", "§", "¶", "※",
+                            ("×", "乘号"), ("÷", "除号"), ("±", "正负号"), ("≈", "约等于"),
+                            ("≠", "不等于"), ("≤", "小于等于"), ("≥", "大于等于"), ("∞", "无穷大"),
+                            ("√", "对勾 / 根号"), ("∑", "求和"), ("∏", "连乘"), ("∫", "积分"),
+                            ("°", "度"), ("′", "分"), ("″", "秒"), ("℃", "摄氏度"),
+                            ("¥", "人民币 / 日元"), ("$", "美元"), ("€", "欧元"), ("£", "英镑"),
+                            ("‰", "千分号"), ("§", "章节号"), ("¶", "段落号"), ("※", "参考标记"),
+                        ],
+                    ),
+                    (
+                        "货币",
+                        &[
+                            ("¥", "人民币 / 日元 (CNY / JPY)"),
+                            ("￥", "全角人民币符号 (CNY)"),
+                            ("$", "美元 / 通用元符号 (USD)"),
+                            ("€", "欧元 (EUR)"),
+                            ("£", "英镑 (GBP)"),
+                            ("₩", "韩元 (KRW)"),
+                            ("₹", "印度卢比 (INR)"),
+                            ("₽", "俄罗斯卢布 (RUB)"),
+                            ("฿", "泰铢 (THB)"),
+                            ("₫", "越南盾 (VND)"),
+                            ("₱", "菲律宾比索 (PHP)"),
+                            ("₺", "土耳其里拉 (TRY)"),
+                            ("₪", "以色列新谢克尔 (ILS)"),
+                            ("₴", "乌克兰格里夫纳 (UAH)"),
+                            ("₦", "尼日利亚奈拉 (NGN)"),
+                            ("৳", "孟加拉塔卡 (BDT)"),
+                            ("₵", "加纳塞地 (GHS)"),
+                            ("₡", "哥斯达黎加科朗 (CRC)"),
+                            ("₲", "巴拉圭瓜拉尼 (PYG)"),
+                            ("₸", "哈萨克斯坦坚戈 (KZT)"),
+                            ("₼", "阿塞拜疆马纳特 (AZN)"),
+                            ("₾", "格鲁吉亚拉里 (GEL)"),
+                            ("₮", "蒙古图格里克 (MNT)"),
+                            ("₭", "老挝基普 (LAK)"),
+                            ("៛", "柬埔寨瑞尔 (KHR)"),
+                            ("֏", "亚美尼亚德拉姆 (AMD)"),
+                            ("ƒ", "弗罗林 / 盾"),
+                            ("¢", "美分"),
+                            ("¤", "通用货币占位符"),
+                            ("₿", "比特币符号"),
                         ],
                     ),
                     (
                         "箭头",
                         &[
-                            "←", "↑", "→", "↓", "↔", "↕", "⇐", "⇒",
-                            "⇔", "▲", "▼", "◀", "▶", "△", "▽",
+                            ("←", "←"), ("↑", "↑"), ("→", "→"), ("↓", "↓"),
+                            ("↔", "↔"), ("↕", "↕"), ("⇐", "⇐"), ("⇒", "⇒"),
+                            ("⇔", "⇔"), ("▲", "▲"), ("▼", "▼"), ("◀", "◀"),
+                            ("▶", "▶"), ("△", "△"), ("▽", "▽"),
                         ],
                     ),
                     (
                         "数学",
                         &[
-                            "∀", "∂", "∃", "∅", "∇", "∈", "∉", "∋", "∝", "∠",
-                            "⊥", "∥", "∩", "∪", "⊂", "⊃", "⊆", "⊇", "⊕", "⊗",
+                            ("∀", "∀"), ("∂", "∂"), ("∃", "∃"), ("∅", "∅"),
+                            ("∇", "∇"), ("∈", "∈"), ("∉", "∉"), ("∋", "∋"),
+                            ("∝", "∝"), ("∠", "∠"), ("⊥", "⊥"), ("∥", "∥"),
+                            ("∩", "∩"), ("∪", "∪"), ("⊂", "⊂"), ("⊃", "⊃"),
+                            ("⊆", "⊆"), ("⊇", "⊇"), ("⊕", "⊕"), ("⊗", "⊗"),
                         ],
                     ),
                     (
                         "希腊",
                         &[
-                            "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ",
-                            "λ", "μ", "ν", "ξ", "π", "ρ", "σ", "τ", "υ", "φ",
-                            "χ", "ψ", "ω", "Δ", "Ω", "Σ", "Π", "Λ", "Θ", "Φ",
+                            ("α", "α"), ("β", "β"), ("γ", "γ"), ("δ", "δ"),
+                            ("ε", "ε"), ("ζ", "ζ"), ("η", "η"), ("θ", "θ"),
+                            ("ι", "ι"), ("κ", "κ"), ("λ", "λ"), ("μ", "μ"),
+                            ("ν", "ν"), ("ξ", "ξ"), ("π", "π"), ("ρ", "ρ"),
+                            ("σ", "σ"), ("τ", "τ"), ("υ", "υ"), ("φ", "φ"),
+                            ("χ", "χ"), ("ψ", "ψ"), ("ω", "ω"), ("Δ", "Δ"),
+                            ("Ω", "Ω"), ("Σ", "Σ"), ("Π", "Π"), ("Λ", "Λ"),
+                            ("Θ", "Θ"), ("Φ", "Φ"),
                         ],
                     ),
                     (
                         "图形",
                         &[
-                            "●", "○", "◆", "◇", "■", "□", "★", "☆", "♀", "♂",
-                            "♪", "♫", "♠", "♣", "♥", "♦", "✓", "✗",
+                            ("●", "●"), ("○", "○"), ("◆", "◆"), ("◇", "◇"),
+                            ("■", "■"), ("□", "□"), ("★", "★"), ("☆", "☆"),
+                            ("♀", "♀"), ("♂", "♂"), ("♪", "♪"), ("♫", "♫"),
+                            ("♠", "♠"), ("♣", "♣"), ("♥", "♥"), ("♦", "♦"),
+                            ("✓", "✓"), ("✗", "✗"),
                         ],
                     ),
                     (
                         "编号",
                         &[
-                            "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
-                            "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "½", "¼", "¾",
+                            ("①", "①"), ("②", "②"), ("③", "③"), ("④", "④"),
+                            ("⑤", "⑤"), ("⑥", "⑥"), ("⑦", "⑦"), ("⑧", "⑧"),
+                            ("⑨", "⑨"), ("⑩", "⑩"), ("Ⅰ", "Ⅰ"), ("Ⅱ", "Ⅱ"),
+                            ("Ⅲ", "Ⅲ"), ("Ⅳ", "Ⅳ"), ("Ⅴ", "Ⅴ"), ("½", "½"),
+                            ("¼", "¼"), ("¾", "¾"),
                         ],
                     ),
                 ];
@@ -26011,13 +26079,13 @@ fn clear_selection(&mut self) {
                         ui.label(egui::RichText::new(name).font(ui_kit::bold(ui_kit::T_BODY)));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                            for sy in list {
+                            for &(sy, tip) in list {
                                 if ui
                                     .add_sized(
                                         [26.0, 26.0],
-                                        egui::Button::new(egui::RichText::new(*sy).size(14.0)),
+                                        egui::Button::new(egui::RichText::new(sy).size(14.0)),
                                     )
-                                    .on_hover_text(*sy)
+                                    .on_hover_text(tip)
                                     .clicked()
                                 {
                                     insert = sy.chars().next();

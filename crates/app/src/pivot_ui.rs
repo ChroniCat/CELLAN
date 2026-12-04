@@ -263,6 +263,7 @@ pub(crate) struct PivotUiState {
     pub drag: Option<PivotDragPayload>,
     pub field_settings: Option<FieldSettingsPopup>,
     pub val_fmt_picker_open: bool,
+    pub val_fmt_cur_search: String,
     deferred_field_layouts: std::collections::HashMap<u64, DeferredFieldLayout>,
     pub grid_filter: Option<PivotFilterPopupState>,
     pub options_pivot_id: Option<u64>,
@@ -326,6 +327,7 @@ impl PivotUiState {
         self.drag = None;
         self.field_settings = None;
         self.val_fmt_picker_open = false;
+        self.val_fmt_cur_search.clear();
         self.deferred_field_layouts.clear();
         self.grid_filter = None;
         self.options_pivot_id = None;
@@ -355,6 +357,15 @@ const NUMBER_FORMAT_PRESETS: &[(&str, &str)] = &[
     ("整数千分位 (1,234)", "#,##0"),
     ("两位小数 (1,234.56)", "#,##0.00"),
     ("人民币 (¥1,234.56)", "¥#,##0.00"),
+    ("美元 ($1,234.56)", "$#,##0.00"),
+    ("欧元 (€1,234.56)", "€#,##0.00"),
+    ("英镑 (£1,234.56)", "[$£-809]#,##0.00"),
+    ("港币 (HK$1,234.56)", "[$HK$-C04]#,##0.00"),
+    ("日元 (¥1,235)", "[$¥-411]#,##0"),
+    ("新台币 (NT$1,234.56)", "[$NT$-404]#,##0.00"),
+    ("新加坡元 (S$1,234.56)", "[$S$-4809]#,##0.00"),
+    ("瑞士法郎 (CHF 1,234.56)", "[$CHF-807] #,##0.00"),
+    ("韩元 (₩1,235)", "[$₩-412]#,##0"),
     ("百分比 (12.3%)", "0.0%"),
     ("两位百分比 (12.34%)", "0.00%"),
     ("万元显示", "0.00\"万\""),
@@ -4943,6 +4954,10 @@ impl SheetApp {
                                                 ("两位小数", "#,##0.00"),
                                                 ("货币 ¥", "¥#,##0.00"),
                                                 ("会计 ¥", "_ ¥* #,##0.00_ ;_ ¥* -#,##0.00_ ;_ ¥* \"-\"??_ ;_ @_ "),
+                                                ("美元 $", "$#,##0.00"),
+                                                ("欧元 €", "€#,##0.00"),
+                                                ("英镑 £", "[$£-809]#,##0.00"),
+                                                ("港币 HK$", "[$HK$-C04]#,##0.00"),
                                                 ("百分比", "0.0%"),
                                                 ("百分比(2位)", "0.00%"),
                                                 ("科学计数", "0.00E+00"),
@@ -4952,6 +4967,67 @@ impl SheetApp {
                                                 if ui.selectable_label(fmt_draft == code, cat_lbl).clicked() {
                                                     *fmt_draft = code.to_string();
                                                 }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        let insp = sheetcore::currency::inspect_number_format(fmt_draft);
+                                        let mut cur_idx = insp.currency_idx;
+                                        let mut cur_mode = insp.currency_mode;
+                                        let is_acc = insp.category == 3;
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new("全部币种：").size(11.0).color(theme::palette().text_weak));
+                                            if crate::wps_dialogs::draw_currency_picker(
+                                                ui,
+                                                "pivot_val_currency_picker",
+                                                &mut cur_idx,
+                                                cur_mode,
+                                                &mut self.pivot_ui.val_fmt_cur_search,
+                                                186.0,
+                                            ) {
+                                                let dec = sheetcore::currency::get(cur_idx).default_decimals;
+                                                *fmt_draft = if is_acc {
+                                                    sheetcore::currency::build_accounting_format(cur_idx, cur_mode, dec)
+                                                } else {
+                                                    sheetcore::currency::build_currency_format(cur_idx, cur_mode, dec, 0)
+                                                };
+                                            }
+                                            if ui.small_button(if is_acc { "切货币" } else { "切会计" }).clicked() {
+                                                let dec = if insp.category == 2 || insp.category == 3 {
+                                                    insp.decimals
+                                                } else {
+                                                    sheetcore::currency::get(cur_idx).default_decimals
+                                                };
+                                                *fmt_draft = if is_acc {
+                                                    sheetcore::currency::build_currency_format(cur_idx, cur_mode, dec, 0)
+                                                } else {
+                                                    sheetcore::currency::build_accounting_format(cur_idx, cur_mode, dec)
+                                                };
+                                            }
+                                            let next_mode_lbl = match cur_mode {
+                                                sheetcore::currency::CurrencyDisplayMode::Symbol => "ISO码",
+                                                sheetcore::currency::CurrencyDisplayMode::IsoCode => "符号",
+                                            };
+                                            if cur_idx != sheetcore::currency::CURRENCY_NONE_IDX
+                                                && ui.small_button(next_mode_lbl).on_hover_text("切换符号与 ISO 4217 三字码").clicked()
+                                            {
+                                                cur_mode = match cur_mode {
+                                                    sheetcore::currency::CurrencyDisplayMode::Symbol => {
+                                                        sheetcore::currency::CurrencyDisplayMode::IsoCode
+                                                    }
+                                                    sheetcore::currency::CurrencyDisplayMode::IsoCode => {
+                                                        sheetcore::currency::CurrencyDisplayMode::Symbol
+                                                    }
+                                                };
+                                                let dec = if insp.category == 2 || insp.category == 3 {
+                                                    insp.decimals
+                                                } else {
+                                                    sheetcore::currency::get(cur_idx).default_decimals
+                                                };
+                                                *fmt_draft = if is_acc {
+                                                    sheetcore::currency::build_accounting_format(cur_idx, cur_mode, dec)
+                                                } else {
+                                                    sheetcore::currency::build_currency_format(cur_idx, cur_mode, dec, 0)
+                                                };
                                             }
                                         });
                                     });

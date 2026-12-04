@@ -221,7 +221,7 @@
               <item id="fmt:" label="常规"/>
               <item id="fmt:#,##0.00" label="数值"/>
               <item id="fmt:¥#,##0.00" label="货币"/>
-              <item id="fmt:_-* ¥#,##0.00_-;-* ¥#,##0.00_-;_-* &quot;-&quot;??_-;_-@_-" label="会计"/>
+              <item id="fmt:_ ¥* #,##0.00_ ;_ ¥* -#,##0.00_ ;_ ¥* &quot;-&quot;??_ ;_ @_ " label="会计"/>
               <item id="fmt:_-* #,##0.00_-;-* #,##0.00_-;_-* &quot;-&quot;??_-;_-@_-" label="会计（无符号）"/>
               <item id="fmt:0%" label="百分比 (0%)"/>
               <item id="fmt:0.0%" label="百分比 (0.0%)"/>
@@ -238,8 +238,46 @@
               <splitButton id="AccountingSplit" sizeString="39" arrowWidth="15">
                 <button id="AccountingStyle" imageMso="Currency" sizeString="24" screentip="会计数字格式" onAction="AccountingStyle"/>
                 <menu id="AccountingMenu">
-                  <button id="AccountingStyleItem" label="会计格式" onAction="AccountingStyle"/>
-                  <button id="CurrencyStyleItem" label="货币格式" onAction="CurrencyStyle"/>
+                  <button id="AccCurCny" label="¥   中文 (中国) — 人民币" onAction="AccountingCur:CNY"/>
+                  <button id="AccCurHkd" label="HK$  中文 (中国香港) — 港币" onAction="AccountingCur:HKD"/>
+                  <button id="AccCurTwd" label="NT$  中文 (中国台湾) — 新台币" onAction="AccountingCur:TWD"/>
+                  <button id="AccCurUsd" label="$   英语 (美国) — 美元" onAction="AccountingCur:USD"/>
+                  <button id="AccCurEur" label="€   欧元 (欧元区)" onAction="AccountingCur:EUR"/>
+                  <button id="AccCurGbp" label="£   英语 (英国) — 英镑" onAction="AccountingCur:GBP"/>
+                  <button id="AccCurJpy" label="¥   日语 (日本) — 日元" onAction="AccountingCur:JPY"/>
+                  <button id="AccCurKrw" label="₩   韩语 (韩国) — 韩元" onAction="AccountingCur:KRW"/>
+                  <button id="AccCurSgd" label="S$  新加坡元" onAction="AccountingCur:SGD"/>
+                  <button id="AccCurAud" label="A$  澳大利亚元" onAction="AccountingCur:AUD"/>
+                  <button id="AccCurCad" label="C$  加拿大元" onAction="AccountingCur:CAD"/>
+                  <button id="AccCurChf" label="CHF 瑞士法郎" onAction="AccountingCur:CHF"/>
+                  <menuSeparator id="AccSep1"/>
+                  <menu id="QuickCurrencySubMenu" label="常用货币格式">
+                    <button id="CurQuickCny" label="¥   人民币 (CNY)" onAction="CurrencyCur:CNY"/>
+                    <button id="CurQuickUsd" label="$   美元 (USD)" onAction="CurrencyCur:USD"/>
+                    <button id="CurQuickEur" label="€   欧元 (EUR)" onAction="CurrencyCur:EUR"/>
+                    <button id="CurQuickGbp" label="£   英镑 (GBP)" onAction="CurrencyCur:GBP"/>
+                    <button id="CurQuickJpy" label="¥   日元 (JPY)" onAction="CurrencyCur:JPY"/>
+                    <button id="CurQuickHkd" label="HK$ 港币 (HKD)" onAction="CurrencyCur:HKD"/>
+                    <button id="CurQuickTwd" label="NT$ 新台币 (TWD)" onAction="CurrencyCur:TWD"/>
+                    <button id="CurQuickKrw" label="₩   韩元 (KRW)" onAction="CurrencyCur:KRW"/>
+                    <button id="CurQuickSgd" label="S$  新加坡元 (SGD)" onAction="CurrencyCur:SGD"/>
+                    <button id="CurQuickAud" label="A$  澳大利亚元 (AUD)" onAction="CurrencyCur:AUD"/>
+                    <button id="CurQuickCad" label="C$  加拿大元 (CAD)" onAction="CurrencyCur:CAD"/>
+                    <button id="CurQuickChf" label="CHF 瑞士法郎 (CHF)" onAction="CurrencyCur:CHF"/>
+                    <menuSeparator id="CurQuickSep"/>
+                    <button id="CurQuickThb" label="฿   泰铢 (THB)" onAction="CurrencyCur:THB"/>
+                    <button id="CurQuickMyr" label="RM  马来西亚林吉特 (MYR)" onAction="CurrencyCur:MYR"/>
+                    <button id="CurQuickVnd" label="₫   越南盾 (VND)" onAction="CurrencyCur:VND"/>
+                    <button id="CurQuickInr" label="₹   印度卢比 (INR)" onAction="CurrencyCur:INR"/>
+                    <button id="CurQuickRub" label="₽   俄罗斯卢布 (RUB)" onAction="CurrencyCur:RUB"/>
+                    <button id="CurQuickAed" label="AED 阿联酋迪拉姆 (AED)" onAction="CurrencyCur:AED"/>
+                    <button id="CurQuickSar" label="SAR 沙特里亚尔 (SAR)" onAction="CurrencyCur:SAR"/>
+                    <button id="CurQuickBrl" label="R$  巴西雷亚尔 (BRL)" onAction="CurrencyCur:BRL"/>
+                  </menu>
+                  <button id="AccCurNone" label="会计格式（无符号）" onAction="AccountingCur:NONE"/>
+                  <menuSeparator id="AccSep2"/>
+                  <button id="MoreAccountingItem" label="其他会计格式（160+ 全球币种）…" onAction="MoreAccountingFormats"/>
+                  <button id="MoreCurrencyItem" label="其他货币格式（160+ 全球币种）…" onAction="MoreCurrencyFormats"/>
                 </menu>
               </splitButton>
               <button id="PercentStyle" imageMso="Percent" screentip="百分比样式" onAction="PercentStyle"/>
@@ -578,6 +616,11 @@
               <button id="SymRmb" label="¥  人民币符号" onAction="SymRmb"/>
               <button id="SymUsd" label="$  美元符号" onAction="SymUsd"/>
               <button id="SymEur" label="€  欧元符号" onAction="SymEur"/>
+              <button id="SymGbp" label="£  英镑符号" onAction="SymGbp"/>
+              <button id="SymKrw" label="₩  韩元符号" onAction="SymKrw"/>
+              <button id="SymInr" label="₹  印度卢比符号" onAction="SymInr"/>
+              <button id="SymRub" label="₽  俄罗斯卢布符号" onAction="SymRub"/>
+              <button id="SymThb" label="฿  泰铢符号" onAction="SymThb"/>
               <button id="SymCheck" label="√  对勾" onAction="SymCheck"/>
               <button id="SymCross" label="×  叉号 / 乘号" onAction="SymCross"/>
               <button id="SymPlusMinus" label="±  正负号" onAction="SymPlusMinus"/>

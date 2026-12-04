@@ -52,7 +52,15 @@ mod checkbox_tests {
     }
 }
 
-fn category_code_sample(cat: u8, dec: u8, sep: bool, neg: u8, sym: u8, cur_fmt: &str) -> String {
+fn category_code_sample(
+    cat: u8,
+    dec: u8,
+    sep: bool,
+    neg: u8,
+    sym: usize,
+    cur_mode: sheetcore::currency::CurrencyDisplayMode,
+    cur_fmt: &str,
+) -> String {
     let zeros = if dec == 0 {
         String::new()
     } else {
@@ -60,24 +68,16 @@ fn category_code_sample(cat: u8, dec: u8, sep: bool, neg: u8, sym: u8, cur_fmt: 
     };
     let int_part = if sep { "#,##0" } else { "0" };
     let base = format!("{int_part}{zeros}");
-    let cur_sym = match sym {
-        1 => "$",
-        2 => "€",
-        _ => "¥",
-    };
     match cat {
         0 => String::new(),
         1 => match neg {
             1 => format!("{base};[Red]-{base}"),
             2 => format!("{base};({base})"),
+            3 => format!("{base};[Red]({base})"),
             _ => base,
         },
-        2 => match neg {
-            1 => format!("{cur_sym}{base};[Red]-{cur_sym}{base}"),
-            2 => format!("{cur_sym}{base};({cur_sym}{base})"),
-            _ => format!("{cur_sym}{base}"),
-        },
-        3 => format!("_-* {cur_sym}{base}_-;-* {cur_sym}{base}_-;_-* \"-\"??_-;_-@_-"),
+        2 => sheetcore::currency::build_currency_format(sym, cur_mode, dec, neg),
+        3 => sheetcore::currency::build_accounting_format(sym, cur_mode, dec),
         4 => {
             if matches!(cur_fmt, "yyyy-mm-dd" | "yyyy/m/d" | "yyyy\"年\"m\"月\"d\"日\"" | "mm-dd" | "yyyy-mm") {
                 cur_fmt.to_string()
@@ -110,6 +110,224 @@ fn category_code_sample(cat: u8, dec: u8, sep: bool, neg: u8, sym: u8, cur_fmt: 
         }
         _ => cur_fmt.to_string(),
     }
+}
+
+/// 可搜索的全球币种下拉选择器（`Ctrl+1` 设置单元格格式与透视表数值格式共用）。
+///
+/// 顶部固定「无」与常用金融/外贸币种，下方完整列出 ISO 4217 全球现行币种（160+ 种），
+/// 支持按符号、三字码、中文名、地区与英文名实时过滤。
+pub(crate) fn draw_currency_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    sym_idx: &mut usize,
+    mode: sheetcore::currency::CurrencyDisplayMode,
+    search: &mut String,
+    width: f32,
+) -> bool {
+    let pal = crate::theme::palette();
+    let cur_spec = sheetcore::currency::get(*sym_idx);
+    let popup_id = ui.make_persistent_id(id_salt);
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    let bg = if is_open || btn_resp.hovered() {
+        pal.hover
+    } else {
+        pal.page_bg
+    };
+    let border = if is_open { pal.accent } else { pal.card_border };
+    ui.painter().rect(
+        btn_rect,
+        4.0,
+        bg,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let label_text = cur_spec.short_label(mode);
+    ui.painter()
+        .with_clip_rect(Rect::from_min_max(
+            egui::pos2(btn_rect.left() + 8.0, btn_rect.top()),
+            egui::pos2(btn_rect.right() - 20.0, btn_rect.bottom()),
+        ))
+        .text(
+            egui::pos2(btn_rect.left() + 8.0, btn_rect.center().y),
+            Align2::LEFT_CENTER,
+            &label_text,
+            FontId::proportional(ui_kit::T_BODY),
+            pal.text,
+        );
+    ui_kit::caret(ui, egui::pos2(btn_rect.right() - 10.0, btn_rect.center().y), pal.text_weak);
+
+    if btn_resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    let mut changed = false;
+    if ui.memory(|m| m.is_popup_open(popup_id)) {
+        egui::popup_below_widget(
+            ui,
+            popup_id,
+            &btn_resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                let pop_w = width.max(316.0);
+                ui.set_min_width(pop_w);
+                ui.set_max_width(pop_w + 24.0);
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+
+                ui.horizontal(|ui| {
+                    let clear_w = if search.is_empty() { 0.0 } else { 24.0 };
+                    ui.add(
+                        egui::TextEdit::singleline(search)
+                            .desired_width((pop_w - 16.0 - clear_w).max(160.0))
+                            .hint_text("搜索：符号 / ISO代码 / 中文 / 英文（如 港币、HKD、£）"),
+                    );
+                    if !search.is_empty() && ui.small_button("×").on_hover_text("清空搜索").clicked() {
+                        search.clear();
+                    }
+                });
+
+                let hits = sheetcore::currency::search_indices(search);
+                let total_iso = sheetcore::currency::CURRENCIES.len().saturating_sub(1);
+                let sub_hint = if search.trim().is_empty() {
+                    format!("内置 {total_iso} 种全球货币（ISO 4217）· 支持符号与三字码")
+                } else {
+                    format!("匹配 {} 项", hits.len())
+                };
+                ui.label(egui::RichText::new(sub_hint).size(ui_kit::T_SMALL).color(pal.text_weak));
+                ui.separator();
+
+                let row_w = pop_w - 14.0;
+                let mut draw_row = |ui: &mut egui::Ui, idx: usize| -> bool {
+                    let spec = &sheetcore::currency::CURRENCIES[idx];
+                    let selected = *sym_idx == idx;
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
+                    let fill = if selected {
+                        pal.accent_tint
+                    } else if resp.hovered() {
+                        pal.hover
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if fill != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(r, 4.0, fill);
+                    }
+                    let ink = if selected { pal.accent } else { pal.text };
+                    if spec.is_none() {
+                        ui.painter().text(
+                            egui::pos2(r.left() + 8.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            "无（不显示货币符号）",
+                            FontId::proportional(ui_kit::T_BODY),
+                            ink,
+                        );
+                    } else {
+                        let badge = match mode {
+                            sheetcore::currency::CurrencyDisplayMode::Symbol => spec.symbol,
+                            sheetcore::currency::CurrencyDisplayMode::IsoCode => spec.code,
+                        };
+                        ui.painter()
+                            .with_clip_rect(Rect::from_min_max(
+                                egui::pos2(r.left() + 6.0, r.top()),
+                                egui::pos2(r.left() + 56.0, r.bottom()),
+                            ))
+                            .text(
+                                egui::pos2(r.left() + 8.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                badge,
+                                FontId::monospace(12.0),
+                                ink,
+                            );
+                        let main_lbl = format!("{} ({})", spec.zh_name, spec.code);
+                        ui.painter()
+                            .with_clip_rect(Rect::from_min_max(
+                                egui::pos2(r.left() + 58.0, r.top()),
+                                egui::pos2(r.right() - 88.0, r.bottom()),
+                            ))
+                            .text(
+                                egui::pos2(r.left() + 58.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                &main_lbl,
+                                FontId::proportional(ui_kit::T_BODY),
+                                ink,
+                            );
+                        ui.painter()
+                            .with_clip_rect(Rect::from_min_max(
+                                egui::pos2(r.right() - 86.0, r.top()),
+                                egui::pos2(r.right() - 6.0, r.bottom()),
+                            ))
+                            .text(
+                                egui::pos2(r.right() - 6.0, r.center().y),
+                                Align2::RIGHT_CENTER,
+                                spec.region_zh,
+                                FontId::proportional(ui_kit::T_SMALL),
+                                pal.text_weak,
+                            );
+                    }
+                    if resp.clicked() {
+                        *sym_idx = idx;
+                        return true;
+                    }
+                    false
+                };
+
+                egui::ScrollArea::vertical()
+                    .id_salt((id_salt, "scroll"))
+                    .max_height(248.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if search.trim().is_empty() {
+                            if draw_row(ui, sheetcore::currency::CURRENCY_NONE_IDX) {
+                                changed = true;
+                            }
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new("常用币种")
+                                    .size(ui_kit::T_SMALL)
+                                    .strong()
+                                    .color(pal.text_weak),
+                            );
+                            for (idx, spec) in sheetcore::currency::CURRENCIES.iter().enumerate().skip(1) {
+                                if spec.common && draw_row(ui, idx) {
+                                    changed = true;
+                                }
+                            }
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("全部全球币种 (ISO 4217)")
+                                    .size(ui_kit::T_SMALL)
+                                    .strong()
+                                    .color(pal.text_weak),
+                            );
+                            for (idx, spec) in sheetcore::currency::CURRENCIES.iter().enumerate().skip(1) {
+                                if !spec.common && draw_row(ui, idx) {
+                                    changed = true;
+                                }
+                            }
+                        } else if hits.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new("未找到匹配币种，可切换到「自定义」输入任意格式代码")
+                                    .size(ui_kit::T_BODY)
+                                    .color(pal.text_weak),
+                            );
+                        } else {
+                            for idx in hits {
+                                if draw_row(ui, idx) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+
+                if changed {
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            },
+        );
+    }
+    changed
 }
 
 impl SheetApp {
@@ -629,6 +847,7 @@ impl SheetApp {
                                                     self.fmt_num_sep,
                                                     self.fmt_num_neg,
                                                     self.fmt_num_sym,
+                                                    self.fmt_num_cur_mode,
                                                     &self.fmt_state.format,
                                                 );
                                                 self.fmt_state.format = next_fmt;
@@ -678,21 +897,108 @@ impl SheetApp {
                                             if self.fmt_num_cat == 1 && ui.checkbox(&mut self.fmt_num_sep, "使用千分位分隔符 (,)").changed() {
                                                 regen = true;
                                             }
+                                            if self.fmt_num_cat == 2 || self.fmt_num_cat == 3 {
+                                                let spec = sheetcore::currency::get(self.fmt_num_sym);
+                                                if !spec.is_none() && spec.default_decimals != self.fmt_num_dec {
+                                                    if ui
+                                                        .small_button(format!("设为标准 {} 位", spec.default_decimals))
+                                                        .on_hover_text(format!(
+                                                            "{} ({}) 的 ISO 4217 标准小数位为 {} 位",
+                                                            spec.zh_name, spec.code, spec.default_decimals
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        self.fmt_num_dec = spec.default_decimals;
+                                                        regen = true;
+                                                    }
+                                                }
+                                            }
                                         });
                                         if self.fmt_num_cat == 2 || self.fmt_num_cat == 3 {
                                             ui.horizontal(|ui| {
                                                 ui.label("货币符号：");
-                                                for (idx, lbl) in [(0u8, "¥ 人民币"), (1, "$ 美元"), (2, "€ 欧元")] {
-                                                    if ui.selectable_value(&mut self.fmt_num_sym, idx, lbl).clicked() {
+                                                let picker_w = (ui.available_width() - 4.0).clamp(180.0, 290.0);
+                                                if draw_currency_picker(
+                                                    ui,
+                                                    "fmt_dlg_currency_picker",
+                                                    &mut self.fmt_num_sym,
+                                                    self.fmt_num_cur_mode,
+                                                    &mut self.fmt_num_sym_search,
+                                                    picker_w,
+                                                ) {
+                                                    regen = true;
+                                                }
+                                            });
+                                            let spec = sheetcore::currency::get(self.fmt_num_sym);
+                                            if !spec.is_none() {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(egui::RichText::new("显示形式：").size(ui_kit::T_SMALL).color(pal.text_weak));
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.fmt_num_cur_mode,
+                                                            sheetcore::currency::CurrencyDisplayMode::Symbol,
+                                                            format!("符号 ({})", spec.symbol),
+                                                        )
+                                                        .clicked()
+                                                    {
                                                         regen = true;
+                                                    }
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.fmt_num_cur_mode,
+                                                            sheetcore::currency::CurrencyDisplayMode::IsoCode,
+                                                            format!("ISO 代码 ({})", spec.code),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        regen = true;
+                                                    }
+                                                });
+                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                                                ui.label(egui::RichText::new("常用：").size(ui_kit::T_SMALL).color(pal.text_weak));
+                                                for &(code, chip) in &[
+                                                    ("CNY", "¥ 人民币"),
+                                                    ("USD", "$ 美元"),
+                                                    ("EUR", "€ 欧元"),
+                                                    ("GBP", "£ 英镑"),
+                                                    ("HKD", "HK$ 港币"),
+                                                    ("JPY", "¥ 日元"),
+                                                    ("TWD", "NT$ 台币"),
+                                                    ("KRW", "₩ 韩元"),
+                                                    ("SGD", "S$ 新元"),
+                                                    ("CHF", "CHF"),
+                                                ] {
+                                                    if let Some(cidx) = sheetcore::currency::find_by_code(code) {
+                                                        if ui.selectable_label(self.fmt_num_sym == cidx, chip).clicked() {
+                                                            self.fmt_num_sym = cidx;
+                                                            regen = true;
+                                                        }
                                                     }
                                                 }
                                             });
                                         }
                                         if self.fmt_num_cat == 1 || self.fmt_num_cat == 2 {
                                             ui.label(egui::RichText::new("负数显示方式：").size(ui_kit::T_BODY).color(pal.text_weak));
-                                            for (idx, lbl) in [(0u8, "-1,234.10"), (1, "红色 -1,234.10"), (2, "(1,234.10)")] {
-                                                if ui.selectable_value(&mut self.fmt_num_neg, idx, lbl).clicked() {
+                                            let sample_v = sheetcore::model::Value::Number(-1234.1);
+                                            for idx in 0..=3u8 {
+                                                let sample_code = category_code_sample(
+                                                    self.fmt_num_cat,
+                                                    self.fmt_num_dec,
+                                                    self.fmt_num_sep,
+                                                    idx,
+                                                    self.fmt_num_sym,
+                                                    self.fmt_num_cur_mode,
+                                                    &self.fmt_state.format,
+                                                );
+                                                let sample_txt = sheetcore::style::format_value(&sample_v, &sample_code);
+                                                let is_red = idx == 1 || idx == 3;
+                                                let mut rt = egui::RichText::new(sample_txt);
+                                                if is_red {
+                                                    rt = rt.color(Color32::from_rgb(208, 36, 36));
+                                                }
+                                                if ui.selectable_value(&mut self.fmt_num_neg, idx, rt).clicked() {
                                                     regen = true;
                                                 }
                                             }
@@ -764,6 +1070,7 @@ impl SheetApp {
                                         self.fmt_num_sep,
                                         self.fmt_num_neg,
                                         self.fmt_num_sym,
+                                        self.fmt_num_cur_mode,
                                         &self.fmt_state.format,
                                     );
                                     self.fmt_touched.format = true;
