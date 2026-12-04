@@ -1,5 +1,9 @@
 use crate::SheetApp;
-use sheetcore::{Cell, Sheet, Value, table::Table};
+use sheetcore::{
+    Cell, Sheet, Value,
+    table::Table,
+    transfer::{CellTransferPlan, CellTransferPolicy, TransferOpKind},
+};
 
 struct TableDvGrowth {
     row: u32,
@@ -30,6 +34,7 @@ impl TableGrowth {
         })
     }
 
+    #[allow(dead_code)]
     pub fn plan(sheet: &Sheet, row: u32, col: u32, entered: &Cell) -> Option<Self> {
         Self::plan_with_dv(sheet, row, col, entered, true)
     }
@@ -49,11 +54,16 @@ impl TableGrowth {
         let mut fills = Vec::new();
         let mut header_fill = None;
         let mut dv = None;
+        let policy = CellTransferPolicy::for_op(TransferOpKind::TableAutoExpand);
         if row == r2 + 1 {
             after.range.2 = row;
             for (i, name) in table.columns.iter().enumerate() {
                 let dest = c1 + i as u32;
-                if dest == col || dest > c2 || sheet.get(row, dest).is_some_and(|v| !v.is_blank()) {
+                if dest == col
+                    || dest > c2
+                    || (policy.fills_missing_formula_only()
+                        && sheet.get(row, dest).is_some_and(|v| !v.is_blank()))
+                {
                     continue;
                 }
                 let (src_row, formula) = if let Some(f) = table.calculated_columns.get(name) {
@@ -83,9 +93,15 @@ impl TableGrowth {
                         .trim_start_matches('=')
                         .to_string()
                     });
-                let template_style = sheet
-                    .explicit_style_of(r2, dest)
-                    .filter(|_| sheet.explicit_style_of(row, dest).is_none());
+                let template_style = if policy.fills_missing_style_only() {
+                    sheet
+                        .explicit_style_of(r2, dest)
+                        .filter(|_| sheet.explicit_style_of(row, dest).is_none())
+                } else if policy.writes_styles() {
+                    sheet.explicit_style_of(r2, dest)
+                } else {
+                    None
+                };
                 fills.push((
                     row,
                     dest,
@@ -96,7 +112,11 @@ impl TableGrowth {
                     template_style,
                 ));
             }
-            if extend_dv && r2 > r1 && sheet.protection.is_none() {
+            if extend_dv
+                && policy.writes_data_validation()
+                && r2 > r1
+                && sheet.protection.is_none()
+            {
                 let width = c2 - c1 + 1;
                 let copied = crate::clipboard::CopiedValidations::capture(
                     sheet,
@@ -263,37 +283,18 @@ impl TableGrowth {
         }
         if let Some(dv) = &self.dv
             && sh.protection.is_none()
-        {
-            // Automatic growth only supplies missing rules. An ordinary paste would
-            // erase independently validated cells across the entire new row.
-            let right = dv.col + dv.width - 1;
-            let mut covered: Vec<_> = sh.dv.iter().flat_map(|rule| &rule.ranges)
-                .filter(|&&(r1, c1, r2, c2)| {
-                    r1 <= dv.row && dv.row <= r2 && c1 <= right && c2 >= dv.col
-                })
-                .map(|&(_, c1, _, c2)| (c1, c2.min(right)))
-                .collect();
-            covered.sort_unstable();
-            let mut mask = Vec::new();
-            let mut left = dv.col;
-            for (start, end) in covered {
-                if left < start {
-                    mask.push((dv.row, left, dv.row, start - 1));
-                }
-                left = left.max(end + 1);
-            }
-            if left <= right {
-                mask.push((dv.row, left, dv.row, right));
-            }
-            dv.copied.paste(
+            && let Some(plan) = CellTransferPlan::for_table_auto_expand(
                 sh,
+                0,
+                dv.row.saturating_sub(1),
+                dv.row,
                 dv.col,
-                (1, dv.width),
-                (1, dv.width),
-                |_| dv.row,
-                false,
-                Some(&mask),
-            );
+                dv.col + dv.width - 1,
+            )
+        {
+            // Automatic growth uses `TableAutoExpand` (`DataValidation => FillMissingOnly`)
+            // so independently validated cells across the new row are never overwritten.
+            dv.copied.paste_plan(sh, &plan);
         }
     }
 }

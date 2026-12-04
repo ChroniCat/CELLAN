@@ -3,6 +3,10 @@
 use crate::{SheetApp, office_clipboard};
 use eframe::egui;
 use sheetcore::cell_name;
+use sheetcore::transfer::{
+    CellTransferPlan, CellTransferPolicy, SourceAxis, TilingOutcome, TransferExecutionStrategy,
+    TransferOpKind, resolve_tiling,
+};
 
 impl SheetApp {
     /// 选择性粘贴对话框
@@ -18,6 +22,7 @@ impl SheetApp {
 
 
     /// text 是系统剪贴板文本；None/空 表示没有可粘贴的外部文本。
+    #[cfg(test)]
     pub(crate) fn paste_special_apply_text(&mut self, ctx: &egui::Context, ext_text: Option<String>) {
         self.paste_special_apply_impl(ctx, ext_text, None, false);
     }
@@ -51,7 +56,7 @@ impl SheetApp {
         let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
         let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
-        if self.dialogs.cell_sheet.ps_kind == 5 {
+        let Some(op) = TransferOpKind::from_paste_special_kind(self.dialogs.cell_sheet.ps_kind) else {
             let Some(clip) = internal else { self.status = "外部剪贴板不含源列宽信息".into(); return };
             let (first_row, first_col, last_row, last_col) = clip.rect;
             let source = if let Some(range) = &clip.deferred { range.book().sheet(0) }
@@ -122,16 +127,27 @@ impl SheetApp {
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {width} 列宽");
             return;
-        }
+        };
+        let policy = CellTransferPolicy::for_op(op);
         if internal.is_some_and(|clip| office_clipboard::delayed::is_full_columns(clip.rect)) {
-            if self.dialogs.cell_sheet.ps_op == 0 && !self.dialogs.cell_sheet.ps_transpose && !self.dialogs.cell_sheet.ps_skip_blanks && matches!(self.dialogs.cell_sheet.ps_kind, 0 | 1) {
-                self.clip_paste(self.dialogs.cell_sheet.ps_kind == 1, ext_text);
+            if self.dialogs.cell_sheet.ps_op == 0
+                && !self.dialogs.cell_sheet.ps_transpose
+                && !self.dialogs.cell_sheet.ps_skip_blanks
+                && matches!(policy.op, TransferOpKind::PasteAll | TransferOpKind::PasteValues)
+            {
+                self.clip_paste(policy.op == TransferOpKind::PasteValues, ext_text);
             } else {
                 self.status = "整列支持普通粘贴和粘贴数值，其他选项请先选中数据区域".into();
             }
             return;
         }
         let src_sheet_idx = internal.and_then(|clip| clip.live_sheet_index(&self.wb));
+        let src_rows_axis = internal.map(|clip| {
+            SourceAxis::from_bounds_and_explicit(clip.rect.0, clip.rect.2, clip.source_rows.as_deref())
+        });
+        let src_cols_axis = internal.map(|clip| {
+            SourceAxis::from_bounds_and_explicit(clip.rect.1, clip.rect.3, clip.source_cols.as_deref())
+        });
         let deferred_remap = if self.is_cross_doc_clip() {
             internal.and_then(|clip| clip.deferred.clone())
         } else {
@@ -155,7 +171,7 @@ impl SheetApp {
             // Excel / WPS 复制单元格时会同时写入 CF_UNICODETEXT 与 XML Spreadsheet / HTML Format，
             // 决不能因 ext_text 为 Some 就跳过富格式读取，否则“仅格式”等选择性粘贴会丢掉源样式。
             (allow_os_rich && !cfg!(test) && office_clipboard::has_rich_table_format())
-                .then(|| office_clipboard::read_rich_table_ext(self.dialogs.cell_sheet.ps_kind == 1))
+                .then(|| office_clipboard::read_rich_table_ext(policy.evaluates_formulas_to_values()))
                 .flatten()
         }) {
             xmlss_formulas = matches!(rich, office_clipboard::RichClipboard::Sparse(_));
@@ -223,147 +239,165 @@ impl SheetApp {
         if base_rows == 0 || base_cols == 0 {
             return;
         }
-        // 选择性粘贴平铺扩展 + 筛选可见行语义（与普通 Ctrl+V 对齐：绝不暗中覆写筛选隐藏行）
+        // 选择性粘贴平铺扩展 + 筛选可见行语义（复用 sheetcore::transfer::resolve_tiling）
         let si_cur = self.sheet_idx;
-        let (sel_r1, sel_c1, sel_r2, sel_c2) = self.sel_rect();
-        let sel_h = sel_r2 - sel_r1 + 1;
-        let sel_w = sel_c2 - sel_c1 + 1;
-        // 整列/超大选区（>50 万格）「选择性粘贴 → 数据验证」：仅改规则不物化百万单元格矩阵
-        if self.dialogs.cell_sheet.ps_kind == 9
-            && use_internal
-            && self.clipboard.clip_metadata_captured
-            && !self.dialogs.cell_sheet.ps_skip_blanks
-            && base_rows == 1
-            && base_cols > 0
-            && (!self.dialogs.cell_sheet.ps_transpose || base_cols == 1)
-            && sel_w % base_cols == 0
-            && (sel_h > 1 || sel_w > base_cols)
-            && u64::from(sel_h) * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
-        {
-            let vis_intervals = super::paste::visible_paste_row_intervals(self.wb.sheet(si_cur), sel_r1, sel_r2);
-            let total_vis_rows: u64 = vis_intervals.iter().map(|&(a, b)| u64::from(b - a + 1)).sum();
-            if total_vis_rows == 0 {
+        let sel_rect = self.sel_rect();
+        let (sel_r1, sel_c1, sel_r2, sel_c2) = sel_rect;
+        let src_rows_axis = src_rows_axis.unwrap_or(SourceAxis::Contiguous {
+            start: r0,
+            len: init_h as u32,
+        });
+        let src_cols_axis = src_cols_axis.unwrap_or(SourceAxis::Contiguous {
+            start: c0,
+            len: init_w as u32,
+        });
+        let tiling = resolve_tiling(
+            self.wb.sheet(si_cur),
+            base_rows,
+            base_cols,
+            sel_rect,
+            (r0, c0),
+            true,
+            sheetcore::undo::MAX_DENSE_RECT_KEYS,
+        );
+        let (r0, c0, tile_r, tile_c, mapped_rows) = match tiling {
+            TilingOutcome::NoVisibleCells => {
                 self.status = "所选区域内没有可粘贴的可见单元格".into();
                 return;
             }
-            if self.rect_overlaps_any_pivot(si_cur, (sel_r1, sel_c1, sel_r2, sel_c2)) {
-                self.status = "不能粘贴覆盖数据透视表区域".into();
+            TilingOutcome::OutOfBounds => {
+                self.status = "选择性粘贴超出工作表行列边界".into();
                 return;
             }
-            if !self.write_preflight(&[], "选择性粘贴") || !self.can_paste_validations_for_paste(true) {
-                return;
-            }
-            let carry_dv = self.clipboard.clip_dv.touches_row_intervals(
-                self.wb.sheet(si_cur),
-                sel_c1,
-                sel_w,
-                &vis_intervals,
-            );
-            if !carry_dv {
-                self.editor.last_paste = None;
-                self.status = "所选来源和目标均不包含数据验证".into();
-                return;
-            }
-            let site = self.net.as_ref().map_or(0, |n| n.site);
-            let now = self.lock_now();
-            for &(vr1, vr2) in &vis_intervals {
-                let rect = (vr1, sel_c1, vr2, sel_c2);
-                let conflict = self
-                    .net
-                    .as_ref()
-                    .and_then(|n| n.host_lock_conflict_rect(si_cur, rect))
-                    .map(|(_, name, r, c)| (name, r, c))
-                    .or_else(|| {
-                        self.doc.collab.locks
-                            .conflicts_rect(si_cur, rect.0, rect.1, rect.2, rect.3, site, now)
-                            .map(|((r, c), h)| (h.name.clone(), r, c))
-                    });
-                if let Some((name, r, c)) = conflict {
-                    self.status = format!("{name} 正在编辑 {}，不能选择性粘贴数据验证", cell_name(r, c));
+            TilingOutcome::OversizedTiled {
+                dst_rows,
+                dst_col,
+                dst_width: sel_w,
+                repeat_rows,
+                repeat_cols,
+            } => {
+                let in_room = self.net.is_some() || self.doc.collab.room_lost;
+                let oversized_plan = CellTransferPlan::new(
+                    policy,
+                    src_sheet_idx,
+                    si_cur,
+                    src_rows_axis,
+                    src_cols_axis,
+                    base_rows,
+                    base_cols,
+                    repeat_rows,
+                    repeat_cols,
+                    dst_rows,
+                    dst_col,
+                    self.dialogs.cell_sheet.ps_transpose,
+                    self.dialogs.cell_sheet.ps_skip_blanks,
+                    None,
+                );
+                if oversized_plan.select_strategy(
+                    in_room,
+                    sheetcore::undo::MAX_DENSE_RECT_KEYS,
+                    sheetcore::undo::COW_BATCH_THRESHOLD,
+                    false,
+                ) == TransferExecutionStrategy::MetadataIntervalOnly
+                    && policy.op == TransferOpKind::PasteValidation
+                    && use_internal
+                    && self.clipboard.clip_metadata_captured
+                    && !self.dialogs.cell_sheet.ps_skip_blanks
+                    && base_rows == 1
+                    && (!self.dialogs.cell_sheet.ps_transpose || base_cols == 1)
+                {
+                    let vis_intervals = oversized_plan.dst_rows.intervals();
+                    let total_vis_rows = u64::from(oversized_plan.dest_height());
+                    if self.rect_overlaps_any_pivot(si_cur, (sel_r1, sel_c1, sel_r2, sel_c2)) {
+                        self.status = "不能粘贴覆盖数据透视表区域".into();
+                        return;
+                    }
+                    if !self.write_preflight(&[], "选择性粘贴")
+                        || !self.can_paste_validations_for_paste(true)
+                    {
+                        return;
+                    }
+                    let carry_dv = self
+                        .clipboard
+                        .clip_dv
+                        .touches_plan(self.wb.sheet(si_cur), &oversized_plan);
+                    if !carry_dv {
+                        self.editor.last_paste = None;
+                        self.status = "所选来源和目标均不包含数据验证".into();
+                        return;
+                    }
+                    let site = self.net.as_ref().map_or(0, |n| n.site);
+                    let now = self.lock_now();
+                    for &(vr1, vr2) in &vis_intervals {
+                        let rect = (vr1, sel_c1, vr2, sel_c2);
+                        let conflict = self
+                            .net
+                            .as_ref()
+                            .and_then(|n| n.host_lock_conflict_rect(si_cur, rect))
+                            .map(|(_, name, r, c)| (name, r, c))
+                            .or_else(|| {
+                                self.doc
+                                    .collab
+                                    .locks
+                                    .conflicts_rect(si_cur, rect.0, rect.1, rect.2, rect.3, site, now)
+                                    .map(|((r, c), h)| (h.name.clone(), r, c))
+                            });
+                        if let Some((name, r, c)) = conflict {
+                            self.status = format!(
+                                "{name} 正在编辑 {}，不能选择性粘贴数据验证",
+                                cell_name(r, c)
+                            );
+                            return;
+                        }
+                    }
+                    let room_original = self.room_paste_original(true);
+                    let before_dv = self.wb.sheet(si_cur).dv.clone();
+                    self.clipboard
+                        .clip_dv
+                        .paste_plan(self.wb.sheet_mut(si_cur), &oversized_plan);
+                    if let Some(original) = room_original {
+                        self.submit_room_paste(original, false, false);
+                        return;
+                    }
+                    let after_dv = self.wb.sheet(si_cur).dv.clone();
+                    if before_dv != after_dv {
+                        self.commit_meta_tx(
+                            "选择性粘贴数据验证",
+                            (si_cur, sel_r1, sel_c1),
+                            sheetcore::undo::MetaEdit {
+                                sheet: si_cur,
+                                dv: Some((before_dv, after_dv)),
+                                ..Default::default()
+                            },
+                            sheetcore::tx::RecalcScope::None,
+                            true,
+                            Vec::new(),
+                        );
+                    }
+                    self.editor.last_paste = None;
+                    self.status = format!("已选择性粘贴数据验证（{total_vis_rows} 行 × {sel_w} 列）");
                     return;
                 }
-            }
-            let room_original = self.room_paste_original(true);
-            let before_dv = self.wb.sheet(si_cur).dv.clone();
-            self.clipboard.clip_dv.paste_row_intervals(
-                self.wb.sheet_mut(si_cur),
-                sel_c1,
-                base_cols,
-                sel_w,
-                &vis_intervals,
-            );
-            if let Some(original) = room_original {
-                self.submit_room_paste(original, false, false);
-                return;
-            }
-            let after_dv = self.wb.sheet(si_cur).dv.clone();
-            if before_dv != after_dv {
-                self.commit_meta_tx(
-                    "选择性粘贴数据验证",
-                    (si_cur, sel_r1, sel_c1),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si_cur,
-                        dv: Some((before_dv, after_dv)),
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    true,
-                    Vec::new(),
-                );
-            }
-            self.editor.last_paste = None;
-            self.status = format!("已选择性粘贴数据验证（{total_vis_rows} 行 × {sel_w} 列）");
-            return;
-        }
-        // 超大平铺选区（>50 万格，例如多行源块选整列，或 全部/无边框 等非数据验证模式选整列）：
-        // 明确提示超限，绝不静默退化成 1×1 或 base_rows×base_cols。
-        if u64::from(sel_h) * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
-            && sel_w % base_cols == 0
-        {
-            let vis_intervals =
-                super::paste::visible_paste_row_intervals(self.wb.sheet(si_cur), sel_r1, sel_r2);
-            let total_vis_rows: u64 = vis_intervals
-                .iter()
-                .map(|&(a, b)| u64::from(b - a + 1))
-                .sum();
-            if total_vis_rows == 0 {
-                self.status = "所选区域内没有可粘贴的可见单元格".into();
-                return;
-            }
-            if (total_vis_rows > u64::from(base_rows) || sel_w > base_cols)
-                && total_vis_rows % u64::from(base_rows) == 0
-                && total_vis_rows * u64::from(sel_w) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
-            {
                 self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
                 return;
             }
-        }
-        let vis_sel_rows = super::paste::dense_visible_paste_rows(self.wb.sheet(si_cur), sel_r1, sel_r2);
-        if vis_sel_rows.as_ref().is_some_and(|v| v.is_empty()) {
-            self.status = "所选区域内没有可粘贴的可见单元格".into();
-            return;
-        }
-        let eff_h = vis_sel_rows.as_ref().map_or(sel_h, |v| v.len() as u32);
-        let (r0, c0, tile_r, tile_c, pre_dst_rows) = if eff_h > 0
-            && (eff_h > base_rows || sel_w > base_cols)
-            && eff_h % base_rows == 0
-            && sel_w % base_cols == 0
-            && u64::from(eff_h) * u64::from(sel_w) <= sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
-        {
-            let start_r = vis_sel_rows
-                .as_ref()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(sel_r1);
-            (start_r, sel_c1, eff_h / base_rows, sel_w / base_cols, vis_sel_rows)
-        } else if let Some(vrows) = vis_sel_rows
-            && vrows.len() == base_rows as usize
-            && sel_w == base_cols
-        {
-            (vrows[0], sel_c1, 1, 1, Some(vrows))
-        } else if sel_h == base_rows && sel_w == base_cols {
-            (sel_r1, sel_c1, 1, 1, None)
-        } else {
-            (r0, c0, 1, 1, None)
+            TilingOutcome::Tiled {
+                dst_rows,
+                dst_col,
+                repeat_rows,
+                repeat_cols,
+                ..
+            } => {
+                let start_r = dst_rows.first_row().unwrap_or(sel_r1);
+                (start_r, dst_col, repeat_rows, repeat_cols, dst_rows)
+            }
+            TilingOutcome::ExactSelection { dst_rows, dst_col } => {
+                let start_r = dst_rows.first_row().unwrap_or(sel_r1);
+                (start_r, dst_col, 1, 1, dst_rows)
+            }
+            TilingOutcome::AnchorOnly { dst_rows, dst_col } => {
+                (r0, dst_col, 1, 1, dst_rows)
+            }
         };
         if tile_r > 1 || tile_c > 1 {
             let orig_m = std::mem::take(&mut matrix);
@@ -400,21 +434,12 @@ impl SheetApp {
             self.status = "选择性粘贴范围过大（单次最多支持 50 万个单元格）".into();
             return;
         }
-        // 若多行选择性粘贴跨越筛选隐藏行，则只落到可见行上，不覆盖隐藏记录
-        let dst_rows: Option<Vec<u32>> = if let Some(pre) = pre_dst_rows {
-            Some(pre)
-        } else if self.wb.sheet(si_cur).hidden_rows.intersects_range(r0, r0.saturating_add(rows - 1)) {
-            let Some(mapped) = super::PasteRows::new(self.wb.sheet(si_cur), r0, rows) else {
-                self.status = "选择性粘贴超出工作表行列边界".into();
-                return;
-            };
-            Some((0..rows).map(|i| mapped.at(i)).collect())
-        } else {
-            None
-        };
-        let target_last_row = dst_rows
-            .as_ref()
-            .and_then(|v| v.last().copied())
+        let dst_rows: Option<Vec<u32>> = mapped_rows
+            .is_filtered()
+            .then(|| mapped_rows.to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS))
+            .flatten();
+        let target_last_row = mapped_rows
+            .last_row()
             .unwrap_or_else(|| r0.saturating_add(rows - 1));
         if target_last_row > 1_048_575 || c0.saturating_add(cols - 1) > 16_383 {
             self.status = "选择性粘贴超出工作表行列边界".into();
@@ -424,55 +449,100 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
-        let keys: Vec<(u32, u32)> = if let Some(ref vr) = dst_rows {
-            let mut ks = Vec::with_capacity((rows as usize) * (cols as usize));
-            for &rr in vr {
-                for j in 0..cols {
-                    ks.push((rr, c0 + j));
-                }
-            }
-            ks
-        } else {
-            sheetcore::undo::rect_keys(r0, c0, r0 + rows - 1, c0 + cols - 1)
-        };
+        let keys = mapped_rows.keys(c0, c0 + cols - 1);
         if !self.write_preflight(&keys, "选择性粘贴") {
             return;
         }
-        let at = |i:u32| dst_rows.as_ref().map_or(r0+i,|v|v[i as usize]);
         let sh = self.wb.sheet(si_cur);
-        let source_cf = use_internal && matches!(self.dialogs.cell_sheet.ps_kind, 0 | 3 | 4)
+        let source_cf = use_internal
+            && policy.writes_conditional_format()
             && (!self.clipboard.clip_cf.is_empty() || !sh.cf.blocks.is_empty());
-        let source_dv = use_internal && self.clipboard.clip_metadata_captured && matches!(self.dialogs.cell_sheet.ps_kind, 0 | 4 | 9)
+        let source_dv = use_internal
+            && self.clipboard.clip_metadata_captured
+            && policy.writes_data_validation()
             && (!self.clipboard.clip_dv.is_empty() || !sh.dv.is_empty());
         let mask = (self.dialogs.cell_sheet.ps_skip_blanks && (source_cf || source_dv)).then(|| {
             let mut ranges = Vec::new();
-            for (i,row) in matrix.iter().enumerate() {
-                let r = at(i as u32);
+            for (i, row) in matrix.iter().enumerate() {
+                let r = mapped_rows.at(i as u32);
                 let mut j = 0;
                 while j < row.len() {
-                    if row[j].0.is_blank() { j += 1; continue; }
+                    if row[j].0.is_blank() {
+                        j += 1;
+                        continue;
+                    }
                     let start = j;
-                    while j < row.len() && !row[j].0.is_blank() { j += 1; }
-                    ranges.push((r,c0+start as u32,r,c0+j as u32-1));
+                    while j < row.len() && !row[j].0.is_blank() {
+                        j += 1;
+                    }
+                    ranges.push((r, c0 + start as u32, r, c0 + j as u32 - 1));
                 }
             }
             ranges
         });
-        let tile = (base_rows, base_cols);
-        let size = (rows, cols);
-        let carry_cf = source_cf && self.clipboard.clip_cf.touches(&sh.cf, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
-        let carry_dv = source_dv && self.clipboard.clip_dv.touches(sh, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
-        if !self.can_paste_rules(carry_cf) || !self.can_paste_validations_for_paste(carry_dv || self.dialogs.cell_sheet.ps_kind == 9) { return; }
-        if self.dialogs.cell_sheet.ps_kind == 9 && !carry_dv {
+        let plan = CellTransferPlan::new(
+            policy,
+            src_sheet_idx,
+            si_cur,
+            src_rows_axis,
+            src_cols_axis,
+            base_rows,
+            base_cols,
+            tile_r,
+            tile_c,
+            mapped_rows,
+            c0,
+            self.dialogs.cell_sheet.ps_transpose,
+            self.dialogs.cell_sheet.ps_skip_blanks,
+            mask,
+        );
+        let carry_cf = source_cf && self.clipboard.clip_cf.touches_plan(&sh.cf, &plan);
+        let carry_dv = source_dv && self.clipboard.clip_dv.touches_plan(sh, &plan);
+        if !self.can_paste_rules(carry_cf)
+            || !self.can_paste_validations_for_paste(
+                carry_dv || policy.op == TransferOpKind::PasteValidation,
+            )
+        {
+            return;
+        }
+        if policy.op == TransferOpKind::PasteValidation && !carry_dv {
             self.editor.last_paste = None;
             self.status = "所选来源和目标均不包含数据验证".into();
             return;
         }
         let room_original = self.room_paste_original(carry_cf || carry_dv);
         let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si_cur).clone());
+        let comments_only = policy.op == TransferOpKind::PasteComments;
+        let carry_all_comments = use_internal
+            && policy.writes_comments()
+            && !comments_only
+            && self.dialogs.cell_sheet.ps_op == 0
+            && !self.dialogs.cell_sheet.ps_transpose
+            && !self.dialogs.cell_sheet.ps_skip_blanks;
+        let (all_clip_notes, all_clip_threads) = if carry_all_comments {
+            if let Some(clip) = self.clipboard.clip.as_ref() {
+                self.resolve_clip_notes_for_paste(clip)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if carry_all_comments && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
+            let target_rows = dst_rows.as_deref();
+            let affects_threads = !all_clip_threads.is_empty()
+                || self.wb.sheet(si_cur).threads.keys().any(|k| {
+                    (r0..=target_last_row).contains(&k.row)
+                        && (c0..=c0 + cols - 1).contains(&k.col)
+                        && target_rows.is_none_or(|vr| vr.binary_search(&k.row).is_ok())
+                });
+            if !self.thread_change_allowed(affects_threads) {
+                return;
+            }
+        }
         // Snapshot comments before writing in case source and destination overlap.
         let src_notes_snap: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
-            if self.dialogs.cell_sheet.ps_kind == 8 {
+            if comments_only {
                 if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
                     let src_sh = self.wb.sheet(ssi);
                     Some(
@@ -497,7 +567,7 @@ impl SheetApp {
                 None
             };
         let src_threads_snap: Option<Vec<Vec<Option<sheetcore::notes::ThreadedComment>>>> =
-            if self.dialogs.cell_sheet.ps_kind == 8 {
+            if comments_only {
                 if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
                     let src_sh = self.wb.sheet(ssi);
                     Some(
@@ -521,7 +591,7 @@ impl SheetApp {
             } else {
                 None
             };
-        if self.dialogs.cell_sheet.ps_kind == 8 && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
+        if comments_only && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
             let sh = self.wb.sheet(si_cur);
             let touches_thread = matrix.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, (cell, _))| {
                 if self.dialogs.cell_sheet.ps_skip_blanks && cell.is_blank() { return false; }
@@ -535,7 +605,7 @@ impl SheetApp {
         }
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
-        let txn = if matches!(self.dialogs.cell_sheet.ps_kind, 8 | 9) { Vec::new() } else { self.txn_begin(&keys) };
+        let txn = if policy.is_metadata_only() { Vec::new() } else { self.txn_begin(&keys) };
         let before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
         let mut touched = Vec::new();
@@ -552,7 +622,7 @@ impl SheetApp {
                     continue;
                 }
                 let c = c0 + j as u32;
-                if self.dialogs.cell_sheet.ps_kind == 8 {
+                if comments_only {
                     let src_note = src_notes_snap
                         .as_ref()
                         .and_then(|g| g.get(i))
@@ -590,7 +660,7 @@ impl SheetApp {
                     }
                     continue;
                 }
-                if self.dialogs.cell_sheet.ps_kind == 9 {
+                if policy.is_metadata_only() {
                     continue;
                 }
                 let mut cell = self
@@ -603,7 +673,6 @@ impl SheetApp {
                         formula: None,
                     });
                 let dst_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
-                let mut style = *sid;
                 // 公式按“目标位置 - 源绝对坐标”平移；负偏移由 refs::translate 产出 #REF!
                 let mut shifted_formula = |f: &str| -> String {
                     match (&coords, &src_sheet_name) {
@@ -621,70 +690,26 @@ impl SheetApp {
                         _ => f.to_string(),
                     }
                 };
-                match self.dialogs.cell_sheet.ps_kind {
-                    1 => {
-                        cell.value = src.value.without_character_formatting();
-                        cell.formula = None;
-                    }
-                    2 => {
-                        if let Some(f) = &src.formula {
-                            cell.formula = Some(shifted_formula(f).into());
-                        } else {
-                            cell.formula = None;
-                            cell.value = src.value.without_character_formatting();
-                        }
-                    }
-                    3 => {
-                        style = *sid;
-                    }
-                    4 => {
-                        cell = src.clone();
-                        if let Some(f) = &src.formula {
-                            cell.formula = Some(shifted_formula(f).into());
-                        } else {
-                            cell.formula = None;
-                        }
-                        style = *no_border_cache.entry(*sid).or_insert_with(|| {
-                            let mut st = self.wb.styles.get(*sid).clone();
-                            st.clear_borders();
-                            self.wb.styles.intern(st) as u16
-                        });
-                    }
-                    6 => {
-                        cell.value = src.value.without_character_formatting();
-                        cell.formula = None;
-                        style = *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
-                            let src_fmt = self.wb.styles.get(*sid).format.clone();
-                            let mut st = self.wb.styles.get(dst_sid).clone();
-                            st.format = src_fmt;
-                            self.wb.styles.intern(st) as u16
-                        });
-                    }
-                    7 => {
-                        if let Some(f) = &src.formula {
-                            cell.formula = Some(shifted_formula(f).into());
-                        } else {
-                            cell.formula = None;
-                            cell.value = src.value.without_character_formatting();
-                        }
-                        style = *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
-                            let src_fmt = self.wb.styles.get(*sid).format.clone();
-                            let mut st = self.wb.styles.get(dst_sid).clone();
-                            st.format = src_fmt;
-                            self.wb.styles.intern(st) as u16
-                        });
-                    }
-                    _ => {
-                        cell = src.clone();
-                        if let Some(f) = &src.formula {
-                            cell.formula = Some(shifted_formula(f).into());
-                        } else {
-                            cell.formula = None;
-                        }
-                        style = *sid;
-                    }
+                if let Some(transformed) = policy.transform_cell(src, &mut shifted_formula) {
+                    cell = transformed;
                 }
-                if self.dialogs.cell_sheet.ps_op != 0 && self.dialogs.cell_sheet.ps_kind != 3 {
+                let style = if policy.strips_style_borders() {
+                    *no_border_cache.entry(*sid).or_insert_with(|| {
+                        let mut st = self.wb.styles.get(*sid).clone();
+                        st.clear_borders();
+                        self.wb.styles.intern(st) as u16
+                    })
+                } else if policy.copies_number_format_only() {
+                    *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
+                        let src_fmt = self.wb.styles.get(*sid).format.clone();
+                        let mut st = self.wb.styles.get(dst_sid).clone();
+                        st.format = src_fmt;
+                        self.wb.styles.intern(st) as u16
+                    })
+                } else {
+                    *sid
+                };
+                if self.dialogs.cell_sheet.ps_op != 0 && policy.writes_cells() {
                     // Excel 的“运算”语义：目标原值 op 剪贴板值；
                     // 目标已有公式时包裹原公式 `=(orig) op b` 保留动态公式；目标为空按 0 参与运算；文本目标保持不变。
                     let target_cell = self
@@ -747,18 +772,20 @@ impl SheetApp {
                     }
                 }
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
-                if self.dialogs.cell_sheet.ps_kind != 3 {
+                if policy.writes_cells() {
                     let declared = if self.dialogs.cell_sheet.ps_op != 0 {
-                        sheet.is_declared_dynamic_formula(r,c)
+                        sheet.is_declared_dynamic_formula(r, c)
+                    } else if !policy.carries_dynamic_declaration() {
+                        false
                     } else if self.dialogs.cell_sheet.ps_transpose {
-                        declarations.at(j,i)
+                        declarations.at(j, i)
                     } else {
-                        declarations.at(i,j)
+                        declarations.at(i, j)
                     };
                     sheet.set_with_dynamic_declaration(r, c, cell, declared);
                     touched.push((si_cur, r, c));
                 }
-                if matches!(self.dialogs.cell_sheet.ps_kind, 0 | 3 | 4 | 6 | 7) {
+                if policy.writes_styles() {
                     sheet.set_style(r, c, style);
                     if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(style).clone()));
@@ -766,7 +793,23 @@ impl SheetApp {
                 }
             }
         }
-        if self.dialogs.cell_sheet.ps_kind == 8 {
+        let pasted_all_note_edit = if carry_all_comments {
+            self.apply_pasted_notes(
+                si_cur,
+                (r0, c0),
+                dst_rows.as_deref().map(super::notes::NoteRows::Explicit),
+                rows,
+                cols,
+                base_rows,
+                base_cols,
+                &all_clip_notes,
+                &all_clip_threads,
+                None,
+            )
+        } else {
+            sheetcore::undo::NoteUndoEdit::default()
+        };
+        if comments_only {
             if !note_undo.is_empty() || !thread_undo.is_empty() {
                 self.broadcast_comment_diffs(si_cur, &note_undo, &thread_undo);
                 self.commit_meta_tx(
@@ -786,21 +829,52 @@ impl SheetApp {
         } else if let Some(before) = before_rules {
             let sh = self.wb.sheet_mut(si_cur);
             if carry_cf {
-                self.clipboard.clip_cf.paste(sh, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
+                self.clipboard.clip_cf.paste_plan(sh, &plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.paste(sh, c0, tile, size, at, self.dialogs.cell_sheet.ps_transpose, mask.as_deref());
+                self.clipboard.clip_dv.paste_plan(sh, &plan);
             }
             if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
                 return;
             }
             self.commit_cow_batch_tx("选择性粘贴", si_cur, &before, (si_cur, r0, c0), sheetcore::tx::RecalcScope::None, true);
-        } else if self.dialogs.cell_sheet.ps_kind != 9 {
+        } else if !policy.is_metadata_only() {
             let changes = sheetcore::undo::finish(txn, self.wb.sheet(si_cur));
+            let undo_before = self.undo.depth().0;
             before_runs.record(self, "选择性粘贴", changes);
+            if !pasted_all_note_edit.is_empty() {
+                self.broadcast_note_undo_edit(&pasted_all_note_edit);
+                if self.undo.depth().0 > undo_before {
+                    self.undo.attach_notes_to_last(pasted_all_note_edit);
+                } else {
+                    let notes = pasted_all_note_edit
+                        .notes
+                        .into_iter()
+                        .map(|(_, pos, b, a)| (pos, b, a))
+                        .collect();
+                    let threads = pasted_all_note_edit
+                        .threads
+                        .into_iter()
+                        .map(|(_, pos, b, a)| (pos, b, a))
+                        .collect();
+                    self.commit_meta_tx(
+                        "选择性粘贴",
+                        (si_cur, r0, c0),
+                        sheetcore::undo::MetaEdit {
+                            sheet: si_cur,
+                            notes,
+                            threads,
+                            ..Default::default()
+                        },
+                        sheetcore::tx::RecalcScope::None,
+                        false,
+                        Vec::new(),
+                    );
+                }
+            }
         }
-        if self.dialogs.cell_sheet.ps_kind == 3 && !wire_styles.is_empty() {
+        if !policy.writes_cells() && policy.writes_styles() && !wire_styles.is_empty() {
             // Per-cell undo ownership follows the cell operation, including format-only edits.
             let owners: Vec<_> = wire_styles.iter().map(|(r, c, _)| (si_cur, *r, *c)).collect();
             self.broadcast_cells(&owners);

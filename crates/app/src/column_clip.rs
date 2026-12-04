@@ -2,7 +2,12 @@
 //! including empty source rows below its used range.
 use super::SheetApp;
 use sheetcore::sync::{MAX_COLS as COLS, MAX_ROWS as ROWS};
-use sheetcore::{Sheet, Workbook, style::StyleTable, undo::CellDelta};
+use sheetcore::{
+    Sheet, Workbook,
+    style::StyleTable,
+    transfer::CellTransferPlan,
+    undo::CellDelta,
+};
 use std::collections::HashSet;
 
 fn intersects_array_or_merge(sheet: &Sheet, first: u32, last: u32) -> bool {
@@ -129,6 +134,7 @@ pub(crate) fn rect_has_any_locked(
 }
 
 /// Sparse rectangle check: returns true if EVERY cell in `rect` is locked on a protected sheet.
+#[allow(dead_code)]
 pub(crate) fn rect_all_locked(
     wb: &Workbook,
     sheet: &Sheet,
@@ -196,6 +202,7 @@ fn append_explicit_rows(sheet: &Sheet, first: u32, last: u32, rows: &mut [Vec<u3
     }
 }
 
+#[cfg(test)]
 fn plan(
     wb: &Workbook,
     index: usize,
@@ -205,12 +212,30 @@ fn plan(
     dest: u32,
     values_only: bool,
 ) -> Result<Vec<CellDelta>, &'static str> {
+    let Some(transfer_plan) =
+        CellTransferPlan::for_whole_columns(values_only, None, index, first, last, dest)
+    else {
+        return Err("整列粘贴须从首行开始，且目标列不能超出工作表边界");
+    };
+    plan_with_transfer(wb, index, copied, &transfer_plan)
+}
+
+fn plan_with_transfer(
+    wb: &Workbook,
+    index: usize,
+    copied: &Workbook,
+    transfer_plan: &CellTransferPlan,
+) -> Result<Vec<CellDelta>, &'static str> {
+    let policy = transfer_plan.policy;
     let source = copied.sheet(0);
     let target = wb.sheet(index);
-    let width = last - first + 1;
+    let first = transfer_plan.src_cols.at(0);
+    let width = transfer_plan.dest_width();
+    let last = first + width - 1;
+    let dest = transfer_plan.dst_col;
     let dest_last = dest + width - 1;
     if intersects_array_or_merge(target, dest, dest_last)
-        || (!values_only && intersects_array_or_merge(source, first, last))
+        || (policy.writes_merges() && intersects_array_or_merge(source, first, last))
     {
         return Err("整列区域含合并单元格或数组公式，请改选具体范围");
     }
@@ -220,7 +245,7 @@ fn plan(
     let mut style_rows = vec![Vec::new(); width as usize];
     let mut row_defaults = Vec::new();
     let mut checked_styles = HashSet::new();
-    if !values_only {
+    if policy.writes_styles() {
         for offset in 0..width {
             let default = source
                 .col_styles
@@ -277,12 +302,12 @@ fn plan(
             let before = target.get(row, dc);
             let new_cell = source.get(row, sc);
             let before_style = target.style_of(row, dc);
-            let after_style = if values_only {
-                before_style
-            } else {
+            let after_style = if policy.writes_styles() {
                 source.style_of(row, sc)
+            } else {
+                before_style
             };
-            if !values_only {
+            if policy.writes_styles() {
                 if checked_styles.insert(after_style)
                     && !matching_style(&copied.styles, &wb.styles, after_style)
                 {
@@ -292,19 +317,20 @@ fn plan(
                     return Err("整列粘贴会改变继承格式且无法完整撤销，请仅粘贴值或改选具体范围");
                 }
             }
-            let mut after = new_cell.map(|c| c.into_owned()).unwrap_or_default();
-            if values_only {
-                after.value = after.value.without_character_formatting();
-                after.formula = None;
-            } else if col_shift != 0 {
-                if let Some(f) = &after.formula {
-                    after.formula =
-                        Some(sheetcore::refs::translate(f, 0, col_shift, &target.name).into());
-                }
-            }
+            let src_cell = new_cell.map(|c| c.into_owned()).unwrap_or_default();
+            let after = policy
+                .transform_cell(&src_cell, |f| {
+                    if col_shift != 0 {
+                        sheetcore::refs::translate(f, 0, col_shift, &target.name)
+                    } else {
+                        f.to_string()
+                    }
+                })
+                .unwrap_or_default();
             let before = before.map(|c| c.into_owned()).unwrap_or_default();
             let before_dynamic = target.is_declared_dynamic_formula(row,dc);
-            let after_dynamic = !values_only && source.is_declared_dynamic_formula(row,sc);
+            let after_dynamic =
+                policy.carries_dynamic_declaration() && source.is_declared_dynamic_formula(row, sc);
             if before == after && before.same_input(&after)
                 && before_style == after_style && before_dynamic == after_dynamic
             {
@@ -342,6 +368,13 @@ impl SheetApp {
             return;
         }
         let si = self.sheet_idx;
+        let Some(transfer_plan) =
+            CellTransferPlan::for_whole_columns(values_only, None, si, first, last, dest)
+        else {
+            self.status = "整列粘贴须从首行开始，且目标列不能超出工作表边界".into();
+            return;
+        };
+        let policy = transfer_plan.policy;
         if !self.write_preflight_on(si, &[], "整列粘贴") {
             return;
         }
@@ -369,12 +402,20 @@ impl SheetApp {
             self.status = "工作表受保护：目标列含锁定单元格，不能粘贴".into();
             return;
         }
-        let size = (ROWS,last-first+1);
-        let carry_cf = !values_only && self.clipboard.clip_cf.touches(&self.wb.sheet(si).cf,dest,size,size,|i|i,false,None);
-        let carry_dv = !values_only && self.clipboard.clip_dv.touches(self.wb.sheet(si), dest, size, size, |i| i, false, None);
+        let carry_cf = policy.writes_conditional_format()
+            && self
+                .clipboard
+                .clip_cf
+                .touches_plan(&self.wb.sheet(si).cf, &transfer_plan);
+        let carry_dv = policy.writes_data_validation()
+            && self.clipboard.clip_metadata_captured
+            && self
+                .clipboard
+                .clip_dv
+                .touches_plan(self.wb.sheet(si), &transfer_plan);
         if !self.can_paste_validations(carry_dv) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
-        let changes = match plan(&self.wb, si, copied, first, last, dest, values_only) {
+        let changes = match plan_with_transfer(&self.wb, si, copied, &transfer_plan) {
             Ok(changes) => changes,
             Err(message) => {
                 self.status = message.into();
@@ -404,10 +445,14 @@ impl SheetApp {
                 }
             }
             if carry_cf {
-                self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),dest,size,size,|i|i,false,None);
+                self.clipboard
+                    .clip_cf
+                    .paste_plan(self.wb.sheet_mut(si), &transfer_plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.paste(self.wb.sheet_mut(si), dest, size, size, |i| i, false, None);
+                self.clipboard
+                    .clip_dv
+                    .paste_plan(self.wb.sheet_mut(si), &transfer_plan);
             }
             if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
