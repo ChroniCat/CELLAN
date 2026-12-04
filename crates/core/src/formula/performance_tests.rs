@@ -615,7 +615,7 @@ fn clearing_a_spill_obstruction_recalculates_evaluated_and_loaded_anchors() {
         number(&mut wb, 1, 0, 9.0);
         // Build before evaluating to exercise live writeback as well as file caches.
         if !cached {
-            wb.sheets[0].get_mut(0, 0).unwrap().value = Value::Empty;
+            wb.sheets[0].set_formula_cache(0, 0, Value::Empty);
         }
         let deps = deps::Deps::build(&wb);
         if !cached {

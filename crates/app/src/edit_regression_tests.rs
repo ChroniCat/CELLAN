@@ -1218,7 +1218,10 @@ fn large_structural_edits_preserve_cross_sheet_undo_and_save_pending_calculation
     app.wb.sheets[0].set(1, 0, number(41.0));
     let mut large = sheetcore::Sheet::new("Large");
     for r in 0..10_000 { large.set(r, 0, number(r as f64)); }
-    large.get_mut(9_999, 0).unwrap().formula = Some("='sOurCe DaTa'!A2".into());
+    large.set(9_999, 0, sheetcore::model::Cell {
+        value: sheetcore::model::Value::Number(9_999.0),
+        formula: Some("='sOurCe DaTa'!A2".into()),
+    });
     app.wb.sheets.push(large);
     app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
     assert!(app.tasks.needs_full && !app.deps_built);
