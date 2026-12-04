@@ -53,7 +53,19 @@
 3. **面向用户的单元格展示格式**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`。
 4. **单一透视表架构**：透视表统一收敛在 `pivot_engine` + `pivot_parts2` + `pivot_xml` + `pivot_ui`，禁止重新引入已退场的旧 1 代/2 代结构（`pivots_pending*`、`pivot_parts.rs`、`pivot_dialog` / `pivot2_dialog` 等）。
 5. **典型 `.xlsx` 端到端验收**：大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md` 使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
-6. **架构治理路线图与 M0 基线门禁**：下一阶段重构按 `docs/architecture-roadmap.md`（M0 → M1 → M2 → M3a/M3b/M3c → M4）分阶段推进。涉及核心写入、`main.rs`、复制粘贴/填充、AI 写入或协作同步的改动，合入前运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json` 与 `-Mode Gate`，禁止新增 `Sheet::get_mut()` 生产调用、绕过 `tx_exec.rs` 的裸 `.undo.push*`/`wb.dirty = true` 或随意向 `SheetApp` 顶层堆叠新业务状态字段。
+6. **架构治理路线图与 M0–M4 分级自动化门禁**：全仓架构治理按 `docs/architecture-roadmap.md`（M0 → M1 → M2 → M3a/M3b/M3c → M4）推进并固化为分级自动化门禁（均以 `--locked --offline` 与隔离环境执行，`-Mode Gate` 与 `-Mode Release` 默认自动开启严格棘轮 `CELLAN_ARCH_STRICT_RATCHET=1` 并在结束时还原环境变量）：
+   - **每次合入必跑（结构防退化 + 严格棘轮全量不变量与契约门禁）**：
+     ```powershell
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json -FailOnRegression
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Gate
+     ```
+     （自动校验结构指标防反弹、`arch_guard_tests` 严格棘轮、M1–M3 核心事务/属性传递/协作协议代际测试、已落盘的 M4 BIFF8/OOXML 契约与跨功能不变量套件，以及 `scripts/test-data-integrity.ps1`。）
+   - **正式发版前必跑（全量 Go/No-Go 验收档位）**：
+     ```powershell
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Release -CompareJson .\docs\architecture-baseline-m0.json
+     ```
+     （顺序执行 `Metrics` 基线对比 + `Gate` 严格棘轮全量门禁 + `Perf` 核心 19 项 / 5 组核心回归 / App 5 项基准并输出 Go/No-Go 验收汇总表；配合 `scripts/publish.ps1` 内嵌的 `scripts/test-data-integrity.ps1` 构成正式发版双保险。）
+   - **架构债务零回流红线**：禁止新增 `Sheet::get_mut()` 生产调用、绕过 `tx_exec.rs` 的裸 `.undo.push*`/`wb.dirty = true`、绕过统一事务广播的 AI 批量写入、随意向 `SheetApp` 顶层堆叠新业务状态字段或回流 `ParkedDoc`，以及在 `Msg::Hello` 未登记代际归属的情况下新增临时布尔能力开关。
 
 ---
 
