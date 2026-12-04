@@ -78,7 +78,12 @@ try {
         "right_side_panels_must_use_ui_kit_side_panel_card",
         "scroll_areas_must_set_auto_shrink",
         "ui_modules_must_not_call_bare_value_display",
-        "legacy_pivot_v1_v2_must_not_reappear")
+        "legacy_pivot_v1_v2_must_not_reappear",
+        "sheet_get_mut_two_arg_prod_ratchet",
+        "tx_guardrail_no_bypassed_forbidden_undo_or_defined_names",
+        "raw_undo_push_outside_tx_exec_ratchet",
+        "raw_wb_dirty_outside_tx_exec_ratchet",
+        "app_wb_sheet_mut_prod_ratchet")
     Write-Host "[gate] All required data integrity regressions passed."
 } finally {
     foreach ($key in $prior.Keys) {
