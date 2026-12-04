@@ -1418,6 +1418,11 @@ impl SheetApp {
             .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.wb_epoch);
         let head_font = FontId::new(12.0, family_named("latin"));
         let head_fonts_gen = system_fonts::generation();
+        let head_font_atlas = if self.show_headings {
+            grid_render_cache::FontAtlasId::current(ctx)
+        } else {
+            grid_render_cache::FontAtlasId::default()
+        };
         // 列标题
         // Excel：选区覆盖到的列在列头上整块加深（不是只有活动格那一列）。
         let (mut sr1, mut sc1, mut sr2, mut sc2) = self.sel_rect();
@@ -1563,10 +1568,11 @@ impl SheetApp {
                     frozen_colhead.clone()
                 };
                 let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                let g = self.cf_inputs.header_galley(
+                let g = self.cf_inputs.header_galley_with_atlas(
                     &painter,
                     &head_font,
                     head_fonts_gen,
+                    &head_font_atlas,
                     true,
                     c,
                     fg,
@@ -1604,17 +1610,12 @@ impl SheetApp {
             let is_col_sel = col_selected(c);
             if header_a11y {
                 let col_sel = is_col_sel;
-                Self::publish_header_a11y(
+                let label = self.cf_inputs.header_a11y_label(true, c, col_sel);
+                Self::publish_header_a11y_str(
                     ctx,
                     resp.id.with(("ch", c)),
                     Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
-                    move || {
-                        if col_sel {
-                            format!("列 {}，已选中", col_label(c))
-                        } else {
-                            format!("列 {}", col_label(c))
-                        }
-                    },
+                    label,
                     true,
                     col_sel,
                 );
@@ -1650,10 +1651,11 @@ impl SheetApp {
                         colhead.clone()
                     };
                     let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                    let g = self.cf_inputs.header_galley(
+                    let g = self.cf_inputs.header_galley_with_atlas(
                         &painter,
                         &head_font,
                         head_fonts_gen,
+                        &head_font_atlas,
                         true,
                         c,
                         fg,
@@ -1722,10 +1724,11 @@ impl SheetApp {
                     frozen_rowhead.clone()
                 };
                 let fg = row_num_fg(r, is_row_sel);
-                let g = self.cf_inputs.header_galley(
+                let g = self.cf_inputs.header_galley_with_atlas(
                     &painter,
                     &head_font,
                     head_fonts_gen,
+                    &head_font_atlas,
                     false,
                     r,
                     fg,
@@ -1763,17 +1766,12 @@ impl SheetApp {
             let is_row_sel = row_selected(r);
             if header_a11y && h >= 1.0 {
                 let row_sel = is_row_sel;
-                Self::publish_header_a11y(
+                let label = self.cf_inputs.header_a11y_label(false, r, row_sel);
+                Self::publish_header_a11y_str(
                     ctx,
                     resp.id.with(("rh", r)),
                     Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
-                    move || {
-                        if row_sel {
-                            format!("第 {} 行，已选中", r + 1)
-                        } else {
-                            format!("第 {} 行", r + 1)
-                        }
-                    },
+                    label,
                     false,
                     row_sel,
                 );
@@ -1812,10 +1810,11 @@ impl SheetApp {
                         gutter.clone()
                     };
                     let fg = row_num_fg(r, is_row_sel);
-                    let g = self.cf_inputs.header_galley(
+                    let g = self.cf_inputs.header_galley_with_atlas(
                         &painter,
                         &head_font,
                         head_fonts_gen,
+                        &head_font_atlas,
                         false,
                         r,
                         fg,

@@ -33,6 +33,10 @@ impl SheetApp {
                 ed.sync_help_dismissed();
             }
             // 编辑前先处理自动补全的键盘选择（按光标位置词法分析），避免 Enter/Tab/Esc 被 TextEdit 先吃掉
+            let help0_key = self
+                .editing
+                .as_ref()
+                .map(|ed| (ed.buf.clone(), ed.caret));
             let help0 = {
                 let recent = self.recent_fns_slice();
                 self.editing
@@ -126,6 +130,9 @@ impl SheetApp {
                     if ctx.memory(|m| m.has_focus(gid)) {
                         ctx.memory_mut(|m| m.surrender_focus(gid));
                     }
+                    ctx.request_discard("grid_edit_arrow_commit");
+                } else {
+                    ctx.request_discard("grid_edit_dv_error");
                 }
                 return true;
             }
@@ -145,6 +152,7 @@ impl SheetApp {
                     ensure_editor_focus_locked(ctx, gid);
                 }
             }
+            EditState::strip_ime_enabled_on_first_focus(ctx, gid);
             // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
             let mut clear_ac = false;
             let mut clear_pick = picked;
@@ -192,8 +200,14 @@ impl SheetApp {
                 )
             };
             let prev_len = self.editing.as_ref().map(|e| e.buf.chars().count()).unwrap_or(0);
+            let prev_formula_refs = self.editing.as_ref().and_then(|e| {
+                e.buf.starts_with('=').then(|| ref_byte_spans(&e.buf))
+            });
+            let max_avail_w = (origin.x + avail.x - sx - 2.0).max(sw);
             let mut act = EditAct::Keep;
-            let mut buf_grew_for_ac: Option<String> = None;
+            let ac_enabled = self.prefs.autocomplete;
+            let ac_sel = self.sel;
+            let ac_sheet_idx = self.sheet_idx;
             if let Some(ed) = self.editing.as_mut() {
                 // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 纯白填充 + 0px 锐角 2px 主题绿内描边
                 let pal = theme::palette();
@@ -238,7 +252,7 @@ impl SheetApp {
                     .unwrap_or(ed.caret)
                     .min(ed.buf.chars().count());
                 let layouter_font = edit_font.clone();
-                let ed_cache_galley = ed.cached_galley.clone();
+                let ed_cache_galley = std::rc::Rc::clone(&ed.cached_galley);
                 let normal_color = pal.default_cell_text;
                 let color_key = normal_color.to_array();
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
@@ -321,12 +335,18 @@ impl SheetApp {
                 } else if let Some(r) = out.cursor_range {
                     ed.caret = r.primary.ccursor.index;
                 }
-                if ed.buf.starts_with('=') && ed.caret != layout_caret {
-                    ctx.request_repaint();
+                // 仅当公式括号配对高亮随光标实际发生变化时才同帧重排，避免每次打字无条件触发双帧 VSync 重绘风暴
+                if ed.buf.starts_with('=')
+                    && ed.caret != layout_caret
+                    && analyze_formula_parens(&ed.buf, layout_caret)
+                        != analyze_formula_parens(&ed.buf, ed.caret)
+                {
+                    ctx.request_discard("formula_paren_highlight");
                 }
                 ed.sync_help_dismissed();
                 // 用户输入新运算符或非方向字符时退出旧 pick_span，以便后续再次按方向键选取新引用
                 let cur_len = ed.buf.chars().count();
+                let mut ac_prefix: Option<String> = None;
                 if out.response.changed() {
                     clear_pick = true;
                     ed.help_dismissed_at = None;
@@ -334,16 +354,60 @@ impl SheetApp {
                     if ed.mode == EditMode::Point {
                         ed.mode = EditMode::Enter;
                     }
+                    // 单行文本直接用最新 galley 宽度更新缓存；若新字符撑破当前浮层宽或首次出现换行，
+                    // 当帧二次 pass 立刻扩框，杜绝刚打出的字符被旧宽度裁切一帧。
+                    if !multiline && !ed.buf.contains('\n') {
+                        let measured_w = out.galley.size().x;
+                        *ed.cached_max_line_w.borrow_mut() =
+                            Some((ed.buf.clone(), edit_font.size.to_bits(), measured_w));
+                        let want_w = (measured_w + 16.0).max(sw).min(max_avail_w);
+                        if want_w > rect.width() + 0.5 {
+                            ctx.request_discard("grid_edit_grow");
+                        }
+                    } else if !multiline && ed.buf.contains('\n') {
+                        ctx.request_discard("grid_edit_multiline");
+                    }
+                    // 公式引用集合发生变化时同帧刷新网格彩色引用框（grid/mod.rs 在编辑器前绘制）
+                    if ed.buf.starts_with('=') {
+                        let new_refs = ref_byte_spans(&ed.buf);
+                        if prev_formula_refs.as_ref() != Some(&new_refs) {
+                            ctx.request_discard("formula_refs_sync");
+                        }
+                    } else if prev_formula_refs.is_some() {
+                        ctx.request_discard("formula_refs_clear");
+                    }
                     // 仅在真正处于拼音组字中（ime_composing）才暂缓 AutoComplete；
                     // 中文候选词 Commit 后 ime_composing=false，立即触发同列记忆式键入！
                     if cur_len > prev_len && !ed.ime_composing {
-                        buf_grew_for_ac = Some(ed.buf.clone());
+                        ac_prefix = Some(ed.buf.clone());
                     } else {
                         clear_ac = true;
                     }
                 }
                 if ctx.input(|i| i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete)) {
                     clear_ac = true;
+                }
+                // 在绘制虚显后缀之前先同步求值 AutoComplete，使补全后缀在第 N 帧即时可见（零一帧滞后）
+                if clear_ac {
+                    ed.autocomplete_full = None;
+                    ed.autocomplete_suffix = None;
+                } else if let Some(prefix) = ac_prefix.as_deref() {
+                    match Self::autocomplete_column_match_in(
+                        ac_enabled,
+                        self.wb.sheet(ac_sheet_idx),
+                        ac_sel.0,
+                        ac_sel.1,
+                        prefix,
+                    ) {
+                        Some((full, sfx)) => {
+                            ed.autocomplete_full = Some(full);
+                            ed.autocomplete_suffix = Some(sfx);
+                        }
+                        None => {
+                            ed.autocomplete_full = None;
+                            ed.autocomplete_suffix = None;
+                        }
+                    }
                 }
                 // 绘制记忆式键入的虚显后缀
                 if let Some(sfx) = ed.autocomplete_suffix.as_deref() {
@@ -371,6 +435,9 @@ impl SheetApp {
                 if alt_enter {
                     // 多行 TextEdit 已按光标插入；这里只阻止同一帧被当成提交
                     ed.alt_frame = ctx.cumulative_pass_nr();
+                    if !multiline {
+                        ctx.request_discard("grid_edit_alt_enter");
+                    }
                 } else if !ime_active && !picked && ctx.input(|i| i.key_pressed(Key::Enter)) {
                     if let Some(full) = ed.autocomplete_full.take() {
                         ed.buf = full;
@@ -403,26 +470,6 @@ impl SheetApp {
             if clear_pick {
                 self.clear_formula_pick_state();
             }
-            if clear_ac {
-                if let Some(ed) = self.editing.as_mut() {
-                    ed.autocomplete_full = None;
-                    ed.autocomplete_suffix = None;
-                }
-            } else if let Some(prefix) = buf_grew_for_ac {
-                let m = self.autocomplete_column_match(self.sel.0, self.sel.1, &prefix);
-                if let Some(ed) = self.editing.as_mut() {
-                    match m {
-                        Some((full, sfx)) => {
-                            ed.autocomplete_full = Some(full);
-                            ed.autocomplete_suffix = Some(sfx);
-                        }
-                        None => {
-                            ed.autocomplete_full = None;
-                            ed.autocomplete_suffix = None;
-                        }
-                    }
-                }
-            }
             match act {
                 EditAct::Keep => {}
                 EditAct::Commit(adv) => {
@@ -432,6 +479,9 @@ impl SheetApp {
                         if ctx.memory(|m| m.has_focus(gid)) {
                             ctx.memory_mut(|m| m.surrender_focus(gid));
                         }
+                        ctx.request_discard("grid_edit_commit");
+                    } else {
+                        ctx.request_discard("grid_edit_dv_error");
                     }
                 }
                 EditAct::CommitFillSelection => {
@@ -441,6 +491,9 @@ impl SheetApp {
                         if ctx.memory(|m| m.has_focus(gid)) {
                             ctx.memory_mut(|m| m.surrender_focus(gid));
                         }
+                        ctx.request_discard("grid_edit_commit_fill");
+                    } else {
+                        ctx.request_discard("grid_edit_dv_error");
                     }
                 }
                 EditAct::Cancel => {
@@ -449,11 +502,19 @@ impl SheetApp {
                     if ctx.memory(|m| m.has_focus(gid)) {
                         ctx.memory_mut(|m| m.surrender_focus(gid));
                     }
+                    ctx.request_discard("grid_edit_cancel");
                 }
             }
             let mut drew_formula_help = false;
             if self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid) {
-                let help_now = {
+                let help_unchanged = self
+                    .editing
+                    .as_ref()
+                    .zip(help0_key.as_ref())
+                    .is_some_and(|(ed, (b, c))| ed.caret == *c && ed.buf == *b);
+                let help_now = if help_unchanged {
+                    help0
+                } else {
                     let recent = self.recent_fns_slice();
                     self.editing
                         .as_ref()

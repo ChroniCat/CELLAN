@@ -404,9 +404,26 @@ struct TrustStore {
     by_identity: HashMap<String, Vec<TrustRecord>>,
 }
 
+struct TrustStoreCacheEntry {
+    path: PathBuf,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    checked_at: std::time::Instant,
+    store: std::sync::Arc<TrustStore>,
+}
+
+/// 内存缓存 `audit_trust.json`（按路径 + mtime/长度校验，500ms 内零 syscall / 零锁竞争），
+/// 消除审计面板每行每帧同步读盘与 JSON 解析。
+/// 锁序约定：同时持锁时始终先锁 `AUDIT_STORE_IO_LOCK`，再锁 `TRUST_STORE_CACHE`。
+static TRUST_STORE_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<TrustStoreCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn trust_file_stamp(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 impl TrustStore {
-    fn load() -> Self {
-        let path = audit_path(TRUST_FILE);
+    fn parse_from_disk(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
@@ -426,6 +443,57 @@ impl TrustStore {
             }
         }
         store
+    }
+
+    fn load_under_io_lock(path: &Path) -> std::sync::Arc<Self> {
+        let stamp = trust_file_stamp(path);
+        let cache = TRUST_STORE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_mut() {
+                if entry.path == path && entry.stamp == stamp {
+                    entry.checked_at = std::time::Instant::now();
+                    return std::sync::Arc::clone(&entry.store);
+                }
+            }
+        }
+        let store = std::sync::Arc::new(Self::parse_from_disk(path));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(TrustStoreCacheEntry {
+            path: path.to_path_buf(),
+            stamp,
+            checked_at: std::time::Instant::now(),
+            store: std::sync::Arc::clone(&store),
+        });
+        store
+    }
+
+    fn load_cached() -> std::sync::Arc<Self> {
+        const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+        let path = audit_path(TRUST_FILE);
+        let cache = TRUST_STORE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_mut() {
+                if entry.path == path {
+                    if entry.checked_at.elapsed() < RECHECK_INTERVAL {
+                        return std::sync::Arc::clone(&entry.store);
+                    }
+                    let stamp = trust_file_stamp(&path);
+                    if entry.stamp == stamp {
+                        entry.checked_at = std::time::Instant::now();
+                        return std::sync::Arc::clone(&entry.store);
+                    }
+                }
+            }
+        }
+        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_under_io_lock(&path)
+    }
+
+    fn load() -> Self {
+        let path = audit_path(TRUST_FILE);
+        (*Self::load_under_io_lock(&path)).clone()
     }
 
     fn save(&mut self) {
@@ -449,9 +517,19 @@ impl TrustStore {
         let val = serde_json::json!({
             "by_identity": by_identity,
         });
+        let path = audit_path(TRUST_FILE);
         if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
-            let _ = write_atomic(&audit_path(TRUST_FILE), &bytes);
+            let _ = write_atomic(&path, &bytes);
         }
+        let stamp = trust_file_stamp(&path);
+        let cache = TRUST_STORE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(TrustStoreCacheEntry {
+            path,
+            stamp,
+            checked_at: std::time::Instant::now(),
+            store: std::sync::Arc::new(self.clone()),
+        });
     }
 
     fn identity_keys(author: &AuditAuthor) -> Vec<String> {
@@ -473,10 +551,7 @@ pub fn trust_badge_for_author(author: &AuditAuthor, my_pubkey: Option<&str>) -> 
     if my_pubkey.is_some_and(|pk| !pk.is_empty() && pk.eq_ignore_ascii_case(&author.pubkey_hex)) {
         return AuthorTrustBadge::SelfDevice;
     }
-    let store = {
-        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        TrustStore::load()
-    };
+    let store = TrustStore::load_cached();
     let keys = TrustStore::identity_keys(author);
     let mut saw_known = false;
     for k in &keys {

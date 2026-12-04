@@ -492,14 +492,27 @@ pub(crate) fn draw_formula_help(
                         .inner_margin(egui::Margin::symmetric(4, 4))
                         .show(ui, |ui| {
                             ui_kit::style_list_scrollbar(ui);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                            let total_rows = help.suggestions.len();
                             egui::ScrollArea::vertical()
                                 .id_salt("formula_complete_scroll")
                                 .min_scrolled_height(list_h)
                                 .max_height(list_h)
                                 .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
-                                    for (i, (name, desc)) in help.suggestions.iter().enumerate() {
+                                .show_rows(ui, ROW_H, total_rows, |ui, row_range| {
+                                    if sel_changed {
+                                        let stride = ROW_H + ui.spacing().item_spacing.y;
+                                        let y = ui.cursor().top()
+                                            + (sel_clamped as f32 - row_range.start as f32)
+                                                * stride;
+                                        let target = Rect::from_min_size(
+                                            Pos2::new(ui.cursor().left(), y),
+                                            Vec2::new(1.0, ROW_H),
+                                        );
+                                        ui.scroll_to_rect(target, None);
+                                    }
+                                    for i in row_range {
+                                        let (name, desc) = &help.suggestions[i];
                                         let row_w = ui.available_width().max(1.0);
                                         let (row_rect, resp) = ui.allocate_exact_size(
                                             Vec2::new(row_w, ROW_H),
@@ -526,9 +539,6 @@ pub(crate) fn draw_formula_help(
                                                 })
                                                 .unwrap_or_else(|| row_rect.center());
                                             record_formula_help_pick_guard(ctx, pick_pos);
-                                        }
-                                        if is_sel && sel_changed {
-                                            resp.scroll_to_me(None);
                                         }
 
                                         let bg = if is_down {

@@ -273,9 +273,18 @@ impl SheetApp {
         // Defer AutoRecover snapshots while the user is actively typing, dragging, or running a
         // background recalc (and for large workbooks, while a manual save or open is already active)
         // so `Workbook::clone()` + ZIP serialization never contends with interactive frames.
-        // Cap deferral at `interval + 60s` so continuous editing/BG recalc can never starve recovery.
+        // Cap normal deferral at `interval + 60s`, with a bounded 30s typing grace ceiling so a
+        // mid-keystroke frame at the `max_defer` boundary isn't hit by a synchronous `wb.clone()`.
         let max_defer = interval.saturating_add(std::time::Duration::from_secs(60));
-        let user_busy = self.editing.is_some()
+        let hard_max_defer = max_defer.saturating_add(std::time::Duration::from_secs(30));
+        let typing_active = self.editing.is_some()
+            || self
+                .last_typing_input
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
+        let user_busy = typing_active
+            || self
+                .last_typing_input
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
             || self
                 .tasks
                 .last_edit
@@ -288,7 +297,7 @@ impl SheetApp {
             || self.chart_drag.is_some()
             || self.pic_drag.is_some()
             || (dirty_cells >= 50_000 && dirty_tab_opening_or_saving);
-        if user_busy && elapsed < max_defer {
+        if (user_busy && elapsed < max_defer) || (typing_active && elapsed < hard_max_defer) {
             ctx.request_repaint_after(std::time::Duration::from_millis(1500));
             return;
         }

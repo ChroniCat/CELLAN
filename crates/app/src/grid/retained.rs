@@ -610,6 +610,56 @@ impl SheetApp {
                     } else {
                         h_rect * 0.5 - gh * 0.5
                     };
+                    let clip_bounds = local_rect.shrink(1.0);
+                    let mut fits = !overflow;
+                    if fits {
+                        if let Some(g) = &left_g {
+                            if !clip_bounds
+                                .contains_rect(g.mesh_bounds.translate(egui::vec2(left_x, y)))
+                            {
+                                fits = false;
+                            }
+                        }
+                    }
+                    if fits {
+                        if let Some((fx, g)) = &fill_g {
+                            if !clip_bounds
+                                .contains_rect(g.mesh_bounds.translate(egui::vec2(*fx, y)))
+                            {
+                                fits = false;
+                            }
+                        }
+                    }
+                    if fits {
+                        if let Some(g) = &right_g {
+                            if !clip_bounds
+                                .contains_rect(g.mesh_bounds.translate(egui::vec2(right_x, y)))
+                            {
+                                fits = false;
+                            }
+                        }
+                    }
+                    if fits && underline_code > 0 {
+                        let uy = y + gh - 1.0;
+                        let u_bottom = if underline_code == 2 { uy + 2.5 } else { uy + 0.5 };
+                        if left_x < clip_bounds.min.x
+                            || right_x + rw > clip_bounds.max.x
+                            || uy - 0.5 < clip_bounds.min.y
+                            || u_bottom > clip_bounds.max.y
+                        {
+                            fits = false;
+                        }
+                    }
+                    if fits && st.strikethrough {
+                        let sy = y + gh * 0.52;
+                        if left_x < clip_bounds.min.x
+                            || right_x + rw > clip_bounds.max.x
+                            || sy - 0.5 < clip_bounds.min.y
+                            || sy + 0.5 > clip_bounds.max.y
+                        {
+                            fits = false;
+                        }
+                    }
                     grid_render_cache::PreparedText::Accounting {
                         left: left_g,
                         fill: fill_g,
@@ -618,6 +668,7 @@ impl SheetApp {
                         right_x,
                         y,
                         color,
+                        fits,
                         underline: underline_code,
                         strikethrough: st.strikethrough,
                     }
@@ -891,20 +942,36 @@ impl SheetApp {
         extra_sparks: &mut Vec<(Rect, Rect, usize)>,
         extra_icons: &mut Vec<(Rect, Rect, sheetcore::cf::IconMark)>,
     ) {
+        enum ReuseAction {
+            Hit,
+            RefreshSpill { align: Align2 },
+            Rebuild,
+        }
+
         let wh = (rect.width().to_bits(), rect.height().to_bits());
         let cur_rev = caches.grid.content_rev;
         let sh = rc.wb.sheet(rc.sheet_idx);
         let spark_idx = caches.grid.spark_index(sh, r, c);
-        // 快速路径：单次哈希查找命中并按 `content_rev` 增量校验，未改动单元格零重建、零二次查找！
-        if let Some(entry) = caches.grid.cells.get_mut(&(r, c)) {
-            if (entry.width_bits, entry.height_bits) == wh {
-                let valid = if entry.verified_rev == cur_rev {
-                    true
-                } else if entry.style_id == sh.style_of(r, c)
+        // 快速路径：单次哈希查找命中并按 `content_rev` 增量校验，未改动单元格零重建、零二次查找；
+        // 对未受影响行的溢出格与富文本格保留 `Arc<Galley>`，必要时仅原地重算 `spill_lr`！
+        let action = if let Some(entry) = caches.grid.cells.get_mut(&(r, c)) {
+            if (entry.width_bits, entry.height_bits) != wh {
+                ReuseAction::Rebuild
+            } else if entry.verified_rev == cur_rev {
+                ReuseAction::Hit
+            } else {
+                let rich_ok = if sh.rich.is_empty() {
+                    !entry.has_rich
+                } else {
+                    let cur_rich = sh.rich.get(&(r, c)).map(Vec::as_slice);
+                    entry.has_rich == cur_rich.is_some()
+                        && (!entry.has_rich
+                            || caches.grid.rich_fps.get(&(r, c)).copied()
+                                == grid_render_cache::rich_runs_fingerprint(cur_rich))
+                };
+                let core_valid = entry.style_id == sh.style_of(r, c)
                     && entry.spark_idx == spark_idx
-                    && !entry.depends_on_row_neighbors
-                    && !entry.has_rich
-                    && (sh.rich.is_empty() || !sh.rich.contains_key(&(r, c)))
+                    && rich_ok
                     && entry.has_link
                         == (!sh.hyperlinks.is_empty() && sh.hyperlinks.contains_key(&(r, c)))
                     && grid_render_cache::cf_overlay_opt_eq(
@@ -914,14 +981,50 @@ impl SheetApp {
                     && grid_render_cache::cell_eq_fast(
                         entry.cell_snap.as_ref(),
                         sh.get(r, c).as_deref(),
-                    )
-                {
+                    );
+                if !core_valid {
+                    ReuseAction::Rebuild
+                } else if !entry.depends_on_row_neighbors {
                     entry.verified_rev = cur_rev;
-                    true
+                    ReuseAction::Hit
                 } else {
-                    false
-                };
-                if valid {
+                    let (mr1, _, mr2, _) = caches.merges.at(r, c).unwrap_or((r, c, r, c));
+                    let is_center_across = matches!(
+                        entry.text,
+                        grid_render_cache::PreparedText::Single { halign: 4, .. }
+                    );
+                    if grid_render_cache::RetainedGridCache::is_row_neighbors_clean(
+                        caches.grid.row_neighbors_dirty_rev,
+                        caches.grid.row_styles_dirty_rev,
+                        &caches.grid.row_dirty_rev,
+                        entry.verified_rev,
+                        mr1,
+                        mr2,
+                        is_center_across,
+                    ) {
+                        entry.verified_rev = cur_rev;
+                        ReuseAction::Hit
+                    } else if !is_center_across {
+                        let st = rc.wb.styles.get(entry.style_id);
+                        let val = entry
+                            .cell_snap
+                            .as_ref()
+                            .map_or(&Value::Empty, |cell| &cell.value);
+                        ReuseAction::RefreshSpill {
+                            align: cell_text_align(st.halign, val),
+                        }
+                    } else {
+                        ReuseAction::Rebuild
+                    }
+                }
+            }
+        } else {
+            ReuseAction::Rebuild
+        };
+
+        match action {
+            ReuseAction::Hit => {
+                if let Some(entry) = caches.grid.cells.get(&(r, c)) {
                     let has_cell_image = entry.has_cell_image;
                     Self::emit_prepared_cell(
                         rc,
@@ -943,7 +1046,52 @@ impl SheetApp {
                     return;
                 }
             }
+            ReuseAction::RefreshSpill { align } => {
+                let new_spill = Self::compute_spill_lr(
+                    sh,
+                    caches,
+                    r,
+                    c,
+                    align,
+                    rc.layout_zoom * rc.paint_scale,
+                );
+                if let Some(entry) = caches.grid.cells.get_mut(&(r, c)) {
+                    match &mut entry.text {
+                        grid_render_cache::PreparedText::Single { spill_lr, .. }
+                        | grid_render_cache::PreparedText::Rich { spill_lr, .. }
+                        | grid_render_cache::PreparedText::Vertical { spill_lr, .. }
+                        | grid_render_cache::PreparedText::Distributed { spill_lr, .. } => {
+                            *spill_lr = new_spill;
+                        }
+                        _ => {}
+                    }
+                    entry.verified_rev = cur_rev;
+                }
+                if let Some(entry) = caches.grid.cells.get(&(r, c)) {
+                    let has_cell_image = entry.has_cell_image;
+                    Self::emit_prepared_cell(
+                        rc,
+                        entry,
+                        quad_clip,
+                        spill_pane_clip,
+                        rect,
+                        r,
+                        c,
+                        fills_mesh,
+                        text_rec,
+                        border_builder,
+                        extra_sparks,
+                        extra_icons,
+                    );
+                    if has_cell_image {
+                        caches.grid.viewport.cell_image_candidates.push((r, c));
+                    }
+                    return;
+                }
+            }
+            ReuseAction::Rebuild => {}
         }
+
         let built = Self::build_prepared_cell(rc, caches, rect, r, c, spark_idx);
         if built.has_cell_image {
             caches.grid.viewport.cell_image_candidates.push((r, c));
@@ -962,6 +1110,15 @@ impl SheetApp {
             extra_sparks,
             extra_icons,
         );
+        if built.has_rich {
+            if let Some(fp) =
+                grid_render_cache::rich_runs_fingerprint(sh.rich.get(&(r, c)).map(Vec::as_slice))
+            {
+                caches.grid.rich_fps.insert((r, c), fp);
+            }
+        } else {
+            caches.grid.rich_fps.remove(&(r, c));
+        }
         caches.grid.cells.insert((r, c), built);
     }
 
@@ -1266,10 +1423,15 @@ impl SheetApp {
                 right_x,
                 y,
                 color,
+                fits,
                 underline,
                 strikethrough,
             } => {
-                let tclip = rect.intersect(quad_clip);
+                let tclip = if *fits {
+                    quad_clip
+                } else {
+                    rect.intersect(quad_clip)
+                };
                 let mut gh = 0.0f32;
                 if let Some(g) = left {
                     gh = gh.max(g.size().y);

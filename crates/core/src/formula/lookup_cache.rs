@@ -341,9 +341,21 @@ pub(crate) struct LookupEvalScope<'a> {
     pub deadline: Option<std::time::Instant>,
 }
 
+pub(crate) enum VerticalBuildResult {
+    Ready(Index, usize),
+    /// Contended on `build_mu` under an interactive deadline, or cancelled/timed out.
+    /// Interactive callers should abort cleanly instead of falling back to an unindexed full scan.
+    Aborted,
+    /// Structurally ineligible for persistent vertical caching; caller may use fallback.
+    Ineligible,
+}
+
 pub(crate) enum CondBuildResult {
     Ready(Arc<SharedCondColumn>, usize),
-    /// Cancelled or an overlay formula cell is not yet evaluated; do not negative-cache.
+    /// Contended on `build_mu` under an interactive deadline, or cancelled/timed out.
+    /// Interactive callers should abort cleanly instead of falling back to an unindexed full scan.
+    Aborted,
+    /// An overlay formula cell is not yet evaluated; do not negative-cache.
     Unready,
     /// Structurally ineligible for this pass (e.g. `<256` rows, invalid coords, or formula column
     /// with no scope/overlay); safe to negative-cache for the current pass.
@@ -2106,6 +2118,11 @@ struct SharedLookupState {
 pub(crate) struct SharedLookup(Arc<SharedLookupState>);
 
 impl SharedLookup {
+    #[cfg(test)]
+    pub(super) fn lock_build_mu_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0.build_mu.lock().unwrap()
+    }
+
     pub(super) fn get(&self, sheet: &crate::Sheet, key: Key) -> Option<Index> {
         let mut guard = self.0.caches.lock().ok()?;
         for entry in guard
@@ -2334,6 +2351,25 @@ impl SharedLookup {
         });
     }
 
+    /// Acquire the single-flight `build_mu` lock:
+    /// - Interactive passes (`deadline.is_some()`) use non-blocking `try_lock()` so the UI thread
+    ///   never stalls behind a background worker's multi-hundred-thousand-row index build.
+    /// - Background/unbudgeted passes (`deadline.is_none()`) block normally to prevent duplicate builds.
+    #[inline]
+    fn acquire_build_mu(
+        &self,
+        eval_scope: &LookupEvalScope<'_>,
+    ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        if eval_scope.deadline.is_some() {
+            if eval_scope.is_cancelled() {
+                return None;
+            }
+            self.0.build_mu.try_lock().ok()
+        } else {
+            self.0.build_mu.lock().ok()
+        }
+    }
+
     /// Page-aware lookup builder/updater for single-column vertical lookups.
     /// Reuses unchanged 256-row slabs via `Arc::ptr_eq`, incrementally patches tail row
     /// growth/shrink (`old_pages.len() != total_pages`), and supports page-level dirty formula overlays!
@@ -2343,15 +2379,27 @@ impl SharedLookup {
         range: RangeKey,
         eval_scope: &LookupEvalScope<'_>,
     ) -> Option<(Index, usize)> {
+        match self.get_or_build_vertical_status(sheet, range, eval_scope) {
+            VerticalBuildResult::Ready(ix, reads) => Some((ix, reads)),
+            VerticalBuildResult::Aborted | VerticalBuildResult::Ineligible => None,
+        }
+    }
+
+    pub(super) fn get_or_build_vertical_status(
+        &self,
+        sheet: &crate::Sheet,
+        range: RangeKey,
+        eval_scope: &LookupEvalScope<'_>,
+    ) -> VerticalBuildResult {
         const BYTES: usize = 128 * 1024 * 1024;
         const MAX_ENTRIES: usize = 64;
 
         let (si, r1_i, c1_i, r2_i, c2_i) = range;
         if c1_i != c2_i || r1_i < 0 || c1_i < 0 || r2_i < r1_i {
-            return None;
+            return VerticalBuildResult::Ineligible;
         }
         if eval_scope.is_cancelled() {
-            return None;
+            return VerticalBuildResult::Aborted;
         }
         let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
         let is_scoped = eval_scope.is_scoped();
@@ -2364,23 +2412,26 @@ impl SharedLookup {
             for entry in guard.exact.iter_mut().rev().filter(|e| e.key == full_key) {
                 if (!entry.has_formula || allow_formulas) && entry.version == *sheet.cell_version()
                 {
-                    return Some((entry.index.clone(), 0));
+                    return VerticalBuildResult::Ready(entry.index.clone(), 0);
                 }
                 if (!entry.has_formula || allow_formulas)
                     && entry.inputs.matches(sheet, full_key, allow_formulas)
                 {
                     entry.version = sheet.cell_version().clone();
-                    return Some((entry.index.clone(), 0));
+                    return VerticalBuildResult::Ready(entry.index.clone(), 0);
                 }
             }
         }
 
         if has_dirty_in_range && eval_scope.overlay.is_none() {
-            return None;
+            return VerticalBuildResult::Ineligible;
         }
 
-        // Single-flight serialize cold/delta rebuild so concurrent workers don't duplicate work
-        let _build_guard = self.0.build_mu.lock().ok()?;
+        // Single-flight serialize cold/delta rebuild so concurrent workers don't duplicate work;
+        // never block a budgeted interactive UI pass if a background worker holds `build_mu`.
+        let Some(_build_guard) = self.acquire_build_mu(eval_scope) else {
+            return VerticalBuildResult::Aborted;
+        };
 
         // Re-check after acquiring build_mu and select best base candidate (exact range first, then same `(si, r1, col)` for tail growth/shrink!)
         let mut base_candidate: Option<(Vec<PageKeyRecord>, Index)> = None;
@@ -2391,13 +2442,13 @@ impl SharedLookup {
                     if (!entry.has_formula || allow_formulas)
                         && entry.version == *sheet.cell_version()
                     {
-                        return Some((entry.index.clone(), 0));
+                        return VerticalBuildResult::Ready(entry.index.clone(), 0);
                     }
                     if (!entry.has_formula || allow_formulas)
                         && entry.inputs.matches(sheet, full_key, allow_formulas)
                     {
                         entry.version = sheet.cell_version().clone();
-                        return Some((entry.index.clone(), 0));
+                        return VerticalBuildResult::Ready(entry.index.clone(), 0);
                     }
                 }
                 if let Keys::Column { pages, .. } = &entry.inputs {
@@ -2427,12 +2478,12 @@ impl SharedLookup {
             .enumerate()
             .any(|(idx, s)| slab_has_formula(s.as_ref(), first_page + idx as u32, r1, r2));
         if any_formula_slab && !is_scoped && !eval_scope.overlay_all_formulas {
-            return None;
+            return VerticalBuildResult::Ineligible;
         }
         let is_transient =
             has_dirty_in_range || (eval_scope.overlay_all_formulas && any_formula_slab);
         if is_transient && eval_scope.overlay.is_none() {
-            return None;
+            return VerticalBuildResult::Ineligible;
         }
 
         // 2. Incremental page-delta patch (supports in-place edits, tail row growth/shrink, AND dirty overlays!)
@@ -2483,7 +2534,7 @@ impl SharedLookup {
                 // Patch modified pages in `[0..common_len)`
                 for (step, (idx, dirty_page)) in changed_common.into_iter().enumerate() {
                     if (step & 31) == 31 && eval_scope.is_cancelled() {
-                        return None;
+                        return VerticalBuildResult::Aborted;
                     }
                     for (k, pos) in new_pages[idx].nonempty_keys.iter() {
                         patched_map.remove_pos(k, *pos);
@@ -2522,7 +2573,7 @@ impl SharedLookup {
                 if valid {
                     for idx in old_len..total_pages {
                         if ((idx - old_len) & 31) == 31 && eval_scope.is_cancelled() {
-                            return None;
+                            return VerticalBuildResult::Aborted;
                         }
                         let page_idx = first_page + idx as u32;
                         let dirty_page = (has_dirty_in_range
@@ -2599,7 +2650,7 @@ impl SharedLookup {
                                 });
                             }
                         }
-                        return Some((index, reads.min((r2 - r1 + 1) as usize)));
+                        return VerticalBuildResult::Ready(index, reads.min((r2 - r1 + 1) as usize));
                     }
                 }
             }
@@ -2610,7 +2661,7 @@ impl SharedLookup {
         let mut has_formula = false;
         for (idx, slab) in slabs.iter().enumerate() {
             if (idx & 31) == 31 && eval_scope.is_cancelled() {
-                return None;
+                return VerticalBuildResult::Aborted;
             }
             let page_idx = first_page + idx as u32;
             let dirty_page = (has_dirty_in_range
@@ -2618,7 +2669,7 @@ impl SharedLookup {
                 || (eval_scope.overlay_all_formulas
                     && slab_has_formula(slab.as_ref(), page_idx, r1, r2));
             let rec = if dirty_page {
-                build_page_key_record_overlay(
+                let Some(r) = build_page_key_record_overlay(
                     si,
                     page_idx,
                     r1,
@@ -2626,11 +2677,18 @@ impl SharedLookup {
                     col,
                     slab.as_ref(),
                     eval_scope,
-                )?
+                ) else {
+                    return if eval_scope.is_cancelled() {
+                        VerticalBuildResult::Aborted
+                    } else {
+                        VerticalBuildResult::Ineligible
+                    };
+                };
+                r
             } else {
                 let r = build_page_key_record(page_idx, r1, r2, slab.as_ref());
                 if (r.has_formula && !is_scoped) || r.has_invalid_formula_cache {
-                    return None;
+                    return VerticalBuildResult::Ineligible;
                 }
                 r
             };
@@ -2640,7 +2698,10 @@ impl SharedLookup {
         let total_rows = (r2 - r1 + 1) as usize;
         let nonempty_total: usize = pages.iter().map(|p| p.nonempty_keys.len()).sum();
         let mut map = LookupMap::with_capacity(nonempty_total + 1);
-        for page in &pages {
+        for (idx, page) in pages.iter().enumerate() {
+            if (idx & 31) == 31 && eval_scope.is_cancelled() {
+                return VerticalBuildResult::Aborted;
+            }
             for (k, pos) in page.nonempty_keys.iter() {
                 map.insert_next(k.clone(), *pos);
             }
@@ -2679,7 +2740,7 @@ impl SharedLookup {
                 });
             }
         }
-        Some((index, total_rows))
+        VerticalBuildResult::Ready(index, total_rows)
     }
 
     /// Persistent 256-row page-block conditional column cache with O(N) incremental sorted merge,
@@ -2692,7 +2753,9 @@ impl SharedLookup {
     ) -> Option<(Arc<SharedCondColumn>, usize)> {
         match self.get_or_build_cond_column_status(sheet, range, eval_scope) {
             CondBuildResult::Ready(col, reads) => Some((col, reads)),
-            CondBuildResult::Unready | CondBuildResult::Ineligible => None,
+            CondBuildResult::Aborted | CondBuildResult::Unready | CondBuildResult::Ineligible => {
+                None
+            }
         }
     }
 
@@ -2710,7 +2773,7 @@ impl SharedLookup {
             return CondBuildResult::Ineligible;
         }
         if eval_scope.is_cancelled() {
-            return CondBuildResult::Unready;
+            return CondBuildResult::Aborted;
         }
         let (r1, r2, col) = (r1_i as u32, r2_i as u32, c1_i as u32);
         let len = (r2 - r1 + 1) as usize;
@@ -2721,24 +2784,59 @@ impl SharedLookup {
         let has_dirty_in_range = is_scoped && eval_scope.col_range_has_dirty(si, r1, r2, col);
         let allow_formulas = is_scoped && !has_dirty_in_range && !eval_scope.overlay_all_formulas;
 
-        // Fast exact CellVersion check without taking build_mu
+        // Fast exact CellVersion check (or per-column slab Arc::ptr_eq check) without taking build_mu!
+        let mut fast_slab_candidate: Option<Arc<SharedCondColumn>> = None;
         if !has_dirty_in_range && let Ok(guard) = self.0.caches.lock() {
             for entry in guard.cond.iter().rev().filter(|e| e.key == range) {
-                if (!entry.col.has_formula || allow_formulas)
-                    && entry.version == *sheet.cell_version()
-                {
-                    return CondBuildResult::Ready(entry.col.clone(), 0);
+                if !entry.col.has_formula || allow_formulas {
+                    if entry.version == *sheet.cell_version() {
+                        return CondBuildResult::Ready(entry.col.clone(), 0);
+                    }
+                    if !eval_scope.overlay_all_formulas
+                        && fast_slab_candidate.is_none()
+                        && entry.col.len == len
+                    {
+                        fast_slab_candidate = Some(entry.col.clone());
+                    }
                 }
             }
+        }
+        let mut precomputed_slabs: Option<Vec<Option<Arc<ColSlab>>>> = None;
+        if let Some(prev) = fast_slab_candidate {
+            let slabs = column_slabs(sheet, r1, r2, col);
+            if prev.pages.len() == slabs.len()
+                && prev
+                    .pages
+                    .iter()
+                    .zip(slabs.iter())
+                    .all(|(p, now)| match (&p.slab, now) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    })
+            {
+                if let Ok(mut guard) = self.0.caches.lock()
+                    && let Some(entry) = guard
+                        .cond
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.key == range && Arc::ptr_eq(&e.col, &prev))
+                {
+                    entry.version = sheet.cell_version().clone();
+                }
+                return CondBuildResult::Ready(prev, 0);
+            }
+            precomputed_slabs = Some(slabs);
         }
 
         if has_dirty_in_range && eval_scope.overlay.is_none() {
             return CondBuildResult::Ineligible;
         }
 
-        // Single-flight serialize incremental merge / cold build across worker threads
-        let Ok(_build_guard) = self.0.build_mu.lock() else {
-            return CondBuildResult::Unready;
+        // Single-flight serialize incremental merge / cold build across worker threads;
+        // never block a budgeted interactive UI pass if a background worker holds `build_mu`.
+        let Some(_build_guard) = self.acquire_build_mu(eval_scope) else {
+            return CondBuildResult::Aborted;
         };
 
         let mut base: Option<Arc<SharedCondColumn>> = None;
@@ -2769,7 +2867,7 @@ impl SharedLookup {
             base = same_col_base;
         }
 
-        let slabs = column_slabs(sheet, r1, r2, col);
+        let slabs = precomputed_slabs.unwrap_or_else(|| column_slabs(sheet, r1, r2, col));
         let first_page = r1 / PAGE_ROWS;
         let any_formula_slab = slabs
             .iter()
@@ -2828,7 +2926,7 @@ impl SharedLookup {
 
         for (idx, slab) in slabs.iter().enumerate() {
             if (idx & 31) == 31 && eval_scope.is_cancelled() {
-                return CondBuildResult::Unready;
+                return CondBuildResult::Aborted;
             }
             page_offsets.push(row_cursor);
             let page_idx = first_page + idx as u32;
@@ -2865,7 +2963,11 @@ impl SharedLookup {
                             slab.as_ref(),
                             eval_scope,
                         ) else {
-                            return CondBuildResult::Unready;
+                            return if eval_scope.is_cancelled() {
+                                CondBuildResult::Aborted
+                            } else {
+                                CondBuildResult::Unready
+                            };
                         };
                         b
                     } else {
@@ -3262,5 +3364,77 @@ mod tests {
             .get_or_build_cond_column(&edited, range, &LookupEvalScope::UNSCOPED)
             .unwrap();
         assert_eq!(sc2.typed_dict().unwrap(), fresh.typed_dict().unwrap());
+    }
+
+    #[test]
+    fn cond_column_reuses_slabs_on_unrelated_edit_even_while_build_mu_held() {
+        let mut sheet = Sheet::new("CondFastReuse");
+        for r in 0..512u32 {
+            sheet.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        let range = (0, 0, 0, 511, 0);
+        let (sc1, reads1) = sheet
+            .shared_lookup
+            .get_or_build_cond_column(&sheet, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        assert_eq!(reads1, 512);
+
+        // Edit an unrelated column (col 5): bumps sheet cell_version, leaves col 0 slabs identical.
+        let mut edited = sheet.clone();
+        edited.set(10, 5, Cell { value: Value::Text("typing".into()), formula: None });
+
+        // Simulate an active background recalc holding `build_mu`.
+        let _bg_guard = edited.shared_lookup.0.build_mu.lock().unwrap();
+        let budgeted = LookupEvalScope {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            ..LookupEvalScope::UNSCOPED
+        };
+        match edited
+            .shared_lookup
+            .get_or_build_cond_column_status(&edited, range, &budgeted)
+        {
+            CondBuildResult::Ready(sc2, reads2) => {
+                assert_eq!(reads2, 0);
+                assert!(Arc::ptr_eq(&sc1, &sc2), "must reuse unchanged column index without taking build_mu");
+            }
+            other => panic!("expected Ready via slab Arc::ptr_eq fast path, got {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    #[test]
+    fn budgeted_lookup_aborts_immediately_when_build_mu_contended() {
+        let mut sheet = Sheet::new("Contended");
+        for r in 0..512u32 {
+            sheet.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        let range = (0, 0, 0, 511, 0);
+        let _ = sheet
+            .shared_lookup
+            .get_or_build_vertical(&sheet, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+        let _ = sheet
+            .shared_lookup
+            .get_or_build_cond_column(&sheet, range, &LookupEvalScope::UNSCOPED)
+            .unwrap();
+
+        // Edit inside col 0 so slab Arc changes and a rebuild would be required.
+        let mut edited = sheet.clone();
+        edited.set(10, 0, Cell { value: Value::Number(9999.0), formula: None });
+
+        // Hold build_mu on this thread: a blocking `.lock()` would deadlock forever;
+        // interactive deadline passes must return Aborted immediately via `try_lock()`.
+        let _bg_guard = edited.shared_lookup.0.build_mu.lock().unwrap();
+        let budgeted = LookupEvalScope {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            ..LookupEvalScope::UNSCOPED
+        };
+        assert!(matches!(
+            edited.shared_lookup.get_or_build_vertical_status(&edited, range, &budgeted),
+            VerticalBuildResult::Aborted
+        ));
+        assert!(matches!(
+            edited.shared_lookup.get_or_build_cond_column_status(&edited, range, &budgeted),
+            CondBuildResult::Aborted
+        ));
     }
 }

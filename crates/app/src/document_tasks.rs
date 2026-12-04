@@ -257,6 +257,8 @@ pub(crate) struct DocumentTasks {
     pub audit_verify_rx: Option<Receiver<(u64, u64, Option<sheetcore::audit::AuditVerification>)>>,
     /// Per-document async `AuditSync` verification channel (carried across tab switches with `ParkedDoc`).
     pub audit_sync_rx: Option<Receiver<AuditSyncAsyncResult>>,
+    /// Per-document async guest audit attestation digest `(doc_uid, doc_id, base_seq, digest)`.
+    pub audit_attest_rx: Option<Receiver<(u64, String, u64, [u8; 32])>>,
     /// Workbook/sheet formula invariants captured when `OpenMsg::Loaded` arrives.
     pub open_baseline_fp: Option<OpenBaselineFingerprint>,
     /// Per-sheet `cell_revision()` updated ONLY after `fast_recalc_cells` records edited keys during open;
@@ -773,6 +775,19 @@ impl DocumentTasks {
 
     /// Save a quiet edit promptly, or snapshot an ongoing stream of committed edits.
     pub fn autosave_due(&mut self, wb: &Workbook, ctx: Option<&egui::Context>) -> bool {
+        self.autosave_due_while_editing(wb, ctx, false, None)
+    }
+
+    /// Editing-aware autosave scheduler: defers background `wb.clone()` + ZIP save while
+    /// the user is actively typing or editing a cell (bounded by a 30s safety ceiling so
+    /// continuous typing cannot starve durability), while explicit Ctrl+S always runs immediately.
+    pub fn autosave_due_while_editing(
+        &mut self,
+        wb: &Workbook,
+        ctx: Option<&egui::Context>,
+        is_editing: bool,
+        last_typing_input: Option<Instant>,
+    ) -> bool {
         // A second Ctrl+S while the first save is running must reach the same
         // source/diagnostic checks as an immediate manual save of a binary edit.
         let queued_binary_save =
@@ -795,8 +810,42 @@ impl DocumentTasks {
             return true;
         }
         let (quiet_ms, max_ms) = self.autosave_windows(wb);
-        let quiet = self.last_edit.unwrap_or(first) + Duration::from_millis(quiet_ms);
-        let mut due = quiet.min(first + Duration::from_millis(max_ms));
+        // Only defer when a real typing/IME burst (`last_typing_input`) is active; an idle
+        // uncommitted editor with no recent keystrokes still follows the normal autosave window
+        // so previously committed edits (and parked tabs) are saved on schedule.
+        const TYPING_QUIET_MS: u64 = 1_500;
+        const EDITING_TYPING_QUIET_MS: u64 = 2_000;
+        const TYPING_MAX_DEFER_MS: u64 = 30_000;
+        let typing_window_ms = if is_editing {
+            EDITING_TYPING_QUIET_MS
+        } else {
+            TYPING_QUIET_MS
+        };
+        let typing_recent = last_typing_input.is_some_and(|t| {
+            now.saturating_duration_since(t) < Duration::from_millis(typing_window_ms)
+        });
+        let quiet_base = if typing_recent {
+            match (self.last_edit, last_typing_input) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => first,
+            }
+        } else {
+            self.last_edit.unwrap_or(first)
+        };
+        let eff_quiet_ms = if typing_recent {
+            quiet_ms.max(typing_window_ms)
+        } else {
+            quiet_ms
+        };
+        let eff_max_ms = if typing_recent {
+            max_ms.max(TYPING_MAX_DEFER_MS)
+        } else {
+            max_ms
+        };
+        let quiet = quiet_base + Duration::from_millis(eff_quiet_ms);
+        let mut due = quiet.min(first + Duration::from_millis(eff_max_ms));
         if let Some(retry) = self.autosave_retry_at {
             due = due.max(retry);
         }
@@ -1320,5 +1369,41 @@ mod partial_calc_tests {
             "跨表依赖页不得写入基于旧 Sheet1=5 计算出的过期缓存"
         );
         assert!(wb.calc_pending_sheets.contains(&2));
+    }
+
+    #[test]
+    fn autosave_due_while_editing_defers_during_active_typing_up_to_cap() {
+        let mut tasks = DocumentTasks::default();
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(PathBuf::from("typing_smooth.xlsx"));
+        wb.dirty = true;
+        let now = Instant::now();
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(5));
+        tasks.last_edit = Some(now - Duration::from_secs(2));
+
+        // Without editing/typing, a 2s-old dirty .xlsx is immediately due (400ms quiet / 2s max).
+        assert!(tasks.autosave_due(&wb, None));
+        // An idle open editor with no recent typing input also keeps the normal autosave window.
+        assert!(tasks.autosave_due_while_editing(&wb, None, true, None));
+
+        // While actively typing in-cell, autosave defers cleanly past the 2s normal max window.
+        assert!(!tasks.autosave_due_while_editing(&wb, None, true, Some(now)));
+
+        // Once the user pauses typing for >2s (even if editor stays open), autosave fires.
+        assert!(tasks.autosave_due_while_editing(
+            &wb,
+            None,
+            true,
+            Some(now - Duration::from_secs(3)),
+        ));
+
+        // Safety ceiling: after 31s dirty, continuous typing can no longer starve durability.
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(31));
+        assert!(tasks.autosave_due_while_editing(&wb, None, true, Some(now)));
+
+        // Explicit queued Ctrl+S always fires immediately even mid-keystroke.
+        tasks.autosave_dirty_since = Some(now);
+        tasks.manual_save_queued = true;
+        assert!(tasks.autosave_due_while_editing(&wb, None, true, Some(now)));
     }
 }

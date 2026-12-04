@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
-    mutex::{Mutex, MutexGuard},
+    mutex::{Mutex, MutexGuard, RwLock},
     text::{
         dwrite::{self, DWriteFace, TextBackendMode},
         font::{Font, FontImpl},
@@ -924,8 +924,17 @@ struct FontImplCache {
     backend_mode: TextBackendMode,
     /// Raw font definitions kept for lazy, on-demand parsing per font face.
     font_data: BTreeMap<String, Arc<FontData>>,
-    /// Lazily parsed font faces keyed by font name.
-    ab_glyph_fonts: BTreeMap<String, (FontTweak, bool, ab_glyph::FontArc, Option<Arc<DWriteFace>>)>,
+    /// Lazily parsed font faces keyed by font name (plus shared negative glyph-miss cache).
+    ab_glyph_fonts: BTreeMap<
+        String,
+        (
+            FontTweak,
+            bool,
+            ab_glyph::FontArc,
+            Option<Arc<DWriteFace>>,
+            Arc<RwLock<ahash::HashSet<char>>>,
+        ),
+    >,
 
     /// Map font pixel sizes and names to the cached [`FontImpl`].
     cache: ahash::HashMap<(u32, String), Arc<FontImpl>>,
@@ -966,7 +975,7 @@ impl FontImplCache {
     pub fn font_impl(&mut self, scale_in_points: f32, font_name: &str) -> Arc<FontImpl> {
         use ab_glyph::Font as _;
 
-        let (tweak, synthetic_bold, ab_glyph_font, dwrite_face) =
+        let (tweak, synthetic_bold, ab_glyph_font, dwrite_face, missing_glyphs) =
             if let Some(parsed) = self.ab_glyph_fonts.get(font_name) {
                 parsed.clone()
             } else {
@@ -976,7 +985,14 @@ impl FontImplCache {
                     .unwrap_or_else(|| panic!("No font data found for {font_name:?}"));
                 let (ab_glyph, dwrite_face) =
                     parse_or_get_cached_font(font_name, fd, self.backend_mode);
-                let entry = (fd.tweak, fd.synthetic_bold, ab_glyph, dwrite_face);
+                let missing_glyphs = Arc::new(RwLock::new(ahash::HashSet::default()));
+                let entry = (
+                    fd.tweak,
+                    fd.synthetic_bold,
+                    ab_glyph,
+                    dwrite_face,
+                    missing_glyphs,
+                );
                 self.ab_glyph_fonts
                     .insert(font_name.to_owned(), entry.clone());
                 entry
@@ -1009,6 +1025,7 @@ impl FontImplCache {
                     synthetic_bold,
                     dwrite_face,
                     self.backend_mode,
+                    missing_glyphs,
                 ))
             })
             .clone()

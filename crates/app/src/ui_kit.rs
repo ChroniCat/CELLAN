@@ -2867,9 +2867,14 @@ pub fn take_dialog_shown(ctx: &egui::Context) -> bool {
 }
 
 const FLOATING_RECTS: &str = "ui_kit_floating_rects";
+const SIDE_PANEL_SHOWN: &str = "ui_kit_side_panel_shown";
 
 fn floating_rects_mark() -> egui::Id {
     egui::Id::new(FLOATING_RECTS)
+}
+
+fn side_panel_mark() -> egui::Id {
+    egui::Id::new(SIDE_PANEL_SHOWN)
 }
 
 /// 每帧起始清空一次；本帧任意 `block_background == true` 的 `Dlg::show` 执行后置 `true`，
@@ -2878,11 +2883,22 @@ pub fn reset_dialog_blocking(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove_temp::<bool>(dialog_blocking_mark());
         d.remove_temp::<Vec<egui::Rect>>(floating_rects_mark());
+        d.remove_temp::<bool>(side_panel_mark());
     });
 }
 
 pub fn is_dialog_blocking(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(dialog_blocking_mark()).unwrap_or(false))
+}
+
+/// 本帧是否已绘制任意 `ui_kit::Dlg`（模态或非模态浮窗）或 `SidePanelCard` 侧边栏（非破坏性读取）。
+pub fn any_overlay_or_side_panel_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(dialog_blocking_mark()).unwrap_or(false)
+            || d.get_temp::<bool>(side_panel_mark()).unwrap_or(false)
+            || d.get_temp::<Vec<egui::Rect>>(floating_rects_mark())
+                .is_some_and(|rects| !rects.is_empty())
+    })
 }
 
 /// 判断屏幕坐标是否落在任意非模态浮动工具窗口（查找替换、监视窗口、协作面板等）内部，防止点击穿透到表格。
@@ -3653,6 +3669,7 @@ impl SidePanelCard {
         ctx: &egui::Context,
         add: impl FnOnce(&mut egui::Ui, f32) -> R,
     ) -> egui::InnerResponse<R> {
+        ctx.data_mut(|d| d.insert_temp(side_panel_mark(), true));
         let pal = crate::theme::palette();
         let bg = self.fill_override.unwrap_or(pal.card_bg);
         let min_inner = (*self.width_range.start() - 40.0).max(120.0);

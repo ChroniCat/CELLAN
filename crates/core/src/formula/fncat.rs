@@ -1057,16 +1057,26 @@ const NON_EXCEL_CATALOG_EXCLUDED: &[&str] = &["COVARIANCE", "IMADD", "IMMUL"];
 /// 已在引擎实现且属于标准 Excel 兼容函数、应包含在函数目录中的补充列表。
 const EXTRA_CATALOG_FUNCTIONS: &[&str] = &[];
 
+/// 返回面向用户界面（自动补全、参数提示、函数向导）的标准已实现函数目录（按字母排序且去重，进程内缓存）。
+pub fn catalog_slice() -> &'static [&'static str] {
+    static CATALOG: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let mut out: Vec<&'static str> = super::functions::implemented()
+                .into_iter()
+                .chain(EXTRA_CATALOG_FUNCTIONS.iter().copied())
+                .filter(|name| !NON_EXCEL_CATALOG_EXCLUDED.contains(name))
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .as_slice()
+}
+
 /// 返回面向用户界面（自动补全、参数提示、函数向导）的标准已实现函数目录（按字母排序且去重）。
 pub fn catalog() -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = super::functions::implemented()
-        .into_iter()
-        .chain(EXTRA_CATALOG_FUNCTIONS.iter().copied())
-        .filter(|name| !NON_EXCEL_CATALOG_EXCLUDED.contains(name))
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
+    catalog_slice().to_vec()
 }
 
 /// 判断函数名是否属于用户可见函数目录（大小写不敏感）。
@@ -1118,5 +1128,14 @@ mod tests {
         // Standard COVARIANCE.P / COVARIANCE.S remain properly categorized
         assert_eq!(category("COVARIANCE.P"), "统计");
         assert_eq!(category("COVARIANCE.S"), "统计");
+    }
+
+    #[test]
+    fn catalog_slice_is_cached_and_matches_catalog() {
+        let a = catalog_slice();
+        let b = catalog_slice();
+        assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
+        assert_eq!(a.len(), b.len());
+        assert_eq!(catalog().as_slice(), a);
     }
 }

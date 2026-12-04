@@ -888,9 +888,33 @@ impl SheetApp {
             self.install_circles(Circles::default());
             return;
         }
-        if self.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= 2_000 {
+        // Defer circle-invalid recomputation (and expensive `wb.clone()` for large sheets)
+        // while the user is actively typing/editing or within 200ms of a rapid cell commit.
+        // An explicit `show_invalid` click (`status == "正在检查无效数据…"`) starts immediately.
+        const VALIDATION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+        if self.editing.is_some() {
+            return;
+        }
+        if let Some(t) = self.last_typing_input {
+            let elapsed = t.elapsed();
+            if elapsed < VALIDATION_DEBOUNCE {
+                ctx.request_repaint_after(VALIDATION_DEBOUNCE - elapsed);
+                return;
+            }
+        }
+        let total_cells: usize = self.wb.sheets.iter().map(|sh| sh.len()).sum();
+        if total_cells <= 2_000 {
             self.compute_invalid();
             return;
+        }
+        if self.status != "正在检查无效数据…" {
+            if let Some(t) = self.tasks.last_edit {
+                let elapsed = t.elapsed();
+                if elapsed < VALIDATION_DEBOUNCE {
+                    ctx.request_repaint_after(VALIDATION_DEBOUNCE - elapsed);
+                    return;
+                }
+            }
         }
         let wb = self.wb.clone();
         let si = self.sheet_idx;

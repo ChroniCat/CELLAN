@@ -20,8 +20,34 @@ pub(crate) use smart::{
 
 use crate::{EditState, debug_flags};
 use eframe::egui;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 const MAX_SUGGESTIONS: usize = 24;
+const FORMULA_HELP_CACHE_CAP: usize = 4;
+
+static COMMON_FUNCTION_RANKS: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+
+fn common_function_rank(name: &str) -> usize {
+    COMMON_FUNCTION_RANKS
+        .get_or_init(|| {
+            COMMON_FUNCTIONS
+                .iter()
+                .enumerate()
+                .map(|(i, &fn_name)| (fn_name, i))
+                .collect()
+        })
+        .get(name)
+        .copied()
+        .unwrap_or(usize::MAX)
+}
+
+type FormulaHelpCacheEntry = (String, usize, Vec<String>, Option<FormulaHelp>);
+
+thread_local! {
+    static FORMULA_HELP_CACHE: RefCell<Vec<FormulaHelpCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
 
 /// High-frequency core spreadsheet functions prioritized ahead of obscure catalog entries.
 const COMMON_FUNCTIONS: &[&str] = &[
@@ -524,6 +550,48 @@ pub(crate) fn formula_help_at_with_recent(
     caret_chars: usize,
     recent: &[String],
 ) -> Option<FormulaHelp> {
+    if !buf.starts_with('=') {
+        return None;
+    }
+    if let Some(hit) = FORMULA_HELP_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(idx) = cache
+            .iter()
+            .position(|(b, c, r, _)| b.as_str() == buf && *c == caret_chars && r.as_slice() == recent)
+        {
+            if idx + 1 != cache.len() {
+                let entry = cache.remove(idx);
+                cache.push(entry);
+            }
+            Some(cache.last().unwrap().3.clone())
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+
+    let computed = compute_formula_help_at_with_recent(buf, caret_chars, recent);
+    FORMULA_HELP_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= FORMULA_HELP_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((
+            buf.to_string(),
+            caret_chars,
+            recent.to_vec(),
+            computed.clone(),
+        ));
+    });
+    computed
+}
+
+fn compute_formula_help_at_with_recent(
+    buf: &str,
+    caret_chars: usize,
+    recent: &[String],
+) -> Option<FormulaHelp> {
     let mut out = FormulaHelp::default();
     if let Some((start, end, prev)) = formula_token_span_at(buf, caret_chars) {
         let caret = byte_index_of_char(buf, caret_chars);
@@ -545,21 +613,15 @@ pub(crate) fn formula_help_at_with_recent(
                         .position(|r| r.eq_ignore_ascii_case(name))
                         .unwrap_or(usize::MAX)
                 };
-                let common_rank = |name: &str| -> usize {
-                    COMMON_FUNCTIONS
-                        .iter()
-                        .position(|&c| c == name)
-                        .unwrap_or(usize::MAX)
-                };
                 let mut ranked: Vec<(u8, bool, usize, usize, usize, &'static str)> = Vec::new();
-                for f in sheetcore::formula::fncat::catalog() {
+                for &f in sheetcore::formula::fncat::catalog_slice() {
                     if let Some(tier) = func_match_tier(f, &up, prefix_only) {
                         let not_exact = f != up;
                         ranked.push((
                             tier,
                             not_exact,
                             recent_rank(f),
-                            common_rank(f),
+                            common_function_rank(f),
                             f.len(),
                             f,
                         ));
