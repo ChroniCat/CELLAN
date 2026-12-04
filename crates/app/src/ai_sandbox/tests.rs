@@ -2581,3 +2581,544 @@ export_new_xlsx("rel_out.xlsx", {"S1": [["ok", img["stored_width"]]]})
     assert!(t0.elapsed() < Duration::from_secs(2), "release cancel took {:?}", t0.elapsed());
     eprintln!("[verifier] release binary cancel OK in {:?}", t0.elapsed());
 }
+
+/// Regression test for Windows read-only mount reliability fixes:
+/// 1. Virtual root `/` listing (`os.listdir('/')`, `Path('/').iterdir()`, `list_files('/', ...)`)
+///    without exposing host paths or unmounted paths (`/secret.txt`).
+/// 2. Subfolder discovery (`include_dirs=True`, `recursive=True`, `mtime` field, kwarg aliases
+///    `path=` / `extensions=`).
+/// 3. Windows case-insensitive path reads inside mounts & >260-char long path mounts.
+/// 4. UNC / verbatim UNC (`\\?\UNC\server\share\...`) confinement and host-path scrubbing.
+/// 5. Safe non-FS stdlib calls (`datetime`, `time`, `os.urandom`, `random`) & concise failure logs.
+#[test]
+fn mount_fix_unc_long_path_virtual_root_case_insensitive_and_stdlib_ops() {
+    use super::fs_guard::{ReadOnlyMounts, collect_scrub_variants, path_is_within};
+    use std::collections::BTreeSet;
+
+    let env = TestEnv::new("sbx_mount_fixes");
+    let root = env.path("mount_fixes_root");
+    let dir1 = root.join("1");
+    let dir1_sub = dir1.join("sub_folder");
+    let dir2 = root.join("2");
+    std::fs::create_dir_all(&dir1_sub).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    let secret = root.join("secret.txt");
+    std::fs::write(&secret, "TOP_SECRET_OUTSIDE").unwrap();
+
+    std::fs::write(dir1.join("1.png"), make_png(40, 30, [200, 60, 40])).unwrap();
+    std::fs::write(dir1.join("10.png"), make_png(40, 30, [40, 60, 200])).unwrap();
+    std::fs::write(
+        dir1_sub.join("Nested_Photo.png"),
+        make_png(60, 40, [40, 180, 90]),
+    )
+    .unwrap();
+    std::fs::write(dir2.join("note.txt"), "hello-from-mount-2").unwrap();
+
+    let mounts = mount_specs_from_paths(&[dir1.clone(), dir2.clone()]);
+    let wb = Workbook::new_blank();
+    let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, None).unwrap();
+
+    let py_code = r#"
+import os
+import time
+import random
+import datetime
+from pathlib import Path
+
+root_listdir = sorted(os.listdir("/"))
+root_iterdir = sorted(str(p) for p in Path("/").iterdir())
+root_exists = Path("/").exists() and Path("/").is_dir() and not Path("/").is_file()
+root_dirs = list_files("/", include_dirs=True)
+root_all_files = list_files("/", recursive=True)
+
+# Kwarg aliases + include_dirs + mtime
+top_with_dirs = list_files(path="/input", extensions=["png"], include_dirs=True)
+rec_pngs = list_files("/input", recursive=True, exts=["png"])
+walk_entries = []
+for cur, dirs, files in os.walk("/input"):
+    walk_entries.append((cur, sorted(dirs), sorted(files)))
+rglob_pngs = sorted(str(p) for p in Path("/input").rglob("*.png"))
+
+# Case-insensitive check on Windows
+ci_ok = Path("/input/SUB_FOLDER/NESTED_PHOTO.PNG").exists()
+ci_size = len(Path("/input/SUB_FOLDER/NESTED_PHOTO.PNG").read_bytes()) if ci_ok else 0
+
+# Safe stdlib non-FS ops
+today = str(datetime.date.today())
+now_year = datetime.datetime.now().year
+ts = time.time()
+rand_bytes = len(os.urandom(16))
+rand_int = random.randint(1, 100)
+
+# Unmounted root sibling must still raise PermissionError
+unmounted_blocked = False
+try:
+    Path("/secret.txt").read_text()
+except PermissionError:
+    unmounted_blocked = True
+
+env_blocked = False
+try:
+    os.getenv("PATH")
+except PermissionError:
+    env_blocked = True
+
+{
+    "root_listdir": root_listdir,
+    "root_iterdir": root_iterdir,
+    "root_exists": root_exists,
+    "root_dirs": [e["path"] for e in root_dirs if e["is_dir"]],
+    "root_all_count": len(root_all_files),
+    "top_has_sub_dir": any(e["path"] == "/input/sub_folder" and e["is_dir"] for e in top_with_dirs),
+    "rec_png_paths": [e["path"] for e in rec_pngs],
+    "rec_png_has_mtime": all(isinstance(e.get("mtime"), (int, float)) and e["mtime"] > 0 for e in rec_pngs),
+    "walk_count": len(walk_entries),
+    "rglob_pngs": rglob_pngs,
+    "ci_ok": ci_ok,
+    "ci_size": ci_size,
+    "today_len": len(today),
+    "now_year": now_year,
+    "ts_pos": ts > 1_600_000_000.0,
+    "rand_bytes": rand_bytes,
+    "rand_int_ok": 1 <= rand_int <= 100,
+    "unmounted_blocked": unmounted_blocked,
+    "env_blocked": env_blocked,
+}
+"#;
+
+    let mut cfg = SandboxConfig::new(py_code);
+    cfg.input_mounts = mounts.clone();
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+    let v = &res.value;
+    assert_eq!(v["root_listdir"], json!(["input", "input_2"]));
+    assert_eq!(v["root_iterdir"], json!(["/input", "/input_2"]));
+    assert_eq!(v["root_exists"], json!(true));
+    assert_eq!(v["root_dirs"], json!(["/input", "/input_2"]));
+    assert_eq!(v["root_all_count"], json!(4));
+    assert_eq!(v["top_has_sub_dir"], json!(true));
+    assert_eq!(
+        v["rec_png_paths"],
+        json!([
+            "/input/1.png",
+            "/input/10.png",
+            "/input/sub_folder/Nested_Photo.png"
+        ])
+    );
+    assert_eq!(v["rec_png_has_mtime"], json!(true));
+    assert!(v["walk_count"].as_u64().unwrap() >= 2);
+    assert_eq!(
+        v["rglob_pngs"],
+        json!([
+            "/input/1.png",
+            "/input/10.png",
+            "/input/sub_folder/Nested_Photo.png"
+        ])
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(v["ci_ok"], json!(true));
+        assert!(v["ci_size"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(v["today_len"], json!(10));
+    assert!(v["now_year"].as_i64().unwrap() >= 2024);
+    assert_eq!(v["ts_pos"], json!(true));
+    assert_eq!(v["rand_bytes"], json!(16));
+    assert_eq!(v["rand_int_ok"], json!(true));
+    assert_eq!(v["unmounted_blocked"], json!(true));
+    assert_eq!(v["env_blocked"], json!(true));
+
+    // Direct ReadOnlyMounts::stat check on `/` and `/input/1.png`
+    let mut ro = ReadOnlyMounts::from_specs(&mounts).unwrap();
+    let root_stat = ro.stat("/").unwrap();
+    assert!(root_stat.is_dir && !root_stat.is_file);
+    let file_stat = ro.stat("/input/1.png").unwrap();
+    assert!(file_stat.is_file && file_stat.size > 0 && file_stat.mtime_ms > 0);
+
+    // Windows >260 char long-path mount test
+    #[cfg(windows)]
+    {
+        let mut long_dir = std::fs::canonicalize(&root).unwrap();
+        for i in 0..6 {
+            long_dir.push(format!("very_long_enterprise_design_folder_segment_{i:02}_abcdef"));
+        }
+        assert!(
+            long_dir.to_string_lossy().len() > 270,
+            "expected long path > 270 chars, got {}",
+            long_dir.to_string_lossy().len()
+        );
+        std::fs::create_dir_all(&long_dir).unwrap();
+        std::fs::write(long_dir.join("sample.txt"), "long-path-ok").unwrap();
+
+        let long_mounts = mount_specs_from_paths(&[long_dir.clone()]);
+        let mut long_bridge = WorkbookBridge::from_workbook(&wb, 0, &long_mounts, None).unwrap();
+        let mut lcfg = SandboxConfig::new(
+            r#"
+import os
+from pathlib import Path
+{
+    "list_files": [f["name"] for f in list_files("/input")],
+    "listdir": os.listdir("/input"),
+    "iterdir": [p.name for p in Path("/input").iterdir()],
+    "text": read_text("/input/sample.txt"),
+}
+"#,
+        );
+        lcfg.input_mounts = long_mounts;
+        let lres = run_sandbox_subprocess(&lcfg, &mut long_bridge, &SandboxCancel::new()).unwrap();
+        assert_eq!(lres.value["list_files"], json!(["sample.txt"]));
+        assert_eq!(lres.value["listdir"], json!(["sample.txt"]));
+        assert_eq!(lres.value["iterdir"], json!(["sample.txt"]));
+        assert_eq!(lres.value["text"], json!("long-path-ok"));
+
+        // UNC & verbatim UNC confinement and scrubbing verification
+        assert!(path_is_within(
+            Path::new(r"\\?\UNC\nas-01\Design\1\photo.jpg"),
+            Path::new(r"\\?\UNC\nas-01\Design\1"),
+        ));
+        assert!(path_is_within(
+            Path::new(r"\\NAS-01\design\1\sub\a.png"),
+            Path::new(r"\\?\UNC\nas-01\Design\1"),
+        ));
+        assert!(!path_is_within(
+            Path::new(r"\\?\UNC\nas-01\Design\secret.txt"),
+            Path::new(r"\\?\UNC\nas-01\Design\1"),
+        ));
+        assert!(!path_is_within(
+            Path::new(r"\\?\UNC\nas-01\Design\10\photo.jpg"),
+            Path::new(r"\\?\UNC\nas-01\Design\1"),
+        ));
+        assert!(path_is_within(
+            Path::new(r"\\?\C:\Users\Design\1\a.png"),
+            Path::new(r"C:\users\design\1"),
+        ));
+
+        let mut scrub = BTreeSet::new();
+        collect_scrub_variants(Path::new(r"\\?\UNC\nas-01\Design\1"), &mut scrub);
+        assert!(scrub.contains(r"\\?\UNC\nas-01\Design\1"));
+        assert!(scrub.contains(r"\\nas-01\Design\1"));
+        assert!(scrub.contains("//nas-01/Design/1"));
+        assert!(scrub.contains(r"UNC\nas-01\Design\1"));
+    }
+
+    // Concise sandbox error snippet extraction
+    let snippet = crate::ai_agent::concise_sandbox_error_snippet(
+        "Traceback (most recent call last):\n  File \"cellan_script.py\", line 1\nModuleNotFoundError: No module named 'PIL'\n",
+    );
+    assert_eq!(snippet, "ModuleNotFoundError: No module named 'PIL'");
+}
+
+/// Verifies `AiExecutionMode` (`Confirm` / `Auto` / `Turbo`) persistence in `ai.ini`
+/// and exact per-tool confirmation policy matrix.
+#[test]
+fn execution_mode_config_persistence_and_policy_matrix() {
+    use crate::ai_agent::{AiConfig, AiExecutionMode, ToolCallSpec};
+
+    let env = TestEnv::new("ai_exec_mode_policy");
+    let cfg_path = env.path("ai.ini");
+
+    // 1. Default and legacy config without `execution_mode` stay `Confirm`.
+    assert_eq!(AiConfig::default().execution_mode, AiExecutionMode::Confirm);
+    std::fs::write(&cfg_path, "model=deepseek-v4\nconfirm_blank_writes=0\n").unwrap();
+    let legacy = AiConfig::load_from(&cfg_path);
+    assert_eq!(legacy.execution_mode, AiExecutionMode::Confirm);
+    assert!(!legacy.confirm_blank_writes);
+
+    // 2. Round-trip persistence for Confirm / Auto / Turbo
+    for mode in AiExecutionMode::ALL {
+        let mut cfg = AiConfig::default();
+        cfg.execution_mode = mode;
+        cfg.try_save_to(&cfg_path).unwrap();
+        let loaded = AiConfig::load_from(&cfg_path);
+        assert_eq!(loaded.execution_mode, mode);
+    }
+
+    // 3. Policy matrix across tools
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let sheet_name = app.wb.sheet(0).name.clone();
+    app.wb.sheet_mut(0).notes.insert(
+        sheetcore::model::CellRef::new(0, 0),
+        sheetcore::notes::Note {
+            r: 0,
+            c: 0,
+            author: "Tester".into(),
+            text: "existing".into(),
+        },
+    );
+
+    let call = |name: &str, arguments: JsonValue| ToolCallSpec {
+        name: name.to_owned(),
+        arguments,
+    };
+
+    let py_in_wb = call(
+        "run_python",
+        json!({"summary": "插图", "code": "wb_set_cell(1, 1, 'ok')"}),
+    );
+    let py_export = call(
+        "run_python",
+        json!({"summary": "导出", "code": "export_new_xlsx('out.xlsx', {'S': [['a']]})"}),
+    );
+    let set_cells = call(
+        "set_cells",
+        json!({"sheet": sheet_name, "edits": [{"cell": "A1", "value": "x"}]}),
+    );
+    let sort_op = call(
+        "data_operation",
+        json!({"sheet": sheet_name, "range": "A1:B5", "op": "sort_asc"}),
+    );
+    let clear_op = call(
+        "data_operation",
+        json!({"sheet": sheet_name, "range": "A1:B5", "op": "clear_contents"}),
+    );
+    let dedup_op = call(
+        "data_operation",
+        json!({"sheet": sheet_name, "range": "A1:B5", "op": "deduplicate"}),
+    );
+    let comment_set = call(
+        "manage_comments",
+        json!({"sheet": sheet_name, "ops": [{"action": "set", "cell": "B2", "text": "hi"}]}),
+    );
+    let comment_del = call(
+        "manage_comments",
+        json!({"sheet": sheet_name, "ops": [{"action": "delete", "cell": "A1"}]}),
+    );
+    let chart_create = call(
+        "manage_chart",
+        json!({"sheet": sheet_name, "range": "A1:B4", "operation": "create"}),
+    );
+    let chart_delete = call(
+        "manage_chart",
+        json!({"sheet": sheet_name, "range": "A1:B4", "operation": "delete", "target": "T"}),
+    );
+    let struct_insert = call(
+        "edit_structure",
+        json!({"sheet": sheet_name, "range": "A2:A2", "operation": "insert_rows"}),
+    );
+    let struct_delete = call(
+        "edit_structure",
+        json!({"sheet": sheet_name, "range": "A2:A2", "operation": "delete_rows"}),
+    );
+
+    // Without /output mounted: Auto allows in-workbook & even export-string scripts (sandbox blocks /output anyway)
+    assert!(app.ai_call_requires_confirmation_in_mode(&py_in_wb, AiExecutionMode::Confirm));
+    assert!(!app.ai_call_requires_confirmation_in_mode(&py_in_wb, AiExecutionMode::Auto));
+    assert!(!app.ai_call_requires_confirmation_in_mode(&py_in_wb, AiExecutionMode::Turbo));
+    assert!(!app.ai_call_requires_confirmation_in_mode(&py_export, AiExecutionMode::Auto));
+
+    // With /output mounted: Auto confirms export scripts, still auto-runs non-export scripts; Turbo runs both
+    let out_dir = env.path("out_policy");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    app.ai.set_sandbox_output_dir(app.doc_uid, Some(out_dir));
+    assert!(!app.ai_call_requires_confirmation_in_mode(&py_in_wb, AiExecutionMode::Auto));
+    assert!(app.ai_call_requires_confirmation_in_mode(&py_export, AiExecutionMode::Auto));
+    assert!(!app.ai_call_requires_confirmation_in_mode(&py_export, AiExecutionMode::Turbo));
+
+    // Non-destructive vs destructive workbook ops in Auto vs Turbo
+    for non_destructive in [&set_cells, &sort_op, &comment_set, &chart_create, &struct_insert] {
+        assert!(app.ai_call_requires_confirmation_in_mode(non_destructive, AiExecutionMode::Confirm));
+        assert!(!app.ai_call_requires_confirmation_in_mode(non_destructive, AiExecutionMode::Auto));
+        assert!(!app.ai_call_requires_confirmation_in_mode(non_destructive, AiExecutionMode::Turbo));
+    }
+    for destructive in [&clear_op, &dedup_op, &comment_del, &chart_delete, &struct_delete] {
+        assert!(app.ai_call_requires_confirmation_in_mode(destructive, AiExecutionMode::Confirm));
+        assert!(app.ai_call_requires_confirmation_in_mode(destructive, AiExecutionMode::Auto));
+        assert!(!app.ai_call_requires_confirmation_in_mode(destructive, AiExecutionMode::Turbo));
+    }
+}
+
+/// End-to-end test for `Auto` and `Turbo` modes with real subprocess Python execution,
+/// live mode switching while a confirmation card is open, one-click undo preservation,
+/// create-only `/output` enforcement, and AI panel width stability across modes.
+#[test]
+fn execution_modes_auto_turbo_live_switch_and_ui_width_stability() {
+    use crate::ai_agent::AiExecutionMode;
+
+    let final_text_event = |text: &str| {
+        json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})
+    };
+
+    let mut chat = MockAiSession::new("ai_exec_modes_e2e");
+    let in_dir = chat.env.path("input_folder");
+    let out_dir = chat.env.path("output_folder");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(in_dir.join("1.png"), make_png(80, 60, [220, 80, 60])).unwrap();
+    std::fs::write(out_dir.join("existing.xlsx"), b"DO_NOT_OVERWRITE").unwrap();
+
+    let doc_uid = chat.app.doc_uid;
+    chat.app.ai.add_sandbox_mount(doc_uid, in_dir);
+
+    // ---- 1. Auto mode: in-workbook run_python executes with ZERO confirmation pauses ----
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+    chat.app.start_ai_prompt("自动插入挂载目录中的图片并写文件名".into());
+    let (s1, _req1) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s1,
+        run_python_tool_event(
+            "读取 /input 并写入工作表",
+            r#"
+files = list_files("/input", exts=["png"])
+wb_set_cell(1, 1, files[0]["name"])
+wb_insert_image(2, 1, files[0]["path"])
+"#,
+        ),
+    );
+
+    // Must complete directly to next LLM round WITHOUT pausing at confirmation!
+    let (s2, req2) = chat.next_request_no_auto_confirm(20);
+    assert!(chat.app.ai.pending_python.is_none());
+    let tool_msg = req2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let tool_json: JsonValue = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(tool_json["ok"], json!(true), "Auto run_python failed: {tool_json}");
+    respond_sse(s2, final_text_event("Auto 模式已自动完成插图。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Text("1.png".into()));
+    assert_eq!(chat.app.wb.sheet(0).pictures.len(), 1);
+
+    // One-click AI undo still reverts everything cleanly in Auto mode!
+    chat.app.undo_last_ai_change();
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert!(chat.app.wb.sheet(0).pictures.is_empty());
+
+    // ---- 2. Live switch Confirm -> Auto while confirmation card is open ----
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app.start_ai_prompt("在确认卡片打开时切至 Auto".into());
+    let (s3, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s3,
+        run_python_tool_event("写入标记", "wb_set_cell(1, 2, 'LIVE_AUTO_OK')"),
+    );
+    chat.poll_until(10, |a| a.ai.pending_python.is_some());
+
+    // Switch to Auto live: must immediately approve & run without extra clicks!
+    let ctx_clone = chat.ctx.clone();
+    chat.app.set_ai_execution_mode(AiExecutionMode::Auto, &ctx_clone);
+    assert!(chat.app.ai.pending_python.is_none());
+    let (s4, _) = chat.next_request_no_auto_confirm(20);
+    respond_sse(s4, final_text_event("实时切换 Auto 已继续执行。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+    assert_eq!(
+        chat.app.wb.sheet(0).value(0, 1),
+        Value::Text("LIVE_AUTO_OK".into())
+    );
+
+    // ---- 3. Auto pauses on /output export; live switch Auto -> Turbo immediately runs it ----
+    chat.app
+        .ai
+        .set_sandbox_output_dir(doc_uid, Some(out_dir.clone()));
+    chat.app.start_ai_prompt("导出到 /output 并测试 Auto 拦截与 Turbo 放行".into());
+    let (s5, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s5,
+        run_python_tool_event(
+            "导出报表到 /output",
+            r#"
+export_new_xlsx("report_auto_to_turbo.xlsx", {"Sheet1": [["指标", "值"], ["OK", 42]]})
+"#,
+        ),
+    );
+    // In Auto mode with /output mounted, export script MUST pause at confirmation!
+    chat.poll_until(10, |a| a.ai.pending_python.is_some());
+
+    // Live switch Auto -> Turbo immediately approves & runs!
+    chat.app
+        .set_ai_execution_mode(AiExecutionMode::Turbo, &ctx_clone);
+    assert!(chat.app.ai.pending_python.is_none());
+    let (s6, _) = chat.next_request_no_auto_confirm(20);
+    respond_sse(s6, final_text_event("Turbo 模式已导出新文件。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+    assert!(out_dir.join("report_auto_to_turbo.xlsx").exists());
+
+    // ---- 4. Turbo mode runs export + destructive clear_contents with ZERO pauses,
+    //         while create-only /output guard STILL blocks overwriting existing.xlsx! ----
+    chat.app.start_ai_prompt("Turbo 全程自动执行并验证只新建保护".into());
+    let (s7, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(
+        s7,
+        run_python_tool_event(
+            "尝试覆盖已有输出并写入新表",
+            r#"
+blocked = False
+try:
+    export_new_xlsx("existing.xlsx", {"S": [["pwn"]]})
+except FileExistsError:
+    blocked = True
+export_new_xlsx("turbo_new.xlsx", {"S": [["blocked", blocked]]})
+wb_set_cell(1, 3, "TURBO_CELL")
+"#,
+        ),
+    );
+    let (s8, req8) = chat.next_request_no_auto_confirm(20);
+    let t8 = req8["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let t8_json: JsonValue = serde_json::from_str(t8["content"].as_str().unwrap()).unwrap();
+    assert_eq!(t8_json["ok"], json!(true), "Turbo run_python failed: {t8_json}");
+
+    // Follow up with destructive data_operation(clear_contents) -> zero confirmation in Turbo!
+    let clear_args = json!({"sheet": chat.app.wb.sheet(0).name, "range": "C1:C1", "op": "clear_contents"}).to_string();
+    respond_sse(
+        s8,
+        json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_clear",
+                        "type": "function",
+                        "function": {"name": "data_operation", "arguments": clear_args}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+    );
+    let (s9, _) = chat.next_request_no_auto_confirm(10);
+    respond_sse(s9, final_text_event("Turbo 全程免确认完成。"));
+    chat.poll_until(10, |a| !a.ai.busy);
+
+    assert_eq!(
+        std::fs::read(out_dir.join("existing.xlsx")).unwrap(),
+        b"DO_NOT_OVERWRITE"
+    );
+    assert!(out_dir.join("turbo_new.xlsx").exists());
+    assert_eq!(chat.app.wb.sheet(0).value(0, 2), Value::Empty);
+
+    // ---- 5. UI panel width stability across Confirm / Auto / Turbo ----
+    chat.app.ai.open = true;
+    let mut widths = Vec::new();
+    for mode in AiExecutionMode::ALL {
+        chat.app.ai.cfg.execution_mode = mode;
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let _ = chat.ctx.run(raw, |ctx| {
+                chat.app.draw_ai_panel(ctx);
+            });
+            widths.push(chat.app.ai.ai_panel_rect.expect("ai_panel_rect").width());
+        }
+    }
+    let min_w = widths.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_w = widths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (max_w - min_w) <= 1.0,
+        "AI panel width drifted across execution modes: {widths:?}"
+    );
+}

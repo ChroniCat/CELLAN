@@ -1,6 +1,13 @@
 //! Filesystem security boundary for CELLAN's Python sandbox:
-//! 1. `ReadOnlyMounts`: wraps `monty_fs::MountTable` in strictly `MountMode::ReadOnly`
-//!    with descriptor-based confinement (`cap-std`) and host-path scrubbing.
+//! 1. `ReadOnlyMounts`: Windows-safe confined read-only virtual filesystem serving
+//!    both Python's `pathlib`/`os`/`open` (`OsFunctionCall`) and CELLAN host helpers
+//!    (`list_files`, `read_text`, `read_table`, `image_info`, `wb_insert_image`).
+//!    - Natively supports local paths, UNC network shares (`\\server\share\...`),
+//!      mapped network drives (`Z:\...`), paths > 260 chars (`\\?\...`), Windows
+//!      case-insensitive lookups, and OneDrive/DLP non-symlink reparse points without
+//!      relying on `cap-primitives` Windows `get_path()` / `NtCreateFile` quirks.
+//!    - Enforces strict read-only policy, component-wise symlink & NTFS junction
+//!      confinement, virtual root `/` listing, and thorough host-path scrubbing.
 //! 2. `CreateOnlyOutputDir`: strictly create-only output folder guard that validates
 //!    relative virtual paths, blocks symlinks/junctions/traversal/reserved names,
 //!    enforces extension allowlist + size quotas, and atomically creates brand-new files
@@ -8,13 +15,17 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::SystemTime;
 
-use monty_fs::{MountCallOutcome, MountError, MountMode, MountTable};
-use monty_types::unstable::{self, MontyNode};
-use monty_types::{MontyException, MontyPath, OsFunctionCall, normalize_virtual_path};
+use monty_fs::{MountCallOutcome, MountError};
+use monty_types::scan::{EntryInfo, Listing, ScanArgs, ScanSource, collect_scan};
+use monty_types::{
+    MontyException, MontyFileHandle, MontyObject, OsFunctionCall, UnicodeErrorData,
+    dir_stat, file_stat, normalize_virtual_path, utf8_error_reason,
+};
 use serde::{Deserialize, Serialize};
 
 use super::protocol::{HostExcType, HostResponse, MountSpec};
@@ -34,6 +45,12 @@ pub const DEFAULT_OUTPUT_MAX_FILES: usize = 200;
 const MAX_LIST_ENTRIES_HARD_CAP: usize = 20_000;
 const MAX_LIST_DIRS_VISITED: usize = 2_000;
 const MAX_VIRTUAL_DEPTH: usize = 32;
+const MAX_VIRTUAL_PATH_BYTES: usize = 4_096;
+const MAX_VIRTUAL_COMPONENT_BYTES: usize = 255;
+const MAX_VIRTUAL_COMPONENTS: usize = 64;
+const MAX_MONTY_READ_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_SCAN_VISITS: u64 = 200_000;
+const LISTING_ENTRY_OVERHEAD: u64 = 128;
 const MAX_OUTPUT_DEPTH: usize = 16;
 const MAX_OUTPUT_SEGMENT_BYTES: usize = 200;
 const MAX_OUTPUT_PATH_BYTES: usize = 512;
@@ -125,14 +142,24 @@ pub struct VirtualFileEntry {
     pub stem: String,
     pub ext: String,
     pub size: u64,
+    /// Last-modified time as Unix epoch milliseconds (0 if unavailable).
+    #[serde(default)]
+    pub mtime_ms: i64,
     pub is_file: bool,
     pub is_dir: bool,
 }
 
-/// Read-only mounted input directories backed by `monty_fs::MountTable` (`cap-std`).
+#[derive(Debug, Clone)]
+struct MountPoint {
+    virtual_path: String,
+    canonical_root: PathBuf,
+}
+
+/// Confined, strictly read-only mounted input directories backed by `std::fs`.
 pub struct ReadOnlyMounts {
-    table: MountTable,
-    #[allow(dead_code)]
+    /// Sorted by `virtual_path.len()` descending for longest-prefix routing.
+    mounts: Vec<MountPoint>,
+    /// Registration order (used for `specs()` and deterministic `/` listings).
     specs: Vec<MountSpec>,
     scrub_prefixes: Vec<String>,
 }
@@ -140,7 +167,7 @@ pub struct ReadOnlyMounts {
 impl ReadOnlyMounts {
     /// Opens and validates all configured read-only mounts.
     pub fn from_specs(specs: &[MountSpec]) -> Result<Self, GuardError> {
-        let mut table = MountTable::new();
+        let mut mounts: Vec<MountPoint> = Vec::with_capacity(specs.len());
         let mut normalized_specs = Vec::with_capacity(specs.len());
         let mut scrub_set = BTreeSet::new();
 
@@ -160,33 +187,32 @@ impl ReadOnlyMounts {
                     format!("挂载目标不是有效文件夹: {vpath}"),
                 ));
             }
-            let canon = fs::canonicalize(&spec.host_path).map_err(|_| {
-                GuardError::new(
-                    HostExcType::PermissionError,
-                    format!("无法规范化挂载目录: {vpath}"),
-                )
-            })?;
+            let canon = normalize_host_dir(&spec.host_path, &vpath)?;
             collect_scrub_variants(&canon, &mut scrub_set);
 
-            table
-                .mount(&vpath, &canon, MountMode::ReadOnly, None)
-                .map_err(|err| match err {
-                    MountError::OverlappingMounts {
-                        virtual_path,
-                        existing_virtual_path,
-                        ..
-                    } => GuardError::new(
-                        HostExcType::ValueError,
-                        format!(
-                            "挂载目录存在重叠（{virtual_path} 与 {existing_virtual_path}），请移除重复或包含关系的文件夹"
-                        ),
+            if let Some(existing) = mounts.iter().find(|existing| {
+                existing.virtual_path == vpath
+                    || path_is_within(&canon, &existing.canonical_root)
+                    || path_is_within(&existing.canonical_root, &canon)
+            }) {
+                return Err(GuardError::new(
+                    HostExcType::ValueError,
+                    format!(
+                        "挂载目录存在重叠（{vpath} 与 {}），请移除重复或包含关系的文件夹",
+                        existing.virtual_path
                     ),
-                    _ => GuardError::new(
-                        HostExcType::PermissionError,
-                        format!("无法以只读模式挂载目录: {vpath}"),
-                    ),
-                })?;
+                ));
+            }
 
+            let insert_at = mounts
+                .partition_point(|existing| existing.virtual_path.len() > vpath.len());
+            mounts.insert(
+                insert_at,
+                MountPoint {
+                    virtual_path: vpath.clone(),
+                    canonical_root: canon.clone(),
+                },
+            );
             normalized_specs.push(MountSpec {
                 virtual_path: vpath,
                 host_path: canon,
@@ -197,7 +223,7 @@ impl ReadOnlyMounts {
         scrub_prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
         Ok(Self {
-            table,
+            mounts,
             specs: normalized_specs,
             scrub_prefixes,
         })
@@ -209,9 +235,9 @@ impl ReadOnlyMounts {
         &self.specs
     }
 
-    /// Routes an interpreter `OsFunctionCall` through the read-only `MountTable`.
+    /// Routes an interpreter `OsFunctionCall` through the confined read-only mounts.
     ///
-    /// Defense-in-depth: rejects write operations upfront even before dispatch.
+    /// Defense-in-depth: rejects write operations upfront even before path lookup.
     pub fn handle_os_call(&mut self, call: OsFunctionCall) -> MountCallOutcome {
         let is_mutating_open = matches!(&call, OsFunctionCall::Open(a) if a.mode.writable());
         if call.is_write() || is_mutating_open {
@@ -221,121 +247,177 @@ impl ReadOnlyMounts {
                 .to_owned();
             return MountCallOutcome::Handled(Err(MountError::ReadOnly(vpath)));
         }
-        self.table.handle_os_call(call)
+        let Some(raw_path) = call.fs_primary_path().map(str::to_owned) else {
+            return MountCallOutcome::NotHandled(call);
+        };
+
+        // O(1) length limit first, then NUL byte check (matching CPython/monty-fs semantics).
+        let pre_err = reject_overlong_virtual_path(&raw_path).err().or_else(|| {
+            raw_path
+                .contains('\0')
+                .then(|| MountError::EmbeddedNullByte(call.embedded_null_message(false)))
+        });
+        if let Some(err) = pre_err {
+            return MountCallOutcome::Handled(if call.is_existence_check() {
+                Ok(MontyObject::bool(false))
+            } else {
+                Err(err)
+            });
+        }
+
+        // Reject host-shaped paths (Windows drives, UNC backslashes, NTFS ADS `:`, relative non-POSIX).
+        if !raw_path.starts_with('/')
+            || raw_path.contains('\\')
+            || has_windows_drive_prefix(&raw_path)
+        {
+            return MountCallOutcome::Handled(Err(MountError::PathEscape {
+                virtual_path: raw_path,
+            }));
+        }
+
+        let norm = normalize_virtual_path(&raw_path).into_owned();
+
+        // Synthetic read-only virtual root `/`: exposes only configured virtual mounts.
+        if norm == "/" {
+            return MountCallOutcome::Handled(self.handle_virtual_root_call(call));
+        }
+
+        let Some(mount_idx) = self.find_mount_index(&norm) else {
+            return MountCallOutcome::NotHandled(call);
+        };
+
+        MountCallOutcome::Handled(self.execute_on_mount(mount_idx, &norm, call))
     }
 
-    /// Scrubs all mounted host paths (raw, canonical, slash-variant, case-insensitive
+    /// Scrubs all mounted host paths (raw, canonical, UNC, slash-variant, case-insensitive
     /// on Windows) from an error or output string so host paths never leak.
     #[must_use]
     pub fn sanitize_error(&self, msg: &str) -> String {
         scrub_host_paths(msg, &self.scrub_prefixes)
     }
 
-    /// Queries metadata for a single virtual path strictly through `MountTable`.
+    /// Queries metadata for a single virtual path strictly within mounted directories.
+    #[allow(dead_code)]
     pub fn stat(&mut self, virtual_path: &str) -> Result<VirtualFileEntry, GuardError> {
         let req_path = validate_virtual_query_path(virtual_path)?;
-        let obj = match self
-            .table
-            .handle_os_call(OsFunctionCall::Stat(MontyPath::new(req_path.clone())))
-        {
-            MountCallOutcome::Handled(Ok(obj)) => obj,
-            MountCallOutcome::Handled(Err(err)) => return Err(self.map_mount_error(err)),
-            MountCallOutcome::NotHandled(_) => {
-                return Err(GuardError::new(
-                    HostExcType::PermissionError,
-                    format!("[Errno 13] Permission denied: '{req_path}'"),
-                ));
-            }
-        };
-
-        let root_ref = obj.as_ref();
-        let MontyNode::NamedTuple { values, .. } = unstable::node(root_ref) else {
-            return Err(GuardError::new(
-                HostExcType::RuntimeError,
-                format!("unexpected stat payload for '{req_path}'"),
-            ));
-        };
-        if values.len() < 7 {
-            return Err(GuardError::new(
-                HostExcType::RuntimeError,
-                format!("incomplete stat payload for '{req_path}'"),
-            ));
-        }
-        let st_mode = unstable::child(root_ref, values[0]).as_int().unwrap_or(0);
-        let st_size = unstable::child(root_ref, values[6])
-            .as_int()
-            .unwrap_or(0)
-            .max(0) as u64;
-
-        let file_type_bits = st_mode & 0o170_000;
-        let is_file = file_type_bits == 0o100_000;
-        let is_dir = file_type_bits == 0o040_000;
-
         let norm = normalize_virtual_path(&req_path).into_owned();
-        Ok(build_virtual_entry(norm, st_size, is_file, is_dir))
-    }
-
-    /// Reads raw bytes from a virtual file strictly through `MountTable`, enforcing
-    /// `max_bytes` before and after reading.
-    pub fn read_bytes(&mut self, virtual_path: &str, max_bytes: usize) -> Result<Vec<u8>, GuardError> {
-        let meta = self.stat(virtual_path)?;
-        if meta.is_dir {
-            return Err(GuardError::new(
-                HostExcType::OSError,
-                format!("[Errno 21] Is a directory: '{}'", meta.path),
-            ));
+        if norm == "/" {
+            return Ok(build_virtual_entry("/".to_owned(), 0, 0, false, true));
         }
-        if !meta.is_file {
+        let Some(mount_idx) = self.find_mount_index(&norm) else {
             return Err(GuardError::new(
                 HostExcType::PermissionError,
-                format!("path is not a regular file: '{}'", meta.path),
+                format!("[Errno 13] Permission denied: '{norm}'"),
+            ));
+        };
+        let host_path = resolve_in_mount(&self.mounts[mount_idx], &norm, true)
+            .map_err(|err| self.map_mount_error(err))?;
+        let meta = fs::metadata(&host_path)
+            .map_err(|e| self.map_mount_error(map_std_io(e, &norm)))?;
+        let is_file = meta.is_file();
+        let is_dir = meta.is_dir();
+        let size = if is_file { meta.len() } else { 0 };
+        let mtime_ms = meta_mtime_ms(&meta);
+        Ok(build_virtual_entry(norm, size, mtime_ms, is_file, is_dir))
+    }
+
+    /// Reads raw bytes from a virtual file strictly within mounted directories, enforcing
+    /// `max_bytes` before and after reading.
+    pub fn read_bytes(&mut self, virtual_path: &str, max_bytes: usize) -> Result<Vec<u8>, GuardError> {
+        let req_path = validate_virtual_query_path(virtual_path)?;
+        let norm = normalize_virtual_path(&req_path).into_owned();
+        if norm == "/" {
+            return Err(GuardError::new(
+                HostExcType::OSError,
+                "[Errno 21] Is a directory: '/'",
             ));
         }
-        if meta.size > max_bytes as u64 {
+        let Some(mount_idx) = self.find_mount_index(&norm) else {
+            return Err(GuardError::new(
+                HostExcType::PermissionError,
+                format!("[Errno 13] Permission denied: '{norm}'"),
+            ));
+        };
+        let host_path = resolve_in_mount(&self.mounts[mount_idx], &norm, true)
+            .map_err(|err| self.map_mount_error(err))?;
+        // Defense-in-depth confinement check right before opening the file.
+        verify_final_confinement(&host_path, &self.mounts[mount_idx].canonical_root, &norm)
+            .map_err(|err| self.map_mount_error(err))?;
+
+        let meta = fs::metadata(&host_path)
+            .map_err(|e| self.map_mount_error(map_std_io(e, &norm)))?;
+        if meta.is_dir() {
+            return Err(GuardError::new(
+                HostExcType::OSError,
+                format!("[Errno 21] Is a directory: '{norm}'"),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(GuardError::new(
+                HostExcType::PermissionError,
+                format!("path is not a regular file: '{norm}'"),
+            ));
+        }
+        if meta.len() > max_bytes as u64 {
             return Err(GuardError::new(
                 HostExcType::ValueError,
                 format!(
-                    "file '{}' size ({} bytes) exceeds limit ({max_bytes} bytes)",
-                    meta.path, meta.size
+                    "file '{norm}' size ({} bytes) exceeds limit ({max_bytes} bytes)",
+                    meta.len()
                 ),
             ));
         }
 
-        let obj = match self
-            .table
-            .handle_os_call(OsFunctionCall::ReadBytes(MontyPath::new(meta.path.clone())))
-        {
-            MountCallOutcome::Handled(Ok(obj)) => obj,
-            MountCallOutcome::Handled(Err(err)) => return Err(self.map_mount_error(err)),
-            MountCallOutcome::NotHandled(_) => {
-                return Err(GuardError::new(
-                    HostExcType::PermissionError,
-                    format!("[Errno 13] Permission denied: '{}'", meta.path),
-                ));
-            }
-        };
-
-        let MontyNode::Bytes(bytes) = unstable::root_node(&obj) else {
+        let file = File::open(&host_path)
+            .map_err(|e| self.map_mount_error(map_std_io(e, &norm)))?;
+        let handle_meta = file
+            .metadata()
+            .map_err(|e| self.map_mount_error(map_std_io(e, &norm)))?;
+        if handle_meta.is_dir() {
             return Err(GuardError::new(
-                HostExcType::RuntimeError,
-                format!("unexpected non-bytes response for '{}'", meta.path),
+                HostExcType::OSError,
+                format!("[Errno 21] Is a directory: '{norm}'"),
             ));
-        };
+        }
+        if !handle_meta.is_file() {
+            return Err(GuardError::new(
+                HostExcType::PermissionError,
+                format!("path is not a regular file: '{norm}'"),
+            ));
+        }
+        if handle_meta.len() > max_bytes as u64 {
+            return Err(GuardError::new(
+                HostExcType::ValueError,
+                format!(
+                    "file '{norm}' size ({} bytes) exceeds limit ({max_bytes} bytes)",
+                    handle_meta.len()
+                ),
+            ));
+        }
+
+        let prealloc = usize::try_from(handle_meta.len())
+            .unwrap_or(0)
+            .min(max_bytes)
+            .min(8 * 1024 * 1024);
+        let mut bytes = Vec::with_capacity(prealloc);
+        file.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.map_mount_error(map_std_io(e, &norm)))?;
         if bytes.len() > max_bytes {
             return Err(GuardError::new(
                 HostExcType::ValueError,
                 format!(
-                    "file '{}' size ({} bytes) exceeds limit ({max_bytes} bytes)",
-                    meta.path,
+                    "file '{norm}' size ({} bytes) exceeds limit ({max_bytes} bytes)",
                     bytes.len()
                 ),
             ));
         }
-        Ok(bytes.clone())
+        Ok(bytes)
     }
 
-    /// Lists regular files under `virtual_dir` strictly through `MountTable`,
+    /// Lists regular files under `virtual_dir` strictly within mounted directories,
     /// optionally descending recursively and filtering by lowercase extensions.
+    #[allow(dead_code)]
     pub fn list_files(
         &mut self,
         virtual_dir: &str,
@@ -343,13 +425,21 @@ impl ReadOnlyMounts {
         exts: Option<&[String]>,
         max_entries: usize,
     ) -> Result<Vec<VirtualFileEntry>, GuardError> {
-        let root_meta = self.stat(virtual_dir)?;
-        if !root_meta.is_dir {
-            return Err(GuardError::new(
-                HostExcType::ValueError,
-                format!("path is not a directory: '{}'", root_meta.path),
-            ));
-        }
+        self.list_files_with_options(virtual_dir, recursive, exts, max_entries, false)
+    }
+
+    /// Lists files (and optionally subdirectories when `include_dirs` is `true`)
+    /// under `virtual_dir` strictly within mounted directories.
+    pub fn list_files_with_options(
+        &mut self,
+        virtual_dir: &str,
+        recursive: bool,
+        exts: Option<&[String]>,
+        max_entries: usize,
+        include_dirs: bool,
+    ) -> Result<Vec<VirtualFileEntry>, GuardError> {
+        let req_path = validate_virtual_query_path(virtual_dir)?;
+        let root_norm = normalize_virtual_path(&req_path).into_owned();
 
         let ext_filter: Option<BTreeSet<String>> = exts.map(|list| {
             list.iter()
@@ -360,65 +450,149 @@ impl ReadOnlyMounts {
         let cap = max_entries.clamp(1, MAX_LIST_ENTRIES_HARD_CAP);
 
         let mut results = Vec::new();
-        let mut queue = VecDeque::new();
+        let mut queue: VecDeque<(usize, String, PathBuf, usize)> = VecDeque::new();
         let mut dirs_visited = 0usize;
-        queue.push_back((root_meta.path, 0usize));
 
-        while let Some((dir_path, depth)) = queue.pop_front() {
+        if root_norm == "/" {
+            for spec in &self.specs {
+                if results.len() >= cap {
+                    break;
+                }
+                let mtime_ms = fs::metadata(&spec.host_path)
+                    .map(|m| meta_mtime_ms(&m))
+                    .unwrap_or(0);
+                if include_dirs {
+                    results.push(build_virtual_entry(
+                        spec.virtual_path.clone(),
+                        0,
+                        mtime_ms,
+                        false,
+                        true,
+                    ));
+                }
+                if recursive
+                    && let Some(idx) = self.find_mount_index(&spec.virtual_path)
+                {
+                    queue.push_back((
+                        idx,
+                        spec.virtual_path.clone(),
+                        self.mounts[idx].canonical_root.clone(),
+                        1,
+                    ));
+                }
+            }
+        } else {
+            let Some(mount_idx) = self.find_mount_index(&root_norm) else {
+                return Err(GuardError::new(
+                    HostExcType::PermissionError,
+                    format!("[Errno 13] Permission denied: '{root_norm}'"),
+                ));
+            };
+            let root_host = resolve_in_mount(&self.mounts[mount_idx], &root_norm, true)
+                .map_err(|err| self.map_mount_error(err))?;
+            let root_meta = fs::metadata(&root_host)
+                .map_err(|e| self.map_mount_error(map_std_io(e, &root_norm)))?;
+            if !root_meta.is_dir() {
+                return Err(GuardError::new(
+                    HostExcType::ValueError,
+                    format!("path is not a directory: '{root_norm}'"),
+                ));
+            }
+            queue.push_back((mount_idx, root_norm, root_host, 0));
+        }
+
+        while let Some((mount_idx, dir_vpath, dir_host, depth)) = queue.pop_front() {
             if results.len() >= cap || dirs_visited >= MAX_LIST_DIRS_VISITED {
                 break;
             }
             dirs_visited += 1;
 
-            let obj = match self
-                .table
-                .handle_os_call(OsFunctionCall::Iterdir(MontyPath::new(dir_path.clone())))
-            {
-                MountCallOutcome::Handled(Ok(obj)) => obj,
-                MountCallOutcome::Handled(Err(err)) => {
+            let read_dir = match fs::read_dir(&dir_host) {
+                Ok(rd) => rd,
+                Err(err) => {
                     if depth == 0 {
-                        return Err(self.map_mount_error(err));
-                    }
-                    continue;
-                }
-                MountCallOutcome::NotHandled(_) => {
-                    if depth == 0 {
-                        return Err(GuardError::new(
-                            HostExcType::PermissionError,
-                            format!("[Errno 13] Permission denied: '{dir_path}'"),
-                        ));
+                        return Err(self.map_mount_error(map_std_io(err, &dir_vpath)));
                     }
                     continue;
                 }
             };
 
-            let list_ref = obj.as_ref();
-            let MontyNode::List(ids) = unstable::node(list_ref) else {
-                continue;
-            };
-            let mut child_paths = Vec::with_capacity(ids.len());
-            for &id in ids {
-                let child = unstable::child(list_ref, id);
-                match unstable::node(child) {
-                    MontyNode::Path(p) | MontyNode::String(p) => child_paths.push(p.clone()),
-                    _ => {}
+            let mount_root = &self.mounts[mount_idx].canonical_root;
+            let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
+            for item in read_dir {
+                let Ok(entry) = item else {
+                    continue;
+                };
+                let fname = entry.file_name();
+                let Some(name_str) = fname.to_str() else {
+                    continue;
+                };
+                if name_str.is_empty()
+                    || name_str == "."
+                    || name_str == ".."
+                    || name_str.contains(['/', '\\', '\0', ':'])
+                {
+                    continue;
                 }
+                raw_entries.push((name_str.to_owned(), entry.path()));
             }
-            child_paths.sort();
+            raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for child_path in child_paths {
+            for (name, child_host) in raw_entries {
                 if results.len() >= cap {
                     break;
                 }
-                let Ok(entry) = self.stat(&child_path) else {
-                    // Broken or escaping symlinks are rejected by cap-std; skip without leaking.
+                let child_vpath = format_child_vpath(&dir_vpath, &name);
+                let Ok(sym_meta) = fs::symlink_metadata(&child_host) else {
                     continue;
                 };
-                if entry.is_dir {
-                    if recursive && depth < MAX_VIRTUAL_DEPTH {
-                        queue.push_back((entry.path, depth + 1));
+
+                let is_link = is_symlink_or_junction(&child_host, &sym_meta);
+                let (resolved_host, effective_meta) = if is_link {
+                    // Symlinks and NTFS junctions MUST resolve strictly within mount_root.
+                    let Ok(canon) = fs::canonicalize(&child_host) else {
+                        continue;
+                    };
+                    if !path_is_within(&canon, mount_root) {
+                        continue;
                     }
-                } else if entry.is_file {
+                    let Ok(target_meta) = fs::metadata(&canon) else {
+                        continue;
+                    };
+                    (canon, target_meta)
+                } else {
+                    // For non-symlink reparse points (e.g. OneDrive cloud placeholders or DLP),
+                    // verify canonical confinement if canonicalize succeeds without hydrating files.
+                    if is_reparse_point(&sym_meta)
+                        && let Ok(canon) = fs::canonicalize(&child_host)
+                        && !path_is_within(&canon, mount_root)
+                    {
+                        continue;
+                    }
+                    (child_host, sym_meta)
+                };
+
+                if effective_meta.is_dir() {
+                    if include_dirs {
+                        results.push(build_virtual_entry(
+                            child_vpath.clone(),
+                            0,
+                            meta_mtime_ms(&effective_meta),
+                            false,
+                            true,
+                        ));
+                    }
+                    if recursive && depth < MAX_VIRTUAL_DEPTH {
+                        queue.push_back((mount_idx, child_vpath, resolved_host, depth + 1));
+                    }
+                } else if effective_meta.is_file() {
+                    let entry = build_virtual_entry(
+                        child_vpath,
+                        effective_meta.len(),
+                        meta_mtime_ms(&effective_meta),
+                        true,
+                        false,
+                    );
                     let keep = match &ext_filter {
                         Some(allowed) => allowed.contains(&entry.ext),
                         None => true,
@@ -432,6 +606,362 @@ impl ReadOnlyMounts {
 
         results.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(results)
+    }
+
+    fn find_mount_index(&self, normalized_vpath: &str) -> Option<usize> {
+        self.mounts
+            .iter()
+            .position(|m| path_matches_mount(normalized_vpath, &m.virtual_path))
+    }
+
+    fn handle_virtual_root_call(&self, call: OsFunctionCall) -> Result<MontyObject, MountError> {
+        match call {
+            OsFunctionCall::Exists(_) | OsFunctionCall::IsDir(_) => Ok(MontyObject::bool(true)),
+            OsFunctionCall::IsFile(_) | OsFunctionCall::IsSymlink(_) => {
+                Ok(MontyObject::bool(false))
+            }
+            OsFunctionCall::Resolve(_) | OsFunctionCall::Absolute(_) => {
+                Ok(MontyObject::path("/"))
+            }
+            OsFunctionCall::Stat(_) => Ok(dir_stat(0o555, 0.0)),
+            OsFunctionCall::Iterdir(_) => {
+                let items = self
+                    .virtual_root_children()
+                    .into_iter()
+                    .map(|name| MontyObject::path(format!("/{name}")));
+                Ok(MontyObject::list(items))
+            }
+            OsFunctionCall::Scan(args) => self.execute_scan(&args, "/"),
+            OsFunctionCall::ReadText(_)
+            | OsFunctionCall::ReadBytes(_)
+            | OsFunctionCall::Open(_) => Err(mount_io_err(
+                ErrorKind::IsADirectory,
+                "Is a directory",
+                "/",
+            )),
+            _ => Err(MountError::ReadOnly("/".to_owned())),
+        }
+    }
+
+    fn virtual_root_children(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for spec in &self.specs {
+            let trimmed = spec.virtual_path.trim_start_matches('/');
+            if let Some(first) = trimmed.split('/').next()
+                && !first.is_empty()
+            {
+                names.insert(first.to_owned());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    fn execute_on_mount(
+        &self,
+        mount_idx: usize,
+        norm: &str,
+        call: OsFunctionCall,
+    ) -> Result<MontyObject, MountError> {
+        let mount = &self.mounts[mount_idx];
+        match call {
+            OsFunctionCall::Resolve(_) | OsFunctionCall::Absolute(_) => {
+                Ok(MontyObject::path(norm.to_owned()))
+            }
+            OsFunctionCall::Exists(_) => Ok(MontyObject::bool(
+                resolve_in_mount(mount, norm, true)
+                    .ok()
+                    .is_some_and(|p| fs::metadata(&p).is_ok()),
+            )),
+            OsFunctionCall::IsFile(_) => Ok(MontyObject::bool(
+                resolve_in_mount(mount, norm, true)
+                    .ok()
+                    .is_some_and(|p| fs::metadata(&p).is_ok_and(|m| m.is_file())),
+            )),
+            OsFunctionCall::IsDir(_) => Ok(MontyObject::bool(
+                resolve_in_mount(mount, norm, true)
+                    .ok()
+                    .is_some_and(|p| fs::metadata(&p).is_ok_and(|m| m.is_dir())),
+            )),
+            OsFunctionCall::IsSymlink(_) => Ok(MontyObject::bool(
+                resolve_in_mount(mount, norm, false)
+                    .ok()
+                    .is_some_and(|p| {
+                        fs::symlink_metadata(&p)
+                            .is_ok_and(|m| is_symlink_or_junction(&p, &m))
+                    }),
+            )),
+            OsFunctionCall::Stat(_) => {
+                let host_path = resolve_in_mount(mount, norm, true)?;
+                let meta = fs::metadata(&host_path).map_err(|e| map_std_io(e, norm))?;
+                let mtime = meta_mtime_secs(&meta);
+                if meta.is_dir() {
+                    Ok(dir_stat(0o555, mtime))
+                } else if meta.is_file() {
+                    Ok(file_stat(
+                        0o444,
+                        i64::try_from(meta.len()).unwrap_or(i64::MAX),
+                        mtime,
+                    ))
+                } else {
+                    Err(mount_io_err(
+                        ErrorKind::PermissionDenied,
+                        "Permission denied",
+                        norm,
+                    ))
+                }
+            }
+            OsFunctionCall::ReadBytes(_) => {
+                let bytes = read_file_confined(mount, norm, MAX_MONTY_READ_BYTES)?;
+                Ok(MontyObject::bytes(bytes))
+            }
+            OsFunctionCall::ReadText(_) => {
+                let bytes = read_file_confined(mount, norm, MAX_MONTY_READ_BYTES)?;
+                let text = bytes_to_utf8(bytes)?;
+                Ok(MontyObject::string(text))
+            }
+            OsFunctionCall::Open(args) => {
+                let host_path = resolve_in_mount(mount, norm, true)?;
+                verify_final_confinement(&host_path, &mount.canonical_root, norm)?;
+                let meta = fs::metadata(&host_path).map_err(|e| map_std_io(e, norm))?;
+                if meta.is_dir() {
+                    return Err(mount_io_err(
+                        ErrorKind::IsADirectory,
+                        "Is a directory",
+                        norm,
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(mount_io_err(
+                        ErrorKind::PermissionDenied,
+                        "Permission denied",
+                        norm,
+                    ));
+                }
+                Ok(MontyObject::file_handle(MontyFileHandle {
+                    path: norm.to_owned(),
+                    mode: args.mode,
+                    position: 0,
+                }))
+            }
+            OsFunctionCall::Iterdir(_) => {
+                let host_path = resolve_in_mount(mount, norm, true)?;
+                let meta = fs::metadata(&host_path).map_err(|e| map_std_io(e, norm))?;
+                if !meta.is_dir() {
+                    return Err(mount_io_err(
+                        ErrorKind::NotADirectory,
+                        "Not a directory",
+                        norm,
+                    ));
+                }
+                let read_dir = fs::read_dir(&host_path).map_err(|e| map_std_io(e, norm))?;
+                let mut names = Vec::new();
+                let mut mem = 0u64;
+                for item in read_dir {
+                    let Ok(entry) = item else {
+                        continue;
+                    };
+                    let fname = entry.file_name();
+                    let Some(name_str) = fname.to_str() else {
+                        continue;
+                    };
+                    if name_str.is_empty()
+                        || name_str == "."
+                        || name_str == ".."
+                        || name_str.contains(['/', '\\', '\0', ':'])
+                    {
+                        continue;
+                    }
+                    let child_vpath = format_child_vpath(norm, name_str);
+                    mem = mem
+                        .saturating_add(child_vpath.len() as u64)
+                        .saturating_add(LISTING_ENTRY_OVERHEAD);
+                    if mem > MAX_MONTY_READ_BYTES || names.len() >= MAX_LIST_ENTRIES_HARD_CAP {
+                        return Err(MountError::MemoryUsageLimitExceeded(MAX_MONTY_READ_BYTES));
+                    }
+                    names.push(child_vpath);
+                }
+                names.sort();
+                Ok(MontyObject::list(
+                    names.into_iter().map(MontyObject::path),
+                ))
+            }
+            OsFunctionCall::Scan(args) => self.execute_scan(&args, norm),
+            _ => Err(MountError::ReadOnly(norm.to_owned())),
+        }
+    }
+
+    fn execute_scan(&self, args: &ScanArgs, norm_root: &str) -> Result<MontyObject, MountError> {
+        if let Some(parts) = &args.pattern {
+            reject_overlong_pattern(parts)?;
+        }
+        let mut source = ConfinedScanSource {
+            mounts: self,
+            root: norm_root.trim_end_matches('/'),
+            used_bytes: 0,
+            visits: 0,
+        };
+        match collect_scan(args, &mut source)? {
+            Some(reply) => Ok(reply.into_object()),
+            None => Err(mount_not_found(norm_root)),
+        }
+    }
+
+    fn lookup_scan_entry(&self, vpath: &str) -> Option<EntryInfo> {
+        if reject_overlong_virtual_path(vpath).is_err()
+            || vpath.contains(['\\', '\0', ':'])
+        {
+            return None;
+        }
+        let norm = normalize_virtual_path(vpath);
+        if norm == "/" {
+            return Some(EntryInfo {
+                is_dir: true,
+                is_file: false,
+                is_symlink: false,
+            });
+        }
+        let mount_idx = self.find_mount_index(&norm)?;
+        let mount = &self.mounts[mount_idx];
+        let link_path = resolve_in_mount(mount, &norm, false).ok()?;
+        let sym_meta = fs::symlink_metadata(&link_path).ok()?;
+        let is_symlink = is_symlink_or_junction(&link_path, &sym_meta);
+        if is_symlink {
+            let Ok(canon) = fs::canonicalize(&link_path) else {
+                return None;
+            };
+            if !path_is_within(&canon, &mount.canonical_root) {
+                return None;
+            }
+            let target_meta = fs::metadata(&canon).ok()?;
+            return Some(EntryInfo {
+                is_dir: target_meta.is_dir(),
+                is_file: target_meta.is_file(),
+                is_symlink: true,
+            });
+        }
+        if is_reparse_point(&sym_meta)
+            && let Ok(canon) = fs::canonicalize(&link_path)
+            && !path_is_within(&canon, &mount.canonical_root)
+        {
+            return None;
+        }
+        Some(EntryInfo {
+            is_dir: sym_meta.is_dir(),
+            is_file: sym_meta.is_file(),
+            is_symlink: false,
+        })
+    }
+
+    fn list_scan_dir(
+        &self,
+        vpath: &str,
+        is_scan_root: bool,
+    ) -> Result<Option<Vec<(String, EntryInfo)>>, MountError> {
+        if reject_overlong_virtual_path(vpath).is_err() {
+            return Ok(None);
+        }
+        let norm = normalize_virtual_path(vpath);
+        if norm == "/" {
+            let children = self
+                .virtual_root_children()
+                .into_iter()
+                .map(|name| {
+                    (
+                        name,
+                        EntryInfo {
+                            is_dir: true,
+                            is_file: false,
+                            is_symlink: false,
+                        },
+                    )
+                })
+                .collect();
+            return Ok(Some(children));
+        }
+        let Some(mount_idx) = self.find_mount_index(&norm) else {
+            return if is_scan_root {
+                Err(MountError::NoMountPoint(norm.into_owned()))
+            } else {
+                Ok(None)
+            };
+        };
+        let mount = &self.mounts[mount_idx];
+        let host_dir = match resolve_in_mount(mount, &norm, true) {
+            Ok(p) => p,
+            Err(err) => return if is_scan_root { Err(err) } else { Ok(None) },
+        };
+        let read_dir = match fs::read_dir(&host_dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                return if is_scan_root {
+                    Err(map_std_io(err, &norm))
+                } else {
+                    Ok(None)
+                };
+            }
+        };
+
+        let mut entries = Vec::new();
+        for item in read_dir {
+            let Ok(entry) = item else {
+                continue;
+            };
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if name_str.is_empty()
+                || name_str == "."
+                || name_str == ".."
+                || name_str.contains(['/', '\\', '\0', ':'])
+            {
+                continue;
+            }
+            let child_host = entry.path();
+            let Ok(sym_meta) = fs::symlink_metadata(&child_host) else {
+                continue;
+            };
+            let is_symlink = is_symlink_or_junction(&child_host, &sym_meta);
+            let info = if is_symlink {
+                match fs::canonicalize(&child_host) {
+                    Ok(canon) if path_is_within(&canon, &mount.canonical_root) => {
+                        match fs::metadata(&canon) {
+                            Ok(m) => EntryInfo {
+                                is_dir: m.is_dir(),
+                                is_file: m.is_file(),
+                                is_symlink: true,
+                            },
+                            Err(_) => EntryInfo {
+                                is_dir: false,
+                                is_file: false,
+                                is_symlink: true,
+                            },
+                        }
+                    }
+                    // Escaping or broken symlink/junction: mark non-dir/non-file so scan never descends.
+                    _ => EntryInfo {
+                        is_dir: false,
+                        is_file: false,
+                        is_symlink: true,
+                    },
+                }
+            } else {
+                if is_reparse_point(&sym_meta)
+                    && let Ok(canon) = fs::canonicalize(&child_host)
+                    && !path_is_within(&canon, &mount.canonical_root)
+                {
+                    continue;
+                }
+                EntryInfo {
+                    is_dir: sym_meta.is_dir(),
+                    is_file: sym_meta.is_file(),
+                    is_symlink: false,
+                }
+            };
+            entries.push((name_str.to_owned(), info));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Some(entries))
     }
 
     fn map_mount_error(&self, err: MountError) -> GuardError {
@@ -463,6 +993,72 @@ impl ReadOnlyMounts {
             .map(|m| self.sanitize_error(m))
             .unwrap_or_else(|| self.sanitize_error(&raw_exc.summary()));
         GuardError::new(exc_type, message)
+    }
+}
+
+struct ConfinedScanSource<'a> {
+    mounts: &'a ReadOnlyMounts,
+    root: &'a str,
+    used_bytes: u64,
+    visits: u64,
+}
+
+impl ConfinedScanSource<'_> {
+    fn vpath(&self, rel: &str) -> String {
+        match (self.root, rel) {
+            ("", "") => "/".to_owned(),
+            (root, "") => root.to_owned(),
+            ("", rel) => format!("/{rel}"),
+            (root, rel) => format!("{root}/{rel}"),
+        }
+    }
+
+    fn charge_u64(&mut self, bytes: u64) -> Result<(), MountError> {
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        if self.used_bytes > MAX_MONTY_READ_BYTES {
+            Err(MountError::MemoryUsageLimitExceeded(MAX_MONTY_READ_BYTES))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ScanSource for ConfinedScanSource<'_> {
+    type Error = MountError;
+
+    fn list(&mut self, dir: &str) -> Result<Option<Listing>, MountError> {
+        let dir_vpath = self.vpath(dir);
+        let Some(entries) = self.mounts.list_scan_dir(&dir_vpath, dir.is_empty())? else {
+            return Ok(None);
+        };
+        for (name, _) in &entries {
+            self.charge_u64(
+                (dir.len() + 1 + name.len()) as u64 + LISTING_ENTRY_OVERHEAD,
+            )?;
+        }
+        Ok(Some(entries.into()))
+    }
+
+    fn lookup(&mut self, path: &str) -> Result<Option<EntryInfo>, MountError> {
+        let vpath = self.vpath(path);
+        let Some(info) = self.mounts.lookup_scan_entry(&vpath) else {
+            return Ok(None);
+        };
+        self.charge_u64(path.len() as u64 + LISTING_ENTRY_OVERHEAD)?;
+        Ok(Some(info))
+    }
+
+    fn visit(&mut self) -> Result<(), MountError> {
+        self.visits += 1;
+        if self.visits > MAX_SCAN_VISITS {
+            Err(MountError::ScanLimitExceeded(MAX_SCAN_VISITS))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), MountError> {
+        self.charge_u64(bytes as u64)
     }
 }
 
@@ -504,12 +1100,7 @@ impl CreateOnlyOutputDir {
                 "输出路径不是有效文件夹 (/output)",
             ));
         }
-        let canonical_root = fs::canonicalize(&spec.host_path).map_err(|_| {
-            GuardError::new(
-                HostExcType::PermissionError,
-                "无法规范化输出目录 (/output)",
-            )
-        })?;
+        let canonical_root = normalize_host_dir(&spec.host_path, "/output")?;
 
         let mut scrub_set = BTreeSet::new();
         collect_scrub_variants(&spec.host_path, &mut scrub_set);
@@ -555,7 +1146,7 @@ impl CreateOnlyOutputDir {
             cur.push(seg);
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if is_symlink_or_reparse(&meta) {
+                    if is_symlink_or_junction(&cur, &meta) {
                         return Err(GuardError::new(
                             HostExcType::PermissionError,
                             format!("output path traverses a symlink or junction: '{vpath}'"),
@@ -573,7 +1164,7 @@ impl CreateOnlyOutputDir {
                             format!("cannot resolve output parent: '{vpath}'"),
                         )
                     })?;
-                    if !canon.starts_with(&self.canonical_root) {
+                    if !path_is_within(&canon, &self.canonical_root) {
                         return Err(GuardError::new(
                             HostExcType::PermissionError,
                             format!("output path escapes authorized directory: '{vpath}'"),
@@ -597,7 +1188,9 @@ impl CreateOnlyOutputDir {
         match fs::symlink_metadata(&target) {
             Ok(_) => Err(GuardError::new(
                 HostExcType::FileExistsError,
-                format!("output directory is create-only; existing file cannot be overwritten: '{vpath}'"),
+                format!(
+                    "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
+                ),
             )),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(norm_rel),
             Err(_) => Err(GuardError::new(
@@ -621,7 +1214,10 @@ impl CreateOnlyOutputDir {
         if self.created.len() >= self.max_files {
             return Err(GuardError::new(
                 HostExcType::PermissionError,
-                format!("output file count limit exceeded (max {} files)", self.max_files),
+                format!(
+                    "output file count limit exceeded (max {} files)",
+                    self.max_files
+                ),
             ));
         }
         if bytes.len() > self.max_file_bytes {
@@ -653,7 +1249,7 @@ impl CreateOnlyOutputDir {
             cur.push(seg);
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    if is_symlink_or_junction(&cur, &meta) || !meta.is_dir() {
                         return Err(GuardError::new(
                             HostExcType::PermissionError,
                             format!("output parent is invalid or symlinked: '{vpath}'"),
@@ -673,10 +1269,12 @@ impl CreateOnlyOutputDir {
                             format!("cannot verify created output subdirectory: '{vpath}'"),
                         )
                     })?;
-                    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    if is_symlink_or_junction(&cur, &meta) || !meta.is_dir() {
                         return Err(GuardError::new(
                             HostExcType::PermissionError,
-                            format!("created output subdirectory failed symlink check: '{vpath}'"),
+                            format!(
+                                "created output subdirectory failed symlink check: '{vpath}'"
+                            ),
                         ));
                     }
                 }
@@ -693,7 +1291,7 @@ impl CreateOnlyOutputDir {
                     format!("cannot verify output subdirectory confinement: '{vpath}'"),
                 )
             })?;
-            if !canon.starts_with(&self.canonical_root) {
+            if !path_is_within(&canon, &self.canonical_root) {
                 return Err(GuardError::new(
                     HostExcType::PermissionError,
                     format!("output subdirectory escapes authorized directory: '{vpath}'"),
@@ -705,7 +1303,9 @@ impl CreateOnlyOutputDir {
         if fs::symlink_metadata(&target).is_ok() {
             return Err(GuardError::new(
                 HostExcType::FileExistsError,
-                format!("output directory is create-only; existing file cannot be overwritten: '{vpath}'"),
+                format!(
+                    "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
+                ),
             ));
         }
 
@@ -716,7 +1316,9 @@ impl CreateOnlyOutputDir {
             .map_err(|err| match err.kind() {
                 ErrorKind::AlreadyExists => GuardError::new(
                     HostExcType::FileExistsError,
-                    format!("output directory is create-only; existing file cannot be overwritten: '{vpath}'"),
+                    format!(
+                        "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
+                    ),
                 ),
                 ErrorKind::PermissionDenied => GuardError::new(
                     HostExcType::PermissionError,
@@ -752,7 +1354,7 @@ impl CreateOnlyOutputDir {
                 format!("cannot verify created output file: '{vpath}'"),
             )
         })?;
-        if !canon_target.starts_with(&self.canonical_root) {
+        if !path_is_within(&canon_target, &self.canonical_root) {
             return Err(GuardError::new(
                 HostExcType::PermissionError,
                 format!("created output file escaped authorized directory: '{vpath}'"),
@@ -767,6 +1369,341 @@ impl CreateOnlyOutputDir {
         };
         self.created.push(record.clone());
         Ok(record)
+    }
+}
+
+fn normalize_host_dir(host_path: &Path, vpath: &str) -> Result<PathBuf, GuardError> {
+    match fs::canonicalize(host_path) {
+        Ok(canon) => Ok(canon),
+        Err(err) if is_unsupported_canonicalize_error(&err) => {
+            std::path::absolute(host_path).map_err(|_| {
+                GuardError::new(
+                    HostExcType::PermissionError,
+                    format!("无法规范化挂载目录: {vpath}"),
+                )
+            })
+        }
+        Err(_) => Err(GuardError::new(
+            HostExcType::PermissionError,
+            format!("无法规范化挂载目录: {vpath}"),
+        )),
+    }
+}
+
+fn is_unsupported_canonicalize_error(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_INVALID_FUNCTION (1) / ERROR_NOT_SUPPORTED (50) on some virtual/DLP/WebDAV filesystems.
+        matches!(err.raw_os_error(), Some(1 | 50))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn resolve_in_mount(
+    mount: &MountPoint,
+    vpath_norm: &str,
+    follow_final: bool,
+) -> Result<PathBuf, MountError> {
+    let rel = if vpath_norm == mount.virtual_path {
+        ""
+    } else if let Some(rest) = vpath_norm.strip_prefix(&mount.virtual_path) {
+        rest.strip_prefix('/').unwrap_or(rest)
+    } else {
+        return Err(MountError::NoMountPoint(vpath_norm.to_owned()));
+    };
+
+    let mut cur = mount.canonical_root.clone();
+    if rel.is_empty() {
+        return Ok(cur);
+    }
+
+    let segments: Vec<&str> = rel.split('/').collect();
+    for (idx, &seg) in segments.iter().enumerate() {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('\\')
+            || seg.contains(':')
+            || seg.contains('\0')
+        {
+            return Err(MountError::PathEscape {
+                virtual_path: vpath_norm.to_owned(),
+            });
+        }
+        cur.push(seg);
+        let is_last = idx + 1 == segments.len();
+        let meta = fs::symlink_metadata(&cur).map_err(|e| map_std_io(e, vpath_norm))?;
+        let is_link = is_symlink_or_junction(&cur, &meta);
+        if is_link {
+            if !is_last || follow_final {
+                let canon = fs::canonicalize(&cur).map_err(|e| {
+                    if e.kind() == ErrorKind::NotFound {
+                        mount_not_found(vpath_norm)
+                    } else {
+                        MountError::PathEscape {
+                            virtual_path: vpath_norm.to_owned(),
+                        }
+                    }
+                })?;
+                if !path_is_within(&canon, &mount.canonical_root) {
+                    return Err(MountError::PathEscape {
+                        virtual_path: vpath_norm.to_owned(),
+                    });
+                }
+                cur = canon;
+            }
+        } else if is_reparse_point(&meta)
+            && (!is_last || follow_final)
+            && let Ok(canon) = fs::canonicalize(&cur)
+            && !path_is_within(&canon, &mount.canonical_root)
+        {
+            return Err(MountError::PathEscape {
+                virtual_path: vpath_norm.to_owned(),
+            });
+        }
+    }
+
+    Ok(cur)
+}
+
+fn verify_final_confinement(
+    host_path: &Path,
+    canonical_root: &Path,
+    vpath: &str,
+) -> Result<(), MountError> {
+    match fs::canonicalize(host_path) {
+        Ok(canon) => {
+            if path_is_within(&canon, canonical_root) {
+                Ok(())
+            } else {
+                Err(MountError::PathEscape {
+                    virtual_path: vpath.to_owned(),
+                })
+            }
+        }
+        Err(err) if is_unsupported_canonicalize_error(&err) => {
+            if path_is_within(host_path, canonical_root) {
+                Ok(())
+            } else {
+                Err(MountError::PathEscape {
+                    virtual_path: vpath.to_owned(),
+                })
+            }
+        }
+        Err(err) => Err(map_std_io(err, vpath)),
+    }
+}
+
+fn read_file_confined(
+    mount: &MountPoint,
+    vpath_norm: &str,
+    limit_bytes: u64,
+) -> Result<Vec<u8>, MountError> {
+    let host_path = resolve_in_mount(mount, vpath_norm, true)?;
+    verify_final_confinement(&host_path, &mount.canonical_root, vpath_norm)?;
+
+    let meta = fs::metadata(&host_path).map_err(|e| map_std_io(e, vpath_norm))?;
+    if meta.is_dir() {
+        return Err(mount_io_err(
+            ErrorKind::IsADirectory,
+            "Is a directory",
+            vpath_norm,
+        ));
+    }
+    if !meta.is_file() {
+        return Err(mount_io_err(
+            ErrorKind::PermissionDenied,
+            "Permission denied",
+            vpath_norm,
+        ));
+    }
+    if meta.len() > limit_bytes {
+        return Err(MountError::MemoryUsageLimitExceeded(limit_bytes));
+    }
+
+    let file = File::open(&host_path).map_err(|e| map_std_io(e, vpath_norm))?;
+    let handle_meta = file.metadata().map_err(|e| map_std_io(e, vpath_norm))?;
+    if handle_meta.is_dir() {
+        return Err(mount_io_err(
+            ErrorKind::IsADirectory,
+            "Is a directory",
+            vpath_norm,
+        ));
+    }
+    if !handle_meta.is_file() {
+        return Err(mount_io_err(
+            ErrorKind::PermissionDenied,
+            "Permission denied",
+            vpath_norm,
+        ));
+    }
+    if handle_meta.len() > limit_bytes {
+        return Err(MountError::MemoryUsageLimitExceeded(limit_bytes));
+    }
+
+    let prealloc = usize::try_from(handle_meta.len())
+        .unwrap_or(0)
+        .min(8 * 1024 * 1024);
+    let mut content = Vec::with_capacity(prealloc);
+    file.take(limit_bytes.saturating_add(1))
+        .read_to_end(&mut content)
+        .map_err(|e| map_std_io(e, vpath_norm))?;
+    if content.len() as u64 > limit_bytes {
+        return Err(MountError::MemoryUsageLimitExceeded(limit_bytes));
+    }
+    Ok(content)
+}
+
+fn bytes_to_utf8(bytes: Vec<u8>) -> Result<String, MountError> {
+    String::from_utf8(bytes).map_err(|err| {
+        let utf8_error = err.utf8_error();
+        let start = utf8_error.valid_up_to();
+        let end = utf8_error
+            .error_len()
+            .map_or(err.as_bytes().len(), |len| start + len);
+        let reason = utf8_error_reason(err.as_bytes()[start], utf8_error.error_len());
+        MountError::InvalidUtf8 {
+            start,
+            end,
+            first_byte: err.as_bytes()[start],
+            reason,
+            data: UnicodeErrorData::decode("utf-8", err.as_bytes(), start, end, reason),
+        }
+    })
+}
+
+fn mount_io_err(kind: ErrorKind, msg: &str, vpath: &str) -> MountError {
+    MountError::Io(io::Error::new(kind, msg), vpath.to_owned())
+}
+
+fn mount_not_found(vpath: &str) -> MountError {
+    mount_io_err(ErrorKind::NotFound, "No such file or directory", vpath)
+}
+
+fn map_std_io(err: io::Error, vpath: &str) -> MountError {
+    MountError::Io(err, vpath.to_owned())
+}
+
+fn path_matches_mount(normalized_path: &str, mount_virtual_path: &str) -> bool {
+    normalized_path == mount_virtual_path
+        || (normalized_path.starts_with(mount_virtual_path)
+            && normalized_path.as_bytes().get(mount_virtual_path.len()) == Some(&b'/'))
+}
+
+fn format_child_vpath(parent: &str, child: &str) -> String {
+    if parent == "/" || parent.ends_with('/') {
+        format!("{parent}{child}")
+    } else {
+        format!("{parent}/{child}")
+    }
+}
+
+fn reject_overlong_virtual_path(path: &str) -> Result<(), MountError> {
+    if path.len() > MAX_VIRTUAL_PATH_BYTES {
+        return Err(MountError::Io(
+            io::Error::new(ErrorKind::InvalidFilename, "File name too long"),
+            path.chars().take(128).collect(),
+        ));
+    }
+    let mut count = 0usize;
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_VIRTUAL_COMPONENTS || seg.len() > MAX_VIRTUAL_COMPONENT_BYTES {
+            return Err(MountError::Io(
+                io::Error::new(ErrorKind::InvalidFilename, "File name too long"),
+                path.chars().take(128).collect(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_overlong_pattern(parts: &[String]) -> Result<(), MountError> {
+    const MAX_PARTS: usize = MAX_VIRTUAL_COMPONENTS + 1;
+    let mut joined = String::new();
+    for (idx, seg) in parts.iter().flat_map(|p| p.split('/')).take(MAX_PARTS).enumerate() {
+        let mut end = seg.len().min(MAX_VIRTUAL_COMPONENT_BYTES + 1);
+        while !seg.is_char_boundary(end) {
+            end += 1;
+        }
+        if idx > 0 {
+            joined.push('/');
+        }
+        joined.push_str(&seg[..end]);
+    }
+    reject_overlong_virtual_path(&joined)
+}
+
+/// Checks whether `candidate` equals or lies strictly inside `root` component-wise.
+///
+/// On Windows, compares drive letters, UNC server/share names, verbatim vs non-verbatim
+/// prefixes (`\\?\C:` vs `C:`, `\\?\UNC\srv\sh` vs `\\srv\sh`), and directory names
+/// case-insensitively.
+pub(crate) fn path_is_within(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut cand_it = candidate.components();
+        for root_comp in root.components() {
+            let Some(cand_comp) = cand_it.next() else {
+                return false;
+            };
+            if !windows_component_eq(&cand_comp, &root_comp) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
+}
+
+#[cfg(windows)]
+fn windows_component_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
+    match (a, b) {
+        (Component::RootDir, Component::RootDir)
+        | (Component::CurDir, Component::CurDir)
+        | (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(na), Component::Normal(nb)) => {
+            na.to_string_lossy().to_lowercase() == nb.to_string_lossy().to_lowercase()
+        }
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            windows_prefix_eq(pa.kind(), pb.kind())
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn windows_prefix_eq(a: Prefix<'_>, b: Prefix<'_>) -> bool {
+    match (a, b) {
+        (Prefix::Disk(da) | Prefix::VerbatimDisk(da), Prefix::Disk(db) | Prefix::VerbatimDisk(db)) => {
+            da.eq_ignore_ascii_case(&db)
+        }
+        (
+            Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha),
+            Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb),
+        ) => {
+            sa.to_string_lossy().to_lowercase() == sb.to_string_lossy().to_lowercase()
+                && sha.to_string_lossy().to_lowercase() == shb.to_string_lossy().to_lowercase()
+        }
+        (Prefix::Verbatim(va), Prefix::Verbatim(vb)) => {
+            va.to_string_lossy().to_lowercase() == vb.to_string_lossy().to_lowercase()
+        }
+        (Prefix::DeviceNS(da), Prefix::DeviceNS(db)) => {
+            da.to_string_lossy().to_lowercase() == db.to_string_lossy().to_lowercase()
+        }
+        _ => false,
     }
 }
 
@@ -812,7 +1749,10 @@ fn validate_virtual_query_path(vpath: &str) -> Result<String, GuardError> {
             "embedded null byte in path",
         ));
     }
-    if vpath.contains('\\') || has_windows_drive_prefix(vpath) || vpath.split('/').any(|s| s == "..") {
+    if vpath.contains('\\')
+        || has_windows_drive_prefix(vpath)
+        || vpath.split('/').any(|s| s == "..")
+    {
         return Err(GuardError::new(
             HostExcType::PermissionError,
             format!("[Errno 13] Permission denied: '{vpath}'"),
@@ -986,20 +1926,56 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 #[cfg(not(windows))]
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Detects real symbolic links and Windows NTFS directory junctions (`mklink /J`),
+/// without falsely rejecting OneDrive/Cloud/DLP non-link reparse points.
+#[cfg(windows)]
+fn is_symlink_or_junction(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if is_reparse_point(meta) {
+        // On Windows, `std::fs::read_link` succeeds strictly for `IO_REPARSE_TAG_SYMLINK`
+        // and `IO_REPARSE_TAG_MOUNT_POINT` (NTFS junctions), and returns Err for cloud/DLP tags.
+        return fs::read_link(path).is_ok();
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_junction(_path: &Path, meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
+}
+
+fn meta_mtime_secs(meta: &fs::Metadata) -> f64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn meta_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn build_virtual_entry(
     norm_path: String,
     size: u64,
+    mtime_ms: i64,
     is_file: bool,
     is_dir: bool,
 ) -> VirtualFileEntry {
@@ -1022,12 +1998,13 @@ fn build_virtual_entry(
         stem,
         ext,
         size,
+        mtime_ms,
         is_file,
         is_dir,
     }
 }
 
-fn collect_scrub_variants(path: &Path, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_scrub_variants(path: &Path, out: &mut BTreeSet<String>) {
     let raw = path.to_string_lossy().to_string();
     if raw.len() >= 3 {
         out.insert(raw.clone());
@@ -1036,6 +2013,15 @@ fn collect_scrub_variants(path: &Path, out: &mut BTreeSet<String>) {
             if stripped.len() >= 3 {
                 out.insert(stripped.to_owned());
                 out.insert(stripped.replace('\\', "/"));
+            }
+            // Handle verbatim UNC paths (`\\?\UNC\server\share\...` -> `\\server\share\...`).
+            if stripped.len() > 4 && stripped[..4].eq_ignore_ascii_case(r"UNC\") {
+                let unc_tail = &stripped[4..];
+                if unc_tail.len() >= 3 {
+                    let unc = format!(r"\\{unc_tail}");
+                    out.insert(unc.clone());
+                    out.insert(unc.replace('\\', "/"));
+                }
             }
         }
     }

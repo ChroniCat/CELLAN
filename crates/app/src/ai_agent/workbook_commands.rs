@@ -434,6 +434,10 @@ impl SheetApp {
         Ok(Plan::build(self, &call.name, &call.arguments)?.preview(self))
     }
 
+    pub(super) fn ai_edit_structure_needs_native_consent(&self) -> bool {
+        native_consent_needed(self)
+    }
+
     pub(super) fn approve_ai_native_structure(&mut self, call: &ToolCallSpec) {
         if call.name == "edit_structure" && native_consent_needed(self) {
             self.tasks.private_part_edit_consent = Some(self.doc_uid);

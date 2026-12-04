@@ -8,7 +8,7 @@
 mod cell_edits;
 use cell_edits::ParsedEdit;
 mod config;
-pub use config::AiConfig;
+pub use config::{AiConfig, AiExecutionMode};
 use config::{is_loopback_host,parse_endpoint,ParsedUrl};
 mod confirmation;
 mod comment_plan;
@@ -431,7 +431,7 @@ impl AiState {
                 .map(Self::sandbox_virtual_path)
                 .collect();
             lines.push(format!(
-                "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；可通过 run_python 使用 pathlib.Path 或 list_files/read_text/read_table/image_info/wb_insert_image 读取）。",
+                "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；可通过 run_python 使用 pathlib.Path / os 只读查询或 list_files(recursive=True)/read_text/read_table/image_info/wb_insert_image 读取）。",
                 vpaths.join("、")
             ));
         }
@@ -530,6 +530,8 @@ use protocol::{StreamAssembler, WireToolCall};
 
 #[path = "ai_turn.rs"]
 mod turn;
+#[cfg(test)]
+pub(crate) use turn::concise_sandbox_error_snippet;
 use turn::ActiveTurn;
 #[allow(unused_imports)]
 pub(crate) use turn::format_sandbox_progress;
@@ -1700,6 +1702,7 @@ impl SheetApp {
         let mut remove_ro_mount: Option<usize> = None;
         let mut pick_output_dir = false;
         let mut clear_output_dir = false;
+        let mut next_exec_mode: Option<AiExecutionMode> = None;
         let pal = crate::theme::palette();
 
         // 仅在流式生成进行中（且非静态截图模式）驱动呼吸指示点重绘，空闲零 CPU 占用
@@ -1958,9 +1961,33 @@ impl SheetApp {
                                         .on_hover_text(
                                             "仅支持文本对话的接口可关闭此项，使用文本工具协议。",
                                         );
-                                    ui.checkbox(&mut self.ai.draft_cfg.confirm_blank_writes,
-                                        "填入空白单元格前也确认")
-                                        .on_hover_text("覆盖、格式和结构变更始终显示确认预览。");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                        ui.label(
+                                            egui::RichText::new("执行模式")
+                                                .size(11.5)
+                                                .color(pal.text_weak),
+                                        );
+                                        if let Some(picked) = ai_execution_mode_pill(
+                                            ui,
+                                            egui::Id::new("ai_settings_exec_mode"),
+                                            self.ai.draft_cfg.execution_mode,
+                                        ) {
+                                            self.ai.draft_cfg.execution_mode = picked;
+                                        }
+                                    });
+                                    ui.add_enabled_ui(
+                                        self.ai.draft_cfg.execution_mode == AiExecutionMode::Confirm,
+                                        |ui| {
+                                            ui.checkbox(
+                                                &mut self.ai.draft_cfg.confirm_blank_writes,
+                                                "手动模式下填入空白单元格前也确认",
+                                            )
+                                            .on_hover_text(
+                                                "仅在「手动」模式生效；Auto/Turbo 模式会自动执行表内常规写入。",
+                                            );
+                                        },
+                                    );
                                     ui.checkbox(
                                         &mut self.ai.draft_cfg.allow_unframed_text,
                                         "兼容缺少 SSE 结束空行的旧网关",
@@ -2298,10 +2325,29 @@ impl SheetApp {
                                                     });
                                             });
                                     }
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                    let quick_switch = if self.pending_confirmation_allows_auto() {
+                                        (
+                                            AiExecutionMode::Auto,
+                                            "切至 Auto 继续",
+                                            "切换为 Auto 模式并立即执行当前及后续表内常规操作（支持一键撤销）",
+                                        )
+                                    } else {
+                                        (
+                                            AiExecutionMode::Turbo,
+                                            "切至 Turbo 继续",
+                                            "切换为 Turbo 极速模式并立即执行，后续操作全程免确认",
+                                        )
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                         if ui_kit::primary_button(ui, "执行此操作").clicked() {
                                             tool_approval = Some(true);
+                                        }
+                                        if ui_kit::secondary_button(ui, quick_switch.1)
+                                            .on_hover_text(quick_switch.2)
+                                            .clicked()
+                                        {
+                                            next_exec_mode = Some(quick_switch.0);
                                         }
                                         if !is_python_confirm
                                             && self.ai.pending_preview.as_ref().is_some_and(|p| !p.rects.is_empty())
@@ -2343,7 +2389,7 @@ impl SheetApp {
                             }),
                     )
                     .show_inside(&mut body_ui, |ui| {
-                        // 3a. Python 沙箱会话目录授权条（只读文件夹 + 可选仅新建输出目录）
+                        // 3a. Python 沙箱会话目录授权条 + 执行模式切换（手动 / Auto / Turbo，运行中亦可实时切换）
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                             if ai_mount_action_btn(
@@ -2371,6 +2417,13 @@ impl SheetApp {
                                 && !self.ai.busy
                             {
                                 pick_output_dir = true;
+                            }
+                            if let Some(picked) = ai_execution_mode_pill(
+                                ui,
+                                egui::Id::new("ai_composer_exec_mode"),
+                                self.ai.cfg.execution_mode,
+                            ) {
+                                next_exec_mode = Some(picked);
                             }
                         });
                         if !self.ai.sandbox_mounts.is_empty() || self.ai.sandbox_output_dir.is_some()
@@ -3607,7 +3660,9 @@ impl SheetApp {
                 }
             }
         }
-        if let Some(approved) = tool_approval {
+        if let Some(mode) = next_exec_mode {
+            self.set_ai_execution_mode(mode, ctx);
+        } else if let Some(approved) = tool_approval {
             self.answer_ai_confirmation(approved, ctx);
         }
         if retry_requested {
@@ -4013,6 +4068,103 @@ fn ai_mount_action_btn(
     }
     ui_kit::a11y_name(&resp, label, enabled, None);
     resp.on_hover_text(tip)
+}
+
+/// 紧凑三段式执行模式切换条（手动 / Auto / Turbo），宽度严格受限不撑宽侧边栏。
+fn ai_execution_mode_pill(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    current: AiExecutionMode,
+) -> Option<AiExecutionMode> {
+    let pal = crate::theme::palette();
+    let normal_font = FontId::proportional(11.0);
+    let active_font = ui_kit::medium_in(ui.ctx(), 11.0);
+    let pad_x = 7.0_f32;
+    let outer_pad = 2.0_f32;
+
+    let mut seg_widths = [0.0_f32; 3];
+    for (i, mode) in AiExecutionMode::ALL.iter().enumerate() {
+        let g = ui.painter().layout_no_wrap(
+            mode.label().to_owned(),
+            active_font.clone(),
+            Color32::PLACEHOLDER,
+        );
+        seg_widths[i] = (g.size().x + pad_x * 2.0).ceil();
+    }
+    let natural_w = seg_widths.iter().sum::<f32>() + outer_pad * 2.0;
+    let max_row_w = ui.max_rect().width().max(96.0);
+    let pill_w = natural_w.min(max_row_w);
+    let scale = if natural_w > pill_w {
+        (pill_w - outer_pad * 2.0) / seg_widths.iter().sum::<f32>().max(1.0)
+    } else {
+        1.0
+    };
+
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(pill_w, 22.0), Sense::hover());
+    ui.painter().rect(
+        outer,
+        6.0,
+        pal.surface_subtle(),
+        Stroke::new(1.0_f32, pal.card_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut clicked_mode = None;
+    let mut x = outer.left() + outer_pad;
+    for (i, &mode) in AiExecutionMode::ALL.iter().enumerate() {
+        let w = if i == 2 {
+            (outer.right() - outer_pad - x).max(20.0)
+        } else {
+            (seg_widths[i] * scale).max(20.0)
+        };
+        let seg_rect = Rect::from_min_max(
+            egui::pos2(x, outer.top() + outer_pad),
+            egui::pos2(x + w, outer.bottom() - outer_pad),
+        );
+        x += w;
+
+        let seg_resp = ui.interact(seg_rect, id.with(i), Sense::click());
+        let is_active = mode == current;
+        let (bg, border, fg) = if is_active {
+            match mode {
+                AiExecutionMode::Confirm => (pal.grid_bg, Some(pal.card_border), pal.text),
+                AiExecutionMode::Auto => (pal.accent_tint, Some(pal.accent), pal.accent),
+                AiExecutionMode::Turbo => (pal.warn_bg, Some(pal.warn_border()), pal.warn_fg),
+            }
+        } else if seg_resp.hovered() {
+            (pal.hover, None, pal.text)
+        } else {
+            (Color32::TRANSPARENT, None, pal.text_weak)
+        };
+        if bg != Color32::TRANSPARENT || border.is_some() {
+            ui.painter().rect(
+                seg_rect,
+                4.5,
+                bg,
+                border.map_or(Stroke::NONE, |c| Stroke::new(1.0_f32, c)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
+            mode.label(),
+            if is_active {
+                active_font.clone()
+            } else {
+                normal_font.clone()
+            },
+            fg,
+        );
+        if seg_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui_kit::a11y_name(&seg_resp, mode.label(), true, Some(is_active));
+        if seg_resp.on_hover_text(mode.short_tip()).clicked() && !is_active {
+            clicked_mode = Some(mode);
+        }
+    }
+    clicked_mode
 }
 
 fn ai_mount_tag_chip(

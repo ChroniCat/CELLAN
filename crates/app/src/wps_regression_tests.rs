@@ -735,6 +735,7 @@ fn ai_config_defaults_and_roundtrip() {
         trusted_lan_endpoint: String::new(),
         native_tools: false,
         confirm_blank_writes: true,
+        execution_mode: ai_agent::AiExecutionMode::Confirm,
         allow_unframed_text: true,
     };
     custom.save_to(&file);
@@ -2514,6 +2515,7 @@ fn audit_fixes_ai_config_dpapi_redaction_and_html_rowspan_paste() {
         trusted_lan_endpoint: String::new(),
         model: "m".into(),
         confirm_blank_writes: true,
+        execution_mode: ai_agent::AiExecutionMode::Confirm,
         native_tools: true,
         allow_unframed_text: false,
     };

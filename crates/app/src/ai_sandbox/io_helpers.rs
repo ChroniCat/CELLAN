@@ -368,12 +368,14 @@ fn parse_target_image_format(ext: &str) -> Option<(ImageFormat, &'static str)> {
 // Read-Only Mount Helpers
 // =========================================================================
 
-/// List files under a mounted virtual directory (`list_files`).
+/// List files (and optionally subdirectories when `include_dirs` is `true`) under a
+/// mounted virtual directory (`list_files`).
 pub fn list_files_json(
     mounts: &mut ReadOnlyMounts,
     virtual_dir: &str,
     recursive: bool,
     exts: Option<&[String]>,
+    include_dirs: bool,
 ) -> Result<JsonValue, GuardError> {
     let normalized_exts: Option<Vec<String>> = exts.map(|list| {
         list.iter()
@@ -381,15 +383,18 @@ pub fn list_files_json(
             .filter(|e| !e.is_empty())
             .collect()
     });
-    let entries = mounts.list_files(
+    let mut entries = mounts.list_files_with_options(
         virtual_dir,
         recursive,
         normalized_exts.as_deref(),
         MAX_LIST_FILES_ENTRIES,
+        include_dirs,
     )?;
-    let mut files: Vec<_> = entries.into_iter().filter(|e| e.is_file).collect();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let out: Vec<JsonValue> = files
+    if !include_dirs {
+        entries.retain(|e| e.is_file);
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let out: Vec<JsonValue> = entries
         .into_iter()
         .map(|e| {
             json!({
@@ -398,6 +403,8 @@ pub fn list_files_json(
                 "stem": e.stem,
                 "ext": e.ext,
                 "size": e.size,
+                "mtime": (e.mtime_ms as f64) / 1000.0,
+                "is_dir": e.is_dir,
             })
         })
         .collect();

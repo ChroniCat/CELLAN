@@ -9,6 +9,70 @@ const DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 const AI_KEY_DPAPI_ENTROPY: &[u8] = b"CELLAN-AI-CONFIG-V1";
 const AI_KEY_DPAPI_PREFIX: &str = "dpapi:";
 
+/// AI 工具与 Python 沙箱执行确认模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AiExecutionMode {
+    /// 手动确认（默认）：覆盖、格式/结构变更与 Python 沙箱执行前均需用户确认。
+    #[default]
+    Confirm,
+    /// 自动模式：可一键撤销的表内编辑、排版与不写外盘的 Python 脚本自动执行；
+    /// 仅清空/去重/删行列/删批注/删分析对象与向 `/output` 外盘导出前确认。
+    Auto,
+    /// 极速模式：所有工具调用与 Python 沙箱全程免确认自动执行（仍受只读目录、
+    /// `/output` 仅新建、进程资源上限、工作表保护、协作锁与一键撤销约束）。
+    Turbo,
+}
+
+impl AiExecutionMode {
+    pub const ALL: [Self; 3] = [Self::Confirm, Self::Auto, Self::Turbo];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Auto => "auto",
+            Self::Turbo => "turbo",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "confirm" | "manual" => Some(Self::Confirm),
+            "auto" => Some(Self::Auto),
+            "turbo" => Some(Self::Turbo),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Confirm => "手动",
+            Self::Auto => "Auto",
+            Self::Turbo => "Turbo",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_tip(self) -> &'static str {
+        match self {
+            Self::Confirm => "手动确认：覆盖单元格、格式/结构修改与 Python 脚本执行前逐项确认",
+            Self::Auto => "Auto 自动：表内写入、排版与不写外盘的 Python 自动执行（均支持一键撤销）；仅清空/去重/删除或向 /output 外盘导出前确认",
+            Self::Turbo => "Turbo 极速：所有表内操作与 Python 沙箱全程免确认自动执行（仍受只读挂载、/output 仅新建、保护与一键撤销约束）",
+        }
+    }
+
+    #[must_use]
+    pub const fn switch_status_text(self) -> &'static str {
+        match self {
+            Self::Confirm => "已切换至手动确认模式",
+            Self::Auto => "已切换至 Auto 自动模式",
+            Self::Turbo => "已切换至 Turbo 极速模式",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AiConfig {
     pub provider_id: String,
@@ -20,6 +84,7 @@ pub struct AiConfig {
     /// Exact private-network endpoint explicitly selected for keyless local inference.
     pub trusted_lan_endpoint: String,
     pub confirm_blank_writes: bool,
+    pub execution_mode: AiExecutionMode,
     pub native_tools: bool,
     pub allow_unframed_text: bool,
 }
@@ -39,6 +104,7 @@ impl std::fmt::Debug for AiConfig {
                 },
             )
             .field("model", &self.model)
+            .field("execution_mode", &self.execution_mode)
             .field("native_tools", &self.native_tools)
             .field("allow_unframed_text", &self.allow_unframed_text)
             .finish()
@@ -55,6 +121,7 @@ impl Default for AiConfig {
             model: DEFAULT_MODEL.into(),
             trusted_lan_endpoint: String::new(),
             confirm_blank_writes: true,
+            execution_mode: AiExecutionMode::Confirm,
             native_tools: true,
             allow_unframed_text: false,
         }
@@ -98,6 +165,11 @@ impl AiConfig {
                 "base_url" if !v.is_empty() => cfg.base_url = v.to_string(),
                 "trusted_lan_endpoint" => cfg.trusted_lan_endpoint = v.to_owned(),
                 "confirm_blank_writes" => cfg.confirm_blank_writes = v != "0",
+                "execution_mode" => {
+                    if let Some(mode) = AiExecutionMode::from_str_opt(v) {
+                        cfg.execution_mode = mode;
+                    }
+                }
                 // 旧版本用这个占位符指代随程序分发的密钥；新版使用 DPAPI 加密落盘。
                 "api_key" => {
                     cfg.api_key = if v == "@builtin" || v.is_empty() {
@@ -190,7 +262,7 @@ impl AiConfig {
                 .collect::<String>()
         } else {
             format!(
-                "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\ntrusted_lan_endpoint={}\nconfirm_blank_writes={}\nnative_tools={}\nallow_unframed_text={}\n",
+                "provider_id={}\ndisplay_name={}\nbase_url={}\napi_key={}\nmodel={}\ntrusted_lan_endpoint={}\nconfirm_blank_writes={}\nexecution_mode={}\nnative_tools={}\nallow_unframed_text={}\n",
                 clean_line(&self.provider_id),
                 clean_line(&self.display_name),
                 clean_line(&self.base_url),
@@ -198,6 +270,7 @@ impl AiConfig {
                 clean_line(&self.model),
                 clean_line(&self.trusted_lan_endpoint),
                 u8::from(self.confirm_blank_writes),
+                self.execution_mode.as_str(),
                 u8::from(self.native_tools),
                 u8::from(self.allow_unframed_text),
             )

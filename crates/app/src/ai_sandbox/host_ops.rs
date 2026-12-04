@@ -1024,16 +1024,27 @@ impl WorkbookBridge {
     // ---------------------------------------------------------------------
 
     fn op_list_files(&mut self, req: &HostRequest) -> HostResponse {
-        let virtual_dir = match Self::parse_optional_str_param(req, 0, "virtual_dir") {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "/input".to_owned(),
-            Err(e) => return e,
+        let dir_val = req
+            .param(0, "virtual_dir")
+            .or_else(|| req.kwargs.get("path"))
+            .or_else(|| req.kwargs.get("dir"));
+        let virtual_dir = match dir_val {
+            None | Some(JsonValue::Null) => "/input".to_owned(),
+            Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(JsonValue::String(_)) => "/input".to_owned(),
+            Some(_) => {
+                return HostResponse::type_error("parameter 'virtual_dir' must be a string or None");
+            }
         };
         let recursive = match Self::parse_optional_bool_param(req, 1, "recursive") {
             Ok(v) => v.unwrap_or(false),
             Err(e) => return e,
         };
-        let exts: Option<Vec<String>> = match req.param(2, "exts") {
+        let exts_val = req
+            .param(2, "exts")
+            .or_else(|| req.kwargs.get("extensions"))
+            .or_else(|| req.kwargs.get("ext"));
+        let exts: Option<Vec<String>> = match exts_val {
             None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(s)) => Some(vec![s.clone()]),
             Some(JsonValue::Array(arr)) => {
@@ -1054,8 +1065,17 @@ impl WorkbookBridge {
                 );
             }
         };
-        match io_helpers::list_files_json(&mut self.mounts, &virtual_dir, recursive, exts.as_deref())
-        {
+        let include_dirs = match Self::parse_optional_bool_param(req, 3, "include_dirs") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return e,
+        };
+        match io_helpers::list_files_json(
+            &mut self.mounts,
+            &virtual_dir,
+            recursive,
+            exts.as_deref(),
+            include_dirs,
+        ) {
             Ok(v) => HostResponse::ok(v),
             Err(e) => e.into(),
         }
