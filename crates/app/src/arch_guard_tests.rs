@@ -1712,8 +1712,9 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/column_clip.rs", 1),
     ("crates/app/src/csv_import.rs", 2),
     ("crates/app/src/data_reorder.rs", 2),
+    ("crates/app/src/fill_ops.rs", 9),
     ("crates/app/src/find_navigation.rs", 1),
-    ("crates/app/src/main.rs", 12),
+    ("crates/app/src/main.rs", 3),
     ("crates/app/src/rich_edit.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 2),
@@ -1737,10 +1738,11 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 4),
     ("crates/app/src/document_tasks.rs", 1),
+    ("crates/app/src/fill_ops.rs", 7),
     ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/find_replace.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
-    ("crates/app/src/main.rs", 68),
+    ("crates/app/src/main.rs", 61),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
@@ -1779,12 +1781,13 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/comments_panel.rs", 12),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 3), // 仅计在线 self.wb；draft 协作草稿已豁免
+    ("crates/app/src/fill_ops.rs", 26),
     ("crates/app/src/find_navigation.rs", 2),
     ("crates/app/src/find_replace.rs", 3),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 142), // 含 1 处后台单变量求解闭包参数 |wb|（其余 141 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 116), // 含 1 处后台单变量求解闭包参数 |wb|（其余 115 处为 self.wb）；preview/snapshot 已豁免
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
@@ -2406,11 +2409,12 @@ const ALLOWED_SHEET_APP_TOP_LEVEL_FIELDS: &[&str] = &[
     "probes",
 ];
 
-/// M2 窄接口状态域/业务模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
+/// M2 窄接口状态域与业务模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
 const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/doc_session.rs",
     "crates/app/src/app_state.rs",
     "crates/app/src/find_replace.rs",
+    "crates/app/src/fill_ops.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
@@ -2650,7 +2654,7 @@ fn no_new_impl_sheet_app_files_ratchet() {
     }
     assert!(
         m2_module_violations.is_empty(),
-        "M2 状态域模块（doc_session.rs / app_state.rs）生产代码严禁出现 `SheetApp` 标识符（保持窄接口 0 反向耦合）：\n{}",
+        "M2 窄接口模块（M2_ZERO_SHEET_APP_MODULES）生产代码严禁出现 `SheetApp` 标识符（保持窄接口 0 反向耦合）：\n{}",
         m2_module_violations.join("\n")
     );
 
