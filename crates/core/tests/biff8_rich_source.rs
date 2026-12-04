@@ -487,7 +487,7 @@ fn a_merged_style_spans_two_distinct_hidden_fonts_without_reassigning_either() {
 
 #[test]
 fn explicit_weight_edits_and_undo_preserve_adjacent_nonstandard_fonts() {
-    use sheetcore::tx::{CellRichDelta, TxCommit, TxDelta};
+    use sheetcore::tx::{CellRichDelta, TxCommit};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("weights.xls");
     let word_text = "甲𠀋乙";
@@ -538,16 +538,13 @@ fn explicit_weight_edits_and_undo_preserve_adjacent_nonstandard_fonts() {
         sh.rich_dirty = true;
         let value = sh.get(0, 0).unwrap().into_owned();
         let mut history = undo::UndoStack::new();
-        history.push_tx(TxCommit {
-            label: "粗体".into(),
-            focus: (0, 0, 0),
-            by_site: 0,
-            effects: Default::default(),
-            delta: TxDelta::CellBatch {
-                deltas: Vec::new(),
-                sheet_ids: vec![(0, sh.identity)],
-                overwritten_spills: Vec::new(),
-                rich: vec![CellRichDelta {
+        history.push_tx(
+            TxCommit::from_cell_batch(
+                "粗体",
+                (0, 0, 0),
+                Vec::new(),
+                vec![(0, sh.identity)],
+                vec![CellRichDelta {
                     sheet: 0,
                     row: 0,
                     col: 0,
@@ -556,8 +553,11 @@ fn explicit_weight_edits_and_undo_preserve_adjacent_nonstandard_fonts() {
                     before_runs: Some(original_runs.clone()),
                     after_runs: Some(after),
                 }],
-            },
-        });
+                Vec::new(),
+                false,
+            )
+            .with_effects(Default::default()),
+        );
         let output = dir.path().join(format!("edited-{i}.xls"));
         xlsx::save_atomic(&output, &book).unwrap();
         let mut expected = original.clone();

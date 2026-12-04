@@ -125,17 +125,34 @@ impl SheetApp {
             } else {
                 winner.user.as_str()
             };
-            doc.state.load.notice = Some(NoticeBanner {
-                level: NoticeLevel::Warn,
-                title: "后台标签页检测到双宿主冲突".into(),
-                detail: format!(
-                    "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动。",
-                    winner.host
-                ),
-                actions: Vec::new(),
-                tag: Some("collab_conflict"),
-                target_doc_uid: Some(doc.core.doc_uid),
-            });
+            if let Some(reason) = winner
+                .negotiate_protocol()
+                .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
+            {
+                doc.state.load.notice = Some(NoticeBanner {
+                    level: NoticeLevel::Warn,
+                    title: "后台标签页检测到不兼容协议宿主".into(),
+                    detail: format!(
+                        "{who}（{}）正在主持此工作簿，但{reason}。已停止本标签页重复共享并保留未保存改动。",
+                        winner.host
+                    ),
+                    actions: vec![("检查更新".into(), NoticeAction::CheckUpdate)],
+                    tag: Some("collab_protocol_upgrade"),
+                    target_doc_uid: Some(doc.core.doc_uid),
+                });
+            } else {
+                doc.state.load.notice = Some(NoticeBanner {
+                    level: NoticeLevel::Warn,
+                    title: "后台标签页检测到双宿主冲突".into(),
+                    detail: format!(
+                        "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动。",
+                        winner.host
+                    ),
+                    actions: Vec::new(),
+                    tag: Some("collab_conflict"),
+                    target_doc_uid: Some(doc.core.doc_uid),
+                });
+            }
         }
     }
 
@@ -247,11 +264,81 @@ impl SheetApp {
         }
         self.doc.collab.auto_share = false;
         self.dialogs.collab_chart_app.members_open = true;
-        self.status = format!(
-            "检测到双宿主冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
-            winner.host
-        );
+        if let Some(reason) = winner
+            .negotiate_protocol()
+            .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
+        {
+            let err_msg = format!("协作协议版本不兼容：{reason}");
+            self.dialogs.collab_chart_app.members_join_error = Some(err_msg.clone());
+            self.set_notice(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title: "检测到不兼容协议宿主，已保留本地未保存改动".into(),
+                detail: format!(
+                    "{who}（{}）已在主持此工作簿，但{reason}。已停止重复共享并保留本地未保存编辑，请检查更新。",
+                    winner.host
+                ),
+                actions: vec![
+                    ("检查更新".into(), NoticeAction::CheckUpdate),
+                    ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                ],
+                tag: Some("collab_protocol_upgrade"),
+                target_doc_uid: Some(self.doc_uid),
+            });
+            self.status = err_msg;
+        } else {
+            self.status = format!(
+                "检测到双宿主冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
+                winner.host
+            );
+        }
         eprintln!("[net] {}", self.status);
+    }
+
+    /// 协作协议代际不兼容时的统一安全降级处理：
+    /// - 绝不丢弃当前工作簿未保存编辑与离线暂存队列（`rejoin_*_outbox`）；
+    /// - 清理远端租约/光标/断线状态，确保用户立即可继续本地单机编辑；
+    /// - 停止 `auto_share` 自动撞拒循环，同时保持内网自动更新通道完全畅通并展示清晰升级引导。
+    pub(crate) fn handle_protocol_mismatch_rejection(&mut self, reason: String) {
+        if self.doc.collab.joined_doc || self.doc.collab.room_lost {
+            self.stash_own_ops_for_rejoin();
+        }
+        if let Some(n) = self.net.take() {
+            n.shutdown();
+        }
+        self.discard_room_peer();
+        self.doc.collab.remote.clear();
+        self.doc.collab.peers_list.clear();
+        self.doc.collab.locks = sheetcore::sync::LockTable::default();
+        self.doc.collab.pending_edit = None;
+        self.doc.collab.my_lock = None;
+        self.doc.collab.requested_lock = None;
+        self.doc.collab.last_cursor = None;
+        self.doc.collab.room_lost = false;
+        self.doc.collab.joined_doc = false;
+        self.doc.collab.in_snapshot = false;
+        self.doc.collab.snapshot_is_delta = false;
+        self.doc.collab.collab_ui_cache = None;
+        self.reset_struct_history();
+        self.doc.collab.shift_intro.baseline_struct_rev = 0;
+        self.doc.collab.shift_intro.overlay = None;
+        self.doc.collab.auto_share = false;
+        let err_msg = format!("协作协议版本不兼容：{reason}");
+        self.status = err_msg.clone();
+        self.dialogs.collab_chart_app.members_join_error = Some(err_msg.clone());
+        self.set_notice(NoticeBanner {
+            level: NoticeLevel::Warn,
+            title: "协作协议版本不兼容，已切换为本地单机编辑".into(),
+            detail: format!(
+                "{reason}。当前未保存编辑与离线暂存改动已完整保留，可继续本地编辑并通过「检查更新」完成升级。"
+            ),
+            actions: vec![
+                ("检查更新".into(), NoticeAction::CheckUpdate),
+                ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+            ],
+            tag: Some("collab_protocol_upgrade"),
+            target_doc_uid: Some(self.doc_uid),
+        });
+        self.revert_pending_home_join(Some(err_msg));
     }
 
     pub(crate) fn leave_session(&mut self) {
@@ -408,6 +495,15 @@ impl SheetApp {
     pub(crate) fn defer_to_existing_host(&mut self, info: &session_lock::LockInfo, allow_auto_join: bool) {
         if allow_auto_join {
             self.join_lock(info);
+            return;
+        }
+        if let Some(reason) = info
+            .negotiate_protocol()
+            .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
+        {
+            self.dialogs.collab_chart_app.join_addr = info.host.clone();
+            self.dialogs.collab_chart_app.members_open = true;
+            self.handle_protocol_mismatch_rejection(reason);
             return;
         }
         let who = if info.user.is_empty() {
@@ -802,6 +898,14 @@ impl SheetApp {
         if (self.net.is_none() && self.wb.dirty)
             || self.editing.is_some() || self.doc.collab.pending_edit.is_some() || self.editor.dv_alert.is_some()
         {
+            return;
+        }
+        if let Some(reason) = info
+            .negotiate_protocol()
+            .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
+        {
+            self.dialogs.collab_chart_app.join_addr = info.host.clone();
+            self.handle_protocol_mismatch_rejection(reason);
             return;
         }
         let who = if info.user.is_empty() { info.machine.clone() } else { info.user.clone() };
@@ -1341,6 +1445,15 @@ impl SheetApp {
                             == session_lock::HostLiveness::Reachable)
             })
             .map(|(_, info)| info);
+        if let Some(reason) = matching_lock
+            .as_ref()
+            .and_then(|info| info.negotiate_protocol())
+            .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
+        {
+            self.dialogs.collab_chart_app.join_addr = addr;
+            self.handle_protocol_mismatch_rejection(reason);
+            return;
+        }
         // 切换到新的访客标签之前记录原文件对应的身份和凭据；其他邀请只能使用显式传入的房间口令。
         let source = matching_lock.as_ref().map(|info| {
             (self.wb.title(), self.wb.path.clone(), info.session.clone(), self.join_secret_for(info))

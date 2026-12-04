@@ -3842,9 +3842,11 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 }
             }
             site.is_none()
-                || owner
-                    .and_then(|p| p.cells.get(&(sheet, row, col)))
-                    .is_some_and(|op| op.site == my_site)
+                || owner.is_some_and(|p| {
+                    p.cells
+                        .get(&(sheet, row, col))
+                        .is_none_or(|op| op.site == my_site)
+                })
         };
         let undo_entry_id = if redo {
             ctx.undo.top_redo_id()

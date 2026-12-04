@@ -5,6 +5,7 @@ use super::{
 use sheetcore::{
     Sheet,
     dv::{DataValidation, DvKind},
+    transfer::{AttributeTransferMode, CellAttribute, CellTransferPlan, compact_row_bands},
 };
 use std::borrow::Cow;
 
@@ -240,6 +241,105 @@ impl CopiedValidations {
             .any(|&r| touches_cuts(r, &cuts))
     }
 
+    pub(crate) fn touches_plan(&self, dest: &Sheet, plan: &CellTransferPlan) -> bool {
+        if !plan.policy.writes_data_validation()
+            || plan.dest_height() == 0
+            || plan.dest_width() == 0
+        {
+            return false;
+        }
+        if !self.is_empty()
+            && (plan.write_mask.is_none()
+                || self.0.iter().any(|entry| {
+                    entry
+                        .ranges
+                        .iter()
+                        .any(|(_, rect)| !plan.map_source_rects(std::slice::from_ref(rect)).is_empty())
+                }))
+        {
+            return true;
+        }
+        if dest.dv.is_empty() || plan.policy.fills_missing_dv_only() {
+            return false;
+        }
+        let cuts = plan.target_rects();
+        dest.dv
+            .iter()
+            .flat_map(|rule| &rule.ranges)
+            .any(|&r| touches_cuts(r, &cuts))
+    }
+
+    pub(crate) fn paste_plan(&self, sh: &mut Sheet, plan: &CellTransferPlan) {
+        let mode = plan.policy.mode_for(CellAttribute::DataValidation);
+        if !mode.writes_destination() || plan.dest_height() == 0 || plan.dest_width() == 0 {
+            return;
+        }
+        let fallback_mask = (mode == AttributeTransferMode::FillMissingOnly
+            && plan.write_mask.is_none())
+        .then(|| sheetcore::transfer::fill_missing_dv_mask(sh, &plan.target_rects()));
+        let compacted_mask = plan
+            .write_mask
+            .as_deref()
+            .or(fallback_mask.as_deref())
+            .map(compact_row_bands);
+        let mask_ref = compacted_mask.as_deref();
+        if let Some([]) = mask_ref {
+            return;
+        }
+        let cuts = match mask_ref {
+            Some(mask) => Cow::Borrowed(mask),
+            None => Cow::Owned(plan.target_rects()),
+        };
+        if mode == AttributeTransferMode::Clear {
+            remove_validations(sh, &cuts);
+            return;
+        }
+        remove_validations(sh, &cuts);
+        for entry in &self.0 {
+            let mut incoming = Vec::new();
+            for &(origin, rect) in &entry.ranges {
+                let dest = sheetcore::transfer::mapped_ranges_with_rows(
+                    &[rect],
+                    plan.dst_col,
+                    (plan.tile_height, plan.tile_width),
+                    (plan.dest_height(), plan.dest_width()),
+                    &plan.dst_rows,
+                    plan.transpose,
+                    mask_ref,
+                );
+                for part in dest {
+                    let bounds = bounds_at(&entry.rule, origin, (part.0, part.1), &sh.name, None);
+                    push_rule(&mut incoming, &entry.rule, part, bounds);
+                }
+            }
+            sh.dv_dirty |= !incoming.is_empty();
+            append_coalesced(&mut sh.dv, incoming, &sh.name);
+        }
+    }
+
+    pub(crate) fn paste_cut_plan(
+        &self,
+        sh: &mut Sheet,
+        plan: &CellTransferPlan,
+        rewrite: impl Fn(&str) -> String,
+    ) {
+        if !plan.policy.writes_data_validation()
+            || plan.dest_height() == 0
+            || plan.dest_width() == 0
+        {
+            return;
+        }
+        self.paste_cut(
+            sh,
+            plan.dst_col,
+            (plan.dest_height(), plan.dest_width()),
+            |i| plan.dest_row_at(i),
+            |i| plan.src_rows.at(i),
+            |j| plan.src_cols.at(j),
+            rewrite,
+        );
+    }
+
     pub(crate) fn paste(
         &self,
         sh: &mut Sheet,
@@ -392,26 +492,6 @@ impl FormulaArea {
         translated(&self.bounds.0, kind, dr, dc, sheet) == next.bounds.0
             && translated(&self.bounds.1, kind, dr, dc, sheet) == next.bounds.1
     }
-}
-
-fn compact_row_bands(cuts: &[Rect]) -> Vec<Rect> {
-    let mut out = Vec::<Rect>::new();
-    let mut previous = 0;
-    for band in cuts.chunk_by(|a, b| a.0 == b.0 && a.2 == b.2) {
-        let last = &mut out[previous..];
-        if last.len() == band.len()
-            && last[0].2 + 1 == band[0].0
-            && last.iter().zip(band).all(|(a, b)| a.1 == b.1 && a.3 == b.3)
-        {
-            for rect in last {
-                rect.2 = band[0].2;
-            }
-        } else {
-            previous = out.len();
-            out.extend_from_slice(band);
-        }
-    }
-    out
 }
 
 fn remove_validations(sh: &mut Sheet, cuts: &[Rect]) {

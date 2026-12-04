@@ -1377,9 +1377,23 @@ fn cell_batch_intent_values_formulas_styles_noop_and_guarded_undo_redo() {
     assert!(!commit.effects.invalidate_deps);
     assert!(commit.effects.invalidate_render_caches);
     assert_eq!(commit.effects.revision_deltas.len(), 4);
+    // Pure style change on (0,0) is separated into `changes.styles` / `collab_sync.styles`,
+    // while `effects.recalc` contains only the 3 actual data-changed cells.
     assert_eq!(
         commit.effects.recalc,
-        RecalcScope::Cells(vec![(0, 0, 0), (0, 1, 0), (0, 2, 0), (0, 3, 0)])
+        RecalcScope::Cells(vec![(0, 1, 0), (0, 2, 0), (0, 3, 0)])
+    );
+    assert_eq!(commit.changes.data_coords(), vec![(0, 1, 0), (0, 2, 0), (0, 3, 0)]);
+    assert_eq!(commit.changes.style_coords(), vec![(0, 0, 0), (0, 1, 0)]);
+    assert_eq!(commit.collab_sync.cells, vec![(0, 1, 0), (0, 2, 0), (0, 3, 0)]);
+    assert_eq!(
+        commit
+            .collab_sync
+            .styles
+            .iter()
+            .map(|s| (s.sheet, s.row, s.col, s.style_id))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 0, 7), (0, 1, 0, 5)]
     );
     assert_eq!(wb.sheets[0].value(1, 0), Value::Number(25.0));
     assert_eq!(wb.sheets[0].style_of(1, 0), 5);

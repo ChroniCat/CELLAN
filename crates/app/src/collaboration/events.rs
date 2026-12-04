@@ -1517,6 +1517,27 @@ impl SheetApp {
                         }
                     }
                 }
+                net::NetEvent::ProtocolUpgradeNotice { negotiation, message } => {
+                    let peer_gen = negotiation.peer_gen();
+                    eprintln!("[net] protocol upgrade notice (peer_gen={peer_gen}): {message}");
+                    self.status = message.clone();
+                    let title = if peer_gen < sheetcore::sync::PROTOCOL_GEN_CURRENT {
+                        format!("检测到第 {peer_gen} 代过渡协作协议，建议升级")
+                    } else {
+                        format!("检测到第 {peer_gen} 代新版协作协议，建议升级本机")
+                    };
+                    self.set_notice(NoticeBanner {
+                        level: NoticeLevel::Info,
+                        title,
+                        detail: message,
+                        actions: vec![
+                            ("检查更新".into(), NoticeAction::CheckUpdate),
+                            ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                        ],
+                        tag: Some("collab_protocol_upgrade"),
+                        target_doc_uid: Some(self.doc_uid),
+                    });
+                }
                 net::NetEvent::Denied(reason) => {
                     eprintln!("[net] denied: {reason}");
                     if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
@@ -1525,24 +1546,42 @@ impl SheetApp {
                             self.pause_close(uid, Some("与协作宿主的连接中断，尚未确认保存。请重试或另存副本。".into()));
                         }
                     }
-                    self.status = format!("加入失败：{reason}");
-                    // 重连被拒（例如宿主还挂着旧连接的同一站点号）后，自动发现会换新站点重新加入；
-                    // 丢掉副本前先把自己的编辑暂存，新会话快照落定后补发
-                    if self.doc.collab.joined_doc {
-                        self.stash_own_ops_for_rejoin();
+                    let is_protocol_rejection = self
+                        .net
+                        .as_ref()
+                        .and_then(|n| n.protocol_negotiation())
+                        .is_some_and(|n| n.is_rejected())
+                        || sheetcore::sync::is_protocol_upgrade_message(&reason);
+                    if is_protocol_rejection {
+                        self.handle_protocol_mismatch_rejection(reason);
+                    } else {
+                        // 重连被拒（例如宿主还挂着旧连接的同一站点号）后，自动发现会换新站点重新加入；
+                        // 丢掉副本前先把自己的编辑暂存，新会话快照落定后补发
+                        if self.doc.collab.joined_doc || self.doc.collab.room_lost {
+                            self.stash_own_ops_for_rejoin();
+                        }
+                        if let Some(n) = self.net.take() {
+                            n.shutdown();
+                        }
+                        self.discard_room_peer();
+                        self.doc.collab.remote.clear();
+                        self.doc.collab.peers_list.clear();
+                        self.doc.collab.locks = sheetcore::sync::LockTable::default();
+                        self.doc.collab.pending_edit = None;
+                        self.doc.collab.my_lock = None;
+                        self.doc.collab.requested_lock = None;
+                        self.doc.collab.last_cursor = None;
+                        self.doc.collab.room_lost = false;
+                        self.doc.collab.joined_doc = false;
+                        self.doc.collab.in_snapshot = false;
+                        self.doc.collab.snapshot_is_delta = false;
+                        self.reset_struct_history();
+                        self.doc.collab.shift_intro.baseline_struct_rev = 0;
+                        self.doc.collab.shift_intro.overlay = None;
+                        let err_msg = format!("加入失败：{reason}");
+                        self.status = err_msg.clone();
+                        self.revert_pending_home_join(Some(err_msg));
                     }
-                    self.net = None;
-                    self.discard_room_peer();
-                    self.doc.collab.peers_list.clear();
-                    self.doc.collab.joined_doc = false;
-                    self.doc.collab.in_snapshot = false;
-                    self.doc.collab.snapshot_is_delta = false;
-                    self.reset_struct_history();
-                    self.doc.collab.shift_intro.baseline_struct_rev = 0;
-                    self.doc.collab.shift_intro.overlay = None;
-                    let err_msg = format!("加入失败：{reason}");
-                    self.status = err_msg.clone();
-                    self.revert_pending_home_join(Some(err_msg));
                 }
                 net::NetEvent::SaveRequested { .. } => {
                     if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {

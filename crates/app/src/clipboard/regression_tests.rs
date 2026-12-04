@@ -2050,3 +2050,926 @@ fn cross_tab_deferred_clip_remaps_styles_and_badge_hides_unrelated_dv() {
             .can_paste_validation_only(app_b.wb.sheet(0))
     );
 }
+
+#[test]
+fn m3a_paste_all_equivalence_across_dense_special_sparse_cross_sheet_and_whole_column() {
+    use sheetcore::{
+        CellRef,
+        cf::{CfBlock, CfKind, CfRule, Dxf},
+        dv::{self, DataValidation, DvKind},
+        notes::Note,
+        richtext::RichRun,
+        style::CellStyle,
+        sync::MAX_ROWS,
+    };
+    let _env = TestEnv::new("m3a-paste-all-equivalence");
+    let ctx = egui::Context::default();
+
+    let setup_app = |extra_sheet: bool| {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        if extra_sheet {
+            app.wb.sheets.push(Sheet::new("Dest"));
+        }
+        let sid = app.wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([210, 235, 255]),
+            format: "#,##0".into(),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, number(10.0));
+            sh.set_style(0, 0, sid);
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Number(20.0),
+                    formula: Some("=A1*2".into()),
+                },
+            );
+            sh.set_style(0, 1, sid);
+            sh.set_with_dynamic_declaration(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(1.0),
+                    formula: Some("=SEQUENCE(1)".into()),
+                },
+                true,
+            );
+            sh.set(
+                1,
+                1,
+                Cell {
+                    value: Value::Text("富文本".into()),
+                    formula: None,
+                },
+            );
+            sh.rich.insert(
+                (1, 1),
+                vec![RichRun {
+                    bold: true,
+                    ..RichRun::plain("富文本")
+                }],
+            );
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note {
+                    r: 0,
+                    c: 0,
+                    author: "alice".into(),
+                    text: "src-note".into(),
+                },
+            );
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 0, 1, 1)],
+                kind: DvKind::List,
+                f1: r#""是,否""#.into(),
+                ..Default::default()
+            });
+            sh.cf.dxfs.push(Dxf {
+                fill: Some([255, 240, 200]),
+                ..Default::default()
+            });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 1, 1)],
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr {
+                        formula: "=A1>0".into(),
+                        dxf: 0,
+                    },
+                }],
+            });
+        }
+        (app, sid)
+    };
+
+    // Helper asserting target block at (dr, dc) on sheet `dst_si` matches PasteAll contract.
+    let assert_pasted_all = |app: &SheetApp,
+                             dst_si: usize,
+                             dr: u32,
+                             dc: u32,
+                             sid: u16,
+                             expect_note: bool,
+                             label: &str| {
+        let sh = app.wb.sheet(dst_si);
+        let expected_formula = format!("={}*2", sheetcore::cell_name(dr, dc));
+        assert_eq!(sh.value(dr, dc), Value::Number(10.0), "{label}: val(0,0)");
+        assert_eq!(sh.style_of(dr, dc), sid, "{label}: style(0,0)");
+        assert_eq!(
+            sh.formula_of(dr, dc + 1),
+            Some(expected_formula.as_str()),
+            "{label}: translated formula"
+        );
+        assert_eq!(sh.style_of(dr, dc + 1), sid, "{label}: style(0,1)");
+        assert!(
+            sh.is_declared_dynamic_formula(dr + 1, dc),
+            "{label}: declared dynamic formula"
+        );
+        assert_eq!(
+            sh.value(dr + 1, dc + 1),
+            Value::Text("富文本".into()),
+            "{label}: text(1,1)"
+        );
+        assert_eq!(
+            dv::find(&sh.dv, dr, dc).map(|d| d.f1.as_str()),
+            Some(r#""是,否""#),
+            "{label}: DV copied"
+        );
+        assert!(
+            sh.cf
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ranges)
+                .any(|&(a, b, c, d)| dr >= a && dr <= c && dc >= b && dc <= d),
+            "{label}: CF copied"
+        );
+        if expect_note {
+            assert_eq!(
+                sh.notes.get(&CellRef::new(dr, dc)).map(|n| n.text.as_str()),
+                Some("src-note"),
+                "{label}: Note copied"
+            );
+        }
+    };
+
+    // Path A: Ordinary dense paste (2x2 -> D5:E6)
+    let (mut app_a, sid_a) = setup_app(false);
+    app_a.sel = (0, 0);
+    app_a.sel_end = (1, 1);
+    app_a.clip_copy(false, &ctx);
+    let stamp_a = app_a.clipboard.clip_stamp.clone();
+    app_a.sel = (4, 3);
+    app_a.sel_end = (4, 3);
+    app_a.clip_paste(false, stamp_a);
+    assert_pasted_all(&app_a, 0, 4, 3, sid_a, true, "dense");
+    app_a.do_undo(false);
+    assert!(app_a.wb.sheet(0).get(4, 3).is_none(), "dense undo");
+    assert!(app_a.wb.sheet(0).notes.get(&CellRef::new(4, 3)).is_none(), "dense undo note");
+    app_a.do_undo(true);
+    assert_pasted_all(&app_a, 0, 4, 3, sid_a, true, "dense redo");
+
+    // Path B: Paste Special -> All (ps_kind = 0)
+    let (mut app_b, sid_b) = setup_app(false);
+    app_b.sel = (0, 0);
+    app_b.sel_end = (1, 1);
+    app_b.clip_copy(false, &ctx);
+    let stamp_b = app_b.clipboard.clip_stamp.clone();
+    app_b.sel = (4, 3);
+    app_b.sel_end = (4, 3);
+    app_b.dialogs.cell_sheet.ps_kind = 0; // All
+    app_b.dialogs.cell_sheet.ps_op = 0;
+    app_b.dialogs.cell_sheet.ps_skip_blanks = false;
+    app_b.dialogs.cell_sheet.ps_transpose = false;
+    app_b.paste_special_apply_text(&ctx, stamp_b);
+    assert_pasted_all(&app_b, 0, 4, 3, sid_b, true, "paste_special_all");
+    app_b.do_undo(false);
+    assert!(app_b.wb.sheet(0).get(4, 3).is_none(), "paste_special_all undo");
+    assert!(
+        app_b.wb.sheet(0).notes.get(&CellRef::new(4, 3)).is_none(),
+        "paste_special_all undo note"
+    );
+    app_b.do_undo(true);
+    assert_pasted_all(&app_b, 0, 4, 3, sid_b, true, "paste_special_all redo");
+
+    // Path C: Large deferred sparse paste (> 16,384 CoW batch: 600x30 = 18,000 cells)
+    let (mut app_c, sid_c) = setup_app(false);
+    app_c.sel = (0, 0);
+    app_c.sel_end = (599, 29);
+    app_c.clip_copy(false, &ctx);
+    assert!(app_c.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_some()));
+    let stamp_c = app_c.clipboard.clip_stamp.clone();
+    app_c.sel = (4, 40);
+    app_c.sel_end = (4, 40);
+    app_c.clip_paste(false, stamp_c);
+    assert_pasted_all(&app_c, 0, 4, 40, sid_c, true, "sparse_cow");
+    app_c.do_undo(false);
+    assert!(app_c.wb.sheet(0).get(4, 40).is_none(), "sparse_cow undo");
+    assert!(dv::find(&app_c.wb.sheet(0).dv, 4, 40).is_none(), "sparse_cow undo dv");
+    app_c.do_undo(true);
+    assert_pasted_all(&app_c, 0, 4, 40, sid_c, true, "sparse_cow redo");
+
+    // Path D: Cross-sheet deferred sparse paste (200x30 = 6,000 cells -> Sheet 1)
+    let (mut app_d, sid_d) = setup_app(true);
+    app_d.sel = (0, 0);
+    app_d.sel_end = (199, 29);
+    app_d.clip_copy(false, &ctx);
+    let stamp_d = app_d.clipboard.clip_stamp.clone();
+    app_d.sheet_idx = 1;
+    app_d.sel = (4, 3);
+    app_d.sel_end = (4, 3);
+    app_d.clip_paste(false, stamp_d);
+    assert_pasted_all(&app_d, 1, 4, 3, sid_d, true, "cross_sheet_sparse");
+    app_d.do_undo(false);
+    assert!(app_d.wb.sheet(1).get(4, 3).is_none(), "cross_sheet_sparse undo");
+    app_d.do_undo(true);
+    assert_pasted_all(&app_d, 1, 4, 3, sid_d, true, "cross_sheet_sparse redo");
+
+    // Path E: Whole-column paste (column_clip: A:B -> D:E)
+    let (mut app_e, sid_e) = setup_app(false);
+    app_e.sel = (0, 0);
+    app_e.sel_end = (MAX_ROWS - 1, 1);
+    app_e.clip_copy(false, &ctx);
+    let stamp_e = app_e.clipboard.clip_stamp.clone();
+    app_e.sel = (0, 3);
+    app_e.sel_end = (0, 3);
+    app_e.clip_paste(false, stamp_e);
+    assert_pasted_all(&app_e, 0, 0, 3, sid_e, false, "whole_column");
+    app_e.do_undo(false);
+    assert!(app_e.wb.sheet(0).get(0, 3).is_none(), "whole_column undo");
+    assert!(dv::find(&app_e.wb.sheet(0).dv, 0, 3).is_none(), "whole_column undo dv");
+    app_e.do_undo(true);
+    assert_pasted_all(&app_e, 0, 0, 3, sid_e, false, "whole_column redo");
+}
+
+#[test]
+fn m3a_paste_values_equivalence_preserves_target_metadata_across_all_entry_points() {
+    use sheetcore::{
+        CellRef,
+        cf::{CfBlock, CfKind, CfRule, Dxf},
+        dv::{self, DataValidation, DvKind},
+        hyperlinks::Hyperlink,
+        notes::Note,
+        richtext::RichRun,
+        style::CellStyle,
+        sync::MAX_ROWS,
+    };
+    let _env = TestEnv::new("m3a-paste-values-equivalence");
+    let ctx = egui::Context::default();
+
+    let build_case = || {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let src_sid = app.wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([180, 210, 255]),
+            ..Default::default()
+        });
+        let dst_sid = app.wb.styles.intern(CellStyle {
+            italic: true,
+            fill: Some([255, 220, 220]),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            // Source at (0,0) and (0,1)
+            sh.set_with_dynamic_declaration(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(42.0),
+                    formula: Some("=21*2".into()),
+                },
+                true,
+            );
+            sh.set_style(0, 0, src_sid);
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Text("富文本值".into()),
+                    formula: None,
+                },
+            );
+            sh.rich.insert(
+                (0, 1),
+                vec![RichRun {
+                    bold: true,
+                    ..RichRun::plain("富文本值")
+                }],
+            );
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 0, 0, 1)],
+                kind: DvKind::List,
+                f1: r#""源A,源B""#.into(),
+                ..Default::default()
+            });
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note {
+                    r: 0,
+                    c: 0,
+                    author: "s".into(),
+                    text: "src-note".into(),
+                },
+            );
+            // Target at (0, 3) and (0, 4) with distinct metadata that MUST be preserved
+            sh.set(0, 3, number(999.0));
+            sh.set_style(0, 3, dst_sid);
+            sh.set_style(0, 4, dst_sid);
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 3, 0, 4)],
+                kind: DvKind::List,
+                f1: r#""保留1,保留2""#.into(),
+                ..Default::default()
+            });
+            sh.cf.dxfs.push(Dxf {
+                fill: Some([200, 255, 200]),
+                ..Default::default()
+            });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 3, 0, 4)],
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr {
+                        formula: "=D1>0".into(),
+                        dxf: 0,
+                    },
+                }],
+            });
+            sh.notes.insert(
+                CellRef::new(0, 3),
+                Note {
+                    r: 0,
+                    c: 3,
+                    author: "t".into(),
+                    text: "keep-note".into(),
+                },
+            );
+            sh.hyperlinks.insert(
+                (0, 3),
+                Hyperlink {
+                    target: "https://example.com".into(),
+                    external: true,
+                    ..Default::default()
+                },
+            );
+        }
+        (app, dst_sid)
+    };
+
+    let assert_values_only = |app: &SheetApp, dst_sid: u16, label: &str| {
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(0, 3), Value::Number(42.0), "{label}: value copied");
+        assert!(sh.formula_of(0, 3).is_none(), "{label}: formula stripped");
+        assert!(
+            !sh.is_declared_dynamic_formula(0, 3),
+            "{label}: dynamic array cleared"
+        );
+        assert_eq!(sh.value(0, 4), Value::Text("富文本值".into()), "{label}: text copied");
+        assert!(!sh.rich.contains_key(&(0, 4)), "{label}: rich text stripped");
+        assert_eq!(sh.style_of(0, 3), dst_sid, "{label}: target style preserved");
+        assert_eq!(sh.style_of(0, 4), dst_sid, "{label}: target style(4) preserved");
+        assert_eq!(
+            dv::find(&sh.dv, 0, 3).map(|d| d.f1.as_str()),
+            Some(r#""保留1,保留2""#),
+            "{label}: target DV preserved"
+        );
+        assert!(
+            sh.cf
+                .blocks
+                .iter()
+                .any(|b| b.ranges.contains(&(0, 3, 0, 4))),
+            "{label}: target CF preserved"
+        );
+        assert_eq!(
+            sh.notes.get(&CellRef::new(0, 3)).map(|n| n.text.as_str()),
+            Some("keep-note"),
+            "{label}: target Note preserved"
+        );
+        assert_eq!(
+            sh.hyperlinks.get(&(0, 3)).map(|h| h.target.as_str()),
+            Some("https://example.com"),
+            "{label}: target Hyperlink preserved"
+        );
+    };
+
+    // 1) Dense Ctrl+Shift+V
+    let (mut a, dst_sid) = build_case();
+    a.sel = (0, 0);
+    a.sel_end = (0, 1);
+    a.clip_copy(false, &ctx);
+    let stamp = a.clipboard.clip_stamp.clone();
+    a.sel = (0, 3);
+    a.sel_end = (0, 3);
+    a.clip_paste(true, stamp);
+    assert_values_only(&a, dst_sid, "dense_values");
+
+    // 2) Paste Special -> Values (ps_kind = 1)
+    let (mut b, dst_sid) = build_case();
+    b.sel = (0, 0);
+    b.sel_end = (0, 1);
+    b.clip_copy(false, &ctx);
+    let stamp = b.clipboard.clip_stamp.clone();
+    b.sel = (0, 3);
+    b.sel_end = (0, 3);
+    b.dialogs.cell_sheet.ps_kind = 1;
+    b.dialogs.cell_sheet.ps_op = 0;
+    b.dialogs.cell_sheet.ps_skip_blanks = false;
+    b.dialogs.cell_sheet.ps_transpose = false;
+    b.paste_special_apply_text(&ctx, stamp);
+    assert_values_only(&b, dst_sid, "special_values");
+
+    // 3) Deferred sparse Paste Values (200x30 = 6,000 cells, cols 0..=1 populated)
+    let (mut c, dst_sid) = build_case();
+    c.sel = (0, 0);
+    c.sel_end = (2500, 1);
+    c.clip_copy(false, &ctx);
+    assert!(c.clipboard.clip.as_ref().is_some_and(|cl| cl.deferred.is_some()));
+    let stamp = c.clipboard.clip_stamp.clone();
+    c.sel = (0, 3);
+    c.sel_end = (0, 3);
+    c.clip_paste(true, stamp);
+    assert_values_only(&c, dst_sid, "sparse_values");
+
+    // 4) Whole-column Paste Values
+    let (mut d, dst_sid) = build_case();
+    d.sel = (0, 0);
+    d.sel_end = (MAX_ROWS - 1, 1);
+    d.clip_copy(false, &ctx);
+    let stamp = d.clipboard.clip_stamp.clone();
+    d.sel = (0, 3);
+    d.sel_end = (0, 3);
+    d.clip_paste(true, stamp);
+    assert_values_only(&d, dst_sid, "whole_col_values");
+}
+
+#[test]
+fn m3a_filtered_visible_rows_equivalence_across_paste_special_sparse_and_fill() {
+    use sheetcore::{
+        dv::{self, DataValidation, DvKind},
+        style::CellStyle,
+    };
+    let _env = TestEnv::new("m3a-filtered-visible-equivalence");
+    let ctx = egui::Context::default();
+
+    let make_filtered = || {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let src_sid = app.wb.styles.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let hidden_sid = app.wb.styles.intern(CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..=4 {
+                sh.set(r, 0, number((r + 1) as f64));
+            }
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Number(10.0),
+                    formula: Some("=A1*10".into()),
+                },
+            );
+            sh.set_style(0, 1, src_sid);
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 1, 0, 1)],
+                kind: DvKind::Whole,
+                f1: "1".into(),
+                f2: "100".into(),
+                ..Default::default()
+            });
+            // Hidden rows 1 and 3 carry sentinel data/styles/DVs that MUST remain untouched.
+            for hr in [1u32, 3u32] {
+                sh.hidden_rows.insert(hr);
+                sh.set(hr, 1, number(999.0));
+                sh.set_style(hr, 1, hidden_sid);
+                sh.dv.push(DataValidation {
+                    ranges: vec![(hr, 1, hr, 1)],
+                    kind: DvKind::List,
+                    f1: r#""隐藏规则""#.into(),
+                    ..Default::default()
+                });
+            }
+        }
+        (app, src_sid, hidden_sid)
+    };
+
+    let assert_filtered = |app: &SheetApp, src_sid: u16, hidden_sid: u16, label: &str| {
+        let sh = app.wb.sheet(0);
+        // Visible rows 2 and 4 updated identically
+        for vr in [2u32, 4u32] {
+            let expected_f = format!("=A{}*10", vr + 1);
+            assert_eq!(sh.formula_of(vr, 1), Some(expected_f.as_str()), "{label}: vis row {vr} formula");
+            assert_eq!(sh.style_of(vr, 1), src_sid, "{label}: vis row {vr} style");
+            assert_eq!(
+                dv::find(&sh.dv, vr, 1).map(|d| d.f2.as_str()),
+                Some("100"),
+                "{label}: vis row {vr} DV"
+            );
+        }
+        // Hidden rows 1 and 3 untouched
+        for hr in [1u32, 3u32] {
+            assert_eq!(sh.value(hr, 1), Value::Number(999.0), "{label}: hidden row {hr} val");
+            assert_eq!(sh.style_of(hr, 1), hidden_sid, "{label}: hidden row {hr} style");
+            assert_eq!(
+                dv::find(&sh.dv, hr, 1).map(|d| d.f1.as_str()),
+                Some(r#""隐藏规则""#),
+                "{label}: hidden row {hr} DV"
+            );
+        }
+    };
+
+    // 1) Ordinary tiled paste over filtered selection B3:B5 (visible rows 2, 4)
+    let (mut a, src_sid, hidden_sid) = make_filtered();
+    a.sel = (0, 1);
+    a.sel_end = (0, 1);
+    a.clip_copy(false, &ctx);
+    let stamp = a.clipboard.clip_stamp.clone();
+    a.sel = (1, 1);
+    a.sel_end = (4, 1);
+    a.clip_paste(false, stamp);
+    assert_filtered(&a, src_sid, hidden_sid, "ordinary_filtered_paste");
+
+    // 2) Paste Special -> All over same filtered selection
+    let (mut b, src_sid, hidden_sid) = make_filtered();
+    b.sel = (0, 1);
+    b.sel_end = (0, 1);
+    b.clip_copy(false, &ctx);
+    let stamp = b.clipboard.clip_stamp.clone();
+    b.sel = (1, 1);
+    b.sel_end = (4, 1);
+    b.dialogs.cell_sheet.ps_kind = 0;
+    b.dialogs.cell_sheet.ps_op = 0;
+    b.dialogs.cell_sheet.ps_skip_blanks = false;
+    b.dialogs.cell_sheet.ps_transpose = false;
+    b.paste_special_apply_text(&ctx, stamp);
+    assert_filtered(&b, src_sid, hidden_sid, "special_filtered_paste");
+
+    // 3) Ctrl+D fill_cmd over B1:B5 (rows 0..=4 with hidden rows 1, 3)
+    let (mut c, src_sid, hidden_sid) = make_filtered();
+    c.sel = (0, 1);
+    c.sel_end = (4, 1);
+    crate::fill_ops::fill_cmd(&mut c, true);
+    assert_filtered(&c, src_sid, hidden_sid, "fill_cmd_filtered");
+}
+
+#[test]
+fn m3a_cut_move_equivalence_between_clipboard_cut_and_border_drag() {
+    use sheetcore::{
+        CellRef,
+        cf::{CfBlock, CfKind, CfRule, Dxf},
+        dv::{self, DataValidation, DvKind},
+        hyperlinks::Hyperlink,
+        notes::Note,
+        richtext::RichRun,
+        style::CellStyle,
+    };
+    let _env = TestEnv::new("m3a-cut-move-equivalence");
+    let ctx = egui::Context::default();
+
+    let build = || {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sid = app.wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([220, 240, 220]),
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, number(15.0));
+            sh.set_style(0, 0, sid);
+            sh.set_with_dynamic_declaration(
+                0,
+                1,
+                Cell {
+                    value: Value::Number(30.0),
+                    formula: Some("=A1*2".into()),
+                },
+                true,
+            );
+            sh.set_style(0, 1, sid);
+            // External formula referencing A1
+            sh.set(
+                5,
+                0,
+                Cell {
+                    value: Value::Number(16.0),
+                    formula: Some("=A1+1".into()),
+                },
+            );
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note {
+                    r: 0,
+                    c: 0,
+                    author: "u".into(),
+                    text: "moved-note".into(),
+                },
+            );
+            sh.hyperlinks.insert(
+                (0, 0),
+                Hyperlink {
+                    target: "https://cellan.local".into(),
+                    external: true,
+                    ..Default::default()
+                },
+            );
+            sh.rich.insert(
+                (0, 0),
+                vec![RichRun {
+                    bold: true,
+                    ..RichRun::plain("15")
+                }],
+            );
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 0, 0, 1)],
+                kind: DvKind::Whole,
+                f1: "0".into(),
+                f2: "50".into(),
+                ..Default::default()
+            });
+            sh.cf.dxfs.push(Dxf {
+                fill: Some([255, 230, 180]),
+                ..Default::default()
+            });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 0, 1)],
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr {
+                        formula: "=A1>10".into(),
+                        dxf: 0,
+                    },
+                }],
+            });
+        }
+        (app, sid)
+    };
+
+    // App 1: Ctrl+X / Ctrl+V A1:B1 -> C3:D3
+    let (mut cut_app, sid) = build();
+    cut_app.sel = (0, 0);
+    cut_app.sel_end = (0, 1);
+    cut_app.clip_copy(true, &ctx);
+    let stamp = cut_app.clipboard.clip_stamp.clone();
+    cut_app.sel = (2, 2);
+    cut_app.sel_end = (2, 2);
+    cut_app.clip_paste(false, stamp);
+
+    // App 2: Border drag-move A1:B1 -> C3:D3
+    let (mut drag_app, _) = build();
+    drag_app.sel = (0, 0);
+    drag_app.sel_end = (0, 1);
+    crate::fill_ops::move_selection_by(&mut drag_app, 2, 2);
+
+    // Verify both apps match across all 10 attribute classes & undo/redo!
+    for (name, app) in [("clipboard_cut", &mut cut_app), ("border_drag", &mut drag_app)] {
+        let sh = app.wb.sheet(0);
+        assert!(sh.get(0, 0).is_none() && sh.get(0, 1).is_none(), "{name}: source cleared");
+        assert_eq!(sh.style_of(0, 0), 0, "{name}: source style cleared");
+        assert!(dv::find(&sh.dv, 0, 0).is_none(), "{name}: source DV cleared");
+        assert!(
+            !sh.cf
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ranges)
+                .any(|&(a, b, _, _)| a == 0 && b == 0),
+            "{name}: source CF cleared"
+        );
+        assert_eq!(sh.value(2, 2), Value::Number(15.0), "{name}: dst val");
+        assert_eq!(sh.style_of(2, 2), sid, "{name}: dst style");
+        assert_eq!(sh.formula_of(2, 3), Some("=C3*2"), "{name}: internal formula relocated");
+        assert!(sh.is_declared_dynamic_formula(2, 3), "{name}: dynamic declaration moved");
+        assert_eq!(sh.formula_of(5, 0), Some("=C3+1"), "{name}: external ref relocated");
+        assert_eq!(
+            sh.notes.get(&CellRef::new(2, 2)).map(|n| n.text.as_str()),
+            Some("moved-note"),
+            "{name}: note moved"
+        );
+        assert_eq!(
+            sh.hyperlinks.get(&(2, 2)).map(|h| h.target.as_str()),
+            Some("https://cellan.local"),
+            "{name}: hyperlink moved"
+        );
+        assert!(sh.rich.contains_key(&(2, 2)), "{name}: rich text moved");
+        assert_eq!(
+            dv::find(&sh.dv, 2, 2).map(|d| d.f2.as_str()),
+            Some("50"),
+            "{name}: DV moved"
+        );
+        assert!(
+            sh.cf
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ranges)
+                .any(|&(a, b, c, d)| 2 >= a && 2 <= c && 2 >= b && 2 <= d),
+            "{name}: CF moved"
+        );
+
+        // Atomic undo restores everything at source and clears destination
+        app.do_undo(false);
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(0, 0), Value::Number(15.0), "{name}: undo source val");
+        assert!(sh.is_declared_dynamic_formula(0, 1), "{name}: undo dynamic");
+        assert!(sh.get(2, 2).is_none(), "{name}: undo dst cleared");
+        assert!(dv::find(&sh.dv, 0, 0).is_some(), "{name}: undo source DV");
+        assert!(
+            sh.cf
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ranges)
+                .any(|&(a, b, _, _)| a == 0 && b == 0),
+            "{name}: undo source CF"
+        );
+        assert_eq!(sh.formula_of(5, 0), Some("=A1+1"), "{name}: undo external ref");
+    }
+}
+
+#[test]
+fn m3a_table_auto_expand_fill_missing_only_preserves_independent_dv_and_styles() {
+    use sheetcore::{
+        dv::{self, DataValidation, DvKind},
+        style::CellStyle,
+        table::Table,
+        transfer::{CellTransferPlan, CellTransferPolicy, MappedRows, SourceAxis, TransferOpKind},
+    };
+    let _env = TestEnv::new("m3a-table-auto-expand-fill-missing-only");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let calc_sid = app.wb.styles.intern(CellStyle {
+        bold: true,
+        fill: Some([230, 240, 255]),
+        ..Default::default()
+    });
+    let indep_sid = app.wb.styles.intern(CellStyle {
+        italic: true,
+        fill: Some([255, 245, 220]),
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.tables.push(Table {
+            name: "Sales".into(),
+            display: "Sales".into(),
+            range: (0, 0, 2, 2),
+            columns: vec!["项".into(), "单价".into(), "翻倍".into()],
+            header_row: true,
+            totals_row: false,
+            ..Default::default()
+        });
+        sh.set(0, 0, Cell { value: Value::Text("项".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("单价".into()), formula: None });
+        sh.set(0, 2, Cell { value: Value::Text("翻倍".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+        sh.set(1, 1, number(10.0));
+        sh.set(1, 2, Cell { value: Value::Number(20.0), formula: Some("=B2*2".into()) });
+        sh.set(2, 0, Cell { value: Value::Text("B".into()), formula: None });
+        sh.set(2, 1, number(15.0));
+        sh.set(2, 2, Cell { value: Value::Number(30.0), formula: Some("=B3*2".into()) });
+        sh.set_style(2, 2, calc_sid);
+        // Table DV on cols B & C (rows 1..=2)
+        sh.dv.push(DataValidation {
+            ranges: vec![(1, 1, 2, 2)],
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "100".into(),
+            ..Default::default()
+        });
+        // Row 3 (new row): col B has an independent DV, col C has an explicit style already
+        sh.dv.push(DataValidation {
+            ranges: vec![(3, 1, 3, 1)],
+            kind: DvKind::List,
+            f1: r#""独立规则""#.into(),
+            ..Default::default()
+        });
+        sh.set_style(3, 2, indep_sid);
+    }
+
+    // Trigger TableGrowth by entering into A4 (3, 0)
+    app.sel = (3, 0);
+    app.sel_end = (3, 0);
+    app.begin_edit(Some("C".into()));
+    assert!(app.commit_edit(None));
+
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.tables[0].range, (0, 0, 3, 2));
+    // Calculated column C4 got translated formula, kept explicit indep_sid (FillMissingOnly!)
+    assert_eq!(sh.formula_of(3, 2), Some("=B4*2"));
+    assert_eq!(sh.style_of(3, 2), indep_sid, "existing explicit style preserved");
+    // B4 kept its independent DV, while C4 inherited the missing table DV!
+    assert_eq!(
+        dv::find(&sh.dv, 3, 1).map(|d| d.f1.as_str()),
+        Some(r#""独立规则""#),
+        "independent DV on B4 must not be overwritten"
+    );
+    assert_eq!(
+        dv::find(&sh.dv, 3, 2).map(|d| d.f2.as_str()),
+        Some("100"),
+        "missing DV gap on C4 must be filled"
+    );
+
+    // Defensive check: even without a precomputed write_mask, FillMissingOnly policy refuses to overwrite independent DV.
+    let mut sh_direct = Sheet::new("Direct");
+    sh_direct.dv.push(DataValidation {
+        ranges: vec![(0, 0, 0, 1)],
+        kind: DvKind::Whole,
+        f1: "1".into(),
+        f2: "50".into(),
+        ..Default::default()
+    });
+    sh_direct.dv.push(DataValidation {
+        ranges: vec![(1, 0, 1, 0)],
+        kind: DvKind::List,
+        f1: r#""不可覆盖""#.into(),
+        ..Default::default()
+    });
+    let copied = super::CopiedValidations::capture(&sh_direct, (0, 0, 0, 1), None, None);
+    let unmasked_plan = CellTransferPlan::new(
+        CellTransferPolicy::for_op(TransferOpKind::TableAutoExpand),
+        Some(0),
+        0,
+        SourceAxis::Contiguous { start: 0, len: 1 },
+        SourceAxis::Contiguous { start: 0, len: 2 },
+        1,
+        2,
+        1,
+        1,
+        MappedRows::contiguous(1, 1).unwrap(),
+        0,
+        false,
+        false,
+        None,
+    );
+    copied.paste_plan(&mut sh_direct, &unmasked_plan);
+    assert_eq!(
+        dv::find(&sh_direct.dv, 1, 0).map(|d| d.f1.as_str()),
+        Some(r#""不可覆盖""#)
+    );
+    assert_eq!(
+        dv::find(&sh_direct.dv, 1, 1).map(|d| d.f2.as_str()),
+        Some("50")
+    );
+
+    // Regression: unsorted sh.dv (row 5 before row 1) AND overlapping multi-row + single-row rules
+    // must BOTH be preserved intact by unmasked FillMissingOnly paste_plan.
+    let mut sh_unsorted = Sheet::new("UnsortedDirect");
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(0, 0, 0, 3)],
+        kind: DvKind::Whole,
+        f1: "1".into(),
+        f2: "50".into(),
+        ..Default::default()
+    });
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(5, 0, 5, 1)],
+        kind: DvKind::List,
+        f1: r#""Row5""#.into(),
+        ..Default::default()
+    });
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(0, 0, 5, 0)],
+        kind: DvKind::List,
+        f1: r#""MultiRowColA""#.into(),
+        ..Default::default()
+    });
+    sh_unsorted.dv.push(DataValidation {
+        ranges: vec![(1, 2, 1, 2)],
+        kind: DvKind::List,
+        f1: r#""SingleRowColC""#.into(),
+        ..Default::default()
+    });
+    let copied4 = super::CopiedValidations::capture(&sh_unsorted, (0, 0, 0, 3), None, None);
+    let plan4 = CellTransferPlan::new(
+        CellTransferPolicy::for_op(TransferOpKind::TableAutoExpand),
+        Some(0),
+        0,
+        SourceAxis::Contiguous { start: 0, len: 1 },
+        SourceAxis::Contiguous { start: 0, len: 4 },
+        1,
+        4,
+        1,
+        1,
+        MappedRows::contiguous(1, 1).unwrap(),
+        0,
+        false,
+        false,
+        None,
+    );
+    copied4.paste_plan(&mut sh_unsorted, &plan4);
+    // Col 0 (multi-row rule) & Col 2 (single-row rule) must stay untouched; Cols 1 & 3 filled!
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 0).map(|d| d.f1.as_str()),
+        Some(r#""MultiRowColA""#),
+        "multi-row DV on col A must not be overwritten"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 2).map(|d| d.f1.as_str()),
+        Some(r#""SingleRowColC""#),
+        "single-row DV on col C must not be overwritten"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 1).map(|d| d.f2.as_str()),
+        Some("50"),
+        "uncovered gap col B must be filled"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 1, 3).map(|d| d.f2.as_str()),
+        Some("50"),
+        "uncovered gap col D must be filled"
+    );
+    assert_eq!(
+        dv::find(&sh_unsorted.dv, 5, 1).map(|d| d.f1.as_str()),
+        Some(r#""Row5""#),
+        "unrelated row 5 DV must stay intact"
+    );
+}

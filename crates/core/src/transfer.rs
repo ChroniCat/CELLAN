@@ -1,0 +1,2532 @@
+//! Declarative cell-attribute transfer policy, compact interval transfer plans,
+//! and execution-strategy selection shared across paste, sparse paste, paste
+//! special, cut/move, whole-column paste, fill/drag, and table auto-expansion.
+//!
+//! ## Three-Layer Architecture (M3a)
+//! 1. [`CellTransferPolicy`]: compile-time exhaustive contract matrix mapping
+//!    every `(TransferOpKind, CellAttribute)` pair to an [`AttributeTransferMode`].
+//!    Adding a new [`CellAttribute`] variant fails compilation until every
+//!    [`TransferOpKind`] explicitly declares its rule.
+//! 2. [`CellTransferPlan`]: pure, compact geometry descriptor covering source
+//!    and destination ranges, tiling periods, transpose, skip-blanks / gap-fill
+//!    masks, and filtered visible-row intervals (`O(hidden_intervals)` memory,
+//!    never materializing million-cell edit vectors).
+//! 3. Executors (in `app` and `sheetcore`): keep sparse storage, interval
+//!    coalescing, and CoW sheet-snapshot batching while reading all attribute
+//!    decisions and range mappings from Layers 1 & 2.
+
+use crate::layout::HiddenIndices;
+use crate::model::{Cell, Sheet};
+use crate::sync::{MAX_COLS, MAX_ROWS};
+
+/// Inclusive 0-based rectangle `(top_row, left_col, bottom_row, right_col)`.
+pub type Rect = (u32, u32, u32, u32);
+
+// ============================================================================
+// Layer 1: Exhaustive Attribute Contract Matrix
+// ============================================================================
+
+/// All cell-bound and range-bound attribute classes that participate in
+/// clipboard, fill, drag, clear, and table-expansion transfers.
+///
+/// Adding any new variant here is intentionally a compile-time breaking change
+/// for [`transfer_mode`] and [`CellTransferPolicy::mode_for`] so no transfer
+/// entry point can silently drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CellAttribute {
+    /// Cached / literal cell value (`Value`).
+    Value,
+    /// Cell formula text (`Cell::formula`) and reference semantics.
+    Formula,
+    /// Cell style (`StyleId` / `CellStyle`, borders, number format).
+    Style,
+    /// Data validation rules (`Sheet::dv`).
+    DataValidation,
+    /// Conditional formatting rules (`Sheet::cf`).
+    ConditionalFormat,
+    /// Character-level rich text runs (`Value::RichText` & `Sheet::rich`).
+    RichText,
+    /// Legacy notes and threaded comments (`Sheet::notes`, `Sheet::threads`).
+    Comment,
+    /// Cell hyperlinks (`Sheet::hyperlinks`).
+    Hyperlink,
+    /// Merged cell rectangles (`Sheet::merges`).
+    Merge,
+    /// Dynamic array declarations and spill ownership (`declared_dynamic_formulas` / `spilled`).
+    DynamicArray,
+}
+
+impl CellAttribute {
+    /// Complete ordered list of all 10 cell attribute classes.
+    pub const ALL: [Self; 10] = [
+        Self::Value,
+        Self::Formula,
+        Self::Style,
+        Self::DataValidation,
+        Self::ConditionalFormat,
+        Self::RichText,
+        Self::Comment,
+        Self::Hyperlink,
+        Self::Merge,
+        Self::DynamicArray,
+    ];
+
+    /// Exhaustive zero-based index matching [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Value => 0,
+            Self::Formula => 1,
+            Self::Style => 2,
+            Self::DataValidation => 3,
+            Self::ConditionalFormat => 4,
+            Self::RichText => 5,
+            Self::Comment => 6,
+            Self::Hyperlink => 7,
+            Self::Merge => 8,
+            Self::DynamicArray => 9,
+        }
+    }
+
+    /// Human-readable name for diagnostics and tests.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Value => "Value",
+            Self::Formula => "Formula",
+            Self::Style => "Style",
+            Self::DataValidation => "DataValidation",
+            Self::ConditionalFormat => "ConditionalFormat",
+            Self::RichText => "RichText",
+            Self::Comment => "Comment",
+            Self::Hyperlink => "Hyperlink",
+            Self::Merge => "Merge",
+            Self::DynamicArray => "DynamicArray",
+        }
+    }
+}
+
+/// How a single [`CellAttribute`] participates in a transfer operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttributeTransferMode {
+    /// Copy from source to destination, overwriting destination.
+    Copy,
+    /// Leave destination attribute untouched.
+    Preserve,
+    /// Relocate from source to destination, clearing source.
+    Move,
+    /// Explicitly clear destination attribute without copying from source.
+    Clear,
+    /// Copy from source only where destination currently lacks this attribute
+    /// (e.g. `TableAutoExpand` preserving independently configured validations).
+    FillMissingOnly,
+    /// Flatten source formula / rich text into plain cached value.
+    EvaluateToValue,
+    /// Copy while translating relative references / coordinates from source to destination.
+    Remap,
+    /// Copy only the number format sub-property of `Style`, preserving other style fields.
+    CopyNumberFormatOnly,
+    /// Copy `Style` while clearing all cell borders ("All except borders").
+    CopyWithoutBorders,
+    /// Check for structural conflict (merges / dynamic array spills) without copying.
+    CheckConflict,
+}
+
+impl AttributeTransferMode {
+    /// Whether this mode may mutate the destination sheet for this attribute.
+    #[inline]
+    pub const fn writes_destination(self) -> bool {
+        match self {
+            Self::Preserve | Self::CheckConflict => false,
+            Self::Copy
+            | Self::Move
+            | Self::Clear
+            | Self::FillMissingOnly
+            | Self::EvaluateToValue
+            | Self::Remap
+            | Self::CopyNumberFormatOnly
+            | Self::CopyWithoutBorders => true,
+        }
+    }
+
+    /// Whether this mode reads attribute data from the source range.
+    #[inline]
+    pub const fn copies_from_source(self) -> bool {
+        match self {
+            Self::Preserve | Self::Clear | Self::CheckConflict => false,
+            Self::Copy
+            | Self::Move
+            | Self::FillMissingOnly
+            | Self::EvaluateToValue
+            | Self::Remap
+            | Self::CopyNumberFormatOnly
+            | Self::CopyWithoutBorders => true,
+        }
+    }
+
+    /// Whether this mode clears/moves the attribute out of the source range.
+    #[inline]
+    pub const fn clears_source(self) -> bool {
+        match self {
+            Self::Move => true,
+            Self::Copy
+            | Self::Preserve
+            | Self::Clear
+            | Self::FillMissingOnly
+            | Self::EvaluateToValue
+            | Self::Remap
+            | Self::CopyNumberFormatOnly
+            | Self::CopyWithoutBorders
+            | Self::CheckConflict => false,
+        }
+    }
+
+    /// Whether destination keeps its existing attribute unchanged.
+    #[inline]
+    pub const fn preserves_destination(self) -> bool {
+        match self {
+            Self::Preserve | Self::CheckConflict => true,
+            Self::Copy
+            | Self::Move
+            | Self::Clear
+            | Self::FillMissingOnly
+            | Self::EvaluateToValue
+            | Self::Remap
+            | Self::CopyNumberFormatOnly
+            | Self::CopyWithoutBorders => false,
+        }
+    }
+
+    /// Whether destination only fills gaps and never overwrites existing entries.
+    #[inline]
+    pub const fn fills_missing_only(self) -> bool {
+        matches!(self, Self::FillMissingOnly)
+    }
+
+    /// Whether this mode enforces structural conflict checks (merges / array spills).
+    #[inline]
+    pub const fn checks_conflict(self) -> bool {
+        matches!(self, Self::Remap | Self::Move | Self::CheckConflict | Self::Copy)
+    }
+}
+
+/// Canonical cell-transfer operation kinds across all CELLAN editing entry points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransferOpKind {
+    /// Ordinary Ctrl+V, Paste Special -> All (`ps_kind = 0`), whole-column full paste.
+    PasteAll,
+    /// Paste Values (Ctrl+Shift+V, `ps_kind = 1`, whole-column values paste).
+    PasteValues,
+    /// Paste Special -> Formulas (`ps_kind = 2`).
+    PasteFormulas,
+    /// Paste Special -> Formats (`ps_kind = 3`).
+    PasteFormats,
+    /// Paste Special -> All except borders (`ps_kind = 4`).
+    PasteAllExceptBorders,
+    /// Paste Special -> Values and number formats (`ps_kind = 6`).
+    PasteValuesAndNumberFormats,
+    /// Paste Special -> Formulas and number formats (`ps_kind = 7`).
+    PasteFormulasAndNumberFormats,
+    /// Paste Special -> Comments / Notes only (`ps_kind = 8`).
+    PasteComments,
+    /// Paste Special -> Data Validation only (`ps_kind = 9`).
+    PasteValidation,
+    /// External plain-text / TSV paste (writes parsed values/verbatim formulas, preserves styles/rules).
+    PastePlainText,
+    /// Ctrl+D / Ctrl+R / Fill handle default fill.
+    Fill,
+    /// Fill handle -> Formats only.
+    FillFormatsOnly,
+    /// Fill handle -> Values without formatting.
+    FillValuesOnly,
+    /// Cut + Paste (All) or selection border drag-move.
+    CutMove,
+    /// Cut + Paste Values (`clip.cut && values_only`).
+    CutPasteValues,
+    /// Ctrl+Drag selection copy.
+    DragCopy,
+    /// Structured table auto-expansion (`TableGrowth`).
+    TableAutoExpand,
+    /// Clear Contents (Delete).
+    ClearContents,
+    /// Clear Formats.
+    ClearFormats,
+    /// Clear All (contents, formats, comments, validations).
+    ClearAll,
+}
+
+impl TransferOpKind {
+    /// Complete ordered list of all transfer operation kinds.
+    pub const ALL: [Self; 20] = [
+        Self::PasteAll,
+        Self::PasteValues,
+        Self::PasteFormulas,
+        Self::PasteFormats,
+        Self::PasteAllExceptBorders,
+        Self::PasteValuesAndNumberFormats,
+        Self::PasteFormulasAndNumberFormats,
+        Self::PasteComments,
+        Self::PasteValidation,
+        Self::PastePlainText,
+        Self::Fill,
+        Self::FillFormatsOnly,
+        Self::FillValuesOnly,
+        Self::CutMove,
+        Self::CutPasteValues,
+        Self::DragCopy,
+        Self::TableAutoExpand,
+        Self::ClearContents,
+        Self::ClearFormats,
+        Self::ClearAll,
+    ];
+
+    /// Resolve the Paste Special dialog `ps_kind` code (`0..=4, 6..=9`).
+    /// Returns `None` for `ps_kind == 5` (column widths, which is sheet layout metadata).
+    pub const fn from_paste_special_kind(ps_kind: u8) -> Option<Self> {
+        match ps_kind {
+            0 => Some(Self::PasteAll),
+            1 => Some(Self::PasteValues),
+            2 => Some(Self::PasteFormulas),
+            3 => Some(Self::PasteFormats),
+            4 => Some(Self::PasteAllExceptBorders),
+            5 => None,
+            6 => Some(Self::PasteValuesAndNumberFormats),
+            7 => Some(Self::PasteFormulasAndNumberFormats),
+            8 => Some(Self::PasteComments),
+            9 => Some(Self::PasteValidation),
+            _ => Some(Self::PasteAll),
+        }
+    }
+
+    /// Resolve an ordinary or sparse paste from `(cut, values_only, plain_text)`.
+    pub const fn for_paste(cut: bool, values_only: bool, plain_text: bool) -> Self {
+        match (cut, values_only, plain_text) {
+            (true, true, _) => Self::CutPasteValues,
+            (true, false, _) => Self::CutMove,
+            (false, _, true) => Self::PastePlainText,
+            (false, true, false) => Self::PasteValues,
+            (false, false, false) => Self::PasteAll,
+        }
+    }
+
+    /// Human-readable operation label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PasteAll => "PasteAll",
+            Self::PasteValues => "PasteValues",
+            Self::PasteFormulas => "PasteFormulas",
+            Self::PasteFormats => "PasteFormats",
+            Self::PasteAllExceptBorders => "PasteAllExceptBorders",
+            Self::PasteValuesAndNumberFormats => "PasteValuesAndNumberFormats",
+            Self::PasteFormulasAndNumberFormats => "PasteFormulasAndNumberFormats",
+            Self::PasteComments => "PasteComments",
+            Self::PasteValidation => "PasteValidation",
+            Self::PastePlainText => "PastePlainText",
+            Self::Fill => "Fill",
+            Self::FillFormatsOnly => "FillFormatsOnly",
+            Self::FillValuesOnly => "FillValuesOnly",
+            Self::CutMove => "CutMove",
+            Self::CutPasteValues => "CutPasteValues",
+            Self::DragCopy => "DragCopy",
+            Self::TableAutoExpand => "TableAutoExpand",
+            Self::ClearContents => "ClearContents",
+            Self::ClearFormats => "ClearFormats",
+            Self::ClearAll => "ClearAll",
+        }
+    }
+}
+
+/// Compile-time exhaustive transfer contract lookup.
+///
+/// Every `(TransferOpKind, CellAttribute)` cell is explicitly enumerated with
+/// **zero** wildcard `_` arms so adding any new [`CellAttribute`] or
+/// [`TransferOpKind`] triggers an immediate compiler error everywhere a rule
+/// must be decided.
+pub const fn transfer_mode(op: TransferOpKind, attr: CellAttribute) -> AttributeTransferMode {
+    use AttributeTransferMode as M;
+    use CellAttribute as A;
+    use TransferOpKind as Op;
+
+    match op {
+        Op::PasteAll => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Remap,
+            A::Style => M::Copy,
+            A::DataValidation => M::Copy,
+            A::ConditionalFormat => M::Copy,
+            A::RichText => M::Copy,
+            A::Comment => M::Copy,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Remap,
+            A::DynamicArray => M::Copy,
+        },
+        Op::PasteValues => match attr {
+            A::Value => M::EvaluateToValue,
+            A::Formula => M::EvaluateToValue,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Clear,
+        },
+        Op::PasteFormulas => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Remap,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Copy,
+        },
+        Op::PasteFormats => match attr {
+            A::Value => M::Preserve,
+            A::Formula => M::Preserve,
+            A::Style => M::Copy,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Copy,
+            A::RichText => M::Preserve,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Preserve,
+        },
+        Op::PasteAllExceptBorders => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Remap,
+            A::Style => M::CopyWithoutBorders,
+            A::DataValidation => M::Copy,
+            A::ConditionalFormat => M::Copy,
+            A::RichText => M::Copy,
+            A::Comment => M::Copy,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Copy,
+        },
+        Op::PasteValuesAndNumberFormats => match attr {
+            A::Value => M::EvaluateToValue,
+            A::Formula => M::EvaluateToValue,
+            A::Style => M::CopyNumberFormatOnly,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Clear,
+        },
+        Op::PasteFormulasAndNumberFormats => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Remap,
+            A::Style => M::CopyNumberFormatOnly,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Copy,
+        },
+        Op::PasteComments => match attr {
+            A::Value => M::Preserve,
+            A::Formula => M::Preserve,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Preserve,
+            A::Comment => M::Copy,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Preserve,
+        },
+        Op::PasteValidation => match attr {
+            A::Value => M::Preserve,
+            A::Formula => M::Preserve,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Copy,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Preserve,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Preserve,
+        },
+        Op::PastePlainText => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Copy,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Clear,
+        },
+        Op::Fill => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Remap,
+            A::Style => M::Copy,
+            A::DataValidation => M::Copy,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Copy,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::CheckConflict,
+            A::DynamicArray => M::CheckConflict,
+        },
+        Op::FillFormatsOnly => match attr {
+            A::Value => M::Preserve,
+            A::Formula => M::Preserve,
+            A::Style => M::Copy,
+            A::DataValidation => M::Copy,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Preserve,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Preserve,
+        },
+        Op::FillValuesOnly => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Remap,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Copy,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::CheckConflict,
+            A::DynamicArray => M::CheckConflict,
+        },
+        Op::CutMove => match attr {
+            A::Value => M::Move,
+            A::Formula => M::Move,
+            A::Style => M::Move,
+            A::DataValidation => M::Move,
+            A::ConditionalFormat => M::Move,
+            A::RichText => M::Move,
+            A::Comment => M::Move,
+            A::Hyperlink => M::Move,
+            A::Merge => M::Move,
+            A::DynamicArray => M::Move,
+        },
+        Op::CutPasteValues => match attr {
+            A::Value => M::EvaluateToValue,
+            A::Formula => M::EvaluateToValue,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Clear,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Clear,
+        },
+        Op::DragCopy => match attr {
+            A::Value => M::Copy,
+            A::Formula => M::Remap,
+            A::Style => M::Copy,
+            A::DataValidation => M::Copy,
+            A::ConditionalFormat => M::Copy,
+            A::RichText => M::Copy,
+            A::Comment => M::Copy,
+            A::Hyperlink => M::Copy,
+            A::Merge => M::CheckConflict,
+            A::DynamicArray => M::Copy,
+        },
+        Op::TableAutoExpand => match attr {
+            A::Value => M::Preserve,
+            A::Formula => M::FillMissingOnly,
+            A::Style => M::FillMissingOnly,
+            A::DataValidation => M::FillMissingOnly,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Preserve,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::CheckConflict,
+            A::DynamicArray => M::Preserve,
+        },
+        Op::ClearContents => match attr {
+            A::Value => M::Clear,
+            A::Formula => M::Clear,
+            A::Style => M::Preserve,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Clear,
+        },
+        Op::ClearFormats => match attr {
+            A::Value => M::Preserve,
+            A::Formula => M::Preserve,
+            A::Style => M::Clear,
+            A::DataValidation => M::Preserve,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Preserve,
+            A::Comment => M::Preserve,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Preserve,
+        },
+        Op::ClearAll => match attr {
+            A::Value => M::Clear,
+            A::Formula => M::Clear,
+            A::Style => M::Clear,
+            A::DataValidation => M::Clear,
+            A::ConditionalFormat => M::Preserve,
+            A::RichText => M::Clear,
+            A::Comment => M::Clear,
+            A::Hyperlink => M::Preserve,
+            A::Merge => M::Preserve,
+            A::DynamicArray => M::Clear,
+        },
+    }
+}
+
+/// Complete declarative policy for one [`TransferOpKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellTransferPolicy {
+    pub op: TransferOpKind,
+    pub value: AttributeTransferMode,
+    pub formula: AttributeTransferMode,
+    pub style: AttributeTransferMode,
+    pub data_validation: AttributeTransferMode,
+    pub conditional_format: AttributeTransferMode,
+    pub rich_text: AttributeTransferMode,
+    pub comment: AttributeTransferMode,
+    pub hyperlink: AttributeTransferMode,
+    pub merge: AttributeTransferMode,
+    pub dynamic_array: AttributeTransferMode,
+}
+
+impl CellTransferPolicy {
+    /// Materialize the declarative policy for `op` from [`transfer_mode`].
+    pub const fn for_op(op: TransferOpKind) -> Self {
+        Self {
+            op,
+            value: transfer_mode(op, CellAttribute::Value),
+            formula: transfer_mode(op, CellAttribute::Formula),
+            style: transfer_mode(op, CellAttribute::Style),
+            data_validation: transfer_mode(op, CellAttribute::DataValidation),
+            conditional_format: transfer_mode(op, CellAttribute::ConditionalFormat),
+            rich_text: transfer_mode(op, CellAttribute::RichText),
+            comment: transfer_mode(op, CellAttribute::Comment),
+            hyperlink: transfer_mode(op, CellAttribute::Hyperlink),
+            merge: transfer_mode(op, CellAttribute::Merge),
+            dynamic_array: transfer_mode(op, CellAttribute::DynamicArray),
+        }
+    }
+
+    /// Exhaustive lookup of the transfer mode for `attr`.
+    pub const fn mode_for(&self, attr: CellAttribute) -> AttributeTransferMode {
+        match attr {
+            CellAttribute::Value => self.value,
+            CellAttribute::Formula => self.formula,
+            CellAttribute::Style => self.style,
+            CellAttribute::DataValidation => self.data_validation,
+            CellAttribute::ConditionalFormat => self.conditional_format,
+            CellAttribute::RichText => self.rich_text,
+            CellAttribute::Comment => self.comment,
+            CellAttribute::Hyperlink => self.hyperlink,
+            CellAttribute::Merge => self.merge,
+            CellAttribute::DynamicArray => self.dynamic_array,
+        }
+    }
+
+    /// Whether cell contents (value and/or formula) are written to the destination.
+    #[inline]
+    pub const fn writes_cells(&self) -> bool {
+        self.value.writes_destination() || self.formula.writes_destination()
+    }
+
+    /// Whether destination cell styles are written or cleared.
+    #[inline]
+    pub const fn writes_styles(&self) -> bool {
+        self.style.writes_destination()
+    }
+
+    /// Whether destination data validation rules are modified.
+    #[inline]
+    pub const fn writes_data_validation(&self) -> bool {
+        self.data_validation.writes_destination()
+    }
+
+    /// Whether destination conditional formatting rules are modified.
+    #[inline]
+    pub const fn writes_conditional_format(&self) -> bool {
+        self.conditional_format.writes_destination()
+    }
+
+    /// Whether destination notes and threaded comments are modified.
+    #[inline]
+    pub const fn writes_comments(&self) -> bool {
+        self.comment.writes_destination()
+    }
+
+    /// Whether destination hyperlinks are modified.
+    #[inline]
+    pub const fn writes_hyperlinks(&self) -> bool {
+        self.hyperlink.writes_destination()
+    }
+
+    /// Whether destination merged regions are written/remapped.
+    #[inline]
+    pub const fn writes_merges(&self) -> bool {
+        self.merge.writes_destination()
+    }
+
+    /// Whether declared dynamic array formula flags should be carried from source.
+    #[inline]
+    pub const fn carries_dynamic_declaration(&self) -> bool {
+        matches!(
+            self.dynamic_array,
+            AttributeTransferMode::Copy | AttributeTransferMode::Move
+        )
+    }
+
+    /// Whether source formulas are flattened to plain cached values.
+    #[inline]
+    pub const fn evaluates_formulas_to_values(&self) -> bool {
+        matches!(self.formula, AttributeTransferMode::EvaluateToValue)
+    }
+
+    /// Whether source formulas undergo relative coordinate translation.
+    #[inline]
+    pub const fn translates_formulas_relatively(&self) -> bool {
+        matches!(
+            self.formula,
+            AttributeTransferMode::Remap | AttributeTransferMode::FillMissingOnly
+        )
+    }
+
+    /// Whether formulas & workbook references are relocated as a cut/move.
+    #[inline]
+    pub const fn relocates_cut_references(&self) -> bool {
+        matches!(self.formula, AttributeTransferMode::Move)
+    }
+
+    /// Whether the operation clears its source range (cut-paste or drag-move).
+    #[inline]
+    pub const fn clears_source(&self) -> bool {
+        matches!(self.op, TransferOpKind::CutMove | TransferOpKind::CutPasteValues)
+    }
+
+    /// Whether source character-level rich text runs are stripped on transfer.
+    #[inline]
+    pub const fn strips_rich_text(&self) -> bool {
+        matches!(
+            self.rich_text,
+            AttributeTransferMode::Clear | AttributeTransferMode::EvaluateToValue
+        )
+    }
+
+    /// Whether style transfer clears borders ("All except borders").
+    #[inline]
+    pub const fn strips_style_borders(&self) -> bool {
+        matches!(self.style, AttributeTransferMode::CopyWithoutBorders)
+    }
+
+    /// Whether style transfer copies only `CellStyle::format` (number format).
+    #[inline]
+    pub const fn copies_number_format_only(&self) -> bool {
+        matches!(self.style, AttributeTransferMode::CopyNumberFormatOnly)
+    }
+
+    /// Whether this policy modifies only metadata/rules without touching cells or styles.
+    #[inline]
+    pub const fn is_metadata_only(&self) -> bool {
+        !self.writes_cells() && !self.writes_styles()
+    }
+
+    /// Whether data validation writes must fill gaps only without overwriting existing rules.
+    #[inline]
+    pub const fn fills_missing_dv_only(&self) -> bool {
+        self.data_validation.fills_missing_only()
+    }
+
+    /// Whether style writes must fill gaps only without overwriting explicit destination styles.
+    #[inline]
+    pub const fn fills_missing_style_only(&self) -> bool {
+        self.style.fills_missing_only()
+    }
+
+    /// Whether formula writes must fill blank destination cells only.
+    #[inline]
+    pub const fn fills_missing_formula_only(&self) -> bool {
+        self.formula.fills_missing_only()
+    }
+
+    /// Transform one source cell for destination writing according to `self.value`,
+    /// `self.formula`, and `self.rich_text`.
+    ///
+    /// Returns `None` when the policy preserves destination cell content untouched
+    /// (e.g. `PasteFormats`, `PasteComments`, `PasteValidation`, `ClearFormats`).
+    pub fn transform_cell(
+        &self,
+        src: &Cell,
+        rewrite_formula: impl FnOnce(&str) -> String,
+    ) -> Option<Cell> {
+        if !self.writes_cells() {
+            return None;
+        }
+        match (self.value, self.formula) {
+            (AttributeTransferMode::Clear, AttributeTransferMode::Clear) => Some(Cell::default()),
+            (AttributeTransferMode::EvaluateToValue, AttributeTransferMode::EvaluateToValue) => {
+                Some(Cell {
+                    value: src.value.without_character_formatting(),
+                    formula: None,
+                })
+            }
+            (_, AttributeTransferMode::Remap | AttributeTransferMode::Move) => {
+                if let Some(f) = src.formula.as_deref() {
+                    let value = if self.strips_rich_text() {
+                        src.value.without_character_formatting()
+                    } else {
+                        src.value.clone()
+                    };
+                    Some(Cell {
+                        value,
+                        formula: Some(rewrite_formula(f).into()),
+                    })
+                } else {
+                    let value = if self.strips_rich_text() {
+                        src.value.without_character_formatting()
+                    } else {
+                        src.value.clone()
+                    };
+                    Some(Cell {
+                        value,
+                        formula: None,
+                    })
+                }
+            }
+            (_, AttributeTransferMode::Copy) => Some(Cell {
+                value: if self.strips_rich_text() {
+                    src.value.without_character_formatting()
+                } else {
+                    src.value.clone()
+                },
+                formula: src.formula.clone(),
+            }),
+            (AttributeTransferMode::Preserve, AttributeTransferMode::FillMissingOnly) => {
+                src.formula.as_deref().map(|f| Cell {
+                    value: crate::model::Value::Empty,
+                    formula: Some(rewrite_formula(f).into()),
+                })
+            }
+            _ => Some(src.clone()),
+        }
+    }
+}
+
+// ============================================================================
+// Layer 2: Compact Interval Geometry & CellTransferPlan
+// ============================================================================
+
+/// How filtered / manually hidden rows are excluded when building [`MappedRows`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowFilterMode {
+    /// Do not filter any rows (contiguous range).
+    None,
+    /// Exclude filter/outline hidden rows (`Sheet::hidden_rows`) only.
+    FilterHiddenOnly,
+    /// When `Sheet::hidden_rows` intersects the range, exclude both
+    /// `Sheet::hidden_rows` and `Sheet::hidden_rows_user` (Excel/CELLAN paste semantics).
+    FilterAndUserWhenFiltered,
+}
+
+/// One contiguous run mapping logical offsets
+/// `[logical_start, logical_start + (phys_end - phys_start)]` to physical rows
+/// `[phys_start, phys_end]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowRun {
+    pub logical_start: u32,
+    pub phys_start: u32,
+    pub phys_end: u32,
+}
+
+impl RowRun {
+    #[inline]
+    pub const fn len(self) -> u32 {
+        self.phys_end - self.phys_start + 1
+    }
+
+    #[inline]
+    pub const fn logical_end(self) -> u32 {
+        self.logical_start + (self.phys_end - self.phys_start)
+    }
+}
+
+/// Compact `O(hidden_intervals)` mapping between logical rows `0..len` and
+/// physical sheet rows. Handles full 1,048,576-row columns in O(1) memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MappedRows {
+    runs: Vec<RowRun>,
+    total_rows: u32,
+    filtered: bool,
+}
+
+impl MappedRows {
+    /// Contiguous range `[start, start + height - 1]`.
+    pub fn contiguous(start: u32, height: u32) -> Option<Self> {
+        let end = start.checked_add(height.checked_sub(1)?)?;
+        if end >= MAX_ROWS {
+            return None;
+        }
+        Some(Self {
+            runs: vec![RowRun {
+                logical_start: 0,
+                phys_start: start,
+                phys_end: end,
+            }],
+            total_rows: height,
+            filtered: false,
+        })
+    }
+
+    /// Map `height` destination rows starting at `start`, skipping hidden rows
+    /// whenever `sh.hidden_rows` intersects `[start, start + height - 1]`.
+    pub fn from_sheet_anchor(sh: &Sheet, start: u32, height: u32) -> Option<Self> {
+        let end = start.checked_add(height.checked_sub(1)?)?;
+        if end >= MAX_ROWS {
+            return None;
+        }
+        if !sh.hidden_rows.intersects_range(start, end) {
+            return Some(Self {
+                runs: vec![RowRun {
+                    logical_start: 0,
+                    phys_start: start,
+                    phys_end: end,
+                }],
+                total_rows: height,
+                filtered: false,
+            });
+        }
+        let hidden = HiddenIndices::from_intervals(
+            sh.hidden_rows
+                .intervals()
+                .iter()
+                .chain(sh.hidden_rows_user.intervals())
+                .copied(),
+        );
+        let mut runs = Vec::new();
+        let mut used = 0u32;
+        for (first, last) in hidden.complement_in(start, MAX_ROWS - 1) {
+            let take = (last - first + 1).min(height - used);
+            runs.push(RowRun {
+                logical_start: used,
+                phys_start: first,
+                phys_end: first + take - 1,
+            });
+            used += take;
+            if used == height {
+                return Some(Self {
+                    runs,
+                    total_rows: height,
+                    filtered: true,
+                });
+            }
+        }
+        None
+    }
+
+    /// Collect all visible physical row intervals within `[r1, r2]` according to `mode`.
+    pub fn visible_in_range(sh: &Sheet, r1: u32, r2: u32, mode: RowFilterMode) -> Self {
+        if r1 > r2 || r1 >= MAX_ROWS {
+            return Self::default();
+        }
+        let r2 = r2.min(MAX_ROWS - 1);
+        match mode {
+            RowFilterMode::None => Self {
+                runs: vec![RowRun {
+                    logical_start: 0,
+                    phys_start: r1,
+                    phys_end: r2,
+                }],
+                total_rows: r2 - r1 + 1,
+                filtered: false,
+            },
+            RowFilterMode::FilterHiddenOnly => {
+                if !sh.hidden_rows.intersects_range(r1, r2) {
+                    return Self {
+                        runs: vec![RowRun {
+                            logical_start: 0,
+                            phys_start: r1,
+                            phys_end: r2,
+                        }],
+                        total_rows: r2 - r1 + 1,
+                        filtered: false,
+                    };
+                }
+                let intervals = sh.hidden_rows.complement_in(r1, r2);
+                Self::from_intervals_marked(&intervals, true)
+            }
+            RowFilterMode::FilterAndUserWhenFiltered => {
+                if !sh.hidden_rows.intersects_range(r1, r2) {
+                    return Self {
+                        runs: vec![RowRun {
+                            logical_start: 0,
+                            phys_start: r1,
+                            phys_end: r2,
+                        }],
+                        total_rows: r2 - r1 + 1,
+                        filtered: false,
+                    };
+                }
+                let filter_vis = sh.hidden_rows.complement_in(r1, r2);
+                if sh.hidden_rows_user.is_empty() {
+                    return Self::from_intervals_marked(&filter_vis, true);
+                }
+                let mut combined = Vec::with_capacity(filter_vis.len());
+                for (a, b) in filter_vis {
+                    combined.extend(sh.hidden_rows_user.complement_in(a, b));
+                }
+                Self::from_intervals_marked(&combined, true)
+            }
+        }
+    }
+
+    /// Build from ordered disjoint inclusive physical row intervals `[(top, bottom)]`.
+    pub fn from_intervals(intervals: &[(u32, u32)]) -> Self {
+        Self::from_intervals_marked(intervals, intervals.len() > 1)
+    }
+
+    fn from_intervals_marked(intervals: &[(u32, u32)], filtered: bool) -> Self {
+        let mut offset = 0u32;
+        let mut runs = Vec::with_capacity(intervals.len());
+        for &(top, bottom) in intervals {
+            if top > bottom {
+                continue;
+            }
+            runs.push(RowRun {
+                logical_start: offset,
+                phys_start: top,
+                phys_end: bottom,
+            });
+            offset = offset.saturating_add(bottom - top + 1);
+        }
+        Self {
+            runs,
+            total_rows: offset,
+            filtered,
+        }
+    }
+
+    /// Build from an ascending slice of explicit physical rows, coalescing adjacent rows.
+    pub fn from_explicit_rows(rows: &[u32]) -> Self {
+        let mut runs: Vec<RowRun> = Vec::new();
+        for (offset, &row) in rows.iter().enumerate() {
+            if let Some(last) = runs.last_mut()
+                && last.phys_end.checked_add(1) == Some(row)
+            {
+                last.phys_end = row;
+            } else {
+                runs.push(RowRun {
+                    logical_start: offset as u32,
+                    phys_start: row,
+                    phys_end: row,
+                });
+            }
+        }
+        Self {
+            runs,
+            total_rows: rows.len() as u32,
+            filtered: true,
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> u32 {
+        self.total_rows
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.total_rows == 0
+    }
+
+    #[inline]
+    pub const fn is_filtered(&self) -> bool {
+        self.filtered
+    }
+
+    #[inline]
+    pub fn runs(&self) -> &[RowRun] {
+        &self.runs
+    }
+
+    /// Physical closed intervals `[(phys_start, phys_end)]`.
+    pub fn intervals(&self) -> Vec<(u32, u32)> {
+        self.runs
+            .iter()
+            .map(|r| (r.phys_start, r.phys_end))
+            .collect()
+    }
+
+    #[inline]
+    pub fn first_row(&self) -> Option<u32> {
+        self.runs.first().map(|r| r.phys_start)
+    }
+
+    #[inline]
+    pub fn last_row(&self) -> Option<u32> {
+        self.runs.last().map(|r| r.phys_end)
+    }
+
+    /// Map a logical row offset `0..self.len()` to its physical sheet row in `O(log runs)`.
+    #[inline]
+    pub fn at(&self, offset: u32) -> u32 {
+        let i = self
+            .runs
+            .partition_point(|r| r.logical_start <= offset)
+            .saturating_sub(1);
+        let run = self.runs[i];
+        run.phys_start + (offset - run.logical_start)
+    }
+
+    /// Reverse-lookup a physical sheet row to its logical offset in `O(log runs)`.
+    #[inline]
+    pub fn logical_of(&self, phys_row: u32) -> Option<u32> {
+        let i = self.runs.partition_point(|r| r.phys_start <= phys_row);
+        if i == 0 {
+            return None;
+        }
+        let run = self.runs[i - 1];
+        (phys_row <= run.phys_end).then(|| run.logical_start + (phys_row - run.phys_start))
+    }
+
+    /// Whether `phys_row` is covered by any run in `self` (`O(log runs)`).
+    #[inline]
+    pub fn contains(&self, phys_row: u32) -> bool {
+        let i = self.runs.partition_point(|r| r.phys_start <= phys_row);
+        i > 0 && self.runs[i - 1].phys_end >= phys_row
+    }
+
+    /// Physical sub-bands intersecting `[top, bottom]`.
+    pub fn visible_bands(&self, top: u32, bottom: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let i = self.runs.partition_point(|r| r.phys_end < top);
+        self.runs[i..]
+            .iter()
+            .take_while(move |r| r.phys_start <= bottom)
+            .map(move |r| (r.phys_start.max(top), r.phys_end.min(bottom)))
+    }
+
+    /// Map logical inclusive interval `[logical_first, logical_last]` to physical runs
+    /// in `O(log runs + emitted_runs)` without walking individual rows.
+    pub fn physical_runs(&self, logical_first: u32, logical_last: u32) -> Vec<(u32, u32)> {
+        if logical_first > logical_last || self.runs.is_empty() {
+            return Vec::new();
+        }
+        let i = self
+            .runs
+            .partition_point(|r| r.logical_start <= logical_first)
+            .saturating_sub(1);
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for run in &self.runs[i..] {
+            if run.logical_start > logical_last {
+                break;
+            }
+            let lo = logical_first.max(run.logical_start);
+            let hi = logical_last.min(run.logical_end());
+            if lo <= hi {
+                let p_lo = run.phys_start + (lo - run.logical_start);
+                let p_hi = run.phys_start + (hi - run.logical_start);
+                if let Some(prev) = out.last_mut()
+                    && prev.1.checked_add(1) == Some(p_lo)
+                {
+                    prev.1 = p_hi;
+                } else {
+                    out.push((p_lo, p_hi));
+                }
+            }
+        }
+        out
+    }
+
+    /// Physical rectangles covering columns `[left, right]` across all runs.
+    pub fn rects(&self, left: u32, right: u32) -> impl Iterator<Item = Rect> + '_ {
+        self.runs
+            .iter()
+            .map(move |r| (r.phys_start, left, r.phys_end, right))
+    }
+
+    /// Expand physical coordinates `(row, col)` across columns `[left, right]`.
+    /// Callers must enforce dense-size caps before invoking on large selections.
+    pub fn keys(&self, left: u32, right: u32) -> Vec<(u32, u32)> {
+        self.runs
+            .iter()
+            .flat_map(|r| {
+                (r.phys_start..=r.phys_end)
+                    .flat_map(move |row| (left..=right).map(move |col| (row, col)))
+            })
+            .collect()
+    }
+
+    /// Materialize physical row indices only when `self.len() <= max_len`.
+    pub fn to_dense_rows(&self, max_len: usize) -> Option<Vec<u32>> {
+        if self.total_rows as usize > max_len {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(self.total_rows as usize);
+        for run in &self.runs {
+            rows.extend(run.phys_start..=run.phys_end);
+        }
+        Some(rows)
+    }
+}
+
+/// Source coordinate axis: contiguous `[start, start + len - 1]` or compact explicit indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceAxis {
+    Contiguous { start: u32, len: u32 },
+    Explicit(Vec<u32>),
+}
+
+impl SourceAxis {
+    pub fn from_bounds_and_explicit(first: u32, last: u32, explicit: Option<&[u32]>) -> Self {
+        match explicit {
+            Some(items) => Self::Explicit(items.to_vec()),
+            None => Self::Contiguous {
+                start: first,
+                len: if first <= last { last - first + 1 } else { 0 },
+            },
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> u32 {
+        match self {
+            Self::Contiguous { len, .. } => *len,
+            Self::Explicit(v) => v.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn at(&self, idx: u32) -> u32 {
+        match self {
+            Self::Contiguous { start, .. } => start + idx,
+            Self::Explicit(v) => v[idx as usize],
+        }
+    }
+
+    pub fn index_of(&self, phys: u32) -> Option<u32> {
+        match self {
+            Self::Contiguous { start, len } => {
+                (phys >= *start && phys - *start < *len).then(|| phys - *start)
+            }
+            Self::Explicit(v) => v.binary_search(&phys).ok().map(|i| i as u32),
+        }
+    }
+
+    pub fn bounds(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Contiguous { start, len } if *len > 0 => Some((*start, *start + *len - 1)),
+            Self::Explicit(v) if !v.is_empty() => Some((v[0], *v.last().unwrap())),
+            _ => None,
+        }
+    }
+
+    /// Physical runs covering this axis (coalescing adjacent explicit coordinates).
+    pub fn physical_runs(&self) -> Vec<(u32, u32)> {
+        match self {
+            Self::Contiguous { start, len } if *len > 0 => vec![(*start, *start + *len - 1)],
+            Self::Explicit(v) if !v.is_empty() => {
+                MappedRows::from_explicit_rows(v).intervals()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Execution backend selected from a [`CellTransferPlan`] and session constraints.
+///
+/// Prevents million-cell transfers from ever expanding into million-element
+/// dense undo/edit vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferExecutionStrategy {
+    /// Dense per-cell delta transaction (small/medium edits, collab-safe, supports LastPasteState).
+    DenseDelta,
+    /// Sparse key-set delta transaction (large sparse selections in collab or cut mode).
+    SparseDelta,
+    /// Streaming CoW sheet-snapshot batch (non-collab large edits > COW threshold).
+    CowBatch,
+    /// Metadata-only interval update (e.g., whole-column PasteValidation without cell materialization).
+    MetadataIntervalOnly,
+}
+
+/// Unified outcome of resolving source tile dimensions against the active selection
+/// and filtered visible rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TilingOutcome {
+    /// Selection contains zero visible cells under the active filter.
+    NoVisibleCells,
+    /// Destination would exceed `MAX_ROWS` or `MAX_COLS`.
+    OutOfBounds,
+    /// Selection is a clean integer multiple of `(base_h, base_w)` whose visible
+    /// cell count exceeds `max_dense_cells` (eligible for 1-row sparse / interval fast paths).
+    OversizedTiled {
+        dst_rows: MappedRows,
+        dst_col: u32,
+        dst_width: u32,
+        repeat_rows: u32,
+        repeat_cols: u32,
+    },
+    /// Selection tiles cleanly within `max_dense_cells`.
+    Tiled {
+        dst_rows: MappedRows,
+        dst_col: u32,
+        dst_width: u32,
+        repeat_rows: u32,
+        repeat_cols: u32,
+    },
+    /// Selection visible dimensions exactly equal `(base_h, base_w)`.
+    ExactSelection {
+        dst_rows: MappedRows,
+        dst_col: u32,
+    },
+    /// Selection does not tile cleanly; paste anchors at `anchor` for `(base_h, base_w)` visible rows.
+    AnchorOnly {
+        dst_rows: MappedRows,
+        dst_col: u32,
+    },
+}
+
+/// Unified tiling + filtered-row resolver shared by ordinary paste (`paste.rs`)
+/// and Paste Special (`special.rs`).
+pub fn resolve_tiling(
+    sh: &Sheet,
+    base_h: u32,
+    base_w: u32,
+    selection: Rect,
+    anchor: (u32, u32),
+    allow_tiling: bool,
+    max_dense_cells: usize,
+) -> TilingOutcome {
+    if base_h == 0 || base_w == 0 {
+        return TilingOutcome::NoVisibleCells;
+    }
+    let (sel_r1, sel_c1, sel_r2, sel_c2) = selection;
+    let sel_w = sel_c2 - sel_c1 + 1;
+
+    if allow_tiling {
+        let vis_sel = MappedRows::visible_in_range(
+            sh,
+            sel_r1,
+            sel_r2,
+            RowFilterMode::FilterAndUserWhenFiltered,
+        );
+        if vis_sel.is_empty() {
+            return TilingOutcome::NoVisibleCells;
+        }
+        let eff_h = vis_sel.len();
+        let is_tiled =
+            (eff_h > base_h || sel_w > base_w) && eff_h % base_h == 0 && sel_w % base_w == 0;
+        if is_tiled {
+            let area = u64::from(eff_h).saturating_mul(u64::from(sel_w));
+            let repeat_rows = eff_h / base_h;
+            let repeat_cols = sel_w / base_w;
+            if area > max_dense_cells as u64 {
+                return TilingOutcome::OversizedTiled {
+                    dst_rows: vis_sel,
+                    dst_col: sel_c1,
+                    dst_width: sel_w,
+                    repeat_rows,
+                    repeat_cols,
+                };
+            }
+            return TilingOutcome::Tiled {
+                dst_rows: vis_sel,
+                dst_col: sel_c1,
+                dst_width: sel_w,
+                repeat_rows,
+                repeat_cols,
+            };
+        }
+        if eff_h == base_h && sel_w == base_w {
+            return TilingOutcome::ExactSelection {
+                dst_rows: vis_sel,
+                dst_col: sel_c1,
+            };
+        }
+    }
+
+    if anchor.1.saturating_add(base_w - 1) >= MAX_COLS {
+        return TilingOutcome::OutOfBounds;
+    }
+    let Some(dst_rows) = MappedRows::from_sheet_anchor(sh, anchor.0, base_h) else {
+        return TilingOutcome::OutOfBounds;
+    };
+    TilingOutcome::AnchorOnly {
+        dst_rows,
+        dst_col: anchor.1,
+    }
+}
+
+/// Pure, compact plan describing one cell-transfer operation from source to destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellTransferPlan {
+    pub policy: CellTransferPolicy,
+    pub src_sheet: Option<usize>,
+    pub dst_sheet: usize,
+    pub src_rows: SourceAxis,
+    pub src_cols: SourceAxis,
+    /// Post-transpose single-tile height in destination space.
+    pub tile_height: u32,
+    /// Post-transpose single-tile width in destination space.
+    pub tile_width: u32,
+    /// Vertical tile repetitions (`dest_height = tile_height * repeat_rows`).
+    pub repeat_rows: u32,
+    /// Horizontal tile repetitions (`dest_width = tile_width * repeat_cols`).
+    pub repeat_cols: u32,
+    /// Destination mapped physical rows (`O(hidden_intervals)`).
+    pub dst_rows: MappedRows,
+    /// Destination starting column.
+    pub dst_col: u32,
+    /// Whether source `(r, c)` is transposed into destination `(c, r)`.
+    pub transpose: bool,
+    /// Whether blank source cells skip overwriting destination cells.
+    pub skip_blanks: bool,
+    /// Optional ordered non-overlapping row-band mask restricting which destination
+    /// rectangles are written (used by `skip_blanks` and `TableAutoExpand` gap-fill).
+    pub write_mask: Option<Vec<Rect>>,
+}
+
+impl CellTransferPlan {
+    /// Construct a general transfer plan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        policy: CellTransferPolicy,
+        src_sheet: Option<usize>,
+        dst_sheet: usize,
+        src_rows: SourceAxis,
+        src_cols: SourceAxis,
+        tile_height: u32,
+        tile_width: u32,
+        repeat_rows: u32,
+        repeat_cols: u32,
+        dst_rows: MappedRows,
+        dst_col: u32,
+        transpose: bool,
+        skip_blanks: bool,
+        write_mask: Option<Vec<Rect>>,
+    ) -> Self {
+        Self {
+            policy,
+            src_sheet,
+            dst_sheet,
+            src_rows,
+            src_cols,
+            tile_height,
+            tile_width,
+            repeat_rows,
+            repeat_cols,
+            dst_rows,
+            dst_col,
+            transpose,
+            skip_blanks,
+            write_mask,
+        }
+    }
+
+    /// Plan a contiguous 1:1 rectangle move or drag-copy on the same sheet.
+    pub fn for_rect_transfer(
+        policy: CellTransferPolicy,
+        sheet: usize,
+        src_rect: Rect,
+        dst_origin: (u32, u32),
+    ) -> Option<Self> {
+        let h = src_rect.2.checked_sub(src_rect.0)?.checked_add(1)?;
+        let w = src_rect.3.checked_sub(src_rect.1)?.checked_add(1)?;
+        if dst_origin.1.checked_add(w - 1)? >= MAX_COLS {
+            return None;
+        }
+        let dst_rows = MappedRows::contiguous(dst_origin.0, h)?;
+        Some(Self {
+            policy,
+            src_sheet: Some(sheet),
+            dst_sheet: sheet,
+            src_rows: SourceAxis::Contiguous {
+                start: src_rect.0,
+                len: h,
+            },
+            src_cols: SourceAxis::Contiguous {
+                start: src_rect.1,
+                len: w,
+            },
+            tile_height: h,
+            tile_width: w,
+            repeat_rows: 1,
+            repeat_cols: 1,
+            dst_rows,
+            dst_col: dst_origin.1,
+            transpose: false,
+            skip_blanks: false,
+            write_mask: None,
+        })
+    }
+
+    /// Plan a whole-column paste `(0..MAX_ROWS, first..=last) -> (0..MAX_ROWS, dest..=dest+w-1)`.
+    pub fn for_whole_columns(
+        values_only: bool,
+        src_sheet: Option<usize>,
+        dst_sheet: usize,
+        first_col: u32,
+        last_col: u32,
+        dest_col: u32,
+    ) -> Option<Self> {
+        if first_col > last_col || last_col >= MAX_COLS || dest_col >= MAX_COLS {
+            return None;
+        }
+        let w = last_col - first_col + 1;
+        if dest_col.checked_add(w - 1)? >= MAX_COLS {
+            return None;
+        }
+        let policy = CellTransferPolicy::for_op(if values_only {
+            TransferOpKind::PasteValues
+        } else {
+            TransferOpKind::PasteAll
+        });
+        let dst_rows = MappedRows::contiguous(0, MAX_ROWS)?;
+        Some(Self {
+            policy,
+            src_sheet,
+            dst_sheet,
+            src_rows: SourceAxis::Contiguous {
+                start: 0,
+                len: MAX_ROWS,
+            },
+            src_cols: SourceAxis::Contiguous {
+                start: first_col,
+                len: w,
+            },
+            tile_height: MAX_ROWS,
+            tile_width: w,
+            repeat_rows: 1,
+            repeat_cols: 1,
+            dst_rows,
+            dst_col: dest_col,
+            transpose: false,
+            skip_blanks: false,
+            write_mask: None,
+        })
+    }
+
+    /// Plan a vertical or horizontal fill (`Ctrl+D` / `Ctrl+R` / fill down) using compact
+    /// visible-row intervals.
+    pub fn for_fill(
+        policy: CellTransferPolicy,
+        sheet: usize,
+        src_rows: SourceAxis,
+        src_cols: SourceAxis,
+        dst_rows: MappedRows,
+        dst_col: u32,
+        dst_width: u32,
+    ) -> Option<Self> {
+        let tile_h = src_rows.len();
+        let tile_w = src_cols.len();
+        if tile_h == 0 || tile_w == 0 || dst_rows.is_empty() || dst_width == 0 {
+            return None;
+        }
+        let repeat_rows = (dst_rows.len() / tile_h).max(1);
+        let repeat_cols = (dst_width / tile_w).max(1);
+        Some(Self {
+            policy,
+            src_sheet: Some(sheet),
+            dst_sheet: sheet,
+            src_rows,
+            src_cols,
+            tile_height: tile_h,
+            tile_width: tile_w,
+            repeat_rows,
+            repeat_cols,
+            dst_rows,
+            dst_col,
+            transpose: false,
+            skip_blanks: false,
+            write_mask: None,
+        })
+    }
+
+    /// Plan a single-row structured table auto-expansion (`TableAutoExpand`) from `src_row`
+    /// to `dst_row` across columns `[c1, c2]`, computing the `FillMissingOnly` DV gap mask
+    /// so independently validated destination cells are never overwritten.
+    pub fn for_table_auto_expand(
+        sh: &Sheet,
+        sheet: usize,
+        src_row: u32,
+        dst_row: u32,
+        c1: u32,
+        c2: u32,
+    ) -> Option<Self> {
+        if c1 > c2 || dst_row >= MAX_ROWS || c2 >= MAX_COLS {
+            return None;
+        }
+        let w = c2 - c1 + 1;
+        let policy = CellTransferPolicy::for_op(TransferOpKind::TableAutoExpand);
+        let write_mask = if policy.fills_missing_dv_only() {
+            Some(fill_missing_dv_row_mask(sh, dst_row, c1, c2))
+        } else {
+            None
+        };
+        Some(Self {
+            policy,
+            src_sheet: Some(sheet),
+            dst_sheet: sheet,
+            src_rows: SourceAxis::Contiguous {
+                start: src_row,
+                len: 1,
+            },
+            src_cols: SourceAxis::Contiguous { start: c1, len: w },
+            tile_height: 1,
+            tile_width: w,
+            repeat_rows: 1,
+            repeat_cols: 1,
+            dst_rows: MappedRows::contiguous(dst_row, 1)?,
+            dst_col: c1,
+            transpose: false,
+            skip_blanks: false,
+            write_mask,
+        })
+    }
+
+    #[inline]
+    pub fn dest_height(&self) -> u32 {
+        self.dst_rows.len()
+    }
+
+    #[inline]
+    pub fn dest_width(&self) -> u32 {
+        self.tile_width.saturating_mul(self.repeat_cols)
+    }
+
+    #[inline]
+    pub fn dest_area(&self) -> u64 {
+        u64::from(self.dest_height()).saturating_mul(u64::from(self.dest_width()))
+    }
+
+    #[inline]
+    pub fn dest_row_at(&self, dst_r_off: u32) -> u32 {
+        self.dst_rows.at(dst_r_off)
+    }
+
+    #[inline]
+    pub fn dest_col_at(&self, dst_c_off: u32) -> u32 {
+        self.dst_col + dst_c_off
+    }
+
+    /// Physical bounding rectangle of the destination, or `None` if empty.
+    pub fn dest_bounding_rect(&self) -> Option<Rect> {
+        let w = self.dest_width();
+        if w == 0 || self.dst_rows.is_empty() {
+            return None;
+        }
+        Some((
+            self.dst_rows.first_row()?,
+            self.dst_col,
+            self.dst_rows.last_row()?,
+            self.dst_col + w - 1,
+        ))
+    }
+
+    /// Physical bounding rectangle of the source, or `None` if empty.
+    pub fn source_bounding_rect(&self) -> Option<Rect> {
+        let (r1, r2) = self.src_rows.bounds()?;
+        let (c1, c2) = self.src_cols.bounds()?;
+        Some((r1, c1, r2, c2))
+    }
+
+    /// Physical `(src_row, src_col)` corresponding to logical destination offset `(dst_r_off, dst_c_off)`.
+    pub fn source_coord_for_dest(&self, dst_r_off: u32, dst_c_off: u32) -> (u32, u32) {
+        let tr = dst_r_off % self.tile_height;
+        let tc = dst_c_off % self.tile_width;
+        let (sr_idx, sc_idx) = if self.transpose { (tc, tr) } else { (tr, tc) };
+        (self.src_rows.at(sr_idx), self.src_cols.at(sc_idx))
+    }
+
+    /// Signed `(dr, dc)` formula translation shift for destination offset `(dst_r_off, dst_c_off)`.
+    pub fn formula_shift_for_dest(&self, dst_r_off: u32, dst_c_off: u32) -> (i64, i64) {
+        let (sr, sc) = self.source_coord_for_dest(dst_r_off, dst_c_off);
+        let dr = i64::from(self.dst_rows.at(dst_r_off)) - i64::from(sr);
+        let dc = i64::from(self.dst_col + dst_c_off) - i64::from(sc);
+        (dr, dc)
+    }
+
+    /// Compact destination rectangles participating in the transfer (respecting `write_mask`
+    /// and filtered visible row intervals).
+    pub fn target_rects(&self) -> Vec<Rect> {
+        if let Some(mask) = &self.write_mask {
+            return mask.clone();
+        }
+        let w = self.dest_width();
+        if w == 0 || self.dst_rows.is_empty() {
+            return Vec::new();
+        }
+        self.dst_rows.rects(self.dst_col, self.dst_col + w - 1).collect()
+    }
+
+    /// Map compact source-space rectangles (e.g. captured DV or CF rules) into physical
+    /// destination rectangles respecting transpose, tiling, visible row runs, and `write_mask`.
+    pub fn map_source_rects(&self, compact_src_rects: &[Rect]) -> Vec<Rect> {
+        mapped_ranges_with_rows(
+            compact_src_rects,
+            self.dst_col,
+            (self.tile_height, self.tile_width),
+            (self.dest_height(), self.dest_width()),
+            &self.dst_rows,
+            self.transpose,
+            self.write_mask.as_deref(),
+        )
+    }
+
+    /// Choose the optimal execution backend without ever forcing million-cell dense expansion.
+    pub fn select_strategy(
+        &self,
+        in_collab_room: bool,
+        dense_cap: usize,
+        cow_threshold: usize,
+        sparse_source: bool,
+    ) -> TransferExecutionStrategy {
+        let area = self.dest_area();
+        if self.policy.is_metadata_only() && area > dense_cap as u64 {
+            return TransferExecutionStrategy::MetadataIntervalOnly;
+        }
+        if !in_collab_room
+            && !self.policy.clears_source()
+            && area > cow_threshold as u64
+        {
+            return TransferExecutionStrategy::CowBatch;
+        }
+        if sparse_source {
+            return TransferExecutionStrategy::SparseDelta;
+        }
+        TransferExecutionStrategy::DenseDelta
+    }
+}
+
+// ============================================================================
+// Pure Interval Geometry Helpers (Shared by CF, DV, TableGrowth, Paste, Fill)
+// ============================================================================
+
+/// Compress an absolute interval `[first, last]` into compact clipboard coordinates
+/// within `limit = (min, max)` or an explicit sorted `items` list.
+pub fn compact_axis_range(
+    first: u32,
+    last: u32,
+    limit: (u32, u32),
+    items: Option<&[u32]>,
+) -> Option<(u32, u32)> {
+    if let Some(items) = items {
+        let start = items.partition_point(|v| *v < first);
+        let end = items.partition_point(|v| *v <= last);
+        return (start < end).then(|| (start as u32, end as u32 - 1));
+    }
+    let lo = first.max(limit.0);
+    let hi = last.min(limit.1);
+    (lo <= hi).then(|| (lo - limit.0, hi - limit.0))
+}
+
+/// Tile a compact interval `[first, last]` of period `tile` across `[0, size)`.
+pub fn repeated_intervals(first: u32, last: u32, tile: u32, size: u32) -> Vec<(u32, u32)> {
+    if tile == 0 || size == 0 || first > last {
+        return Vec::new();
+    }
+    if first == 0 && last + 1 == tile {
+        return vec![(0, size - 1)];
+    }
+    (0..size)
+        .step_by(tile as usize)
+        .take_while(|base| base + first < size)
+        .map(|base| (base + first, (base + last).min(size - 1)))
+        .collect()
+}
+
+/// Find contiguous physical row runs for logical `[first, last]` via binary splitting,
+/// avoiding O(height) loops for million-row columns.
+pub fn physical_runs_with(first: u32, last: u32, at: &impl Fn(u32) -> u32) -> Vec<(u32, u32)> {
+    if first > last {
+        return Vec::new();
+    }
+    let start = at(first);
+    let end = at(last);
+    if end - start == last - first {
+        return vec![(start, end)];
+    }
+    let mut runs = Vec::new();
+    let mut lo = first;
+    while lo <= last {
+        let run_start = at(lo);
+        let mut hi = last;
+        let mut run_end = lo;
+        while run_end < hi {
+            let mid = run_end + (hi - run_end).div_ceil(2);
+            if at(mid) - run_start == mid - lo {
+                run_end = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        runs.push((run_start, at(run_end)));
+        lo = run_end + 1;
+    }
+    runs
+}
+
+/// Map compact source rectangles into destination physical rectangles using a callback row mapper.
+pub fn mapped_ranges_with(
+    source: &[Rect],
+    col: u32,
+    tile: (u32, u32),
+    size: (u32, u32),
+    at: &impl Fn(u32) -> u32,
+    transpose: bool,
+    mask: Option<&[Rect]>,
+) -> Vec<Rect> {
+    let mut ranges = Vec::new();
+    for &(mut a, mut b, mut c, mut d) in source {
+        if transpose {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut c, &mut d);
+        }
+        let columns = repeated_intervals(b, d, tile.1, size.1);
+        for (top, bottom) in repeated_intervals(a, c, tile.0, size.0) {
+            for (r1, r2) in physical_runs_with(top, bottom, at) {
+                for &(left, right) in &columns {
+                    let rect = (r1, col + left, r2, col + right);
+                    if let Some(mask) = mask {
+                        let lo = mask.partition_point(|p| p.2 < r1);
+                        let hi = mask.partition_point(|p| p.0 <= r2);
+                        for &(mr, mc, ms, md) in &mask[lo..hi] {
+                            let part = (r1.max(mr), rect.1.max(mc), r2.min(ms), rect.3.min(md));
+                            if part.0 <= part.2 && part.1 <= part.3 {
+                                ranges.push(part);
+                            }
+                        }
+                    } else {
+                        ranges.push(rect);
+                    }
+                }
+            }
+        }
+    }
+    ranges.sort_unstable();
+    ranges.dedup();
+    ranges
+}
+
+/// Map compact source rectangles into destination physical rectangles using [`MappedRows`].
+pub fn mapped_ranges_with_rows(
+    source: &[Rect],
+    col: u32,
+    tile: (u32, u32),
+    size: (u32, u32),
+    rows: &MappedRows,
+    transpose: bool,
+    mask: Option<&[Rect]>,
+) -> Vec<Rect> {
+    let mut ranges = Vec::new();
+    for &(mut a, mut b, mut c, mut d) in source {
+        if transpose {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut c, &mut d);
+        }
+        let columns = repeated_intervals(b, d, tile.1, size.1);
+        for (top, bottom) in repeated_intervals(a, c, tile.0, size.0) {
+            for (r1, r2) in rows.physical_runs(top, bottom) {
+                for &(left, right) in &columns {
+                    let rect = (r1, col + left, r2, col + right);
+                    if let Some(mask) = mask {
+                        let lo = mask.partition_point(|p| p.2 < r1);
+                        let hi = mask.partition_point(|p| p.0 <= r2);
+                        for &(mr, mc, ms, md) in &mask[lo..hi] {
+                            let part = (r1.max(mr), rect.1.max(mc), r2.min(ms), rect.3.min(md));
+                            if part.0 <= part.2 && part.1 <= part.3 {
+                                ranges.push(part);
+                            }
+                        }
+                    } else {
+                        ranges.push(rect);
+                    }
+                }
+            }
+        }
+    }
+    ranges.sort_unstable();
+    ranges.dedup();
+    ranges
+}
+
+/// Compute contiguous target rectangles covering `(0..size.0, col..col+size.1)`.
+pub fn target_ranges_with(col: u32, size: (u32, u32), at: &impl Fn(u32) -> u32) -> Vec<Rect> {
+    if size.0 == 0 || size.1 == 0 {
+        return Vec::new();
+    }
+    physical_runs_with(0, size.0 - 1, at)
+        .into_iter()
+        .map(|(a, b)| (a, col, b, col + size.1 - 1))
+        .collect()
+}
+
+/// Test whether `rect` intersects any rectangle in sorted row-band `cuts`.
+pub fn touches_cuts((r, c, s, d): Rect, cuts: &[Rect]) -> bool {
+    let lo = cuts.partition_point(|p| p.2 < r);
+    let hi = cuts.partition_point(|p| p.0 <= s);
+    cuts[lo..hi].iter().any(|p| p.1 <= d && c <= p.3)
+}
+
+/// Subtract ordered, non-overlapping row-band `cuts` from `ranges` in one linear pass.
+pub fn remaining_ranges(ranges: &[Rect], cuts: &[Rect]) -> Vec<Rect> {
+    let mut out = Vec::new();
+    for &(top, left, bottom, right) in ranges {
+        let first = cuts.partition_point(|cut| cut.2 < top);
+        let last = cuts.partition_point(|cut| cut.0 <= bottom);
+        let mut row = top;
+        for band in cuts[first..last].chunk_by(|a, b| a.0 == b.0 && a.2 == b.2) {
+            let y1 = band[0].0.max(top);
+            let y2 = band[0].2.min(bottom);
+            let start = band.partition_point(|cut| cut.3 < left);
+            let end = band.partition_point(|cut| cut.1 <= right);
+            if start == end {
+                continue;
+            }
+            if row < y1 {
+                out.push((row, left, y1 - 1, right));
+            }
+            let mut x = left;
+            for &(_, a, _, b) in &band[start..end] {
+                if x < a {
+                    out.push((y1, x, y2, a - 1));
+                }
+                x = b + 1;
+            }
+            if x <= right {
+                out.push((y1, x, y2, right));
+            }
+            row = y2 + 1;
+        }
+        if row <= bottom {
+            out.push((row, left, bottom, right));
+        }
+    }
+    out
+}
+
+/// Coalesce vertically adjacent identical row bands into taller rectangles.
+pub fn compact_row_bands(cuts: &[Rect]) -> Vec<Rect> {
+    let mut out = Vec::<Rect>::new();
+    let mut previous = 0;
+    for band in cuts.chunk_by(|a, b| a.0 == b.0 && a.2 == b.2) {
+        let last = &mut out[previous..];
+        if last.len() == band.len()
+            && last[0].2 + 1 == band[0].0
+            && last.iter().zip(band).all(|(a, b)| a.1 == b.1 && a.3 == b.3)
+        {
+            for rect in last {
+                rect.2 = band[0].2;
+            }
+        } else {
+            previous = out.len();
+            out.extend_from_slice(band);
+        }
+    }
+    out
+}
+
+/// Subtract arbitrary (potentially unsorted or overlapping) `cuts` from `targets`,
+/// returning strictly ordered, pairwise-disjoint horizontal row bands `(r1, c1, r2, c2)`
+/// where every rectangle intersecting any row `y` shares the exact same `(r1, r2)` band.
+pub fn subtract_rects_as_bands(targets: &[Rect], cuts: &[Rect]) -> Vec<Rect> {
+    let valid_targets: Vec<Rect> = targets
+        .iter()
+        .copied()
+        .filter(|&(r1, c1, r2, c2)| r1 <= r2 && c1 <= c2)
+        .collect();
+    if valid_targets.is_empty() {
+        return Vec::new();
+    }
+    let mut min_r = u32::MAX;
+    let mut min_c = u32::MAX;
+    let mut max_r = 0u32;
+    let mut max_c = 0u32;
+    for &(r1, c1, r2, c2) in &valid_targets {
+        min_r = min_r.min(r1);
+        min_c = min_c.min(c1);
+        max_r = max_r.max(r2);
+        max_c = max_c.max(c2);
+    }
+    let clamped_cuts: Vec<Rect> = cuts
+        .iter()
+        .copied()
+        .filter(|&(r1, c1, r2, c2)| {
+            r1 <= r2 && c1 <= c2 && r1 <= max_r && r2 >= min_r && c1 <= max_c && c2 >= min_c
+        })
+        .map(|(r1, c1, r2, c2)| (r1.max(min_r), c1.max(min_c), r2.min(max_r), c2.min(max_c)))
+        .collect();
+
+    let mut ys: Vec<u64> = Vec::with_capacity((valid_targets.len() + clamped_cuts.len()) * 2);
+    for &(r1, _, r2, _) in valid_targets.iter().chain(clamped_cuts.iter()) {
+        ys.push(u64::from(r1));
+        ys.push(u64::from(r2) + 1);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+
+    let merge_spans = |spans: &mut Vec<(u32, u32)>| {
+        if spans.len() <= 1 {
+            return;
+        }
+        spans.sort_unstable();
+        let mut write = 0usize;
+        for i in 1..spans.len() {
+            let (s, e) = spans[i];
+            if s <= spans[write].1.saturating_add(1) {
+                spans[write].1 = spans[write].1.max(e);
+            } else {
+                write += 1;
+                spans[write] = (s, e);
+            }
+        }
+        spans.truncate(write + 1);
+    };
+
+    let mut out = Vec::new();
+    let mut t_cols = Vec::new();
+    let mut c_cols = Vec::new();
+    for win in ys.windows(2) {
+        let y_lo = win[0] as u32;
+        let y_hi = (win[1] - 1) as u32;
+        t_cols.clear();
+        for &(r1, c1, r2, c2) in &valid_targets {
+            if r1 <= y_lo && r2 >= y_hi {
+                t_cols.push((c1, c2));
+            }
+        }
+        if t_cols.is_empty() {
+            continue;
+        }
+        merge_spans(&mut t_cols);
+
+        c_cols.clear();
+        for &(r1, c1, r2, c2) in &clamped_cuts {
+            if r1 <= y_lo && r2 >= y_hi {
+                c_cols.push((c1, c2));
+            }
+        }
+        merge_spans(&mut c_cols);
+
+        let mut ci = 0usize;
+        for &(t_left, t_right) in &t_cols {
+            while ci < c_cols.len() && c_cols[ci].1 < t_left {
+                ci += 1;
+            }
+            let mut left = t_left;
+            let mut exhausted = false;
+            let mut scan = ci;
+            while scan < c_cols.len() && c_cols[scan].0 <= t_right {
+                let (cl, cr) = c_cols[scan];
+                if left < cl {
+                    out.push((y_lo, left, y_hi, cl - 1));
+                }
+                if cr >= t_right {
+                    exhausted = true;
+                    break;
+                }
+                left = cr + 1;
+                scan += 1;
+            }
+            if !exhausted && left <= t_right {
+                out.push((y_lo, left, y_hi, t_right));
+            }
+        }
+    }
+    compact_row_bands(&out)
+}
+
+/// Compute the `FillMissingOnly` write mask for data validation across arbitrary
+/// `targets`, excluding every cell already covered by any existing validation rule on
+/// `sh` (even when `sh.dv` rules are unsorted or overlap across single/multi-row ranges).
+///
+/// The returned rectangles are strictly ordered, pairwise-disjoint horizontal row bands
+/// suitable for `compact_row_bands`, `remaining_ranges`, and `mapped_ranges_with_rows`.
+pub fn fill_missing_dv_mask(sh: &Sheet, targets: &[Rect]) -> Vec<Rect> {
+    let existing: Vec<Rect> = sh
+        .dv
+        .iter()
+        .flat_map(|rule| rule.ranges.iter().copied())
+        .collect();
+    subtract_rects_as_bands(targets, &existing)
+}
+
+/// Compute the `FillMissingOnly` write mask for data validation on `row` across
+/// columns `[left, right]`, excluding any column spans already covered by an
+/// existing validation rule on `sh`.
+pub fn fill_missing_dv_row_mask(sh: &Sheet, row: u32, left: u32, right: u32) -> Vec<Rect> {
+    if left > right {
+        return Vec::new();
+    }
+    fill_missing_dv_mask(sh, &[(row, left, row, right)])
+}
+
+// ============================================================================
+// Unit Tests: Matrix Completeness, Invariants, Plan & Interval Geometry
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dv::{DataValidation, DvKind};
+    use crate::model::Value;
+
+    #[test]
+    fn policy_matrix_is_complete_consistent_and_exhaustive() {
+        // Verify CellAttribute::ALL is a strict bijection with CellAttribute::index().
+        assert_eq!(CellAttribute::ALL.len(), 10);
+        for (expected_idx, &attr) in CellAttribute::ALL.iter().enumerate() {
+            assert_eq!(attr.index(), expected_idx);
+            assert!(!attr.label().is_empty());
+        }
+
+        // Verify TransferOpKind::ALL has unique variants and matches policy.mode_for().
+        let mut seen_labels = std::collections::HashSet::new();
+        for &op in &TransferOpKind::ALL {
+            assert!(
+                seen_labels.insert(op.label()),
+                "duplicate TransferOpKind label: {}",
+                op.label()
+            );
+            let policy = CellTransferPolicy::for_op(op);
+            assert_eq!(policy.op, op);
+            for &attr in &CellAttribute::ALL {
+                assert_eq!(
+                    policy.mode_for(attr),
+                    transfer_mode(op, attr),
+                    "policy.mode_for diverged from transfer_mode for ({op:?}, {attr:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn policy_invariants_hold_for_core_excel_wps_semantics() {
+        // 1) TableAutoExpand MUST fill missing DataValidation/Style/Formula only, never overwrite.
+        let expand = CellTransferPolicy::for_op(TransferOpKind::TableAutoExpand);
+        assert_eq!(
+            expand.mode_for(CellAttribute::DataValidation),
+            AttributeTransferMode::FillMissingOnly
+        );
+        assert_eq!(
+            expand.mode_for(CellAttribute::Style),
+            AttributeTransferMode::FillMissingOnly
+        );
+        assert_eq!(
+            expand.mode_for(CellAttribute::Formula),
+            AttributeTransferMode::FillMissingOnly
+        );
+        assert_eq!(
+            expand.mode_for(CellAttribute::Value),
+            AttributeTransferMode::Preserve
+        );
+        assert!(expand.fills_missing_dv_only());
+        assert!(expand.fills_missing_style_only());
+        assert!(expand.fills_missing_formula_only());
+
+        // 2) PasteValues MUST preserve Style, DV, CF, Comment, Hyperlink, Merge and flatten Value/Formula.
+        let pv = CellTransferPolicy::for_op(TransferOpKind::PasteValues);
+        assert_eq!(
+            pv.mode_for(CellAttribute::Value),
+            AttributeTransferMode::EvaluateToValue
+        );
+        assert_eq!(
+            pv.mode_for(CellAttribute::Formula),
+            AttributeTransferMode::EvaluateToValue
+        );
+        for preserved in [
+            CellAttribute::Style,
+            CellAttribute::DataValidation,
+            CellAttribute::ConditionalFormat,
+            CellAttribute::Comment,
+            CellAttribute::Hyperlink,
+            CellAttribute::Merge,
+        ] {
+            assert_eq!(
+                pv.mode_for(preserved),
+                AttributeTransferMode::Preserve,
+                "PasteValues must preserve {preserved:?}"
+            );
+        }
+        assert_eq!(
+            pv.mode_for(CellAttribute::RichText),
+            AttributeTransferMode::Clear
+        );
+        assert_eq!(
+            pv.mode_for(CellAttribute::DynamicArray),
+            AttributeTransferMode::Clear
+        );
+
+        // 3) PasteFormats copies only Style + ConditionalFormat and preserves all cell contents & DV/Comment.
+        let pf = CellTransferPolicy::for_op(TransferOpKind::PasteFormats);
+        assert_eq!(pf.mode_for(CellAttribute::Style), AttributeTransferMode::Copy);
+        assert_eq!(
+            pf.mode_for(CellAttribute::ConditionalFormat),
+            AttributeTransferMode::Copy
+        );
+        for preserved in [
+            CellAttribute::Value,
+            CellAttribute::Formula,
+            CellAttribute::DataValidation,
+            CellAttribute::RichText,
+            CellAttribute::Comment,
+            CellAttribute::Hyperlink,
+            CellAttribute::Merge,
+            CellAttribute::DynamicArray,
+        ] {
+            assert_eq!(
+                pf.mode_for(preserved),
+                AttributeTransferMode::Preserve,
+                "PasteFormats must preserve {preserved:?}"
+            );
+        }
+
+        // 4) PasteFormulas remaps Formula, preserves Style/DV/CF/Comment, carries DynamicArray.
+        let pform = CellTransferPolicy::for_op(TransferOpKind::PasteFormulas);
+        assert_eq!(
+            pform.mode_for(CellAttribute::Formula),
+            AttributeTransferMode::Remap
+        );
+        assert_eq!(
+            pform.mode_for(CellAttribute::DynamicArray),
+            AttributeTransferMode::Copy
+        );
+        assert_eq!(
+            pform.mode_for(CellAttribute::Style),
+            AttributeTransferMode::Preserve
+        );
+        assert_eq!(
+            pform.mode_for(CellAttribute::DataValidation),
+            AttributeTransferMode::Preserve
+        );
+        assert_eq!(
+            pform.mode_for(CellAttribute::ConditionalFormat),
+            AttributeTransferMode::Preserve
+        );
+        assert_eq!(
+            pform.mode_for(CellAttribute::Comment),
+            AttributeTransferMode::Preserve
+        );
+
+        // 5) CutMove moves all 10 attributes cleanly.
+        let cut = CellTransferPolicy::for_op(TransferOpKind::CutMove);
+        for &attr in &CellAttribute::ALL {
+            assert_eq!(
+                cut.mode_for(attr),
+                AttributeTransferMode::Move,
+                "CutMove must Move {attr:?}"
+            );
+        }
+        assert!(cut.clears_source());
+
+        // 6) Metadata-only ops write ONLY their single attribute.
+        let pval = CellTransferPolicy::for_op(TransferOpKind::PasteValidation);
+        assert!(pval.is_metadata_only());
+        for &attr in &CellAttribute::ALL {
+            let expected = if attr == CellAttribute::DataValidation {
+                AttributeTransferMode::Copy
+            } else {
+                AttributeTransferMode::Preserve
+            };
+            assert_eq!(pval.mode_for(attr), expected);
+        }
+        let pcom = CellTransferPolicy::for_op(TransferOpKind::PasteComments);
+        assert!(pcom.is_metadata_only());
+        for &attr in &CellAttribute::ALL {
+            let expected = if attr == CellAttribute::Comment {
+                AttributeTransferMode::Copy
+            } else {
+                AttributeTransferMode::Preserve
+            };
+            assert_eq!(pcom.mode_for(attr), expected);
+        }
+
+        // 7) PasteSpecial code mapping.
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(0),
+            Some(TransferOpKind::PasteAll)
+        );
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(1),
+            Some(TransferOpKind::PasteValues)
+        );
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(2),
+            Some(TransferOpKind::PasteFormulas)
+        );
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(3),
+            Some(TransferOpKind::PasteFormats)
+        );
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(4),
+            Some(TransferOpKind::PasteAllExceptBorders)
+        );
+        assert_eq!(TransferOpKind::from_paste_special_kind(5), None);
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(6),
+            Some(TransferOpKind::PasteValuesAndNumberFormats)
+        );
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(7),
+            Some(TransferOpKind::PasteFormulasAndNumberFormats)
+        );
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(8),
+            Some(TransferOpKind::PasteComments)
+        );
+        assert_eq!(
+            TransferOpKind::from_paste_special_kind(9),
+            Some(TransferOpKind::PasteValidation)
+        );
+    }
+
+    #[test]
+    fn mapped_rows_handles_full_million_row_columns_and_hidden_intervals_in_o_runs() {
+        let mut sh = Sheet::new("Big");
+        sh.hidden_rows.insert_range(2, MAX_ROWS - 3);
+        sh.hidden_rows_user.insert(1);
+
+        let vis = MappedRows::visible_in_range(
+            &sh,
+            0,
+            MAX_ROWS - 1,
+            RowFilterMode::FilterAndUserWhenFiltered,
+        );
+        assert!(vis.is_filtered());
+        assert_eq!(vis.runs().len(), 2);
+        assert_eq!(vis.len(), 3); // row 0, MAX_ROWS-2, MAX_ROWS-1
+        assert_eq!(vis.at(0), 0);
+        assert_eq!(vis.at(1), MAX_ROWS - 2);
+        assert_eq!(vis.at(2), MAX_ROWS - 1);
+        assert_eq!(vis.logical_of(0), Some(0));
+        assert_eq!(vis.logical_of(1), None);
+        assert_eq!(vis.logical_of(MAX_ROWS - 2), Some(1));
+        assert!(vis.contains(MAX_ROWS - 1));
+        assert!(!vis.contains(500_000));
+        assert_eq!(vis.physical_runs(0, 2), vec![(0, 0), (MAX_ROWS - 2, MAX_ROWS - 1)]);
+
+        // Unfiltered full column takes exactly 1 run and refuses oversized dense materialization.
+        let full = MappedRows::contiguous(0, MAX_ROWS).unwrap();
+        assert_eq!(full.runs().len(), 1);
+        assert_eq!(full.len(), MAX_ROWS);
+        assert_eq!(full.at(900_000), 900_000);
+        assert!(full.to_dense_rows(500_000).is_none());
+    }
+
+    #[test]
+    fn resolve_tiling_and_plan_unify_transpose_filter_and_strategy() {
+        let mut sh = Sheet::new("Data");
+        sh.hidden_rows.insert(2);
+        sh.hidden_rows.insert(4);
+        // Visible rows in 1..=6 are [1, 3, 5, 6] => 4 rows.
+        // Tile 2x2 source into 4x4 visible selection => repeat_rows=2, repeat_cols=2.
+        let outcome = resolve_tiling(&sh, 2, 2, (1, 1, 6, 4), (1, 1), true, 500_000);
+        let TilingOutcome::Tiled {
+            dst_rows,
+            dst_col,
+            dst_width,
+            repeat_rows,
+            repeat_cols,
+        } = outcome
+        else {
+            panic!("expected Tiled, got {outcome:?}");
+        };
+        assert_eq!(dst_col, 1);
+        assert_eq!(dst_width, 4);
+        assert_eq!((repeat_rows, repeat_cols), (2, 2));
+        assert_eq!(dst_rows.to_dense_rows(16).unwrap(), vec![1, 3, 5, 6]);
+
+        let plan = CellTransferPlan::new(
+            CellTransferPolicy::for_op(TransferOpKind::PasteAll),
+            Some(0),
+            0,
+            SourceAxis::Contiguous { start: 10, len: 2 },
+            SourceAxis::Contiguous { start: 20, len: 2 },
+            2,
+            2,
+            repeat_rows,
+            repeat_cols,
+            dst_rows,
+            dst_col,
+            true, // transposed!
+            false,
+            None,
+        );
+        // Transposed: dest offset (0, 1) reads source (col_off=1 -> row 11, row_off=0 -> col 20).
+        assert_eq!(plan.source_coord_for_dest(0, 1), (11, 20));
+        // Dest offset (2, 3) wraps tile to (0, 1) -> source (11, 20); dest phys is (5, 4).
+        assert_eq!(plan.source_coord_for_dest(2, 3), (11, 20));
+        assert_eq!(plan.formula_shift_for_dest(2, 3), (5 - 11, 4 - 20));
+        assert_eq!(plan.dest_bounding_rect(), Some((1, 1, 6, 4)));
+
+        // Strategy guard: 1M-cell paste chooses CowBatch (non-collab) or MetadataIntervalOnly (DV-only).
+        let huge_all = CellTransferPlan::for_whole_columns(false, Some(0), 1, 0, 0, 2).unwrap();
+        assert_eq!(
+            huge_all.select_strategy(false, 500_000, 16_384, false),
+            TransferExecutionStrategy::CowBatch
+        );
+        assert_eq!(
+            huge_all.select_strategy(true, 500_000, 16_384, true),
+            TransferExecutionStrategy::SparseDelta
+        );
+        let huge_dv = CellTransferPlan::new(
+            CellTransferPolicy::for_op(TransferOpKind::PasteValidation),
+            Some(0),
+            0,
+            SourceAxis::Contiguous { start: 0, len: 1 },
+            SourceAxis::Contiguous { start: 0, len: 1 },
+            1,
+            1,
+            MAX_ROWS,
+            1,
+            MappedRows::contiguous(0, MAX_ROWS).unwrap(),
+            14,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            huge_dv.select_strategy(false, 500_000, 16_384, false),
+            TransferExecutionStrategy::MetadataIntervalOnly
+        );
+    }
+
+    #[test]
+    fn table_auto_expand_plan_preserves_independent_destination_validations() {
+        let mut sh = Sheet::new("Orders");
+        sh.dv.push(DataValidation {
+            ranges: vec![(3, 2, 5, 3)], // C4:D6 already independently validated
+            kind: DvKind::Whole,
+            f1: "0".into(),
+            f2: "999".into(),
+            ..Default::default()
+        });
+        let plan = CellTransferPlan::for_table_auto_expand(&sh, 0, 2, 3, 0, 4).unwrap();
+        assert_eq!(
+            plan.policy.mode_for(CellAttribute::DataValidation),
+            AttributeTransferMode::FillMissingOnly
+        );
+        // Only columns 0..=1 and 4 are missing DV on row 3; columns 2..=3 are preserved!
+        assert_eq!(
+            plan.write_mask.as_deref(),
+            Some([(3, 0, 3, 1), (3, 4, 3, 4)].as_slice())
+        );
+        // Mapping a source DV covering columns 1..=3 (compact 1..=3) hits ONLY col 1 (col 2..=3 masked out).
+        let mapped = plan.map_source_rects(&[(0, 1, 0, 3)]);
+        assert_eq!(mapped, vec![(3, 1, 3, 1)]);
+    }
+
+    #[test]
+    fn fill_missing_dv_mask_handles_unsorted_and_overlapping_multi_row_rules() {
+        // Scenario A: unsorted sh.dv (row 5 before row 1) must still protect (1,0,1,0).
+        let mut sh_unsorted = Sheet::new("Unsorted");
+        sh_unsorted.dv.push(DataValidation {
+            ranges: vec![(5, 0, 5, 1)],
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "9".into(),
+            ..Default::default()
+        });
+        sh_unsorted.dv.push(DataValidation {
+            ranges: vec![(1, 0, 1, 0)],
+            kind: DvKind::List,
+            f1: r#""Keep""#.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            fill_missing_dv_mask(&sh_unsorted, &[(1, 0, 1, 1)]),
+            vec![(1, 1, 1, 1)]
+        );
+
+        // Scenario B: multi-row (0,0,5,0) overlapping single-row (1,2,1,2) on row 1.
+        let mut sh_overlap = Sheet::new("Overlap");
+        sh_overlap.dv.push(DataValidation {
+            ranges: vec![(0, 0, 5, 0)],
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "9".into(),
+            ..Default::default()
+        });
+        sh_overlap.dv.push(DataValidation {
+            ranges: vec![(1, 2, 1, 2)],
+            kind: DvKind::List,
+            f1: r#""Keep2""#.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            fill_missing_dv_mask(&sh_overlap, &[(1, 0, 1, 3)]),
+            vec![(1, 1, 1, 1), (1, 3, 1, 3)]
+        );
+
+        // Scenario C: multi-row target with unsorted, overlapping & adjacent cuts produces
+        // strictly ordered disjoint row bands compatible with `remaining_ranges`.
+        let mut sh_multi = Sheet::new("Multi");
+        sh_multi.dv.push(DataValidation {
+            ranges: vec![(2, 1, 5, 2), (0, 0, 2, 0), (1, 3, 1, 3)],
+            kind: DvKind::Whole,
+            f1: "0".into(),
+            f2: "10".into(),
+            ..Default::default()
+        });
+        let mask = fill_missing_dv_mask(&sh_multi, &[(0, 0, 3, 3)]);
+        assert_eq!(
+            mask,
+            vec![
+                (0, 1, 0, 3),
+                (1, 1, 1, 2),
+                (2, 3, 2, 3),
+                (3, 0, 3, 0),
+                (3, 3, 3, 3),
+            ]
+        );
+        // Verify row-band invariant: bands have non-overlapping strictly increasing row spans.
+        let bands: Vec<&[Rect]> = mask.chunk_by(|a, b| a.0 == b.0 && a.2 == b.2).collect();
+        for pair in bands.windows(2) {
+            assert!(pair[0][0].2 < pair[1][0].0);
+        }
+        // Existing rules must remain untouched when `remaining_ranges` cuts by `mask`.
+        assert_eq!(remaining_ranges(&[(0, 0, 2, 0)], &mask), vec![(0, 0, 2, 0)]);
+        assert_eq!(remaining_ranges(&[(1, 3, 1, 3)], &mask), vec![(1, 3, 1, 3)]);
+        assert_eq!(remaining_ranges(&[(2, 1, 5, 2)], &mask), vec![(2, 1, 5, 2)]);
+    }
+
+    #[test]
+    fn transform_cell_matches_policy_across_operations() {
+        let src = Cell {
+            value: Value::Number(42.0),
+            formula: Some("=A1+1".into()),
+        };
+        let pv = CellTransferPolicy::for_op(TransferOpKind::PasteValues);
+        let c_val = pv.transform_cell(&src, |_| unreachable!()).unwrap();
+        assert_eq!(c_val.value, Value::Number(42.0));
+        assert!(c_val.formula.is_none());
+
+        let pa = CellTransferPolicy::for_op(TransferOpKind::PasteAll);
+        let c_all = pa.transform_cell(&src, |f| format!("{f}_shifted")).unwrap();
+        assert_eq!(c_all.formula.as_deref(), Some("=A1+1_shifted"));
+
+        let pf = CellTransferPolicy::for_op(TransferOpKind::PasteFormats);
+        assert!(pf.transform_cell(&src, |_| unreachable!()).is_none());
+
+        let clear = CellTransferPolicy::for_op(TransferOpKind::ClearContents);
+        let c_clr = clear.transform_cell(&src, |_| unreachable!()).unwrap();
+        assert!(c_clr.is_blank());
+    }
+}

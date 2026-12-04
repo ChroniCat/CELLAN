@@ -209,6 +209,11 @@ pub enum NetEvent {
         payload_b64: String,
     },
     Disconnected(String),
+    /// 协作握手成功但双方处于相邻协议代际（`N ↔ N-1` / `N ↔ N+1`），给出非阻塞升级引导
+    ProtocolUpgradeNotice {
+        negotiation: sheetcore::sync::ProtocolNegotiation,
+        message: String,
+    },
     Denied(String),
     Error(String),
 }
@@ -641,15 +646,8 @@ struct RoomRoster {
     connecting: HashMap<u32, (u64, Weak<TcpStream>)>,
     names: HashMap<u32, (String, u8)>,
     auth_hashes: HashMap<u32, [u8; 32]>,
-    shift_members: HashMap<u32, u64>,
-    room_tx_members: HashMap<u32, u64>,
-    full_overlay_members: HashMap<u32, u64>,
-    conditional_paste_members: HashMap<u32, u64>,
-    reorder_tx_members: HashMap<u32, u64>,
-    table_image_sync_members: HashMap<u32, u64>,
-    pivot_sync_members: HashMap<u32, u64>,
-    validation_sync_members: HashMap<u32, u64>,
-    table_filter_members: HashMap<u32, u64>,
+    /// 已入房成员的统一有效协议能力（由协议代际与可选传输字段推导；取代原先 9 张独立开关映射表）。
+    peer_caps: HashMap<u32, (u64, sheetcore::sync::ProtocolCapabilities)>,
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -689,16 +687,45 @@ impl RoomRoster {
             connecting: HashMap::new(),
             names,
             auth_hashes: HashMap::new(),
-            shift_members: HashMap::new(),
-            room_tx_members: HashMap::new(),
-            full_overlay_members: HashMap::new(),
-            conditional_paste_members: HashMap::new(),
-            reorder_tx_members: HashMap::new(),
-            table_image_sync_members: HashMap::new(),
-            pivot_sync_members: HashMap::new(),
-            validation_sync_members: HashMap::new(),
-            table_filter_members: HashMap::new(),
+            peer_caps: HashMap::new(),
         }
+    }
+
+    fn set_peer_caps(
+        &mut self,
+        site: u32,
+        conn_id: u64,
+        caps: sheetcore::sync::ProtocolCapabilities,
+    ) {
+        self.peer_caps.insert(site, (conn_id, caps));
+    }
+
+    fn peer_has_cap(
+        &self,
+        site: u32,
+        conn_id: u64,
+        check: impl Fn(&sheetcore::sync::ProtocolCapabilities) -> bool,
+    ) -> bool {
+        self.peer_caps
+            .get(&site)
+            .is_some_and(|(id, caps)| *id == conn_id && check(caps))
+    }
+
+    fn all_peers_have_cap(
+        &self,
+        check: impl Fn(&sheetcore::sync::ProtocolCapabilities) -> bool,
+    ) -> bool {
+        self.peers
+            .iter()
+            .all(|(&site, &(conn_id, ..))| self.peer_has_cap(site, conn_id, &check))
+    }
+
+    fn has_mixed_protocol_peer(&self) -> bool {
+        self.peers.iter().any(|(&site, &(conn_id, ..))| {
+            self.peer_caps.get(&site).is_some_and(|(id, caps)| {
+                *id == conn_id && caps.protocol_gen != sheetcore::sync::PROTOCOL_GEN_CURRENT
+            })
+        })
     }
 
     fn unique_name_for(&self, site: u32, raw: &str) -> String {
@@ -820,16 +847,8 @@ impl RoomRoster {
         if site != self.host_site {
             if matched_peer {
                 self.peers.remove(&site);
-                self.shift_members.remove(&site);
-                self.room_tx_members.remove(&site);
-                self.full_overlay_members.remove(&site);
-                self.conditional_paste_members.remove(&site);
-                self.reorder_tx_members.remove(&site);
-                self.table_image_sync_members.remove(&site);
-                self.pivot_sync_members.remove(&site);
-                self.validation_sync_members.remove(&site);
-                self.table_filter_members.remove(&site);
             }
+            self.peer_caps.remove(&site);
             self.names.remove(&site);
         }
         Some(self.peers.values().map(|(_, ptx, _)| ptx.clone()).collect())
@@ -842,7 +861,7 @@ impl RoomRoster {
             if Some(site) == exclude {
                 continue;
             }
-            if self.pivot_sync_members.get(&site) == Some(&conn_id) {
+            if self.peer_has_cap(site, conn_id, |c| c.pivot_sync) {
                 pivot.push(ptx.clone());
             } else {
                 legacy.push(ptx.clone());
@@ -2336,11 +2355,12 @@ pub struct Net {
     room_tx_cap: Arc<AtomicBool>,
     full_tx_overlay_cap: Arc<AtomicBool>,
     conditional_paste_cap: Arc<AtomicBool>,
-    reorder_tx_cap: Arc<AtomicBool>,
     table_image_sync_cap: Arc<AtomicBool>,
     pivot_sync_cap: Arc<AtomicBool>,
     validation_sync_cap: Arc<AtomicBool>,
     table_filter_cap: Arc<AtomicBool>,
+    protocol_negotiation: Arc<Mutex<Option<sheetcore::sync::ProtocolNegotiation>>>,
+    protocol_upgrade_notice: Arc<Mutex<Option<String>>>,
     shift_host: Option<Arc<CellShiftHost>>,
     shift_pending: ShiftPending,
     room_tx_pending: RoomTxPending,
@@ -4906,6 +4926,16 @@ impl Net {
     pub(crate) fn supports_validation_sync(&self) -> bool {
         self.supports_conditional_paste() && self.validation_sync_cap.load(Ordering::Acquire)
     }
+    pub fn protocol_negotiation(&self) -> Option<sheetcore::sync::ProtocolNegotiation> {
+        *lock_unpoison(&self.protocol_negotiation)
+    }
+    pub fn protocol_upgrade_notice(&self) -> Option<String> {
+        lock_unpoison(&self.protocol_upgrade_notice).clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn peer_protocol_gen(&self) -> Option<u16> {
+        self.protocol_negotiation().map(|n| n.peer_gen())
+    }
     pub(crate) fn force_full_snapshot_on_reconnect(&self) {
         self.force_full.store(true, Ordering::Release);
     }
@@ -5798,7 +5828,7 @@ impl Net {
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
         if let Some((site, conn, expected_rev)) = author {
-            if roster.table_filter_members.get(&site) != Some(&conn) {
+            if !roster.peer_has_cap(site, conn, |c| c.supports_table_filter_bundle()) {
                 return false;
             }
             let Some(peer) = roster.sender_of(site) else { return false };
@@ -5821,7 +5851,7 @@ impl Net {
         let Some(kind) = kind else { return false };
         let site = author.map_or(self.site, |(site, ..)| site);
         let peers: Vec<_> = roster.peers.iter().filter_map(|(&id, (conn, tx, _))| {
-            (id != site && roster.table_filter_members.get(&id) == Some(conn)).then(|| tx.clone())
+            (id != site && roster.peer_has_cap(id, *conn, |c| c.supports_table_filter_bundle())).then(|| tx.clone())
         }).collect();
         drop(roster);
         let seq = lock_unpoison(&host.wm).bump();
@@ -6622,6 +6652,11 @@ fn host_initialized(
     let host_audit_identities_for_self = host_audit_identities.clone();
     let host_audit_sync: Arc<Mutex<Option<(String, u64, String)>>> = Arc::new(Mutex::new(None));
     let host_audit_sync_for_self = host_audit_sync.clone();
+    let host_protocol_negotiation: Arc<Mutex<Option<sheetcore::sync::ProtocolNegotiation>>> =
+        Arc::new(Mutex::new(None));
+    let host_protocol_negotiation_for_self = host_protocol_negotiation.clone();
+    let host_protocol_upgrade_notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let host_protocol_upgrade_notice_for_self = host_protocol_upgrade_notice.clone();
     let host_site_id = site;
 
     let (ready, initialized) = channel();
@@ -6664,6 +6699,8 @@ fn host_initialized(
         let seeder_queue_outer = host_seeder_queue.clone();
         let audit_ids_outer = host_audit_identities.clone();
         let audit_sync_outer = host_audit_sync.clone();
+        let host_protocol_negotiation_outer = host_protocol_negotiation.clone();
+        let host_protocol_upgrade_notice_outer = host_protocol_upgrade_notice.clone();
         let now_ms_outer = now_ms;
         std::thread::spawn(move || {
             let room_key = sheetcore::wire::RoomKey::derive(&password, &room_salt);
@@ -6738,6 +6775,8 @@ fn host_initialized(
                 let seeder_queue = seeder_queue_outer.clone();
                 let audit_ids = audit_ids_outer.clone();
                 let audit_sync = audit_sync_outer.clone();
+                let host_protocol_negotiation = host_protocol_negotiation_outer.clone();
+                let host_protocol_upgrade_notice = host_protocol_upgrade_notice_outer.clone();
                 let alive_conn = alive.clone();
                 let now_ms = now_ms_outer;
                 std::thread::spawn(move || {
@@ -6761,6 +6800,8 @@ fn host_initialized(
                         nonce,
                         salt: sheetcore::wire::b64_encode(&salt),
                         room_salt: room_salt_b64,
+                        protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                        min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                     };
                     if write_line(&mut write_half, &serde_json::to_string(&challenge).unwrap()).is_err() {
                         return;
@@ -7026,6 +7067,8 @@ fn host_initialized(
                                 proof: got,
                                 doc: _,
                                 auth,
+                                protocol_gen,
+                                min_protocol_gen,
                                 base_hash: client_hash,
                                 cell_shifts,
                                 room_tx,
@@ -7045,10 +7088,6 @@ fn host_initialized(
                                 validation_sync,
                                 table_filter_sync,
                             } => {
-                                can_sort.store(sort_permutation, Ordering::Release);
-                                let use_compact_v3 = binary_v3 && compact_v3;
-                                peer_compact_flag.store(use_compact_v3, Ordering::Release);
-                                tx.palette_styles.store(palette_styles, Ordering::Release);
                                 let live_tx = tx.clone();
                                 let tx = intro.take().expect("only one introduction");
                                 if !proof_matches(&got, &room_key.proof(nonce)) {
@@ -7060,18 +7099,51 @@ fn host_initialized(
                                     ));
                                     break;
                                 }
+                                let eff_gen = sheetcore::sync::infer_legacy_protocol_gen(
+                                    protocol_gen,
+                                    reorder_tx,
+                                );
+                                let eff_min = if min_protocol_gen > 0 {
+                                    min_protocol_gen
+                                } else {
+                                    eff_gen.min(1)
+                                };
+                                let negotiation =
+                                    sheetcore::sync::negotiate_with_current(eff_gen, eff_min);
+                                if let Some(reason) =
+                                    negotiation.denial_message(sheetcore::sync::ProtocolRole::Host)
+                                {
+                                    let _ = tx.send(IntroFrame::Line(
+                                        serde_json::to_string(&Msg::Denied { reason }).unwrap(),
+                                    ));
+                                    break;
+                                }
+                                let caps = sheetcore::sync::ProtocolCapabilities::from_hello_fields(
+                                    protocol_gen,
+                                    reorder_tx,
+                                    cell_shifts,
+                                    sort_permutation,
+                                    palette_styles,
+                                    room_tx,
+                                    full_tx_overlay,
+                                    conditional_paste,
+                                    table_image_sync,
+                                    overlay_unicode_labels,
+                                    pivot_sync,
+                                    validation_sync,
+                                    table_filter_sync,
+                                    binary_v3,
+                                    compact_v3,
+                                );
+                                can_sort.store(caps.sort_permutation, Ordering::Release);
+                                let use_compact_v3 = caps.uses_compact_v3();
+                                peer_compact_flag.store(use_compact_v3, Ordering::Release);
+                                live_tx.palette_styles.store(caps.palette_styles, Ordering::Release);
                                 let order = lock_unpoison(&room_order);
                                 let (order, shift_intro) = match shift_host.capture_intro(
                                     order,
                                     site,
-                                    cell_shifts,
-                                    room_tx,
-                                    full_tx_overlay,
-                                    conditional_paste,
-                                    reorder_tx,
-                                    table_image_sync,
-                                    validation_sync,
-                                    overlay_unicode_labels,
+                                    caps,
                                 ) {
                                     Ok(pair) => pair,
                                     Err(reason) => {
@@ -7099,54 +7171,7 @@ fn host_initialized(
                                 }
                                 hello_site = Some(site);
                                 hello_conn_id = conn_id;
-                                {
-                                    let mut r = lock_unpoison(&roster);
-                                    if cell_shifts {
-                                        r.shift_members.insert(site, conn_id);
-                                    } else {
-                                        r.shift_members.remove(&site);
-                                    }
-                                    if room_tx {
-                                        r.room_tx_members.insert(site, conn_id);
-                                    } else {
-                                        r.room_tx_members.remove(&site);
-                                    }
-                                    if table_image_sync && conditional_paste && full_tx_overlay && cell_shifts && room_tx {
-                                        r.table_image_sync_members.insert(site, conn_id);
-                                    } else {
-                                        r.table_image_sync_members.remove(&site);
-                                    }
-                                    if reorder_tx && conditional_paste && full_tx_overlay && cell_shifts && room_tx {
-                                        r.reorder_tx_members.insert(site, conn_id);
-                                    } else {
-                                        r.reorder_tx_members.remove(&site);
-                                    }
-                                    if conditional_paste && full_tx_overlay && cell_shifts && room_tx {
-                                        r.conditional_paste_members.insert(site, conn_id);
-                                    } else {
-                                        r.conditional_paste_members.remove(&site);
-                                    }
-                                    if full_tx_overlay {
-                                        r.full_overlay_members.insert(site, conn_id);
-                                    } else {
-                                        r.full_overlay_members.remove(&site);
-                                    }
-                                    if pivot_sync {
-                                        r.pivot_sync_members.insert(site, conn_id);
-                                    } else {
-                                        r.pivot_sync_members.remove(&site);
-                                    }
-                                    if table_filter_sync && cell_shifts && full_tx_overlay {
-                                        r.table_filter_members.insert(site, conn_id);
-                                    } else {
-                                        r.table_filter_members.remove(&site);
-                                    }
-                                    if validation_sync && conditional_paste && full_tx_overlay && cell_shifts && room_tx {
-                                        r.validation_sync_members.insert(site, conn_id);
-                                    } else {
-                                        r.validation_sync_members.remove(&site);
-                                    }
-                                }
+                                lock_unpoison(&roster).set_peer_caps(site, conn_id, caps);
                                 // 已认证成员可以长时间不说话（只看不改），取消认证前的读超时
                                 let _ = stream.set_read_timeout(None);
                                 let color = (site % 7) as u8;
@@ -7265,6 +7290,8 @@ fn host_initialized(
                                         site,
                                         doc: doc_name.clone(),
                                         peers: known,
+                                        protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                                        min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                                         delta_sync: is_delta,
                                         clock: host_clock,
                                         batch_ops: true,
@@ -7284,7 +7311,7 @@ fn host_initialized(
                                         room_id: room_session_id.clone(),
                                         watermark: current_wm,
                                         structure_revision: struct_rev,
-                                        binary_v3,
+                                        binary_v3: caps.binary_v3,
                                         compact_v3: use_compact_v3,
                                         acked_op_ts: site_acked_op_ts,
                                     })
@@ -7293,7 +7320,7 @@ fn host_initialized(
                                 // Welcome 仍按 v2 文本行发出；紧随 Welcome 之后切换为协商一致的 v3 流帧
                                 if use_compact_v3 {
                                     let _ = tx.send(IntroFrame::Line(CTRL_ENABLE_COMPACT_V3.to_string()));
-                                } else if binary_v3 {
+                                } else if caps.binary_v3 {
                                     let _ = tx.send(IntroFrame::Line(CTRL_ENABLE_BINARY_V3.to_string()));
                                 }
                                 if canonical_name != name {
@@ -7694,19 +7721,38 @@ fn host_initialized(
                                     canonical_name.clone(),
                                     color,
                                 ));
+                                if let Some(message) = negotiation.upgrade_notice(
+                                    sheetcore::sync::ProtocolRole::Host,
+                                    Some(&canonical_name),
+                                ) {
+                                    *lock_unpoison(&host_protocol_negotiation) = Some(negotiation);
+                                    *lock_unpoison(&host_protocol_upgrade_notice) =
+                                        Some(message.clone());
+                                    let _ = evt_tx.send(NetEvent::ProtocolUpgradeNotice {
+                                        negotiation,
+                                        message,
+                                    });
+                                } else {
+                                    let mut neg_slot = lock_unpoison(&host_protocol_negotiation);
+                                    if neg_slot.is_none() {
+                                        *neg_slot = Some(negotiation);
+                                    }
+                                }
                                 let hello = serde_json::to_string(&Msg::Hello {
                                     site,
                                     name: canonical_name,
                                     doc: doc_name.clone(),
                                     proof: String::new(),
                                     auth: String::new(),
+                                    protocol_gen: caps.protocol_gen,
+                                    min_protocol_gen: eff_min,
                                     base_hash: String::new(),
-                                    cell_shifts: true,
-                                    room_tx: true,
-                                    full_tx_overlay,
-                                    conditional_paste,
-                                    reorder_tx,
-                                    table_image_sync,
+                                    cell_shifts: caps.cell_shifts,
+                                    room_tx: caps.room_tx,
+                                    full_tx_overlay: caps.full_tx_overlay,
+                                    conditional_paste: caps.conditional_paste,
+                                    reorder_tx: caps.reorder_tx,
+                                    table_image_sync: caps.table_image_sync,
                                     sort_permutation: false,
                                     palette_styles: false,
                                     resume_room: String::new(),
@@ -7715,9 +7761,9 @@ fn host_initialized(
                                     binary_v3: false,
                                     compact_v3: false,
                                     overlay_unicode_labels: false,
-                                    pivot_sync,
-                                    validation_sync,
-                                    table_filter_sync,
+                                    pivot_sync: caps.pivot_sync,
+                                    validation_sync: caps.validation_sync,
+                                    table_filter_sync: caps.table_filter_sync,
                                 })
                                 .unwrap();
                                 broadcast_line_to(&other_peers, hello);
@@ -8435,7 +8481,7 @@ fn host_initialized(
                                     continue;
                                 }
                                 if matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
-                                    if lock_unpoison(&roster).table_filter_members.get(&conn_site) != Some(&hello_conn_id) {
+                                    if !lock_unpoison(&roster).peer_has_cap(conn_site, hello_conn_id, |c| c.supports_table_filter_bundle()) {
                                         continue;
                                     }
                                     let revision = lock_unpoison(&structs).len();
@@ -8847,9 +8893,15 @@ fn host_initialized(
                     drop(ack_tx); // Wake this socket's writer even if its sort never got a reply.
                     if let Some(site) = hello_site {
                         let _order = lock_unpoison(&room_order);
-                        if let Some(remaining) =
-                            lock_unpoison(&roster).remove_member(site, hello_conn_id)
-                        {
+                        let (remaining_opt, still_mixed) = {
+                            let mut r = lock_unpoison(&roster);
+                            let rem = r.remove_member(site, hello_conn_id);
+                            (rem, r.has_mixed_protocol_peer())
+                        };
+                        if !still_mixed {
+                            *lock_unpoison(&host_protocol_upgrade_notice) = None;
+                        }
+                        if let Some(remaining) = remaining_opt {
                             lock_unpoison(&cursors).remove(&site);
                             lock_unpoison(&audit_ids).remove(&site);
                             // 人走了，锁必须放掉并通知宿主与其他全部客户端，绝不残留幽灵锁或幽灵光标
@@ -8943,11 +8995,12 @@ fn host_initialized(
         room_tx_cap: Arc::new(AtomicBool::new(true)),
         full_tx_overlay_cap: Arc::new(AtomicBool::new(true)),
         conditional_paste_cap: Arc::new(AtomicBool::new(true)),
-        reorder_tx_cap: Arc::new(AtomicBool::new(true)),
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
         validation_sync_cap: Arc::new(AtomicBool::new(true)),
         table_filter_cap: Arc::new(AtomicBool::new(true)),
+        protocol_negotiation: host_protocol_negotiation_for_self,
+        protocol_upgrade_notice: host_protocol_upgrade_notice_for_self,
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
         sheet_names,
@@ -9369,8 +9422,6 @@ fn join_session(
     let table_image_sync_cap = Arc::new(AtomicBool::new(false));
     let full_tx_overlay_cap_reader = full_tx_overlay_cap.clone();
     let conditional_paste_cap_reader = conditional_paste_cap.clone();
-    let reorder_tx_cap = Arc::new(AtomicBool::new(false));
-    let reorder_tx_cap_reader = reorder_tx_cap.clone();
     let table_image_sync_cap_reader = table_image_sync_cap.clone();
     let pivot_sync_cap = Arc::new(AtomicBool::new(false));
     let pivot_sync_cap_reader = pivot_sync_cap.clone();
@@ -9378,6 +9429,11 @@ fn join_session(
     let validation_sync_cap_reader = validation_sync_cap.clone();
     let table_filter_cap = Arc::new(AtomicBool::new(false));
     let table_filter_cap_reader = table_filter_cap.clone();
+    let protocol_negotiation: Arc<Mutex<Option<sheetcore::sync::ProtocolNegotiation>>> =
+        Arc::new(Mutex::new(None));
+    let protocol_negotiation_for_reader = protocol_negotiation.clone();
+    let protocol_upgrade_notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let protocol_upgrade_notice_for_reader = protocol_upgrade_notice.clone();
     let shift_pending: ShiftPending = Default::default();
     let shift_pending_reader = shift_pending.clone();
     let room_tx_pending: RoomTxPending = Default::default();
@@ -9757,16 +9813,47 @@ fn join_session(
                         break;
                     }
                     match msg {
-                        Msg::ChallengeSalt { nonce, salt, room_salt } if recv_sess.is_none() => {
+                        Msg::ChallengeSalt {
+                            nonce,
+                            salt,
+                            room_salt,
+                            protocol_gen,
+                            min_protocol_gen,
+                        } if recv_sess.is_none() => {
                             guest_conn_nonce.store(nonce, Ordering::Release);
                             let Some(raw) = sheetcore::wire::b64_decode(&salt).filter(|s| s.len() == 16) else { break };
                             let Some(room_raw) = sheetcore::wire::b64_decode(&room_salt).filter(|s| s.len() == 16) else {
+                                let neg = sheetcore::sync::negotiate_with_current(
+                                    sheetcore::sync::PROTOCOL_GEN_LEGACY_UNENCRYPTED,
+                                    sheetcore::sync::PROTOCOL_GEN_LEGACY_UNENCRYPTED,
+                                );
+                                *lock_unpoison(&protocol_negotiation_for_reader) = Some(neg);
+                                *lock_unpoison(&protocol_upgrade_notice_for_reader) = None;
                                 let _ = evt_tx.send(NetEvent::Denied(
-                                    "对方的 CELLAN 版本过旧，协作协议不兼容；请双方升级到同一版本".into(),
+                                    neg.denial_message(sheetcore::sync::ProtocolRole::Guest)
+                                        .unwrap_or_else(|| "对方的 CELLAN 版本过旧，协作协议不兼容；请双方升级到同一版本".into()),
                                 ));
                                 denied = true;
                                 break;
                             };
+                            if protocol_gen > 0 {
+                                let eff_min = if min_protocol_gen > 0 {
+                                    min_protocol_gen
+                                } else {
+                                    protocol_gen.min(1)
+                                };
+                                let pre_neg =
+                                    sheetcore::sync::negotiate_with_current(protocol_gen, eff_min);
+                                if let Some(reason) =
+                                    pre_neg.denial_message(sheetcore::sync::ProtocolRole::Guest)
+                                {
+                                    *lock_unpoison(&protocol_negotiation_for_reader) = Some(pre_neg);
+                                    *lock_unpoison(&protocol_upgrade_notice_for_reader) = None;
+                                    let _ = evt_tx.send(NetEvent::Denied(reason));
+                                    denied = true;
+                                    break;
+                                }
+                            }
                             let room_key = match &room_cache {
                                 Some((cached_salt, key)) if *cached_salt == room_salt => *key,
                                 _ => {
@@ -9794,6 +9881,8 @@ fn join_session(
                                 doc: doc.clone(),
                                 proof: room_key.proof(nonce),
                                 auth: client_auth.clone(),
+                                protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                                min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                                 cell_shifts: true,
                                 room_tx: true,
                                 full_tx_overlay: true,
@@ -9824,13 +9913,24 @@ fn join_session(
                             pending_sender = Some(sender_sess);
                         }
                         Msg::Challenge { .. } | Msg::ChallengeSalt { .. } => {
-                            let _ = evt_tx.send(NetEvent::Denied("宿主未提供兼容的加密握手，请设置房间口令并重新开启共享".into()));
+                            let neg = sheetcore::sync::negotiate_with_current(
+                                sheetcore::sync::PROTOCOL_GEN_LEGACY_UNENCRYPTED,
+                                sheetcore::sync::PROTOCOL_GEN_LEGACY_UNENCRYPTED,
+                            );
+                            *lock_unpoison(&protocol_negotiation_for_reader) = Some(neg);
+                            *lock_unpoison(&protocol_upgrade_notice_for_reader) = None;
+                            let _ = evt_tx.send(NetEvent::Denied(
+                                neg.denial_message(sheetcore::sync::ProtocolRole::Guest)
+                                    .unwrap_or_else(|| "宿主未提供兼容的加密握手，请升级宿主后重新共享".into()),
+                            ));
                             denied = true;
                             break;
                         }
                         Msg::Welcome {
                             peers,
                             doc: remote_doc,
+                            protocol_gen,
+                            min_protocol_gen,
                             delta_sync,
                             clock,
                             batch_ops,
@@ -9855,11 +9955,46 @@ fn join_session(
                             acked_op_ts,
                             ..
                         } if !got_welcome => {
-                            if !reorder_tx {
-                                let _ = evt_tx.send(NetEvent::Denied("协作宿主未支持整笔移动记录，请升级宿主后加入".into()));
+                            let eff_gen = sheetcore::sync::infer_legacy_protocol_gen(
+                                protocol_gen,
+                                reorder_tx,
+                            );
+                            let eff_min = if min_protocol_gen > 0 {
+                                min_protocol_gen
+                            } else {
+                                eff_gen.min(1)
+                            };
+                            let negotiation =
+                                sheetcore::sync::negotiate_with_current(eff_gen, eff_min);
+                            if let Some(reason) =
+                                negotiation.denial_message(sheetcore::sync::ProtocolRole::Guest)
+                            {
+                                *lock_unpoison(&protocol_negotiation_for_reader) =
+                                    Some(negotiation);
+                                *lock_unpoison(&protocol_upgrade_notice_for_reader) = None;
+                                let _ = evt_tx.send(NetEvent::Denied(reason));
                                 denied = true;
                                 break;
                             }
+                            let caps = sheetcore::sync::ProtocolCapabilities::from_welcome_fields(
+                                protocol_gen,
+                                reorder_tx,
+                                cell_shifts,
+                                sort_permutation,
+                                palette_styles,
+                                room_tx,
+                                full_tx_overlay,
+                                conditional_paste,
+                                table_image_sync,
+                                pivot_sync,
+                                validation_sync,
+                                table_filter_sync,
+                                batch_ops,
+                                structural_ack,
+                                thread_changes,
+                                binary_v3,
+                                compact_v3,
+                            );
                             let same_document_title = {
                                 #[cfg(windows)]
                                 {
@@ -9935,21 +10070,25 @@ fn join_session(
                             } else {
                                 acked_op_ts_for_reader.store(acked_op_ts, Ordering::Release);
                             }
-                            let use_compact = binary_v3 && compact_v3;
+                            let use_compact = caps.uses_compact_v3();
                             host_compact_flag.store(use_compact, Ordering::Release);
                             reader_generation.fetch_add(1,Ordering::AcqRel);
-                            ack_for_reader.store(structural_ack,Ordering::Release);
-                            shift_cap_reader.store(cell_shifts, Ordering::Release);
-                            room_tx_cap_reader.store(room_tx, Ordering::Release);
-                            full_tx_overlay_cap_reader.store(full_tx_overlay, Ordering::Release);
-                            conditional_paste_cap_reader.store(conditional_paste, Ordering::Release);
-                            reorder_tx_cap_reader.store(reorder_tx, Ordering::Release);
-                            table_image_sync_cap_reader.store(table_image_sync, Ordering::Release);
-                            pivot_sync_cap_reader.store(pivot_sync, Ordering::Release);
-                            validation_sync_cap_reader.store(validation_sync, Ordering::Release);
-                            table_filter_cap_reader.store(table_filter_sync && cell_shifts && full_tx_overlay, Ordering::Release);
-                            thread_changes_for_reader.store(thread_changes, Ordering::Release);
-                            palette_for_reader.store(palette_styles, Ordering::Release);
+                            ack_for_reader.store(caps.structural_ack,Ordering::Release);
+                            shift_cap_reader.store(caps.cell_shifts, Ordering::Release);
+                            room_tx_cap_reader.store(caps.room_tx, Ordering::Release);
+                            full_tx_overlay_cap_reader.store(caps.full_tx_overlay, Ordering::Release);
+                            conditional_paste_cap_reader.store(caps.conditional_paste, Ordering::Release);
+                            table_image_sync_cap_reader.store(caps.table_image_sync, Ordering::Release);
+                            pivot_sync_cap_reader.store(caps.pivot_sync, Ordering::Release);
+                            validation_sync_cap_reader.store(caps.validation_sync, Ordering::Release);
+                            table_filter_cap_reader.store(caps.supports_table_filter_bundle(), Ordering::Release);
+                            thread_changes_for_reader.store(caps.thread_changes, Ordering::Release);
+                            palette_for_reader.store(caps.palette_styles, Ordering::Release);
+                            let upgrade_notice = negotiation
+                                .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None);
+                            *lock_unpoison(&protocol_negotiation_for_reader) = Some(negotiation);
+                            *lock_unpoison(&protocol_upgrade_notice_for_reader) =
+                                upgrade_notice.clone();
                             got_welcome = true;
                             in_initial_snapshot = true;
                             pending_snap_ops.clear();
@@ -9971,9 +10110,9 @@ fn join_session(
                             if let Some(se) = pending_sender.take() {
                                 *send_sess.lock().unwrap_or_else(|e| e.into_inner()) = Some(GuestSend {
                                     sess: se,
-                                    batch_ops,
-                                    sort_permutation,
-                                    binary_v3,
+                                    batch_ops: caps.batch_ops,
+                                    sort_permutation: caps.sort_permutation,
+                                    binary_v3: caps.binary_v3,
                                     compact_v3: use_compact,
                                     scratch: Vec::new(),
                                     acks: sort_replies.clone(),
@@ -9986,6 +10125,12 @@ fn join_session(
                             connected_flag.store(true, Ordering::SeqCst);
                             let _ = evt_tx.send(NetEvent::Connected);
                             let _ = evt_tx.send(NetEvent::Welcome { peers, delta_sync, clock });
+                            if let Some(message) = upgrade_notice {
+                                let _ = evt_tx.send(NetEvent::ProtocolUpgradeNotice {
+                                    negotiation,
+                                    message,
+                                });
+                            }
                         }
                         Msg::Denied { reason } => {
                             if plaintext_denied && synced_once {
@@ -10213,7 +10358,7 @@ fn join_session(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
-                            if in_initial_snapshot || (patch.needs_record_move_sync() && !reorder_tx_cap_reader.load(Ordering::Acquire)) || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
+                            if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
                                 if matches!(*patch, RoomTxPatch::AxisPermute(_) | RoomTxPatch::CellShift(_)) {
@@ -10645,7 +10790,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, reorder_tx_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, table_filter_cap, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, table_filter_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
@@ -11143,7 +11288,7 @@ mod integrity_tests {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let Msg::ChallengeSalt { nonce, salt, room_salt } = serde_json::from_str::<Msg>(line.trim()).unwrap()
+        let Msg::ChallengeSalt { nonce, salt, room_salt, .. } = serde_json::from_str::<Msg>(line.trim()).unwrap()
         else {
             panic!("expected ChallengeSalt, got {line}");
         };
@@ -11157,6 +11302,8 @@ mod integrity_tests {
             doc: "doc".into(),
             proof: room.proof(nonce),
             auth: auth.into(),
+            protocol_gen: 0,
+            min_protocol_gen: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -12291,7 +12438,7 @@ mod integrity_tests {
         let challenge_line = read_line_bounded(&mut reader, MAX_PREAUTH_LINE)
             .unwrap()
             .expect("challenge line");
-        let Msg::ChallengeSalt { nonce, salt, room_salt } =
+        let Msg::ChallengeSalt { nonce, salt, room_salt, .. } =
             serde_json::from_str::<Msg>(&challenge_line).expect("parse ChallengeSalt")
         else {
             panic!("expected ChallengeSalt, got {challenge_line}");
@@ -12306,6 +12453,8 @@ mod integrity_tests {
             doc: "doc".into(),
             proof: room.proof(nonce),
             auth: auth.into(),
+            protocol_gen: 0,
+            min_protocol_gen: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -12607,6 +12756,8 @@ mod integrity_tests {
                 nonce,
                 salt: sheetcore::wire::b64_encode(&salt),
                 room_salt: sheetcore::wire::b64_encode(&room_salt),
+                protocol_gen: 0,
+                min_protocol_gen: 0,
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
 
@@ -13838,6 +13989,385 @@ mod integrity_tests {
         let (_, refusal) = thread_compat_tests::LegacyPeer::handshake(port, 2, "", 0);
         assert_eq!(refusal["t"], "Denied");
         assert!(refusal["reason"].as_str().unwrap_or("").contains("升级"));
+    }
+
+    #[test]
+    fn m3c_protocol_gen_n_to_n_interop_is_compatible_without_upgrade_notice() {
+        let _env = crate::test_env::TestEnv::new("m3c-proto-n-to-n");
+        let (host, port) = host_for_test(1, "Host", "doc", "test-pw");
+        let guest = join(
+            2,
+            "Guest".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{port}"),
+            "test-pw".into(),
+        )
+        .unwrap();
+
+        let mut saw_upgrade = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match guest
+                .events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(NetEvent::ProtocolUpgradeNotice { .. }) => saw_upgrade = true,
+                Ok(NetEvent::SnapshotDone) => break,
+                Ok(_) => {}
+                Err(_) => panic!("timed out waiting for SnapshotDone"),
+            }
+        }
+        assert!(!saw_upgrade, "N <-> N handshake must NOT emit ProtocolUpgradeNotice");
+        assert_eq!(
+            guest.protocol_negotiation(),
+            Some(sheetcore::sync::ProtocolNegotiation::Compatible {
+                local_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                peer_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            })
+        );
+        assert_eq!(guest.protocol_upgrade_notice(), None);
+        assert_eq!(
+            guest.peer_protocol_gen(),
+            Some(sheetcore::sync::PROTOCOL_GEN_CURRENT)
+        );
+        assert!(wait_event(&host, 5000, |e| matches!(e, NetEvent::PeerJoined(2, ..))).is_some());
+        assert_eq!(host.protocol_upgrade_notice(), None);
+
+        // Live edit still roundtrips cleanly.
+        guest.broadcast_op(op(3, 42.0, 10, 2));
+        assert!(
+            wait_event(&host, 5000, |e| {
+                matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 3 && o.value == ValueWire::Number(42.0)))
+            })
+            .is_some()
+        );
+        guest.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn m3c_protocol_gen_n_to_n_minus_1_interops_and_surfaces_upgrade_guidance_both_sides() {
+        let _env = crate::test_env::TestEnv::new("m3c-proto-n-to-n-1");
+
+        // 1. Gen 3 Host <-> Gen 2 (N - 1) Guest: admitted + host gets ProtocolUpgradeNotice + clears when guest leaves.
+        let (host, port) = host_for_test(1, "Host", "doc", "test-pw");
+        let (mut legacy, welcome) = thread_compat_tests::LegacyPeer::handshake(port, 2, "", 0);
+        assert_eq!(welcome["t"], "Welcome");
+        assert_eq!(
+            welcome["protocol_gen"],
+            serde_json::json!(sheetcore::sync::PROTOCOL_GEN_CURRENT)
+        );
+        assert_eq!(
+            welcome["min_protocol_gen"],
+            serde_json::json!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED)
+        );
+        let host_notice = wait_event(&host, 5000, |e| {
+            matches!(e, NetEvent::ProtocolUpgradeNotice { .. })
+        });
+        assert!(
+            matches!(
+                host_notice,
+                Some(NetEvent::ProtocolUpgradeNotice {
+                    negotiation: sheetcore::sync::ProtocolNegotiation::UpgradeRecommended {
+                        local_gen: 3,
+                        peer_gen: 2,
+                        ..
+                    },
+                    ref message,
+                }) if message.contains("过渡版协作协议") && message.contains("升级")
+            ),
+            "host should emit ProtocolUpgradeNotice for N-1 peer: {host_notice:?}"
+        );
+        assert!(host.protocol_upgrade_notice().is_some());
+
+        // N-1 guest can still sync ordinary cell edits.
+        let edit = op(5, 88.0, 15, 2);
+        legacy.send(serde_json::json!({
+            "t": "Op", "site": edit.site, "ts": edit.ts, "row": edit.row,
+            "col": edit.col, "sheet": edit.sheet, "value": edit.value, "formula": null
+        }));
+        assert!(
+            wait_event(&host, 5000, |e| {
+                matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 5))
+            })
+            .is_some()
+        );
+        drop(legacy);
+        assert!(wait_event(&host, 5000, |e| matches!(e, NetEvent::PeerLeft(2))).is_some());
+        assert_eq!(
+            host.protocol_upgrade_notice(),
+            None,
+            "host upgrade notice should clear after the last N-1 peer leaves"
+        );
+        host.shutdown();
+
+        // 2. Gen 3 Guest <-> Gen 2 (N - 1) Host: admitted + guest gets ProtocolUpgradeNotice + v2 text interop.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut w = BufWriter::new(stream.try_clone().unwrap());
+            let mut r = BufReader::new(stream);
+            let salt = [3u8; 16];
+            let room_salt = [5u8; 16];
+            let room_key = sheetcore::wire::RoomKey::derive("pw", &room_salt);
+            let challenge = Msg::ChallengeSalt {
+                nonce: 901,
+                salt: sheetcore::wire::b64_encode(&salt),
+                room_salt: sheetcore::wire::b64_encode(&room_salt),
+                protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                min_protocol_gen: 1,
+            };
+            write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
+            let mut sess = sheetcore::wire::Session::host_side(&room_key, &salt);
+            let hello_line = read_line_bounded(&mut r, MAX_PREAUTH_LINE).unwrap().unwrap();
+            let hello_plain = sess.open(&hello_line).unwrap();
+            let hello: Msg = serde_json::from_str(&hello_plain).unwrap();
+            assert!(matches!(
+                hello,
+                Msg::Hello {
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                    ..
+                }
+            ));
+            let welcome = serde_json::json!({
+                "t": "Welcome", "site": 2, "doc": "doc", "peers": [[1, "Gen2Host", 1]],
+                "protocol_gen": 2, "min_protocol_gen": 1,
+                "delta_sync": false, "clock": 1, "batch_ops": true, "reorder_tx": true,
+                "binary_v3": false, "compact_v3": false
+            });
+            write_line(&mut w, &sess.seal(&welcome.to_string())).unwrap();
+            let snap = serde_json::to_string(&Msg::Snapshot { ops: Vec::new() }).unwrap();
+            write_line(&mut w, &sess.seal(&snap)).unwrap();
+            let _ = read_line_bounded(&mut r, MAX_LINE);
+        });
+
+        let guest = join(
+            2,
+            "Guest".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{mock_port}"),
+            "pw".into(),
+        )
+        .unwrap();
+        let mut saw_notice = None;
+        let mut saw_snap = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !(saw_notice.is_some() && saw_snap) {
+            match guest
+                .events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(NetEvent::ProtocolUpgradeNotice { negotiation, message }) => {
+                    saw_notice = Some((negotiation, message));
+                }
+                Ok(NetEvent::SnapshotDone) => saw_snap = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_snap, "N <-> N-1 guest should complete snapshot");
+        let (neg, msg) = saw_notice.expect("N <-> N-1 guest must emit ProtocolUpgradeNotice");
+        assert!(neg.is_upgrade_recommended());
+        assert!(msg.contains("宿主") && msg.contains("升级"));
+        assert!(guest.protocol_upgrade_notice().is_some());
+        guest.shutdown();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn m3c_protocol_gen_rejected_on_initial_join_and_reconnect_both_directions() {
+        let _env = crate::test_env::TestEnv::new("m3c-proto-reject-init-reconnect");
+
+        // 1. Gen 3 Host rejects explicit Gen 1 client AND future client requiring min_protocol_gen = 4.
+        let (host, port) = host_for_test(1, "Host", "doc", "test-pw");
+        for (site, pgen, pmin, expect_substr) in [
+            (2, 1u16, 1u16, "升级客户端"),
+            (3, 5u16, 4u16, "升级宿主"),
+        ] {
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut w = stream.try_clone().unwrap();
+            let mut r = BufReader::new(stream);
+            let ch_line = read_line_bounded(&mut r, MAX_PREAUTH_LINE).unwrap().unwrap();
+            let Msg::ChallengeSalt {
+                nonce,
+                salt,
+                room_salt,
+                protocol_gen,
+                min_protocol_gen,
+            } = serde_json::from_str(&ch_line).unwrap()
+            else {
+                panic!("expected ChallengeSalt");
+            };
+            assert_eq!(protocol_gen, sheetcore::sync::PROTOCOL_GEN_CURRENT);
+            assert_eq!(min_protocol_gen, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED);
+            let raw_salt = sheetcore::wire::b64_decode(&salt).unwrap();
+            let room_raw = sheetcore::wire::b64_decode(&room_salt).unwrap();
+            let rk = sheetcore::wire::RoomKey::derive("test-pw", &room_raw);
+            let mut sess = sheetcore::wire::Session::client_side(&rk, &raw_salt);
+            let hello = serde_json::json!({
+                "t": "Hello", "site": site, "name": format!("Peer{site}"), "doc": "doc",
+                "proof": rk.proof(nonce), "auth": format!("a{site}"),
+                "protocol_gen": pgen, "min_protocol_gen": pmin,
+                "reorder_tx": pgen >= 2
+            });
+            write_line(&mut w, &sess.seal(&hello.to_string())).unwrap();
+            let resp_line = read_line_bounded(&mut r, MAX_LINE).unwrap().unwrap();
+            let resp_plain = sess.open(&resp_line).unwrap();
+            let resp: Msg = serde_json::from_str(&resp_plain).unwrap();
+            assert!(
+                matches!(resp, Msg::Denied { ref reason } if reason.contains(expect_substr)),
+                "host must deny gen={pgen} min={pmin} with `{expect_substr}`, got {resp:?}"
+            );
+        }
+        assert!(
+            !host.events.try_iter().any(|e| matches!(e, NetEvent::PeerJoined(..))),
+            "rejected incompatible peers must NEVER be admitted"
+        );
+        host.shutdown();
+
+        // 2. Gen 3 Guest rejects unencrypted Gen 0 Challenge AND future Gen 5 (min=4) ChallengeSalt before PBKDF2.
+        for (challenge_json, expect_substr) in [
+            (
+                serde_json::to_string(&Msg::Challenge { nonce: 11 }).unwrap(),
+                "升级宿主",
+            ),
+            (
+                serde_json::to_string(&Msg::ChallengeSalt {
+                    nonce: 12,
+                    salt: sheetcore::wire::b64_encode(&[1u8; 16]),
+                    room_salt: sheetcore::wire::b64_encode(&[2u8; 16]),
+                    protocol_gen: 5,
+                    min_protocol_gen: 4,
+                })
+                .unwrap(),
+                "升级客户端",
+            ),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let p = listener.local_addr().unwrap().port();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = write_line(&mut stream, &challenge_json);
+                std::thread::sleep(Duration::from_millis(120));
+            });
+            let guest = join(
+                2,
+                "Guest".into(),
+                "doc".into(),
+                &format!("127.0.0.1:{p}"),
+                "pw".into(),
+            )
+            .unwrap();
+            let ev = wait_event(&guest, 5000, |e| matches!(e, NetEvent::Denied(_)));
+            assert!(
+                matches!(ev, Some(NetEvent::Denied(ref r)) if r.contains(expect_substr)),
+                "guest must reject incompatible challenge with `{expect_substr}`, got {ev:?}"
+            );
+            assert!(
+                guest.protocol_negotiation().is_some_and(|n| n.is_rejected()),
+                "protocol_negotiation must record RejectedTooOld"
+            );
+            guest.shutdown();
+            let _ = srv.join();
+        }
+
+        // 3. Reconnect path: Guest joins valid Gen 3 host, disconnects, then reconnects to the same address
+        //    after host restarts on incompatible Gen 5 (min=4) -> guest cleanly emits Denied and stops reconnecting.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let reconn_port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // Connection #1: valid Gen 3 handshake + empty snapshot, then drop connection to force reconnect.
+            {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut w = BufWriter::new(stream.try_clone().unwrap());
+                let mut r = BufReader::new(stream);
+                let salt = [4u8; 16];
+                let room_salt = [6u8; 16];
+                let rk = sheetcore::wire::RoomKey::derive("pw", &room_salt);
+                let ch = Msg::ChallengeSalt {
+                    nonce: 100,
+                    salt: sheetcore::wire::b64_encode(&salt),
+                    room_salt: sheetcore::wire::b64_encode(&room_salt),
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                };
+                write_line(&mut w, &serde_json::to_string(&ch).unwrap()).unwrap();
+                let mut sess = sheetcore::wire::Session::host_side(&rk, &salt);
+                let hello_line = read_line_bounded(&mut r, MAX_PREAUTH_LINE).unwrap().unwrap();
+                let _ = sess.open(&hello_line).unwrap();
+                let welcome = Msg::Welcome {
+                    site: 2,
+                    doc: "doc".into(),
+                    peers: vec![(1, "Host".into(), 1)],
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                    delta_sync: false,
+                    clock: 1,
+                    batch_ops: true,
+                    cell_shifts: true,
+                    room_tx: true,
+                    full_tx_overlay: true,
+                    conditional_paste: true,
+                    reorder_tx: true,
+                    table_image_sync: true,
+                    pivot_sync: true,
+                    validation_sync: true,
+                    table_filter_sync: true,
+                    sort_permutation: true,
+                    structural_ack: true,
+                    thread_changes: true,
+                    palette_styles: true,
+                    room_id: "reconn-room".into(),
+                    watermark: 1,
+                    structure_revision: 0,
+                    binary_v3: false,
+                    compact_v3: false,
+                    acked_op_ts: 0,
+                };
+                write_line(&mut w, &sess.seal(&serde_json::to_string(&welcome).unwrap())).unwrap();
+                let snap = serde_json::to_string(&Msg::Snapshot { ops: Vec::new() }).unwrap();
+                write_line(&mut w, &sess.seal(&snap)).unwrap();
+                // Wait briefly for guest to finish reading SnapshotDone, then sever connection.
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            // Connection #2 (reconnect): restarted host now requires min_protocol_gen = 4.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let ch = Msg::ChallengeSalt {
+                    nonce: 200,
+                    salt: sheetcore::wire::b64_encode(&[8u8; 16]),
+                    room_salt: sheetcore::wire::b64_encode(&[9u8; 16]),
+                    protocol_gen: 5,
+                    min_protocol_gen: 4,
+                };
+                let _ = write_line(&mut stream, &serde_json::to_string(&ch).unwrap());
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+
+        let guest = join(
+            2,
+            "Guest".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{reconn_port}"),
+            "pw".into(),
+        )
+        .unwrap();
+        assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+        assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::Disconnected(_))).is_some());
+        let reconn_denied = wait_event(&guest, 6000, |e| matches!(e, NetEvent::Denied(_)));
+        assert!(
+            matches!(reconn_denied, Some(NetEvent::Denied(ref r)) if r.contains("升级客户端") && r.contains("第 4 代")),
+            "reconnect to incompatible host must emit Denied with upgrade guidance, got {reconn_denied:?}"
+        );
+        assert!(guest.protocol_negotiation().is_some_and(|n| n.is_rejected()));
+        guest.shutdown();
+        let _ = server.join();
     }
 }
 

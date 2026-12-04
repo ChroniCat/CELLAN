@@ -114,6 +114,17 @@ impl CutRange {
     }
 
     /// Plan both sides before clearing any source cells, including intersecting cuts.
+    pub(crate) fn rich_changes_for_policy(
+        &self,
+        wb: &Workbook,
+        dst: usize,
+        policy: &sheetcore::transfer::CellTransferPolicy,
+    ) -> Vec<sheetcore::tx::CellRichDelta> {
+        let values_only = policy.strips_rich_text();
+        self.rich_changes(wb, dst, values_only)
+    }
+
+    /// Plan both sides before clearing any source cells, including intersecting cuts.
     pub(crate) fn rich_changes(&self, wb: &Workbook, dst: usize, values_only: bool) -> Vec<sheetcore::tx::CellRichDelta> {
         use std::collections::BTreeMap;
         let (r1,c1,r2,c2)=self.rect;
@@ -149,9 +160,24 @@ impl CutRange {
         }).collect()
     }
 
-    pub(super) fn link_changes(&self, wb: &Workbook, dst: usize, values_only: bool) -> Vec<sheetcore::hyperlinks::LinkChange> {
-        sheetcore::hyperlinks::cut_links(wb, self.sheet, self.rect, dst, self.dest,
-            self.rows.as_deref(), self.dest_rows.as_deref(), values_only)
+    pub(super) fn link_changes_for_policy(
+        &self,
+        wb: &Workbook,
+        dst: usize,
+        policy: &sheetcore::transfer::CellTransferPolicy,
+    ) -> Vec<sheetcore::hyperlinks::LinkChange> {
+        let values_only = policy.mode_for(sheetcore::transfer::CellAttribute::Hyperlink)
+            != sheetcore::transfer::AttributeTransferMode::Move;
+        sheetcore::hyperlinks::cut_links(
+            wb,
+            self.sheet,
+            self.rect,
+            dst,
+            self.dest,
+            self.rows.as_deref(),
+            self.dest_rows.as_deref(),
+            values_only,
+        )
     }
 
     pub(crate) fn workbook_references(&self, wb: &Workbook) -> sheetcore::undo::MoveReferences {

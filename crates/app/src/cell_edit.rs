@@ -1199,10 +1199,89 @@ impl SheetApp {
             String::new()
         };
         let mut formulas = sheetcore::refs::FillFormulas::default();
+        let mut wrap_rows = std::collections::BTreeSet::new();
+        if !possible_rich {
+            let mut writes = Vec::with_capacity(keys.len());
+            for &(r, c) in &keys {
+                let cell_is_text = self
+                    .wb
+                    .styles
+                    .get(self.wb.sheet(si).style_of(r, c))
+                    .format
+                    .trim()
+                    == "@";
+                if is_formula && !cell_is_text {
+                    let dr = i64::from(r) - i64::from(ar);
+                    let dc = i64::from(c) - i64::from(ac);
+                    let ftxt = if dr == 0 && dc == 0 {
+                        base_formula.clone()
+                    } else {
+                        formulas.translate(&base_formula, dr, dc)
+                    };
+                    let cell = Cell {
+                        value: Value::Text(ftxt.as_str().into()),
+                        formula: Some(ftxt.as_str().into()),
+                    };
+                    writes.push(sheetcore::tx::CellWrite::cell(r, c, cell));
+                } else {
+                    let (val, mut st_upd) = self.parse_input_for_cell(si, r, c, &ed.buf);
+                    if ed.buf.contains('\n') {
+                        let cur_sid = st_upd
+                            .as_ref()
+                            .map(|(sid, _)| *sid)
+                            .unwrap_or_else(|| self.wb.sheet(si).style_of(r, c));
+                        let cur_quote = self.wb.styles.quote_of(cur_sid);
+                        let mut st = st_upd
+                            .as_ref()
+                            .map(|(_, s)| s.clone())
+                            .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
+                        if !st.wrap {
+                            st.wrap = true;
+                            let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
+                            st_upd = Some((new_sid, st));
+                        }
+                        wrap_rows.insert(r);
+                    }
+                    writes.push(sheetcore::tx::CellWrite {
+                        row: r,
+                        col: c,
+                        cell: Some(Cell { value: val, formula: None }),
+                        style: st_upd.map(|(sid, _)| sid),
+                    });
+                }
+            }
+            let _ = &mut base_formula;
+            let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
+            if self
+                .execute_cell_batch_tx_opts(
+                    intent,
+                    Some("批量填充选区".into()),
+                    (si, ar, ac),
+                    false,
+                    true,
+                )
+                .is_err()
+            {
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
+            for wr in wrap_rows {
+                self.autofit_row_for_wrap(wr);
+            }
+            self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
+            self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
+            if has_ext_formula {
+                self.sync_external_links_after_formula_write();
+            }
+            self.editor.edit_picked_books.clear();
+            self.release_lock();
+            self.status = format!("已按 Ctrl+Enter 填满 {} 个单元格", keys.len());
+            return true;
+        }
         let txn = self.txn_begin(&keys);
         let mut touched = Vec::with_capacity(keys.len());
         let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
-        let mut wrap_rows = std::collections::BTreeSet::new();
         for &(r, c) in &keys {
             let cell_is_text = self
                 .wb

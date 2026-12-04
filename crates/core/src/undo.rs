@@ -4350,7 +4350,7 @@ impl UndoStack {
     /// (e.g. a partial cell shift on an untouched band); otherwise returns the
     /// newly assigned non-zero entry ID (`>= 1`).
     pub fn push_tx(&mut self, mut commit: crate::tx::TxCommit) -> u64 {
-        if commit.delta.is_empty() {
+        if !commit.should_record_undo() {
             return 0;
         }
         if commit.by_site == 0 {
@@ -4470,23 +4470,20 @@ impl UndoStack {
         delta: crate::tx::TxDelta,
     ) -> u64 {
         let structural = delta.is_structural();
-        self.push_tx(crate::tx::TxCommit {
-            label,
-            focus,
-            delta,
-            effects: crate::tx::TxEffects {
-                recalc: crate::tx::RecalcScope::Full,
-                invalidate_deps: true,
-                invalidate_render_caches: true,
-                coord_changed: true,
-                structural,
-                detached_sources: false,
-                revision_deltas: Vec::new(),
-                touched_sheets: Vec::new(),
-                new_focus: None,
-            },
-            by_site: self.site,
-        })
+        let effects = crate::tx::TxEffects {
+            recalc: crate::tx::RecalcScope::Full,
+            invalidate_deps: true,
+            invalidate_render_caches: true,
+            coord_changed: true,
+            structural,
+            detached_sources: false,
+            revision_deltas: Vec::new(),
+            touched_sheets: Vec::new(),
+            new_focus: None,
+        };
+        self.push_tx(crate::tx::TxCommit::from_delta(
+            label, focus, delta, effects, self.site,
+        ))
     }
 
     /// One partial shift may span sheets, but it must replay as a single move.
@@ -5454,7 +5451,15 @@ impl UndoStack {
                 crate::tx::TxDelta::CellBatch { .. } => {
                     let mut entry = self.done.pop()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
+                    let has_overwritten_spills = matches!(
+                        &action.delta,
+                        crate::tx::TxDelta::CellBatch { overwritten_spills, .. }
+                            if !overwritten_spills.is_empty()
+                    );
                     let (applied, keep) = action.apply_cell_batch(sheets, false, &mut guard)?;
+                    if has_overwritten_spills && !applied.touched.is_empty() {
+                        self.last_needs_recalc = true;
+                    }
                     if keep {
                         self.undone.push(entry);
                     }
@@ -5676,7 +5681,15 @@ impl UndoStack {
                 crate::tx::TxDelta::CellBatch { .. } => {
                     let mut entry = self.undone.pop()?;
                     let Entry::Tx(_, ref mut action) = entry else { unreachable!() };
+                    let has_overwritten_spills = matches!(
+                        &action.delta,
+                        crate::tx::TxDelta::CellBatch { overwritten_spills, .. }
+                            if !overwritten_spills.is_empty()
+                    );
                     let (applied, keep) = action.apply_cell_batch(sheets, true, &mut guard)?;
+                    if has_overwritten_spills && !applied.touched.is_empty() {
+                        self.last_needs_recalc = true;
+                    }
                     if keep {
                         self.done.push(entry);
                     }

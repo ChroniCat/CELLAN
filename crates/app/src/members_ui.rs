@@ -155,6 +155,8 @@ pub(crate) struct MembersWindowCtx<'a> {
     pub(crate) current_doc_name: String,
     pub(crate) remote_doc_name: String,
     pub(crate) join_err: String,
+    /// 相邻代际（`N ↔ N-1` 或 `N ↔ N+1`）互通时的非阻塞升级引导文案
+    pub(crate) protocol_notice: Option<String>,
     pub(crate) peers: Vec<MembersPeerRow>,
 }
 
@@ -169,9 +171,50 @@ pub(crate) enum MembersUiAction {
     JoinShared,
     LeaveSession,
     OpenFirewallPort,
+    CheckUpdate,
     JumpToCell { sheet_idx: usize, row: u32, col: u32 },
     SetStatus(String),
     ClosedWhileHomeJoining,
+}
+
+fn render_protocol_upgrade_card(
+    ui: &mut egui::Ui,
+    pal: &theme::ThemePalette,
+    title: &str,
+    message: &str,
+    is_rejection: bool,
+    do_check_update: &mut bool,
+) {
+    let (bg, fg) = if is_rejection {
+        (pal.warn_bg, pal.warn_fg)
+    } else {
+        (pal.info_bg, pal.info_fg)
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
+        .corner_radius(egui::CornerRadius::same(7))
+        .inner_margin(egui::Margin::same(9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(title).strong().size(11.5).color(fg));
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new(message).size(11.0).color(pal.text));
+            if is_rejection {
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(
+                        "本地未保存编辑与离线暂存数据已完整保留，可继续单机编辑、保存或检查内网更新。",
+                    )
+                    .size(10.5)
+                    .color(pal.text_weak),
+                );
+            }
+            ui.add_space(6.0);
+            if ui_kit::secondary_button(ui, "检查更新").clicked() {
+                *do_check_update = true;
+            }
+        });
 }
 
 /// 渲染「共享与局域网协作」/「加入局域网协作」窗口并返回待派发动作。
@@ -191,6 +234,7 @@ pub(crate) fn show(
     let mut do_paste_join = false;
     let mut do_leave = false;
     let mut do_fw = false;
+    let mut do_check_update = false;
     let mut toggle_dir_share: Option<bool> = None;
     let mut clear_join_err = false;
     let mut do_cancel_home_join = false;
@@ -297,11 +341,22 @@ pub(crate) fn show(
                         }
                         if !state.join_err.is_empty() {
                             ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(&state.join_err)
-                                    .size(11.0)
-                                    .color(pal.warn_fg),
-                            );
+                            if sheetcore::sync::is_protocol_upgrade_message(&state.join_err) {
+                                render_protocol_upgrade_card(
+                                    ui,
+                                    &pal,
+                                    "协作协议代际不兼容（需要升级）",
+                                    &state.join_err,
+                                    true,
+                                    &mut do_check_update,
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(&state.join_err)
+                                        .size(11.0)
+                                        .color(pal.warn_fg),
+                                );
+                            }
                         }
                     });
                 ui.add_space(8.0);
@@ -437,11 +492,22 @@ pub(crate) fn show(
                 });
                 if !state.join_err.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(&state.join_err)
-                            .size(11.0)
-                            .color(pal.warn_fg),
-                    );
+                    if sheetcore::sync::is_protocol_upgrade_message(&state.join_err) {
+                        render_protocol_upgrade_card(
+                            ui,
+                            &pal,
+                            "协作协议代际不兼容（已保护本地编辑）",
+                            &state.join_err,
+                            true,
+                            &mut do_check_update,
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(&state.join_err)
+                                .size(11.0)
+                                .color(pal.warn_fg),
+                        );
+                    }
                 }
 
                 // 3. 共享盘 / 同步盘目录设置（仅作辅助，默认折叠以免与单文件共享混淆）
@@ -643,6 +709,18 @@ pub(crate) fn show(
                         }
                     });
 
+                if let Some(notice) = state.protocol_notice.as_deref().filter(|s| !s.is_empty()) {
+                    ui.add_space(8.0);
+                    render_protocol_upgrade_card(
+                        ui,
+                        &pal,
+                        "相邻代际兼容互通中（建议升级）",
+                        notice,
+                        false,
+                        &mut do_check_update,
+                    );
+                }
+
                 ui.add_space(8.0);
                 dlg_section(ui, "在线协作成员与锁定状态");
                 egui::ScrollArea::vertical()
@@ -830,6 +908,9 @@ pub(crate) fn show(
     if do_fw {
         actions.push(MembersUiAction::OpenFirewallPort);
     }
+    if do_check_update {
+        actions.push(MembersUiAction::CheckUpdate);
+    }
     if let Some((sheet_idx, row, col)) = jump {
         actions.push(MembersUiAction::JumpToCell {
             sheet_idx,
@@ -898,10 +979,125 @@ mod tests {
                     current_doc_name: "预算.xlsx".into(),
                     remote_doc_name: "预算.xlsx".into(),
                     join_err: String::new(),
+                    protocol_notice: None,
                     peers: vec![MembersPeerRow {
                         site: 1,
                         name: "Alice".into(),
                         color: 0,
+                        is_me: true,
+                        locked: false,
+                        target: Some((0, "Sheet1".into(), 0, 0)),
+                    }],
+                },
+            );
+        });
+        assert!(open);
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn members_window_renders_protocol_upgrade_guidance_in_rejection_and_mixed_gen_modes() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let mut open = true;
+        let mut join_addr = "192.168.1.20:7878".to_string();
+        let mut room_password = String::new();
+        let mut auto_share = false;
+
+        // 1. Disconnected protocol rejection renders upgrade guidance card without panic or SheetApp.
+        let mut emitted = Vec::new();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            emitted = show(
+                ctx,
+                &mut MembersWindowCtx {
+                    open: &mut open,
+                    join_addr: &mut join_addr,
+                    room_password: &mut room_password,
+                    auto_share: &mut auto_share,
+                    has_file_path: true,
+                    hosting: false,
+                    connected: false,
+                    show_home_join_card: false,
+                    home_joining: false,
+                    marked: false,
+                    auto_net: false,
+                    host_addr: None,
+                    share_secret: String::new(),
+                    current_doc_name: "预算.xlsx".into(),
+                    remote_doc_name: String::new(),
+                    join_err: "协作协议版本不兼容：协作宿主协议代际过旧（宿主为第 1 代，最低要求第 2 代），请升级宿主后加入".into(),
+                    protocol_notice: None,
+                    peers: Vec::new(),
+                },
+            );
+        });
+        assert!(open);
+        assert!(emitted.is_empty());
+
+        // 2. Home join card protocol rejection renders upgrade card cleanly.
+        let _ = ctx.run(raw.clone(), |ctx| {
+            emitted = show(
+                ctx,
+                &mut MembersWindowCtx {
+                    open: &mut open,
+                    join_addr: &mut join_addr,
+                    room_password: &mut room_password,
+                    auto_share: &mut auto_share,
+                    has_file_path: false,
+                    hosting: false,
+                    connected: false,
+                    show_home_join_card: true,
+                    home_joining: false,
+                    marked: false,
+                    auto_net: false,
+                    host_addr: None,
+                    share_secret: String::new(),
+                    current_doc_name: "未命名".into(),
+                    remote_doc_name: String::new(),
+                    join_err: "协作协议版本不兼容：当前客户端协作协议代际（第 3 代）低于房间最低要求（第 4 代），请升级客户端后加入".into(),
+                    protocol_notice: None,
+                    peers: Vec::new(),
+                },
+            );
+        });
+        assert!(open);
+        assert!(emitted.is_empty());
+
+        // 3. Connected adjacent-generation (N <-> N-1) interop renders non-blocking upgrade banner.
+        let notice = sheetcore::sync::negotiate_with_current(
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            1,
+        )
+        .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None);
+        assert!(notice.is_some());
+        let _ = ctx.run(raw, |ctx| {
+            emitted = show(
+                ctx,
+                &mut MembersWindowCtx {
+                    open: &mut open,
+                    join_addr: &mut join_addr,
+                    room_password: &mut room_password,
+                    auto_share: &mut auto_share,
+                    has_file_path: true,
+                    hosting: false,
+                    connected: true,
+                    show_home_join_card: false,
+                    home_joining: false,
+                    marked: false,
+                    auto_net: false,
+                    host_addr: Some("192.168.1.20:7878".into()),
+                    share_secret: String::new(),
+                    current_doc_name: "预算.xlsx".into(),
+                    remote_doc_name: "预算.xlsx".into(),
+                    join_err: String::new(),
+                    protocol_notice: notice.clone(),
+                    peers: vec![MembersPeerRow {
+                        site: 2,
+                        name: "Bob".into(),
+                        color: 2,
                         is_me: true,
                         locked: false,
                         target: Some((0, "Sheet1".into(), 0, 0)),

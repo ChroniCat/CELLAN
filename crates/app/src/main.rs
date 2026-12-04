@@ -215,6 +215,7 @@ pub(crate) enum NoticeAction {
     ReconnectCollab,
     OpenRecovery,
     RestartForUpdate,
+    CheckUpdate,
     OpenAudit,
     TrustExternalLinks,
 }
@@ -3507,6 +3508,9 @@ impl SheetApp {
                     self.doc.load.notice = None;
                     self.restart_for_update_now(ctx);
                 }
+                NoticeAction::CheckUpdate => {
+                    self.check_update();
+                }
                 NoticeAction::OpenAudit => {
                     if switch_to_target(self) {
                         self.open_audit_panel();
@@ -5240,6 +5244,10 @@ impl SheetApp {
             &self.doc.collab.remote,
         );
 
+        let protocol_notice = self
+            .net
+            .as_ref()
+            .and_then(|n| n.protocol_upgrade_notice());
         let actions = members_ui::show(
             ctx,
             &mut members_ui::MembersWindowCtx {
@@ -5259,6 +5267,7 @@ impl SheetApp {
                 current_doc_name,
                 remote_doc_name,
                 join_err,
+                protocol_notice,
                 peers,
             },
         );
@@ -5330,6 +5339,9 @@ impl SheetApp {
                 }
                 members_ui::MembersUiAction::OpenFirewallPort => {
                     self.open_firewall_port();
+                }
+                members_ui::MembersUiAction::CheckUpdate => {
+                    self.check_update();
                 }
                 members_ui::MembersUiAction::JumpToCell {
                     sheet_idx: sh,
