@@ -1359,6 +1359,140 @@ fn extract_struct_field_names<'a>(
     None
 }
 
+/// 词法级提取 `enum <enum_name>` 内指定结构体变体 `<variant_name> { ... }` 的顶层字段 `(name, is_bool)`
+/// 以及简单单标识类型名（自动跳过属性、注释、字符串与已剔除的 `#[cfg(test)]` 字段）。
+fn extract_enum_variant_fields<'a>(
+    parsed: &ParsedSource<'a>,
+    enum_name: &str,
+    variant_name: &str,
+) -> Option<Vec<(&'a str, Option<&'a str>)>> {
+    let tokens = &parsed.tokens;
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if tokens[i].kind == TokenKind::Ident("enum")
+            && tokens[i + 1].kind == TokenKind::Ident(enum_name)
+        {
+            let mut j = i + 2;
+            let mut delim_depth = 0usize;
+            let mut angle_depth = 0usize;
+            let mut open_brace = None;
+            while j < tokens.len() {
+                match tokens[j].kind {
+                    TokenKind::Open(Delim::Brace) if delim_depth == 0 && angle_depth == 0 => {
+                        open_brace = Some(j);
+                        break;
+                    }
+                    TokenKind::Semi if delim_depth == 0 && angle_depth == 0 => break,
+                    TokenKind::Open(_) => delim_depth += 1,
+                    TokenKind::Close(_) => delim_depth = delim_depth.saturating_sub(1),
+                    TokenKind::OtherPunct('<')
+                        if delim_depth == 0 && find_matching_angle_close(tokens, j).is_some() =>
+                    {
+                        angle_depth += 1;
+                    }
+                    TokenKind::OtherPunct('>') if delim_depth == 0 && angle_depth > 0 => {
+                        angle_depth -= 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let Some(enum_open) = open_brace else {
+                i += 2;
+                continue;
+            };
+            let enum_close = find_matching_close(tokens, enum_open)?;
+            let enum_body = &tokens[enum_open + 1..enum_close];
+            let mut v = 0usize;
+            while v < enum_body.len() {
+                v = skip_outer_attributes(enum_body, v);
+                if v >= enum_body.len() {
+                    break;
+                }
+                if enum_body[v].kind == TokenKind::Ident(variant_name)
+                    && enum_body.get(v + 1).map(|t| t.kind) == Some(TokenKind::Open(Delim::Brace))
+                {
+                    let var_open = v + 1;
+                    let var_close = find_matching_close(enum_body, var_open)?;
+                    let var_body = &enum_body[var_open + 1..var_close];
+                    let mut fields = Vec::new();
+                    let mut k = 0usize;
+                    while k < var_body.len() {
+                        k = skip_outer_attributes(var_body, k);
+                        if k >= var_body.len() {
+                            break;
+                        }
+                        if k + 1 < var_body.len() && var_body[k + 1].kind == TokenKind::Colon {
+                            let field_name = match var_body[k].kind {
+                                TokenKind::Ident(name) => Some(name),
+                                _ => None,
+                            };
+                            k += 2;
+                            let type_start = k;
+                            let mut d = 0usize;
+                            let mut a = 0usize;
+                            while k < var_body.len() {
+                                match var_body[k].kind {
+                                    TokenKind::Open(_) => d += 1,
+                                    TokenKind::Close(_) => d = d.saturating_sub(1),
+                                    TokenKind::OtherPunct('<')
+                                        if d == 0 && has_matching_angle_gt(var_body, k) =>
+                                    {
+                                        a += 1;
+                                    }
+                                    TokenKind::OtherPunct('>') if d == 0 && a > 0 => {
+                                        a -= 1;
+                                    }
+                                    TokenKind::Comma if d == 0 && a == 0 => {
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                            let type_tokens = &var_body[type_start..k];
+                            let simple_ty = if type_tokens.len() == 1 {
+                                match type_tokens[0].kind {
+                                    TokenKind::Ident(ty) => Some(ty),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(name) = field_name {
+                                fields.push((name, simple_ty));
+                            }
+                            if k < var_body.len() && var_body[k].kind == TokenKind::Comma {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        k += 1;
+                    }
+                    return Some(fields);
+                }
+                // Skip to next top-level variant comma inside enum body.
+                let mut d = 0usize;
+                while v < enum_body.len() {
+                    match enum_body[v].kind {
+                        TokenKind::Open(_) => d += 1,
+                        TokenKind::Close(_) => d = d.saturating_sub(1),
+                        TokenKind::Comma if d == 0 => {
+                            v += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    v += 1;
+                }
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 检出所有针对 `SheetApp` 的 `impl` 块（涵盖 `impl SheetApp {`、`impl crate::SheetApp {`、
 /// `impl eframe::App for SheetApp {` 及跨行写法；不误报 `impl Trait<SheetApp> for Other`）。
 fn find_impl_sheet_app_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
@@ -2774,6 +2908,115 @@ fn no_new_impl_sheet_app_files_ratchet() {
 }
 
 // ============================================================================
+// 8b. M3c Collaboration Protocol Generation & Hello Flag Governance Ratchet
+// ============================================================================
+
+/// `Msg::Hello` 布尔开关棘轮上限（只减不增；基线 14 个 = 12 基线能力 + 2 可选传输能力）。
+const SYNC_HELLO_BOOL_FLAG_CAP: usize = 14;
+
+#[test]
+fn sync_hello_bool_flag_governance_ratchet() {
+    use sheetcore::sync::{
+        HELLO_CAPABILITY_REGISTRY, HelloFlagKind, PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED,
+    };
+
+    // 1. Protocol generation window invariant: always N and at most N - 1.
+    assert!(
+        PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_MIN_SUPPORTED,
+        "PROTOCOL_GEN_CURRENT ({PROTOCOL_GEN_CURRENT}) must be >= PROTOCOL_GEN_MIN_SUPPORTED ({PROTOCOL_GEN_MIN_SUPPORTED})"
+    );
+    assert!(
+        PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED <= 1,
+        "协议互操作窗口仅允许相邻两代（N 与 N-1）：current={PROTOCOL_GEN_CURRENT}, min={PROTOCOL_GEN_MIN_SUPPORTED}"
+    );
+
+    let root = repo_root();
+    let sync_src =
+        fs::read_to_string(root.join("crates/core/src/sync.rs")).expect("read crates/core/src/sync.rs");
+    let parsed = parse_production_source(&sync_src);
+
+    // 2. All three handshake variants must carry `protocol_gen: u16` and `min_protocol_gen: u16`.
+    for variant in ["ChallengeSalt", "Hello", "Welcome"] {
+        let fields = extract_enum_variant_fields(&parsed, "Msg", variant)
+            .unwrap_or_else(|| panic!("crates/core/src/sync.rs 必须定义 `Msg::{variant} {{ ... }}`"));
+        assert!(
+            fields.iter().any(|&(name, ty)| name == "protocol_gen" && ty == Some("u16")),
+            "Msg::{variant} 必须携带 `protocol_gen: u16` 字段"
+        );
+        assert!(
+            fields.iter().any(|&(name, ty)| name == "min_protocol_gen" && ty == Some("u16")),
+            "Msg::{variant} 必须携带 `min_protocol_gen: u16` 字段"
+        );
+    }
+
+    // 3. Extract all `bool` fields from `Msg::Hello` and verify 1:1 registry coverage & ratchet cap.
+    let hello_fields = extract_enum_variant_fields(&parsed, "Msg", "Hello")
+        .expect("crates/core/src/sync.rs must define `Msg::Hello { ... }`");
+    let actual_bool_flags: Vec<&str> = hello_fields
+        .iter()
+        .filter_map(|&(name, ty)| (ty == Some("bool")).then_some(name))
+        .collect();
+
+    let actual_set: HashSet<&str> = actual_bool_flags.iter().copied().collect();
+    let registry_set: HashSet<&str> = HELLO_CAPABILITY_REGISTRY
+        .iter()
+        .map(|spec| spec.field_name)
+        .collect();
+    assert_eq!(
+        registry_set.len(),
+        HELLO_CAPABILITY_REGISTRY.len(),
+        "`HELLO_CAPABILITY_REGISTRY` 中存在重复的 field_name 登记"
+    );
+
+    let unregistered: Vec<&str> = actual_bool_flags
+        .iter()
+        .copied()
+        .filter(|name| !registry_set.contains(name))
+        .collect();
+    assert!(
+        unregistered.is_empty(),
+        "`Msg::Hello` 出现未在 `HELLO_CAPABILITY_REGISTRY` 登记归类的布尔开关（新协议能力必须归入协议代际号或显式登记为可选传输能力）：{unregistered:?}"
+    );
+
+    let stale_registry: Vec<&str> = HELLO_CAPABILITY_REGISTRY
+        .iter()
+        .map(|spec| spec.field_name)
+        .filter(|name| !actual_set.contains(name))
+        .collect();
+    assert!(
+        stale_registry.is_empty(),
+        "`HELLO_CAPABILITY_REGISTRY` 存在已从 `Msg::Hello` 移除的悬空登记条目，请同步清理：{stale_registry:?}"
+    );
+
+    let optional_flags: Vec<&str> = HELLO_CAPABILITY_REGISTRY
+        .iter()
+        .filter(|spec| matches!(spec.kind, HelloFlagKind::OptionalTransport))
+        .map(|spec| spec.field_name)
+        .collect();
+    assert_eq!(
+        optional_flags,
+        vec!["binary_v3", "compact_v3"],
+        "仅允许真正的可选传输/帧编码能力标记为 OptionalTransport"
+    );
+
+    let actual = actual_bool_flags.len();
+    assert!(
+        actual <= SYNC_HELLO_BOOL_FLAG_CAP,
+        "`Msg::Hello` 布尔开关数超限：actual={actual} > cap={SYNC_HELLO_BOOL_FLAG_CAP}（flags={actual_bool_flags:?}）"
+    );
+    if actual < SYNC_HELLO_BOOL_FLAG_CAP {
+        if strict_ratchet_enabled() {
+            panic!(
+                "严格棘轮模式（CELLAN_ARCH_STRICT_RATCHET=1）检测到 `Msg::Hello` 布尔开关已进一步收敛（actual={actual} < cap={SYNC_HELLO_BOOL_FLAG_CAP}），请同步收紧 `SYNC_HELLO_BOOL_FLAG_CAP`"
+            );
+        }
+        eprintln!(
+            "[arch-ratchet] `sync_hello_bool_flags` 已低于上限（{actual} / {SYNC_HELLO_BOOL_FLAG_CAP}），可及时收紧 `SYNC_HELLO_BOOL_FLAG_CAP`"
+        );
+    }
+}
+
+// ============================================================================
 // 9. Parser, Matcher & Ratchet Engine Self-Tests
 // ============================================================================
 
@@ -3185,4 +3428,50 @@ mod tests {
         1,
         "expected 1 production `ParkedDoc` identifier (excluding comment, string, and #[cfg(test)]), got {parked_hits:?}"
     );
+}
+
+#[test]
+fn guard_engine_m3c_enum_variant_bool_field_extractor() {
+    let src = r#"
+// enum Msg { Hello { fake_in_comment: bool } }
+const NOTE: &str = "enum Msg { Hello { fake_in_str: bool } }";
+
+pub enum Msg {
+    Challenge { nonce: u64 },
+    Hello {
+        site: u32,
+        #[serde(default)]
+        protocol_gen: u16,
+        #[serde(default)]
+        min_protocol_gen: u16,
+        #[serde(default, rename = "cell_shifts_v2")]
+        cell_shifts: bool,
+        #[serde(default)]
+        binary_v3: bool,
+        #[cfg(test)]
+        test_only_flag: bool,
+        payload: Vec<(u32, bool)>,
+    },
+    Bye { site: u32 },
+}
+"#;
+    let parsed = parse_production_source(src);
+    let fields = extract_enum_variant_fields(&parsed, "Msg", "Hello")
+        .expect("must extract fields of Msg::Hello");
+    assert_eq!(
+        fields,
+        vec![
+            ("site", Some("u32")),
+            ("protocol_gen", Some("u16")),
+            ("min_protocol_gen", Some("u16")),
+            ("cell_shifts", Some("bool")),
+            ("binary_v3", Some("bool")),
+            ("payload", None),
+        ]
+    );
+    let bools: Vec<&str> = fields
+        .iter()
+        .filter_map(|&(name, ty)| (ty == Some("bool")).then_some(name))
+        .collect();
+    assert_eq!(bools, vec!["cell_shifts", "binary_v3"]);
 }
