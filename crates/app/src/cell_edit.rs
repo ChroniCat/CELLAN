@@ -430,11 +430,8 @@ impl SheetApp {
         let shared_cells_only = self.only_shared_cell_edits() && self.net.as_ref().is_some_and(|n| !n.hosting)
             && !self.cse_pending;
         let link_count = self.wb.links.len();
-        // 编辑结束（或退回重试）都清掉点选引用的细框
-        self.pick_rect = None;
-        self.pick_anchor = None;
-        self.pick_header_axis = None;
-        self.pick_span = None;
+        // 编辑结束（或退回重试）都清掉点选引用的细框与拖拽状态
+        self.clear_formula_pick_state();
         // 用户在警告框里点了“是”：这一笔跳过验证（一次性）
         let force = std::mem::replace(&mut self.dv_force_once, false);
         let cse_requested = std::mem::replace(&mut self.cse_pending, false);
@@ -980,10 +977,7 @@ impl SheetApp {
     /// 公式相对活动单元格自动偏移，跳过筛选隐藏行，保持当前选区不变且合并为单步撤销。
     pub(crate) fn commit_edit_fill_selection(&mut self) -> bool {
         self.return_to_edit_origin();
-        self.pick_rect = None;
-        self.pick_anchor = None;
-        self.pick_header_axis = None;
-        self.pick_span = None;
+        self.clear_formula_pick_state();
         self.cse_pending = false;
         let force = std::mem::replace(&mut self.dv_force_once, false);
         let Some(ed) = self.editing.take() else {
@@ -1324,10 +1318,7 @@ impl SheetApp {
         self.editing = None;
         self.cse_pending = false;
         self.edit_picked_books.clear();
-        self.pick_rect = None;
-        self.pick_anchor = None;
-        self.pick_header_axis = None;
-        self.pick_span = None;
+        self.clear_formula_pick_state();
         self.release_lock();
     }
 
