@@ -3481,6 +3481,7 @@ impl SheetApp {
                 );
 
                 // 拖放文件夹悬停反馈：在开放画布内叠加高对比边框与提示条（纯绘制不影响面板宽度）
+                let live_drop_pos = self.drop_pointer_pos(ctx);
                 let hovering_dir_on_ai = !self.ai.busy
                     && ctx.input(|i| {
                         if i.raw.hovered_files.is_empty() {
@@ -3491,11 +3492,8 @@ impl SheetApp {
                             .hovered_files
                             .iter()
                             .any(|f| f.path.as_ref().is_some_and(|p| p.is_dir()));
-                        let pointer_in_panel = i
-                            .pointer
-                            .hover_pos()
-                            .or_else(|| i.pointer.interact_pos())
-                            .is_some_and(|p| panel_rect.contains(p));
+                        let pointer_in_panel =
+                            live_drop_pos.is_some_and(|p| panel_rect.contains(p));
                         let has_unknown_over_panel = pointer_in_panel
                             && i.raw.hovered_files.iter().any(|f| f.path.is_none());
                         has_dir || has_unknown_over_panel

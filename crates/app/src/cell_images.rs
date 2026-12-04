@@ -112,7 +112,7 @@ pub(super) fn check_shared_asset(asset: &CellImage) -> Result<()> {
     Ok(())
 }
 
-fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
+pub(super) fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
     ensure!(data.len() <= LIMIT, "图片大于 32 MiB");
     let (ext, width, height) = image_header(&data)?;
     Ok(CellImage {
@@ -124,6 +124,39 @@ fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
     })
 }
 
+pub(super) fn allocate_cell_image_id(wb: &sheetcore::Workbook, asset: &CellImage) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(asset.data.as_slice());
+    hash.update(asset.alt.as_bytes());
+    let base_id = format!("ID_{}", hex::encode_upper(&hash.finalize()[..16]));
+    let mut id = base_id.clone();
+    let mut suffix = 1u32;
+    while wb
+        .cell_images
+        .get(&id)
+        .is_some_and(|existing| existing.data.as_slice() != asset.data.as_slice())
+    {
+        id = format!("{base_id}_{suffix}");
+        suffix = suffix.saturating_add(1);
+    }
+    id
+}
+
+pub(super) fn load_cell_image_file(path: &std::path::Path) -> Result<CellImage> {
+    ensure!(
+        std::fs::metadata(path)?.len() <= LIMIT as u64,
+        "图片大于 32 MiB"
+    );
+    make_asset(
+        std::fs::read(path)?,
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 impl SheetApp {
     pub(super) fn choose_cell_image(&mut self) {
         if !self.write_preflight(&[self.sel], "插入单元格图片")
@@ -131,30 +164,17 @@ impl SheetApp {
         {
             return;
         }
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(paths) = rfd::FileDialog::new()
             .add_filter(
                 "图片",
                 &[
                     "png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "ico", "webp",
                 ],
             )
-            .pick_file()
+            .pick_files()
         {
-            let result = (|| -> Result<()> {
-                ensure!(
-                    std::fs::metadata(&path)?.len() <= LIMIT as u64,
-                    "图片大于 32 MiB"
-                );
-                self.insert_cell_image(make_asset(
-                    std::fs::read(&path)?,
-                    path.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                )?)
-            })();
-            if let Err(e) = result {
-                self.status = e.to_string();
+            if !paths.is_empty() {
+                self.insert_cell_image_files_at(&paths, self.sel);
             }
         }
     }
@@ -184,18 +204,24 @@ impl SheetApp {
         Some(submitted)
     }
 
+    #[cfg(test)]
     pub(super) fn insert_cell_image(&mut self, asset: CellImage) -> Result<()> {
-        use sha2::{Digest, Sha256};
+        self.insert_cell_image_at(self.sel, asset)
+    }
+
+    pub(super) fn insert_cell_image_at(
+        &mut self,
+        target: (u32, u32),
+        asset: CellImage,
+    ) -> Result<()> {
+        let target = self.merge_anchor_at(target.0, target.1);
         ensure!(
             !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入单元格图片")
-                && self.write_preflight(&[self.sel], "插入单元格图片"),
+                && self.write_preflight(&[target], "插入单元格图片"),
             "{}",
             self.status
         );
-        let mut hash = Sha256::new();
-        hash.update(asset.data.as_slice());
-        hash.update(asset.alt.as_bytes());
-        let id = format!("ID_{}", hex::encode_upper(&hash.finalize()[..16]));
+        let id = allocate_cell_image_id(&self.wb, &asset);
         let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
         let existed = self.wb.cell_images.contains_key(&id);
         let cell = sheetcore::model::Cell {
@@ -207,7 +233,7 @@ impl SheetApp {
             self.wb.cell_images.insert(id, asset);
             self.wb
                 .sheet_mut(self.sheet_idx)
-                .set(self.sel.0, self.sel.1, cell);
+                .set(target.0, target.1, cell);
             ensure!(
                 self.submit_room_paste(original, false, false),
                 "{}",
@@ -218,12 +244,12 @@ impl SheetApp {
         self.wb.cell_images.insert(id.clone(), asset.clone());
         let batch = sheetcore::tx::CellBatchIntent {
             sheet: self.sheet_idx,
-            writes: vec![sheetcore::tx::CellWrite::cell(self.sel.0, self.sel.1, cell)],
+            writes: vec![sheetcore::tx::CellWrite::cell(target.0, target.1, cell)],
         };
         match self.execute_cell_batch_tx(
             batch,
             Some("插入单元格图片".into()),
-            (self.sheet_idx, self.sel.0, self.sel.1),
+            (self.sheet_idx, target.0, target.1),
         ) {
             Ok((entry_id, _)) => {
                 self.wb.retired_cell_images.remove(&id);
@@ -232,12 +258,161 @@ impl SheetApp {
                 }
             }
             Err(e) => {
-                if !existed { self.wb.cell_images.remove(&id); }
+                if !existed {
+                    self.wb.cell_images.remove(&id);
+                }
                 anyhow::bail!("{e:?}");
             }
         }
         self.status = "已插入单元格图片".into();
         Ok(())
+    }
+
+    /// 批量从本地图片文件嵌入到目标单元格起连续可见行（`DISPIMG`）。返回成功插入的图片数。
+    pub(super) fn insert_cell_image_files_at(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        anchor: (u32, u32),
+    ) -> usize {
+        if paths.is_empty()
+            || self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入单元格图片")
+        {
+            return 0;
+        }
+        let mut loaded = Vec::with_capacity(paths.len());
+        let mut first_err: Option<String> = None;
+        for path in paths {
+            match load_cell_image_file(path) {
+                Ok(asset) => loaded.push(asset),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        if loaded.is_empty() {
+            if let Some(err) = first_err {
+                self.status = err;
+            }
+            return 0;
+        }
+
+        // 计算目标连续可见行（尊重合并单元格高度，避免覆盖同一合并区）
+        let mut targets = Vec::with_capacity(loaded.len());
+        let mut cur_r = anchor.0.min(1_048_575);
+        let col = anchor.1.min(16_383);
+        for _ in 0..loaded.len() {
+            let (mr1, mc1, mr2, _) = self
+                .merge_rect_at(cur_r, col)
+                .unwrap_or((cur_r, col, cur_r, col));
+            targets.push((mr1, mc1));
+            let next_start = mr2.saturating_add(1);
+            if next_start > 1_048_575 {
+                break;
+            }
+            match self.wb.sheet(self.sheet_idx).rows.next_visible(next_start) {
+                Some(nr) if nr <= 1_048_575 => cur_r = nr,
+                _ => break,
+            }
+        }
+        if targets.is_empty() || !self.write_preflight(&targets, "插入单元格图片") {
+            return 0;
+        }
+        let count = loaded.len().min(targets.len());
+        loaded.truncate(count);
+        targets.truncate(count);
+
+        let failed = paths.len().saturating_sub(count);
+        let first_target = targets[0];
+
+        if self.net.is_some() || self.room_lost {
+            let original = self.wb.clone();
+            for (&target, asset) in targets.iter().zip(loaded.into_iter()) {
+                let id = allocate_cell_image_id(&self.wb, &asset);
+                let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
+                let cell = sheetcore::model::Cell {
+                    formula: Some(formula.into()),
+                    value: sheetcore::model::Value::Text(asset.alt.clone().into()),
+                };
+                self.wb.cell_images.insert(id, asset);
+                self.wb
+                    .sheet_mut(self.sheet_idx)
+                    .set(target.0, target.1, cell);
+            }
+            if !self.submit_room_paste(original, false, false) {
+                return 0;
+            }
+            self.sel = first_target;
+            self.sel_end = first_target;
+            self.extra_sel.clear();
+            self.pic_sel = None;
+            self.chart_sel = None;
+            self.tb_sel = None;
+            self.status = if count == 1 && failed == 0 {
+                format!(
+                    "已将图片嵌入单元格 {}",
+                    crate::cell_name(first_target.0, first_target.1)
+                )
+            } else if failed == 0 {
+                format!(
+                    "已从 {} 起嵌入 {} 张单元格图片",
+                    crate::cell_name(first_target.0, first_target.1),
+                    count
+                )
+            } else {
+                format!(
+                    "已从 {} 起嵌入 {} 张单元格图片（{} 张失败）",
+                    crate::cell_name(first_target.0, first_target.1),
+                    count,
+                    failed
+                )
+            };
+            return count;
+        }
+
+        let mut inserted = 0usize;
+        for (&target, asset) in targets.iter().zip(loaded.into_iter()) {
+            match self.insert_cell_image_at(target, asset) {
+                Ok(()) => inserted += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        if inserted > 0 {
+            self.sel = first_target;
+            self.sel_end = first_target;
+            self.extra_sel.clear();
+            self.pic_sel = None;
+            self.chart_sel = None;
+            self.tb_sel = None;
+            let total_failed = paths.len().saturating_sub(inserted);
+            self.status = if inserted == 1 && total_failed == 0 {
+                format!(
+                    "已将图片嵌入单元格 {}（可撤销）",
+                    crate::cell_name(first_target.0, first_target.1)
+                )
+            } else if total_failed == 0 {
+                format!(
+                    "已从 {} 起嵌入 {} 张单元格图片（可撤销）",
+                    crate::cell_name(first_target.0, first_target.1),
+                    inserted
+                )
+            } else {
+                format!(
+                    "已从 {} 起嵌入 {} 张单元格图片（{} 张失败，可撤销）",
+                    crate::cell_name(first_target.0, first_target.1),
+                    inserted,
+                    total_failed
+                )
+            };
+        } else if let Some(err) = first_err {
+            self.status = err;
+        }
+        inserted
     }
     pub(super) fn enable_image_links(&mut self) {
         self.image_links.allowed.insert(self.doc_uid);

@@ -22,6 +22,22 @@ pub(crate) use geometry::{
 };
 use super::*;
 
+/// 上一帧网格视口的轻量命中快照（O(1) 拷贝），供帧首 OS 文件拖放把落点坐标精确映射到目标单元格。
+pub(crate) struct GridHitSnapshot {
+    pub(crate) doc_uid: u64,
+    pub(crate) sheet_idx: usize,
+    pub(crate) rect: Rect,
+    pub(crate) content_rect: Rect,
+    pub(crate) header: egui::Vec2,
+    pub(crate) body: egui::Pos2,
+    pub(crate) frozen: (u32, u32),
+    pub(crate) scroll: egui::Vec2,
+    pub(crate) split_scroll: egui::Vec2,
+    pub(crate) split: bool,
+    pub(crate) page: Option<std::sync::Arc<PageGeo>>,
+    pub(crate) zoom: f32,
+}
+
 /// 表头按行、起始列排序，绘制可见单元格时无需逐个遍历工作表中的所有表格。
 struct FilterHeaders {
     ranges: Vec<CellRect>,
@@ -1781,6 +1797,20 @@ impl SheetApp {
             egui::pos2(origin.x + head_w, origin.y + hh),
             egui::pos2(origin.x + avail.x, origin.y + avail.y),
         );
+        self.last_grid_hit = Some(GridHitSnapshot {
+            doc_uid: self.doc_uid,
+            sheet_idx: self.sheet_idx,
+            rect: resp.rect,
+            content_rect: grid_content_rect,
+            header: egui::vec2(head_w, hh),
+            body: egui::pos2(body_x, body_y),
+            frozen: (fy, fx),
+            scroll: egui::vec2(off_x, off_y),
+            split_scroll: egui::vec2(split_off_x, split_off_y),
+            split: is_split,
+            page: pg.clone(),
+            zoom: self.zoom,
+        });
         let sel_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
         let hit_zones = SelectionHitZones::new(sel_box, sel_clip);
         if !readonly && self.editing.is_none() {
@@ -2409,11 +2439,160 @@ impl SheetApp {
             }
         }
 
+        self.draw_image_drop_hover_overlay(ctx, &view, grid_content_rect, &painter);
+
         if !dump.is_empty() {
             self.dump_accum.push_str(&dump.join("\n"));
             self.dump_accum.push_str("
 ");
         }
+    }
+
+    /// 用上一帧网格视口快照把窗口逻辑坐标映射到命中单元格（合并单元格归位到左上锚点）。
+    pub(crate) fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)> {
+        let snap = self.last_grid_hit.as_ref()?;
+        if snap.doc_uid != self.doc_uid
+            || snap.sheet_idx != self.sheet_idx
+            || !snap.content_rect.contains(pos)
+        {
+            return None;
+        }
+        let (cols, rows) = self.view_axes();
+        let view = GridViewport::new(
+            snap.rect,
+            snap.header,
+            snap.body,
+            (&cols, &rows),
+            snap.frozen,
+            snap.scroll,
+            snap.split_scroll,
+            snap.split,
+            snap.page.as_deref(),
+            snap.zoom,
+        );
+        let r = view.y.index_at(pos.y).min(1_048_575);
+        let c = view.x.index_at(pos.x).min(16_383);
+        Some(self.merge_anchor_at(r, c))
+    }
+
+    /// 拖入图片悬停在表格上方时的实时落点高亮与操作提示条（纯扩展名判定，零磁盘/网络盘 I/O）。
+    fn draw_image_drop_hover_overlay(
+        &self,
+        ctx: &egui::Context,
+        view: &GridViewport<'_>,
+        grid_content_rect: Rect,
+        painter: &egui::Painter,
+    ) {
+        if self.dialog_modal || self.show_start || self.backstage {
+            return;
+        }
+        let hovered_img_count = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .filter(|f| {
+                    f.path
+                        .as_deref()
+                        .is_some_and(crate::canvas_objects::is_supported_image_path)
+                        || f.mime.starts_with("image/")
+                })
+                .count()
+        });
+        if hovered_img_count == 0 {
+            return;
+        }
+        let drop_pos = self.drop_pointer_pos(ctx);
+        // 若用户同时拖着文件夹且指针落在 AI 侧边栏内，由 AI 面板自行绘制挂载提示，不重叠提示条
+        if self.ai.open
+            && self
+                .ai
+                .ai_panel_rect
+                .is_some_and(|r| drop_pos.is_some_and(|p| r.contains(p)))
+        {
+            return;
+        }
+
+        let target = drop_pos
+            .filter(|p| grid_content_rect.contains(*p))
+            .map(|p| {
+                let r = view.y.index_at(p.y).min(1_048_575);
+                let c = view.x.index_at(p.x).min(16_383);
+                self.merge_anchor_at(r, c)
+            })
+            .unwrap_or(self.sel);
+        let (mr1, mc1, mr2, mc2) = self
+            .merge_rect_at(target.0, target.1)
+            .unwrap_or((target.0, target.1, target.0, target.1));
+        let pal = theme::palette();
+        let clip_painter = painter.with_clip_rect(grid_content_rect);
+
+        let cell_rect = Rect::from_min_max(
+            egui::pos2(view.x.position(mc1), view.y.position(mr1)),
+            egui::pos2(view.x.end_position(mc2), view.y.end_position(mr2)),
+        );
+        if cell_rect.intersects(grid_content_rect) {
+            clip_painter.rect_filled(cell_rect, 2.0_f32, pal.accent_tint.gamma_multiply(0.55));
+            clip_painter.rect_stroke(
+                cell_rect,
+                2.0_f32,
+                Stroke::new(2.0_f32, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        if grid_content_rect.width() <= 140.0 || grid_content_rect.height() <= 72.0 {
+            return;
+        }
+        let shift_embed = self.drop_shift_held(ctx);
+        let cell_label = cell_name(mr1, mc1);
+        let title = match (shift_embed, hovered_img_count) {
+            (true, 1) => format!("松手将图片嵌入单元格 {cell_label}"),
+            (true, n) => format!("松手将 {n} 张图片嵌入 {cell_label} 起"),
+            (false, 1) => format!("松手插入图片到 {cell_label}"),
+            (false, n) => format!("松手插入 {n} 张图片到 {cell_label} 起"),
+        };
+        let subtitle = if shift_embed {
+            "松开 Shift 改为浮动图片"
+        } else {
+            "按住 Shift 嵌入单元格（随行排序筛选）"
+        };
+
+        let banner_w = (grid_content_rect.width() - 32.0).clamp(210.0, 320.0);
+        let banner_h = 52.0;
+        let banner_rect = Rect::from_center_size(
+            egui::pos2(
+                grid_content_rect.center().x,
+                (grid_content_rect.top() + 38.0).min(grid_content_rect.center().y),
+            ),
+            Vec2::new(banner_w, banner_h),
+        );
+        clip_painter.rect(
+            banner_rect,
+            10.0_f32,
+            pal.dialog_bg,
+            Stroke::new(1.5_f32, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(
+            egui::pos2(banner_rect.left() + 22.0, banner_rect.center().y),
+            Vec2::splat(18.0),
+        );
+        ui_icons::draw(&clip_painter, icon_rect, Icon::Image, pal.accent);
+        ui_kit::paint_medium(
+            &clip_painter,
+            egui::pos2(banner_rect.left() + 40.0, banner_rect.center().y - 8.0),
+            Align2::LEFT_CENTER,
+            &title,
+            12.5,
+            pal.text,
+        );
+        clip_painter.text(
+            egui::pos2(banner_rect.left() + 40.0, banner_rect.center().y + 10.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            FontId::proportional(11.0),
+            pal.text_weak,
+        );
     }
 
     fn pointer_over_canvas_object(
