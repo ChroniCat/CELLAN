@@ -4829,3 +4829,90 @@ fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
         "=XLOOKUP(F2,[客户台账.xlsx]Sheet1!$A:$A,[客户台账.xlsx]Sheet1!$B:$B)"
     );
 }
+
+#[test]
+fn multi_currency_dialog_ribbon_input_and_roundtrip() {
+    let _env = crate::test_env::TestEnv::new("multi_currency_e2e");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    // 1) 手动输入多币种金额自动识别为可计算数值 + 标准格式
+    for (row, input, expected_num, expected_prefix) in [
+        (0u32, "HK$1,234.50", 1234.5, "HK$"),
+        (1, "₩50,000", 50000.0, "₩"),
+        (2, "CHF 2,500.00", 2500.0, "CHF "),
+        (3, "(USD 800.25)", -800.25, "(USD "),
+    ] {
+        app.sel = (row, 0);
+        app.sel_end = (row, 0);
+        app.begin_edit(Some(input.into()));
+        assert!(app.commit_edit(None), "提交 {input} 失败");
+        assert_eq!(app.wb.sheet(0).value(row, 0), Value::Number(expected_num));
+        let st = app.wb.styles.get(app.wb.sheet(0).style_of(row, 0));
+        let shown = sheetcore::style::format_value(&Value::Number(expected_num), &st.format);
+        assert!(
+            shown.starts_with(expected_prefix),
+            "{input} 显示应以 {expected_prefix} 开头，实际：{shown} (fmt={})",
+            st.format
+        );
+    }
+
+    // 2) Ribbon 快捷币种下拉（会计 / 货币 / 无符号 / 更多格式）+ NumberFormat 标签展示
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(9876.5), formula: None });
+    app.ribbon_action("AccountingCur:HKD", &ctx);
+    assert!(app.unhandled_action.is_none());
+    let hkd_fmt = app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).format.clone();
+    assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("会计 (HKD)"));
+    let split = sheetcore::style::format_accounting_split(
+        app.wb.date_system,
+        &Value::Number(9876.5),
+        &hkd_fmt,
+    )
+    .expect("港币会计格式应触发左右贴边拆分");
+    assert!(split.0.contains("HK$"), "会计左段应含 HK$: {split:?}");
+
+    // 打开 Ctrl+1 必须准确回显为「会计专用」(cat=3) + HKD，不能误判为「分数」(cat=7)
+    app.open_format_dialog();
+    assert_eq!(app.fmt_num_cat, 3);
+    assert_eq!(
+        sheetcore::currency::get(app.fmt_num_sym).code,
+        "HKD"
+    );
+    assert_eq!(app.fmt_num_dec, 2);
+
+    // 无头渲染 Ctrl+1 对话框（货币 / 会计专用）不应 panic
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    app.fmt_num_cat = 2;
+    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    app.cancel_format_dialog();
+
+    // Ribbon 快捷货币格式（AED / GBP / JPY）+ MoreAccountingFormats / MoreCurrencyFormats
+    app.ribbon_action("CurrencyCur:AED", &ctx);
+    assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("货币 (AED)"));
+    app.open_format_dialog();
+    assert_eq!(app.fmt_num_cat, 2);
+    assert_eq!(sheetcore::currency::get(app.fmt_num_sym).code, "AED");
+    app.cancel_format_dialog();
+
+    app.ribbon_action("AccountingCur:NONE", &ctx);
+    assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("会计（无符号）"));
+    app.open_format_dialog();
+    assert_eq!(app.fmt_num_cat, 3);
+    assert_eq!(app.fmt_num_sym, sheetcore::currency::CURRENCY_NONE_IDX);
+    app.cancel_format_dialog();
+
+    app.ribbon_action("MoreCurrencyFormats", &ctx);
+    assert!(app.fmt_dlg && app.fmt_num_cat == 2);
+    app.cancel_format_dialog();
+
+    app.ribbon_action("MoreAccountingFormats", &ctx);
+    assert!(app.fmt_dlg && app.fmt_num_cat == 3);
+    app.cancel_format_dialog();
+}

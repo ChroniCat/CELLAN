@@ -1080,7 +1080,11 @@ pub(crate) mod tests {
                 || a.starts_with("fith:")
                 || a.starts_with("scale:")
                 || a.starts_with("TableTotalsFn:")
-                || a.starts_with("InsertShape:");
+                || a.starts_with("InsertShape:")
+                || a.strip_prefix("AccountingCur:")
+                    .is_some_and(|code| sheetcore::currency::find_by_code(code).is_some())
+                || a.strip_prefix("CurrencyCur:")
+                    .is_some_and(|code| sheetcore::currency::find_by_code(code).is_some());
             if !known {
                 missing.push(a);
             }
