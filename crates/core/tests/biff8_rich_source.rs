@@ -930,14 +930,21 @@ fn dictionary_and_sheet_copies_keep_equal_text_with_distinct_source_fonts_and_gu
             "row {row}"
         );
     }
-    // Replace with identical display text via both editing APIs. Sources must travel
+    // Replace with identical display text via controlled editing API. Sources must travel
     // with the incoming value even when logical comparison reports equality.
     let mut reopened = xlsx::load(&path).unwrap();
     let double = reopened.sheets[1].value(0, 0);
     reopened.sheets[1].set(0, 0, cell(Value::Text("日本".into())));
-    reopened.sheets[2].get_mut(0, 0).unwrap().value = double.clone();
+    assert!(!reopened.sheets[1].rich.contains_key(&(0, 0)));
+    assert!(reopened.sheets[1].rich_dirty);
+    reopened.sheets[2].set(0, 0, cell(double.clone()));
+    assert!(reopened.sheets[2].rich.contains_key(&(0, 0)));
+    assert!(reopened.sheets[2].edited);
     // B1 on Import2 was a number and had neither rich runs nor a source resource.
-    reopened.sheets[3].get_mut(0, 1).unwrap().value = double;
+    reopened.sheets[3].set(0, 1, cell(double));
+    assert!(reopened.sheets[3].rich.contains_key(&(0, 1)));
+    assert!(reopened.sheets[3].rich_dirty);
+    assert_eq!(reopened.sheets[2].rich.get(&(0, 0)), reopened.sheets[3].rich.get(&(0, 1)));
     xlsx::save_atomic(&path, &reopened).unwrap();
     assert_eq!(texts(&path, 0), seen);
     assert_eq!(texts(&path, 1)[&(0, 0)], plain);

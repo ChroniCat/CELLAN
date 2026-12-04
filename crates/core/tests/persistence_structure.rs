@@ -27,12 +27,16 @@ fn foreign_structural_fast_path_agrees_with_the_reference_rewriter() {
     for name in ["数据", "O'Brien!明细", "Sales", "Not present"] {
         let mut sheet = Sheet::new("Other");
         for (i, src) in original.iter().enumerate() {
-            // Both set() and an existing cell mutated via get_mut() can add a reference.
+            // Both direct formula set() and replacing an existing plain cell with a formula add a reference.
             let r = 300 * i as u32;
             let mut cell = number(1.0);
-            if i % 2 == 0 { cell.formula = Some((*src).into()); }
-            sheet.set(r, 0, cell);
-            if i % 2 == 1 { sheet.get_mut(r, 0).unwrap().formula = Some((*src).into()); }
+            if i % 2 == 0 {
+                cell.formula = Some((*src).into());
+                sheet.set(r, 0, cell);
+            } else {
+                sheet.set(r, 0, cell);
+                sheet.set(r, 0, Cell { value: Value::Number(1.0), formula: Some((*src).into()) });
+            }
         }
         let shift = sheetcore::refs::Shift {
             target_sheet: name.into(), own_sheet: sheet.name.clone(), n: 2, ..Default::default()

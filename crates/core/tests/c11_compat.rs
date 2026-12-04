@@ -24,9 +24,7 @@ fn external_three_d_reference_keeps_formula_and_recalculates_after_open_save_rel
     );
 
     // 清空缓存重算：必须依靠外部链接三维求和主动算回 60
-    if let Some(c) = wb.sheets[0].get_mut(0, 0) {
-        c.value = Value::Number(0.0);
-    }
+    wb.sheets[0].set_formula_cache(0, 0, Value::Number(0.0));
     recalc_all_force(&mut wb);
     let cell = wb.sheets[0].get(0, 0).unwrap();
     assert_eq!(cell.formula.as_deref(), Some("=SUM([1]First:Third!A1)"));

@@ -1680,17 +1680,7 @@ fn parse_biff_worksheet_slot(
                 &mut formula_scratch,
             ) {
                 Ok(f) => {
-                    let arc: Arc<str> = f.into();
-                    if !sh.set_formula_in_place(r, c, arc.clone()) {
-                        sh.set(
-                            r,
-                            c,
-                            Cell {
-                                value: Value::Empty,
-                                formula: Some(arc),
-                            },
-                        );
-                    }
+                    sh.load_shared_formula(r, c, f.into());
                 }
                 Err(err) => {
                     formulas_complete = false;
@@ -1707,18 +1697,7 @@ fn parse_biff_worksheet_slot(
                     &mut formula_scratch,
                 ) {
                     Ok(f) => {
-                        if let Some(existing) = sh.get_mut(r, c) {
-                            existing.formula = Some(f.into());
-                        } else {
-                            sh.set(
-                                r,
-                                c,
-                                Cell {
-                                    value: Value::Empty,
-                                    formula: Some(f.into()),
-                                },
-                            );
-                        }
+                        sh.load_array_formula(r, c, f.into());
                     }
                     Err(err) => {
                         formulas_complete = false;
