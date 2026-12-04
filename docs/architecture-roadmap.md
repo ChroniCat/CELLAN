@@ -113,7 +113,7 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
 
 ---
 
-### M3 — 统一属性传递、事务提交与协作协议（拆为三个独立验收阶段）
+### M3 — 统一属性传递、事务提交与协作协议（已完成，三条独立验收线合并落盘）
 
 #### M3a：统一单元格属性传递规则（`CellTransferPolicy`）
 - 建立声明式属性参与契约矩阵，覆盖数值、公式、样式、数据验证、条件格式、富文本、批注、超链接、合并区域、动态数组在“普通粘贴 / 仅值 / 仅格式 / 填充 / 剪切移动 / 自动扩表”中的明确语义。
@@ -122,10 +122,10 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
   - `CellTransferPlan`（实际源/目标范围映射与筛选可见行过滤）；
   - 执行器（保留大表稀疏、区间合并与 CoW 批处理高性能路径，禁止将百万格粘贴强行展开为百万个重型对象）。
 
-**M3a 验收标准**：
-- [ ] 普通、小块、大块、稀疏、跨表、筛选粘贴与拖动/填充/扩表在相同语义下结果一致。
-- [ ] 自动扩表保留已有独立数据验证；新增单元格属性时具备编译期或守卫提醒机制。
-- [ ] 大范围粘贴耗时与峰值内存通过 M0 基准验证。
+**M3a 验收标准**（实测汇总：`crates/core/src/transfer.rs` 编译期穷尽 10 类 `CellAttribute` × 20 类 `TransferOpKind` 无通配契约矩阵，扫描线 `fill_missing_dv_mask` 兜底无序/跨行重叠 DV，7 大入口收敛，`undo_paste_500k` `cow_batch=11.76ms` / `xmlss_parse_sparse_100k=5.61ms` 优于 M0 基线）：
+- [x] 普通、小块、大块、稀疏、跨表、筛选粘贴与拖动/填充/扩表在相同语义下结果一致。
+- [x] 自动扩表保留已有独立数据验证；新增单元格属性时具备编译期或守卫提醒机制。
+- [x] 大范围粘贴耗时与峰值内存通过 M0 基准验证。
 
 #### M3b：统一事务提交产物、AI 写入与协作广播
 - 当前 AI 写入（`ai_sandbox/host_ops.rs`、`ai_agent.rs`）虽已调用 `execute_cell_batch_tx_opts()`，但因 `tx_exec` 从 `RecalcScope::Cells` 推导广播且覆盖不到纯样式修改，被迫传 `broadcast_touched = false` 并在外部手拼广播。
@@ -138,10 +138,10 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
   6. 协作同步载荷（**不再由 `RecalcScope` 反推**，延迟重算不丢广播）
 - 明确区分**本地提交**、**协作宿主确认**、**远端应用**三个状态，覆盖锁冲突、断网草稿、重连与幂等重放。
 
-**M3b 验收标准**：
-- [ ] 普通批量编辑与 AI 批量编辑共享统一事务提交与广播路径。
-- [ ] 仅样式修改、同值覆盖、延迟重算、空变更操作在撤销、保存、协作三端语义完全一致。
-- [ ] 被协作拒绝的操作不落盘已确认撤销记录；重复消息幂等；本地执行与协作回放最终状态等价。
+**M3b 验收标准**（实测汇总：`TxCommit` 分离 `changes`/`collab_sync`/`effects`/`delta`/`delivery`，`ai_agent.rs`/`ai_sandbox/host_ops.rs`/`cell_edit.rs`/`rich_edit.rs` 统一经 `tx_exec` 广播，`app_undo_push_raw_prod` `30 → 29`，新增 `m3b_guardrail_no_manual_ai_cell_batch_broadcast_bypass` 纳入发版门禁，`app_ai_set_cells_footprint_500x1500styles` 零退化）：
+- [x] 普通批量编辑与 AI 批量编辑共享统一事务提交与广播路径。
+- [x] 仅样式修改、同值覆盖、延迟重算、空变更操作在撤销、保存、协作三端语义完全一致。
+- [x] 被协作拒绝的操作不落盘已确认撤销记录；重复消息幂等；本地执行与协作回放最终状态等价。
 
 #### M3c：协作协议代际治理与历史开关退役（独立分支、独立验收）
 - 将兼容性清晰拆成三层：**产品版本**（展示/更新）、**协作协议代际**（支持 `N` 与 `N-1` 互操作，主动淘汰陈旧代际）、**用户文件格式**（长期保护历史 XLS/XLSX 读取）。
@@ -149,6 +149,11 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
   1. **Step 1**：引入协议代际号，保留旧兼容逻辑，对即将淘汰的旧客户端给出明确升级引导；
   2. **Step 2**：宿主与客户端正式执行最低协议代际检查（覆盖首连、重连、宿主切换），拒绝协作的同时保护旧客户端本地编辑、未同步数据及独立升级通道；
   3. **Step 3**：在最低代际保证某项能力后，按开关逐批删除 `Msg::Hello` 历史降级分支，并重验旧文件与持久化恢复数据。
+
+**M3c 验收摘要（已验收落盘）**：
+- [x] 建立三层兼容模型与协议代际机制：`PROTOCOL_GEN_CURRENT = 3` / `PROTOCOL_GEN_MIN_SUPPORTED = 2` 与产品版本彻底解耦，`Msg::{ChallengeSalt, Hello, Welcome}` 与 `.lock` 发现卡携带代际号并经 `ProtocolNegotiation` / `ProtocolCapabilities` 统一评估。
+- [x] 首连、断线重连（Rejoin）与宿主切换/选主接管三路径全链路执行最低协议代际检查；拒绝时通过 `handle_protocol_mismatch_rejection` 完整保留本地未保存编辑与离线 `rejoin_outbox`、解锁单机编辑并保留内网自动更新通道，`N ↔ N-1` 互通给出非阻塞升级引导。
+- [x] 清理握手后不可达的 `Net::reorder_tx_cap` 与 `capture_intro` 死分支并将 `RoomRoster` 9 张独立能力表收拢为单张 `peer_caps`；新增 `HELLO_CAPABILITY_REGISTRY` 与 `sync_hello_bool_flag_governance_ratchet` 锁定 `sync_hello_bool_flag_count <= 14`（只减不增），发版数据完整性门禁由 52 项扩充至 54 项（接入 M3b/M3c 双防回退守卫），`CELLAN_ARCH_STRICT_RATCHET=1 arch_guard_tests` 19/19 全绿、XLS/XLSX/AutoRecover 兼容完好、`app_collab_watermark_and_broadcast` 零退化。
 
 ---
 

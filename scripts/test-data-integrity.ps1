@@ -86,7 +86,9 @@ try {
         "app_wb_sheet_mut_prod_ratchet",
         "legacy_parked_doc_must_not_reappear",
         "sheet_app_top_level_field_ratchet",
-        "no_new_impl_sheet_app_files_ratchet")
+        "no_new_impl_sheet_app_files_ratchet",
+        "sync_hello_bool_flag_governance_ratchet",
+        "m3b_guardrail_no_manual_ai_cell_batch_broadcast_bypass")
     Write-Host "[gate] All required data integrity regressions passed."
 } finally {
     foreach ($key in $prior.Keys) {
