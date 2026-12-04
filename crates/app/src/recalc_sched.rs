@@ -1,0 +1,2155 @@
+//! 公式重算调度、依赖图构建、后台重算轮询、公式追踪与筛选可见性重算（独立窄接口模块）。
+//!
+//! 约束：
+//! - 本模块生产代码严禁出现 `SheetApp` 标识符，仅依赖窄状态视图 [`RecalcSchedCtx`] 与窄门面
+//!   [`RecalcSchedHost`]；
+//! - 所有写操作仅接收 `host: &mut impl RecalcSchedHost`，内部短生命周期借用 `host.ctx_mut()`，
+//!   在调用宿主回调（外链同步、AI 重算通知、协作广播、切换视图等）前释放，避免双 `&mut self` 冲突；
+//! - 保留 `wb` 字段名以确保既有 `wb.sheet_mut(` 裸写计数与 `arch_guard_tests` 棘轮 1:1 严格对齐。
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use sheetcore::formula::deps::{CellKey, Deps};
+use sheetcore::model::{cell_name, CellRef, Workbook};
+
+use crate::doc_session::{DocAnalysisState, DocCalcState};
+use crate::document_tasks::{ApplyOutcome, CalculatedSnapshot, DocumentTasks, StructuralCalculation};
+use crate::{filter_choices, open_formulas, OpenMsg};
+
+/// 结构变更后的公式重算规划。
+pub(crate) enum StructuralRecalc {
+    Full,
+    Local(Vec<CellKey>),
+    Background(usize, sheetcore::structural::Structural, bool),
+}
+
+/// 公式重算调度所需的最小可变状态视图。
+///
+/// 保留 `wb` 字段名以便 `arch_guard_tests` 持续追踪存量 `wb.sheet_mut(` 计数。
+pub(crate) struct RecalcSchedCtx<'a> {
+    pub(crate) wb: &'a mut Workbook,
+    pub(crate) sheet_idx: usize,
+    pub(crate) sel: &'a mut (u32, u32),
+    pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) extra_sel: &'a mut Vec<(u32, u32, u32, u32)>,
+    pub(crate) nav_rect: &'a mut Option<(u32, u32, u32, u32)>,
+    pub(crate) doc_gen: &'a mut u64,
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) tasks: &'a mut DocumentTasks,
+    pub(crate) calc: &'a mut DocCalcState,
+    pub(crate) analysis: &'a mut DocAnalysisState,
+    pub(crate) cf_stats_gen: &'a mut u64,
+    pub(crate) status: &'a mut String,
+    pub(crate) joined_doc: bool,
+    pub(crate) in_snapshot: bool,
+    pub(crate) room_lost: bool,
+    pub(crate) shared_cell_generation: &'a mut Option<(u64, u64)>,
+}
+
+/// 公式重算调度对应用宿主的窄回调门面。
+pub(crate) trait RecalcSchedHost {
+    fn ctx_mut(&mut self) -> RecalcSchedCtx<'_>;
+
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
+    fn sel_rect(&self) -> (u32, u32, u32, u32);
+    fn only_shared_cell_edits(&self) -> bool;
+    fn is_delegated_collab_client(&self) -> bool;
+
+    fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String>;
+    fn ai_recalculated(&mut self, gen_at: u64);
+    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]);
+    fn push_goto_history(&mut self, si: usize, r: u32, c: u32);
+    fn switch_sheet_view(&mut self, idx: usize) -> bool;
+    fn ensure_visible(&mut self);
+}
+
+// ============================================================================
+// 1. Large Workbook / Deps Background Disposal & Footprint Guards
+// ============================================================================
+
+#[cfg(all(windows, not(debug_assertions)))]
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+fn dispose_and_collect(value: Box<dyn Send>) {
+    drop(value);
+    #[cfg(all(windows, not(debug_assertions)))]
+    unsafe {
+        mi_collect(true);
+    }
+}
+
+// Cached formula results can replace a large audit snapshot during first paint.
+// Keep the UI nonblocking without retaining an unbounded queue of old workbooks.
+pub(crate) fn disposal_worker() -> &'static std::sync::mpsc::SyncSender<Box<dyn Send>> {
+    static WORKER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
+        std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        std::thread::spawn(move || {
+            for value in rx {
+                dispose_and_collect(value);
+            }
+        });
+        tx
+    })
+}
+
+fn dispose_large(value: Box<dyn Send>) {
+    use std::sync::mpsc::TrySendError;
+    match disposal_worker().try_send(value) {
+        Ok(()) => {}
+        Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => {
+            std::thread::spawn(move || dispose_and_collect(value));
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
+    let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
+    if total_cells >= 32_768 {
+        dispose_large(Box::new(wb));
+    }
+}
+
+#[inline]
+pub(crate) fn drop_large_deps_and_collect(deps: Arc<Deps>) {
+    if Arc::strong_count(&deps) == 1 && !deps.is_empty() {
+        dispose_large(Box::new(deps));
+    }
+}
+
+#[inline]
+pub(crate) fn replace_deps(slot: &mut Arc<Deps>, next: Arc<Deps>) {
+    let old = std::mem::replace(slot, next);
+    drop_large_deps_and_collect(old);
+}
+
+/// 批量粘贴/写入守卫：仅当编辑区域实际覆盖某张表的动态数组溢出区 / CSE 数组公式区（或存在迭代/未对齐旧数组）时才回退全簿重算。
+pub(crate) fn bulk_edit_touches_spill_or_array_footprint(
+    wb: &Workbook,
+    keys: &[(usize, u32, u32)],
+) -> bool {
+    let any_spill_or_array = wb
+        .sheets
+        .iter()
+        .any(|s| !s.spill_shapes.is_empty() || !s.spilled.is_empty() || !s.arrays.is_empty());
+    if !any_spill_or_array {
+        return false;
+    }
+    if wb.calc_iterate && wb.sheets.iter().any(|s| !s.spill_shapes.is_empty()) {
+        return true;
+    }
+    for s in &wb.sheets {
+        if s.spill_shapes.is_empty() && !s.spilled.is_empty() {
+            return true;
+        }
+        for &(anchor, (r1, c1, r2, c2)) in &s.arrays {
+            if (anchor.row, anchor.col) == (r1, c1)
+                && (r1, c1) == (r2, c2)
+                && !s.spill_shapes.contains_key(&anchor)
+                && s.get(r1, c1).is_some_and(|c| c.formula.is_some())
+            {
+                continue;
+            }
+            if anchor.row != r1
+                || anchor.col != c1
+                || r2 < r1
+                || c2 < c1
+                || s.spill_shapes.get(&anchor)
+                    != Some(&(
+                        r2.saturating_sub(r1).saturating_add(1),
+                        c2.saturating_sub(c1).saturating_add(1),
+                    ))
+            {
+                return true;
+            }
+        }
+    }
+    let mut sheet_bbox: Vec<Option<(u32, u32, u32, u32)>> = vec![None; wb.sheets.len()];
+    for &(si, r, c) in keys {
+        if let Some(slot) = sheet_bbox.get_mut(si) {
+            *slot = Some(match *slot {
+                Some((r1, c1, r2, c2)) => (r1.min(r), c1.min(c), r2.max(r), c2.max(c)),
+                None => (r, c, r, c),
+            });
+        }
+    }
+    for (si, bbox) in sheet_bbox.into_iter().enumerate() {
+        let Some((br1, bc1, br2, bc2)) = bbox else {
+            continue;
+        };
+        let sh = &wb.sheets[si];
+        if sh.spill_shapes.is_empty() && sh.arrays.is_empty() {
+            continue;
+        }
+        for (anchor, &(rows, cols)) in &sh.spill_shapes {
+            let sr2 = anchor.row.saturating_add(rows.max(1).saturating_sub(1));
+            let sc2 = anchor.col.saturating_add(cols.max(1).saturating_sub(1));
+            if anchor.row <= br2 && sr2 >= br1 && anchor.col <= bc2 && sc2 >= bc1 {
+                return true;
+            }
+        }
+        for &(_, (ar1, ac1, ar2, ac2)) in &sh.arrays {
+            if ar1 <= br2 && ar2 >= br1 && ac1 <= bc2 && ac2 >= bc1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 将后台全量/单表重算完成的工作簿结果合入当前活工作簿，保留未改写的表元数据与保存状态。
+pub(crate) fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Workbook) {
+    // The callers have checked the document generation. A save can still
+    // acknowledge sheet edits and adopt a new path during that generation.
+    for (live, result) in wb.sheets.iter_mut().zip(&mut calculated.sheets) {
+        if live.identity == result.identity {
+            live.take_calculation(result);
+            std::mem::swap(live, result);
+        }
+    }
+    wb.sheets = calculated.sheets;
+    // The open worker also refreshes external link caches before evaluation.
+    wb.links = calculated.links;
+    wb.calc_pending = calculated.calc_pending;
+    wb.calc_pending_sheets = calculated.calc_pending_sheets;
+}
+
+// ============================================================================
+// 2. Explicit Async Recalculation (F9 / Calculate Sheet)
+// ============================================================================
+
+/// 显式 F9/“开始计算”必须绕过 calcMode=manual；算完仍保留手动模式标记。
+pub(crate) fn recalc_all_async(host: &mut impl RecalcSchedHost) {
+    recalc_async(host, None);
+}
+
+/// “计算工作表”：只把当前表及其下游拉进重算范围。
+pub(crate) fn recalc_sheet_async(host: &mut impl RecalcSchedHost, sheet: usize) {
+    recalc_async(host, Some(sheet));
+}
+
+pub(crate) fn recalc_async(host: &mut impl RecalcSchedHost, sheet: Option<usize>) {
+    let ctx = host.ctx_mut();
+    if ctx.tasks.open_rx.is_some() || ctx.tasks.busy {
+        *ctx.status = "正在加载或重算，稍后再试".into();
+        return;
+    }
+    let wb = ctx.wb.clone();
+    ctx.tasks.open_recalc_revs = wb.sheets.iter().map(|s| s.cell_revision()).collect();
+    let epoch = ctx.wb_epoch;
+    let doc_gen = *ctx.doc_gen;
+    let (tx, rx) = std::sync::mpsc::channel();
+    ctx.tasks.open_rx = Some(rx);
+    ctx.tasks.busy = true;
+    *ctx.status = match sheet {
+        Some(_) => "正在后台重算当前工作表…".into(),
+        None => "正在后台重算全部公式…".into(),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicUsize::new(0));
+    ctx.tasks.recalc_cancel = Some(cancel.clone());
+    ctx.tasks.recalc_done = Some(done.clone());
+    ctx.tasks.recalc_total = Some(total.clone());
+    open_formulas::spawn_calculation(tx.clone(), move || {
+        #[cfg(panic = "unwind")]
+        let tx2 = tx.clone();
+        let run_recalc = move || {
+            let mut wb = wb;
+            let manual = wb.calc_manual;
+            wb.calc_manual = false;
+            let finished_all = match sheet {
+                Some(si) => sheetcore::formula::recalc_sheet_with_progress(
+                    &mut wb,
+                    si,
+                    Some(&cancel),
+                    Some((&done, &total)),
+                )
+                .is_some(),
+                None => sheetcore::formula::recalc_all_force_impl(
+                    &mut wb,
+                    Some(&cancel),
+                    Some((&done, &total)),
+                ),
+            };
+            if !finished_all || cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(OpenMsg::RecalcCancelled);
+                return;
+            }
+            wb.calc_manual = manual;
+            // 单表重算只清该表；全量重算由 recalc_all_force 清空。
+            let deps = if sheet.is_none() {
+                Deps::build_after_recalc(&wb)
+            } else {
+                Deps::build(&wb)
+            };
+            let _ = tx.send(OpenMsg::RecalcedWb(
+                Box::new(wb),
+                Box::new(deps),
+                epoch,
+                doc_gen,
+                sheet.is_none(),
+            ));
+        };
+        #[cfg(panic = "unwind")]
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_recalc)) {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|x| x.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知 panic".to_string());
+            let _ = tx2.send(OpenMsg::Failed(format!("后台重算异常退出（panic）：{msg}")));
+        }
+        #[cfg(not(panic = "unwind"))]
+        run_recalc();
+    });
+}
+
+// ============================================================================
+// 3. Dependency Graph & Silent Background Recalculation Engine
+// ============================================================================
+
+pub(crate) fn ensure_deps_ready_or_bg(host: &mut impl RecalcSchedHost) {
+    let ctx = host.ctx_mut();
+    let total_cells: usize = ctx.wb.sheets.iter().map(|s| s.len()).sum();
+    if total_cells <= 1_200 {
+        if !ctx.calc.deps_built || ctx.calc.deps.is_empty() {
+            let has_formula = ctx.wb.sheets.iter().any(|s| s.has_formulas());
+            if has_formula {
+                let new_deps: Arc<Deps> = Deps::build(ctx.wb).into();
+                replace_deps(&mut ctx.calc.deps, new_deps);
+                ctx.calc.pending_dep_updates.clear();
+            }
+            ctx.calc.deps_built = true;
+            ctx.calc.bg_deps_rx = None;
+        }
+        return;
+    }
+    if ctx.calc.deps_built {
+        return;
+    }
+    // The open worker is already building the dependency graph in the background;
+    // never spawn a second redundant full-workbook `Deps::build` competing for CPU/RAM.
+    if ctx.tasks.open_rx.is_some() && !ctx.joined_doc && !ctx.in_snapshot {
+        return;
+    }
+    let has_any_formula = ctx.wb.sheets.iter().any(|s| s.has_formulas());
+    if !has_any_formula {
+        replace_deps(&mut ctx.calc.deps, Deps::empty().into());
+        ctx.calc.pending_dep_updates.clear();
+        ctx.calc.deps_built = true;
+        ctx.calc.bg_deps_rx = None;
+        return;
+    }
+    if ctx.calc.bg_deps_rx.is_none() {
+        let sk = ctx.wb.clone();
+        let uid = ctx.doc_uid;
+        let epoch = ctx.wb_epoch;
+        let generation = *ctx.doc_gen;
+        let (tx, rx) = std::sync::mpsc::channel();
+        ctx.calc.bg_deps_rx = Some(rx);
+        std::thread::spawn(move || {
+            let deps = Deps::build(&sk);
+            let _ = tx.send((uid, epoch, generation, Box::new(deps)));
+        });
+    }
+}
+
+pub(crate) fn set_deps(host: &mut impl RecalcSchedHost, new_deps: Arc<Deps>) {
+    let ctx = host.ctx_mut();
+    replace_deps(&mut ctx.calc.deps, new_deps);
+    ctx.calc.pending_dep_updates.clear();
+}
+
+/// Return `Some(Arc<Deps>)` for a save/AI background worker ONLY when `deps_built` is true and
+/// all queued `pending_dep_updates` have been flushed into `calc.deps`. Returns `None` if an
+/// active worker still holds an `Arc<Deps>` while formula edits are pending so saves/AI never
+/// compute with a stale dependency graph.
+pub(crate) fn fresh_deps_for_worker(host: &mut impl RecalcSchedHost) -> Option<Arc<Deps>> {
+    let flushed = flush_pending_dep_updates(host);
+    let ctx = host.ctx_mut();
+    (ctx.calc.deps_built && flushed).then(|| ctx.calc.deps.clone())
+}
+
+pub(crate) fn request_silent_bg_recalc(host: &mut impl RecalcSchedHost) {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.tasks.open_rx.is_some() {
+            ctx.calc.open_edited_keys_overflow = true;
+        }
+        ctx.tasks.structural_recalc = None;
+        ctx.tasks.needs_full = true;
+        ctx.tasks.dirty_recalc_seeds.clear();
+    }
+    cancel_silent_recalc(host);
+}
+
+pub(crate) fn update_dependency(host: &mut impl RecalcSchedHost, key: CellKey) {
+    let ctx = host.ctx_mut();
+    if !ctx.calc.deps.cell_needs_update(ctx.wb, key) {
+        return;
+    }
+    if Arc::strong_count(&ctx.calc.deps) > 1 {
+        ctx.calc.pending_dep_updates.push(key);
+    } else {
+        Arc::make_mut(&mut ctx.calc.deps).update_cell(ctx.wb, key);
+    }
+}
+
+/// Flush queued incremental dependency updates once no background worker shares `Arc<Deps>`.
+/// Returns `true` when `calc.deps` is fully up to date (or empty), `false` if a worker still holds it.
+pub(crate) fn flush_pending_dep_updates(host: &mut impl RecalcSchedHost) -> bool {
+    let ctx = host.ctx_mut();
+    if ctx.calc.pending_dep_updates.is_empty() {
+        return true;
+    }
+    if !ctx.calc.deps_built {
+        ctx.calc.pending_dep_updates.clear();
+        return true;
+    }
+    if Arc::strong_count(&ctx.calc.deps) > 1 {
+        return false;
+    }
+    let mut pending = std::mem::take(&mut ctx.calc.pending_dep_updates);
+    pending.sort_unstable();
+    pending.dedup();
+    let deps = Arc::make_mut(&mut ctx.calc.deps);
+    for key in pending {
+        if deps.cell_needs_update(ctx.wb, key) {
+            deps.update_cell(ctx.wb, key);
+        }
+        let has_spill = ctx
+            .wb
+            .sheets
+            .get(key.0)
+            .is_some_and(|sh| sh.spill_shapes.contains_key(&CellRef::new(key.1, key.2)));
+        if has_spill || deps.tracks_spill(key) {
+            deps.refresh_spill_watch(ctx.wb, key);
+        }
+    }
+    true
+}
+
+pub(crate) fn cancel_silent_recalc(host: &mut impl RecalcSchedHost) {
+    let ctx = host.ctx_mut();
+    if let Some(c) = ctx.calc.bg_recalc_cancel.take() {
+        c.store(true, Ordering::Relaxed);
+    }
+    ctx.calc.bg_recalc_rx = None;
+}
+
+pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
+    let _ = flush_pending_dep_updates(host);
+    let cancel_for_save = {
+        let ctx = host.ctx_mut();
+        ctx.tasks.saving.is_some() && ctx.tasks.recalc_pending()
+    };
+    if cancel_for_save {
+        cancel_silent_recalc(host);
+    }
+    {
+        let ctx = host.ctx_mut();
+        if let Some(rx) = &ctx.calc.bg_deps_rx {
+            match rx.try_recv() {
+                Ok((uid, epoch, _generation, mut deps)) => {
+                    if uid == ctx.doc_uid && epoch == ctx.wb_epoch {
+                        // 即使期间有小批量编辑或改格式，只增量更新并发改动过的单元，绝不丢弃整份依赖图
+                        for &k in &ctx.calc.bg_recalc_concurrent_edits {
+                            if deps.cell_needs_update(ctx.wb, k) {
+                                deps.update_cell(ctx.wb, k);
+                            }
+                        }
+                        for k in std::mem::take(&mut ctx.calc.pending_dep_updates) {
+                            if deps.cell_needs_update(ctx.wb, k) {
+                                deps.update_cell(ctx.wb, k);
+                            }
+                        }
+                        replace_deps(&mut ctx.calc.deps, deps.into());
+                        ctx.calc.deps_built = true;
+                    } else {
+                        drop_large_deps_and_collect(deps.into());
+                    }
+                    ctx.calc.bg_deps_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    ctx.calc.bg_deps_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    let recv_recalc = {
+        let ctx = host.ctx_mut();
+        match ctx.calc.bg_recalc_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(msg)) => {
+                ctx.calc.bg_recalc_rx = None;
+                ctx.calc.bg_recalc_cancel = None;
+                let concurrent = std::mem::take(&mut ctx.calc.bg_recalc_concurrent_edits);
+                Some((msg, concurrent))
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                ctx.calc.bg_recalc_rx = None;
+                ctx.calc.bg_recalc_cancel = None;
+                ctx.calc.bg_recalc_concurrent_edits.clear();
+                None
+            }
+            Some(Err(TryRecvError::Empty)) | None => None,
+        }
+    };
+
+    let Some(((uid, epoch, gen_at, calculated, d), concurrent)) = recv_recalc else {
+        return;
+    };
+
+    enum RecalcFollowup {
+        None,
+        AiRecalculated(u64),
+        SpawnWorker(Option<egui::Context>),
+        RequestFullBg,
+    }
+
+    let (outcome, matches_doc) = {
+        let ctx = host.ctx_mut();
+        if uid == ctx.doc_uid && epoch == ctx.wb_epoch {
+            let graph_ref = d
+                .as_deref()
+                .or_else(|| ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()));
+            let outcome = calculated.apply_with_deps_and_edits(ctx.wb, graph_ref, &concurrent);
+            if let Some(mut d) = d {
+                for &k in &concurrent {
+                    if d.cell_needs_update(ctx.wb, k) {
+                        d.update_cell(ctx.wb, k);
+                    }
+                }
+                for k in std::mem::take(&mut ctx.calc.pending_dep_updates) {
+                    if d.cell_needs_update(ctx.wb, k) {
+                        d.update_cell(ctx.wb, k);
+                    }
+                }
+                replace_deps(&mut ctx.calc.deps, d.into());
+                ctx.calc.deps_built = true;
+            }
+            (Some(outcome), true)
+        } else {
+            drop_large_workbook_and_collect(*calculated.workbook);
+            if let Some(d) = d {
+                drop_large_deps_and_collect(d.into());
+            }
+            (None, false)
+        }
+    };
+
+    if !matches_doc {
+        return;
+    }
+
+    let _ = flush_pending_dep_updates(host);
+    let Some(outcome) = outcome else {
+        return;
+    };
+
+    let deps_fresh = flush_pending_dep_updates(host);
+    let followup = {
+        let ctx = host.ctx_mut();
+        match outcome {
+            ApplyOutcome::FullySynced => {
+                ctx.tasks.needs_full = false;
+                ctx.tasks.structural_recalc = None;
+                ctx.tasks.dirty_recalc_seeds.clear();
+                ctx.calc.bg_recalc_first_dirty = None;
+                ctx.calc.deps_built = true;
+                *ctx.cf_stats_gen = u64::MAX;
+                let same_gen = gen_at == *ctx.doc_gen;
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                if same_gen {
+                    RecalcFollowup::AiRecalculated(gen_at)
+                } else {
+                    RecalcFollowup::None
+                }
+            }
+            ApplyOutcome::PartialUntaintedAdopted
+                if !concurrent.is_empty() && ctx.calc.deps_built =>
+            {
+                // 其余工作表与无关单元格已完成写回，仅对并发编辑过的种子运行带时间预算的
+                // `recalc_interactive_plan`；超预算或闭包过大时立刻派发后台增量重算，绝不在 UI 线程卡死。
+                let mut seeds = concurrent;
+                seeds.extend(ctx.tasks.dirty_recalc_seeds.iter().copied());
+                seeds.sort_unstable();
+                seeds.dedup();
+                let mut follow = RecalcFollowup::None;
+                if ctx.calc.manual_calc || ctx.wb.calc_manual {
+                    ctx.wb.calc_manual = true;
+                    ctx.tasks.needs_full = !deps_fresh;
+                    ctx.tasks.structural_recalc = None;
+                    ctx.tasks.dirty_recalc_seeds.clear();
+                    ctx.calc.bg_recalc_first_dirty = None;
+                    if deps_fresh {
+                        sheetcore::formula::mark_pending(ctx.wb, &ctx.calc.deps, &seeds);
+                    } else {
+                        ctx.wb.calc_pending = true;
+                        ctx.wb.calc_pending_sheets.extend(0..ctx.wb.sheets.len());
+                    }
+                } else {
+                    let plan = if deps_fresh {
+                        sheetcore::formula::recalc_interactive_plan(
+                            ctx.wb,
+                            &ctx.calc.deps,
+                            &seeds,
+                            true,
+                        )
+                    } else {
+                        sheetcore::formula::InteractiveRecalc::BackgroundDirty
+                    };
+                    match plan {
+                        sheetcore::formula::InteractiveRecalc::Complete => {
+                            ctx.tasks.needs_full = false;
+                            ctx.tasks.structural_recalc = None;
+                            ctx.tasks.dirty_recalc_seeds.clear();
+                            ctx.calc.bg_recalc_first_dirty = None;
+                            ctx.wb.calc_pending = false;
+                            ctx.wb.calc_pending_sheets.clear();
+                            ctx.wb.mark_recalc_synced();
+                        }
+                        sheetcore::formula::InteractiveRecalc::BackgroundDirty => {
+                            ctx.tasks.needs_full = false;
+                            ctx.tasks.structural_recalc = None;
+                            ctx.tasks.dirty_recalc_seeds.extend(seeds);
+                            ctx.wb.calc_pending = true;
+                            ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
+                            if ctx.calc.bg_recalc_rx.is_none()
+                                && !ctx.tasks.busy
+                                && ctx.tasks.saving.is_none()
+                                && !ctx.calc.manual_calc
+                                && !ctx.wb.calc_manual
+                                && deps_fresh
+                            {
+                                follow = RecalcFollowup::SpawnWorker(ctx.calc.bg_recalc_wake.clone());
+                            }
+                        }
+                        sheetcore::formula::InteractiveRecalc::BackgroundFull => {
+                            ctx.tasks.needs_full = true;
+                            ctx.tasks.structural_recalc = None;
+                            ctx.wb.calc_pending = true;
+                            ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
+                            if ctx.calc.bg_recalc_rx.is_none()
+                                && !ctx.tasks.busy
+                                && ctx.tasks.saving.is_none()
+                                && !ctx.calc.manual_calc
+                                && !ctx.wb.calc_manual
+                            {
+                                follow = RecalcFollowup::SpawnWorker(ctx.calc.bg_recalc_wake.clone());
+                            }
+                        }
+                    }
+                }
+                *ctx.cf_stats_gen = u64::MAX;
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                follow
+            }
+            _ => {
+                // 未能覆盖全部工作表（含动态数组溢出/迭代计算/未知动态依赖或并发结构变更）：
+                // 绝不清掉 needs_full，确保继续后台全算且期间保存仍写 fullCalcOnLoad="1"。
+                ctx.tasks.needs_full = true;
+                ctx.wb.calc_pending = true;
+                ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
+                let follow = if gen_at == *ctx.doc_gen {
+                    ctx.calc.deps_built = false;
+                    RecalcFollowup::RequestFullBg
+                } else {
+                    RecalcFollowup::None
+                };
+                *ctx.cf_stats_gen = u64::MAX;
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                follow
+            }
+        }
+    };
+
+    match followup {
+        RecalcFollowup::None => {}
+        RecalcFollowup::AiRecalculated(g) => host.ai_recalculated(g),
+        RecalcFollowup::SpawnWorker(wake) => spawn_silent_recalc_worker(host, wake),
+        RecalcFollowup::RequestFullBg => request_silent_bg_recalc(host),
+    }
+}
+
+/// Formulas done / total of the running full background recalculation, if known.
+pub(crate) fn silent_recalc_progress(calc: &DocCalcState) -> Option<(usize, usize)> {
+    let total = calc.bg_recalc_progress.1.load(Ordering::Relaxed);
+    (calc.bg_recalc_rx.is_some() && total > 0)
+        .then(|| (calc.bg_recalc_progress.0.load(Ordering::Relaxed), total))
+}
+
+pub(crate) fn spawn_silent_recalc_worker(
+    host: &mut impl RecalcSchedHost,
+    wake: Option<egui::Context>,
+) {
+    let ctx = host.ctx_mut();
+    ctx.calc.bg_recalc_concurrent_edits.clear();
+    ctx.calc.bg_recalc_first_dirty = None;
+    let wb_now = ctx.wb.clone();
+    let revisions = wb_now.sheets.iter().map(|sh| sh.cell_revision()).collect();
+    let incremental = (!ctx.tasks.needs_full && ctx.calc.deps_built).then(|| {
+        let seeds: Vec<_> = ctx.tasks.dirty_recalc_seeds.iter().copied().collect();
+        (ctx.calc.deps.clone(), seeds)
+    });
+    let structure = ctx
+        .tasks
+        .structural_recalc
+        .as_ref()
+        .filter(|s| s.generation == *ctx.doc_gen)
+        .cloned();
+    let uid = ctx.doc_uid;
+    let epoch = ctx.wb_epoch;
+    let doc_gen = *ctx.doc_gen;
+    let cancel = Arc::new(AtomicBool::new(false));
+    ctx.calc.bg_recalc_cancel = Some(cancel.clone());
+    let progress: Arc<(AtomicUsize, AtomicUsize)> = Default::default();
+    ctx.calc.bg_recalc_progress = progress.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    ctx.calc.bg_recalc_rx = Some(rx);
+    std::thread::spawn(move || {
+        let mut wb2 = wb_now;
+        let rebuilt = if let Some((deps, seeds)) = incremental {
+            if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
+                return;
+            }
+            None
+        } else if let Some(structure) = structure {
+            match structure.apply(&mut wb2, &cancel) {
+                Some(index) => Some(Box::new(index)),
+                None if cancel.load(Ordering::Relaxed) => return,
+                None => {
+                    let (done, total): &(AtomicUsize, AtomicUsize) = &progress;
+                    if !sheetcore::formula::recalc_all_force_impl(
+                        &mut wb2,
+                        Some(&cancel),
+                        Some((done, total)),
+                    ) {
+                        return;
+                    }
+                    Some(Box::new(Deps::build_after_recalc(&wb2)))
+                }
+            }
+        } else {
+            let (done, total): &(AtomicUsize, AtomicUsize) = &progress;
+            if !sheetcore::formula::recalc_all_force_impl(
+                &mut wb2,
+                Some(&cancel),
+                Some((done, total)),
+            ) || cancel.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            Some(Box::new(Deps::build_after_recalc(&wb2)))
+        };
+        if !cancel.load(Ordering::Relaxed) {
+            let _ = tx.send((
+                uid,
+                epoch,
+                doc_gen,
+                CalculatedSnapshot {
+                    revisions,
+                    workbook: Box::new(wb2),
+                },
+                rebuilt,
+            ));
+            if let Some(wake) = wake {
+                wake.request_repaint();
+            }
+        }
+    });
+}
+
+pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &egui::Context) {
+    let (should_spawn, needs_flush_check, should_repaint_wait) = {
+        let ctx = host.ctx_mut();
+        ctx.calc.bg_recalc_wake = Some(egui_ctx.clone());
+        // The open worker owns the first calculation. Edits made meanwhile remain pending.
+        if ctx.tasks.open_path.is_some() && !ctx.joined_doc && !ctx.in_snapshot {
+            return;
+        }
+        // The assistant waits for this job instead of calculating its own copy.
+        let pending_recalc =
+            !ctx.calc.manual_calc && !ctx.wb.calc_manual && ctx.tasks.recalc_pending();
+        if pending_recalc && ctx.calc.bg_recalc_first_dirty.is_none() {
+            ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
+        }
+        let debounce_ready = ctx
+            .tasks
+            .last_edit
+            .map(|t| t.elapsed().as_millis() >= 250)
+            .unwrap_or(true)
+            || ctx
+                .calc
+                .bg_recalc_first_dirty
+                .is_some_and(|t| t.elapsed().as_millis() >= 1_500);
+        if pending_recalc
+            && ctx.calc.bg_recalc_rx.is_none()
+            && !ctx.tasks.busy
+            && ctx.tasks.saving.is_none()
+            && debounce_ready
+        {
+            (true, !ctx.tasks.needs_full && ctx.calc.deps_built, false)
+        } else {
+            (false, false, pending_recalc && ctx.calc.bg_recalc_rx.is_none())
+        }
+    };
+
+    if should_spawn {
+        if needs_flush_check && !flush_pending_dep_updates(host) {
+            // Previous cancelled worker is still unwinding its `Arc<Deps>`; wait briefly so
+            // pending incremental updates apply in-place without cloning `Deps` on UI thread.
+            egui_ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        spawn_silent_recalc_worker(host, Some(egui_ctx.clone()));
+    } else if should_repaint_wait {
+        egui_ctx.request_repaint_after(Duration::from_millis(260));
+    }
+}
+
+pub(crate) fn fast_recalc_cells(host: &mut impl RecalcSchedHost, keys: &[(usize, u32, u32)]) {
+    fast_recalc_cells_with_deadline(
+        host,
+        keys,
+        Instant::now() + sheetcore::formula::INTERACTIVE_FRAME_BUDGET,
+        false,
+        false,
+    );
+}
+
+pub(crate) fn fast_recalc_cells_with_deadline(
+    host: &mut impl RecalcSchedHost,
+    keys: &[(usize, u32, u32)],
+    deadline: Instant,
+    seeds_already_evaluated: bool,
+    deps_already_updated: bool,
+) {
+    if keys.is_empty() {
+        return;
+    }
+    let has_links = {
+        let ctx = host.ctx_mut();
+        !ctx.wb.links.is_empty()
+    };
+    if has_links {
+        let _ = host.sync_xlinks_from_open_tabs_inline();
+    }
+    {
+        let ctx = host.ctx_mut();
+        if ctx.tasks.open_rx.is_some()
+            && !ctx.calc.deps_built
+            && !ctx.joined_doc
+            && !ctx.in_snapshot
+            && !ctx.calc.open_edited_keys_overflow
+        {
+            // Verify no untracked mutation occurred on any sheet outside `keys`, then advance
+            // `open_tracked_revs` for the sheets touched by this `fast_recalc_cells` call.
+            let mut touched_sheets = Vec::new();
+            for &(si, _, _) in keys {
+                if !touched_sheets.contains(&si) {
+                    touched_sheets.push(si);
+                }
+            }
+            let other_sheets_clean = ctx.tasks.open_tracked_revs.len() == ctx.wb.sheets.len()
+                && ctx.wb.sheets.iter().enumerate().all(|(si, sh)| {
+                    touched_sheets.contains(&si)
+                        || sh.cell_revision() == ctx.tasks.open_tracked_revs[si]
+                });
+            if !other_sheets_clean
+                || ctx.calc.open_edited_keys.len().saturating_add(keys.len()) > 2_048
+            {
+                ctx.calc.open_edited_keys.clear();
+                ctx.calc.open_edited_keys_overflow = true;
+            } else {
+                ctx.calc.open_edited_keys.extend(keys.iter().copied());
+                for si in touched_sheets {
+                    if let Some(sh) = ctx.wb.sheets.get(si) {
+                        ctx.tasks.open_tracked_revs[si] = sh.cell_revision();
+                    }
+                }
+            }
+        }
+    }
+    let _ = flush_pending_dep_updates(host);
+    // Bulk edits (> 2,000 cells): batch-update dependencies and dispatch incremental dirty recalc
+    // instead of throwing away the graph and degrading to a full-workbook recalculation.
+    if keys.len() > 2_000 {
+        let needs_adaptive = {
+            let ctx = host.ctx_mut();
+            let needs_full_for_spills_or_formulas = !ctx.calc.deps_built
+                || ctx.calc.deps.requires_full_recalc()
+                || bulk_edit_touches_spill_or_array_footprint(ctx.wb, keys)
+                || keys
+                    .iter()
+                    .filter(|&&k| ctx.calc.deps.cell_needs_update(ctx.wb, k))
+                    .take(513)
+                    .count()
+                    > 512;
+            if ctx.calc.manual_calc || ctx.wb.calc_manual || needs_full_for_spills_or_formulas {
+                ctx.wb.calc_manual |= ctx.calc.manual_calc;
+                true
+            } else {
+                false
+            }
+        };
+        if needs_adaptive {
+            recalc_all_and_deps_adaptive(host);
+        } else {
+            for &k in keys {
+                update_dependency(host, k);
+            }
+            let should_cancel = {
+                let ctx = host.ctx_mut();
+                if !ctx.calc.deps.is_empty() && !ctx.tasks.needs_full {
+                    ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_cancel {
+                cancel_silent_recalc(host);
+            }
+        }
+        return;
+    }
+    if !deps_already_updated {
+        ensure_deps_ready_or_bg(host);
+        let deps_built = host.ctx_mut().calc.deps_built;
+        if deps_built {
+            for k in keys {
+                update_dependency(host, *k);
+            }
+        }
+    }
+    enum EarlyExit {
+        Continue,
+        Done,
+        CancelAndDone,
+    }
+    let early = {
+        let ctx = host.ctx_mut();
+        if ctx.calc.manual_calc {
+            ctx.wb.calc_manual = true;
+            if ctx.calc.deps_built && ctx.calc.pending_dep_updates.is_empty() {
+                sheetcore::formula::mark_pending(ctx.wb, &ctx.calc.deps, keys);
+            } else {
+                ctx.wb.calc_pending = true;
+                ctx.wb.calc_pending_sheets.extend(0..ctx.wb.sheets.len());
+            }
+            *ctx.status = "手动计算：已标记待计算（按 F9 或“开始计算”重算）".into();
+            EarlyExit::Done
+        } else if !ctx.calc.pending_dep_updates.is_empty() {
+            // If a background worker still holds `Arc<Deps>` and formula dependencies are queued in
+            // `pending_dep_updates`, avoid mutating/cloning `Deps` on UI thread: defer to incremental BG dirty recalc.
+            let need_cancel = if ctx.calc.bg_recalc_rx.is_some() && keys.len() <= 64 {
+                ctx.calc.bg_recalc_concurrent_edits.extend(keys.iter().copied());
+                false
+            } else {
+                true
+            };
+            if !ctx.tasks.needs_full {
+                ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                ctx.wb.calc_pending = true;
+            }
+            if need_cancel {
+                EarlyExit::CancelAndDone
+            } else {
+                EarlyExit::Done
+            }
+        } else {
+            // Guard UI thread when pasting many complex formula seeds into a large workbook:
+            // `recalc_interactive_plan` evaluates all edited formula seeds synchronously before budgeting.
+            let total_cells: usize = ctx.wb.sheets.iter().map(|s| s.len()).sum();
+            if total_cells > 1_200
+                && ctx.calc.deps_built
+                && !ctx.tasks.needs_full
+                && !ctx.wb.calc_manual
+            {
+                let formula_seeds = keys
+                    .iter()
+                    .filter(|&&(si, r, c)| {
+                        ctx.wb
+                            .sheets
+                            .get(si)
+                            .and_then(|s| s.get(r, c))
+                            .is_some_and(|cell| cell.formula.is_some())
+                    })
+                    .take(65)
+                    .count();
+                if formula_seeds > 64 {
+                    ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                    EarlyExit::CancelAndDone
+                } else {
+                    EarlyExit::Continue
+                }
+            } else {
+                EarlyExit::Continue
+            }
+        }
+    };
+    match early {
+        EarlyExit::Done => return,
+        EarlyExit::CancelAndDone => {
+            cancel_silent_recalc(host);
+            return;
+        }
+        EarlyExit::Continue => {}
+    }
+
+    enum PlanAction {
+        None,
+        CancelSilent,
+        RequestSilentBg,
+    }
+    let action = {
+        let ctx = host.ctx_mut();
+        // 后台重算进行中遇到小批量编辑：记录并发编辑坐标以供返回时增量部分采纳，不再立刻取消并浪费已有进度
+        if ctx.calc.bg_recalc_rx.is_some() && keys.len() <= 64 {
+            ctx.calc.bg_recalc_concurrent_edits.extend(keys.iter().copied());
+        }
+        let plan = sheetcore::formula::recalc_interactive_plan_with_deadline(
+            ctx.wb,
+            &ctx.calc.deps,
+            keys,
+            ctx.calc.deps_built,
+            deadline,
+            seeds_already_evaluated,
+        );
+        use sheetcore::formula::InteractiveRecalc;
+        match plan {
+            InteractiveRecalc::BackgroundFull => {
+                if ctx.tasks.open_rx.is_some()
+                    && !ctx.calc.deps_built
+                    && !ctx.calc.open_edited_keys_overflow
+                {
+                    // `keys` were already tracked in `open_edited_keys` / `open_tracked_revs`;
+                    // keep `open_edited_keys_overflow = false` so `OpenMsg::DepsReady`/`Recalced`
+                    // can still patch loaded `Deps` incrementally once the open worker returns.
+                    ctx.tasks.structural_recalc = None;
+                    ctx.tasks.needs_full = true;
+                    ctx.tasks.dirty_recalc_seeds.clear();
+                    PlanAction::CancelSilent
+                } else if ctx.calc.bg_recalc_rx.is_none() || keys.len() > 64 {
+                    PlanAction::RequestSilentBg
+                } else {
+                    ctx.tasks.needs_full = true;
+                    PlanAction::None
+                }
+            }
+            InteractiveRecalc::BackgroundDirty if !ctx.tasks.needs_full => {
+                ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                if ctx.calc.bg_recalc_rx.is_none() || keys.len() > 64 {
+                    PlanAction::CancelSilent
+                } else {
+                    PlanAction::None
+                }
+            }
+            _ => PlanAction::None,
+        }
+    };
+    match action {
+        PlanAction::None => {}
+        PlanAction::CancelSilent => cancel_silent_recalc(host),
+        PlanAction::RequestSilentBg => request_silent_bg_recalc(host),
+    }
+}
+
+pub(crate) fn recalc_and_broadcast(host: &mut impl RecalcSchedHost, keys: &[(usize, u32, u32)]) {
+    fast_recalc_cells(host, keys);
+    host.broadcast_cells(keys);
+}
+
+// ============================================================================
+// 4. Structural Recalculation & Adaptive Full Recalc
+// ============================================================================
+
+pub(crate) fn structural_updates(
+    wb: &Workbook,
+    calc: &DocCalcState,
+    tasks: &DocumentTasks,
+    sheet: usize,
+    op: &sheetcore::structural::Structural,
+) -> StructuralRecalc {
+    if !calc.deps_built
+        || calc.deps_pending
+        || tasks.recalc_pending()
+        || wb.calc_pending
+        || !calc.deps.can_reuse_calculated_sheets(wb)
+    {
+        return StructuralRecalc::Full;
+    }
+    if !calc.deps.supports_structural(wb) {
+        return StructuralRecalc::Background(sheet, op.clone(), true);
+    }
+    match calc.deps.structural_updates(wb, sheet, op, 2_000) {
+        Some(keys) => StructuralRecalc::Local(keys),
+        None if wb.calc_manual || calc.manual_calc => StructuralRecalc::Full,
+        None => StructuralRecalc::Background(sheet, op.clone(), false),
+    }
+}
+
+pub(crate) fn recalc_after_structural(
+    host: &mut impl RecalcSchedHost,
+    updates: StructuralRecalc,
+) {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.tasks.open_rx.is_some() {
+            ctx.calc.open_edited_keys_overflow = true;
+        }
+    }
+    let keys = match updates {
+        StructuralRecalc::Local(keys) => keys,
+        StructuralRecalc::Full => {
+            recalc_all_and_deps_adaptive(host);
+            return;
+        }
+        StructuralRecalc::Background(sheet, op, complex) => {
+            let flushed = flush_pending_dep_updates(host);
+            let deps_fresh = host.ctx_mut().calc.deps_built && flushed;
+            if deps_fresh && complex {
+                let maybe_graph = {
+                    let ctx = host.ctx_mut();
+                    if ctx.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 2_000 {
+                        ctx.calc
+                            .deps
+                            .recalc_structural_sheets(ctx.wb, sheet, &false.into())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(graph) = maybe_graph {
+                    set_deps(host, graph.into());
+                    return;
+                }
+            }
+            request_silent_bg_recalc(host);
+            let ctx = host.ctx_mut();
+            if deps_fresh {
+                ctx.tasks.structural_recalc = Some(StructuralCalculation {
+                    generation: *ctx.doc_gen,
+                    sheet,
+                    op,
+                    complex,
+                    graph: ctx.calc.deps.clone(),
+                });
+            }
+            ctx.calc.deps_built = false;
+            return;
+        }
+    };
+    if keys.is_empty() {
+        return;
+    }
+    for &key in &keys {
+        update_dependency(host, key);
+    }
+    let flushed = flush_pending_dep_updates(host);
+    let need_cancel = {
+        let ctx = host.ctx_mut();
+        let deps_fresh = ctx.calc.deps_built && flushed;
+        if ctx.wb.calc_manual || ctx.calc.manual_calc {
+            ctx.wb.calc_manual = true;
+            if deps_fresh {
+                sheetcore::formula::mark_pending(ctx.wb, &ctx.calc.deps, &keys);
+            } else {
+                ctx.wb.calc_pending = true;
+                ctx.wb.calc_pending_sheets.extend(0..ctx.wb.sheets.len());
+            }
+            false
+        } else if deps_fresh && ctx.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 2_000 {
+            sheetcore::formula::recalc_dirty(ctx.wb, &ctx.calc.deps, &keys);
+            for &key in &keys {
+                let has_spill = ctx
+                    .wb
+                    .sheets
+                    .get(key.0)
+                    .is_some_and(|sh| sh.spill_shapes.contains_key(&CellRef::new(key.1, key.2)));
+                if has_spill || ctx.calc.deps.tracks_spill(key) {
+                    if Arc::strong_count(&ctx.calc.deps) > 1 {
+                        ctx.calc.pending_dep_updates.push(key);
+                    } else {
+                        Arc::make_mut(&mut ctx.calc.deps).refresh_spill_watch(ctx.wb, key);
+                    }
+                }
+            }
+            ctx.wb.mark_recalc_synced();
+            false
+        } else {
+            ctx.tasks.dirty_recalc_seeds.extend(keys);
+            ctx.wb.calc_pending = true;
+            true
+        }
+    };
+    if need_cancel {
+        cancel_silent_recalc(host);
+    }
+}
+
+/// Choosing synchronous or background recalculation only reads per-sheet counts.
+pub(crate) fn recalc_all_and_deps_adaptive(host: &mut impl RecalcSchedHost) {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.tasks.open_rx.is_some() {
+            ctx.calc.open_edited_keys_overflow = true;
+        }
+        ctx.tasks.structural_recalc = None;
+    }
+    cancel_silent_recalc(host);
+    let need_bg = {
+        let ctx = host.ctx_mut();
+        ctx.calc.bg_deps_rx = None;
+        ctx.calc.pending_dep_updates.clear();
+        ctx.tasks.dirty_recalc_seeds.clear();
+        ctx.tasks.needs_full = false;
+        if ctx.wb.sheets.iter().all(|s| {
+            !s.has_formulas()
+                && s.arrays.is_empty()
+                && s.spilled.is_empty()
+                && s.spill_shapes.is_empty()
+        }) {
+            ctx.wb.calc_pending = false;
+            ctx.wb.calc_pending_sheets.clear();
+            replace_deps(&mut ctx.calc.deps, Default::default());
+            ctx.calc.pending_dep_updates.clear();
+            ctx.calc.deps_built = true;
+            return;
+        }
+        if ctx.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= 2_000 {
+            sheetcore::formula::recalc_all(ctx.wb);
+            let rebuilt: Arc<Deps> = Deps::build_after_recalc(ctx.wb).into();
+            replace_deps(&mut ctx.calc.deps, rebuilt);
+            ctx.calc.pending_dep_updates.clear();
+            ctx.calc.deps_built = true;
+            false
+        } else if ctx.wb.calc_manual {
+            sheetcore::formula::recalc_all(ctx.wb); // Manual mode only marks sheets that contain formulas.
+            ctx.calc.deps_built = false;
+            false
+        } else {
+            ctx.calc.deps_built = false;
+            true
+        }
+    };
+    if need_bg {
+        request_silent_bg_recalc(host);
+    }
+}
+
+// ============================================================================
+// 5. Filter Visibility Recalculation
+// ============================================================================
+
+/// 按当前规则重算筛选隐藏的行（使用零分配原生 `Value` 匹配与多核分块求值，消除百万行 `display()` 阻塞；含日期分组或颜色筛选时自动走样式感知路径）
+pub(crate) fn recalc_filter_hidden(host: &mut impl RecalcSchedHost) {
+    let si = host.ctx_mut().sheet_idx;
+    recalc_filter_hidden_on(host, si);
+}
+
+pub(crate) fn recalc_filter_hidden_on(host: &mut impl RecalcSchedHost, sheet_idx: usize) {
+    let shared = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    let visibility_changed = {
+        let ctx = host.ctx_mut();
+        let Some(sheet) = ctx.wb.sheets.get(sheet_idx) else {
+            return;
+        };
+        if sheet.filters().next().is_none() && sheet.hidden_rows.is_empty() {
+            return;
+        }
+        let hidden = if sheet.tables.iter().any(|t| t.filter.is_some()) {
+            sheet.filtered_rows(&ctx.wb.styles, ctx.wb.date_system)
+        } else {
+            sheet
+                .filter
+                .as_ref()
+                .map(|f| {
+                    let needs_rich = !f.date_groups.is_empty()
+                        || !f.color_filters.is_empty()
+                        || !f.multi_color_filters.is_empty()
+                        || !f.top_filters.is_empty()
+                        || !f.dynamic_filters.is_empty()
+                        || sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
+                            mr1 > f.range.0 && mr2 > mr1 && mc1 <= f.range.3 && mc2 >= f.range.1
+                        })
+                        || f.criteria.values().any(|c| {
+                            c.second.is_some()
+                                || c.val.contains('*')
+                                || c.val.contains('?')
+                                || c.val.contains('~')
+                        });
+                    if !needs_rich {
+                        filter_choices::compute_filter_hidden_fast(sheet, f)
+                    } else {
+                        f.hidden_row_intervals_with_styles(sheet, &ctx.wb.styles, ctx.wb.date_system)
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let sh = ctx.wb.sheet_mut(sheet_idx);
+        let visibility_changed = sh.hidden_rows != hidden;
+        if visibility_changed {
+            sh.hidden_rows = hidden;
+        }
+        sh.filter_dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        visibility_changed
+    };
+    if visibility_changed {
+        recalc_after_filter_visibility_change(host, sheet_idx);
+    }
+    let ctx = host.ctx_mut();
+    if shared && delegated && !ctx.room_lost {
+        *ctx.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+    }
+}
+
+/// 筛选隐藏行集合变化后立即重算 `SUBTOTAL` / `AGGREGATE` 等可见性敏感公式（自动筛选与高级筛选共用）。
+pub(crate) fn recalc_after_filter_visibility_change(
+    host: &mut impl RecalcSchedHost,
+    sheet_idx: usize,
+) {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.calc.deps.is_empty() && ctx.wb.sheets.iter().any(|sheet| sheet.has_formulas()) {
+            ctx.calc.deps_built = false;
+        }
+    }
+    let flushed = flush_pending_dep_updates(host);
+    enum VisAction {
+        None,
+        FullAdaptive,
+        CancelSilent,
+    }
+    let action = {
+        let ctx = host.ctx_mut();
+        let seeds = (ctx.calc.deps_built && flushed)
+            .then(|| ctx.calc.deps.visibility_seeds(sheet_idx))
+            .flatten();
+        match seeds {
+            None => VisAction::FullAdaptive,
+            Some(seeds) if seeds.is_empty() => VisAction::None,
+            Some(seeds) if ctx.wb.calc_manual || ctx.calc.manual_calc => {
+                sheetcore::formula::mark_pending(ctx.wb, &ctx.calc.deps, &seeds);
+                VisAction::None
+            }
+            Some(seeds) if ctx.wb.sheets.iter().map(|sheet| sheet.len()).sum::<usize>() <= 2_000 => {
+                sheetcore::formula::recalc_dirty(ctx.wb, &ctx.calc.deps, &seeds);
+                VisAction::None
+            }
+            Some(seeds) if !ctx.tasks.needs_full => {
+                ctx.tasks.dirty_recalc_seeds.extend(seeds);
+                VisAction::CancelSilent
+            }
+            Some(_) => VisAction::None,
+        }
+    };
+    match action {
+        VisAction::None => {}
+        VisAction::FullAdaptive => recalc_all_and_deps_adaptive(host),
+        VisAction::CancelSilent => cancel_silent_recalc(host),
+    }
+}
+
+// ============================================================================
+// 6. Formula Precedents / Dependents Tracing & Audit Jump
+// ============================================================================
+
+/// Ctrl+[ / Ctrl+]（含 Ctrl+Shift+[ / ]）及定位条件「引用/从属单元格」：
+/// 支持单格或多格选区，追踪直接或所有级别引用/从属（支持跨表并写入返回栈）。
+pub(crate) fn jump_precedents_or_dependents(
+    host: &mut impl RecalcSchedHost,
+    precedents: bool,
+    all_levels: bool,
+) {
+    let rects = host.sel_rects();
+    if !precedents {
+        let need_build = !host.ctx_mut().calc.deps_built;
+        if need_build {
+            let built: Arc<Deps> = Deps::build(host.ctx_mut().wb).into();
+            set_deps(host, built);
+            host.ctx_mut().calc.deps_built = true;
+        } else {
+            let _ = flush_pending_dep_updates(host);
+        }
+    }
+    let jump_plan = {
+        let ctx = host.ctx_mut();
+        let si = ctx.sheet_idx;
+        let (ar, ac) = *ctx.sel;
+        // 收集当前选区内所有种子单元格（单格时即 sel，多格时上限 4096 格防整列卡死）
+        let mut seeds: Vec<(u32, u32)> = Vec::new();
+        let sh_used = ctx.wb.sheet(si).used_bounds();
+        'seed_loop: for (mut r1, mut c1, mut r2, mut c2) in rects {
+            if (r1 == 0 && r2 >= 1_048_000) || (c1 == 0 && c2 >= 16_000) {
+                if let Some((ur1, uc1, ur2, uc2)) = sh_used {
+                    r1 = r1.max(ur1);
+                    c1 = c1.max(uc1);
+                    r2 = r2.min(ur2);
+                    c2 = c2.min(uc2);
+                    if r1 > r2 || c1 > c2 {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    seeds.push((r, c));
+                    if seeds.len() >= 4096 {
+                        break 'seed_loop;
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() {
+            seeds.push((ar, ac));
+        }
+        let mut targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
+        if precedents {
+            let mut formulas_found = 0usize;
+            let push_refs = |wb: &Workbook,
+                             src_si: usize,
+                             formula: &str,
+                             out: &mut Vec<(usize, u32, u32, u32, u32)>| {
+                for rr in sheetcore::formula::deps::refs_of(wb, src_si, formula) {
+                    if rr.r1 < 0 || rr.c1 < 0 {
+                        continue;
+                    }
+                    let t = (
+                        rr.sheet,
+                        rr.r1 as u32,
+                        rr.c1 as u32,
+                        rr.r2.max(rr.r1) as u32,
+                        rr.c2.max(rr.c1) as u32,
+                    );
+                    if !out.contains(&t) {
+                        out.push(t);
+                    }
+                }
+            };
+            for &(sr, sc) in &seeds {
+                if let Some(f) = ctx.wb.sheet(si).get(sr, sc).and_then(|x| x.formula.clone()) {
+                    formulas_found += 1;
+                    push_refs(ctx.wb, si, &f, &mut targets);
+                    if targets.len() > 4096 {
+                        break;
+                    }
+                }
+            }
+            if formulas_found == 0 {
+                *ctx.status = "选中单元格没有公式".into();
+                return;
+            }
+            if all_levels {
+                let mut seen: HashSet<(usize, u32, u32)> = HashSet::new();
+                let mut queue: VecDeque<(usize, u32, u32)> = VecDeque::new();
+                for &(tsi, r1, c1, r2, c2) in &targets {
+                    if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= 256 {
+                        for rr in r1..=r2 {
+                            for cc in c1..=c2 {
+                                if seen.insert((tsi, rr, cc)) {
+                                    queue.push_back((tsi, rr, cc));
+                                }
+                            }
+                        }
+                    }
+                }
+                while let Some((qsi, qr, qc)) = queue.pop_front() {
+                    if targets.len() > 4096 {
+                        break;
+                    }
+                    if let Some(qf) = ctx
+                        .wb
+                        .sheets
+                        .get(qsi)
+                        .and_then(|s| s.get(qr, qc))
+                        .and_then(|x| x.formula.clone())
+                    {
+                        let prev_len = targets.len();
+                        push_refs(ctx.wb, qsi, &qf, &mut targets);
+                        for t in targets[prev_len..].to_vec() {
+                            if u64::from(t.3 - t.1 + 1) * u64::from(t.4 - t.2 + 1) <= 64 {
+                                for rr in t.1..=t.3 {
+                                    for cc in t.2..=t.4 {
+                                        if seen.insert((t.0, rr, cc)) {
+                                            queue.push_back((t.0, rr, cc));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let seed_keys: Vec<(usize, u32, u32)> = seeds.iter().map(|&(r, c)| (si, r, c)).collect();
+            let seed_set: HashSet<(usize, u32, u32)> = seed_keys.iter().copied().collect();
+            let dep_cells = ctx.calc.deps.edit_closure(&seed_keys);
+            for (tsi, tr, tc) in dep_cells {
+                if seed_set.contains(&(tsi, tr, tc)) {
+                    continue;
+                }
+                if !all_levels {
+                    let is_direct = ctx
+                        .wb
+                        .sheets
+                        .get(tsi)
+                        .and_then(|s| s.get(tr, tc))
+                        .and_then(|x| x.formula.clone())
+                        .is_some_and(|f| {
+                            sheetcore::formula::deps::refs_of(ctx.wb, tsi, &f)
+                                .iter()
+                                .any(|rr| {
+                                    rr.sheet == si
+                                        && seeds.iter().any(|&(sr, sc)| {
+                                            rr.r1 <= sr as i64
+                                                && rr.r2 >= sr as i64
+                                                && rr.c1 <= sc as i64
+                                                && rr.c2 >= sc as i64
+                                        })
+                                })
+                        });
+                    if !is_direct {
+                        continue;
+                    }
+                }
+                targets.push((tsi, tr, tc, tr, tc));
+                if targets.len() > 4096 {
+                    break;
+                }
+            }
+        }
+        if targets.is_empty() {
+            *ctx.status = if precedents {
+                "选中的单元格未引用其他单元格".into()
+            } else {
+                "没有其他单元格引用选中的单元格".into()
+            };
+            return;
+        }
+        let target_sheet = targets
+            .iter()
+            .find(|t| t.0 == si)
+            .map(|t| t.0)
+            .unwrap_or(targets[0].0);
+        let on_sheet: Vec<(u32, u32, u32, u32)> = targets
+            .iter()
+            .filter(|t| t.0 == target_sheet)
+            .map(|&(_, a, b, c2, d)| (a, b, c2, d))
+            .collect();
+        (si, ar, ac, target_sheet, on_sheet)
+    };
+
+    let (si, ar, ac, target_sheet, on_sheet) = jump_plan;
+    host.push_goto_history(si, ar, ac);
+    if target_sheet != host.ctx_mut().sheet_idx {
+        host.switch_sheet_view(target_sheet);
+    }
+    let first = on_sheet[0];
+    {
+        let ctx = host.ctx_mut();
+        *ctx.sel = (first.0, first.1);
+        *ctx.sel_end = (first.2, first.3);
+        *ctx.extra_sel = on_sheet.into_iter().skip(1).take(1024).collect();
+        *ctx.nav_rect = None;
+    }
+    host.ensure_visible();
+    *host.ctx_mut().status = format!(
+        "已跳转到{}{} {}（按 Ctrl+G / F5 回车可返回原位）",
+        if all_levels { "所有级别" } else { "直接" },
+        if precedents { "引用单元格" } else { "从属单元格" },
+        cell_name(first.0, first.1)
+    );
+}
+
+/// 追踪引用单元格：给选区里的公式格画「来源 → 本格」的箭头（含跨工作表虚线箭头与可跳转图标）
+pub(crate) fn trace_precedents(host: &mut impl RecalcSchedHost) {
+    let (r1, c1, r2, c2) = host.sel_rect();
+    let ctx = host.ctx_mut();
+    let used = ctx.wb.sheet(ctx.sheet_idx).used_bounds();
+    let mut arrows: Vec<((u32, u32, u32, u32), (u32, u32))> = Vec::new();
+    let mut cross_map: BTreeMap<(u32, u32), Vec<(usize, u32, u32, u32, u32)>> = BTreeMap::new();
+    for r in r1..=r2.min(r1 + 20) {
+        for c in c1..=c2.min(c1 + 20) {
+            let Some(f) = ctx
+                .wb
+                .sheet(ctx.sheet_idx)
+                .get(r, c)
+                .and_then(|x| x.formula.clone())
+            else {
+                continue;
+            };
+            for rect in sheetcore::formula::deps::refs_of(ctx.wb, ctx.sheet_idx, &f) {
+                if rect.r1 < 0 || rect.c1 < 0 {
+                    continue;
+                }
+                let (mut fr1, mut fc1) = (rect.r1 as u32, rect.c1 as u32);
+                let (mut fr2, mut fc2) = (rect.r2.max(0) as u32, rect.c2.max(0) as u32);
+                if rect.sheet != ctx.sheet_idx {
+                    if let Some(target_sh) = ctx.wb.sheets.get(rect.sheet) {
+                        if let Some((_, _, ur2, uc2)) = target_sh.used_bounds() {
+                            fr2 = fr2.min(ur2);
+                            fc2 = fc2.min(uc2);
+                            if fr1 > fr2 {
+                                fr1 = fr2;
+                            }
+                            if fc1 > fc2 {
+                                fc1 = fc2;
+                            }
+                        }
+                        let list = cross_map.entry((r, c)).or_default();
+                        let item = (rect.sheet, fr1, fc1, fr2, fc2);
+                        if !list.contains(&item) && list.len() < 64 {
+                            list.push(item);
+                        }
+                    }
+                    continue;
+                }
+                // 整列/整行引用会是巨大区域：裁到已用范围，否则箭头算到几千列外去
+                if let Some((_ur1, _uc1, ur2, uc2)) = used {
+                    fr2 = fr2.min(ur2);
+                    fc2 = fc2.min(uc2);
+                    if fr1 > fr2 {
+                        fr1 = fr2;
+                    }
+                    if fc1 > fc2 {
+                        fc1 = fc2;
+                    }
+                }
+                arrows.push(((fr1, fc1, fr2, fc2), (r, c)));
+                if arrows.len() >= 64 {
+                    break;
+                }
+            }
+            if arrows.len() >= 64 {
+                break;
+            }
+        }
+    }
+    let cross: Vec<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> =
+        cross_map.into_iter().collect();
+    let cross_total: usize = cross.iter().map(|(_, v)| v.len()).sum();
+    if arrows.is_empty() && cross.is_empty() {
+        *ctx.status = "选中的单元格没有公式引用".into();
+    } else {
+        let n = arrows.len();
+        ctx.analysis.trace_sheet_idx = ctx.sheet_idx;
+        ctx.analysis.trace_arrows = arrows;
+        ctx.analysis.cross_sheet_traces = cross;
+        ctx.analysis.cross_trace_popup = None;
+        *ctx.status = if cross_total > 0 {
+            format!(
+                "已标出 {n} 条本表引用、{cross_total} 条跨表引用（点击虚线表图标可跳转，移去箭头可清除）"
+            )
+        } else {
+            format!("已标出 {n} 条引用（移去箭头可清除）")
+        };
+    }
+}
+
+/// 追踪从属单元格：找出本表及其他工作表中哪些公式引用了选区，画「本格 → 它们」的箭头（含跨表虚线图标）
+pub(crate) fn trace_dependents(host: &mut impl RecalcSchedHost) {
+    let (r1, c1, r2, c2) = host.sel_rect();
+    let ctx = host.ctx_mut();
+    let mut arrows: Vec<((u32, u32, u32, u32), (u32, u32))> = Vec::new();
+    let mut cross_targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
+    for si in 0..ctx.wb.sheets.len() {
+        let keys: Vec<(u32, u32, String)> = ctx
+            .wb
+            .sheet(si)
+            .formula_cells()
+            .filter_map(|(k, cell)| cell.formula.as_deref().map(|f| (k.row, k.col, f.to_string())))
+            .collect();
+        for (r, c, f) in keys {
+            let refs = sheetcore::formula::deps::refs_of(ctx.wb, si, &f);
+            let hit = refs.iter().any(|x| {
+                x.sheet == ctx.sheet_idx
+                    && x.r1 <= r2 as i64
+                    && x.r2 >= r1 as i64
+                    && x.c1 <= c2 as i64
+                    && x.c2 >= c1 as i64
+            });
+            if hit {
+                if si == ctx.sheet_idx {
+                    if arrows.len() < 64 {
+                        arrows.push(((r1, c1, r2, c2), (r, c)));
+                    }
+                } else if cross_targets.len() < 64 {
+                    cross_targets.push((si, r, c, r, c));
+                }
+            }
+        }
+    }
+    let cross = if cross_targets.is_empty() {
+        Vec::new()
+    } else {
+        vec![((r1, c1), cross_targets)]
+    };
+    let cross_total: usize = cross.iter().map(|(_, v)| v.len()).sum();
+    if arrows.is_empty() && cross.is_empty() {
+        *ctx.status = "没有公式引用选中的单元格".into();
+    } else {
+        let n = arrows.len();
+        ctx.analysis.trace_sheet_idx = ctx.sheet_idx;
+        ctx.analysis.trace_arrows = arrows;
+        ctx.analysis.cross_sheet_traces = cross;
+        ctx.analysis.cross_trace_popup = None;
+        *ctx.status = if cross_total > 0 {
+            format!("已标出 {n} 个本表从属、{cross_total} 个跨表从属单元格（点击虚线表图标可跳转）")
+        } else {
+            format!("已标出 {n} 个从属单元格")
+        };
+    }
+}
+
+// ============================================================================
+// 7. Standalone Unit Tests (MockHost, Zero SheetApp Dependency)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::model::{Cell, Sheet, Value};
+    use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
+    use sheetcore::structural::Structural;
+
+    struct MockRecalcHost {
+        wb: Workbook,
+        sheet_idx: usize,
+        sel: (u32, u32),
+        sel_end: (u32, u32),
+        extra_sel: Vec<(u32, u32, u32, u32)>,
+        nav_rect: Option<(u32, u32, u32, u32)>,
+        doc_gen: u64,
+        doc_uid: u64,
+        wb_epoch: u64,
+        tasks: DocumentTasks,
+        calc: DocCalcState,
+        analysis: DocAnalysisState,
+        cf_stats_gen: u64,
+        status: String,
+        joined_doc: bool,
+        in_snapshot: bool,
+        room_lost: bool,
+        shared_cell_generation: Option<(u64, u64)>,
+        broadcasted: Vec<(usize, u32, u32)>,
+        ai_recalc_gens: Vec<u64>,
+        goto_history: Vec<(usize, u32, u32)>,
+        ensure_visible_calls: usize,
+    }
+
+    impl MockRecalcHost {
+        fn new() -> Self {
+            Self {
+                wb: Workbook::new_blank(),
+                sheet_idx: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                extra_sel: Vec::new(),
+                nav_rect: None,
+                doc_gen: 1,
+                doc_uid: 7,
+                wb_epoch: 1,
+                tasks: DocumentTasks::default(),
+                calc: DocCalcState::new_blank(),
+                analysis: DocAnalysisState::default(),
+                cf_stats_gen: 0,
+                status: String::new(),
+                joined_doc: false,
+                in_snapshot: false,
+                room_lost: false,
+                shared_cell_generation: None,
+                broadcasted: Vec::new(),
+                ai_recalc_gens: Vec::new(),
+                goto_history: Vec::new(),
+                ensure_visible_calls: 0,
+            }
+        }
+    }
+
+    impl RecalcSchedHost for MockRecalcHost {
+        fn ctx_mut(&mut self) -> RecalcSchedCtx<'_> {
+            RecalcSchedCtx {
+                wb: &mut self.wb,
+                sheet_idx: self.sheet_idx,
+                sel: &mut self.sel,
+                sel_end: &mut self.sel_end,
+                extra_sel: &mut self.extra_sel,
+                nav_rect: &mut self.nav_rect,
+                doc_gen: &mut self.doc_gen,
+                doc_uid: self.doc_uid,
+                wb_epoch: self.wb_epoch,
+                tasks: &mut self.tasks,
+                calc: &mut self.calc,
+                analysis: &mut self.analysis,
+                cf_stats_gen: &mut self.cf_stats_gen,
+                status: &mut self.status,
+                joined_doc: self.joined_doc,
+                in_snapshot: self.in_snapshot,
+                room_lost: self.room_lost,
+                shared_cell_generation: &mut self.shared_cell_generation,
+            }
+        }
+
+        fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+            let mut v = self.extra_sel.clone();
+            v.push(self.sel_rect());
+            v
+        }
+
+        fn sel_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.sel.0.min(self.sel_end.0),
+                self.sel.1.min(self.sel_end.1),
+                self.sel.0.max(self.sel_end.0),
+                self.sel.1.max(self.sel_end.1),
+            )
+        }
+
+        fn only_shared_cell_edits(&self) -> bool {
+            false
+        }
+
+        fn is_delegated_collab_client(&self) -> bool {
+            false
+        }
+
+        fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn ai_recalculated(&mut self, gen_at: u64) {
+            self.ai_recalc_gens.push(gen_at);
+        }
+
+        fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
+            self.broadcasted.extend_from_slice(keys);
+        }
+
+        fn push_goto_history(&mut self, si: usize, r: u32, c: u32) {
+            self.goto_history.push((si, r, c));
+        }
+
+        fn switch_sheet_view(&mut self, idx: usize) -> bool {
+            if idx < self.wb.sheets.len() {
+                self.sheet_idx = idx;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn ensure_visible(&mut self) {
+            self.ensure_visible_calls += 1;
+        }
+    }
+
+    #[test]
+    fn fast_recalc_cells_updates_dependents_and_respects_manual_calc() {
+        let mut host = MockRecalcHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1*3".into()),
+            },
+        );
+        host.calc.deps_built = false;
+
+        recalc_and_broadcast(&mut host, &[(0, 0, 0), (0, 1, 0)]);
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(30.0));
+        assert!(host.calc.deps_built);
+        assert_eq!(host.broadcasted, vec![(0, 0, 0), (0, 1, 0)]);
+
+        // Manual calc marks pending without overwriting evaluated cached value.
+        host.calc.manual_calc = true;
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(20.0),
+                formula: None,
+            },
+        );
+        fast_recalc_cells(&mut host, &[(0, 0, 0)]);
+        assert!(host.wb.calc_manual);
+        assert!(host.wb.calc_pending);
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(30.0));
+        assert!(host.status.contains("手动计算"));
+    }
+
+    #[test]
+    fn deferred_pending_dep_updates_block_worker_snapshot_until_released() {
+        let mut host = MockRecalcHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(2.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(4.0),
+                formula: Some("=A1*2".into()),
+            },
+        );
+        recalc_all_and_deps_adaptive(&mut host);
+        assert!(host.calc.deps_built);
+
+        let worker_hold = host.calc.deps.clone();
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1+B1".into()),
+            },
+        );
+        update_dependency(&mut host, (0, 1, 0));
+        assert_eq!(host.calc.pending_dep_updates, vec![(0, 1, 0)]);
+        assert!(fresh_deps_for_worker(&mut host).is_none());
+
+        drop(worker_hold);
+        let fresh = fresh_deps_for_worker(&mut host);
+        assert!(fresh.is_some());
+        assert!(host.calc.pending_dep_updates.is_empty());
+    }
+
+    #[test]
+    fn structural_updates_and_recalc_after_structural_recomputes_shifted_formulas() {
+        let mut host = MockRecalcHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(5.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(15.0),
+                formula: Some("=A1*3".into()),
+            },
+        );
+        recalc_all_and_deps_adaptive(&mut host);
+
+        let op = Structural::InsertRows { at: 0, n: 1 };
+        let plan = structural_updates(&host.wb, &host.calc, &host.tasks, 0, &op);
+        sheetcore::structural::apply_structural_wb(&mut host.wb, 0, &op);
+        recalc_after_structural(&mut host, plan);
+
+        assert_eq!(host.wb.sheet(0).formula_of(2, 0), Some("=A2*3"));
+        assert_eq!(host.wb.sheet(0).value(2, 0), Value::Number(15.0));
+    }
+
+    #[test]
+    fn poll_silent_recalc_adopts_snapshot_and_notifies_ai() {
+        let mut host = MockRecalcHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(4.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1+6".into()),
+            },
+        );
+        host.tasks.needs_full = true;
+        let revisions = host.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut calc_wb = host.wb.clone();
+        sheetcore::formula::recalc_all(&mut calc_wb);
+        let rebuilt = Box::new(Deps::build_after_recalc(&calc_wb));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.calc.bg_recalc_rx = Some(rx);
+        tx.send((
+            host.doc_uid,
+            host.wb_epoch,
+            host.doc_gen,
+            CalculatedSnapshot {
+                revisions,
+                workbook: Box::new(calc_wb),
+            },
+            Some(rebuilt),
+        ))
+        .unwrap();
+
+        let prev_gen = host.doc_gen;
+        poll_silent_recalc(&mut host);
+
+        assert!(!host.tasks.needs_full);
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(10.0));
+        assert_eq!(host.doc_gen, prev_gen.wrapping_add(1));
+        assert_eq!(host.ai_recalc_gens, vec![prev_gen]);
+    }
+
+    #[test]
+    fn trace_and_jump_precedents_dependents_cover_cross_sheet_refs() {
+        let mut host = MockRecalcHost::new();
+        host.wb.sheets.push(Sheet::new("Sheet2"));
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Number(20.0),
+                formula: Some("=A1*2".into()),
+            },
+        );
+        host.wb.sheet_mut(1).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(30.0),
+                formula: Some("=Sheet1!A1+Sheet1!A2".into()),
+            },
+        );
+        recalc_all_and_deps_adaptive(&mut host);
+
+        host.sheet_idx = 1;
+        host.sel = (0, 0);
+        host.sel_end = (0, 0);
+        trace_precedents(&mut host);
+        assert_eq!(host.analysis.cross_sheet_traces.len(), 1);
+        assert_eq!(host.analysis.cross_sheet_traces[0].1.len(), 2);
+
+        host.sheet_idx = 0;
+        host.sel = (0, 0);
+        host.sel_end = (0, 0);
+        trace_dependents(&mut host);
+        assert_eq!(host.analysis.trace_arrows.len(), 1);
+        assert_eq!(host.analysis.cross_sheet_traces.len(), 1);
+
+        // Jump from Sheet1!A2 to its precedent A1.
+        host.sel = (1, 0);
+        host.sel_end = (1, 0);
+        jump_precedents_or_dependents(&mut host, true, false);
+        assert_eq!(host.sel, (0, 0));
+        assert_eq!(host.goto_history, vec![(0, 1, 0)]);
+        assert_eq!(host.ensure_visible_calls, 1);
+    }
+
+    #[test]
+    fn recalc_filter_hidden_on_recomputes_subtotal_visibility_formulas() {
+        let mut host = MockRecalcHost::new();
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::Text("Val".into()),
+                    formula: None,
+                },
+            );
+            sh.set(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(10.0),
+                    formula: None,
+                },
+            );
+            sh.set(
+                2,
+                0,
+                Cell {
+                    value: Value::Number(20.0),
+                    formula: None,
+                },
+            );
+            sh.set(
+                3,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SUBTOTAL(109,A2:A3)".into()),
+                },
+            );
+            let mut filter = Filter::new(0, 0, 2, 0);
+            filter.criteria.insert(0, Criterion::new(CmpOp::Gt, "15"));
+            sh.filter = Some(filter);
+        }
+        recalc_all_and_deps_adaptive(&mut host);
+        assert_eq!(host.wb.sheet(0).value(3, 0), Value::Number(30.0));
+
+        recalc_filter_hidden(&mut host);
+        assert!(host.wb.sheet(0).hidden_rows.contains(&1));
+        assert!(!host.wb.sheet(0).hidden_rows.contains(&2));
+        assert_eq!(host.wb.sheet(0).value(3, 0), Value::Number(20.0));
+    }
+
+    #[test]
+    fn apply_recalculated_workbook_swaps_calculated_values_cleanly() {
+        let mut live = Workbook::new_blank();
+        live.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(7.0),
+                formula: None,
+            },
+        );
+        live.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1+1".into()),
+            },
+        );
+        let mut calc = live.clone();
+        sheetcore::formula::recalc_all(&mut calc);
+        calc.calc_pending = false;
+
+        apply_recalculated_workbook(&mut live, calc);
+        assert_eq!(live.sheet(0).value(0, 1), Value::Number(8.0));
+        assert!(!live.calc_pending);
+    }
+}
