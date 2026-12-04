@@ -1,0 +1,1852 @@
+//! 假设分析与公式/宏辅助弹窗（零 `SheetApp` 耦合）：
+//! - 单变量求解引擎与弹窗 (`cell_num`, `poke_cell`, `goal_seek_run`, `goal_window`)
+//! - 方案管理器、切换与方案摘要表 (`scenario_window`, `show_scenario`, `parse_rect`, `build_scenario_summary`)
+//! - 动态模拟运算表引擎与弹窗 (`data_table_run`, `dtable_window`)
+//! - 公式求值入口、跨表追踪弹窗、名称管理器、监视窗口 (`open_evaluate_formula`, `draw_cross_trace_popup`, `name_manager_window`, `watch_window`)
+//! - 跨表取数弹窗与 VBA 宏运行/只读查看弹窗 (`link_dialog`, `macro_run_dialog`, `open_macro_view`, `macro_window`)
+
+use crate::app_state::{FormulaDialogsState, WhatIfDialogsState};
+use crate::doc_session::{DocAnalysisState, DocCalcState, DocViewState};
+use crate::{parse_a1_ref, theme, ui_kit, EvalFormulaDlg};
+use eframe::egui::{self, Color32};
+use sheetcore::model::{cell_name, Cell, Value, Workbook};
+use std::path::Path;
+use std::sync::Arc;
+
+/// 短生命周期窄状态视图（保留 `wb` 与 `undo` 原始字段名，与 M1 裸写棘轮 1:1 对齐）。
+pub(crate) struct WhatIfFormulaCtx<'a> {
+    pub(crate) wb: &'a mut Workbook,
+    pub(crate) undo: &'a mut sheetcore::undo::UndoStack,
+    pub(crate) sheet_idx: &'a mut usize,
+    pub(crate) doc_uid: u64,
+    pub(crate) doc_gen: &'a mut u64,
+    pub(crate) sel: &'a mut (u32, u32),
+    pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) status: &'a mut String,
+    pub(crate) calc: &'a mut DocCalcState,
+    pub(crate) view: &'a mut DocViewState,
+    pub(crate) analysis: &'a mut DocAnalysisState,
+    pub(crate) formula_dlg: &'a mut FormulaDialogsState,
+    pub(crate) what_if: &'a mut WhatIfDialogsState,
+    pub(crate) has_net: bool,
+    pub(crate) room_lost: bool,
+}
+
+/// 假设分析与公式弹窗窄接口宿主（所有写后/重算/协同钩子均在释放 `ctx_mut()` 后调用）。
+pub(crate) trait WhatIfFormulaHost {
+    fn ctx_mut(&mut self) -> WhatIfFormulaCtx<'_>;
+    fn sel_rect(&self) -> (u32, u32, u32, u32);
+    fn cell_in_any_pivot(&self, sheet: usize, r: u32, c: u32) -> bool;
+    fn commit_edit(&mut self);
+    fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
+    fn write_preflight_op(
+        &mut self,
+        keys: &[(u32, u32)],
+        label: &str,
+        op: sheetcore::protection::ProtOp,
+    ) -> bool;
+    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
+    fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>);
+    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
+    fn recalc_all_and_deps_adaptive(&mut self);
+    fn set_deps(&mut self, deps: Arc<sheetcore::formula::deps::Deps>);
+    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]);
+    fn switch_sheet_view(&mut self, idx: usize) -> bool;
+    fn finish_sheet_change(&mut self);
+    fn ensure_visible(&mut self);
+    fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool;
+    fn submit_defined_name_intent(
+        &mut self,
+        intent: sheetcore::tx::DefinedNameIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, sheetcore::tx::TxError>;
+}
+
+/// 解析 `"A1"` / `"$B$2"` 形式的单元格地址。
+pub(crate) fn parse_addr(s: &str) -> Option<(u32, u32)> {
+    parse_a1_ref(s.trim().trim_start_matches('$').replace('$', "").as_str())
+}
+
+/// `"A1:C3"` / `"A1"` → `(r1, c1, r2, c2)`。
+pub(crate) fn parse_rect(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(r) = sheetcore::table::parse_a1(t) {
+        return Some(r);
+    }
+    parse_a1_ref(t).map(|(r, c)| (r, c, r, c))
+}
+
+// ============================================================================
+// 1. 单变量求解（Goal Seek）
+// ============================================================================
+
+/// 单元格当前数值（数字才算，其它返回 `None`）。
+pub(crate) fn cell_num(wb: &Workbook, sheet_idx: usize, r: u32, c: u32) -> Option<f64> {
+    match wb.sheet(sheet_idx).get(r, c).map(|x| x.value.clone()) {
+        Some(Value::Number(n)) => Some(n),
+        _ => None,
+    }
+}
+
+/// 把一个数字写进格子并按依赖图重算受影响的公式（不记撤销，求解器内部用）。
+pub(crate) fn poke_cell(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    deps: &sheetcore::formula::deps::Deps,
+    r: u32,
+    c: u32,
+    v: f64,
+) {
+    let sh = wb.sheet_mut(sheet_idx);
+    let mut cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
+    cell.value = Value::Number(v);
+    cell.formula = None;
+    sh.set(r, c, cell);
+    let keys = [(sheet_idx, r, c)];
+    sheetcore::formula::recalc_dirty(wb, deps, &keys);
+}
+
+/// 单变量求解：找可变格的值，让目标格的公式等于目标值。
+/// 试算阶段使用隔离克隆的 `Deps::fork_isolated()`，绝不污染正式计算图的 `INDIRECT`/`OFFSET` 动态追踪表；
+/// 求解成功后再用正式依赖图写回最终结果，失败则完整还原且不影响正式追踪表。
+pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
+    host: &mut H,
+    tr: u32,
+    tc: u32,
+    goal: f64,
+    vr: u32,
+    vc: u32,
+) -> Result<f64, String> {
+    let si = *host.ctx_mut().sheet_idx;
+    if host.cell_in_any_pivot(si, vr, vc) {
+        return Err("可变单元格位于数据透视表内，不能修改".into());
+    }
+    let ctx = host.ctx_mut();
+    let si = *ctx.sheet_idx;
+    let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
+        return Err("可变单元格里必须是一个数字".into());
+    };
+    let trial_deps = if ctx.calc.deps_built {
+        Arc::new(ctx.calc.deps.fork_isolated())
+    } else {
+        Arc::new(sheetcore::formula::deps::Deps::build(ctx.wb))
+    };
+    let f = |wb: &mut Workbook, x: f64| -> Option<f64> {
+        poke_cell(wb, si, &trial_deps, vr, vc, x);
+        cell_num(wb, si, tr, tc).map(|v| v - goal)
+    };
+    let commit_solution = |ctx: &mut WhatIfFormulaCtx<'_>, sol: f64| -> Result<f64, String> {
+        let live_deps = if ctx.calc.deps_built {
+            ctx.calc.deps.clone()
+        } else {
+            trial_deps.clone()
+        };
+        poke_cell(ctx.wb, si, &live_deps, vr, vc, sol);
+        if let Some(cell) = ctx.wb.sheet(si).get(tr, tc).map(|c| c.into_owned()) {
+            ctx.wb.sheet_mut(si).set(tr, tc, cell);
+        }
+        Ok(sol)
+    };
+    let mut ctx = ctx;
+    let mut x0 = orig;
+    let Some(mut f0) = f(ctx.wb, x0) else {
+        poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
+        return Err("目标单元格不是数字（公式可能出错）".into());
+    };
+    if f0.abs() < 1e-9 {
+        return commit_solution(&mut ctx, x0);
+    }
+    let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
+    let mut x1 = x0 + step;
+    let Some(mut f1) = f(ctx.wb, x1) else {
+        poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
+        return Err("目标单元格不是数字".into());
+    };
+    let mut lo = f64::NAN;
+    let mut hi = f64::NAN;
+    for _ in 0..60 {
+        if f1.abs() < 1e-9 {
+            return commit_solution(&mut ctx, x1);
+        }
+        if f0.abs() < 1e-9 {
+            return commit_solution(&mut ctx, x0);
+        }
+        // 记下括住根的区间，割线法跳飞时用二分
+        if f0 * f1 < 0.0 {
+            lo = x0;
+            hi = x1;
+        }
+        let denom = f1 - f0;
+        let mut next = if denom.abs() > 1e-15 {
+            x1 - f1 * (x1 - x0) / denom
+        } else {
+            f64::NAN
+        };
+        if !next.is_finite()
+            || (lo.is_finite() && hi.is_finite() && (next < lo.min(hi) || next > lo.max(hi)))
+        {
+            next = if lo.is_finite() && hi.is_finite() {
+                (lo + hi) * 0.5
+            } else {
+                x1 + step
+            };
+        }
+        x0 = x1;
+        f0 = f1;
+        x1 = next;
+        let Some(val) = f(ctx.wb, x1) else {
+            poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
+            return Err("目标单元格不是数字".into());
+        };
+        f1 = val;
+        if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
+            break;
+        }
+    }
+    if f1.abs() < 1e-6 {
+        commit_solution(&mut ctx, x1)
+    } else {
+        poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
+        Err(format!("没有找到解（最后一次偏差 {:.6}）", f1))
+    }
+}
+
+pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (open, solve, accept_preview, revert_preview) = {
+        let ctx = host.ctx_mut();
+        if !ctx.what_if.goal_dlg {
+            return;
+        }
+        let mut open = true;
+        let mut solve = false;
+        let mut accept_preview = false;
+        let mut revert_preview = false;
+        let has_preview = ctx.what_if.goal_preview.is_some();
+        ui_kit::window(egui_ctx, "单变量求解", 430.0)
+            .open(&mut open)
+            .show(egui_ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_sized([84.0, 20.0], egui::Label::new("目标单元格:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.goal_target)
+                            .desired_width(150.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([84.0, 20.0], egui::Label::new("目标值:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.goal_goal).desired_width(150.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([84.0, 20.0], egui::Label::new("可变单元格:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.goal_input)
+                            .desired_width(150.0),
+                    );
+                });
+                if !ctx.what_if.goal_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&ctx.what_if.goal_msg).size(11.0));
+                }
+                ui_kit::footer(ui, |ui| {
+                    if has_preview {
+                        if ui_kit::primary_button(ui, "接受结果").clicked() {
+                            accept_preview = true;
+                        }
+                        if ui_kit::secondary_button(ui, "还原原值").clicked() {
+                            revert_preview = true;
+                        }
+                    } else {
+                        if ui_kit::primary_button(ui, "求解").clicked() {
+                            solve = true;
+                        }
+                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                            ctx.what_if.goal_dlg = false;
+                        }
+                    }
+                });
+            });
+        (open, solve, accept_preview, revert_preview)
+    };
+    if accept_preview {
+        let pending = {
+            let ctx = host.ctx_mut();
+            ctx.what_if.goal_preview.take().map(|(si, vr, vc, orig, found_x, _)| {
+                let after = ctx
+                    .wb
+                    .sheet(si)
+                    .get(vr, vc)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
+                let st_id = ctx.wb.sheet(si).style_of(vr, vc);
+                let delta = sheetcore::undo::CellDelta {
+                    dynamic: None,
+                    sheet: si,
+                    row: vr,
+                    col: vc,
+                    before: orig.unwrap_or_default(),
+                    after,
+                    before_style: st_id,
+                    after_style: st_id,
+                };
+                (vr, vc, found_x, delta)
+            })
+        };
+        if let Some((vr, vc, found_x, delta)) = pending {
+            host.record_deltas("单变量求解", vec![delta]);
+            let ctx = host.ctx_mut();
+            ctx.wb.dirty = true;
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            *ctx.status = format!("已接受单变量求解：{} = {:.6}", cell_name(vr, vc), found_x);
+            ctx.what_if.goal_dlg = false;
+        }
+        return;
+    }
+    let has_preview_now = host.ctx_mut().what_if.goal_preview.is_some();
+    if revert_preview || (!open && has_preview_now) {
+        let reverted = {
+            let ctx = host.ctx_mut();
+            if let Some((si, vr, vc, orig, _, _)) = ctx.what_if.goal_preview.take() {
+                let sh = ctx.wb.sheet_mut(si);
+                match orig {
+                    Some(c) => sh.set(vr, vc, c),
+                    None => {
+                        sh.remove(vr, vc);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if reverted {
+            host.recalc_all_and_deps_adaptive();
+            let ctx = host.ctx_mut();
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            ctx.what_if.goal_msg = "已还原可变单元格原值".into();
+            *ctx.status = "单变量求解已取消并还原原值".into();
+        }
+        if !open {
+            host.ctx_mut().what_if.goal_dlg = false;
+        }
+        return;
+    }
+    if solve {
+        let (t, v, goal, big_wb) = {
+            let ctx = host.ctx_mut();
+            let t = parse_addr(&ctx.what_if.goal_target);
+            let v = parse_addr(&ctx.what_if.goal_input);
+            let goal = ctx.what_if.goal_goal.trim().parse::<f64>();
+            let big_wb =
+                !cfg!(test) && ctx.wb.sheets.iter().map(|s| s.len()).sum::<usize>() > 2_000;
+            (t, v, goal, big_wb)
+        };
+        match (t, v, goal) {
+            (Some((tr, tc)), Some((vr, vc)), Ok(g)) => {
+                if big_wb {
+                    let ctx = host.ctx_mut();
+                    let si = *ctx.sheet_idx;
+                    let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
+                        ctx.what_if.goal_msg = "可变单元格里必须是一个数字".into();
+                        return;
+                    };
+                    let uid = ctx.doc_uid;
+                    let mut wb_bg = ctx.wb.clone();
+                    let deps_bg = if ctx.calc.deps_built {
+                        Arc::new(ctx.calc.deps.fork_isolated())
+                    } else {
+                        Arc::new(sheetcore::formula::deps::Deps::build(&wb_bg))
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    ctx.calc.bg_goal_seek_rx = Some(rx);
+                    ctx.what_if.goal_msg = "正在后台迭代求解…".into();
+                    *ctx.status = "正在后台执行单变量求解…".into();
+                    let wake = egui_ctx.clone();
+                    std::thread::spawn(move || {
+                        let eval = |wb: &mut Workbook, x: f64| -> Option<f64> {
+                            wb.sheet_mut(si).set(
+                                vr,
+                                vc,
+                                Cell {
+                                    value: Value::Number(x),
+                                    formula: None,
+                                },
+                            );
+                            sheetcore::formula::recalc_dirty(wb, &deps_bg, &[(si, vr, vc)]);
+                            match wb.sheet(si).value(tr, tc) {
+                                Value::Number(v) => Some(v - g),
+                                _ => None,
+                            }
+                        };
+                        let res = (|| -> Result<f64, String> {
+                            let mut x0 = orig;
+                            let mut f0 = eval(&mut wb_bg, x0)
+                                .ok_or_else(|| "目标单元格不是数字（公式可能出错）".to_string())?;
+                            if f0.abs() < 1e-9 {
+                                return Ok(x0);
+                            }
+                            let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
+                            let mut x1 = x0 + step;
+                            let mut f1 = eval(&mut wb_bg, x1)
+                                .ok_or_else(|| "目标单元格不是数字".to_string())?;
+                            let mut lo = f64::NAN;
+                            let mut hi = f64::NAN;
+                            for _ in 0..60 {
+                                if f1.abs() < 1e-9 {
+                                    return Ok(x1);
+                                }
+                                if f0.abs() < 1e-9 {
+                                    return Ok(x0);
+                                }
+                                if f0 * f1 < 0.0 {
+                                    lo = x0;
+                                    hi = x1;
+                                }
+                                let denom = f1 - f0;
+                                let mut next = if denom.abs() > 1e-15 {
+                                    x1 - f1 * (x1 - x0) / denom
+                                } else {
+                                    f64::NAN
+                                };
+                                if !next.is_finite()
+                                    || (lo.is_finite()
+                                        && hi.is_finite()
+                                        && (next < lo.min(hi) || next > lo.max(hi)))
+                                {
+                                    next = if lo.is_finite() && hi.is_finite() {
+                                        (lo + hi) * 0.5
+                                    } else {
+                                        x1 + step
+                                    };
+                                }
+                                x0 = x1;
+                                f0 = f1;
+                                x1 = next;
+                                f1 = eval(&mut wb_bg, x1)
+                                    .ok_or_else(|| "目标单元格不是数字".to_string())?;
+                                if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
+                                    break;
+                                }
+                            }
+                            if f1.abs() < 1e-6 {
+                                Ok(x1)
+                            } else {
+                                Err(format!("没有找到解（最后一次偏差 {f1:.6}）"))
+                            }
+                        })();
+                        let _ = tx.send((uid, si, tr, tc, vr, vc, res));
+                        wake.request_repaint();
+                    });
+                } else {
+                    let (si, orig_cell) = {
+                        let ctx = host.ctx_mut();
+                        let si = *ctx.sheet_idx;
+                        (si, ctx.wb.sheet(si).get(vr, vc).map(|c| c.into_owned()))
+                    };
+                    match goal_seek_run(host, tr, tc, g, vr, vc) {
+                        Ok(x) => {
+                            let ctx = host.ctx_mut();
+                            let achieved = match ctx.wb.sheet(si).value(tr, tc) {
+                                Value::Number(v) => v,
+                                _ => g,
+                            };
+                            ctx.what_if.goal_preview = Some((si, vr, vc, orig_cell, x, achieved));
+                            ctx.what_if.goal_msg = format!(
+                                "求解预览：{} = {:.6}（目标值 {:.6}，当前值 {:.6}）。请点击「接受结果」或「还原原值」。",
+                                cell_name(vr, vc),
+                                x,
+                                g,
+                                achieved
+                            );
+                            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                            *ctx.status = format!("单变量求解预览：{} = {:.6}", cell_name(vr, vc), x);
+                        }
+                        Err(e) => host.ctx_mut().what_if.goal_msg = e,
+                    }
+                }
+            }
+            _ => host.ctx_mut().what_if.goal_msg = "单元格地址或目标值写错了".into(),
+        }
+    }
+    if !open {
+        host.ctx_mut().what_if.goal_dlg = false;
+    }
+}
+
+// ============================================================================
+// 2. 方案管理器与方案摘要
+// ============================================================================
+
+/// 方案管理器：保存/显示/删除/摘要。
+pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (open, do_add, do_show, do_del, do_summary) = {
+        let ctx = host.ctx_mut();
+        if !ctx.what_if.scen_dlg {
+            return;
+        }
+        let mut open = true;
+        let mut do_add = false;
+        let mut do_show = false;
+        let mut do_del = false;
+        let mut do_summary = false;
+        let list = &ctx.wb.sheet(*ctx.sheet_idx).scenarios;
+        let mut sel = ctx.what_if.scen_sel;
+        ui_kit::window(egui_ctx, "方案管理器", 580.0)
+            .open(&mut open)
+            .show(egui_ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("这张表里保存的方案（点一条可以装载到下面的名称/备注）")
+                        .size(11.0)
+                        .color(theme::palette().text_weak),
+                );
+                ui.add_space(3.0);
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if list.is_empty() {
+                            ui.label(egui::RichText::new("还没有方案").size(11.0));
+                        }
+                        for (i, sc) in list.iter().enumerate() {
+                            let mut label = format!("{}（{} 个单元格）", sc.name, sc.cells.len());
+                            if !sc.comment.is_empty() {
+                                label.push_str(&format!(" — {}", sc.comment));
+                            }
+                            if ui.selectable_label(sel == Some(i), label).clicked() {
+                                sel = Some(i);
+                                ctx.what_if.scen_name = sc.name.clone();
+                                ctx.what_if.scen_comment = sc.comment.clone();
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add_sized([76.0, 20.0], egui::Label::new("名称:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.scen_name).desired_width(240.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([76.0, 20.0], egui::Label::new("备注:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.scen_comment)
+                            .desired_width(240.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([76.0, 20.0], egui::Label::new("可变单元格:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.scen_range)
+                            .desired_width(120.0),
+                    );
+                    ui.label(
+                        egui::RichText::new("例如 A1:C3")
+                            .size(11.0)
+                            .color(theme::palette().text_weak),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([76.0, 20.0], egui::Label::new("结果单元格:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.scen_result)
+                            .desired_width(120.0),
+                    );
+                    ui.label(
+                        egui::RichText::new("可选；摘要里额外列出这些格子在每个方案下的值")
+                            .size(11.0)
+                            .color(theme::palette().text_weak),
+                    );
+                });
+                if !ctx.what_if.scen_msg.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(egui::RichText::new(&ctx.what_if.scen_msg).size(11.0));
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui.button("添加/修改").clicked() {
+                        do_add = true;
+                    }
+                    if ui
+                        .add_enabled(sel.is_some(), egui::Button::new("显示"))
+                        .clicked()
+                    {
+                        do_show = true;
+                    }
+                    if ui
+                        .add_enabled(sel.is_some(), egui::Button::new("删除"))
+                        .clicked()
+                    {
+                        do_del = true;
+                    }
+                    if ui.button("摘要").clicked() {
+                        do_summary = true;
+                    }
+                    if ui_kit::primary_button(ui, "关闭").clicked() {
+                        ctx.what_if.scen_dlg = false;
+                    }
+                });
+            });
+        ctx.what_if.scen_sel = sel;
+        (open, do_add, do_show, do_del, do_summary)
+    };
+    if (do_add || do_del)
+        && !host.write_preflight_op(&[], "编辑方案", sheetcore::protection::ProtOp::EditScenarios)
+    {
+        let ctx = host.ctx_mut();
+        ctx.what_if.scen_msg = ctx.status.clone();
+        return;
+    }
+    if do_add {
+        let ctx = host.ctx_mut();
+        let rect = parse_rect(&ctx.what_if.scen_range);
+        match (rect, ctx.what_if.scen_name.trim().is_empty()) {
+            (Some(r), false) => {
+                let name = ctx.what_if.scen_name.trim().to_string();
+                let comment = ctx.what_if.scen_comment.trim().to_string();
+                let sc = match sheetcore::scenarios::capture(
+                    ctx.wb.sheet(*ctx.sheet_idx),
+                    &name,
+                    &comment,
+                    r,
+                ) {
+                    Ok(sc) => sc,
+                    Err(err) => {
+                        ctx.what_if.scen_msg = err.to_string();
+                        return;
+                    }
+                };
+                let n = sc.cells.len();
+                {
+                    let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+                    if let Some(existing) = sh.scenarios.iter_mut().find(|x| x.name == name) {
+                        if existing.comment != sc.comment || existing.cells != sc.cells {
+                            existing.replace_inputs(sc);
+                            sh.scenarios_dirty = true;
+                            ctx.wb.dirty = true;
+                        }
+                    } else {
+                        sh.scenarios.push(sc);
+                        sh.scenarios_dirty = true;
+                        ctx.wb.dirty = true;
+                    }
+                }
+                ctx.what_if.scen_msg = format!("已保存方案「{name}」（{n} 个单元格）");
+                *ctx.status = format!("方案「{name}」已保存");
+            }
+            (None, _) => {
+                ctx.what_if.scen_msg = "可变单元格地址写错了（例如 A1:C3）".into();
+            }
+            (_, true) => ctx.what_if.scen_msg = "名称不能为空".into(),
+        }
+    }
+    if do_show {
+        if let Some(i) = host.ctx_mut().what_if.scen_sel {
+            show_scenario(host, i);
+        }
+    }
+    if do_del {
+        let ctx = host.ctx_mut();
+        if let Some(i) = ctx.what_if.scen_sel {
+            let removed = {
+                let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
+                if i < sh.scenarios.len() {
+                    let n = sh.scenarios.remove(i).name;
+                    sh.scenario_settings.removed(i, sh.scenarios.len());
+                    sh.scenarios_dirty = true;
+                    Some(n)
+                } else {
+                    None
+                }
+            };
+            if let Some(n) = removed {
+                ctx.wb.dirty = true;
+                ctx.what_if.scen_sel = None;
+                ctx.what_if.scen_msg = format!("已删除方案「{n}」");
+            }
+        }
+    }
+    if do_summary {
+        let res = host.ctx_mut().what_if.scen_result.trim().to_owned();
+        match build_scenario_summary(host, &res) {
+            Ok(name) => {
+                let ctx = host.ctx_mut();
+                ctx.what_if.scen_msg = format!("已在「{name}」里生成摘要");
+                *ctx.status = format!("方案摘要已生成：{name}");
+            }
+            Err(e) => host.ctx_mut().what_if.scen_msg = e,
+        }
+    }
+    if !open {
+        host.ctx_mut().what_if.scen_dlg = false;
+    }
+}
+
+pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
+    let (sheet_index, sc, keys) = {
+        let ctx = host.ctx_mut();
+        let sheet_index = *ctx.sheet_idx;
+        let Some(sc) = ctx.wb.sheet(sheet_index).scenarios.get(index).cloned() else {
+            return;
+        };
+        let mut keys: Vec<_> = sc.cells.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        (sheet_index, sc, keys)
+    };
+    if !host.write_preflight(&keys, "显示方案") {
+        let ctx = host.ctx_mut();
+        ctx.what_if.scen_msg = ctx.status.clone();
+        return;
+    }
+    let before = host.txn_begin(&keys);
+    let deltas = {
+        let ctx = host.ctx_mut();
+        let sheet = ctx.wb.sheet_mut(sheet_index);
+        for ((row, col), v) in &sc.cells {
+            let cell = sheetcore::Cell {
+                value: sheetcore::scenarios::apply_value(v),
+                formula: None,
+            };
+            if sheet
+                .get(*row, *col)
+                .map(|c| c.into_owned())
+                .unwrap_or_default()
+                != cell
+            {
+                sheet.set(*row, *col, cell);
+            }
+        }
+        sheetcore::undo::finish(before, sheet)
+    };
+    if !deltas.is_empty() {
+        let changed: Vec<_> = deltas.iter().map(|d| (sheet_index, d.row, d.col)).collect();
+        host.record_deltas("显示方案", deltas);
+        {
+            let ctx = host.ctx_mut();
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            ctx.wb.dirty = true;
+        }
+        host.recalc_and_broadcast(&changed);
+    }
+    let ctx = host.ctx_mut();
+    ctx.what_if.scen_msg = format!("已显示方案「{}」", sc.name);
+    *ctx.status = ctx.what_if.scen_msg.clone();
+}
+
+/// 生成「方案摘要」工作表（和 Excel 一样：每行一个方案）。
+/// 带 `results` 时，还会把每个方案下这些格子的计算结果一起写进去。
+pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
+    host: &mut H,
+    results: &str,
+) -> Result<String, String> {
+    let (idx, base) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let list = &ctx.wb.sheet(si).scenarios;
+        if list.is_empty() {
+            return Err("还没有方案，先保存一个".into());
+        }
+        let mut keys: Vec<_> = list
+            .iter()
+            .flat_map(|sc| sc.cells.iter().map(|(key, _)| *key))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut result_cells = Vec::new();
+        for range in results.split_whitespace() {
+            let (r1, c1, r2, c2) =
+                parse_rect(range).ok_or_else(|| format!("结果单元格地址无效：{range}"))?;
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    if !result_cells.contains(&(r, c)) {
+                        result_cells.push((r, c));
+                    }
+                    if result_cells.len() > 32 {
+                        return Err("每个方案摘要最多可指定 32 个结果单元格".into());
+                    }
+                }
+            }
+        }
+        if keys.len() + result_cells.len() + 1 > sheetcore::sync::MAX_COLS as usize
+            || list.len() + 2 > sheetcore::sync::MAX_ROWS as usize
+        {
+            return Err("方案摘要超过工作表的行列上限".into());
+        }
+        let mut rows = Vec::new();
+        if !result_cells.is_empty() {
+            let deps = sheetcore::formula::deps::Deps::build(ctx.wb);
+            for sc in list {
+                let mut preview = ctx.wb.clone();
+                let sheet = preview.sheet_mut(si);
+                for ((r, c), v) in &sc.cells {
+                    sheet.set(
+                        *r,
+                        *c,
+                        sheetcore::Cell {
+                            value: sheetcore::scenarios::apply_value(v),
+                            formula: None,
+                        },
+                    );
+                }
+                let seeds: Vec<_> = sc.cells.iter().map(|((r, c), _)| (si, *r, *c)).collect();
+                sheetcore::formula::recalc_dirty(&mut preview, &deps, &seeds);
+                let values: Vec<_> = result_cells
+                    .iter()
+                    .map(|&(r, c)| preview.sheet(si).value(r, c))
+                    .collect();
+                rows.push(values);
+            }
+        }
+        let mut base = "方案摘要".to_string();
+        let mut n = 1;
+        while ctx.wb.sheets.iter().any(|s| s.name == base) {
+            n += 1;
+            base = format!("方案摘要{n}");
+        }
+        let mut sh = sheetcore::model::Sheet::new(&base);
+        let put = |sh: &mut sheetcore::model::Sheet, r: u32, c: u32, v: Value| {
+            sh.set(
+                r,
+                c,
+                Cell {
+                    value: v,
+                    formula: None,
+                },
+            );
+        };
+        put(&mut sh, 0, 0, Value::Text("方案摘要".into()));
+        for (i, (r, c)) in keys.iter().enumerate() {
+            put(&mut sh, 1, i as u32 + 1, Value::Text(cell_name(*r, *c).into()));
+        }
+        for (j, (r, c)) in result_cells.iter().enumerate() {
+            put(
+                &mut sh,
+                1,
+                keys.len() as u32 + j as u32 + 1,
+                Value::Text(cell_name(*r, *c).into()),
+            );
+        }
+        for (i, sc) in list.iter().enumerate() {
+            let row = i as u32 + 2;
+            put(&mut sh, row, 0, Value::Text(sc.name.clone().into()));
+            for (key, text) in &sc.cells {
+                let j = keys
+                    .binary_search(key)
+                    .expect("scenario input is in the summary columns");
+                put(&mut sh, row, j as u32 + 1, sheetcore::scenarios::apply_value(text));
+            }
+            for (j, v) in rows.get(i).into_iter().flatten().enumerate() {
+                put(&mut sh, row, keys.len() as u32 + j as u32 + 1, v.clone());
+            }
+        }
+        let idx = ctx.wb.sheets.len();
+        if !sheetcore::sheet_ops::insert_sheet(ctx.wb, idx, sh) {
+            return Err("新建摘要表失败".into());
+        }
+        (idx, base)
+    };
+    host.switch_sheet_view(idx);
+    {
+        let ctx = host.ctx_mut();
+        *ctx.sel = (0, 0);
+        *ctx.sel_end = (0, 0);
+    }
+    host.finish_sheet_change();
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    Ok(base)
+}
+
+// ============================================================================
+// 3. 动态模拟运算表（Data Table）
+// ============================================================================
+
+/// 模拟运算表：列式单变量 / 行式单变量 / 双变量三种版式，按选区形状自动判断。
+pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
+    host: &mut H,
+    row_in: Option<(u32, u32)>,
+    col_in: Option<(u32, u32)>,
+) -> Result<(String, usize), String> {
+    let (r1, c1, r2, c2) = host.sel_rect();
+    let (mode, out_rect, si, out_keys, table_formula) = {
+        let ctx = host.ctx_mut();
+        let si = *ctx.sheet_idx;
+        let sh = ctx.wb.sheet(si);
+        if c1 == c2 || r1 == r2 {
+            return Err("请选中输入值、公式及结果区域".into());
+        }
+        let (mode, out_rect) = match (row_in, col_in) {
+            (Some(_), Some(_)) if sh.formula_of(r1, c1).is_some() => ("two", (r1 + 1, c1 + 1, r2, c2)),
+            (Some(_), None) if (r1 + 1..=r2).all(|r| sh.formula_of(r, c1).is_some()) => {
+                ("row", (r1 + 1, c1 + 1, r2, c2))
+            }
+            (None, Some(_)) if (c1 + 1..=c2).all(|c| sh.formula_of(r1, c).is_some()) => {
+                ("col", (r1 + 1, c1 + 1, r2, c2))
+            }
+            // Existing files and keyboard workflows also select the input column and
+            // result body, with the formula row immediately above the selection.
+            (None, Some(_)) if r1 > 0 && (c1 + 1..=c2).all(|c| sh.formula_of(r1 - 1, c).is_some()) => {
+                ("col", (r1, c1 + 1, r2, c2))
+            }
+            (None, None) => return Err("请指定行输入或列输入单元格".into()),
+            _ => {
+                return Err(
+                    "请检查公式位置：双变量公式位于左上角，单变量公式位于输入列右上方或输入行左下方"
+                        .into(),
+                );
+            }
+        };
+        let (top, left, bottom, right) = out_rect;
+        if u64::from(bottom - top + 1) * u64::from(right - left + 1) > 5000 {
+            return Err("模拟运算表输出区域超过 5000 个单元格上限，请缩小选区范围".into());
+        }
+        if row_in.is_some() && row_in == col_in
+            || [row_in, col_in]
+                .into_iter()
+                .flatten()
+                .any(|(r, c)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+        {
+            return Err("行、列输入应为选区外的不同单元格".into());
+        }
+        let a1 = |pos: Option<(u32, u32)>| pos.map(|(r, c)| cell_name(r, c)).unwrap_or_default();
+        let table_formula = format!("=TABLE({},{})", a1(row_in), a1(col_in));
+        let (or1, oc1, or2, oc2) = out_rect;
+        let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
+        (mode, out_rect, si, out_keys, table_formula)
+    };
+    if !host.write_preflight(&out_keys, "创建模拟运算表") {
+        return Err(host.ctx_mut().status.clone());
+    }
+    let (done, new_deps, should_broadcast) = {
+        let ctx = host.ctx_mut();
+        let (or1, oc1, or2, oc2) = out_rect;
+        let before_cells = sheetcore::undo::capture(ctx.wb.sheet(si), si, &out_keys);
+        let before_arrays = ctx.wb.sheet(si).arrays.clone();
+        let mut done = 0usize;
+        let f_arc: Arc<str> = table_formula.into();
+        {
+            let sh = ctx.wb.sheet_mut(si);
+            for r in or1..=or2 {
+                for c in oc1..=oc2 {
+                    sh.set(
+                        r,
+                        c,
+                        Cell {
+                            value: Value::Empty,
+                            formula: Some(f_arc.clone()),
+                        },
+                    );
+                    done += 1;
+                }
+            }
+            let anchor = sheetcore::model::CellRef::new(or1, oc1);
+            sh.arrays.retain(|(a, _)| *a != anchor);
+            sh.arrays.push((anchor, out_rect));
+        }
+        sheetcore::formula::eval_data_tables_in_workbook(ctx.wb, None);
+        let after_arrays = ctx.wb.sheet(si).arrays.clone();
+        let deltas = sheetcore::undo::finish(before_cells, ctx.wb.sheet(si));
+        ctx.undo.push_with_arrays(
+            sheetcore::undo::Action {
+                label: "模拟运算表".into(),
+                merges: None,
+                deltas,
+                focus: (si, or1, oc1),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            },
+            Some(sheetcore::undo::ArrayEdit {
+                sheet: si,
+                before: before_arrays,
+                after: after_arrays,
+            }),
+        );
+        let new_deps: Arc<sheetcore::formula::deps::Deps> =
+            sheetcore::formula::deps::Deps::build_after_recalc(ctx.wb).into();
+        ctx.calc.deps_built = true;
+        let should_broadcast = ctx.has_net || ctx.room_lost;
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        (done, new_deps, should_broadcast)
+    };
+    host.set_deps(new_deps);
+    if should_broadcast {
+        let broadcast_keys: Vec<(usize, u32, u32)> =
+            out_keys.iter().map(|&(r, c)| (si, r, c)).collect();
+        host.broadcast_cells(&broadcast_keys);
+    }
+    let label = match mode {
+        "two" => "双变量动态模拟运算表",
+        "col" => "单变量（列）动态模拟运算表",
+        _ => "单变量（行）动态模拟运算表",
+    };
+    Ok((label.to_string(), done))
+}
+
+pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (open, run) = {
+        let ctx = host.ctx_mut();
+        if !ctx.what_if.dtable_dlg {
+            return;
+        }
+        let mut open = true;
+        let mut run = false;
+        ui_kit::window(egui_ctx, "模拟运算表", 480.0)
+            .open(&mut open)
+            .show(egui_ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "双变量：公式在选区左上角，首行是行输入值、首列是列输入值。
+                         单变量（列）：公式在结果列上方，第一列是输入值。
+                         单变量（行）：公式在结果行左侧，第一行是输入值。",
+                    )
+                    .size(11.0)
+                    .color(theme::palette().text_weak),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized([110.0, 20.0], egui::Label::new("行输入单元格:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.dtable_row)
+                            .desired_width(120.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([110.0, 20.0], egui::Label::new("列输入单元格:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.what_if.dtable_col)
+                            .desired_width(120.0),
+                    );
+                });
+                if !ctx.what_if.dtable_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&ctx.what_if.dtable_msg).size(11.0));
+                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        run = true;
+                    }
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        ctx.what_if.dtable_dlg = false;
+                    }
+                });
+            });
+        (open, run)
+    };
+    if run {
+        let (rin, cin) = {
+            let ctx = host.ctx_mut();
+            let rin = if ctx.what_if.dtable_row.trim().is_empty() {
+                None
+            } else {
+                parse_addr(&ctx.what_if.dtable_row)
+            };
+            let cin = if ctx.what_if.dtable_col.trim().is_empty() {
+                None
+            } else {
+                parse_addr(&ctx.what_if.dtable_col)
+            };
+            (rin, cin)
+        };
+        match data_table_run(host, rin, cin) {
+            Ok((label, n)) => {
+                let ctx = host.ctx_mut();
+                ctx.what_if.dtable_msg = format!("{label}：已填 {n} 个结果");
+                ctx.wb.dirty = true;
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                *ctx.status = format!("模拟运算表（{label}）：已填 {n} 个结果");
+            }
+            Err(e) => host.ctx_mut().what_if.dtable_msg = e,
+        }
+    }
+    if !open {
+        host.ctx_mut().what_if.dtable_dlg = false;
+    }
+}
+
+// ============================================================================
+// 4. 公式求值、跨表追踪、名称管理器、监视窗口
+// ============================================================================
+
+/// 打开「公式求值」分步求值对话框。
+pub(crate) fn open_evaluate_formula<H: WhatIfFormulaHost>(host: &mut H) {
+    host.commit_edit();
+    let ctx = host.ctx_mut();
+    let (r, c) = *ctx.sel;
+    let si = *ctx.sheet_idx;
+    {
+        let sh = ctx.wb.sheet(si);
+        if sh.protection.is_some() && ctx.wb.styles.get(sh.style_of(r, c)).hidden {
+            *ctx.status = "该单元格已设置为隐藏公式，工作表受保护时无法求值".into();
+            return;
+        }
+    }
+    let Some(f) = ctx
+        .wb
+        .sheet(si)
+        .get(r, c)
+        .and_then(|cell| cell.formula.clone())
+    else {
+        *ctx.status = "当前单元格不含公式，无法公式求值".into();
+        return;
+    };
+    let evaluator = sheetcore::formula::eval_steps::FormulaEvaluator::new(ctx.wb, si, r, c, &f);
+    ctx.formula_dlg.eval_formula_dlg = Some(EvalFormulaDlg {
+        sheet_idx: si,
+        row: r,
+        col: c,
+        evaluator,
+        finished_value: None,
+    });
+}
+
+/// 跨表追踪定位弹窗：列出跨工作表引用/从属目标，点击直接切换工作表并选中。
+pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
+    host: &mut H,
+    egui_ctx: &egui::Context,
+) {
+    let (open, jump) = {
+        let ctx = host.ctx_mut();
+        let Some((origin_rc, targets)) = ctx.analysis.cross_trace_popup.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut jump: Option<(usize, u32, u32, u32, u32)> = None;
+        ui_kit::window(egui_ctx, "定位跨表追踪", 360.0)
+            .open(&mut open)
+            .show(egui_ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "单元格 {} 的跨表关联引用（点击跳转）：",
+                        cell_name(origin_rc.0, origin_rc.1)
+                    ))
+                    .size(11.0)
+                    .color(theme::palette().text_weak),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for &(si, r1, c1, r2, c2) in &targets {
+                            let sname = ctx
+                                .wb
+                                .sheets
+                                .get(si)
+                                .map(|s| s.name.as_str())
+                                .unwrap_or("Sheet");
+                            let addr = if r1 == r2 && c1 == c2 {
+                                format!("{sname}!{}", cell_name(r1, c1))
+                            } else {
+                                format!("{sname}!{}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                            };
+                            if ui_kit::popup_item(ui, &addr, true, 330.0).clicked() {
+                                jump = Some((si, r1, c1, r2, c2));
+                            }
+                        }
+                    });
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        open = false;
+                    }
+                });
+            });
+        (open, jump)
+    };
+    if let Some((si, r1, c1, r2, c2)) = jump {
+        let need_switch = {
+            let ctx = host.ctx_mut();
+            let cur_si = *ctx.sheet_idx;
+            ctx.analysis.goto_history.push((cur_si, ctx.sel.0, ctx.sel.1));
+            if ctx.analysis.goto_history.len() > 64 {
+                ctx.analysis.goto_history.remove(0);
+            }
+            si < ctx.wb.sheets.len() && si != cur_si
+        };
+        if need_switch {
+            host.switch_sheet_view(si);
+        }
+        {
+            let ctx = host.ctx_mut();
+            ctx.view.extra_sel.clear();
+            *ctx.sel = (r1, c1);
+            *ctx.sel_end = (r2, c2);
+            ctx.analysis.cross_trace_popup = None;
+        }
+        host.ensure_visible();
+    } else if !open {
+        host.ctx_mut().analysis.cross_trace_popup = None;
+    }
+}
+
+/// 名称管理器：列出/新建/修改/删除定义名称。
+pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (del, submit) = {
+        let ctx = host.ctx_mut();
+        if !ctx.formula_dlg.name_mgr {
+            return;
+        }
+        let mut open = ctx.formula_dlg.name_mgr;
+        let mut close = false;
+        let mut del: Option<usize> = None;
+        let mut start_edit: Option<usize> = None;
+        let mut submit = false;
+        let rows: Vec<(String, String)> = ctx
+            .wb
+            .names
+            .iter()
+            .map(|(name, sheet, refers)| {
+                let scope = sheet
+                    .and_then(|s| ctx.wb.sheets.get(s))
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|| "工作簿".into());
+                (name.clone(), format!("{refers}  （{scope}）"))
+            })
+            .collect();
+        ui_kit::window(egui_ctx, "名称管理器", 520.0)
+            .open(&mut open)
+            .resizable(true)
+            .show(egui_ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("nm_grid")
+                            .striped(true)
+                            .num_columns(3)
+                            .show(ui, |ui| {
+                                ui.strong("名称");
+                                ui.strong("引用位置");
+                                ui.strong("");
+                                ui.end_row();
+                                for (i, (name, refers)) in rows.iter().enumerate() {
+                                    ui.label(name);
+                                    ui.label(refers);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("编辑").clicked() {
+                                            start_edit = Some(i);
+                                        }
+                                        if ui.small_button("删除").clicked() {
+                                            del = Some(i);
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.formula_dlg.name_new)
+                            .desired_width(120.0),
+                    );
+                    ui.label("引用");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ctx.formula_dlg.name_refers)
+                            .desired_width(200.0),
+                    );
+                    ui.checkbox(&mut ctx.formula_dlg.name_scope_local, "仅当前工作表");
+                    if ui
+                        .button(if ctx.formula_dlg.name_edit_idx.is_some() {
+                            "保存"
+                        } else {
+                            "新建"
+                        })
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+                if !ctx.formula_dlg.name_err.is_empty() {
+                    ui.colored_label(
+                        Color32::from_rgb(190, 40, 40),
+                        &ctx.formula_dlg.name_err,
+                    );
+                }
+                ui.weak("引用写法：Sheet1!$A$1:$B$3，或常量 ={\"甲\";\"乙\"}");
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        ctx.formula_dlg.name_mgr = open && !close;
+        if let Some(i) = start_edit {
+            let item = ctx.wb.names.get(i).cloned();
+            if let Some((name, sheet, refers)) = item {
+                ctx.formula_dlg.name_new = name;
+                ctx.formula_dlg.name_refers = refers;
+                ctx.formula_dlg.name_scope_local = sheet == Some(*ctx.sheet_idx);
+                ctx.formula_dlg.name_edit_idx = Some(i);
+            }
+        }
+        (del, submit)
+    };
+    if let Some(i) = del {
+        let focus = {
+            let ctx = host.ctx_mut();
+            (*ctx.sheet_idx, ctx.sel.0, ctx.sel.1)
+        };
+        let intent = sheetcore::tx::DefinedNameIntent::Remove { index: i };
+        if host
+            .submit_defined_name_intent(intent, "删除名称", focus)
+            .is_ok_and(|changed| changed)
+        {
+            let ctx = host.ctx_mut();
+            if !ctx.has_net {
+                *ctx.status = "已删除名称".into();
+            }
+        }
+    }
+    if submit {
+        let (name, refers) = {
+            let ctx = host.ctx_mut();
+            (
+                ctx.formula_dlg.name_new.trim().to_string(),
+                ctx.formula_dlg.name_refers.trim().to_string(),
+            )
+        };
+        let valid = host.valid_defined_name_and_refers(&name, &refers);
+        if !valid {
+            host.ctx_mut().formula_dlg.name_err =
+                "名称要以字母/下划线开头且不能是 A1/R1C1；引用要写成 Sheet1!$A$1:$B$3、={...} 或 =SUM(...)"
+                    .into();
+        } else {
+            let (intent, focus) = {
+                let ctx = host.ctx_mut();
+                let si = *ctx.sheet_idx;
+                let scope = if ctx.formula_dlg.name_scope_local {
+                    Some(si)
+                } else {
+                    None
+                };
+                let edit_idx = ctx
+                    .formula_dlg
+                    .name_edit_idx
+                    .filter(|&i| i < ctx.wb.names.len());
+                let intent = match edit_idx {
+                    Some(index) => sheetcore::tx::DefinedNameIntent::Update {
+                        index,
+                        name,
+                        scope,
+                        formula: refers,
+                    },
+                    None => sheetcore::tx::DefinedNameIntent::Define {
+                        name,
+                        scope,
+                        formula: refers,
+                    },
+                };
+                (intent, (si, ctx.sel.0, ctx.sel.1))
+            };
+            match host.submit_defined_name_intent(intent, "编辑名称", focus) {
+                Ok(changed) => {
+                    let ctx = host.ctx_mut();
+                    if changed || !ctx.has_net {
+                        ctx.formula_dlg.name_edit_idx = None;
+                        ctx.formula_dlg.name_err.clear();
+                        ctx.formula_dlg.name_new.clear();
+                        ctx.formula_dlg.name_refers.clear();
+                        if !ctx.has_net {
+                            *ctx.status = "名称已保存".into();
+                        }
+                    } else {
+                        ctx.formula_dlg.name_err = ctx.status.clone();
+                    }
+                }
+                Err(sheetcore::tx::TxError::DuplicateDefinedName) => {
+                    host.ctx_mut().formula_dlg.name_err = "名称已存在".into();
+                }
+                Err(err) => {
+                    host.ctx_mut().formula_dlg.name_err = err.message().into();
+                }
+            }
+        }
+    }
+}
+
+/// 监视窗口：列出当前表的公式单元格。
+pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let (open, jump) = {
+        let ctx = host.ctx_mut();
+        if !ctx.formula_dlg.watch_open {
+            return;
+        }
+        let mut open = true;
+        let mut jump: Option<(u32, u32)> = None;
+        let rows: Vec<(u32, u32, String, String)> = {
+            let sh = ctx.wb.sheet(*ctx.sheet_idx);
+            let mut out = Vec::new();
+            if let Some((r1, c1, r2, c2)) = sh.used_bounds() {
+                'scan: for r in r1..=r2.min(r1 + 2000) {
+                    for c in c1..=c2.min(c1 + 200) {
+                        if let Some(cell) = sh.get(r, c) {
+                            if let Some(f) = &cell.formula {
+                                out.push((
+                                    r,
+                                    c,
+                                    f.to_string(),
+                                    sheetcore::style::format_cell_value_display(
+                                        &cell.value,
+                                        sh.style_of(r, c),
+                                        &ctx.wb.styles,
+                                        ctx.wb.date_system,
+                                    ),
+                                ));
+                                if out.len() >= 200 {
+                                    break 'scan;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        ui_kit::window(egui_ctx, "监视窗口", 560.0)
+            .block_background(false)
+            .open(&mut open)
+            .resizable(true)
+            .default_size([560.0, 320.0])
+            .show(egui_ctx, |ui| {
+                if rows.is_empty() {
+                    ui.label("当前表没有公式单元格。");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("watch_grid")
+                            .num_columns(3)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("单元格").size(11.0).weak());
+                                ui.label(egui::RichText::new("公式").size(11.0).weak());
+                                ui.label(egui::RichText::new("值").size(11.0).weak());
+                                ui.end_row();
+                                for (r, c, f, v) in &rows {
+                                    if ui.link(cell_name(*r, *c)).clicked() {
+                                        jump = Some((*r, *c));
+                                    }
+                                    ui.label(egui::RichText::new(f).monospace().size(11.0));
+                                    ui.label(egui::RichText::new(v).size(11.0));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        (open, jump)
+    };
+    if let Some((r, c)) = jump {
+        {
+            let ctx = host.ctx_mut();
+            *ctx.sel = (r, c);
+            *ctx.sel_end = (r, c);
+        }
+        host.ensure_visible();
+    }
+    host.ctx_mut().formula_dlg.watch_open = open;
+}
+
+// ============================================================================
+// 5. 跨表取数弹窗与 VBA 宏弹窗（纯 UI / 无宿主写入）
+// ============================================================================
+
+/// 跨表取数弹窗渲染结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkDialogOutcome {
+    KeepOpen,
+    Apply,
+    Close,
+}
+
+/// 从另一张表取数弹窗纯 UI 渲染（调用方负责预检 `target.valid(...)` 与执行 `start_sheet_link`）。
+pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDialogOutcome {
+    let mut open = true;
+    let mut apply = false;
+    let mut cancel = false;
+    ui_kit::window(ctx, "从另一张表取数", 320.0)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(320.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label("格式：表名!A1:C10");
+            let r = ui.add(
+                egui::TextEdit::singleline(text)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("销售!A1:C100"),
+            );
+            ui_kit::autofocus(ui, &r);
+            ui.add_space(4.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui_kit::secondary_button(ui, "取消").clicked();
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        });
+    if apply {
+        LinkDialogOutcome::Apply
+    } else if open && !cancel {
+        LinkDialogOutcome::KeepOpen
+    } else {
+        LinkDialogOutcome::Close
+    }
+}
+
+/// 运行宏的输入框：若点击「运行」返回 `Some(macro_name)`。
+pub(crate) fn macro_run_dialog(
+    ctx: &egui::Context,
+    macro_run_dlg: &mut Option<String>,
+) -> Option<String> {
+    let mut text = macro_run_dlg.take()?;
+    let mut open = true;
+    let mut apply = false;
+    ui_kit::window(ctx, "用本机 Excel 执行宏", 380.0)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(360.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "安全提示：VBA 宏可访问本机文件与系统接口，请仅运行来自可信来源的工作簿宏。",
+                )
+                .size(11.0)
+                .color(Color32::from_rgb(180, 83, 9)),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "本应用不内置宏引擎，只把宏名转交本机 Excel 在隔离副本中后台执行（60 秒超时保护）。",
+                )
+                .size(11.0)
+                .weak(),
+            );
+            ui.label("填宏名，例如 Module1.MyMacro");
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Module1.MyMacro"),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("运行").clicked() {
+                    apply = true;
+                }
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    ui.close_menu();
+                }
+            });
+        });
+    if apply {
+        return Some(text);
+    }
+    if open {
+        *macro_run_dlg = Some(text);
+    }
+    None
+}
+
+/// 读宏代码并打开只读查看窗口。
+pub(crate) fn open_macro_view(
+    wb_path: Option<&Path>,
+    macro_win: &mut Option<(Vec<sheetcore::vba_src::VbaModule>, usize)>,
+    status: &mut String,
+) {
+    let Some(path) = wb_path else {
+        *status = "先保存文件".into();
+        return;
+    };
+    let Some(bytes) = sheetcore::vba::read_vba(path) else {
+        *status = "这个文件里没有 VBA 宏".into();
+        return;
+    };
+    match sheetcore::vba_src::read_modules(&bytes) {
+        Ok(mods) => {
+            *status = format!("读到 {} 个宏模块（只读）", mods.len());
+            *macro_win = Some((mods, 0));
+        }
+        Err(e) => *status = format!("解析宏失败：{e:#}"),
+    }
+}
+
+/// 宏代码只读查看窗口。
+pub(crate) fn macro_window(
+    ctx: &egui::Context,
+    macro_win: &mut Option<(Vec<sheetcore::vba_src::VbaModule>, usize)>,
+    status: &mut String,
+) {
+    let Some((mods, mut sel)) = macro_win.take() else {
+        return;
+    };
+    let mut open = true;
+    ui_kit::window(ctx, "宏代码（只读）", 420.0)
+        .open(&mut open)
+        .default_size([720.0, 480.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (i, m) in mods.iter().enumerate() {
+                    if ui
+                        .selectable_label(sel == i, format!("{}（{} 行）", m.name, m.lines))
+                        .clicked()
+                    {
+                        sel = i;
+                    }
+                }
+            });
+            ui.separator();
+            if let Some(m) = mods.get(sel) {
+                ui.label(
+                    egui::RichText::new(format!("{} · {}", m.name, m.kind))
+                        .strong()
+                        .size(12.0),
+                );
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .max_height(360.0)
+                    .show(ui, |ui: &mut egui::Ui| {
+                        let mut text = m.source.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .code_editor()
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                if ui.button("复制当前模块").clicked() {
+                    ctx.copy_text(m.source.clone());
+                    *status = format!("已复制 {}", m.name);
+                }
+            } else {
+                ui.label("没有可显示的模块");
+            }
+        });
+    if open {
+        *macro_win = Some((mods, sel));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockWhatIfHost {
+        wb: Workbook,
+        undo: sheetcore::undo::UndoStack,
+        sheet_idx: usize,
+        doc_uid: u64,
+        doc_gen: u64,
+        sel: (u32, u32),
+        sel_end: (u32, u32),
+        status: String,
+        calc: DocCalcState,
+        view: DocViewState,
+        analysis: DocAnalysisState,
+        formula_dlg: FormulaDialogsState,
+        what_if: WhatIfDialogsState,
+    }
+
+    impl MockWhatIfHost {
+        fn new() -> Self {
+            Self {
+                wb: Workbook::new_blank(),
+                undo: sheetcore::undo::UndoStack::default(),
+                sheet_idx: 0,
+                doc_uid: 1,
+                doc_gen: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                status: String::new(),
+                calc: DocCalcState::new_blank(),
+                view: DocViewState::new_blank(),
+                analysis: DocAnalysisState::default(),
+                formula_dlg: FormulaDialogsState {
+                    fn_wizard: None,
+                    eval_formula_dlg: None,
+                    name_mgr: false,
+                    name_new: String::new(),
+                    name_refers: String::new(),
+                    name_edit_idx: None,
+                    name_scope_local: false,
+                    name_err: String::new(),
+                    watch_open: false,
+                    error_dlg: false,
+                    error_list: Vec::new(),
+                    ec_options: false,
+                    link_dlg: None,
+                    link_err: String::new(),
+                    xlink_dlg: false,
+                    outline_set_dlg: false,
+                },
+                what_if: WhatIfDialogsState {
+                    goal_dlg: false,
+                    solver: None,
+                    goal_target: String::new(),
+                    goal_goal: String::new(),
+                    goal_input: String::new(),
+                    goal_msg: String::new(),
+                    goal_preview: None,
+                    scen_dlg: false,
+                    scen_name: String::new(),
+                    scen_comment: String::new(),
+                    scen_range: String::new(),
+                    scen_result: String::new(),
+                    scen_msg: String::new(),
+                    scen_sel: None,
+                    dtable_dlg: false,
+                    dtable_row: String::new(),
+                    dtable_col: String::new(),
+                    dtable_msg: String::new(),
+                },
+            }
+        }
+    }
+
+    impl WhatIfFormulaHost for MockWhatIfHost {
+        fn ctx_mut(&mut self) -> WhatIfFormulaCtx<'_> {
+            WhatIfFormulaCtx {
+                wb: &mut self.wb,
+                undo: &mut self.undo,
+                sheet_idx: &mut self.sheet_idx,
+                doc_uid: self.doc_uid,
+                doc_gen: &mut self.doc_gen,
+                sel: &mut self.sel,
+                sel_end: &mut self.sel_end,
+                status: &mut self.status,
+                calc: &mut self.calc,
+                view: &mut self.view,
+                analysis: &mut self.analysis,
+                formula_dlg: &mut self.formula_dlg,
+                what_if: &mut self.what_if,
+                has_net: false,
+                room_lost: false,
+            }
+        }
+        fn sel_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.sel.0.min(self.sel_end.0),
+                self.sel.1.min(self.sel_end.1),
+                self.sel.0.max(self.sel_end.0),
+                self.sel.1.max(self.sel_end.1),
+            )
+        }
+        fn cell_in_any_pivot(&self, _sheet: usize, _r: u32, _c: u32) -> bool {
+            false
+        }
+        fn commit_edit(&mut self) {}
+        fn write_preflight(&mut self, _keys: &[(u32, u32)], _label: &str) -> bool {
+            true
+        }
+        fn write_preflight_op(
+            &mut self,
+            _keys: &[(u32, u32)],
+            _label: &str,
+            _op: sheetcore::protection::ProtOp,
+        ) -> bool {
+            true
+        }
+        fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
+            sheetcore::undo::capture(self.wb.sheet(self.sheet_idx), self.sheet_idx, keys)
+        }
+        fn record_deltas(&mut self, _label: &str, _deltas: Vec<sheetcore::undo::CellDelta>) {}
+        fn recalc_and_broadcast(&mut self, _keys: &[(usize, u32, u32)]) {}
+        fn recalc_all_and_deps_adaptive(&mut self) {}
+        fn set_deps(&mut self, deps: Arc<sheetcore::formula::deps::Deps>) {
+            self.calc.deps = deps;
+        }
+        fn broadcast_cells(&mut self, _keys: &[(usize, u32, u32)]) {}
+        fn switch_sheet_view(&mut self, idx: usize) -> bool {
+            self.sheet_idx = idx;
+            true
+        }
+        fn finish_sheet_change(&mut self) {}
+        fn ensure_visible(&mut self) {}
+        fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool {
+            !name.is_empty() && !refers.is_empty()
+        }
+        fn submit_defined_name_intent(
+            &mut self,
+            _intent: sheetcore::tx::DefinedNameIntent,
+            _label: &str,
+            _focus: (usize, u32, u32),
+        ) -> Result<bool, sheetcore::tx::TxError> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn goal_seek_solves_linear_formula_without_sheet_app() {
+        let mut host = MockWhatIfHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(2.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1*3+4".into()),
+            },
+        );
+        sheetcore::formula::recalc_all(&mut host.wb);
+        host.calc.deps = Arc::new(sheetcore::formula::deps::Deps::build(&host.wb));
+        host.calc.deps_built = true;
+
+        let sol = goal_seek_run(&mut host, 0, 1, 25.0, 0, 0).expect("goal seek should converge");
+        assert!((sol - 7.0).abs() < 1e-6, "expected 7.0, got {sol}");
+        let got = cell_num(&host.wb, 0, 0, 1).expect("target cell numeric");
+        assert!((got - 25.0).abs() < 1e-6, "expected ~25.0, got {got}");
+    }
+
+    #[test]
+    fn parse_addr_and_parse_rect_handle_absolute_and_ranges() {
+        assert_eq!(parse_addr("$B$3"), Some((2, 1)));
+        assert_eq!(parse_rect("A1:C3"), Some((0, 0, 2, 2)));
+        assert_eq!(parse_rect("D4"), Some((3, 3, 3, 3)));
+        assert_eq!(parse_rect("  "), None);
+    }
+
+    #[test]
+    fn headless_render_what_if_and_macro_dialogs() {
+        let mut host = MockWhatIfHost::new();
+        host.what_if.goal_dlg = true;
+        host.what_if.scen_dlg = true;
+        host.what_if.dtable_dlg = true;
+        host.formula_dlg.name_mgr = true;
+        host.formula_dlg.watch_open = true;
+        let mut link_text = "Sheet1!A1:B2".to_string();
+        let mut macro_run = Some("Module1.Test".to_string());
+        let mut macro_win = Some((Vec::new(), 0usize));
+        let mut status = String::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            goal_window(&mut host, ctx);
+            scenario_window(&mut host, ctx);
+            dtable_window(&mut host, ctx);
+            name_manager_window(&mut host, ctx);
+            watch_window(&mut host, ctx);
+            let outcome = draw_link_dialog(ctx, &mut link_text);
+            assert_eq!(outcome, LinkDialogOutcome::KeepOpen);
+            assert!(macro_run_dialog(ctx, &mut macro_run).is_none());
+            macro_window(ctx, &mut macro_win, &mut status);
+        });
+    }
+}

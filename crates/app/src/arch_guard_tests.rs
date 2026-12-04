@@ -1715,8 +1715,8 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/fill_ops.rs", 9),
     ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/headless_probes.rs", 2),
-    ("crates/app/src/main.rs", 1),
     ("crates/app/src/rich_edit.rs", 1),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 2),
     ("crates/app/src/wps_tools.rs", 1),
@@ -1745,13 +1745,16 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/find_replace.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 53),
+    ("crates/app/src/main.rs", 29),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/print_studio.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
     ("crates/app/src/ribbon/actions.rs", 14),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 4),
+    ("crates/app/src/small_dialogs/review_security.rs", 12),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 8),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 6),
     ("crates/app/src/wps_tools.rs", 6),
@@ -1792,13 +1795,16 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 78), // 含 1 处后台单变量求解闭包参数 |wb|（其余 77 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 45), // 仅在线 self.wb；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
     ("crates/app/src/print_studio.rs", 1),
     ("crates/app/src/ribbon/actions.rs", 11),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 10),
+    ("crates/app/src/small_dialogs/review_security.rs", 15),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 8), // 含 1 处后台单变量求解闭包参数 |wb|
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
     ("crates/app/src/spark_edit.rs", 4),
     ("crates/app/src/validation.rs", 2),
@@ -2037,6 +2043,7 @@ fn ui_modules_must_not_call_bare_value_display() {
         "crates/app/src/print_studio.rs",
         "crates/app/src/home_page.rs",
         "crates/app/src/backstage_ui.rs",
+        "crates/app/src/small_dialogs/",
     ];
 
     let app_src = root.join("crates/app/src");
@@ -2436,6 +2443,11 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/members_ui.rs",
     "crates/app/src/data_dialogs_ui.rs",
     "crates/app/src/key_dispatch.rs",
+    "crates/app/src/small_dialogs/mod.rs",
+    "crates/app/src/small_dialogs/workspace_info.rs",
+    "crates/app/src/small_dialogs/review_security.rs",
+    "crates/app/src/small_dialogs/what_if_formula.rs",
+    "crates/app/src/small_dialogs/cell_sheet.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
