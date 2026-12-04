@@ -874,6 +874,8 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
             nonce,
             salt: sheetcore::wire::b64_encode(&salt_bytes),
             room_salt: sheetcore::wire::b64_encode(&room_salt_bytes),
+            protocol_gen: 0,
+            min_protocol_gen: 0,
         })
         .unwrap();
         let _ = writeln!(stream, "{challenge}");
@@ -904,6 +906,8 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
                 site: 2,
                 doc: "未命名".into(),
                 peers: vec![(1, "LegacyHost".into(), 1)],
+                protocol_gen: 0,
+                min_protocol_gen: 0,
                 delta_sync: false,
                 clock: 1,
                 batch_ops: true,

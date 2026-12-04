@@ -510,6 +510,8 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             nonce: 77,
             salt: sheetcore::wire::b64_encode(&salt),
             room_salt: sheetcore::wire::b64_encode(&room_salt),
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');
@@ -531,6 +533,8 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             site: 2,
             doc: "doc".into(),
             peers: vec![(1, "FutureHost".into(), 1)],
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             delta_sync: false,
             clock: 1,
             batch_ops: true,
@@ -642,6 +646,8 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
             nonce: 91,
             salt: sheetcore::wire::b64_encode(&salt),
             room_salt: sheetcore::wire::b64_encode(&room_salt),
+            protocol_gen: 0,
+            min_protocol_gen: 0,
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');

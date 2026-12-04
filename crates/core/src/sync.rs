@@ -910,22 +910,579 @@ pub struct SnapshotChunkRef<'a> {
     pub last: bool,
 }
 
+// ---------------------------------------------------------------------------
+// 三层兼容模型与协作协议代际治理（M3c）
+//
+// 1. 产品版本号（`app::update::VERSION`，如 `1.99`）：仅用于 UI 展示与内网自更新，
+//    与实时协作线缆协议解耦。
+// 2. 协作协议代际（`PROTOCOL_GEN_CURRENT` / `PROTOCOL_GEN_MIN_SUPPORTED`）：
+//    严格维护 `[N - 1, N]` 两代互操作窗口，低于最低代际的旧端在握手期即清晰拒绝，
+//    避免半套同步破坏数据一致性，同时保护本地未保存编辑与独立自动更新通道。
+// 3. 用户文件格式（XLS / XLSX / 自动恢复快照 / 审计日志）：长期向后兼容，
+//    严禁随协作协议代际升级受损。
+// ---------------------------------------------------------------------------
+
+/// 当前协作协议代际（代际 `N`，与产品版本号解耦）。
+/// - Gen 0：早期明文 / 无 `room_salt` 挑战（已淘汰）；
+/// - Gen 1：加密 v2，尚无整笔记录事务 `reorder_tx`（`< PROTOCOL_GEN_MIN_SUPPORTED`，已淘汰）；
+/// - Gen 2（`N - 1`）：v1.99 过渡代际，强制具备 `reorder_tx`，保留历史细粒度开关以完成平滑过渡；
+/// - Gen 3（`N`）：代际治理基线代际，代际号本身保证全部 12 项基线能力，仅 `binary_v3`/`compact_v3` 为可选传输协商能力。
+pub const PROTOCOL_GEN_CURRENT: u16 = 3;
+
+/// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 2;
+
+/// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
+pub const PROTOCOL_GEN_LEGACY_TRANSITION: u16 = 2;
+
+/// 未携带 `protocol_gen` 字段且不具备 `reorder_tx` 的旧版加密客户端映射到的代际号（低于最低支持代际）。
+pub const PROTOCOL_GEN_LEGACY_PRE_REORDER: u16 = 1;
+
+/// 无加密或缺失 `room_salt` 的早期协议代际号（低于最低支持代际）。
+pub const PROTOCOL_GEN_LEGACY_UNENCRYPTED: u16 = 0;
+
+/// `Msg::Hello` 布尔能力开关的架构分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelloFlagKind {
+    /// 由指定协议代际起全面保证的基线能力。
+    /// 保留 wire 布尔字段仅用于与 `N - 1`（Gen 2 / v1.99）客户端/宿主互通；
+    /// 待后续将 `PROTOCOL_GEN_MIN_SUPPORTED` 推进至 `retire_in_min_gen` 后即可整体安全退役。
+    Baseline {
+        guaranteed_since_gen: u16,
+        retire_in_min_gen: u16,
+    },
+    /// 真正的可选传输/帧编码协商能力（即使同代客户端也可显式选择降级，如回退 v2 文本帧）。
+    OptionalTransport,
+}
+
+/// `Msg::Hello` 布尔开关的分类登记条目。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelloCapabilitySpec {
+    pub field_name: &'static str,
+    pub wire_name: &'static str,
+    pub kind: HelloFlagKind,
+}
+
+/// `Msg::Hello` 全部布尔开关的唯一权威分类登记表。
+///
+/// 架构守卫 `sync_hello_bool_flag_governance_ratchet` 会强制校验 `Msg::Hello` 中所有 `bool` 字段
+/// 与本登记表 1:1 精确对齐且总数只减不增，防止后续再随手叠加无代际归属的临时布尔开关。
+pub const HELLO_CAPABILITY_REGISTRY: &[HelloCapabilitySpec] = &[
+    // --- 12 项基线能力（Gen 3 代际号本身即保证全部具备；仅保留 wire 投影兼容 N-1） ---
+    HelloCapabilitySpec {
+        field_name: "reorder_tx",
+        wire_name: "reorder_tx",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 2,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "cell_shifts",
+        wire_name: "cell_shifts_v2",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "sort_permutation",
+        wire_name: "sort_permutation",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "palette_styles",
+        wire_name: "palette_styles",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "room_tx",
+        wire_name: "room_tx",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "full_tx_overlay",
+        wire_name: "full_tx_overlay",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "conditional_paste",
+        wire_name: "conditional_paste",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "table_image_sync",
+        wire_name: "table_image_sync",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "overlay_unicode_labels",
+        wire_name: "overlay_unicode_labels",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "pivot_sync",
+        wire_name: "pivot_sync",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "validation_sync",
+        wire_name: "validation_sync",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    HelloCapabilitySpec {
+        field_name: "table_filter_sync",
+        wire_name: "table_filter_sync",
+        kind: HelloFlagKind::Baseline {
+            guaranteed_since_gen: 3,
+            retire_in_min_gen: 3,
+        },
+    },
+    // --- 2 项真正的可选传输/帧编码协商能力（不受代际号强制覆盖） ---
+    HelloCapabilitySpec {
+        field_name: "binary_v3",
+        wire_name: "binary_v3",
+        kind: HelloFlagKind::OptionalTransport,
+    },
+    HelloCapabilitySpec {
+        field_name: "compact_v3",
+        wire_name: "compact_v3",
+        kind: HelloFlagKind::OptionalTransport,
+    },
+];
+
+/// 协作协商时本端所处角色（用于生成精准的中文升级引导文案）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolRole {
+    Host,
+    Guest,
+}
+
+/// 协作协议代际协商结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolNegotiation {
+    /// 双方处于同一协议代际（`N ↔ N`），全能力直通。
+    Compatible {
+        local_gen: u16,
+        peer_gen: u16,
+    },
+    /// 双方处于允许互操作的相邻代际（如 `N ↔ N-1` 或 `N ↔ N+1`），允许协作并给出升级引导。
+    UpgradeRecommended {
+        local_gen: u16,
+        peer_gen: u16,
+        min_required: u16,
+    },
+    /// 有一方代际低于对端最低支持代际（`< N-1` 或本端低于远端 `min_protocol_gen`），必须拒绝协作。
+    RejectedTooOld {
+        local_gen: u16,
+        peer_gen: u16,
+        min_required: u16,
+    },
+}
+
+/// 统一的代际协商评估器（同时校验「对端不低于本端最低要求」与「本端不低于对端最低要求」）。
+pub const fn negotiate_protocol(
+    local_gen: u16,
+    local_min: u16,
+    peer_gen: u16,
+    peer_min: u16,
+) -> ProtocolNegotiation {
+    if peer_gen < local_min {
+        return ProtocolNegotiation::RejectedTooOld {
+            local_gen,
+            peer_gen,
+            min_required: local_min,
+        };
+    }
+    if peer_min > local_gen {
+        return ProtocolNegotiation::RejectedTooOld {
+            local_gen,
+            peer_gen,
+            min_required: peer_min,
+        };
+    }
+    if peer_gen == local_gen {
+        ProtocolNegotiation::Compatible {
+            local_gen,
+            peer_gen,
+        }
+    } else {
+        let min_required = if local_min >= peer_min {
+            local_min
+        } else {
+            peer_min
+        };
+        ProtocolNegotiation::UpgradeRecommended {
+            local_gen,
+            peer_gen,
+            min_required,
+        }
+    }
+}
+
+/// 使用当前进程内置代际 `(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED)` 评估对端代际。
+pub const fn negotiate_with_current(peer_gen: u16, peer_min: u16) -> ProtocolNegotiation {
+    negotiate_protocol(
+        PROTOCOL_GEN_CURRENT,
+        PROTOCOL_GEN_MIN_SUPPORTED,
+        peer_gen,
+        peer_min,
+    )
+}
+
+impl ProtocolNegotiation {
+    pub const fn is_compatible(&self) -> bool {
+        matches!(self, Self::Compatible { .. })
+    }
+
+    pub const fn is_upgrade_recommended(&self) -> bool {
+        matches!(self, Self::UpgradeRecommended { .. })
+    }
+
+    pub const fn is_rejected(&self) -> bool {
+        matches!(self, Self::RejectedTooOld { .. })
+    }
+
+    pub const fn is_allowed(&self) -> bool {
+        !self.is_rejected()
+    }
+
+    pub const fn peer_gen(&self) -> u16 {
+        match *self {
+            Self::Compatible { peer_gen, .. }
+            | Self::UpgradeRecommended { peer_gen, .. }
+            | Self::RejectedTooOld { peer_gen, .. } => peer_gen,
+        }
+    }
+
+    /// 拒绝协作时面向用户的中文升级引导文案（区分需升级客户端或升级宿主）。
+    pub fn denial_message(&self, local_role: ProtocolRole) -> Option<String> {
+        let Self::RejectedTooOld {
+            local_gen,
+            peer_gen,
+            min_required,
+        } = *self
+        else {
+            return None;
+        };
+        let peer_is_too_old = min_required <= local_gen;
+        Some(match (local_role, peer_is_too_old) {
+            (ProtocolRole::Host, true) => format!(
+                "此协作房间要求最低第 {min_required} 代协作协议（当前客户端为第 {peer_gen} 代），请升级客户端后加入"
+            ),
+            (ProtocolRole::Guest, true) => format!(
+                "协作宿主协议代际过旧（宿主为第 {peer_gen} 代，最低要求第 {min_required} 代），请升级宿主后加入"
+            ),
+            (ProtocolRole::Host, false) => format!(
+                "当前宿主协作协议代际（第 {local_gen} 代）低于对方最低要求（第 {min_required} 代），请升级宿主后重新共享"
+            ),
+            (ProtocolRole::Guest, false) => format!(
+                "当前客户端协作协议代际（第 {local_gen} 代）低于房间最低要求（第 {min_required} 代），请升级客户端后加入"
+            ),
+        })
+    }
+
+    /// 相邻代际（`N ↔ N-1` / `N ↔ N+1`）互通时的非阻塞中文升级建议文案。
+    pub fn upgrade_notice(&self, local_role: ProtocolRole, peer_name: Option<&str>) -> Option<String> {
+        let Self::UpgradeRecommended {
+            local_gen,
+            peer_gen,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let peer_is_older = peer_gen < local_gen;
+        Some(match (local_role, peer_is_older) {
+            (ProtocolRole::Host, true) => {
+                let who = peer_name.filter(|s| !s.is_empty()).unwrap_or("协作成员");
+                format!(
+                    "{who} 正在使用过渡版协作协议（第 {peer_gen} 代，当前为第 {local_gen} 代）；当前保持兼容互通，建议提醒对方升级以避免后续代际淘汰。"
+                )
+            }
+            (ProtocolRole::Guest, true) => format!(
+                "协作宿主正在使用过渡版协作协议（第 {peer_gen} 代，当前为第 {local_gen} 代）；当前保持兼容互通，建议提醒宿主尽快升级。"
+            ),
+            (ProtocolRole::Host, false) => {
+                let who = peer_name.filter(|s| !s.is_empty()).unwrap_or("协作成员");
+                format!(
+                    "{who} 已使用新版协作协议（第 {peer_gen} 代，本机为第 {local_gen} 代）；当前保持兼容互通，建议尽快升级本机 CELLAN。"
+                )
+            }
+            (ProtocolRole::Guest, false) => format!(
+                "协作宿主已使用新版协作协议（第 {peer_gen} 代，本机为第 {local_gen} 代）；当前保持兼容互通，建议尽快升级本机 CELLAN。"
+            ),
+        })
+    }
+}
+
+/// 判断一条拒绝或提示文案是否属于协作协议代际/版本升级引导。
+pub fn is_protocol_upgrade_message(msg: &str) -> bool {
+    msg.contains("协作协议")
+        || msg.contains("升级客户端")
+        || msg.contains("升级宿主")
+        || msg.contains("版本过旧")
+        || msg.contains("协议不兼容")
+        || msg.contains("协议代际")
+        || msg.contains("完整元数据快照")
+        || msg.contains("整笔移动记录")
+}
+
+/// 由协议代际与可选传输协商字段推导出的统一有效能力集合。
+///
+/// - 当对端处于当前代际（`protocol_gen >= PROTOCOL_GEN_CURRENT`）时，全部 12 项基线能力
+///   与 3 项宿主 Welcome 基线能力均由代际本身保证为 `true`（即使 wire 未逐一展开）；
+/// - 当对端处于过渡代际 `N - 1`（Gen 2）时，`reorder_tx` 由最低代际保证为 `true`，
+///   其余历史过渡字段按对端实际宣告保留精确兼容；
+/// - 可选传输能力（`binary_v3` / `compact_v3`）始终严格尊重双边协商结果，绝不被代际号强行覆盖。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtocolCapabilities {
+    pub protocol_gen: u16,
+    // --- Baseline capabilities (guaranteed true in Gen 3+) ---
+    pub reorder_tx: bool,
+    pub cell_shifts: bool,
+    pub sort_permutation: bool,
+    pub palette_styles: bool,
+    pub room_tx: bool,
+    pub full_tx_overlay: bool,
+    pub conditional_paste: bool,
+    pub table_image_sync: bool,
+    pub overlay_unicode_labels: bool,
+    pub pivot_sync: bool,
+    pub validation_sync: bool,
+    pub table_filter_sync: bool,
+    // --- Host Welcome baseline capabilities (guaranteed true in Gen 3+) ---
+    pub batch_ops: bool,
+    pub structural_ack: bool,
+    pub thread_changes: bool,
+    // --- Optional transport negotiation capabilities ---
+    pub binary_v3: bool,
+    pub compact_v3: bool,
+}
+
+impl ProtocolCapabilities {
+    /// 构造当前代际 `N`（Gen 3）在指定可选帧编码下的有效能力集合。
+    pub const fn current_with_transport(binary_v3: bool, compact_v3: bool) -> Self {
+        Self {
+            protocol_gen: PROTOCOL_GEN_CURRENT,
+            reorder_tx: true,
+            cell_shifts: true,
+            sort_permutation: true,
+            palette_styles: true,
+            room_tx: true,
+            full_tx_overlay: true,
+            conditional_paste: true,
+            table_image_sync: true,
+            overlay_unicode_labels: true,
+            pivot_sync: true,
+            validation_sync: true,
+            table_filter_sync: true,
+            batch_ops: true,
+            structural_ack: true,
+            thread_changes: true,
+            binary_v3,
+            compact_v3: binary_v3 && compact_v3,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub const fn from_hello_fields(
+        protocol_gen: u16,
+        reorder_tx: bool,
+        cell_shifts: bool,
+        sort_permutation: bool,
+        palette_styles: bool,
+        room_tx: bool,
+        full_tx_overlay: bool,
+        conditional_paste: bool,
+        table_image_sync: bool,
+        overlay_unicode_labels: bool,
+        pivot_sync: bool,
+        validation_sync: bool,
+        table_filter_sync: bool,
+        binary_v3: bool,
+        compact_v3: bool,
+    ) -> Self {
+        let eff_gen = infer_legacy_protocol_gen(protocol_gen, reorder_tx);
+        let compact = binary_v3 && compact_v3;
+        if eff_gen >= PROTOCOL_GEN_CURRENT {
+            Self {
+                protocol_gen: eff_gen,
+                ..Self::current_with_transport(binary_v3, compact)
+            }
+        } else {
+            Self {
+                protocol_gen: eff_gen,
+                reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
+                cell_shifts,
+                sort_permutation,
+                palette_styles,
+                room_tx,
+                full_tx_overlay,
+                conditional_paste,
+                table_image_sync,
+                overlay_unicode_labels,
+                pivot_sync,
+                validation_sync,
+                table_filter_sync,
+                batch_ops: true,
+                structural_ack: true,
+                thread_changes: true,
+                binary_v3,
+                compact_v3: compact,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub const fn from_welcome_fields(
+        protocol_gen: u16,
+        reorder_tx: bool,
+        cell_shifts: bool,
+        sort_permutation: bool,
+        palette_styles: bool,
+        room_tx: bool,
+        full_tx_overlay: bool,
+        conditional_paste: bool,
+        table_image_sync: bool,
+        pivot_sync: bool,
+        validation_sync: bool,
+        table_filter_sync: bool,
+        batch_ops: bool,
+        structural_ack: bool,
+        thread_changes: bool,
+        binary_v3: bool,
+        compact_v3: bool,
+    ) -> Self {
+        let eff_gen = infer_legacy_protocol_gen(protocol_gen, reorder_tx);
+        let compact = binary_v3 && compact_v3;
+        if eff_gen >= PROTOCOL_GEN_CURRENT {
+            Self {
+                protocol_gen: eff_gen,
+                ..Self::current_with_transport(binary_v3, compact)
+            }
+        } else {
+            Self {
+                protocol_gen: eff_gen,
+                reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
+                cell_shifts,
+                sort_permutation,
+                palette_styles,
+                room_tx,
+                full_tx_overlay,
+                conditional_paste,
+                table_image_sync,
+                overlay_unicode_labels: false,
+                pivot_sync,
+                validation_sync,
+                table_filter_sync,
+                batch_ops,
+                structural_ack,
+                thread_changes,
+                binary_v3,
+                compact_v3: compact,
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn supports_conditional_paste_bundle(&self) -> bool {
+        self.conditional_paste && self.full_tx_overlay && self.cell_shifts && self.room_tx
+    }
+
+    #[inline]
+    pub const fn supports_full_reorder_tx(&self) -> bool {
+        self.reorder_tx && self.supports_conditional_paste_bundle()
+    }
+
+    #[inline]
+    pub const fn supports_table_image_bundle(&self) -> bool {
+        self.table_image_sync && self.supports_conditional_paste_bundle()
+    }
+
+    #[inline]
+    pub const fn supports_validation_bundle(&self) -> bool {
+        self.validation_sync && self.supports_conditional_paste_bundle()
+    }
+
+    #[inline]
+    pub const fn supports_table_filter_bundle(&self) -> bool {
+        self.table_filter_sync && self.cell_shifts && self.full_tx_overlay
+    }
+
+    #[inline]
+    pub const fn supports_current_overlay(&self) -> bool {
+        self.cell_shifts && self.overlay_unicode_labels
+    }
+
+    #[inline]
+    pub const fn uses_compact_v3(&self) -> bool {
+        self.binary_v3 && self.compact_v3
+    }
+}
+
+/// 对未发送显式 `protocol_gen` 字段的既有握手帧推导其有效代际：
+/// - 显式携带 `protocol_gen > 0`：直接采用该代际号；
+/// - 未携带（0）且宣告 `reorder_tx == true`：映射为过渡代际 `N - 1`（Gen 2）；
+/// - 未携带（0）且未宣告 `reorder_tx`：映射为历史淘汰代际 Gen 1（`< N - 1`）。
+#[inline]
+pub const fn infer_legacy_protocol_gen(raw_protocol_gen: u16, reorder_tx: bool) -> u16 {
+    if raw_protocol_gen > 0 {
+        raw_protocol_gen
+    } else if reorder_tx {
+        PROTOCOL_GEN_LEGACY_TRANSITION
+    } else {
+        PROTOCOL_GEN_LEGACY_PRE_REORDER
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CellShiftPhase { #[default] Forward, Undo, Redo }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum Msg {
-    /// 连上后宿主先发挑战码，客户端回 Hello 时带上 sha256(nonce + 口令)
+    /// Gen 0 历史明文挑战哨兵：仅保留反序列化以识别远古旧宿主并给出明确升级提示，绝不再发出。
     Challenge { nonce: u64 },
     /// 带 salt 的挑战：`salt` 是本连接的随机 salt，`room_salt` 是本次开房的随机 salt。
     /// 客户端先用 `room_salt` 把口令拉伸成房间密钥（PBKDF2），再与 `salt` 派生连接密钥。
-    /// 旧版宿主不发 `room_salt`，新客户端据此识别并拒绝（协议 v2 不向下兼容）。
+    /// `protocol_gen` / `min_protocol_gen` 声明宿主协议代际（默认 0 表示 v1.99 及更早旧宿主）。
     ChallengeSalt {
         nonce: u64,
         salt: String,
         #[serde(default)]
         room_salt: String,
+        #[serde(default)]
+        protocol_gen: u16,
+        #[serde(default)]
+        min_protocol_gen: u16,
     },
     Denied { reason: String },
     Hello {
@@ -937,6 +1494,13 @@ pub enum Msg {
         auth: String,
         #[serde(default)]
         base_hash: String,
+        /// 客户端协作协议代际（0 表示未携带代际字段的既有旧客户端，由 `effective_protocol_gen` 推导）。
+        #[serde(default)]
+        protocol_gen: u16,
+        /// 客户端要求的最低协作协议代际（0 表示未携带代际字段的既有旧客户端）。
+        #[serde(default)]
+        min_protocol_gen: u16,
+        // === Baseline wire-compat flags（Gen 3 起由协议代际保证；仅为 N-1/Gen 2 互通保留，Gen 4 随 min_gen=3 整体退役） ===
         // Older peers cannot replay defined-name changes in cell-shift history.
         #[serde(default, rename = "cell_shifts_v2")]
         cell_shifts: bool,
@@ -950,10 +1514,12 @@ pub enum Msg {
         resume_watermark: u64,
         #[serde(default)]
         resume_struct_rev: usize,
+        // === Optional transport negotiation flags（可选帧编码，允许 N/N-1 按需回退 v2 文本帧） ===
         #[serde(default)]
         binary_v3: bool,
         #[serde(default)]
         compact_v3: bool,
+        // === Baseline wire-compat flags（续：Gen 3 起由协议代际保证；`reorder_tx` 自 Gen 2 起为入房最低基线） ===
         #[serde(default)]
         room_tx: bool,
         #[serde(default)]
@@ -982,6 +1548,10 @@ pub enum Msg {
         site: u32,
         doc: String,
         peers: Vec<(u32, String, u8)>,
+        #[serde(default)]
+        protocol_gen: u16,
+        #[serde(default)]
+        min_protocol_gen: u16,
         #[serde(default)]
         delta_sync: bool,
         #[serde(default)]
@@ -1463,6 +2033,146 @@ impl Op {
 }
 
 impl Msg {
+    /// 推导握手报文（`Challenge` / `ChallengeSalt` / `Hello` / `Welcome`）宣告的有效协议代际。
+    ///
+    /// - 对于未携带显式 `protocol_gen` 的 `ChallengeSalt`（v1.99 过渡宿主），返回 `None`，
+    ///   由调用方在收到 `Welcome` 后再结合 `reorder_tx` 完成精确判定。
+    pub fn effective_protocol_gen(&self) -> Option<u16> {
+        match self {
+            Msg::Challenge { .. } => Some(PROTOCOL_GEN_LEGACY_UNENCRYPTED),
+            Msg::ChallengeSalt {
+                room_salt,
+                protocol_gen,
+                ..
+            } => {
+                if room_salt.trim().is_empty() {
+                    Some(PROTOCOL_GEN_LEGACY_UNENCRYPTED)
+                } else if *protocol_gen > 0 {
+                    Some(*protocol_gen)
+                } else {
+                    None
+                }
+            }
+            Msg::Hello {
+                protocol_gen,
+                reorder_tx,
+                ..
+            }
+            | Msg::Welcome {
+                protocol_gen,
+                reorder_tx,
+                ..
+            } => Some(infer_legacy_protocol_gen(*protocol_gen, *reorder_tx)),
+            _ => None,
+        }
+    }
+
+    /// 推导握手报文宣告的对端最低协议代际要求。
+    pub fn effective_min_protocol_gen(&self) -> Option<u16> {
+        let eff_gen = self.effective_protocol_gen()?;
+        let raw_min = match self {
+            Msg::Challenge { .. } => 0,
+            Msg::ChallengeSalt { min_protocol_gen, .. }
+            | Msg::Hello { min_protocol_gen, .. }
+            | Msg::Welcome { min_protocol_gen, .. } => *min_protocol_gen,
+            _ => return None,
+        };
+        Some(if raw_min > 0 {
+            raw_min
+        } else {
+            eff_gen.min(1)
+        })
+    }
+
+    /// 使用本进程当前协议代际 `(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED)` 评估握手报文。
+    pub fn negotiate_protocol(&self) -> Option<ProtocolNegotiation> {
+        let peer_gen = self.effective_protocol_gen()?;
+        let peer_min = self.effective_min_protocol_gen()?;
+        Some(negotiate_with_current(peer_gen, peer_min))
+    }
+
+    /// 统一推导 `Msg::Hello` / `Msg::Welcome` 的有效能力集合（`Hello::effective_capabilities()` 语义）：
+    /// - `protocol_gen >= PROTOCOL_GEN_CURRENT` 时，全部基线能力由代际号保证为 `true`；
+    /// - `N - 1`（Gen 2）过渡端保留其 wire 细粒度能力投影；
+    /// - 可选传输编码（`binary_v3` / `compact_v3`）始终尊重双边协商结果。
+    pub fn effective_capabilities(&self) -> Option<ProtocolCapabilities> {
+        match *self {
+            Msg::Hello {
+                protocol_gen,
+                reorder_tx,
+                cell_shifts,
+                sort_permutation,
+                palette_styles,
+                room_tx,
+                full_tx_overlay,
+                conditional_paste,
+                table_image_sync,
+                overlay_unicode_labels,
+                pivot_sync,
+                validation_sync,
+                table_filter_sync,
+                binary_v3,
+                compact_v3,
+                ..
+            } => Some(ProtocolCapabilities::from_hello_fields(
+                protocol_gen,
+                reorder_tx,
+                cell_shifts,
+                sort_permutation,
+                palette_styles,
+                room_tx,
+                full_tx_overlay,
+                conditional_paste,
+                table_image_sync,
+                overlay_unicode_labels,
+                pivot_sync,
+                validation_sync,
+                table_filter_sync,
+                binary_v3,
+                compact_v3,
+            )),
+            Msg::Welcome {
+                protocol_gen,
+                reorder_tx,
+                cell_shifts,
+                sort_permutation,
+                palette_styles,
+                room_tx,
+                full_tx_overlay,
+                conditional_paste,
+                table_image_sync,
+                pivot_sync,
+                validation_sync,
+                table_filter_sync,
+                batch_ops,
+                structural_ack,
+                thread_changes,
+                binary_v3,
+                compact_v3,
+                ..
+            } => Some(ProtocolCapabilities::from_welcome_fields(
+                protocol_gen,
+                reorder_tx,
+                cell_shifts,
+                sort_permutation,
+                palette_styles,
+                room_tx,
+                full_tx_overlay,
+                conditional_paste,
+                table_image_sync,
+                pivot_sync,
+                validation_sync,
+                table_filter_sync,
+                batch_ops,
+                structural_ack,
+                thread_changes,
+                binary_v3,
+                compact_v3,
+            )),
+            _ => None,
+        }
+    }
+
     /// 报文里的坐标、数量、时间戳是否都在合理范围内。越界报文应整条丢弃。
     pub fn is_within_limits(&self) -> bool {
         match self {
@@ -4032,5 +4742,185 @@ mod tests {
         assert!(locks.holder(1, 0, 0).is_none(), "removed sheet lock must be dropped");
         assert_eq!(locks.holder(1, 1, 1).map(|h| h.site), Some(2));
         assert!(locks.holder(3, 1, 1).is_none());
+    }
+
+    #[test]
+    fn protocol_generation_negotiation_matrix_and_copy() {
+        // Window invariant: current generation N supports N and N - 1.
+        assert_eq!(PROTOCOL_GEN_CURRENT, 3);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 2);
+        assert!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED <= 1);
+
+        // N <-> N: Compatible, no denial, no upgrade notice.
+        let same = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED);
+        assert_eq!(
+            same,
+            ProtocolNegotiation::Compatible {
+                local_gen: PROTOCOL_GEN_CURRENT,
+                peer_gen: PROTOCOL_GEN_CURRENT,
+            }
+        );
+        assert!(same.is_compatible() && same.is_allowed() && !same.is_rejected());
+        assert!(same.denial_message(ProtocolRole::Host).is_none());
+        assert!(same.denial_message(ProtocolRole::Guest).is_none());
+        assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
+        assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
+
+        // N <-> N - 1: UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 1);
+        assert_eq!(
+            prev,
+            ProtocolNegotiation::UpgradeRecommended {
+                local_gen: PROTOCOL_GEN_CURRENT,
+                peer_gen: PROTOCOL_GEN_MIN_SUPPORTED,
+                min_required: PROTOCOL_GEN_MIN_SUPPORTED,
+            }
+        );
+        assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
+        assert!(prev.denial_message(ProtocolRole::Host).is_none());
+        let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
+        assert!(host_notice.contains("李四") && host_notice.contains("第 2 代") && host_notice.contains("升级"));
+        let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 2 代") && guest_notice.contains("升级"));
+
+        // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
+        let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
+        assert!(next.is_upgrade_recommended() && next.is_allowed());
+        let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
+        assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
+
+        // N <-> Gen 1 (< N - 1): RejectedTooOld for both Host and Guest.
+        let gen1 = negotiate_with_current(PROTOCOL_GEN_LEGACY_PRE_REORDER, 1);
+        assert_eq!(
+            gen1,
+            ProtocolNegotiation::RejectedTooOld {
+                local_gen: PROTOCOL_GEN_CURRENT,
+                peer_gen: PROTOCOL_GEN_LEGACY_PRE_REORDER,
+                min_required: PROTOCOL_GEN_MIN_SUPPORTED,
+            }
+        );
+        assert!(gen1.is_rejected() && !gen1.is_allowed());
+        let host_denial = gen1.denial_message(ProtocolRole::Host).unwrap();
+        assert!(host_denial.contains("升级客户端") && is_protocol_upgrade_message(&host_denial));
+        let guest_denial = gen1.denial_message(ProtocolRole::Guest).unwrap();
+        assert!(guest_denial.contains("升级宿主") && is_protocol_upgrade_message(&guest_denial));
+
+        // N <-> Gen 0 (unencrypted legacy): RejectedTooOld.
+        let gen0 = negotiate_with_current(PROTOCOL_GEN_LEGACY_UNENCRYPTED, 0);
+        assert!(gen0.is_rejected());
+        assert!(gen0.denial_message(ProtocolRole::Guest).unwrap().contains("升级宿主"));
+
+        // N <-> Future Gen 5 requiring min Gen 4 (> N): RejectedTooOld pointing at local upgrade.
+        let future_too_new = negotiate_with_current(PROTOCOL_GEN_CURRENT + 2, PROTOCOL_GEN_CURRENT + 1);
+        assert_eq!(
+            future_too_new,
+            ProtocolNegotiation::RejectedTooOld {
+                local_gen: PROTOCOL_GEN_CURRENT,
+                peer_gen: PROTOCOL_GEN_CURRENT + 2,
+                min_required: PROTOCOL_GEN_CURRENT + 1,
+            }
+        );
+        let guest_too_old = future_too_new.denial_message(ProtocolRole::Guest).unwrap();
+        assert!(guest_too_old.contains("升级客户端") && guest_too_old.contains("低于房间最低要求"));
+        let host_too_old = future_too_new.denial_message(ProtocolRole::Host).unwrap();
+        assert!(host_too_old.contains("升级宿主") && host_too_old.contains("低于对方最低要求"));
+
+        // Degenerate/corrupt peer_min > peer_gen (e.g. gen=3, min=5): rejected as local below min.
+        let corrupt = negotiate_with_current(PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_CURRENT + 2);
+        assert!(corrupt.is_rejected());
+        assert!(corrupt.denial_message(ProtocolRole::Guest).unwrap().contains("升级客户端"));
+    }
+
+    #[test]
+    fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
+        // 1. Minimal Gen 3 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    while preserving optional transport negotiation (binary_v3 / compact_v3).
+        let minimal_gen3_text: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":2,"name":"Gen3Text","doc":"d","proof":"p","protocol_gen":3,"min_protocol_gen":2,"binary_v3":false,"compact_v3":false}"#,
+        )
+        .unwrap();
+        assert_eq!(minimal_gen3_text.effective_protocol_gen(), Some(3));
+        assert_eq!(minimal_gen3_text.effective_min_protocol_gen(), Some(2));
+        assert_eq!(
+            minimal_gen3_text.negotiate_protocol(),
+            Some(ProtocolNegotiation::Compatible {
+                local_gen: 3,
+                peer_gen: 3,
+            })
+        );
+        let caps = minimal_gen3_text.effective_capabilities().unwrap();
+        assert_eq!(caps.protocol_gen, 3);
+        assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
+        assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
+        assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
+        assert!(caps.sort_permutation && caps.palette_styles);
+        assert!(caps.supports_full_reorder_tx() && caps.supports_table_filter_bundle());
+        assert!(!caps.binary_v3 && !caps.compact_v3 && !caps.uses_compact_v3());
+
+        // 2. Gen 2 (N - 1) legacy JSON without explicit protocol_gen but with reorder_tx=true maps to Gen 2
+        //    and preserves fine-grained N - 1 capability flags.
+        let legacy_gen2: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":3,"name":"Gen2","doc":"d","proof":"p","reorder_tx":true,"cell_shifts_v2":true,"room_tx":true,"full_tx_overlay":true,"conditional_paste":false,"binary_v3":true,"compact_v3":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen2.effective_protocol_gen(), Some(2));
+        assert!(legacy_gen2.negotiate_protocol().unwrap().is_upgrade_recommended());
+        let caps2 = legacy_gen2.effective_capabilities().unwrap();
+        assert_eq!(caps2.protocol_gen, 2);
+        assert!(caps2.reorder_tx && caps2.cell_shifts && caps2.room_tx && caps2.full_tx_overlay);
+        assert!(!caps2.conditional_paste && !caps2.supports_full_reorder_tx());
+        assert!(caps2.binary_v3 && !caps2.compact_v3);
+
+        // 3. Gen 1 (< N - 1) legacy JSON without protocol_gen and without reorder_tx is rejected.
+        let legacy_gen1: Msg = serde_json::from_str(
+            r#"{"t":"Hello","site":4,"name":"Gen1","doc":"d","proof":"p","cell_shifts_v2":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_gen1.effective_protocol_gen(), Some(1));
+        assert!(legacy_gen1.negotiate_protocol().unwrap().is_rejected());
+
+        // 4. Challenge / ChallengeSalt negotiation rules.
+        let legacy_challenge = Msg::Challenge { nonce: 1 };
+        assert_eq!(legacy_challenge.effective_protocol_gen(), Some(0));
+        assert!(legacy_challenge.negotiate_protocol().unwrap().is_rejected());
+
+        let legacy_salt_no_gen: Msg = serde_json::from_str(
+            r#"{"t":"ChallengeSalt","nonce":1,"salt":"AAAAAAAAAAAAAAAAAAAAAA==","room_salt":"BBBBBBBBBBBBBBBBBBBBBB=="}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_salt_no_gen.effective_protocol_gen(), None);
+        assert_eq!(legacy_salt_no_gen.negotiate_protocol(), None);
+
+        let future_salt = Msg::ChallengeSalt {
+            nonce: 1,
+            salt: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            room_salt: "BBBBBBBBBBBBBBBBBBBBBB==".into(),
+            protocol_gen: 5,
+            min_protocol_gen: 4,
+        };
+        assert!(future_salt.negotiate_protocol().unwrap().is_rejected());
+
+        // 5. Registry classification completeness: 12 Baseline + 2 OptionalTransport = 14 unique entries.
+        assert_eq!(HELLO_CAPABILITY_REGISTRY.len(), 14);
+        let baseline_count = HELLO_CAPABILITY_REGISTRY
+            .iter()
+            .filter(|s| matches!(s.kind, HelloFlagKind::Baseline { .. }))
+            .count();
+        let optional_count = HELLO_CAPABILITY_REGISTRY
+            .iter()
+            .filter(|s| matches!(s.kind, HelloFlagKind::OptionalTransport))
+            .count();
+        assert_eq!(baseline_count, 12);
+        assert_eq!(optional_count, 2);
+        let unique_fields: BTreeSet<&str> = HELLO_CAPABILITY_REGISTRY
+            .iter()
+            .map(|s| s.field_name)
+            .collect();
+        let unique_wires: BTreeSet<&str> = HELLO_CAPABILITY_REGISTRY
+            .iter()
+            .map(|s| s.wire_name)
+            .collect();
+        assert_eq!(unique_fields.len(), HELLO_CAPABILITY_REGISTRY.len());
+        assert_eq!(unique_wires.len(), HELLO_CAPABILITY_REGISTRY.len());
     }
 }

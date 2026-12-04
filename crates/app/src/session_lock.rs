@@ -33,6 +33,10 @@ pub struct LockInfo {
     pub secret: String,
     /// 宿主当前在线成员数（含宿主自身）；旧版 v1.95 占用卡未写此键时为 `None`
     pub peer_count: Option<u32>,
+    /// 宿主宣告的协作协议代际（旧版 v1.99 及更早占用卡未写此键时为 `None`）
+    pub protocol_gen: Option<u16>,
+    /// 宿主强制要求的最低协作协议代际（旧版占用卡未写此键时为 `None`）
+    pub min_protocol_gen: Option<u16>,
 }
 
 /// 生成自动协作用的随机房间密钥（256 位，十六进制）
@@ -227,6 +231,14 @@ impl LockInfo {
     /// 宿主是否为自动协作写了房间密钥（旧版本宿主不写）
     pub fn has_secret(&self) -> bool {
         !self.secret.trim().is_empty()
+    }
+
+    /// 若占用卡已显式宣告宿主协议代际，则在建立 TCP 连接前提前评估互操作结论；
+    /// 未携带 `proto_gen` 的历史过渡卡片返回 `None`，交由 TCP 握手阶段的 `ChallengeSalt`/`Welcome` 统一判定。
+    pub fn negotiate_protocol(&self) -> Option<sheetcore::sync::ProtocolNegotiation> {
+        let peer_gen = self.protocol_gen?;
+        let peer_min = self.min_protocol_gen.unwrap_or_else(|| peer_gen.min(1));
+        Some(sheetcore::sync::negotiate_with_current(peer_gen, peer_min))
     }
 
     pub fn candidate_addrs(&self) -> Vec<String> {
@@ -756,6 +768,11 @@ pub(crate) fn publish_session_card(
     if let Some(n) = peer_count.filter(|&n| n > 0) {
         info.push_str(&format!("peers={n}\n"));
     }
+    info.push_str(&format!(
+        "proto_gen={}\nmin_proto_gen={}\n",
+        sheetcore::sync::PROTOCOL_GEN_CURRENT,
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED
+    ));
     atomic_write_text(&p, &info)
 }
 
@@ -802,6 +819,8 @@ pub fn read(file: &Path) -> Option<LockInfo> {
         started_ms: 0,
         secret: String::new(),
         peer_count: None,
+        protocol_gen: None,
+        min_protocol_gen: None,
     };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -834,6 +853,20 @@ pub fn read(file: &Path) -> Option<LockInfo> {
                 if let Ok(n) = v.trim().parse::<u32>() {
                     if n > 0 {
                         info.peer_count = Some(n);
+                    }
+                }
+            }
+            "proto_gen" => {
+                if let Ok(g) = v.trim().parse::<u16>() {
+                    if g > 0 {
+                        info.protocol_gen = Some(g);
+                    }
+                }
+            }
+            "min_proto_gen" => {
+                if let Ok(g) = v.trim().parse::<u16>() {
+                    if g > 0 {
+                        info.min_protocol_gen = Some(g);
                     }
                 }
             }
@@ -2533,6 +2566,8 @@ beat={}
             started_ms: 1000,
             secret: String::new(),
             peer_count: Some(2),
+            protocol_gen: None,
+            min_protocol_gen: None,
         };
 
         let t0 = std::time::Instant::now();
@@ -2618,6 +2653,8 @@ beat={}
             started_ms,
             secret: String::new(),
             peer_count,
+            protocol_gen: None,
+            min_protocol_gen: None,
         };
 
         // 双方均为新版：2 人房（即使时钟快导致 started_ms 更大）必胜 1 人房，且严格反对称
@@ -2892,6 +2929,94 @@ beat={}
         write_session_full(&f, &addr, &[], "活宿主", "sess-e2", 1000, "", Some(2)).unwrap();
         assert!(has_fresh_election(&f), "存在可达活宿主时 has_fresh_election 应返回 true");
         drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_lock_protocol_gen_roundtrip_legacy_compat_and_negotiation() {
+        let dir = crate::test_env::scratch("lock-proto-gen");
+        let f = dir.join("proto.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        // 1. Current publish writes proto_gen & min_proto_gen and negotiates Compatible.
+        write_session_full(&f, "127.0.0.1:7878", &[], "Host", "sess-gen3", 1000, "sec", Some(2))
+            .unwrap();
+        let info = read(&f).expect("read written lock card");
+        assert_eq!(info.protocol_gen, Some(sheetcore::sync::PROTOCOL_GEN_CURRENT));
+        assert_eq!(
+            info.min_protocol_gen,
+            Some(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED)
+        );
+        assert_eq!(
+            info.negotiate_protocol(),
+            Some(sheetcore::sync::ProtocolNegotiation::Compatible {
+                local_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                peer_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            })
+        );
+
+        // 2. Legacy v1.95/v1.99 lock card without proto_gen parses cleanly as None (delegated to TCP handshake).
+        std::fs::write(
+            lock_path(&f),
+            format!(
+                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=OldHost\nmachine=PC\npid=9\nbeat={}\nsession=sess-old\nstarted_ms=1000\n",
+                now_secs()
+            ),
+        )
+        .unwrap();
+        let legacy = read(&f).expect("read legacy lock card");
+        assert_eq!(legacy.protocol_gen, None);
+        assert_eq!(legacy.min_protocol_gen, None);
+        assert_eq!(legacy.negotiate_protocol(), None);
+
+        // 3. Adjacent N - 1 lock card negotiates UpgradeRecommended (allowed).
+        std::fs::write(
+            lock_path(&f),
+            format!(
+                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=Gen2Host\nmachine=PC\npid=9\nbeat={}\nsession=sess-g2\nstarted_ms=1000\nproto_gen=2\nmin_proto_gen=1\n",
+                now_secs()
+            ),
+        )
+        .unwrap();
+        let gen2 = read(&f).expect("read gen2 lock card");
+        assert!(gen2.negotiate_protocol().unwrap().is_upgrade_recommended());
+
+        // 4. Too-old Gen 1 lock card negotiates RejectedTooOld with host-upgrade guidance.
+        std::fs::write(
+            lock_path(&f),
+            format!(
+                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=Gen1Host\nmachine=PC\npid=9\nbeat={}\nsession=sess-g1\nstarted_ms=1000\nproto_gen=1\nmin_proto_gen=1\n",
+                now_secs()
+            ),
+        )
+        .unwrap();
+        let gen1 = read(&f).expect("read gen1 lock card");
+        let neg1 = gen1.negotiate_protocol().unwrap();
+        assert!(neg1.is_rejected());
+        assert!(
+            neg1.denial_message(sheetcore::sync::ProtocolRole::Guest)
+                .unwrap()
+                .contains("升级宿主")
+        );
+
+        // 5. Future Gen 5 (min 4) lock card negotiates RejectedTooOld with client-upgrade guidance.
+        std::fs::write(
+            lock_path(&f),
+            format!(
+                "version=2\nfile=proto.xlsx\nhost=127.0.0.1:7878\nuser=FutureHost\nmachine=PC\npid=9\nbeat={}\nsession=sess-g5\nstarted_ms=1000\nproto_gen=5\nmin_proto_gen=4\n",
+                now_secs()
+            ),
+        )
+        .unwrap();
+        let gen5 = read(&f).expect("read gen5 lock card");
+        let neg5 = gen5.negotiate_protocol().unwrap();
+        assert!(neg5.is_rejected());
+        assert!(
+            neg5.denial_message(sheetcore::sync::ProtocolRole::Guest)
+                .unwrap()
+                .contains("升级客户端")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

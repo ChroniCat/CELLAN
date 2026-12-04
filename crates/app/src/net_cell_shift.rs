@@ -246,36 +246,22 @@ impl CellShiftHost {
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
             return Err("协作连接已更换，请重试".into());
         }
-        if roster
-            .peers
-            .iter()
-            .any(|(site, (id, _, _))| roster.room_tx_members.get(site) != Some(id))
-        {
+        if !roster.all_peers_have_cap(|c| c.room_tx) {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
         }
-        if table_image_sync && roster.peers.iter().any(|(site, (id, ..))| roster.table_image_sync_members.get(site) != Some(id)) {
+        if table_image_sync && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
         }
-        if validation_sync && roster.peers.iter().any(|(site, (id, ..))| roster.validation_sync_members.get(site) != Some(id)) {
+        if validation_sync && !roster.all_peers_have_cap(|c| c.supports_validation_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步数据验证".into());
         }
-        if reorder_tx && roster.peers.iter().any(|(site, (id, ..))| roster.reorder_tx_members.get(site) != Some(id)) {
+        if reorder_tx && !roster.all_peers_have_cap(|c| c.supports_full_reorder_tx()) {
             return Err("房间中有旧版本客户端，请升级后再执行共享数据重排".into());
         }
-        if conditional_paste
-            && roster
-                .peers
-                .iter()
-                .any(|(site, (id, ..))| roster.conditional_paste_members.get(site) != Some(id))
-        {
+        if conditional_paste && !roster.all_peers_have_cap(|c| c.supports_conditional_paste_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再粘贴条件格式".into());
         }
-        if requires_full_overlay
-            && roster
-                .peers
-                .iter()
-                .any(|(site, (id, _, _))| roster.full_overlay_members.get(site) != Some(id))
-        {
+        if requires_full_overlay && !roster.all_peers_have_cap(|c| c.full_tx_overlay) {
             return Err(
                 "房间中有旧版本客户端不支持完整元数据快照，请所有成员升级后再移动行或列".into(),
             );
@@ -350,11 +336,7 @@ impl CellShiftHost {
         if conn.is_some_and(|id| roster.peers.get(&site).is_none_or(|peer| peer.0 != id)) {
             return Err("协作连接已更换，请重试".into());
         }
-        if roster
-            .peers
-            .iter()
-            .any(|(site, (id, _, _))| roster.shift_members.get(site) != Some(id))
-        {
+        if !roster.all_peers_have_cap(|c| c.cell_shifts) {
             return Err("房间中有旧版本客户端，请所有成员升级后再局部插删".into());
         }
         if self.needs_ack(site, conn.unwrap_or(0)) {
@@ -1412,33 +1394,23 @@ impl CellShiftHost {
         &'a self,
         mut order: MutexGuard<'a, ()>,
         site: u32,
-        capable: bool,
-        room_tx_capable: bool,
-        full_tx_overlay_capable: bool,
-        conditional_paste: bool,
-        reorder_tx: bool,
-        table_image_sync: bool,
-        validation_sync: bool,
-        overlay_unicode_labels: bool,
+        caps: sheetcore::sync::ProtocolCapabilities,
     ) -> Result<(MutexGuard<'a, ()>, ShiftIntro), String> {
-        // Older clients send remove-duplicates as unlabelled individual edits.
-        // A writable connection cannot distinguish them from manual typing.
-        if !reorder_tx {
-            return Err("此协作房间要求整笔移动记录，请升级客户端后加入".into());
-        }
+        // 最低协议代际检查（Gen >= PROTOCOL_GEN_MIN_SUPPORTED）已在入房握手前统一拦截；
+        // 此处仅校验过渡代际（N - 1）成员对当前房间已发生事务的细粒度能力要求。
         for _ in 0..4 {
             let (seq, coord_ack_seq, used_room_tx, used_full_overlay_tx, receipt) = {
                 let j = lock_unpoison(&self.transactions);
-                if j.used_table_image_sync && !table_image_sync {
+                if j.used_table_image_sync && !caps.table_image_sync {
                     return Err("房间已使用表格或单元格图片同步，请升级客户端后加入".into());
                 }
-                if j.used_validation_sync && !validation_sync {
+                if j.used_validation_sync && !caps.validation_sync {
                     return Err("房间已使用数据验证同步，请升级客户端后加入".into());
                 }
-                if j.used_reorder_tx && !(conditional_paste && full_tx_overlay_capable && room_tx_capable && capable) {
+                if j.used_reorder_tx && !caps.supports_full_reorder_tx() {
                     return Err("该房间已执行共享数据重排，请升级客户端后加入".into());
                 }
-                if j.used_conditional_paste && !(conditional_paste && room_tx_capable && capable && full_tx_overlay_capable) {
+                if j.used_conditional_paste && !caps.supports_conditional_paste_bundle() {
                     return Err("该房间已使用协作条件格式粘贴，请升级客户端后加入".into());
                 }
                 let rec = j.latest.get(&site).map(|receipt| {
@@ -1470,33 +1442,33 @@ impl CellShiftHost {
                     rec,
                 )
             };
-            if used_full_overlay_tx && !full_tx_overlay_capable {
+            if used_full_overlay_tx && !caps.full_tx_overlay {
                 return Err("该房间已执行行列移动并依赖完整元数据快照，请升级客户端后加入".into());
             }
-            if used_room_tx && !room_tx_capable {
+            if used_room_tx && !caps.room_tx {
                 return Err("该房间已使用新版协作事务，请升级客户端后加入".into());
             }
-            if coord_ack_seq != 0 && !capable {
+            if coord_ack_seq != 0 && !caps.cell_shifts {
                 return Err("该房间已使用局部插删，请升级客户端后加入".into());
             }
-            let supports_current_overlay = capable && overlay_unicode_labels;
+            let supports_current_overlay = caps.supports_current_overlay();
             if !self.has_app.load(Ordering::Acquire) {
                 let wm = lock_unpoison(&self.wm).seq;
                 let seed = lock_unpoison(&self.seed);
-                if seq == 0 || !capable || seed.as_ref().is_some_and(|(seed_wm, _)| *seed_wm == wm) {
+                if seq == 0 || !caps.cell_shifts || seed.as_ref().is_some_and(|(seed_wm, _)| *seed_wm == wm) {
                     let mut intro = ShiftIntro {
                         overlay: None,
                         receipt,
                         seq: coord_ack_seq,
                     };
                     if let Some((seed_wm, overlay)) = seed.as_ref() {
-                        if !table_image_sync && overlay.has_cell_images() {
+                        if !caps.table_image_sync && overlay.has_cell_images() {
                             return Err("此工作簿含单元格图片，请升级客户端后加入".into());
                         }
                         if !supports_current_overlay {
                             overlay.check_legacy_v190_compatibility()?;
                         }
-                        if capable && *seed_wm == wm {
+                        if caps.cell_shifts && *seed_wm == wm {
                             intro.overlay = Some(overlay.clone());
                         }
                     }
@@ -1516,13 +1488,13 @@ impl CellShiftHost {
                 .map_err(|_| "无法取得宿主元数据快照，请重试".to_string())?;
             order = lock_unpoison(&self.order);
             if lock_unpoison(&self.wm).seq == wm {
-                if !table_image_sync && overlay.has_cell_images() {
+                if !caps.table_image_sync && overlay.has_cell_images() {
                     return Err("此工作簿含单元格图片，请升级客户端后加入".into());
                 }
                 if !supports_current_overlay {
                     overlay.check_legacy_v190_compatibility()?;
                 }
-                if !capable {
+                if !caps.cell_shifts {
                     return Ok((order, ShiftIntro::default()));
                 }
                 return Ok((
@@ -1696,9 +1668,6 @@ impl Net {
         }
         if id == 0 || !patch.wire_valid() {
             return Err("无效的协作事务操作".into());
-        }
-        if patch.needs_record_move_sync() && !self.reorder_tx_cap.load(Ordering::Acquire) {
-            return Err("请升级协作宿主后再执行共享数据重排".into());
         }
         if matches!(*patch, RoomTxPatch::ConditionalPaste(_)) && !self.supports_conditional_paste() {
             return Err("协作宿主版本较旧，请升级后再粘贴条件格式".into());
