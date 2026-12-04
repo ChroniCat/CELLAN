@@ -228,7 +228,15 @@ impl SheetApp {
                 if !self.dialog_modal && self.ctx_menu.is_none() {
                     let hover_vsb = ui
                         .ctx()
-                        .input(|ip| ip.pointer.hover_pos().is_some_and(|p| track.contains(p)));
+                        .input(|ip| {
+                            ip.pointer.hover_pos().is_some_and(|p| {
+                                track.contains(p)
+                                    && !self
+                                        .last_comment_callout_rects
+                                        .iter()
+                                        .any(|r| r.contains(p))
+                            })
+                        });
                     if hover_vsb {
                         let (ctrl, d) = ui.input(|ip| (ip.modifiers.command, ip.raw_scroll_delta));
                         if !ctrl && d.y.abs() > 0.1 {
@@ -460,7 +468,15 @@ impl SheetApp {
             });
         let over_formula_help = self.editing.is_some()
             && pivot_hover_pos.is_some_and(|p| pointer_over_formula_help(ctx, p));
-        if resp.hovered() && !self.dialog_modal && !over_pivot_filter && !over_formula_help {
+        let over_comment_callout = self.note_edit.is_none()
+            && pivot_hover_pos
+                .is_some_and(|p| self.last_comment_callout_rects.iter().any(|r| r.contains(p)));
+        if resp.hovered()
+            && !self.dialog_modal
+            && !over_pivot_filter
+            && !over_formula_help
+            && !over_comment_callout
+        {
             let (ctrl, shift, d, hover_pos) = ui.input(|i| (i.modifiers.command, i.modifiers.shift, i.raw_scroll_delta, i.pointer.hover_pos()));
             if !ctrl && (d.x.abs() > 0.01 || d.y.abs() > 0.01) {
                 let scale_y = if self.wheel_scroll_lines == u32::MAX {
