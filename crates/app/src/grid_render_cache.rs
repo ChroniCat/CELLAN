@@ -391,14 +391,14 @@ pub(crate) struct CellCacheEpoch {
 }
 
 impl CellCacheEpoch {
-    /// 结构/布局/缩放等全局前提是否一致（允许 `doc_gen` / `cells` / `style_rev` / `cf_gen`
-    /// 变化走逐格增量校验：未受影响的单元格直接保留已有 `PreparedCell` 与 `Arc<Galley>`）。
+    /// 结构/布局/缩放等全局前提是否一致（允许 `doc_gen` / `cells` / `style_rev` / `cf_gen` /
+    /// `rows_rev` 变化走逐格增量校验：未受影响的单元格直接保留已有 `PreparedCell` 与 `Arc<Galley>`，
+    /// 被调整行高的行及其跨越的合并块因 `(width_bits, height_bits)` 失配自动重建）。
     #[inline]
     pub fn same_layout(&self, other: &Self) -> bool {
         self.sheet_id == other.sheet_id
             && self.wb_epoch == other.wb_epoch
             && self.cols_rev == other.cols_rev
-            && self.rows_rev == other.rows_rev
             && self.hidden_cols_rev == other.hidden_cols_rev
             && self.font_zoom_bits == other.font_zoom_bits
             && self.layout_zoom_bits == other.layout_zoom_bits
@@ -472,6 +472,28 @@ pub(crate) fn cell_eq_fast(a: Option<&sheetcore::Cell>, b: Option<&sheetcore::Ce
     }
 }
 
+#[inline]
+pub(crate) fn rich_runs_fingerprint(
+    runs: Option<&[sheetcore::richtext::RichRun]>,
+) -> Option<u64> {
+    let runs = runs?;
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    runs.len().hash(&mut h);
+    for run in runs {
+        run.text.hash(&mut h);
+        run.bold.hash(&mut h);
+        run.italic.hash(&mut h);
+        run.underline.hash(&mut h);
+        run.strikethrough.hash(&mut h);
+        run.vert_align.hash(&mut h);
+        run.color.hash(&mut h);
+        run.size.map(f32::to_bits).hash(&mut h);
+        run.font.hash(&mut h);
+    }
+    Some(h.finish())
+}
+
 #[derive(Clone)]
 pub(crate) enum PreparedText {
     Empty,
@@ -514,6 +536,7 @@ pub(crate) enum PreparedText {
         right_x: f32,
         y: f32,
         color: Color32,
+        fits: bool,
         underline: u8,
         strikethrough: bool,
     },
@@ -811,8 +834,25 @@ pub(crate) struct RetainedGridCache {
     /// 内容修订代数：仅单格/小批量值改动时递增而不整表 `cells.clear()`，由渲染命中时按 `cell_snap` 增量校验。
     pub content_rev: u64,
     pub cells: HashMap<(u32, u32), PreparedCell>,
+    /// 富文本单元格运行段指纹缓存：允许未改动富文本格跨单格提交保留 `Arc<Galley>`，同时准确检测任意富文本段修改。
+    pub(crate) rich_fps: HashMap<(u32, u32), u64>,
     /// 行内非空列有序缓存（加速 `spill_clip` 左右邻居探测，避免重复访问 `Store` 页哈希表）。
     pub row_occupied_cols: HashMap<u32, Vec<u32>>,
+    /// 自上次 `ensure_epoch` 以来通过 `mark_cells_dirty` 精确标记的去重脏格及驱逐前旧快照。
+    /// 仅当经旧快照比对确证发生真实值/公式变更的脏格数等于 `cell_revision` 增量时，
+    /// 才保留未改动行的 `row_occupied_cols`（鸽巢原理消除多格空写+未标记行并发变动的误判）。
+    pending_dirty_coords: Vec<(u32, u32, Option<Option<sheetcore::Cell>>)>,
+    pending_dirty_rows: Vec<u32>,
+    pending_dirty_overflow: bool,
+    /// 上次 `ensure_epoch_with_sheet` 观测到的 `(sheet_id, cell_revision, merges_revision)`，
+    /// 用于在精确局部编辑时保留未改动行的 `row_occupied_cols` 与溢出格 `Galley`。
+    last_observed_sheet: Option<(u64, u64, u64)>,
+    /// 全局邻居失效下界：当某帧发生非局部单元格变更或合并区变更时推进到 `content_rev`。
+    pub(crate) row_neighbors_dirty_rev: u64,
+    /// 全局邻格样式失效下界：仅跨列居中（`halign == 4`）依赖邻格样式。
+    pub(crate) row_styles_dirty_rev: u64,
+    /// 局部按行失效修订号：仅实际被编辑的行推进，未改动行的溢出格保持 O(1) 命中。
+    pub(crate) row_dirty_rev: HashMap<u32, u64>,
     spark_anchors: Option<HashMap<(u32, u32), usize>>,
     pub viewport: RetainedViewport,
 }
@@ -831,11 +871,31 @@ impl RetainedGridCache {
 
     /// 局部淘汰单格/小批量脏格及其同行依赖溢出的邻格，保留其余未改动单元格的 `Galley`。
     pub fn mark_cells_dirty(&mut self, cells: impl IntoIterator<Item = (u32, u32)>) {
+        const GRANULAR_DIRTY_CAP: usize = 64;
         let mut dirty_rows: Vec<u32> = Vec::new();
         for (r, c) in cells {
-            self.cells.remove(&(r, c));
+            let removed_snap = self.cells.remove(&(r, c)).map(|p| p.cell_snap);
+            self.rich_fps.remove(&(r, c));
             if !dirty_rows.contains(&r) {
                 dirty_rows.push(r);
+            }
+            if !self.pending_dirty_overflow {
+                if !self
+                    .pending_dirty_coords
+                    .iter()
+                    .any(|&(pr, pc, _)| pr == r && pc == c)
+                {
+                    if self.pending_dirty_coords.len() >= GRANULAR_DIRTY_CAP {
+                        self.pending_dirty_overflow = true;
+                        self.pending_dirty_coords.clear();
+                        self.pending_dirty_rows.clear();
+                    } else {
+                        self.pending_dirty_coords.push((r, c, removed_snap));
+                        if !self.pending_dirty_rows.contains(&r) {
+                            self.pending_dirty_rows.push(r);
+                        }
+                    }
+                }
             }
         }
         if dirty_rows.is_empty() {
@@ -850,6 +910,33 @@ impl RetainedGridCache {
         self.invalidate_viewport();
     }
 
+    #[inline]
+    pub(crate) fn is_row_neighbors_clean(
+        row_neighbors_dirty_rev: u64,
+        row_styles_dirty_rev: u64,
+        row_dirty_rev: &HashMap<u32, u64>,
+        verified_rev: u64,
+        r1: u32,
+        r2: u32,
+        check_styles: bool,
+    ) -> bool {
+        if verified_rev < row_neighbors_dirty_rev {
+            return false;
+        }
+        if check_styles && verified_rev < row_styles_dirty_rev {
+            return false;
+        }
+        if row_dirty_rev.is_empty() {
+            return true;
+        }
+        for rr in r1..=r2 {
+            if row_dirty_rev.get(&rr).is_some_and(|&dirty_rev| verified_rev < dirty_rev) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn spark_index(&mut self, sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
         if sheet.sparklines.is_empty() {
             return None;
@@ -860,23 +947,114 @@ impl RetainedGridCache {
     }
 
     pub fn ensure_epoch(&mut self, epoch: &CellCacheEpoch) {
+        self.ensure_epoch_with_sheet(epoch, None);
+    }
+
+    pub fn ensure_epoch_with_sheet(&mut self, epoch: &CellCacheEpoch, sheet: Option<&Sheet>) {
         if self.epoch.as_ref() == Some(epoch) {
+            if !self.pending_dirty_rows.is_empty() || self.pending_dirty_overflow {
+                let pending_rows = std::mem::take(&mut self.pending_dirty_rows);
+                self.pending_dirty_coords.clear();
+                let overflow = std::mem::replace(&mut self.pending_dirty_overflow, false);
+                self.content_rev = self.content_rev.wrapping_add(1);
+                let cur_rev = self.content_rev;
+                if overflow {
+                    self.row_occupied_cols.clear();
+                    self.row_dirty_rev.clear();
+                    self.row_neighbors_dirty_rev = cur_rev;
+                } else {
+                    for r in pending_rows {
+                        self.row_dirty_rev.insert(r, cur_rev);
+                    }
+                    if self.row_dirty_rev.len() > 256 {
+                        self.row_dirty_rev.clear();
+                        self.row_neighbors_dirty_rev = cur_rev;
+                    }
+                }
+                self.invalidate_viewport();
+            }
             return;
         }
         self.spark_anchors = None;
+        let pending_coords = std::mem::take(&mut self.pending_dirty_coords);
+        let pending_rows = std::mem::take(&mut self.pending_dirty_rows);
+        let pending_overflow = std::mem::replace(&mut self.pending_dirty_overflow, false);
+        let cur_sheet_obs = sheet.map(|s| (s.identity, s.cell_revision(), s.merges_revision()));
         let same_layout = self.epoch.as_ref().is_some_and(|prev| prev.same_layout(epoch));
         if same_layout {
-            // 仅值/公式变化：保留未改动单元的 `PreparedCell`，递增 `content_rev` 在命中时按单元增量校验。
+            // 仅值/公式/样式/行高变化：保留未改动单元的 `PreparedCell`，递增 `content_rev` 在命中时按单元增量校验。
+            let (cells_changed, style_changed) = self
+                .epoch
+                .as_ref()
+                .map_or((true, true), |prev| {
+                    (prev.cells != epoch.cells, prev.style_rev != epoch.style_rev)
+                });
             self.content_rev = self.content_rev.wrapping_add(1);
-            self.row_occupied_cols.clear();
+            let cur_rev = self.content_rev;
+            if style_changed {
+                self.row_styles_dirty_rev = cur_rev;
+            }
+            let merges_unchanged = match (self.last_observed_sheet, cur_sheet_obs) {
+                (Some((id0, _, m0)), Some((id1, _, m1))) => id0 == id1 && m0 == m1,
+                _ => false,
+            };
+            let keep_untouched_rows = if !cells_changed && merges_unchanged && !pending_overflow {
+                true
+            } else if cells_changed
+                && merges_unchanged
+                && !pending_overflow
+                && !pending_coords.is_empty()
+            {
+                match (self.last_observed_sheet, cur_sheet_obs, sheet) {
+                    (Some((id0, r0, _)), Some((id1, r1, _)), Some(sh)) if id0 == id1 => {
+                        let delta = r1.wrapping_sub(r0) as usize;
+                        if delta > 0 && delta <= pending_coords.len() {
+                            let proven_mutations = pending_coords
+                                .iter()
+                                .filter(|&&(r, c, ref old_snap_opt)| {
+                                    old_snap_opt.as_ref().is_some_and(|old_snap| {
+                                        !cell_eq_fast(old_snap.as_ref(), sh.get(r, c).as_deref())
+                                    })
+                                })
+                                .count();
+                            proven_mutations == delta
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if keep_untouched_rows {
+                for r in pending_rows {
+                    self.row_dirty_rev.insert(r, cur_rev);
+                }
+                if self.row_dirty_rev.len() > 256 {
+                    self.row_dirty_rev.clear();
+                    self.row_neighbors_dirty_rev = cur_rev;
+                }
+            } else {
+                self.row_occupied_cols.clear();
+                self.row_dirty_rev.clear();
+                self.row_neighbors_dirty_rev = cur_rev;
+            }
             self.invalidate_viewport();
             self.epoch = Some(epoch.clone());
+            self.last_observed_sheet = cur_sheet_obs;
         } else {
             self.content_rev = self.content_rev.wrapping_add(1);
+            let cur_rev = self.content_rev;
             self.cells.clear();
+            self.rich_fps.clear();
             self.row_occupied_cols.clear();
+            self.row_dirty_rev.clear();
+            self.row_neighbors_dirty_rev = cur_rev;
+            self.row_styles_dirty_rev = cur_rev;
             self.invalidate_viewport();
             self.epoch = Some(epoch.clone());
+            self.last_observed_sheet = cur_sheet_obs;
         }
     }
 
@@ -891,12 +1069,20 @@ impl RetainedGridCache {
         let keep_r2 = view_r2.saturating_add(128);
         self.cells
             .retain(|&(r, _), _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
+        self.rich_fps
+            .retain(|&(r, _), _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
         self.row_occupied_cols
+            .retain(|&r, _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
+        self.row_dirty_rev
             .retain(|&r, _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
         if self.cells.len() > MAX_RETAINED_CELLS {
             self.cells
                 .retain(|&(r, _), _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
+            self.rich_fps
+                .retain(|&(r, _), _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
             self.row_occupied_cols
+                .retain(|&r, _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
+            self.row_dirty_rev
                 .retain(|&r, _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
         }
     }
@@ -905,7 +1091,7 @@ impl RetainedGridCache {
     pub fn row_has_cell(&mut self, sheet: &Sheet, r: u32, c: u32) -> bool {
         let cols = self.row_occupied_cols.entry(r).or_insert_with(|| {
             let mut v: Vec<u32> = sheet
-                .iter_rect((r, 0, r, 16_383))
+                .iter_rect_views((r, 0, r, 16_383))
                 .map(|(k, _)| k.col)
                 .collect();
             if !v.is_sorted() {
@@ -1099,6 +1285,49 @@ struct SheetRenderStash {
     grid: RetainedGridCache,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct CellA11yKey {
+    pub sheet_id: u64,
+    pub wb_epoch: u64,
+    pub doc_gen: u64,
+    pub cells: CellVersion,
+    pub merges_rev: u64,
+    pub row: u32,
+    pub col: u32,
+    pub selected: bool,
+    pub freeze: Option<(u32, u32)>,
+    pub hidden_rows_rev: u64,
+    pub hidden_rows_user_rev: u64,
+    pub hidden_cols_rev: u64,
+}
+
+pub(crate) struct CellA11yCache {
+    pub key: CellA11yKey,
+    pub label: String,
+    pub desc: String,
+    pub rspan: usize,
+    pub cspan: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct GridA11yKey {
+    pub sheet_id: u64,
+    pub wb_epoch: u64,
+    pub doc_gen: u64,
+    pub row: u32,
+    pub col: u32,
+    pub r0: u32,
+    pub c0: u32,
+    pub r1n: u32,
+    pub c1n: u32,
+}
+
+pub(crate) struct GridA11yCache {
+    pub key: GridA11yKey,
+    pub sheet_name: String,
+    pub summary: String,
+}
+
 #[derive(Default)]
 pub(super) struct Rules {
     pub index: cf::RuleIndex,
@@ -1127,6 +1356,12 @@ pub(super) struct Rules {
     /// Per-context row/column header text galley cache (keyed by `(is_col, index, color_u32)`).
     header_galley_epoch: Option<(u32, u64, FontAtlasId)>,
     header_galleys: HashMap<(bool, u32, u32), Arc<egui::Galley>>,
+    /// Per-header AccessKit label cache `(is_col, idx, selected) -> label` avoiding per-frame
+    /// `format!` / `col_label` churn across ~65 visible row/column headers when UIA is active.
+    header_a11y_labels: HashMap<(bool, u32, bool), Box<str>>,
+    /// Cached active-cell & grid-summary AccessKit strings (reused across typing/blink frames).
+    pub(crate) cell_a11y_cache: Option<CellA11yCache>,
+    pub(crate) grid_a11y_cache: Option<GridA11yCache>,
 }
 
 /// Result of `Rules::refresh_responsive`: distinguishes a full cache wipe (definitions,
@@ -1170,7 +1405,10 @@ impl Rules {
             let mut old_grid = std::mem::take(&mut self.grid);
             if old_grid.cells.len() > SHEET_STASH_MAX_CELLS {
                 old_grid.cells.clear();
+                old_grid.rich_fps.clear();
                 old_grid.row_occupied_cols.clear();
+                old_grid.row_dirty_rev.clear();
+                old_grid.last_observed_sheet = None;
             }
             let stash = SheetRenderStash {
                 sheet_id: old_id,
@@ -1244,14 +1482,30 @@ impl Rules {
         idx: u32,
         color: Color32,
     ) -> Arc<egui::Galley> {
-        let epoch = (
-            painter.pixels_per_point().to_bits(),
-            fonts_gen,
-            FontAtlasId::current(painter.ctx()),
-        );
-        if self.header_galley_epoch.as_ref() != Some(&epoch) {
+        let font_atlas = FontAtlasId::current(painter.ctx());
+        self.header_galley_with_atlas(painter, font, fonts_gen, &font_atlas, is_col, idx, color)
+    }
+
+    /// Same as `header_galley` but accepts a hoisted `FontAtlasId` fetched once per frame,
+    /// eliminating ~70–100 `Fonts` mutex locks per frame across row/column headers.
+    #[inline]
+    pub fn header_galley_with_atlas(
+        &mut self,
+        painter: &egui::Painter,
+        font: &egui::FontId,
+        fonts_gen: u64,
+        font_atlas: &FontAtlasId,
+        is_col: bool,
+        idx: u32,
+        color: Color32,
+    ) -> Arc<egui::Galley> {
+        let ppp_bits = painter.pixels_per_point().to_bits();
+        let epoch_ok = self.header_galley_epoch.as_ref().is_some_and(|e| {
+            e.0 == ppp_bits && e.1 == fonts_gen && e.2 == *font_atlas
+        });
+        if !epoch_ok {
             self.header_galleys.clear();
-            self.header_galley_epoch = Some(epoch);
+            self.header_galley_epoch = Some((ppp_bits, fonts_gen, font_atlas.clone()));
         }
         let color_bits = u32::from_le_bytes(color.to_array());
         let key = (is_col, idx, color_bits);
@@ -1269,6 +1523,34 @@ impl Rules {
         let g = painter.layout_no_wrap(text, font.clone(), color);
         self.header_galleys.insert(key, g.clone());
         g
+    }
+
+    /// Cached header AccessKit label (`"列 A"` / `"第 1 行，已选中"`) to avoid per-frame
+    /// `format!` / `col_label` allocations when Windows UIA / AccessKit is active.
+    #[inline]
+    pub fn header_a11y_label(&mut self, is_col: bool, idx: u32, selected: bool) -> &str {
+        if self.header_a11y_labels.len() >= 1024
+            && !self.header_a11y_labels.contains_key(&(is_col, idx, selected))
+        {
+            self.header_a11y_labels.clear();
+        }
+        &**self
+            .header_a11y_labels
+            .entry((is_col, idx, selected))
+            .or_insert_with(|| {
+                let s = if is_col {
+                    if selected {
+                        format!("列 {}，已选中", crate::col_label(idx))
+                    } else {
+                        format!("列 {}", crate::col_label(idx))
+                    }
+                } else if selected {
+                    format!("第 {} 行，已选中", idx + 1)
+                } else {
+                    format!("第 {} 行", idx + 1)
+                };
+                s.into_boxed_str()
+            })
     }
 
     #[inline]
@@ -2919,6 +3201,295 @@ mod tests {
             app.cf_inputs.grid.cells.get(&(1, 1)).unwrap().style_id,
             sid,
             "re-styled cell must rebuild with new style_id"
+        );
+    }
+
+    #[test]
+    fn single_cell_commit_retains_untouched_spilling_and_rich_galleys_and_row_occupancy() {
+        let _env = crate::test_env::TestEnv::new("galley-retention-spill-rich");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("这是一段非常长而且一定会向右溢出的中文财务摘要文本".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("富文本标题".into()),
+                formula: None,
+            },
+        );
+        let mut run_a = sheetcore::richtext::RichRun::plain("富文本");
+        run_a.bold = true;
+        let run_b = sheetcore::richtext::RichRun::plain("标题");
+        app.wb.sheet_mut(0).rich.insert((1, 0), vec![run_a, run_b]);
+        app.wb.sheet_mut(0).set(
+            5,
+            0,
+            Cell {
+                value: Value::Number(10.0),
+                formula: None,
+            },
+        );
+
+        let run_frame = |app: &mut crate::SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+        run_frame(&mut app);
+
+        let a1 = app.cf_inputs.grid.cells.get(&(0, 0)).unwrap();
+        assert!(a1.depends_on_row_neighbors, "long text cell should spill");
+        let (a1_ptr, a1_spill_before) = match &a1.text {
+            PreparedText::Single {
+                galley, spill_lr, ..
+            } => (Arc::as_ptr(galley) as usize, *spill_lr),
+            _ => panic!("expected Single galley for A1"),
+        };
+        assert!(a1_spill_before.1 > 0.0, "A1 should spill right into empty B1");
+        let a2 = app.cf_inputs.grid.cells.get(&(1, 0)).unwrap();
+        assert!(a2.has_rich, "A2 should be marked rich");
+        let a2_ptr = match &a2.text {
+            PreparedText::Rich { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Rich galley for A2"),
+        };
+        assert!(
+            app.cf_inputs.grid.row_occupied_cols.contains_key(&0),
+            "row 0 occupancy should be cached after spilling cell"
+        );
+
+        // 1. Granular single-cell commit on untouched row 5: row 0 occupancy, spilling A1 galley,
+        //    and rich A2 galley must ALL be retained without rebuilding!
+        app.wb.sheet_mut(0).set(
+            5,
+            0,
+            Cell {
+                value: Value::Number(20.0),
+                formula: None,
+            },
+        );
+        app.cf_inputs.grid.mark_cells_dirty([(5, 0)]);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+
+        assert!(
+            app.cf_inputs.grid.row_occupied_cols.contains_key(&0),
+            "single-cell commit on row 5 must NOT clear row 0 occupancy cache"
+        );
+        let a1_ptr_after_r5 = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Single galley for A1"),
+        };
+        assert_eq!(
+            a1_ptr, a1_ptr_after_r5,
+            "spilling cell on untouched row 0 must retain its Arc<Galley>"
+        );
+        let a2_ptr_after_r5 = match &app.cf_inputs.grid.cells.get(&(1, 0)).unwrap().text {
+            PreparedText::Rich { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Rich galley for A2"),
+        };
+        assert_eq!(
+            a2_ptr, a2_ptr_after_r5,
+            "rich-text cell on untouched row 1 must retain its Arc<Galley>"
+        );
+
+        // 2. Edit rich runs of A2 WITHOUT mark_cells_dirty: fingerprint must catch it & rebuild!
+        let mut run_a2 = sheetcore::richtext::RichRun::plain("富文本");
+        run_a2.bold = true;
+        run_a2.color = Some([200, 30, 30]);
+        let run_b2 = sheetcore::richtext::RichRun::plain("标题");
+        app.wb.sheet_mut(0).rich.insert((1, 0), vec![run_a2, run_b2]);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+        let a2_ptr_after_rich_edit = match &app.cf_inputs.grid.cells.get(&(1, 0)).unwrap().text {
+            PreparedText::Rich { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Rich galley for A2"),
+        };
+        assert_ne!(
+            a2_ptr, a2_ptr_after_rich_edit,
+            "modifying rich run formatting must rebuild A2 galley"
+        );
+
+        // 3. Place blocker in B1 (0, 1) WITHOUT mark_cells_dirty (tests fallback in-place spill refresh):
+        //    A1's spill_lr must shrink to 0.0 while STILL retaining its Arc<Galley>!
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(99.0),
+                formula: None,
+            },
+        );
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+        let (a1_ptr_after_block, a1_spill_after_block) =
+            match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+                PreparedText::Single {
+                    galley, spill_lr, ..
+                } => (Arc::as_ptr(galley) as usize, *spill_lr),
+                _ => panic!("expected Single galley for A1"),
+            };
+        assert_eq!(
+            a1_spill_after_block.1, 0.0,
+            "placing a neighbor in B1 must clip A1 right spill to 0"
+        );
+        assert_eq!(
+            a1_ptr, a1_ptr_after_block,
+            "in-place spill_lr refresh must preserve A1 Arc<Galley> without re-shaping"
+        );
+
+        // 4. Adversarial multi-cell dirty mark with a no-op coordinate (5, 1) + concurrent
+        //    unmarked mutation clearing blocker B1 (0, 1): delta (2) == pending_coords.len() (2)
+        //    but proven_mutations (1) != delta (2), so pigeonhole proof MUST reject shortcut,
+        //    evict stale row 0 occupancy, and restore A1 right spill while keeping its Galley!
+        app.wb.sheet_mut(0).set(
+            5,
+            0,
+            Cell {
+                value: Value::Number(30.0),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set(0, 1, Cell::default());
+        app.cf_inputs.grid.mark_cells_dirty([(5, 0), (5, 1)]);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+        let (a1_ptr_after_unblock, a1_spill_after_unblock) =
+            match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+                PreparedText::Single {
+                    galley, spill_lr, ..
+                } => (Arc::as_ptr(galley) as usize, *spill_lr),
+                _ => panic!("expected Single galley for A1"),
+            };
+        assert!(
+            a1_spill_after_unblock.1 > 0.0,
+            "clearing unmarked blocker B1 concurrently with a no-op dirty mark must restore A1 spill"
+        );
+        assert_eq!(
+            a1_ptr, a1_ptr_after_unblock,
+            "in-place spill_lr refresh must still preserve A1 Arc<Galley>"
+        );
+    }
+
+    #[test]
+    fn row_height_change_retains_unaffected_row_galleys_and_rebuilds_resized_row() {
+        let _env = crate::test_env::TestEnv::new("galley-retention-row-height");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("首行固定内容".into()),
+                formula: None,
+            },
+        );
+        app.wb.sheet_mut(0).set(
+            2,
+            0,
+            Cell {
+                value: Value::Text("第三行内容".into()),
+                formula: None,
+            },
+        );
+        let run_frame = |app: &mut crate::SheetApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
+        };
+        run_frame(&mut app);
+        let a1_ptr = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Single galley for A1"),
+        };
+        let a3_h_before = app.cf_inputs.grid.cells.get(&(2, 0)).unwrap().height_bits;
+
+        // Grow row 2 height (like autofit_row_for_wrap): row 0 galley stays intact, row 2 updates height!
+        app.wb.sheet_mut(0).rows.set(2, 48.0);
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        run_frame(&mut app);
+
+        let a1_ptr_after = match &app.cf_inputs.grid.cells.get(&(0, 0)).unwrap().text {
+            PreparedText::Single { galley, .. } => Arc::as_ptr(galley) as usize,
+            _ => panic!("expected Single galley for A1"),
+        };
+        assert_eq!(
+            a1_ptr, a1_ptr_after,
+            "row height change on row 2 must retain unaffected row 0 PreparedCell galley"
+        );
+        let a3_h_after = app.cf_inputs.grid.cells.get(&(2, 0)).unwrap().height_bits;
+        assert_ne!(
+            a3_h_before, a3_h_after,
+            "resized row 2 must rebuild PreparedCell with updated height"
+        );
+    }
+
+    #[test]
+    fn accounting_fitting_cells_coalesce_into_primary_quadrant_batch() {
+        let _env = crate::test_env::TestEnv::new("accounting-batch-primary");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).cols.set(0, 140.0);
+        let mut acct_st = app.wb.styles.get(0).clone();
+        acct_st.format = "¥* #,##0.00".into();
+        let sid = app.wb.styles.intern(acct_st);
+        for r in 0..5u32 {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r as f64 + 1.0) * 123.45),
+                    formula: None,
+                },
+            );
+            app.wb.sheet_mut(0).set_style(r, 0, sid);
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+        for r in 0..5u32 {
+            match &app.cf_inputs.grid.cells.get(&(r, 0)).unwrap().text {
+                PreparedText::Accounting { fits, .. } => {
+                    assert!(*fits, "wide accounting cell ({r}, 0) should fit without per-cell clip");
+                }
+                _ => panic!("expected PreparedText::Accounting for ({r}, 0)"),
+            }
+        }
+        assert_eq!(
+            app.cf_inputs.grid.viewport.body_batches.len(),
+            1,
+            "all 5 fitting accounting cells must batch into a single quadrant clip instead of splitting per cell"
         );
     }
 }

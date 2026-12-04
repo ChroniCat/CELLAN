@@ -1273,7 +1273,9 @@ impl SheetApp {
         } else {
             // Tier 1 单元级保留式缓存构建：滚动帧对 95%+ 已在视口内的格子直接复用 `PreparedCell`（`Arc<Galley>`），
             // 并将象限填充与去重后的自定义边框分别合并为单个 `Arc<egui::Mesh>`。
-            self.cf_inputs.grid.ensure_epoch(&cell_epoch);
+            self.cf_inputs
+                .grid
+                .ensure_epoch_with_sheet(&cell_epoch, Some(self.wb.sheet(si)));
             self.cf_inputs.grid.viewport.cell_image_candidates.clear();
             let view_r1 = body_rows.first().copied().unwrap_or(first_row);
             let view_r2 = body_rows.last().copied().unwrap_or(first_row);

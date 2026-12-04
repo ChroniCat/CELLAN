@@ -30,12 +30,12 @@ mod validation;
 mod find_navigation;
 mod formula_edit;
 use formula_edit::{
-    FormulaHelpKeyOutcome, SmartEditOutcome, apply_formula_pick, auto_close_formula_parens,
-    clear_formula_help_rect, draw_formula_help, fn_arg_labels_for, fn_arg_names, fn_arg_plain,
-    fn_formula_from_args, fn_is_variadic, fn_variadic_step, formula_arg_char_span,
-    formula_expects_ref_at_caret, formula_help_at_with_recent, formula_help_keys_ext,
-    formula_layout_job_with_caret, formula_signature, function_desc, help_url,
-    intercept_formula_smart_edit, parse_formula_call_at_caret, parse_outer_formula_call,
+    FormulaHelpKeyOutcome, SmartEditOutcome, analyze_formula_parens, apply_formula_pick,
+    auto_close_formula_parens, clear_formula_help_rect, draw_formula_help, fn_arg_labels_for,
+    fn_arg_names, fn_arg_plain, fn_formula_from_args, fn_is_variadic, fn_variadic_step,
+    formula_arg_char_span, formula_expects_ref_at_caret, formula_help_at_with_recent,
+    formula_help_keys_ext, formula_layout_job_with_caret, formula_signature, function_desc,
+    help_url, intercept_formula_smart_edit, parse_formula_call_at_caret, parse_outer_formula_call,
     pointer_over_formula_help, sync_text_edit_cursor,
 };
 use formula_edit::references::{
@@ -624,8 +624,17 @@ struct EditState {
     dv_error: Option<String>,
     /// 缓存公式/文本排版 `Galley` `(buf, caret_if_formula, color_rgba, font_size_bits, wrap_w_bits, Arc<Galley>)`，
     /// 避免光标闪烁帧重复解析着色，同时在公式光标移动时即时刷新匹配括号高亮。
-    cached_galley: std::cell::RefCell<
-        Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
+    /// 使用 `Rc<RefCell<...>>` 确保 `layouter` 闭包共享同一缓存单元，而非克隆出局部副本在帧末丢弃。
+    cached_galley: std::rc::Rc<
+        std::cell::RefCell<
+            Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
+        >,
+    >,
+    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存 `(buf, caret_if_formula, color_rgba, font_size_bits, max_w_bits, Arc<Galley>)`。
+    cached_fx_preview_galley: std::rc::Rc<
+        std::cell::RefCell<
+            Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
+        >,
     >,
     /// 缓存格内浮层宽度测量 `(buf, font_size_bits, max_line_w)`。
     cached_max_line_w: std::cell::RefCell<Option<(String, u32, f32)>>,
@@ -662,7 +671,8 @@ impl EditState {
             autocomplete_full: None,
             ime_composing: false,
             dv_error: None,
-            cached_galley: std::cell::RefCell::new(None),
+            cached_galley: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            cached_fx_preview_galley: std::rc::Rc::new(std::cell::RefCell::new(None)),
             cached_max_line_w: std::cell::RefCell::new(None),
             reference_resize: None,
             cached_local_refs: std::cell::RefCell::new(None),
@@ -703,13 +713,39 @@ impl EditState {
                 active = false;
             }
             if active {
-                input.events.retain(|event| !matches!(event, egui::Event::Key {
-                    key: Key::Enter | Key::Escape | Key::Tab | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
-                    ..
-                }));
+                input.events.retain(|event| !matches!(event,
+                    egui::Event::Key {
+                        key: Key::Enter | Key::Escape | Key::Tab | Key::Backspace
+                            | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
+                        ..
+                    }
+                    | egui::Event::Key { repeat: true, .. }
+                ));
             }
             active
         })
+    }
+
+    /// 规避 egui 0.31 `TextEdit::show`（`builder.rs:796-803`）在首帧获焦且同帧收到
+    /// `ImeEvent::Enabled + ImeEvent::Preedit` 时触发 `state.ime_enabled && response.gained_focus()`，
+    /// 从而把首个拼音 Preedit 选区 `0..1` 折叠成 `1..1`、导致后续 `Preedit("ni")` 变成 `"nni"` / 残留首字母的缺陷。
+    /// 当目标输入框上一帧未聚焦且本帧包含 `Preedit` 时，提前剥离 `ImeEvent::Enabled`：
+    /// `TextEdit` 仍正常插入 `Preedit` 并维护 `ime_cursor_range` 与选区，且 `guard_ime_keys` 已拦截组字期冲突按键。
+    fn strip_ime_enabled_on_first_focus(ctx: &egui::Context, id: egui::Id) {
+        if ctx.memory(|m| m.had_focus_last_frame(id)) {
+            return;
+        }
+        ctx.input_mut(|input| {
+            let has_preedit = input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty()));
+            if has_preedit {
+                input
+                    .events
+                    .retain(|e| !matches!(e, egui::Event::Ime(egui::ImeEvent::Enabled)));
+            }
+        });
     }
 
     fn is_help_dismissed(&self) -> bool {
@@ -1390,6 +1426,26 @@ enum StructuralRecalc {
     Background(usize, sheetcore::structural::Structural, bool),
 }
 
+/// `CentralPanel` 前后用于同帧同步顶部编辑栏/功能区/浮窗/对话框状态的紧凑快照键（避免超过 12 元组限制）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CenterChromeKey {
+    doc_uid: u64,
+    sheet_idx: usize,
+    sel: (u32, u32),
+    sel_end: (u32, u32),
+    extra_sel_len: usize,
+    doc_gen: u64,
+    edit_spot: Option<EditSpot>,
+    edit_mode: Option<EditMode>,
+    ribbon_tab: usize,
+    ribbon_collapsed: bool,
+    show_start: bool,
+    show_formulas: bool,
+    backstage: bool,
+    dialog_modal: bool,
+    overlay_fp: u64,
+}
+
 struct SheetApp {
     wps_data_dialog: Option<wps_data_tools::ToolsDialog>,
     view_axes_cache: std::cell::RefCell<Option<ViewAxesCache>>,
@@ -2061,6 +2117,13 @@ struct SheetApp {
     auto_tick: Option<std::time::Instant>,
     /// 协作面板 UI 状态缓存：(时间, 远端宿主地址, 是否标记目录, 是否共享路径)，避免每帧读网盘阻塞 UI
     collab_ui_cache: Option<(std::time::Instant, Option<String>, bool, bool)>,
+    /// 协作面板后台 SMB/锁文件探测通道与对应文档路径，避免每 2 秒同步读盘卡住打字
+    collab_ui_probe_rx: Option<std::sync::mpsc::Receiver<(Option<PathBuf>, Option<String>, bool, bool)>>,
+    collab_ui_probe_path: Option<PathBuf>,
+    /// 最近一次键入（Key/Text/Ime）时间戳，供自动保存与自动恢复在连续输入期退让，避免中途克隆工作簿卡顿
+    pub(crate) last_typing_input: Option<std::time::Instant>,
+    /// 非编辑态连续多帧触发同帧二次 pass 的计数，防止长按方向键连续触发 egui 3 帧警告
+    multipass_nav_streak: u8,
     /// 网盘/共享文件夹打开后静默自动开房或加入（默认开启，零配置）
     auto_share: bool,
     my_name: String,
@@ -3665,6 +3728,10 @@ impl SheetApp {
             room_password: String::new(),
             auto_tick: None,
             collab_ui_cache: None,
+            collab_ui_probe_rx: None,
+            collab_ui_probe_path: None,
+            last_typing_input: None,
+            multipass_nav_streak: 0,
             auto_share: default_auto_share(),
             my_name: init_my_name,
             last_cursor: None,
@@ -4098,6 +4165,8 @@ impl SheetApp {
         self.room_password.clear();
         self.auto_share = default_auto_share();
         self.collab_ui_cache = None;
+        self.collab_ui_probe_rx = None;
+        self.collab_ui_probe_path = None;
         self.has_open_workbook = true;
         self.show_start = false;
         self.recent_cache = None;
@@ -7363,9 +7432,21 @@ impl SheetApp {
             if !enabled || self.closing_document(uid) || (active && self.pivot_ui.bg_rx.is_some()) {
                 continue;
             }
+            let is_editing = self.editing.is_some();
+            let last_typing = self.last_typing_input;
             let due = match &mut self.tabs[index] {
-                TabSlot::Active => self.tasks.autosave_due(&self.wb, ctx),
-                TabSlot::Parked(doc) => doc.tasks.autosave_due(&doc.wb, ctx),
+                TabSlot::Active => self.tasks.autosave_due_while_editing(
+                    &self.wb,
+                    ctx,
+                    is_editing,
+                    last_typing,
+                ),
+                TabSlot::Parked(doc) => doc.tasks.autosave_due_while_editing(
+                    &doc.wb,
+                    ctx,
+                    is_editing,
+                    last_typing,
+                ),
             };
             if !due {
                 continue;
@@ -9715,6 +9796,21 @@ impl SheetApp {
     }
 
     fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]) {
+        self.fast_recalc_cells_with_deadline(
+            keys,
+            std::time::Instant::now() + sheetcore::formula::INTERACTIVE_FRAME_BUDGET,
+            false,
+            false,
+        );
+    }
+
+    pub(crate) fn fast_recalc_cells_with_deadline(
+        &mut self,
+        keys: &[(usize, u32, u32)],
+        deadline: std::time::Instant,
+        seeds_already_evaluated: bool,
+        deps_already_updated: bool,
+    ) {
         if keys.is_empty() {
             return;
         }
@@ -9778,10 +9874,12 @@ impl SheetApp {
             }
             return;
         }
-        self.ensure_deps_ready_or_bg();
-        if self.deps_built {
-            for k in keys {
-                self.update_dependency(*k);
+        if !deps_already_updated {
+            self.ensure_deps_ready_or_bg();
+            if self.deps_built {
+                for k in keys {
+                    self.update_dependency(*k);
+                }
             }
         }
         if self.manual_calc {
@@ -9838,11 +9936,13 @@ impl SheetApp {
         if self.bg_recalc_rx.is_some() && keys.len() <= 64 {
             self.bg_recalc_concurrent_edits.extend(keys.iter().copied());
         }
-        let plan = sheetcore::formula::recalc_interactive_plan(
+        let plan = sheetcore::formula::recalc_interactive_plan_with_deadline(
             &mut self.wb,
             &self.deps,
             keys,
             self.deps_built,
+            deadline,
+            seeds_already_evaluated,
         );
         use sheetcore::formula::InteractiveRecalc;
         match plan {
@@ -11029,40 +11129,93 @@ impl SheetApp {
         seen.into_iter().take(256).collect()
     }
 
-    /// 记忆式键入（AutoComplete）：扫描同列连续文本区域，若存在唯一前缀匹配则返回 `(完整原文, 待虚显后缀)`。
-    fn autocomplete_column_match(&self, r: u32, c: u32, prefix: &str) -> Option<(String, String)> {
-        if !self.prefs.autocomplete || prefix.is_empty() || prefix.starts_with('=') || prefix.contains('\n') {
-            return None;
+    /// 零分配大小写不敏感前缀匹配：要求 `text` 严格长于 `prefix` 且忽略大小写以 `prefix` 开头。
+    #[inline]
+    fn text_starts_with_ignore_case_longer(text: &str, prefix: &str, pref_low: Option<&str>) -> bool {
+        if prefix.is_ascii() {
+            // UTF-8 保证任意 ASCII 字节 (< 0x80) 绝不会匹配多字节字符的首字节或续字节，
+            // 故此快路径对纯 ASCII 及「ASCII 前缀 + 中文/Unicode 后缀」（如 "2026" 匹配 "2026年预算"）均严格正确且零分配。
+            return text.len() > prefix.len()
+                && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
         }
-        let pref_low = prefix.to_lowercase();
-        let sh = self.wb.sheet(self.sheet_idx);
-        let mut found: Option<String> = None;
-        let mut scan_cell = |rr: u32| -> bool {
-            let Some(cell) = sh.get(rr, c) else { return false };
-            if cell.is_blank() {
+        let Some(pref_low) = pref_low else {
+            return false;
+        };
+        let mut t_iter = text.chars().flat_map(char::to_lowercase);
+        for pc in pref_low.chars() {
+            if t_iter.next() != Some(pc) {
                 return false;
             }
-            if let Value::Text(t) = &cell.value {
-                if t.len() > prefix.len() && t.to_lowercase().starts_with(&pref_low) {
-                    if let Some(prev) = &found {
-                        if !prev.eq_ignore_ascii_case(t) {
-                            // 存在多个不同候选时不强行补全（与 Excel 行为一致）
-                            found = Some(String::new());
+        }
+        t_iter.next().is_some()
+    }
+
+    /// 零分配大小写不敏感相等比较。
+    #[inline]
+    fn text_eq_ignore_case(a: &str, b: &str) -> bool {
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(b);
+        }
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase))
+    }
+
+    /// 记忆式键入（AutoComplete）核心逻辑（与 `self.editing` 借用解耦，便于在 `draw_cell_editor` 绘制虚显后缀前当帧求值）：
+    /// 扫描同列连续非空区域，存在唯一前缀匹配时返回 `(完整原文, 待虚显后缀)`，遇第二个不同候选立刻提前退出。
+    pub(crate) fn autocomplete_column_match_in(
+        enabled: bool,
+        sh: &sheetcore::model::Sheet,
+        r: u32,
+        c: u32,
+        prefix: &str,
+    ) -> Option<(String, String)> {
+        if !enabled || prefix.is_empty() || prefix.starts_with('=') || prefix.contains('\n') {
+            return None;
+        }
+        let pref_low_owned = (!prefix.is_ascii()).then(|| prefix.to_lowercase());
+        let pref_low = pref_low_owned.as_deref();
+        let mut found: Option<&str> = None;
+        enum ScanStep {
+            Continue,
+            BlankStop,
+            Ambiguous,
+        }
+        let mut scan_cell = |rr: u32| -> ScanStep {
+            let Some(view) = sh.get_view(rr, c) else {
+                return ScanStep::BlankStop;
+            };
+            let is_blank = match view {
+                sheetcore::store::CellView::Number(_) => false,
+                sheetcore::store::CellView::Value(v) => v.is_empty(),
+                sheetcore::store::CellView::Cell(cell) => cell.is_blank(),
+            };
+            if is_blank {
+                return ScanStep::BlankStop;
+            }
+            if let Some(t) = view.as_str() {
+                if Self::text_starts_with_ignore_case_longer(t, prefix, pref_low) {
+                    if let Some(prev) = found {
+                        if !Self::text_eq_ignore_case(prev, t) {
+                            // 存在多个不同候选时立刻提前中止扫描（与 Excel 行为一致，杜绝继续扫满 4096 行）
+                            return ScanStep::Ambiguous;
                         }
                     } else {
-                        found = Some(t.to_string());
+                        found = Some(t);
                     }
                 }
             }
-            true
+            ScanStep::Continue
         };
         let mut up = r;
         let mut steps = 0usize;
         while up > 0 && steps < 2048 {
             up -= 1;
             steps += 1;
-            if !scan_cell(up) {
-                break;
+            match scan_cell(up) {
+                ScanStep::Continue => {}
+                ScanStep::BlankStop => break,
+                ScanStep::Ambiguous => return None,
             }
         }
         let mut dn = r;
@@ -11070,14 +11223,27 @@ impl SheetApp {
         while dn + 1 < 1_048_576 && steps < 2048 {
             dn += 1;
             steps += 1;
-            if !scan_cell(dn) {
-                break;
+            match scan_cell(dn) {
+                ScanStep::Continue => {}
+                ScanStep::BlankStop => break,
+                ScanStep::Ambiguous => return None,
             }
         }
-        let full = found.filter(|s| !s.is_empty())?;
+        let full = found?;
         let prefix_chars = prefix.chars().count();
         let suffix: String = full.chars().skip(prefix_chars).collect();
-        (!suffix.is_empty()).then_some((full, suffix))
+        (!suffix.is_empty()).then_some((full.to_string(), suffix))
+    }
+
+    /// 记忆式键入（AutoComplete）：扫描同列连续文本区域，若存在唯一前缀匹配则返回 `(完整原文, 待虚显后缀)`。
+    fn autocomplete_column_match(&self, r: u32, c: u32, prefix: &str) -> Option<(String, String)> {
+        Self::autocomplete_column_match_in(
+            self.prefs.autocomplete,
+            self.wb.sheet(self.sheet_idx),
+            r,
+            c,
+            prefix,
+        )
     }
 
     /// Alt+↓ / 点击箭头：打开序列下拉，并把高亮放在当前值上（Excel 的行为）。
@@ -12649,29 +12815,50 @@ impl SheetApp {
         let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
         let connected = self.net.is_some();
         let me = self.net.as_ref().map(|n| n.site);
+        if let Some(rx) = &self.collab_ui_probe_rx {
+            match rx.try_recv() {
+                Ok((res_path, lock_host, marked, auto_net)) => {
+                    self.collab_ui_probe_rx = None;
+                    if res_path == self.wb.path {
+                        self.collab_ui_cache =
+                            Some((std::time::Instant::now(), lock_host, marked, auto_net));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.collab_ui_probe_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.collab_ui_probe_path != self.wb.path {
+            self.collab_ui_cache = None;
+            self.collab_ui_probe_rx = None;
+            self.collab_ui_probe_path = self.wb.path.clone();
+        }
         let cache_stale = self
             .collab_ui_cache
             .as_ref()
             .map(|(t, _, _, _)| t.elapsed().as_secs() >= 2)
             .unwrap_or(true);
-        if cache_stale {
-            let lock_host = if hosting {
-                Some(format!("{}:{}", local_ip_hint(), self.active_net_port()))
+        if cache_stale && self.collab_ui_probe_rx.is_none() {
+            let host_hint = hosting.then(|| format!("{}:{}", local_ip_hint(), self.active_net_port()));
+            if let Some(path) = self.wb.path.clone() {
+                // 将每 2 秒一次的 `.lock`/共享目录/SMB 网络路径探测移到后台线程，避免打开协作面板时阻塞打字
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.collab_ui_probe_rx = Some(rx);
+                let wake = ctx.clone();
+                std::thread::spawn(move || {
+                    let lock_host = host_hint
+                        .or_else(|| session_lock::read(&path).map(|i| i.host));
+                    let marked = session_lock::is_dir_marked_shared(&path);
+                    let auto_net = session_lock::is_network_path(&path);
+                    let _ = tx.send((Some(path), lock_host, marked, auto_net));
+                    wake.request_repaint();
+                });
             } else {
-                self.wb
-                    .path
-                    .as_ref()
-                    .and_then(|p| session_lock::read(p))
-                    .map(|i| i.host)
-            };
-            let (marked, auto_net) = match self.wb.path.as_ref() {
-                Some(p) => (
-                    session_lock::is_dir_marked_shared(p),
-                    session_lock::is_network_path(p),
-                ),
-                None => (false, false),
-            };
-            self.collab_ui_cache = Some((std::time::Instant::now(), lock_host, marked, auto_net));
+                self.collab_ui_cache =
+                    Some((std::time::Instant::now(), host_hint, false, false));
+            }
         }
         let (_, cached_lock_host, marked, auto_net) = self
             .collab_ui_cache
@@ -13300,6 +13487,8 @@ impl SheetApp {
 
         if let Some(en) = toggle_dir_share {
             self.collab_ui_cache = None;
+            self.collab_ui_probe_rx = None;
+            self.collab_ui_probe_path = None;
             if let Some(path) = self.wb.path.clone() {
                 match session_lock::set_dir_marked_shared(&path, en) {
                     Ok(()) => {
@@ -32415,7 +32604,63 @@ impl SheetApp {
         }
     }
 
-    /// 查找同窗口其它已打开标签页中与某条外部链接匹配的文档下标
+    fn normalize_path_lexical(path: &std::path::Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if !out.pop() {
+                        out.push(comp.as_os_str());
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    fn candidate_link_path_in_memory(&self, link: &sheetcore::xlinks::ExternalBook) -> Option<PathBuf> {
+        if let Some(p) = self
+            .xlink_resolved
+            .get(&(self.doc_uid, link.index))
+            .and_then(|o| o.as_ref())
+        {
+            return Some(p.clone());
+        }
+        if let Some(a) = link.abs.as_deref() {
+            if let Some(p) = url::Url::parse(a)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .or_else(|| {
+                    let p = std::path::Path::new(a);
+                    p.is_absolute().then(|| p.to_path_buf())
+                })
+            {
+                return Some(Self::normalize_path_lexical(&p));
+            }
+        }
+        let raw_target = link.target.trim();
+        if raw_target.is_empty() {
+            return None;
+        }
+        if let Ok(u) = url::Url::parse(raw_target)
+            && let Ok(p) = u.to_file_path()
+        {
+            return Some(Self::normalize_path_lexical(&p));
+        }
+        let target_path = std::path::Path::new(raw_target);
+        if target_path.is_absolute() {
+            return Some(Self::normalize_path_lexical(target_path));
+        }
+        self.wb
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|dir| Self::normalize_path_lexical(&dir.join(target_path)))
+    }
+
+    /// 查找同窗口其它已打开标签页中与某条外部链接匹配的文档下标（纯内存匹配，绝不在 UI 线程做 `Path::exists()`）
     fn find_open_tab_for_link(&self, link: &sheetcore::xlinks::ExternalBook) -> Option<usize> {
         if let Some(&src_uid) = self.xlink_tab_uids.get(&(self.doc_uid, link.index)) {
             if let Some(ti) = self.tabs.iter().position(|tab| {
@@ -32424,27 +32669,14 @@ impl SheetApp {
                 return Some(ti);
             }
         }
-        let abs_path = link
-            .abs
-            .as_deref()
-            .and_then(|a| {
-                url::Url::parse(a)
-                    .ok()
-                    .and_then(|u| u.to_file_path().ok())
-                    .or_else(|| {
-                        let p = std::path::Path::new(a);
-                        p.is_absolute().then(|| p.to_path_buf())
-                    })
-            })
-            .or_else(|| sheetcore::xlinks::resolve_link_path(&self.wb, link));
-        if let Some(ref want_path) = abs_path {
+        if let Some(want_path) = self.candidate_link_path_in_memory(link) {
             if let Some(ti) = self.tabs.iter().position(|tab| match tab {
                 TabSlot::Parked(doc) => doc
                     .wb
                     .path
                     .as_deref()
                     .or(doc.tasks.open_path.as_deref())
-                    .is_some_and(|p| Self::paths_match_for_xlink(p, want_path)),
+                    .is_some_and(|p| Self::paths_match_for_xlink(p, &want_path)),
                 _ => false,
             }) {
                 return Some(ti);
@@ -32474,16 +32706,18 @@ impl SheetApp {
         None
     }
 
-    /// 仅从已打开标签页更新外部链接缓存（不触发异步后台重算，供 `fast_recalc_cells` 与公式首次写入前直接调用）。
-    pub(crate) fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String> {
+    fn sync_xlinks_from_open_tabs_inline_with_filters(
+        &mut self,
+        filters: &[sheetcore::xlinks::BookFilter],
+    ) -> Vec<String> {
         if self.wb.links.is_empty() {
             return Vec::new();
         }
-        let filters = sheetcore::xlinks::build_book_filters(&self.wb);
         let uid = self.doc_uid;
         let wb_path = self.wb.path.clone();
         let mut changed_names = Vec::new();
         for li in 0..self.wb.links.len() {
+            let Some(bf) = filters.get(li) else { continue };
             let link_idx = self.wb.links[li].index;
             let Some(ti) = self.find_open_tab_for_link(&self.wb.links[li]) else {
                 continue;
@@ -32501,7 +32735,7 @@ impl SheetApp {
                     }
                 }
             }
-            let filter_fp = filters[li].fingerprint();
+            let filter_fp = bf.fingerprint();
             let src_stamp = (src_doc.doc_uid, src_doc.doc_gen, filter_fp);
             if self.xlink_tab_gens.get(&(uid, link_idx)) == Some(&src_stamp)
                 && self.wb.links[li].refreshed
@@ -32509,7 +32743,7 @@ impl SheetApp {
                 continue;
             }
             self.xlink_tab_gens.insert((uid, link_idx), src_stamp);
-            if !filters[li].any_ref {
+            if !bf.any_ref {
                 if self.wb.links[li].sheets.is_empty() {
                     self.wb.links[li].sheets =
                         src_doc.wb.sheets.iter().map(|s| s.name.clone()).collect();
@@ -32520,7 +32754,7 @@ impl SheetApp {
             if sheetcore::xlinks::sync_link_from_workbook_filtered(
                 &mut self.wb.links[li],
                 &src_doc.wb,
-                Some(&filters[li]),
+                Some(bf),
             ) {
                 changed_names.push(lbl);
             }
@@ -32528,9 +32762,26 @@ impl SheetApp {
         changed_names
     }
 
+    /// 仅从已打开标签页更新外部链接缓存（不触发异步后台重算，供 `fast_recalc_cells` 与公式首次写入前直接调用）。
+    pub(crate) fn sync_xlinks_from_open_tabs_inline(&mut self) -> Vec<String> {
+        if self.wb.links.is_empty() {
+            return Vec::new();
+        }
+        let filters = sheetcore::xlinks::build_book_filters(&self.wb);
+        self.sync_xlinks_from_open_tabs_inline_with_filters(&filters)
+    }
+
     /// 从同窗口其它已打开标签页的内存模型中实时同步外部链接（无需等待源标签页落盘保存）
     pub(crate) fn sync_xlinks_from_open_tabs(&mut self, ctx: Option<&egui::Context>) -> Vec<String> {
         let changed_names = self.sync_xlinks_from_open_tabs_inline();
+        self.apply_open_tab_xlink_changes(changed_names, ctx)
+    }
+
+    fn apply_open_tab_xlink_changes(
+        &mut self,
+        changed_names: Vec<String>,
+        ctx: Option<&egui::Context>,
+    ) -> Vec<String> {
         if !changed_names.is_empty() {
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.cf_stats_gen = u64::MAX;
@@ -32673,15 +32924,36 @@ impl SheetApp {
         added
     }
 
-    /// 公式写入单元格后、首次求值前，立即按最新被引用范围填充外部链接缓存：
-    /// 1) 已打开标签页直接从内存零延迟同步；
-    /// 2) 未打开的本地文件按安全目录/已信任提示从磁盘按需读取被引用范围。
-    pub(crate) fn sync_external_links_after_formula_write(&mut self) {
-        if self.wb.links.is_empty() {
+    /// 非阻塞收集当前内存中的候选路径（已打开标签页 + 已缓存的最近列表），绝不在 UI 线程同步读 `recent.txt`。
+    fn xlink_hint_paths_cached_only(&self) -> (Vec<PathBuf>, bool) {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            if let TabSlot::Parked(doc) = tab {
+                if let Some(ref p) = doc.wb.path {
+                    out.push(p.clone());
+                }
+            }
+        }
+        if let Some(ref cached) = self.recent_cache {
+            for e in cached {
+                if !out.contains(&e.path) {
+                    out.push(e.path.clone());
+                }
+            }
+            (out, false)
+        } else {
+            (out, true)
+        }
+    }
+
+    fn spawn_xlink_bg_watch(
+        &mut self,
+        filters: &[sheetcore::xlinks::BookFilter],
+        wake: Option<egui::Context>,
+    ) {
+        if self.xlink_bg_rx.is_some() || self.wb.links.is_empty() {
             return;
         }
-        let _ = self.sync_xlinks_from_open_tabs_inline();
-        let filters = sheetcore::xlinks::build_book_filters(&self.wb);
         let uid = self.doc_uid;
         let trusted = self.xlinks_trusted_docs.contains(&uid);
         let base = self
@@ -32691,63 +32963,139 @@ impl SheetApp {
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf())
             .unwrap_or_default();
-        let hints = if trusted {
-            self.xlink_hint_paths()
+        let (mut hints, load_recent_in_bg) = if trusted {
+            self.xlink_hint_paths_cached_only()
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
-        for li in 0..self.wb.links.len() {
-            let bf = &filters[li];
-            if !bf.any_ref {
-                continue;
+        // 仅克隆轻量元数据与被引用范围（不克隆大体积 cache），每 1.5s 轮询开销接近零
+        let metas: Vec<(
+            usize,
+            sheetcore::xlinks::ExternalBook,
+            sheetcore::xlinks::BookFilter,
+            Option<(PathBuf, u64, u128, u64)>,
+            Option<PathBuf>,
+        )> = self
+            .wb
+            .links
+            .iter()
+            .enumerate()
+            .filter_map(|(li, l)| {
+                let bf = filters.get(li)?;
+                let slim = sheetcore::xlinks::ExternalBook {
+                    index: l.index,
+                    part: l.part.clone(),
+                    target: l.target.clone(),
+                    abs: l.abs.clone(),
+                    sheets: l.sheets.clone(),
+                    defined_names: Vec::new(),
+                    cache: sheetcore::xlinks::ExternalCache::default(),
+                    refreshed: l.refreshed,
+                };
+                let prev_stamp = self.xlink_stamps.get(&(uid, l.index)).cloned().flatten();
+                let prev_res = self.xlink_resolved.get(&(uid, l.index)).cloned().flatten();
+                Some((l.index, slim, bf.clone(), prev_stamp, prev_res))
+            })
+            .collect();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.xlink_bg_rx = Some(rx);
+        std::thread::spawn(move || {
+            if load_recent_in_bg {
+                for p in recent::load() {
+                    if !hints.contains(&p) {
+                        hints.push(p);
+                    }
+                }
             }
-            if self.find_open_tab_for_link(&self.wb.links[li]).is_some() {
-                continue;
+            let mut resolved = std::collections::HashMap::new();
+            let mut updates = Vec::new();
+            let mut any_res_diff = false;
+            let now = std::time::SystemTime::now();
+
+            for (link_idx, slim, bf, prev_stamp, prev_res) in metas {
+                let found = if trusted {
+                    sheetcore::xlinks::resolve_path_with_hints(&slim, &base, &hints)
+                } else {
+                    sheetcore::xlinks::resolve_safe_local_path(&slim, &base)
+                };
+                if found != prev_res {
+                    any_res_diff = true;
+                }
+                if bf.any_ref {
+                    if let Some(ref p) = found {
+                        if let Ok(md) = std::fs::metadata(p) {
+                            let mtime = md.modified().ok();
+                            // 若源文件刚在 120ms 内正在写入落盘，留待下一轮读取完整归档
+                            let still_writing = mtime
+                                .and_then(|t| now.duration_since(t).ok())
+                                .is_some_and(|age| age < std::time::Duration::from_millis(120));
+                            if !still_writing {
+                                let ns = mtime
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                let stamp = (p.clone(), md.len(), ns, bf.fingerprint());
+                                if prev_stamp.as_ref() != Some(&stamp) {
+                                    if let Ok(snap) = sheetcore::xlinks::load_link_snapshot_filtered(
+                                        p,
+                                        &slim.sheets,
+                                        Some(&bf),
+                                    ) {
+                                        updates.push((link_idx, stamp, snap));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                resolved.insert(link_idx, found);
             }
-            let link_idx = self.wb.links[li].index;
+
+            let notify = !updates.is_empty() || any_res_diff;
+            let _ = tx.send(XlinkWatchResult {
+                doc_uid: uid,
+                resolved,
+                updates,
+            });
+            if notify && let Some(wake) = wake {
+                wake.request_repaint();
+            }
+        });
+    }
+
+    /// 公式写入单元格后、首次求值前，立即按最新被引用范围填充外部链接缓存：
+    /// 1) 已打开标签页直接从内存零延迟同步；
+    /// 2) 未打开的本地文件交由后台外部链接线程异步读取 ZIP/XML，绝不在提交热路径阻塞 UI 线程。
+    pub(crate) fn sync_external_links_after_formula_write(&mut self) {
+        if self.wb.links.is_empty() {
+            return;
+        }
+        let filters = sheetcore::xlinks::build_book_filters(&self.wb);
+        let _ = self.sync_xlinks_from_open_tabs_inline_with_filters(&filters);
+        let uid = self.doc_uid;
+        let need_disk_load = self.wb.links.iter().enumerate().any(|(li, link)| {
+            let Some(bf) = filters.get(li) else {
+                return false;
+            };
+            if !bf.any_ref || self.find_open_tab_for_link(link).is_some() {
+                return false;
+            }
             let filter_fp = bf.fingerprint();
-            let already_covered = self.wb.links[li].refreshed
+            !(link.refreshed
                 && self
                     .xlink_stamps
-                    .get(&(uid, link_idx))
+                    .get(&(uid, link.index))
                     .and_then(|o| o.as_ref())
-                    .is_some_and(|(_, _, _, fp)| *fp == filter_fp);
-            if already_covered {
-                continue;
-            }
-            let found = if trusted {
-                sheetcore::xlinks::resolve_path_with_hints(&self.wb.links[li], &base, &hints)
+                    .is_some_and(|(_, _, _, fp)| *fp == filter_fp))
+        });
+        if need_disk_load {
+            if self.xlink_bg_rx.is_none() {
+                let wake = self.bg_recalc_wake.clone();
+                self.spawn_xlink_bg_watch(&filters, wake);
             } else {
-                sheetcore::xlinks::resolve_safe_local_path(&self.wb.links[li], &base)
-            };
-            self.xlink_resolved.insert((uid, link_idx), found.clone());
-            let Some(p) = found else {
-                continue;
-            };
-            if let Ok((new_sheets, new_cache, new_dnames)) =
-                sheetcore::xlinks::load_link_snapshot_filtered(
-                    &p,
-                    &self.wb.links[li].sheets,
-                    Some(bf),
-                )
-            {
-                let link = &mut self.wb.links[li];
-                link.sheets = new_sheets;
-                link.cache = sheetcore::xlinks::ExternalCache::from_map(new_cache);
-                if !new_dnames.is_empty() {
-                    link.defined_names = new_dnames;
-                }
-                link.refreshed = true;
-                if let Ok(md) = std::fs::metadata(&p) {
-                    let ns = md
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    self.xlink_stamps
-                        .insert((uid, link_idx), Some((p, md.len(), ns, filter_fp)));
-                }
+                // 已有后台探测在进行：清空节流时间戳，待本轮结束后立刻重新拉取新公式引用范围
+                self.xlink_last_check = None;
             }
         }
     }
@@ -32943,6 +33291,7 @@ impl SheetApp {
         }
 
         if self.wb.links.is_empty()
+            || self.editing.is_some()
             || self.tasks.busy
             || self.tasks.open_rx.is_some()
             || self.has_pending_save()
@@ -32962,114 +33311,15 @@ impl SheetApp {
         }
         self.xlink_last_check = Some(std::time::Instant::now());
 
-        let _ = self.sync_xlinks_from_open_tabs(Some(ctx));
+        let filters = sheetcore::xlinks::build_book_filters(&self.wb);
+        let changed = self.sync_xlinks_from_open_tabs_inline_with_filters(&filters);
+        let _ = self.apply_open_tab_xlink_changes(changed, Some(ctx));
 
         if self.xlink_bg_rx.is_some() {
             return;
         }
 
-        let uid = self.doc_uid;
-        let trusted = self.xlinks_trusted_docs.contains(&uid);
-        let base = self
-            .wb
-            .path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
-        let hints = if trusted {
-            self.xlink_hint_paths()
-        } else {
-            Vec::new()
-        };
-        let filters = sheetcore::xlinks::build_book_filters(&self.wb);
-        // 仅克隆轻量元数据与被引用范围（不克隆大体积 cache），每 1.5s 轮询开销接近零
-        let metas: Vec<(
-            usize,
-            sheetcore::xlinks::ExternalBook,
-            sheetcore::xlinks::BookFilter,
-            Option<(PathBuf, u64, u128, u64)>,
-            Option<PathBuf>,
-        )> = self
-            .wb
-            .links
-            .iter()
-            .enumerate()
-            .map(|(li, l)| {
-                let slim = sheetcore::xlinks::ExternalBook {
-                    index: l.index,
-                    part: l.part.clone(),
-                    target: l.target.clone(),
-                    abs: l.abs.clone(),
-                    sheets: l.sheets.clone(),
-                    defined_names: Vec::new(),
-                    cache: sheetcore::xlinks::ExternalCache::default(),
-                    refreshed: l.refreshed,
-                };
-                let prev_stamp = self.xlink_stamps.get(&(uid, l.index)).cloned().flatten();
-                let prev_res = self.xlink_resolved.get(&(uid, l.index)).cloned().flatten();
-                (l.index, slim, filters[li].clone(), prev_stamp, prev_res)
-            })
-            .collect();
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.xlink_bg_rx = Some(rx);
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            let mut resolved = std::collections::HashMap::new();
-            let mut updates = Vec::new();
-            let mut any_res_diff = false;
-            let now = std::time::SystemTime::now();
-
-            for (link_idx, slim, bf, prev_stamp, prev_res) in metas {
-                let found = if trusted {
-                    sheetcore::xlinks::resolve_path_with_hints(&slim, &base, &hints)
-                } else {
-                    sheetcore::xlinks::resolve_safe_local_path(&slim, &base)
-                };
-                if found != prev_res {
-                    any_res_diff = true;
-                }
-                if bf.any_ref {
-                    if let Some(ref p) = found {
-                        if let Ok(md) = std::fs::metadata(p) {
-                            let mtime = md.modified().ok();
-                            // 若源文件刚在 120ms 内正在写入落盘，留待下一轮读取完整归档
-                            let still_writing = mtime
-                                .and_then(|t| now.duration_since(t).ok())
-                                .is_some_and(|age| age < std::time::Duration::from_millis(120));
-                            if !still_writing {
-                                let ns = mtime
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0);
-                                let stamp = (p.clone(), md.len(), ns, bf.fingerprint());
-                                if prev_stamp.as_ref() != Some(&stamp) {
-                                    if let Ok(snap) = sheetcore::xlinks::load_link_snapshot_filtered(
-                                        p,
-                                        &slim.sheets,
-                                        Some(&bf),
-                                    ) {
-                                        updates.push((link_idx, stamp, snap));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                resolved.insert(link_idx, found);
-            }
-
-            let notify = !updates.is_empty() || any_res_diff;
-            let _ = tx.send(XlinkWatchResult {
-                doc_uid: uid,
-                resolved,
-                updates,
-            });
-            if notify {
-                wake.request_repaint();
-            }
-        });
+        self.spawn_xlink_bg_watch(&filters, Some(ctx.clone()));
     }
 
     fn format_dialog(&mut self, ctx: &egui::Context) {
@@ -37186,6 +37436,8 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.lock_beat = None;
         self.fw_blocked_peer = None;
         self.collab_ui_cache = None;
+        self.collab_ui_probe_rx = None;
+        self.collab_ui_probe_path = None;
         self.auto_join_tried = None;
         self.cf_stats_gen = doc.cf_stats_gen;
         self.wb_epoch = self.wb_epoch.wrapping_add(1);
@@ -38456,6 +38708,300 @@ impl SheetApp {
         }
     }
 
+    /// 紧凑枚举所有对话框、浮窗、菜单、侧边栏与 KeyTips 状态，用于 `CenterChromeKey` 检测快捷键或网格交互在
+    /// `CentralPanel` 内切开/切关任意浮层，以及判断当前是否处于纯净网格打字热路径。
+    fn has_any_non_grid_overlay(&self) -> bool {
+        self.show_start
+            || self.backstage
+            || self.dialog_modal
+            || self.print_preview
+            || self.palette_open
+            || self.keytips
+            || self.file_menu_open
+            || self.ribbon_popup.is_some()
+            || self.ribbon_sub.is_some()
+            || self.ctx_menu.is_some()
+            || self.dv_open.is_some()
+            || self.filter_popup.is_some()
+            || self.color_popup.is_some()
+            || self.undo_history_popup.is_some()
+            || self.name_dropdown
+            || self.name_edit
+            || self.name_focus_request
+            || self.font_menu
+            || self.size_menu
+            || self.error_badge_open
+            || self.find.open
+            || self.find.find_all_open
+            || self.ai.open
+            || self.comments_panel.open
+            || self.tree_open
+            || self.pivot_ui.sidebar_open
+            || self.pivot_ui.grid_filter.is_some()
+            || self.pivot_ui.create_wizard.is_some()
+            || self.pivot_ui.change_source.is_some()
+            || self.pivot_ui.field_settings.is_some()
+            || self.pivot_ui.options_pivot_id.is_some()
+            || self.pivot_ui.group_dialog.is_some()
+            || self.pivot_ui.more_sort.is_some()
+            || self.pivot_ui.calc_field_dialog.is_some()
+            || self.pivot_ui.calc_item_dialog.is_some()
+            || self.pivot_ui.solve_order_dialog.is_some()
+            || self.pivot_ui.slicer_settings_dialog.is_some()
+            || self.pivot_ui.report_connections_dialog.is_some()
+            || self.pivot_ui.slicer_picker_pivot_id.is_some()
+            || self.chart_studio.sidebar_open
+            || self.chart_studio.wizard.is_some()
+            || self.chart_edit.is_some()
+            || self.chart_mgr
+            || self.compare.is_some()
+            || self.fmt_dlg
+            || self.paste_special
+            || self.name_mgr
+            || self.page_setup_open
+            || self.members_open
+            || self.watch_open
+            || self.rev_open
+            || self.a11y_open
+            || self.views_open
+            || self.view_new.is_some()
+            || self.unhide_open
+            || self.sheet_list_open
+            || self.sheet_move_dlg.is_some()
+            || self.options_dlg_open
+            || self.about_open
+            || self.help_open
+            || self.profile_open
+            || self.recovery_dlg_open
+            || self.recovery_pw.is_some()
+            || self.show_load_diag
+            || self.xlink_dlg
+            || self.cf_mgr
+            || self.cf_quick
+            || self.dv_quick
+            || self.dv_edit.is_some()
+            || self.dv_alert.is_some()
+            || self.symbol_dlg
+            || self.error_dlg
+            || self.proof_dlg
+            || self.ec_options
+            || self.zh_preview_dlg
+            || self.outline_set_dlg
+            || self.goal_dlg
+            || self.solver.is_some()
+            || self.scen_dlg
+            || self.dtable_dlg
+            || self.hf_dlg
+            || self.zoom_dlg.is_some()
+            || self.size_dlg.is_some()
+            || self.note_edit.is_some()
+            || self.link_dlg.is_some()
+            || self.hyper_dlg.is_some()
+            || self.goto_dlg.is_some()
+            || self.shift_cells_dlg.is_some()
+            || self.eval_formula_dlg.is_some()
+            || self.cross_trace_popup.is_some()
+            || self.audit_blame_popup.is_some()
+            || self.fn_wizard.is_some()
+            || self.data_dlg.is_some()
+            || self.sort_warn_dlg.is_some()
+            || self.dedup_dlg.is_some()
+            || self.adv_filter_dlg.is_some()
+            || self.spark_dlg.is_some()
+            || self.tb_dlg.is_some()
+            || self.fc_dlg.is_some()
+            || self.st_dlg.is_some()
+            || self.ff_dlg.is_some()
+            || self.cs_dlg.is_some()
+            || self.protect_dlg.is_some()
+            || self.pw_prompt.is_some()
+            || self.modify_password_prompt.is_some()
+            || self.enc_dlg.is_some()
+            || self.rich_dlg.is_some()
+            || self.resign_dialog.is_some()
+            || self.native_edit_dialog.is_some()
+            || self.wps_data_dialog.is_some()
+            || self.csv_dlg.is_some()
+            || self.csv_export_dlg.is_some()
+            || self.pic_crop_dlg.is_some()
+            || self.macro_run_dlg.is_some()
+            || self.macro_win.is_some()
+            || self.rename_sheet.is_some()
+            || self.fill_series_dlg.is_some()
+            || self.cf_rule_dlg.is_some()
+            || self.tab_close_confirm.is_some()
+            || self.update_ui.dialog_open
+            || (self.tasks.busy && self.tasks.open_rx.is_some())
+    }
+
+    /// 计算所有对话框、浮窗、菜单、KeyTips 与侧边栏开关状态的 64 位指纹，
+    /// 使 `CentralPanel` 内任意快捷键切开/切换的界面（如 `Ctrl+F`、`Ctrl+1`、`Alt` KeyTips、`F5`、`Ctrl+P`、
+    /// `Ctrl+Shift+A` 等）都能在同帧二次 pass 立刻同步呈现。
+    fn overlay_state_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        let bits1: u64 = (self.print_preview as u64)
+            | ((self.palette_open as u64) << 1)
+            | ((self.keytips as u64) << 2)
+            | ((self.file_menu_open as u64) << 3)
+            | ((self.ribbon_popup.is_some() as u64) << 4)
+            | ((self.ribbon_sub.is_some() as u64) << 5)
+            | ((self.ctx_menu.is_some() as u64) << 6)
+            | ((self.dv_open.is_some() as u64) << 7)
+            | ((self.filter_popup.is_some() as u64) << 8)
+            | ((self.color_popup.is_some() as u64) << 9)
+            | ((self.undo_history_popup.is_some() as u64) << 10)
+            | ((self.name_dropdown as u64) << 11)
+            | ((self.name_edit as u64) << 12)
+            | ((self.name_focus_request as u64) << 13)
+            | ((self.font_menu as u64) << 14)
+            | ((self.size_menu as u64) << 15)
+            | ((self.error_badge_open as u64) << 16)
+            | ((self.find.open as u64) << 17)
+            | ((self.find.find_all_open as u64) << 18)
+            | ((self.ai.open as u64) << 19)
+            | ((self.comments_panel.open as u64) << 20)
+            | ((self.tree_open as u64) << 21)
+            | ((self.pivot_ui.sidebar_open as u64) << 22)
+            | ((self.pivot_ui.grid_filter.is_some() as u64) << 23)
+            | ((self.pivot_ui.create_wizard.is_some() as u64) << 24)
+            | ((self.pivot_ui.change_source.is_some() as u64) << 25)
+            | ((self.pivot_ui.field_settings.is_some() as u64) << 26)
+            | ((self.pivot_ui.options_pivot_id.is_some() as u64) << 27)
+            | ((self.pivot_ui.group_dialog.is_some() as u64) << 28)
+            | ((self.pivot_ui.more_sort.is_some() as u64) << 29)
+            | ((self.pivot_ui.calc_field_dialog.is_some() as u64) << 30)
+            | ((self.pivot_ui.calc_item_dialog.is_some() as u64) << 31)
+            | ((self.pivot_ui.solve_order_dialog.is_some() as u64) << 32)
+            | ((self.pivot_ui.slicer_settings_dialog.is_some() as u64) << 33)
+            | ((self.pivot_ui.report_connections_dialog.is_some() as u64) << 34)
+            | ((self.pivot_ui.slicer_picker_pivot_id.is_some() as u64) << 35)
+            | ((self.chart_studio.sidebar_open as u64) << 36)
+            | ((self.chart_studio.wizard.is_some() as u64) << 37)
+            | ((self.chart_edit.is_some() as u64) << 38)
+            | ((self.chart_mgr as u64) << 39)
+            | ((self.compare.is_some() as u64) << 40)
+            | ((self.fmt_dlg as u64) << 41)
+            | ((self.paste_special as u64) << 42)
+            | ((self.name_mgr as u64) << 43)
+            | ((self.page_setup_open as u64) << 44)
+            | ((self.members_open as u64) << 45)
+            | ((self.watch_open as u64) << 46)
+            | ((self.rev_open as u64) << 47)
+            | ((self.a11y_open as u64) << 48)
+            | ((self.views_open as u64) << 49)
+            | ((self.view_new.is_some() as u64) << 50)
+            | ((self.unhide_open as u64) << 51)
+            | ((self.sheet_list_open as u64) << 52)
+            | ((self.sheet_move_dlg.is_some() as u64) << 53)
+            | ((self.options_dlg_open as u64) << 54)
+            | ((self.about_open as u64) << 55)
+            | ((self.help_open as u64) << 56)
+            | ((self.profile_open as u64) << 57)
+            | ((self.recovery_dlg_open as u64) << 58)
+            | ((self.recovery_pw.is_some() as u64) << 59)
+            | ((self.show_load_diag as u64) << 60)
+            | ((self.xlink_dlg as u64) << 61)
+            | ((self.cf_mgr as u64) << 62)
+            | ((self.cf_quick as u64) << 63);
+        mix(bits1);
+        let bits2: u64 = (self.dv_quick as u64)
+            | ((self.dv_edit.is_some() as u64) << 1)
+            | ((self.dv_alert.is_some() as u64) << 2)
+            | ((self.symbol_dlg as u64) << 3)
+            | ((self.error_dlg as u64) << 4)
+            | ((self.proof_dlg as u64) << 5)
+            | ((self.ec_options as u64) << 6)
+            | ((self.zh_preview_dlg as u64) << 7)
+            | ((self.outline_set_dlg as u64) << 8)
+            | ((self.goal_dlg as u64) << 9)
+            | ((self.solver.is_some() as u64) << 10)
+            | ((self.scen_dlg as u64) << 11)
+            | ((self.dtable_dlg as u64) << 12)
+            | ((self.hf_dlg as u64) << 13)
+            | ((self.zoom_dlg.is_some() as u64) << 14)
+            | ((self.size_dlg.is_some() as u64) << 15)
+            | ((self.note_edit.is_some() as u64) << 16)
+            | ((self.link_dlg.is_some() as u64) << 17)
+            | ((self.hyper_dlg.is_some() as u64) << 18)
+            | ((self.goto_dlg.is_some() as u64) << 19)
+            | ((self.shift_cells_dlg.is_some() as u64) << 20)
+            | ((self.eval_formula_dlg.is_some() as u64) << 21)
+            | ((self.cross_trace_popup.is_some() as u64) << 22)
+            | ((self.audit_blame_popup.is_some() as u64) << 23)
+            | ((self.fn_wizard.is_some() as u64) << 24)
+            | ((self.data_dlg.is_some() as u64) << 25)
+            | ((self.sort_warn_dlg.is_some() as u64) << 26)
+            | ((self.dedup_dlg.is_some() as u64) << 27)
+            | ((self.adv_filter_dlg.is_some() as u64) << 28)
+            | ((self.spark_dlg.is_some() as u64) << 29)
+            | ((self.tb_dlg.is_some() as u64) << 30)
+            | ((self.fc_dlg.is_some() as u64) << 31)
+            | ((self.st_dlg.is_some() as u64) << 32)
+            | ((self.ff_dlg.is_some() as u64) << 33)
+            | ((self.cs_dlg.is_some() as u64) << 34)
+            | ((self.protect_dlg.is_some() as u64) << 35)
+            | ((self.pw_prompt.is_some() as u64) << 36)
+            | ((self.modify_password_prompt.is_some() as u64) << 37)
+            | ((self.enc_dlg.is_some() as u64) << 38)
+            | ((self.rich_dlg.is_some() as u64) << 39)
+            | ((self.resign_dialog.is_some() as u64) << 40)
+            | ((self.native_edit_dialog.is_some() as u64) << 41)
+            | ((self.wps_data_dialog.is_some() as u64) << 42)
+            | ((self.csv_dlg.is_some() as u64) << 43)
+            | ((self.csv_export_dlg.is_some() as u64) << 44)
+            | ((self.pic_crop_dlg.is_some() as u64) << 45)
+            | ((self.macro_run_dlg.is_some() as u64) << 46)
+            | ((self.macro_win.is_some() as u64) << 47)
+            | ((self.rename_sheet.is_some() as u64) << 48)
+            | ((self.fill_series_dlg.is_some() as u64) << 49)
+            | ((self.cf_rule_dlg.is_some() as u64) << 50)
+            | ((self.tab_close_confirm.is_some() as u64) << 51)
+            | ((self.update_ui.dialog_open as u64) << 52);
+        mix(bits2);
+        mix(self.find.tab as u64);
+        mix(self.backstage_page as u64);
+        mix(self.keytip_tab.map_or(u64::MAX, |t| t as u64));
+        for &b in self.keytip_prefix.as_bytes() {
+            mix(b as u64);
+        }
+        if let Some((r, c)) = self.dv_open {
+            mix(((r as u64) << 32) | (c as u64));
+            mix(self.dv_hilite as u64);
+        }
+        h
+    }
+
+    fn center_chrome_key(&self) -> CenterChromeKey {
+        CenterChromeKey {
+            doc_uid: self.doc_uid,
+            sheet_idx: self.sheet_idx,
+            sel: self.sel,
+            sel_end: self.sel_end,
+            extra_sel_len: self.extra_sel.len(),
+            doc_gen: self.doc_gen,
+            edit_spot: self.editing.as_ref().map(|e| e.spot),
+            edit_mode: self.editing.as_ref().map(|e| e.mode),
+            ribbon_tab: self.ribbon_tab,
+            ribbon_collapsed: self.ribbon_collapsed,
+            show_start: self.show_start,
+            show_formulas: self.show_formulas,
+            backstage: self.backstage,
+            dialog_modal: self.dialog_modal,
+            overlay_fp: self.overlay_state_fingerprint(),
+        }
+    }
+
+    /// 当前界面是否处于纯净的网格 / 格内编辑 / 编辑栏打字热路径（无任何模态框、浮窗、菜单、侧边栏或 egui 弹出层）。
+    fn is_clean_grid_typing_surface(&self, ctx: &egui::Context) -> bool {
+        !self.has_any_non_grid_overlay()
+            && !ui_kit::any_overlay_or_side_panel_open(ctx)
+            && !ctx.memory(|m| m.any_popup_open())
+    }
+
 }
 
 impl eframe::App for SheetApp {
@@ -38562,6 +39108,22 @@ impl eframe::App for SheetApp {
         if compacting { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
         self.open_dropped_workbooks(ctx);
         let frame_start = std::time::Instant::now();
+        let editing_now = self.editing.is_some();
+        let has_typing_input = ctx.input(|i| {
+            i.events.iter().any(|ev| match ev {
+                egui::Event::Text(t) => !t.is_empty(),
+                egui::Event::Ime(egui::ImeEvent::Preedit(t) | egui::ImeEvent::Commit(t)) => {
+                    !t.is_empty()
+                }
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => editing_now || matches!(key, Key::F2 | Key::Backspace),
+                _ => false,
+            })
+        });
+        if has_typing_input {
+            self.last_typing_input = Some(frame_start);
+        }
         if let Some(hook) = &self.grid_paste { hook.begin_frame(); }
         // UI-25.1 无界面验收：SC_FRAME_TIMES=<path> 逐帧记「距上一帧的毫秒数」，
         // 用来量百万格密集选区时状态栏分帧统计有没有把一帧卡死。
@@ -39370,7 +39932,7 @@ impl eframe::App for SheetApp {
         self.sync_history();
         self.sync_coord_epoch_side_effects();
         self.poll_save();
-        self.poll_audit_async();
+        self.poll_audit_async_with_ctx(Some(ctx));
         self.tick_autosave(Some(ctx));
         self.poll_auto_xlinks(ctx);
         self.poll_bg_import_and_macro(ctx);
@@ -39482,7 +40044,7 @@ impl eframe::App for SheetApp {
         self.spark_dialog(ctx);
         self.tb_dialog(ctx);
         self.poll_pivot_model_bg();
-        self.tick_pivot_auto_refresh();
+        self.tick_pivot_auto_refresh_with_ctx(Some(ctx));
         // 在右键菜单与功能区渲染前先同步透视表焦点与上下文页签（折叠功能区时也确保及时退回开始页签）
         self.sync_pivot_sidebar_selection();
         if self.tasks.open_rx.is_none()
@@ -39970,6 +40532,7 @@ impl eframe::App for SheetApp {
         }
 
         // ---- 编辑栏：名称框 + ×/✓/fx + 输入行（34px 全宽通栏，与下方工作表画布无缝对齐） ----
+        let mut fx_grid_preview: Option<(Rect, egui::LayerId, Color32, egui::Id, egui::FontId)> = None;
         if self.show_formula_bar && !self.show_start {
         let fx_pal = theme::palette();
         let fx_dark = fx_pal.theme.is_dark();
@@ -40335,34 +40898,18 @@ impl eframe::App for SheetApp {
                 if self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid) {
                     // 严格隔离光标所有权：格内编辑时编辑栏仅作实时只读彩色预览，不渲染第二个 TextEdit，
                     // 避免双 TextEdit 抢焦点与 IME 上下文；点击预览条立即无缝切换至编辑栏编辑。
-                    let (preview_buf, preview_caret) = self
-                        .editing
-                        .as_ref()
-                        .map(|ed| (ed.buf.clone(), Some(ed.caret)))
-                        .unwrap_or_else(|| (String::new(), None));
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(ed_rect)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    );
-                    let font = egui::TextStyle::Body.resolve(child.style());
-                    let job = formula_layout_job_with_caret(&preview_buf, preview_caret, font, fx_pal.text);
-                    let resp = child
-                        .add(egui::Label::new(job).truncate().sense(egui::Sense::click()))
-                        .interact(egui::Sense::click());
-                    let a11y_val = preview_buf.clone();
-                    let _ = ui.ctx().accesskit_node_builder(resp.id, move |node| {
-                        node.set_role(egui::accesskit::Role::TextInput);
-                        node.set_label("编辑栏".to_string());
-                        node.set_value(a11y_val);
-                    });
-                    if resp.clicked() || row_resp.clicked() {
+                    // 实际文本在下方 CentralPanel (`draw_cell_editor`) 消费完本帧键入后直接绘制到本图层，
+                    // 从而消除编辑栏预览固定滞后 1 帧且缓存 Galley 避免闪烁帧重复排版。
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    fx_grid_preview = Some((ed_rect, ui.layer_id(), fx_pal.text, row_resp.id, font));
+                    if row_resp.clicked() {
                         if let Some(ed) = self.editing.as_mut() {
                             ed.spot = EditSpot::FormulaBar;
                             ed.ime_composing = false;
                             ed.focus_requested = true;
                             ed.caret_override = Some(ed.caret);
                         }
+                        ctx.request_discard("switch_grid_to_fx");
                     }
                 } else if self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::FormulaBar) {
                     // 编辑栏获得焦点：补齐 IME 组字态、Alt+Enter 换行、Tab 提交、Esc 分级关闭与方向键点选引用
@@ -40375,6 +40922,10 @@ impl eframe::App for SheetApp {
                     if let Some(ed) = self.editing.as_mut() {
                         ed.sync_help_dismissed();
                     }
+                    let help0_key = self
+                        .editing
+                        .as_ref()
+                        .map(|ed| (ed.buf.clone(), ed.caret));
                     let help0 = {
                         let recent = self.recent_fns_slice();
                         self.editing
@@ -40482,6 +41033,7 @@ impl eframe::App for SheetApp {
                             ensure_editor_focus_locked(ui.ctx(), fx_id);
                         }
                     }
+                    EditState::strip_ime_enabled_on_first_focus(ui.ctx(), fx_id);
                     let mut clear_pick = picked;
                     // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
                     let smart = if !picked && !ime_active {
@@ -40524,7 +41076,7 @@ impl eframe::App for SheetApp {
                             .map(|r| r.primary.index)
                             .unwrap_or(ed.caret)
                             .min(ed.buf.chars().count());
-                        let ed_cache_galley = ed.cached_galley.clone();
+                        let ed_cache_galley = std::rc::Rc::clone(&ed.cached_galley);
                         let normal_color = theme::palette().text;
                         let color_key = normal_color.to_array();
                         let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
@@ -40619,8 +41171,12 @@ impl eframe::App for SheetApp {
                                 ed.caret = r.primary.index;
                             }
                         }
-                        if ed.buf.starts_with('=') && ed.caret != layout_caret {
-                            ui.ctx().request_repaint();
+                        if ed.buf.starts_with('=')
+                            && ed.caret != layout_caret
+                            && analyze_formula_parens(&ed.buf, layout_caret)
+                                != analyze_formula_parens(&ed.buf, ed.caret)
+                        {
+                            ui.ctx().request_discard("fx_paren_highlight");
                         }
                         ed.sync_help_dismissed();
                         if ed.focus_requested || picked {
@@ -40672,7 +41228,14 @@ impl eframe::App for SheetApp {
                         && !cancel
                         && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::FormulaBar)
                     {
-                        let help_now = {
+                        let help_unchanged = self
+                            .editing
+                            .as_ref()
+                            .zip(help0_key.as_ref())
+                            .is_some_and(|(ed, (b, c))| ed.caret == *c && ed.buf == *b);
+                        let help_now = if help_unchanged {
+                            help0
+                        } else {
                             let recent = self.recent_fns_slice();
                             self.editing
                                 .as_ref()
@@ -40792,6 +41355,7 @@ impl eframe::App for SheetApp {
                     });
                     if resp.clicked() {
                         self.focus_edit(EditSpot::FormulaBar);
+                        ctx.request_discard("fx_label_click_focus");
                     }
                 }
                 }
@@ -40804,6 +41368,9 @@ impl eframe::App for SheetApp {
                                 ctx.memory_mut(|m| m.surrender_focus(id));
                             }
                         }
+                        ctx.request_discard("fx_edit_commit_fill");
+                    } else {
+                        ctx.request_discard("fx_edit_dv_error");
                     }
                 } else if commit {
                     self.commit_edit(commit_adv);
@@ -40814,6 +41381,9 @@ impl eframe::App for SheetApp {
                                 ctx.memory_mut(|m| m.surrender_focus(id));
                             }
                         }
+                        ctx.request_discard("fx_edit_commit");
+                    } else {
+                        ctx.request_discard("fx_edit_dv_error");
                     }
                 } else if cancel {
                     self.cancel_edit();
@@ -40823,6 +41393,7 @@ impl eframe::App for SheetApp {
                             ctx.memory_mut(|m| m.surrender_focus(id));
                         }
                     }
+                    ctx.request_discard("fx_edit_cancel");
                 } else if fx_click {
                     // Excel 的 fx 打开插入函数向导；不在这里直接抢编辑栏焦点。
                     self.open_fn_wizard();
@@ -41353,6 +41924,13 @@ impl eframe::App for SheetApp {
             self.draw_chart_studio_sidebar(ctx);
         }
 
+        // 先汇总本帧所有已渲染的 ui_kit 模态对话框标记，避免 `pre_center_chrome.dialog_modal` 与
+        // `CentralPanel` 内更新后的 `self.dialog_modal` 不一致导致非表内对话框打开时反复 discard。
+        self.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
+        let clean_typing_surface_before = self.is_clean_grid_typing_surface(ctx);
+        let pre_center_chrome = self.center_chrome_key();
+        let pre_editing_some = self.editing.is_some();
+
         let center_pal = theme::palette();
         egui::CentralPanel::default()
             .frame(if self.show_start {
@@ -41413,6 +41991,78 @@ impl eframe::App for SheetApp {
                     }
                 }
             });
+
+        // 格内编辑时在 draw_cell_editor 消费完本帧键入之后再绘制编辑栏只读彩色预览：
+        // 连续打字零 1 帧滞后、零额外 pass、且 Galley 缓存命中率在闪烁/松键帧接近 100%。
+        if let Some((ed_rect, layer_id, text_color, row_id, font)) = fx_grid_preview
+            && let Some(ed) = self.editing.as_ref().filter(|ed| ed.spot == EditSpot::Grid)
+        {
+            let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
+            let color_key = text_color.to_array();
+            let f_bits = font.size.to_bits();
+            let max_w = ed_rect.width().max(1.0);
+            let w_bits = max_w.to_bits();
+            let galley = {
+                let hit = ed
+                    .cached_fx_preview_galley
+                    .borrow()
+                    .as_ref()
+                    .filter(|(t, cc, ccol, cf, cw, _)| {
+                        *cc == caret_key
+                            && *ccol == color_key
+                            && *cf == f_bits
+                            && *cw == w_bits
+                            && t == &ed.buf
+                    })
+                    .map(|(_, _, _, _, _, g)| g.clone());
+                hit.unwrap_or_else(|| {
+                    let mut job =
+                        formula_layout_job_with_caret(&ed.buf, caret_key, font, text_color);
+                    job.wrap.max_width = max_w;
+                    job.wrap.max_rows = 1;
+                    job.wrap.break_anywhere = true;
+                    job.wrap.overflow_character = Some('…');
+                    let g = ctx.fonts(|f| f.layout_job(job));
+                    *ed.cached_fx_preview_galley.borrow_mut() =
+                        Some((ed.buf.clone(), caret_key, color_key, f_bits, w_bits, g.clone()));
+                    g
+                })
+            };
+            let pos = egui::pos2(ed_rect.left(), ed_rect.center().y - galley.size().y * 0.5);
+            ctx.layer_painter(layer_id)
+                .with_clip_rect(ed_rect)
+                .galley(pos, galley, text_color);
+            let a11y_val = ed.buf.clone();
+            let _ = ctx.accesskit_node_builder(row_id, move |node| {
+                node.set_role(egui::accesskit::Role::TextInput);
+                node.set_label("编辑栏".to_string());
+                node.set_value(a11y_val);
+            });
+        }
+
+        let post_center_chrome = self.center_chrome_key();
+        if post_center_chrome != pre_center_chrome {
+            let immediate_sync = pre_editing_some != self.editing.is_some()
+                || pre_center_chrome.edit_spot != post_center_chrome.edit_spot
+                || pre_center_chrome.edit_mode != post_center_chrome.edit_mode
+                || pre_center_chrome.overlay_fp != post_center_chrome.overlay_fp
+                || pre_center_chrome.backstage != post_center_chrome.backstage
+                || pre_center_chrome.show_start != post_center_chrome.show_start
+                || pre_center_chrome.ribbon_collapsed != post_center_chrome.ribbon_collapsed
+                || pre_center_chrome.ribbon_tab != post_center_chrome.ribbon_tab;
+            if immediate_sync {
+                self.multipass_nav_streak = 0;
+                ctx.request_discard("edit_transition_sync");
+            } else if self.multipass_nav_streak < 2 {
+                self.multipass_nav_streak = self.multipass_nav_streak.saturating_add(1);
+                ctx.request_discard("chrome_sync_after_center");
+            } else {
+                // 连续 3+ 帧长按方向键导航时避免每帧双 pass，回退到单帧末同步
+                ctx.request_repaint();
+            }
+        } else if ctx.output(|o| o.num_completed_passes) == 0 && !ctx.will_discard() {
+            self.multipass_nav_streak = 0;
+        }
 
         self.backstage_ui(ctx);
 
@@ -41833,6 +42483,32 @@ impl eframe::App for SheetApp {
             ctx.request_repaint();
         }
 
+        if !self.key_seq.is_empty() || !self.type_seq.is_empty() || !self.cmd_seq.is_empty() {
+            ctx.request_repaint();
+        }
+        // 仅在纯净网格 / 格内编辑 / 编辑栏打字热路径上清空已消费的 Key/Text/Ime 事件：
+        // 1. 消除 egui 0.31 `wants_repaint_after()` 因事件非空引发的 3 帧/KeyDown + 3 帧/KeyUp = 6 帧 VSync 级联重绘风暴；
+        // 2. 避免 egui-winit 在 `ime_rect_px` 未变化时每键重复触发 Win32 `ImmSetCompositionWindow`/`ImmSetCandidateWindow`；
+        // 3. 若本帧存在任意对话框/浮窗/侧边栏/菜单/KeyTips，或刚被快捷键切开，或焦点位于名称框/功能区/对话框控件，
+        //    则保留键盘事件，确保 `Memory::end_pass` 的 Tab/Shift+Tab/方向键焦点遍历与浮窗交互完全正常。
+        let focused_grid_or_editor = ctx.memory(|m| {
+            m.focused().is_none_or(|id| {
+                id == egui::Id::new("grid_edit") || id == egui::Id::new("fx_edit")
+            })
+        });
+        if clean_typing_surface_before
+            && self.is_clean_grid_typing_surface(ctx)
+            && focused_grid_or_editor
+        {
+            ctx.input_mut(|i| {
+                i.events.retain(|ev| {
+                    !matches!(
+                        ev,
+                        egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)
+                    )
+                });
+            });
+        }
     }
 }
 
@@ -45085,5 +45761,470 @@ mod wave5_ui_tests {
             ReleaseDC(hwnd, hdc);
             DestroyWindow(hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod perf_typing_input_tests {
+    use super::*;
+
+    fn run_app_frame(
+        app: &mut SheetApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+    }
+
+    fn key_event(key: Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn shape_has_text(shape: &egui::Shape, want: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == want,
+            egui::Shape::Vec(vs) => vs.iter().any(|s| shape_has_text(s, want)),
+            _ => false,
+        }
+    }
+
+    fn has_rendered_text(out: &egui::FullOutput, want: &str) -> bool {
+        out.shapes.iter().any(|s| shape_has_text(&s.shape, want))
+    }
+
+    #[test]
+    fn perf_typing_no_redundant_vsync_repaints_on_keydown_keyup_and_zero_frame_commit() {
+        let _env = crate::test_env::TestEnv::new("perf-typing-vsync-and-commit");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+
+        // Warm up initial egui startup passes (`outstanding = 1` on pass 0)
+        for _ in 0..3 {
+            let _ = run_app_frame(&mut app, &ctx, vec![]);
+        }
+
+        // 1) Direct-type 'a' enters edit mode and updates Formula Bar on the same frame
+        let out_a = run_app_frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::A, true), egui::Event::Text("a".into())],
+        );
+        assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("a"));
+        assert!(app.last_typing_input.is_some());
+        assert!(
+            !out_a.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero(),
+            "KeyDown 不得触发 0ms 级联重绘风暴"
+        );
+
+        // 2) Consecutive char 'b' in single pass with cached_galley + cached_fx_preview_galley persisted
+        let out_b = run_app_frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::B, true), egui::Event::Text("b".into())],
+        );
+        assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("ab"));
+        assert!(
+            out_b.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "ab")).count() >= 2,
+            "格内编辑与顶部编辑栏预览应在同一帧同时显示最新文本 ab"
+        );
+        {
+            let ed = app.editing.as_ref().unwrap();
+            assert!(
+                ed.cached_galley.borrow().is_some(),
+                "EditState::cached_galley 必须跨帧持久化，而非写入局部 clone 后丢弃"
+            );
+            assert!(
+                ed.cached_fx_preview_galley.borrow().is_some(),
+                "EditState::cached_fx_preview_galley 必须跨帧持久化"
+            );
+        }
+        assert!(
+            !out_b.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero(),
+            "连续键入不得触发 0ms 级联 VSync 重绘"
+        );
+
+        // 3) KeyUp must not trigger 0ms cascade repaint either
+        let out_up = run_app_frame(&mut app, &ctx, vec![key_event(Key::B, false)]);
+        assert!(
+            !out_up.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero(),
+            "KeyUp 松键帧不得触发 0ms 级联重绘风暴"
+        );
+
+        // 4) Enter commits and renders updated cell + moved selection + idle chrome on the VERY SAME frame
+        let out_enter = run_app_frame(&mut app, &ctx, vec![key_event(Key::Enter, true)]);
+        assert!(app.editing.is_none());
+        assert_eq!(app.sel, (1, 0));
+        assert_eq!(app.wb.sheet(0).value(0, 0).display(), "ab");
+        assert!(
+            has_rendered_text(&out_enter, "A2"),
+            "回车提交同帧名称框必须立刻刷新为 A2，零 1 帧滞后"
+        );
+        assert!(
+            has_rendered_text(&out_enter, "ab"),
+            "回车提交同帧网格必须立刻渲染出提交值 ab"
+        );
+
+        // 5) Steady-state Enter commit (workbook already dirty, so window title stays unchanged):
+        //    must also render updated cell + Name Box on the SAME frame AND avoid any 0ms VSync cascade!
+        for _ in 0..2 {
+            let _ = run_app_frame(&mut app, &ctx, vec![]);
+        }
+        let _ = run_app_frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::C, true), egui::Event::Text("c".into())],
+        );
+        let out_enter2 = run_app_frame(&mut app, &ctx, vec![key_event(Key::Enter, true)]);
+        assert!(app.editing.is_none());
+        assert_eq!(app.sel, (2, 0));
+        assert_eq!(app.wb.sheet(0).value(1, 0).display(), "c");
+        assert!(
+            has_rendered_text(&out_enter2, "A3") && has_rendered_text(&out_enter2, "c"),
+            "稳态回车提交同帧必须立刻刷新名称框 A3 与网格值 c"
+        );
+        assert!(
+            out_enter2.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                >= std::time::Duration::from_secs(1),
+            "稳态回车提交完成同帧二次 pass 后不得触发 0ms 级联重绘风暴; delay={:?}",
+            out_enter2.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        );
+    }
+
+    #[test]
+    fn perf_typing_formula_bar_enter_updates_name_box_same_frame_without_waiting_for_keyup() {
+        let _env = crate::test_env::TestEnv::new("perf-typing-fx-commit");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        // Simulate steady-state editing (already dirty so OS title-bar ViewportCommand::Title doesn't fire)
+        app.wb.dirty = true;
+        for _ in 0..3 {
+            let _ = run_app_frame(&mut app, &ctx, vec![]);
+        }
+
+        app.begin_edit_at(Some("hello".into()), EditSpot::FormulaBar);
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+        let out_commit = run_app_frame(&mut app, &ctx, vec![key_event(Key::Enter, true)]);
+        assert!(app.editing.is_none());
+        assert_eq!(app.sel, (1, 0));
+        assert_eq!(app.wb.sheet(0).value(0, 0).display(), "hello");
+        assert!(
+            has_rendered_text(&out_commit, "A2"),
+            "编辑栏按回车同帧必须更新名称框为 A2，绝不能卡到松键 KeyUp"
+        );
+        assert!(
+            out_commit.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                >= std::time::Duration::from_secs(1),
+            "编辑栏稳态回车提交后不得触发 0ms 级联重绘风暴; delay={:?}",
+            out_commit.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        );
+    }
+
+    #[test]
+    fn perf_typing_direct_chinese_ime_first_keystroke_preserves_preedit_selection() {
+        let _env = crate::test_env::TestEnv::new("perf-typing-ime-first-key");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        for _ in 0..2 {
+            let _ = run_app_frame(&mut app, &ctx, vec![]);
+        }
+
+        // Frame 1: Windows Chinese IME direct-type sends Enabled + Preedit("n") on idle cell
+        let _ = run_app_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("n".into())),
+            ],
+        );
+        assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("n"));
+        assert!(app.editing.as_ref().is_some_and(|e| e.ime_composing));
+
+        // Frame 2: next pinyin letter 'i' replaces "n" -> "ni" (must NOT become "nni")
+        let _ = run_app_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit("ni".into()))],
+        );
+        assert_eq!(
+            app.editing.as_ref().map(|e| e.buf.as_str()),
+            Some("ni"),
+            "直打中文拼音第二键必须替换首拼音，不能产生 nni 重复首字母"
+        );
+
+        // Frame 3: commit candidate "你" (winit sends Preedit("") + Commit("你") + Disabled)
+        let _ = run_app_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+                egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
+                egui::Event::Ime(egui::ImeEvent::Disabled),
+            ],
+        );
+        assert_eq!(
+            app.editing.as_ref().map(|e| e.buf.as_str()),
+            Some("你"),
+            "中文候选词上屏必须干净落字为 你，不能残留首字母 n你"
+        );
+        assert!(app.editing.as_ref().is_some_and(|e| !e.ime_composing));
+    }
+
+    #[test]
+    fn perf_typing_autocomplete_zero_alloc_early_exit_and_same_frame_ghost() {
+        let _env = crate::test_env::TestEnv::new("perf-typing-autocomplete");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+
+        // Unique Unicode + ASCII + mixed ASCII-prefix-on-CJK matches and ambiguous early-exit
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("财务报表".into()), formula: None });
+        assert_eq!(
+            app.autocomplete_column_match(1, 0, "财"),
+            Some(("财务报表".into(), "务报表".into()))
+        );
+        app.wb.sheet_mut(0).set(2, 0, Cell { value: Value::Text("财务明细".into()), formula: None });
+        assert_eq!(
+            app.autocomplete_column_match(1, 0, "财"),
+            None,
+            "存在多个不同候选时应立刻中止并返回 None"
+        );
+        app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Text("2026年预算".into()), formula: None });
+        assert_eq!(
+            app.autocomplete_column_match(1, 1, "2026"),
+            Some(("2026年预算".into(), "年预算".into())),
+            "纯 ASCII 前缀必须正确匹配混合中文后缀的单元格文本"
+        );
+        app.wb.sheet_mut(0).set(0, 3, Cell { value: Value::Text("ORD-订单01".into()), formula: None });
+        assert_eq!(
+            app.autocomplete_column_match(1, 3, "ord-"),
+            Some(("ORD-订单01".into(), "订单01".into())),
+            "大小写不敏感 ASCII 前缀必须正确匹配混合中文后缀的单元格文本"
+        );
+
+        // Same-frame ghost suffix rendering in draw_cell_editor
+        app.wb.sheet_mut(0).set(0, 2, Cell { value: Value::Text("AlphaBeta".into()), formula: None });
+        app.sel = (1, 2);
+        app.sel_end = (1, 2);
+        for _ in 0..2 {
+            let _ = run_app_frame(&mut app, &ctx, vec![]);
+        }
+        app.begin_edit(Some("a".into()));
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+        let out_l = run_app_frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::L, true), egui::Event::Text("l".into())],
+        );
+        assert_eq!(
+            app.editing.as_ref().and_then(|e| e.autocomplete_suffix.as_deref()),
+            Some("phaBeta")
+        );
+        assert!(
+            has_rendered_text(&out_l, "phaBeta"),
+            "记忆式键入虚显后缀必须在键入当帧立即绘出，零 1 帧滞后"
+        );
+    }
+
+    #[test]
+    fn perf_typing_xlinks_in_memory_tab_match_and_paused_while_editing() {
+        let _env = crate::test_env::TestEnv::new("perf-typing-xlinks");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.wb.path = Some(PathBuf::from("Z:\\nonexistent_dir\\summary.xlsx"));
+
+        // Open a second tab with a non-existent virtual path to verify pure in-memory path matching
+        app.open_in_new_tab(PathBuf::new());
+        app.wb.path = Some(PathBuf::from("Z:\\nonexistent_dir\\sub\\source.xlsx"));
+        app.switch_tab(0);
+
+        let link = sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: "sub\\source.xlsx".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.find_open_tab_for_link(&link),
+            Some(1),
+            "find_open_tab_for_link 必须仅凭内存路径归一化匹配已打开标签页，无需磁盘 Path::exists"
+        );
+
+        // While editing, poll_auto_xlinks must pause and not spawn background watcher
+        app.wb.links.push(link);
+        app.xlink_last_check = None;
+        app.begin_edit(Some("=1+1".into()));
+        app.poll_auto_xlinks(&ctx);
+        assert!(
+            app.xlink_bg_rx.is_none(),
+            "单元格编辑期间 poll_auto_xlinks 必须暂停后台探测"
+        );
+    }
+
+    #[test]
+    fn perf_typing_dialog_shortcuts_sync_same_frame_and_preserve_dialog_tab_focus_repaint() {
+        let _env = crate::test_env::TestEnv::new("perf-typing-dialog-gate");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        for _ in 0..3 {
+            let _ = run_app_frame(&mut app, &ctx, vec![]);
+        }
+
+        // 1) Ctrl+F opens Find dialog and renders it on the VERY SAME frame via CenterChromeKey
+        let ctrl_f = egui::Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let mut raw_ctrl_f = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            modifiers: egui::Modifiers::COMMAND,
+            events: vec![ctrl_f],
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let out_ctrl_f = ctx.run(raw_ctrl_f.take(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        assert!(app.find.open, "Ctrl+F 必须打开查找对话框");
+        assert!(
+            ui_kit::any_overlay_or_side_panel_open(&ctx),
+            "Ctrl+F 打开查找对话框后必须通过 CenterChromeKey 在同帧二次 pass 立刻挂载浮窗"
+        );
+        // egui::Area marks brand-new windows as an invisible sizing_pass on their first pass and
+        // schedules a 0ms repaint for the fade-in paint frame; verify that frame paints "查找与替换".
+        assert_eq!(
+            out_ctrl_f.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO
+        );
+        let out_ctrl_f_paint = run_app_frame(&mut app, &ctx, vec![]);
+        assert!(
+            has_rendered_text(&out_ctrl_f_paint, "查找与替换"),
+            "查找与替换对话框在首帧 sizing_pass 之后必须立即绘制标题"
+        );
+
+        // 2) While a dialog is open, Key::Tab must NOT be drained so egui Memory::end_pass
+        //    schedules Frame N+1 for Tab focus traversal inside dialogs/modals.
+        let out_tab = run_app_frame(&mut app, &ctx, vec![key_event(Key::Tab, true)]);
+        assert_eq!(
+            out_tab.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO,
+            "对话框打开期间不得清空 Key 事件，以免阻断 Tab 焦点遍历的下一帧重绘"
+        );
+        app.find.open = false;
+        let _ = run_app_frame(&mut app, &ctx, vec![]);
+
+        // 3) Ctrl+1 opens Format Cells modal on the VERY SAME frame
+        let ctrl_1 = egui::Event::Key {
+            key: Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let raw_ctrl_1 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            modifiers: egui::Modifiers::COMMAND,
+            events: vec![ctrl_1],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_ctrl_1, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        assert!(app.fmt_dlg, "Ctrl+1 必须打开单元格格式对话框");
+        assert!(
+            ui_kit::is_dialog_blocking(&ctx),
+            "Ctrl+1 打开格式对话框后必须同帧渲染并激活模态遮罩"
+        );
+        let out_modal_tab = run_app_frame(&mut app, &ctx, vec![key_event(Key::Tab, true)]);
+        assert_eq!(
+            out_modal_tab.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO,
+            "模态对话框内按 Tab 必须保留事件触发焦点遍历重绘"
+        );
+    }
+
+    #[test]
+    fn perf_typing_collab_dynamic_formula_commit_preserves_dependency_watches() {
+        let _env = crate::test_env::TestEnv::new("perf-typing-collab-dynamic-watch");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+
+        // Populate >1,200 cells so commit_edit exercises the budgeted interactive path (not small-sheet recalc_dirty)
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Number(42.0), formula: None });
+            for r in 5..1_300u32 {
+                sh.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            }
+        }
+        app.set_deps(sheetcore::formula::deps::Deps::build(&app.wb).into());
+        app.deps_built = true;
+
+        // Attach a local collab host so commit_edit takes the `pre_broadcast_eval` path
+        let (net, _port) = crate::net::host_for_test(1, "Host", "doc", "pw");
+        app.net = Some(net);
+        app.peer = Some(Peer::new(1));
+
+        // Commit a brand-new `=INDIRECT("B1")` in C1 and `=OFFSET(A1,0,1)` in D1
+        app.sel = (0, 2);
+        app.sel_end = (0, 2);
+        app.begin_edit(Some("=INDIRECT(\"B1\")".into()));
+        app.commit_edit(None);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(42.0));
+
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.begin_edit(Some("=OFFSET(A1,0,1)".into()));
+        app.commit_edit(None);
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(42.0));
+
+        assert!(
+            !app.deps.requires_full_recalc(),
+            "INDIRECT/OFFSET 应以动态监听纳入增量依赖图，而非退化为整簿全量重算"
+        );
+
+        // Now edit B1 -> 99; both C1 and D1 must automatically recalculate synchronously via preserved dynamic watches!
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.begin_edit(Some("99".into()));
+        app.commit_edit(None);
+        assert!(
+            !app.tasks.recalc_pending(),
+            "B1 变更应直接命中增量动态监听完成同步重算，不得退化到后台队列"
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(0, 2),
+            Value::Number(99.0),
+            "协作会话中提交新 INDIRECT 后其动态监听不得被二次 update_dependency 清除"
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(0, 3),
+            Value::Number(99.0),
+            "协作会话中提交新 OFFSET 后其动态监听不得被二次 update_dependency 清除"
+        );
     }
 }

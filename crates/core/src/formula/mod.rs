@@ -10195,6 +10195,10 @@ impl<'a> Calc<'a> {
                 }
                 None
             }
+            lookup_cache::CondBuildResult::Aborted => {
+                self.aborted = true;
+                None
+            }
             lookup_cache::CondBuildResult::Unready => None,
         }
     }
@@ -11225,19 +11229,25 @@ impl<'a> Calc<'a> {
                 cancel: self.cancel,
                 deadline: self.deadline,
             };
-            if let Some((ix, reads)) =
-                sheet
-                    .shared_lookup
-                    .get_or_build_vertical(sheet, key, &eval_scope)
+            match sheet
+                .shared_lookup
+                .get_or_build_vertical_status(sheet, key, &eval_scope)
             {
-                self.range_reads += reads;
-                if !self.check_abort() {
-                    if let Some(shared) = self.shared {
-                        shared.put_lookup(local, &ix);
+                lookup_cache::VerticalBuildResult::Ready(ix, reads) => {
+                    self.range_reads += reads;
+                    if !self.check_abort() {
+                        if let Some(shared) = self.shared {
+                            shared.put_lookup(local, &ix);
+                        }
+                        self.lookup_index.insert(local, ix.clone());
                     }
-                    self.lookup_index.insert(local, ix.clone());
+                    return ix;
                 }
-                return ix;
+                lookup_cache::VerticalBuildResult::Aborted => {
+                    self.aborted = true;
+                    return lookup_cache::Index::default();
+                }
+                lookup_cache::VerticalBuildResult::Ineligible => {}
             }
         }
         if !vertical && span >= 255 && let Some(ix) = sheet.shared_lookup.get(sheet, local) {
@@ -14410,7 +14420,7 @@ fn large_spill(&(rows, cols): &(u32, u32)) -> bool {
     u64::from(rows) * u64::from(cols) > 4096
 }
 
-const INTERACTIVE_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+pub const INTERACTIVE_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 fn eval_formula_seeds_until(
     wb: &mut Workbook,
@@ -14486,6 +14496,19 @@ pub fn eval_formula_seeds_budgeted(
     eval_formula_seeds_until(wb, seeds, Some(deadline), None).unwrap_or(false)
 }
 
+/// Evaluate formula cells in `seeds` up to an explicit shared `deadline` (optionally recording
+/// dynamic runtime watches in `deps_watch`). Intended to pair with
+/// `recalc_interactive_plan_with_deadline(..., deadline, true)` so pre-broadcast seed evaluation
+/// and follow-up interactive recalculation share a single 8ms UI frame budget.
+pub fn eval_formula_seeds_until_deadline(
+    wb: &mut Workbook,
+    seeds: &[deps::CellKey],
+    deadline: std::time::Instant,
+    deps_watch: Option<&deps::Deps>,
+) -> bool {
+    eval_formula_seeds_until(wb, seeds, Some(deadline), deps_watch).unwrap_or(false)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InteractiveRecalc {
     Complete,
@@ -14509,6 +14532,28 @@ pub fn recalc_interactive_plan(
     seeds: &[deps::CellKey],
     deps_ready: bool,
 ) -> InteractiveRecalc {
+    recalc_interactive_plan_with_deadline(
+        wb,
+        deps,
+        seeds,
+        deps_ready,
+        std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET,
+        false,
+    )
+}
+
+/// Determine the smallest safe follow-up job for an interactive edit within a caller-supplied
+/// `deadline`. Set `seeds_already_evaluated = true` only when the caller has already run
+/// `eval_formula_seeds_until_deadline(wb, seeds, deadline, deps_ready.then_some(deps))` and it
+/// returned `true`, avoiding redundant seed evaluation and bounding total UI-thread work to one budget.
+pub fn recalc_interactive_plan_with_deadline(
+    wb: &mut Workbook,
+    deps: &deps::Deps,
+    seeds: &[deps::CellKey],
+    deps_ready: bool,
+    deadline: std::time::Instant,
+    seeds_already_evaluated: bool,
+) -> InteractiveRecalc {
     use InteractiveRecalc::*;
     wb.finish_metadata_cell_edits();
     if wb.calc_manual {
@@ -14531,7 +14576,6 @@ pub fn recalc_interactive_plan(
     if wb.precision_as_displayed || has_registered_data_tables(wb) {
         return BackgroundFull;
     }
-    let deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
     let spill_seeds = spill_edit_seeds(wb, deps, seeds, deps_ready);
     for &(si, r, c) in seeds {
         if let Some(sheet) = wb.sheets.get_mut(si)
@@ -14543,28 +14587,34 @@ pub fn recalc_interactive_plan(
     let can_bg_dirty =
         deps_ready && !deps.requires_full_recalc() && spill_seeds.is_some() && !wb.calc_iterate;
     if can_bg_dirty && matches!(spill_seeds, Some(std::borrow::Cow::Owned(_))) { return BackgroundDirty; }
-    match eval_formula_seeds_until(
-        wb,
-        seeds,
-        Some(deadline),
-        deps_ready.then_some(deps),
-    ) {
-        Ok(true) => {}
-        Ok(false) => {
-            let any_cse_or_large_spill = seeds.iter().any(|&(si, r, c)| {
-                let anchor = CellRef::new(r, c);
-                wb.sheets.get(si).is_some_and(|sh| {
-                    sh.arrays.iter().any(|&(a, _)| a == anchor)
-                        || sh.spill_shapes.get(&anchor).is_some_and(large_spill)
-                })
-            });
-            return if can_bg_dirty && !any_cse_or_large_spill {
-                BackgroundDirty
-            } else {
-                BackgroundFull
-            };
+    if seeds_already_evaluated {
+        if std::time::Instant::now() >= deadline {
+            return if can_bg_dirty { BackgroundDirty } else { BackgroundFull };
         }
-        Err(()) => return if can_bg_dirty { BackgroundDirty } else { BackgroundFull },
+    } else {
+        match eval_formula_seeds_until(
+            wb,
+            seeds,
+            Some(deadline),
+            deps_ready.then_some(deps),
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                let any_cse_or_large_spill = seeds.iter().any(|&(si, r, c)| {
+                    let anchor = CellRef::new(r, c);
+                    wb.sheets.get(si).is_some_and(|sh| {
+                        sh.arrays.iter().any(|&(a, _)| a == anchor)
+                            || sh.spill_shapes.get(&anchor).is_some_and(large_spill)
+                    })
+                });
+                return if can_bg_dirty && !any_cse_or_large_spill {
+                    BackgroundDirty
+                } else {
+                    BackgroundFull
+                };
+            }
+            Err(()) => return if can_bg_dirty { BackgroundDirty } else { BackgroundFull },
+        }
     }
     if !can_bg_dirty {
         return BackgroundFull;
@@ -14588,6 +14638,24 @@ pub fn recalc_interactive_plan(
     }
     if dirty.is_empty() {
         return Complete;
+    }
+    // Single leaf formula with zero downstream dependents: scalar result was already evaluated and
+    // written back above (either in `eval_formula_seeds_until` or by the caller), so skip a 2nd pass
+    // unless it is a dynamic-reference cell (`OFFSET`/`INDIRECT`) that must record `deps_watch`.
+    if seeds.len() == 1 && dirty.len() == 1 && !has_tail {
+        let seed = seeds[0];
+        if dirty.contains(&seed) && !deps.dynamic_cells().any(|k| k == seed) {
+            let anchor = CellRef::new(seed.1, seed.2);
+            let is_plain_scalar_seed = wb.sheets.get(seed.0).is_some_and(|sh| {
+                sh.formula_arc_of(seed.1, seed.2).is_some()
+                    && !sh.arrays.iter().any(|&(a, _)| a == anchor)
+                    && !sh.spill_shapes.contains_key(&anchor)
+            });
+            if is_plain_scalar_seed {
+                wb.mark_recalc_synced();
+                return Complete;
+            }
+        }
     }
     let mut order: Vec<deps::CellKey> = dirty.iter().copied().collect();
     order.sort_unstable();
@@ -15899,5 +15967,119 @@ mod calc_sheet_tests {
         assert_eq!(wb.sheets[1].value(0, 1), crate::Value::Number(40.0));
         assert!(!wb.calc_pending);
         assert!(wb.calc_pending_sheets.is_empty());
+    }
+
+    #[test]
+    fn recalc_interactive_plan_with_deadline_shares_budget_and_defers_on_contention() {
+        let mut wb = Workbook::new_blank();
+        for r in 0..1_300u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: crate::Value::Number((r % 10) as f64),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set(
+                r,
+                1,
+                Cell {
+                    value: crate::Value::Number(1.0),
+                    formula: None,
+                },
+            );
+        }
+        // Leaf formula (no dependents) + chained formula (C1 -> D1).
+        wb.sheets[0].set(0, 2, f("=SUMIFS(B1:B1300,A1:A1300,3)"));
+        wb.sheets[0].set(0, 3, f("=C1*2"));
+        wb.sheets[0].set(1, 2, f("=SUMIFS(B1:B1300,A1:A1300,4)"));
+        recalc_all_force(&mut wb);
+        let deps = deps::Deps::build(&wb);
+        assert_eq!(wb.sheets[0].value(0, 2), crate::Value::Number(130.0));
+        assert_eq!(wb.sheets[0].value(0, 3), crate::Value::Number(260.0));
+        assert_eq!(wb.sheets[0].value(1, 2), crate::Value::Number(130.0));
+
+        // 1. Leaf formula pre-evaluated with shared deadline completes without re-evaluating.
+        wb.sheets[0].set(1, 2, f("=SUMIFS(B1:B1300,A1:A1300,4)+5"));
+        let mut deps_mut = deps.clone();
+        deps_mut.update_cell(&wb, (0, 1, 2));
+        let deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
+        let seed_ok = eval_formula_seeds_until_deadline(&mut wb, &[(0, 1, 2)], deadline, Some(&deps_mut));
+        assert!(seed_ok);
+        let plan = recalc_interactive_plan_with_deadline(
+            &mut wb,
+            &deps_mut,
+            &[(0, 1, 2)],
+            true,
+            deadline,
+            true,
+        );
+        assert_eq!(plan, InteractiveRecalc::Complete);
+        assert_eq!(wb.sheets[0].value(1, 2), crate::Value::Number(135.0));
+
+        // 2. Expired shared deadline defers immediately to BackgroundDirty.
+        wb.sheets[0].set(0, 1, Cell { value: crate::Value::Number(10.0), formula: None });
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let plan_expired = recalc_interactive_plan_with_deadline(
+            &mut wb,
+            &deps_mut,
+            &[(0, 0, 1)],
+            true,
+            expired,
+            true,
+        );
+        assert_eq!(plan_expired, InteractiveRecalc::BackgroundDirty);
+
+        // 3. Contended `SharedLookup::build_mu` aborts cleanly to BackgroundDirty without blocking
+        //    or overwriting cached values with `#VALUE!`.
+        wb.sheets[0].set(3, 0, Cell { value: crate::Value::Number(9.0), formula: None });
+        let prior_c1 = wb.sheets[0].value(0, 2);
+        let shared_lookup = wb.sheets[0].shared_lookup.clone();
+        let _bg_guard = shared_lookup.lock_build_mu_for_test();
+        let plan_contended = recalc_interactive_plan_with_deadline(
+            &mut wb,
+            &deps_mut,
+            &[(0, 3, 0)],
+            true,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            false,
+        );
+        assert_eq!(plan_contended, InteractiveRecalc::BackgroundDirty);
+        assert_eq!(
+            wb.sheets[0].value(0, 2),
+            prior_c1,
+            "contended interactive abort must not write partial/error value"
+        );
+        drop(_bg_guard);
+
+        // 4. Defense-in-depth: a leaf dynamic-ref cell (`INDIRECT`) must NOT skip `deps_watch`
+        //    recording even when `seeds_already_evaluated = true`.
+        wb.sheets[0].set(2, 2, f("=INDIRECT(\"B1\")"));
+        let dyn_deadline = std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET;
+        assert!(eval_formula_seeds_until_deadline(&mut wb, &[(0, 2, 2)], dyn_deadline, None));
+        deps_mut.update_cell(&wb, (0, 2, 2));
+        let plan_dyn = recalc_interactive_plan_with_deadline(
+            &mut wb,
+            &deps_mut,
+            &[(0, 2, 2)],
+            true,
+            dyn_deadline,
+            true,
+        );
+        assert_eq!(plan_dyn, InteractiveRecalc::Complete);
+        assert_eq!(wb.sheets[0].value(2, 2), crate::Value::Number(10.0));
+        // Editing B1 must now invalidate the watched INDIRECT leaf cell!
+        wb.sheets[0].set(0, 1, Cell { value: crate::Value::Number(77.0), formula: None });
+        let plan_dyn_follow = recalc_interactive_plan_with_deadline(
+            &mut wb,
+            &deps_mut,
+            &[(0, 0, 1)],
+            true,
+            std::time::Instant::now() + INTERACTIVE_FRAME_BUDGET,
+            false,
+        );
+        assert_eq!(plan_dyn_follow, InteractiveRecalc::Complete);
+        assert_eq!(wb.sheets[0].value(2, 2), crate::Value::Number(77.0));
     }
 }

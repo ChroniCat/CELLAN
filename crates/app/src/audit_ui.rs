@@ -76,6 +76,10 @@ pub(crate) struct DocAuditState {
     pub auto_enable_disabled: bool,
     /// 上次打开或保存落盘时的 `self.rev.len()` 游标，用于在统一面板中仅把「尚未落盘的新编辑」标为待保存
     pub rev_count_at_last_save: usize,
+    /// 协作访客提交单元格后的延迟 ECDSA 联署时间戳（首次与最近一次变脏时刻），
+    /// 将每次提交的 O(K) 脏格扫描 + SHA-256 摘要 + CNG 签名防抖合并到停手后异步执行。
+    pub guest_attest_first_dirty: Option<std::time::Instant>,
+    pub guest_attest_last_dirty: Option<std::time::Instant>,
 }
 
 impl DocAuditState {
@@ -153,6 +157,49 @@ impl DocAuditState {
         let seq = self.alloc_seq();
         self.dirty_merge_authors.insert((sheet_id, rect), (seq, author));
     }
+}
+
+fn collect_guest_attest_cells(
+    wb: &Workbook,
+    baseline: &Workbook,
+    dirty_cell_authors: &HashMap<(u64, u32, u32), AuditAuthor>,
+    my_pk: &str,
+) -> Vec<(String, u32, u32, AuditSnap, AuditSnap)> {
+    if dirty_cell_authors.is_empty() {
+        return Vec::new();
+    }
+    let cur_sheets: HashMap<u64, usize> = wb
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.identity, i))
+        .collect();
+    let base_sheets: HashMap<u64, usize> = baseline
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.identity, i))
+        .collect();
+    let mut my_cells = Vec::new();
+    for (&(sid, r, c), au) in dirty_cell_authors {
+        if !au.pubkey_hex.eq_ignore_ascii_case(my_pk) {
+            continue;
+        }
+        let Some(&ci) = cur_sheets.get(&sid) else {
+            continue;
+        };
+        let csh = &wb.sheets[ci];
+        let bsh = base_sheets.get(&sid).map(|&bi| &baseline.sheets[bi]);
+        let before = bsh
+            .and_then(|s| s.get_view(r, c))
+            .map(|v| AuditSnap::from_cell_view(Some(v)))
+            .unwrap_or(AuditSnap::Empty);
+        let after = AuditSnap::from_cell_view(csh.get_view(r, c));
+        if before != after {
+            my_cells.push((csh.name.clone(), r, c, before, after));
+        }
+    }
+    my_cells
 }
 
 fn invert_structural_coord(
@@ -501,8 +548,12 @@ impl SheetApp {
         }
     }
 
-    /// 轮询活动标签页与所有后台停放标签页的异步审计核验与远端 `AuditSync` 验签结果
+    /// 轮询活动标签页与所有后台停放标签页的异步审计核验、远端 `AuditSync` 验签结果与访客防抖联署
     pub(crate) fn poll_audit_async(&mut self) {
+        self.poll_audit_async_with_ctx(None);
+    }
+
+    pub(crate) fn poll_audit_async_with_ctx(&mut self, ctx: Option<&egui::Context>) {
         if let Some(rx) = &self.tasks.audit_verify_rx {
             match rx.try_recv() {
                 Ok((uid, doc_gen, ver)) => {
@@ -557,8 +608,10 @@ impl SheetApp {
                 }
             }
         }
-        // Poll parked tabs too so switching away during an async audit verification or AuditSync
-        // never drops or stalls completion for the parked document.
+        self.poll_guest_audit_attest_active(ctx);
+        // Poll parked tabs too so switching away during an async audit verification, AuditSync,
+        // or debounced guest attestation never drops or stalls completion for the parked document.
+        let cached_kp = self.audit_keypair.clone();
         for tab in &mut self.tabs {
             let crate::TabSlot::Parked(doc) = tab else { continue };
             if let Some(rx) = &doc.tasks.audit_verify_rx {
@@ -610,7 +663,172 @@ impl SheetApp {
                     }
                 }
             }
+            if let Some(rx) = &doc.tasks.audit_attest_rx {
+                match rx.try_recv() {
+                    Ok((uid, doc_id, base_seq, digest)) => {
+                        doc.tasks.audit_attest_rx = None;
+                        if uid == doc.doc_uid
+                            && doc
+                                .wb
+                                .audit
+                                .log
+                                .as_ref()
+                                .is_some_and(|l| l.doc_id == doc_id && l.head_seq() == base_seq)
+                        {
+                            if let (Some(net), Some(kp)) =
+                                (doc.net.as_ref().filter(|n| !n.hosting), cached_kp.as_ref())
+                            {
+                                net.send_audit_attest(&doc_id, base_seq, &digest, kp);
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        doc.tasks.audit_attest_rx = None;
+                    }
+                }
+            }
+            if doc.tasks.audit_attest_rx.is_none()
+                && let Some(last_dirty) = doc.audit_state.guest_attest_last_dirty
+            {
+                let guest_live = doc.net.as_ref().is_some_and(|n| !n.hosting);
+                if !guest_live || doc.wb.audit.log.is_none() || doc.audit_state.baseline.is_none() {
+                    doc.audit_state.guest_attest_first_dirty = None;
+                    doc.audit_state.guest_attest_last_dirty = None;
+                } else {
+                    const GUEST_ATTEST_DEBOUNCE: std::time::Duration =
+                        std::time::Duration::from_millis(500);
+                    let elapsed = last_dirty.elapsed();
+                    if elapsed < GUEST_ATTEST_DEBOUNCE {
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint_after(GUEST_ATTEST_DEBOUNCE - elapsed);
+                        }
+                    } else if let Some(kp) = cached_kp.as_ref() {
+                        doc.audit_state.guest_attest_first_dirty = None;
+                        doc.audit_state.guest_attest_last_dirty = None;
+                        if let Some(rx) = Self::spawn_guest_audit_attest_bg_for(
+                            doc.doc_uid,
+                            &doc.wb,
+                            &doc.audit_state,
+                            kp,
+                            ctx.cloned(),
+                        ) {
+                            doc.tasks.audit_attest_rx = Some(rx);
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    fn poll_guest_audit_attest_active(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(rx) = &self.tasks.audit_attest_rx {
+            match rx.try_recv() {
+                Ok((uid, doc_id, base_seq, digest)) => {
+                    self.tasks.audit_attest_rx = None;
+                    if uid == self.doc_uid
+                        && self
+                            .wb
+                            .audit
+                            .log
+                            .as_ref()
+                            .is_some_and(|l| l.doc_id == doc_id && l.head_seq() == base_seq)
+                    {
+                        if let Ok(kp) = self.ensure_audit_keypair() {
+                            if let Some(net) = self.net.as_ref().filter(|n| !n.hosting) {
+                                net.send_audit_attest(&doc_id, base_seq, &digest, &kp);
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.audit_attest_rx = None;
+                }
+            }
+        }
+        if self.tasks.audit_attest_rx.is_some() {
+            return;
+        }
+        let Some(last_dirty) = self.audit_state.guest_attest_last_dirty else {
+            return;
+        };
+        let guest_live = self.net.as_ref().is_some_and(|n| !n.hosting);
+        if !guest_live || self.wb.audit.log.is_none() || self.audit_state.baseline.is_none() {
+            self.audit_state.guest_attest_first_dirty = None;
+            self.audit_state.guest_attest_last_dirty = None;
+            return;
+        }
+        const GUEST_ATTEST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+        const GUEST_ATTEST_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let now = std::time::Instant::now();
+        let first = self
+            .audit_state
+            .guest_attest_first_dirty
+            .unwrap_or(last_dirty);
+        let last_activity = match self.last_typing_input {
+            Some(t) => last_dirty.max(t),
+            None => last_dirty,
+        };
+        let quiet_due = last_activity + GUEST_ATTEST_DEBOUNCE;
+        let max_due = first + GUEST_ATTEST_MAX_WAIT;
+        let due = if self.editing.is_some() {
+            quiet_due.max(now + GUEST_ATTEST_DEBOUNCE).min(max_due)
+        } else {
+            quiet_due.min(max_due)
+        };
+        if now < due {
+            if let Some(ctx) = ctx {
+                ctx.request_repaint_after(due.duration_since(now));
+            }
+            return;
+        }
+        self.audit_state.guest_attest_first_dirty = None;
+        self.audit_state.guest_attest_last_dirty = None;
+        let Ok(kp) = self.ensure_audit_keypair() else {
+            return;
+        };
+        if let Some(rx) = Self::spawn_guest_audit_attest_bg_for(
+            self.doc_uid,
+            &self.wb,
+            &self.audit_state,
+            &kp,
+            ctx.cloned(),
+        ) {
+            self.tasks.audit_attest_rx = Some(rx);
+        }
+    }
+
+    fn spawn_guest_audit_attest_bg_for(
+        doc_uid: u64,
+        wb: &Workbook,
+        audit_state: &DocAuditState,
+        kp: &sheetcore::audit::AuditKeyPair,
+        wake: Option<egui::Context>,
+    ) -> Option<std::sync::mpsc::Receiver<(u64, String, u64, [u8; 32])>> {
+        let log = wb.audit.log.as_ref()?;
+        let baseline = audit_state.baseline.as_deref()?;
+        let my_cells = collect_guest_attest_cells(
+            wb,
+            baseline,
+            &audit_state.dirty_cell_authors,
+            &kp.pubkey_hex,
+        );
+        if my_cells.is_empty() {
+            return None;
+        }
+        let doc_id = log.doc_id.clone();
+        let base_seq = log.head_seq();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let digest =
+                sheetcore::audit::author_contribution_digest(&doc_id, base_seq, &my_cells);
+            let _ = tx.send((doc_uid, doc_id, base_seq, digest));
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        });
+        Some(rx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -638,6 +856,8 @@ impl SheetApp {
             audit_state.redo_bulk_ops.clear();
             audit_state.pending_structural_ops.clear();
             audit_state.redo_structural_ops.clear();
+            audit_state.guest_attest_first_dirty = None;
+            audit_state.guest_attest_last_dirty = None;
             audit_state.verification = ver;
             sync_audit_notice_for(notice, audit_state.verification.as_ref(), doc_uid);
             audit_state.rev_count_at_last_save = rev_len;
@@ -799,8 +1019,12 @@ impl SheetApp {
                 format!("{label} {range}（{} 格）", deltas.len()),
             );
         } else if self.net.as_ref().is_some_and(|n| !n.hosting) {
-            // 协作访客每次完成单元格编辑后立即刷新独立 ECDSA 联署，确保无论访客还是宿主保存均带有效联署
-            self.guest_send_audit_attest_before_save();
+            // 协作访客提交单元格时仅 O(1) 标记待联署，避免每次 Enter 都同步遍历全量脏格并执行
+            // SHA-256 / CNG ECDSA P-256 签名；由 `poll_audit_async_with_ctx` 在停手 500ms 后
+            // 后台计算摘要并发送，请求宿主保存前仍由 `guest_send_audit_attest_before_save()` 同步补齐。
+            let now = std::time::Instant::now();
+            self.audit_state.guest_attest_first_dirty.get_or_insert(now);
+            self.audit_state.guest_attest_last_dirty = Some(now);
         }
     }
 
@@ -1039,8 +1263,11 @@ impl SheetApp {
         }
     }
 
-    /// 协作访客在请求宿主保存前，对自己本轮所做的单元格改动计算摘要并用本机私钥独立联署
+    /// 协作访客在请求宿主保存前，对自己本轮所做的单元格改动计算摘要并用本机私钥独立联署（同步立即刷出）
     pub(crate) fn guest_send_audit_attest_before_save(&mut self) {
+        self.audit_state.guest_attest_first_dirty = None;
+        self.audit_state.guest_attest_last_dirty = None;
+        self.tasks.audit_attest_rx = None;
         if !self.net.as_ref().is_some_and(|n| !n.hosting) {
             return;
         }
@@ -1055,25 +1282,12 @@ impl SheetApp {
         let Some(baseline) = self.audit_state.baseline.as_deref() else {
             return;
         };
-        let my_pk = kp.pubkey_hex.clone();
-        let mut my_cells = Vec::new();
-        for (&(sid, r, c), au) in &self.audit_state.dirty_cell_authors {
-            if !au.pubkey_hex.eq_ignore_ascii_case(&my_pk) {
-                continue;
-            }
-            let Some(csh) = self.wb.sheets.iter().find(|s| s.identity == sid) else {
-                continue;
-            };
-            let bsh = baseline.sheets.iter().find(|s| s.identity == sid);
-            let before = bsh
-                .and_then(|s| s.get_view(r, c))
-                .map(|v| AuditSnap::from_cell_view(Some(v)))
-                .unwrap_or(AuditSnap::Empty);
-            let after = AuditSnap::from_cell_view(csh.get_view(r, c));
-            if before != after {
-                my_cells.push((csh.name.clone(), r, c, before, after));
-            }
-        }
+        let my_cells = collect_guest_attest_cells(
+            &self.wb,
+            baseline,
+            &self.audit_state.dirty_cell_authors,
+            &kp.pubkey_hex,
+        );
         if my_cells.is_empty() {
             return;
         }

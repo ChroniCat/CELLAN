@@ -909,6 +909,9 @@ pub struct Sheet {
     pub(crate) source_cells: Option<crate::xlsx::SourceCells>,
     pub(crate) display_style_revision: u64,
     pub(crate) coordinate_revision: u64,
+    /// Monotonic revision bumped whenever formula text on this sheet may have been added,
+    /// modified, removed, or remapped; unaffected by plain-value edits or formula cache updates.
+    pub(crate) formula_revision: u64,
     /// 被清空过的单元格：保存时要真的从文件里删掉，否则旧值会残留
     pub cleared: CellJournal,
     /// 被动态数组公式溢出占用的单元格（重算前要清掉）
@@ -1088,6 +1091,7 @@ impl Sheet {
             source_cells: None,
             display_style_revision: 0,
             coordinate_revision: 0,
+            formula_revision: 0,
             cleared: CellJournal::default(),
             spilled: CellSet::default(),
             borrowed_metadata_cell: None,
@@ -1343,6 +1347,7 @@ impl Sheet {
     pub fn get_mut(&mut self, r: u32, c: u32) -> Option<&mut Cell> {
         self.finish_metadata_cell_edit();
         let cell = self.cells.get_mut(r, c)?;
+        self.formula_revision = next_sheet_identity();
         let key = CellRef::new(r, c);
         if !self.loading && (self.spilled.contains(&key) || self.declared_dynamic_formulas.contains(&key)
             || self.rich.contains_key(&(r, c)) || cell.biff_text().is_some()) {
@@ -1435,7 +1440,12 @@ impl Sheet {
         let changed = !tails.is_empty();
         for tail in tails {
             self.spilled.remove_if_present(&tail);
-            if self.cells.remove(tail.row, tail.col).is_some() { self.cleared.insert(tail); }
+            if let Some(removed) = self.cells.remove(tail.row, tail.col) {
+                if removed.formula.is_some() {
+                    self.bump_formula_revision();
+                }
+                self.cleared.insert(tail);
+            }
         }
         changed
     }
@@ -1444,6 +1454,9 @@ impl Sheet {
     pub(crate) fn set_formula_in_place(&mut self, r: u32, c: u32, formula: std::sync::Arc<str>) -> bool {
         self.finish_metadata_cell_edit();
         let changed = self.cells.set_formula_in_place(r, c, formula);
+        if changed {
+            self.bump_formula_revision();
+        }
         if changed && !self.loading {
             self.edited = true;
         }
@@ -1456,7 +1469,10 @@ impl Sheet {
     pub(crate) fn strip_formulas_in_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
         self.finish_metadata_cell_edit();
         let cleared = self.cells.strip_formulas_in_rect(r1, c1, r2, c2, &mut self.cleared);
-        if cleared > 0 { self.forget_dynamic_rect(r1, c1, r2, c2); }
+        if cleared > 0 {
+            self.bump_formula_revision();
+            self.forget_dynamic_rect(r1, c1, r2, c2);
+        }
         if cleared > 0 && !self.loading {
             self.edited = true;
         }
@@ -1538,7 +1554,10 @@ impl Sheet {
             if !self.loading && !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
             }
-            if self.cells.remove(r, c).is_some() {
+            if let Some(removed) = self.cells.remove(r, c) {
+                if removed.formula.is_some() {
+                    self.bump_formula_revision();
+                }
                 self.cleared.insert(key);
             }
             return;
@@ -1555,6 +1574,14 @@ impl Sheet {
                 self.rich_dirty = true;
             }
         }
+        let formula_changed = if cell.formula.is_some() {
+            self.cells.formula_of(r, c) != cell.formula.as_deref()
+        } else {
+            self.cells.has_formulas() && self.cells.formula_of(r, c).is_some()
+        };
+        if formula_changed {
+            self.bump_formula_revision();
+        }
         self.cleared.remove_if_present(&key);
         self.cells.set(r, c, cell);
     }
@@ -1569,6 +1596,9 @@ impl Sheet {
         }
         let key = CellRef::new(r, c);
         let out = self.cells.remove(r, c);
+        if out.as_ref().is_some_and(|c| c.formula.is_some()) {
+            self.bump_formula_revision();
+        }
         self.forget_dynamic_declaration(key);
         // 删掉的格子要登记，否则保存时会把基准文件里的旧值又写回去
         // （拖动移动、剪切这类「先删后写」的操作全靠这个）
@@ -1599,6 +1629,9 @@ impl Sheet {
                 self.spill_shapes.remove(&key);
             }
         }
+        if self.cells.has_formulas() {
+            self.bump_formula_revision();
+        }
         self.cells.clear();
     }
 
@@ -1607,6 +1640,7 @@ impl Sheet {
 
     pub(crate) fn replace_cell_store(&mut self, cells: Store) {
         self.finish_metadata_cell_edit();
+        self.bump_formula_revision();
         self.cells = cells;
     }
 
@@ -1638,6 +1672,7 @@ impl Sheet {
     }
 
     fn finish_axis_remap(&mut self, styles: CellStyles) {
+        self.bump_formula_revision();
         self.styles.diff_into_journal(&styles, &mut self.style_edits);
         self.styles = styles;
         // Removing an old cell on disk also removes its format. Reapply any
@@ -1655,6 +1690,7 @@ impl Sheet {
             return;
         }
         self.finish_metadata_cell_edit();
+        self.bump_formula_revision();
         self.cells.permute_band(rows, lo, hi, map, &mut self.cleared);
         let old_styles = self.styles.clone();
         self.styles.permute_band(rows, lo, hi, map);
@@ -1672,6 +1708,14 @@ impl Sheet {
     }
 
     pub fn cell_revision(&self) -> u64 { self.cells.revision() }
+
+    #[inline]
+    pub fn formula_revision(&self) -> u64 { self.formula_revision }
+
+    #[inline]
+    pub(crate) fn bump_formula_revision(&mut self) {
+        self.formula_revision = next_sheet_identity();
+    }
 
     pub fn cell_version(&self) -> &crate::store::CellVersion { &self.cells.version }
 
@@ -1747,6 +1791,7 @@ impl Sheet {
         snapshot.identity = self.identity;
         snapshot.coordinate_revision = self.coordinate_revision;
         snapshot.display_style_revision = self.display_style_revision;
+        snapshot.formula_revision = self.formula_revision;
         snapshot.styles = self.styles.clone();
         snapshot.row_styles = self.row_styles.clone();
         snapshot.col_styles = self.col_styles.clone();
@@ -2352,8 +2397,14 @@ impl Sheet {
         self.finish_metadata_cell_edit();
         let (r1, r2) = (r1.min(r2), r1.max(r2));
         let (c1, c2) = (c1.min(c2), c1.max(c2));
+        let had_formulas = self.cells.has_formulas();
         let removed = self.cells.clear_rect(r1, c1, r2, c2, &mut self.cleared);
-        if removed > 0 { self.forget_dynamic_rect(r1, c1, r2, c2); }
+        if removed > 0 {
+            if had_formulas {
+                self.bump_formula_revision();
+            }
+            self.forget_dynamic_rect(r1, c1, r2, c2);
+        }
         if removed > 0 && !self.loading {
             self.edited = true;
         }
@@ -2363,6 +2414,9 @@ impl Sheet {
     /// 仅在 `[c1..=c2]` 列带内将 `>= at` 行的单元格与显式样式整块下移或删除上移。
     pub(crate) fn shift_col_band_rows(&mut self, c1: u32, c2: u32, at: u32, n: u32, delete: bool) {
         self.finish_metadata_cell_edit();
+        if self.cells.has_formulas() {
+            self.bump_formula_revision();
+        }
         self.cells
             .shift_col_band_rows(c1, c2, at, n, delete, &mut self.cleared);
         let styles_before = self.style_edits.len();
@@ -2382,12 +2436,14 @@ impl Sheet {
     #[inline]
     pub(crate) fn cells_mut(&mut self) -> &mut Store {
         self.finish_metadata_cell_edit();
+        self.bump_formula_revision();
         &mut self.cells
     }
 
     #[inline]
     pub(crate) fn cells_and_cleared_mut(&mut self) -> (&mut Store, &mut CellJournal) {
         self.finish_metadata_cell_edit();
+        self.bump_formula_revision();
         (&mut self.cells, &mut self.cleared)
     }
 

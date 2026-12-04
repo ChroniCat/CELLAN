@@ -1036,19 +1036,27 @@ impl SheetApp {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
             return false;
         };
-        let pivots_before = self
-            .pivot_ui
-            .pending_undo_pivots_before
-            .take()
-            .unwrap_or_else(|| self.wb.pivots.clone());
-        self.wb.pivots[pidx].ensure_ext_synced();
+        let pending_before = self.pivot_ui.pending_undo_pivots_before.take();
         let Some(src_idx) = self.source_sheet_index_of(&self.wb.pivots[pidx]) else {
             self.status = format!("找不到透视表源工作表「{}」", self.wb.pivots[pidx].source_sheet);
-            if let Some(previous) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
+            if let Some(previous) =
+                pending_before.and_then(|v| v.into_iter().find(|p| p.id == pivot_id))
+            {
                 self.wb.pivots[pidx] = previous;
             }
             return false;
         };
+        // Local auto-refresh (`!record_undo && !collab`) only needs this single pivot for error
+        // rollback / old-name lookup, avoiding cloning every `PivotTableModel` in the workbook.
+        let need_full_pivots_before = record_undo || self.net.is_some() || self.room_lost;
+        let pivots_before = pending_before.unwrap_or_else(|| {
+            if need_full_pivots_before {
+                self.wb.pivots.clone()
+            } else {
+                vec![self.wb.pivots[pidx].clone()]
+            }
+        });
+        self.wb.pivots[pidx].ensure_ext_synced();
         let mut model_snap = self.wb.pivots[pidx].clone();
         if let Some(name) = &model_snap.source_name {
             let named = sheetcore::pivot_parse::named_pivot_source(&self.wb, Some(src_idx), name);
@@ -1309,7 +1317,7 @@ impl SheetApp {
                 if !same_location || !same_source {
                     // Recompute against today's sheet coordinates and contents. An old
                     // snapshot's undo coordinates must not outlive a structural change.
-                    if same_location {
+                    if same_location && done.pivots_before.len() == self.wb.pivots.len() {
                         self.pivot_ui.pending_undo_pivots_before = Some(done.pivots_before);
                     }
                     self.recompute_pivot_by_id(done.pivot_id, &done.label, done.record_undo);
@@ -1486,6 +1494,15 @@ impl SheetApp {
             changed.push((target_sheet, anchor.0, anchor.1));
             let was_shared_only = self.only_shared_or_pending_pivot_edits();
             let sync_payload = (self.net.is_some() || self.room_lost).then(|| {
+                let full_pivots_before = if pivots_before.len() == self.wb.pivots.len() {
+                    pivots_before
+                } else {
+                    let mut full = self.wb.pivots.clone();
+                    if let Some(prev) = pivots_before.into_iter().find(|p| p.id == pivot_id) {
+                        full[pidx] = prev;
+                    }
+                    full
+                };
                 let temp_edit = PivotUndoEdit {
                     relocation: None,
                     target_sheet,
@@ -1493,7 +1510,7 @@ impl SheetApp {
                     linked_charts,
                     deltas,
                     col_widths,
-                    pivots_before,
+                    pivots_before: full_pivots_before,
                     pivots_after: self.wb.pivots.clone(),
                     removed_before,
                     removed_after: self.wb.pivots_removed_parts.clone(),
@@ -1952,6 +1969,15 @@ impl SheetApp {
 
     /// P2：自动检测源表修改，若透视表开启了「自动刷新」则静默重算。
     pub(crate) fn tick_pivot_auto_refresh(&mut self) {
+        self.tick_pivot_auto_refresh_with_ctx(None);
+    }
+
+    /// 带 GUI 上下文的自动刷新巡检：在连续录入期间将自动刷新防抖 200ms，
+    /// 避免每次敲 Enter 立刻在 UI 线程重算透视表造成「打字慢半拍」。
+    pub(crate) fn tick_pivot_auto_refresh_with_ctx(&mut self, ctx: Option<&egui::Context>) {
+        if self.wb.pivots.is_empty() && self.tasks.refresh_pivots_on_open.is_empty() {
+            return;
+        }
         if self.editing.is_some()
             || self.pivot_ui.bg_rx.is_some()
             || self.pivot_auto_refresh_blocked()
@@ -1997,6 +2023,26 @@ impl SheetApp {
                     && self.check_pivot_write(p.target_sheet, p.rect).is_ok()
                 {
                     to_refresh.push((p.id, rev));
+                }
+            }
+        }
+        if to_refresh.is_empty() {
+            return;
+        }
+        if let Some(ctx) = ctx {
+            const PIVOT_AUTO_REFRESH_DEBOUNCE: std::time::Duration =
+                std::time::Duration::from_millis(200);
+            let last_activity = match (self.tasks.last_edit, self.last_typing_input) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(t) = last_activity {
+                let elapsed = t.elapsed();
+                if elapsed < PIVOT_AUTO_REFRESH_DEBOUNCE {
+                    ctx.request_repaint_after(PIVOT_AUTO_REFRESH_DEBOUNCE - elapsed);
+                    return;
                 }
             }
         }

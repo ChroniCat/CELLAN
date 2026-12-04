@@ -850,20 +850,54 @@ impl SheetApp {
                 self.sync_external_links_after_formula_write();
             }
             self.edit_picked_books.clear();
-            // 先 8ms 帧预算内即时求得当前编辑格与成组表自身值并立刻经 TCP 发出广播与释放租约，
-            // 使对端机器在帧内收到更新，且超长区间公式绝不阻塞本机 UI 帧！
-            let seed_ok = if !self.manual_calc {
-                sheetcore::formula::eval_formula_seeds_budgeted(
+            // 与 `fast_recalc_cells_with_deadline` 共用同一份 8ms 帧预算：
+            // - 离线非 CSE 编辑跳过广播前预求值，避免对同一公式种子重复求值两次（2×8ms）；
+            // - 在线协作或 CSE 数组公式在广播前先更新增量依赖图（确保新建 `OFFSET`/`INDIRECT` 先登记到
+            //   `runtime_refs`/`volatile_refs` 再记录动态监听，且下游不再二次 `update_dependency` 冲掉监听），
+            //   按同一 deadline 预算先求种子值，再把剩余预算、`seeds_already_evaluated` 与 `deps_updated` 传给下游。
+            let recalc_deadline =
+                std::time::Instant::now() + sheetcore::formula::INTERACTIVE_FRAME_BUDGET;
+            let pre_broadcast_eval = !self.manual_calc && (self.net.is_some() || is_cse);
+            let mut deps_updated = false;
+            let mut pre_eval_deps_ready = false;
+            let seed_ok = if pre_broadcast_eval {
+                let open_bg_loading_deps = self.tasks.open_rx.is_some()
+                    && !self.deps_built
+                    && !self.joined_doc
+                    && !self.in_snapshot;
+                if !open_bg_loading_deps
+                    && !touched_keys.is_empty()
+                    && touched_keys.len() <= 2_000
+                {
+                    self.flush_pending_dep_updates();
+                    self.ensure_deps_ready_or_bg();
+                    if self.deps_built {
+                        for &tk in &touched_keys {
+                            self.update_dependency(tk);
+                        }
+                        deps_updated = true;
+                    }
+                }
+                pre_eval_deps_ready = self.deps_built && self.pending_dep_updates.is_empty();
+                sheetcore::formula::eval_formula_seeds_until_deadline(
                     &mut self.wb,
                     &touched_keys,
-                    std::time::Duration::from_millis(8),
+                    recalc_deadline,
+                    pre_eval_deps_ready.then_some(&self.deps),
                 )
             } else {
                 true
             };
+            let seeds_already_evaluated =
+                pre_broadcast_eval && seed_ok && (!self.deps_built || pre_eval_deps_ready);
             if is_cse && !self.manual_calc {
                 // CSE 数组公式立刻同步重算数组区域，使溢出结果可一起广播给协作者
-                self.fast_recalc_cells(&touched_keys);
+                self.fast_recalc_cells_with_deadline(
+                    &touched_keys,
+                    recalc_deadline,
+                    seeds_already_evaluated,
+                    deps_updated,
+                );
             }
             if let (Some(peer), Some(net)) = (self.peer.as_mut(), self.net.as_ref()) {
                 let mut broadcast_keys = touched_keys.clone();
@@ -895,7 +929,12 @@ impl SheetApp {
             if table_grew { self.recalc_all_and_deps_adaptive(); }
             else if !is_cse {
                 if seed_ok || self.wb.sheets.iter().map(|s| s.len()).sum::<usize>() <= 1_200 {
-                    self.fast_recalc_cells(&touched_keys);
+                    self.fast_recalc_cells_with_deadline(
+                        &touched_keys,
+                        recalc_deadline,
+                        seeds_already_evaluated,
+                        deps_updated,
+                    );
                 } else if self.deps_built
                     && !self.deps.requires_full_recalc()
                     && !self.tasks.needs_full
@@ -903,8 +942,10 @@ impl SheetApp {
                     if self.tasks.open_rx.is_some() {
                         self.open_edited_keys_overflow = true;
                     }
-                    for &tk in &touched_keys {
-                        self.update_dependency(tk);
+                    if !deps_updated {
+                        for &tk in &touched_keys {
+                            self.update_dependency(tk);
+                        }
                     }
                     self.tasks.dirty_recalc_seeds.extend(touched_keys.iter().copied());
                     self.wb.calc_pending = true;
@@ -917,7 +958,7 @@ impl SheetApp {
                     if self.tasks.open_rx.is_some() {
                         self.open_edited_keys_overflow = true;
                     }
-                    if self.deps_built {
+                    if self.deps_built && !deps_updated {
                         for &tk in &touched_keys {
                             self.update_dependency(tk);
                         }

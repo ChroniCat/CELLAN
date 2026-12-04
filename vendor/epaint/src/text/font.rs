@@ -86,8 +86,14 @@ pub struct FontImpl {
     ascent: f32,
     pixels_per_point: f32,
     glyph_info_cache: RwLock<ahash::HashMap<char, GlyphInfo>>, // TODO(emilk): standard Mutex
+    /// Negative cache for unsupported/ignored characters on this font face (independent of atlas/scale),
+    /// preventing repeated TTF `cmap` probes on primary Latin fonts when laying out CJK fallback glyphs.
+    missing_glyphs: Arc<RwLock<ahash::HashSet<char>>>,
     atlas: Arc<Mutex<TextureAtlas>>,
 }
+
+/// Cap negative glyph-miss entries per font face so adversarial Unicode streams stay memory-bounded.
+const MAX_MISSING_GLYPHS: usize = 65_536;
 
 impl FontImpl {
     #[allow(dead_code)]
@@ -115,6 +121,7 @@ impl FontImpl {
             false,
             None,
             TextBackendMode::AbGlyph,
+            Default::default(),
         )
     }
 
@@ -130,6 +137,7 @@ impl FontImpl {
         synthetic_bold: bool,
         dwrite_face: Option<Arc<DWriteFace>>,
         backend_mode: TextBackendMode,
+        missing_glyphs: Arc<RwLock<ahash::HashSet<char>>>,
     ) -> Self {
         assert!(scale_in_pixels > 0.0);
         assert!(pixels_per_point > 0.0);
@@ -173,6 +181,7 @@ impl FontImpl {
             ascent: ascent + baseline_offset,
             pixels_per_point,
             glyph_info_cache: Default::default(),
+            missing_glyphs,
             atlas,
         }
     }
@@ -221,8 +230,17 @@ impl FontImpl {
                 return Some(*glyph_info);
             }
         }
+        {
+            if self.missing_glyphs.read().contains(&c) {
+                return None;
+            }
+        }
 
         if self.ignore_character(c) {
+            let mut missing = self.missing_glyphs.write();
+            if missing.len() < MAX_MISSING_GLYPHS {
+                missing.insert(c);
+            }
             return None; // these will result in the replacement character when rendering
         }
 
@@ -265,6 +283,10 @@ impl FontImpl {
         let glyph_id = self.ab_glyph_font.glyph_id(c);
 
         if glyph_id.0 == 0 {
+            let mut missing = self.missing_glyphs.write();
+            if missing.len() < MAX_MISSING_GLYPHS {
+                missing.insert(c);
+            }
             None // unsupported character
         } else {
             let glyph_info = self.allocate_glyph(glyph_id);
