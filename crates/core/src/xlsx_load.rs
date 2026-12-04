@@ -2533,18 +2533,7 @@ fn expand_shared(dst: &mut Loaded, f: Formulas) -> Result<()> {
                 Ok(all)
             })?;
             for ((r, c), formula) in expanded {
-                if let Some(existing) = dst.sheet.get_mut(r, c) {
-                    existing.formula = Some(formula);
-                } else {
-                    dst.sheet.set(
-                        r,
-                        c,
-                        Cell {
-                            value: Value::Empty,
-                            formula: Some(formula),
-                        },
-                    );
-                }
+                dst.sheet.load_shared_formula(r, c, formula);
             }
             return Ok(());
         }
@@ -2553,18 +2542,7 @@ fn expand_shared(dst: &mut Loaded, f: Formulas) -> Result<()> {
     for ((r, c), si) in f.children {
         let master_entry = f.masters.get(&si).context("共享公式缺少主单元格")?;
         let formula = translate_shared_child_with_buf(master_entry, (r, c), &mut buf)?;
-        if let Some(existing) = dst.sheet.get_mut(r, c) {
-            existing.formula = Some(formula);
-        } else {
-            dst.sheet.set(
-                r,
-                c,
-                Cell {
-                    value: Value::Empty,
-                    formula: Some(formula),
-                },
-            );
-        }
+        dst.sheet.load_shared_formula(r, c, formula);
     }
     Ok(())
 }

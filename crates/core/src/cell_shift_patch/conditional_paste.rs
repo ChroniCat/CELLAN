@@ -693,7 +693,7 @@ impl ConditionalPastePatch {
         let mut projected = wb.clone();
         for cell in &self.cells {
             let Some(sheet) = projected.sheets.get_mut(cell.sheet) else { return false };
-            sheet.set(cell.row, cell.col, cell.after.to_cell());
+            sheet.apply_collab_cell(cell.row, cell.col, cell.after.to_cell());
         }
         projected.cell_images.extend(self.images.clone());
         resolve_image_ids(&projected, self.destination, &computed, &mut ids);
@@ -778,7 +778,7 @@ impl ConditionalPastePatch {
                 || (carries_formula_values && value.formula.is_some()
                     && ValueWire::from(&sh.value(c.row, c.col)) != value.value)
             {
-                sh.set(c.row, c.col, value.to_cell());
+                sh.apply_collab_cell(c.row, c.col, value.to_cell());
             }
             c.apply_style(wb, forward);
         }

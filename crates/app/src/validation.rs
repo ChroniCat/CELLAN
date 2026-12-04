@@ -49,7 +49,7 @@ mod tests {
         let mut app = SheetApp::new_with_context(&ctx, None);
         let mut list = Sheet::new("List");
         for row in 0..4_000 { list.set(row, 1, text("unrelated")); }
-        list.set(0, 0, text("old"));
+        list.set(0, 0, Cell { value: Value::Text("old".into()), formula: Some("=\"old\"".into()) });
         app.wb.sheets.push(list);
         app.wb.sheets[0].dv.push(dv::DataValidation {
             ranges: vec![(0, 0, 1_048_575, 0)],
@@ -59,7 +59,7 @@ mod tests {
         app.show_invalid(&ctx);
         assert!(app.invalid_job.is_some());
         // Cached formula results can change with no user edit generation.
-        app.wb.sheets[1].get_mut(0, 0).unwrap().value = Value::Text("new".into());
+        app.wb.sheets[1].set_formula_cache(0, 0, Value::Text("new".into()));
         poll_until_checked(&mut app, &ctx);
         assert!(app.invalid_cells.contains(&(900_000, 0)));
         app.sheet_idx = 1;

@@ -4000,7 +4000,7 @@ mod tests {
         let (mut wb, d) = load_diag(&path).unwrap();
         assert!(d.is_complete());
         let out = dir.path().join("edited.xlsx");
-        wb.sheets[0].get_mut(0, 0).unwrap().value = Value::Number(3.0);
+        wb.sheets[0].set_formula_cache(0, 0, Value::Number(3.0));
         assert!(write_if_supported(&path, &out, &wb).unwrap());
         assert_eq!(
             read_part(&path, chain).unwrap(),
@@ -4114,12 +4114,12 @@ mod tests {
         let (dir, path, part) = fixture(rows, "");
         let (mut wb, diag) = load_diag(&path).unwrap();
         assert!(diag.is_complete());
-        wb.sheets[0].get_mut(0, 0).unwrap().value = Value::Number(11.0);
+        wb.sheets[0].set_formula_cache(0, 0, Value::Number(11.0));
         let target = dir.path().join("cache.xlsx");
         assert!(write_if_supported(&path, &target, &wb).unwrap());
         let xml = String::from_utf8(read_part(&target, &part).unwrap()).unwrap();
         assert!(xml.contains(r#"<f t="shared" si="0" ref="A1:A3">B1+1</f><v>11</v>"#));
-        wb.sheets[0].get_mut(1, 0).unwrap().value = Value::Number(18.0);
+        wb.sheets[0].set_formula_cache(1, 0, Value::Number(18.0));
         assert!(write_if_supported(&path, &target, &wb).unwrap());
         let xml = String::from_utf8(read_part(&target, &part).unwrap()).unwrap();
         assert!(xml.contains(r#"<f t="shared" si="0"/><v>18</v>"#));
