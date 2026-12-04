@@ -2,8 +2,9 @@
 
 > **定稿基线**：`origin/main` `5ab1f87859c8b8e87fdabf5b9480fdbeb571feab`（v1.99 + `drag-drop-images`）  
 > **定位**：分阶段架构巩固路线图（保留现有核心引擎与持续发版能力，不推倒重写）  
-> **配套工具**：[scripts/arch-baseline.ps1](../scripts/arch-baseline.ps1)（结构指标、快速门禁与性能基准）  
-> **实测基线**：[docs/architecture-baseline-m0.md](./architecture-baseline-m0.md) 与 [docs/architecture-baseline-m0.json](./architecture-baseline-m0.json)
+> **配套工具**：[scripts/arch-baseline.ps1](../scripts/arch-baseline.ps1)（结构指标、严格棘轮分级门禁与 Release Go/No-Go 性能基准）
+>
+> **实测基线**：M0 历史基线 [docs/architecture-baseline-m0.md](./architecture-baseline-m0.md) / [docs/architecture-baseline-m0.json](./architecture-baseline-m0.json)；M4 终验收基线（v2.00 候选） [docs/architecture-baseline-v2.md](./architecture-baseline-v2.md) / [docs/architecture-baseline-v2.json](./architecture-baseline-v2.json)
 
 ---
 
@@ -157,7 +158,7 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
 
 ---
 
-### M4 — 完整 BIFF8/OOXML 契约与跨功能不变量验收
+### M4 — 完整 BIFF8/OOXML 契约与跨功能不变量验收（已完成，三条独立验收线合并落盘，架构巩固基线 v2.00 候选就绪）
 
 **目标**：建立长期防退化闭环，让每次合入与正式发版都能自动化证明核心数据与性能行为无退化。
 
@@ -167,17 +168,27 @@ CELLAN 当前的核心矛盾不是底层路线错误，而是**上层业务高�
   2. 格式独有特性：在对应格式内验证完整保留；
   3. 目标格式不可表达特性：在覆盖原文件前按策略拒绝、提示或明确降级，**绝不静默丢数据**。
 - **分级自动化门禁**：
-  - 每次合入检查：运行 `scripts/arch-baseline.ps1 -Mode Gate` + `-Mode Metrics -CompareJson docs/architecture-baseline-m0.json`；
-  - 正式发版验收：运行 `scripts/test-data-integrity.ps1`（`publish.ps1` 已内嵌）+ `scripts/arch-baseline.ps1 -Mode Perf -CompareJson docs/architecture-baseline-m0.json` + 完整跨功能组合测试。
+  - 每次合入检查：运行 `scripts/arch-baseline.ps1 -Mode Metrics -CompareJson docs/architecture-baseline-m0.json -FailOnRegression` + `-Mode Gate`（自动开启严格棘轮 `CELLAN_ARCH_STRICT_RATCHET=1` 并在结束后还原环境变量）；
+  - 正式发版验收：运行 `scripts/arch-baseline.ps1 -Mode Release -CompareJson docs/architecture-baseline-m0.json`（顺序执行 `Metrics` + 严格棘轮 29 套件 `Gate` + Release `Perf` 并输出 Go/No-Go 汇总表），配合 `scripts/publish.ps1` 内嵌的 `scripts/test-data-integrity.ps1`（58 项）构成双保险。
+
+**M4 验收摘要与 M0 → M4 收官对照（实测提交 `a0c2f959`，完整数据见 [docs/architecture-baseline-v2.md](./architecture-baseline-v2.md) 与 [docs/architecture-baseline-v2.json](./architecture-baseline-v2.json)）**：
+- [x] **M4-1 BIFF8/OOXML 三类格式契约**：`crates/core/tests/format_contracts.rs`（12/12 全绿、0 忽略）覆盖三档业务语义等价比对、双格式财务与 1900/1904 日期 `S0→S1→S2→S3` 全节点往返、XLSX 独有（动态数组同值溢出覆盖未重算即保存、多表独立筛选、透视+线程+迷你图+图表+图片+4类CF、未知部件透传、导入透视位移与 `pageFields`）、BIFF8 独有（字符资源、`CONTINUE`、就地补丁），以及第三类不可表达边界/有损覆盖拒保存原文件字节与 SHA-256 零损毁硬断言；并同步修复实测暴露的导入透视表结构插删后 `<location ref>` 静默错位缺陷（`crates/core/src/xlsx.rs::sync_imported_pivot_locations`）。
+- [x] **M4-2 跨功能不变量与 5 角色端到端闭环**：`crates/core/tests/m4_cross_invariants.rs`（5/5 全绿）覆盖 6 种子复合随机序列每节点 `S2≡S0`/`S3≡S1` 与增量≡全量干净重算、失败事务原子回滚与 5 角色协作收敛；`crates/app/src/m4_e2e_invariant_tests.rs`（2/2 全绿，全 `TestEnv` 隔离）覆盖真实 `SheetApp` M1+M2+M3（含 XLSX/BIFF8 多标签切换）端到端闭环与真实 TCP 5 角色收敛 + M3c 旧代际拒连安全降级；并同步修复实测暴露的跨表结构撤销丢失 `declared_dynamic_formulas` 与溢出尾格空写/阻断格撤销跳过两处 Core 缺陷（`crates/core/src/{tx.rs,undo.rs,undo_references.rs,undo_structural_history.rs}`）。
+- [x] **M4-3 分级自动化门禁升级与全仓健康体检**：`scripts/arch-baseline.ps1` 新增 `-Mode Release` Go/No-Go 验收档位、`-Mode Gate`/`Release` 默认开启 `CELLAN_ARCH_STRICT_RATCHET=1` 并在 `finally` 还原环境变量、补齐 M1–M3 关键覆盖并零配置自动纳管 3 个 M4 套件（硬断言 `passed > 0`）；更新 `AGENTS.md` 分级门禁规范；`scripts/test-data-integrity.ps1` 扩充至 58 项（接入 M4 4 项纯 Core 防静默丢数据/撤销不变量回归）。
+- [x] **M0 → M4 终验收总基线落盘（v2.00 候选）**：`scripts/arch-baseline.ps1 -Mode Release -CompareJson .\docs\architecture-baseline-m0.json -OutJson .\docs\architecture-baseline-v2.json` 退出码 `0`，全量 **29 套件 / 364 项门禁全绿**（严格棘轮 `arch_guard_tests` 19/19、`test-data-integrity.ps1` 58/58）、结构指标零退化（`main.rs` `46,383 → 15,664` 行、`SheetApp` 顶层字段 `528 → 28`、`Sheet::get_mut(r,c)` `3 → 0`、`ParkedDoc` 清零、`app_undo_push_raw_prod` `30 → 29`、`Msg::Hello` 14 项全登记锁定）、Core 19 项 + 5 组 Release 性能回归（30/30）+ App 5 项基准确认无代码性能退化；全仓体检同时将 2 项源于 M2 前 `ca3da5aa` 的存量无关 UI 失败用例记录于 `docs/architecture-baseline-v2.md` 供后续独立修复。
 
 ---
 
 ## 四、所有开发与 AI 代理共同遵守的日常约束
 
-1. **动工前先跑结构与门禁检查**：涉及核心模型、编辑入口、粘贴/填充、协作、AI 写入或 `main.rs` 改动时，合入前执行：
+1. **动工与合入前执行分级自动化门禁**：涉及核心模型、编辑入口、粘贴/填充、协作、AI 写入或 `main.rs` 改动时，合入前执行：
    ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json -FailOnRegression
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Gate
+   ```
+   正式发版前执行全量 Go/No-Go 验收档位（配合 `scripts/publish.ps1` 内嵌的 `scripts/test-data-integrity.ps1`）：
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Release -CompareJson .\docs\architecture-baseline-m0.json
    ```
 2. **禁止新增同类架构债**：
    - 不新增 `Sheet::get_mut()` 生产调用；

@@ -36,7 +36,7 @@ impl Snapshots {
                 let heap_bytes = f
                     .cells
                     .iter()
-                    .fold(0usize, |sum, (_, c)| sum.saturating_add(cell_heap_bytes(c)));
+                    .fold(0usize, |sum, (_, c, _)| sum.saturating_add(cell_heap_bytes(c)));
                 acc.saturating_add(slice_bytes).saturating_add(heap_bytes)
             });
         let bytes = undo

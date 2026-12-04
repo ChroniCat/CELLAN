@@ -48,6 +48,12 @@ try {
         "a_macro_enabled_source_keeps_its_original_project_in_an_xlsm_copy")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "gap4_data_tools") @(
         "native_data_table_10001_recalculates_all_scenarios_and_persists_formulas")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "format_contracts") @(
+        "cat3_biff8_grid_text_note_formula_and_protection_limits_preserve_original_bytes",
+        "cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_original_bytes",
+        "cat2_xlsx_imported_pivot_structural_location_sync_and_page_fields_s0_s1_s2_s3")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "m4_cross_invariants") @(
+        "m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "background_pdf_exports_preserve_a_file_created_after_selection",
         "save_and_exit_refuses_to_overwrite_another_open_document",

@@ -36,15 +36,21 @@ pub struct CellDelta {
 impl CellDelta {
     fn can_replay(&self, sheet: &Sheet, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool) -> bool {
         let blank = Cell::default();
+        let key = CellRef::new(self.row, self.col);
+        let is_spilled = sheet.spilled.contains(&key);
         let current = sheet.get(self.row, self.col);
         let current = current.as_deref().unwrap_or(&blank);
         let (expected, style) = if redo { (&self.before,self.before_style) } else { (&self.after,self.after_style) };
-        current.same_input(expected)
+        let spilled_blank_match = is_spilled
+            && expected.is_blank()
+            && !sheet.rich.contains_key(&(self.row, self.col))
+            && sheet.style_of(self.row, self.col) == style;
+        (current.same_input(expected) || spilled_blank_match)
             && self.dynamic.is_none_or(|(before, after)| {
                 sheet.is_declared_dynamic_formula(self.row, self.col) == if redo { before } else { after }
             })
             && (self.before_style == self.after_style || sheet.style_of(self.row,self.col) == style)
-            && guard(self.sheet,self.row,self.col,current)
+            && guard(self.sheet,self.row,self.col,if spilled_blank_match { &blank } else { current })
     }
 
     fn replay(&self, sheet: &mut Sheet, redo: bool, style_changes: &mut Vec<(usize,u32,u32)>) {
@@ -1627,7 +1633,7 @@ impl TxAction {
         sheets: &mut [Sheet],
         redo: bool,
         guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
-    ) -> Option<(Applied, bool)> {
+    ) -> Option<(Applied, bool, bool)> {
         let crate::tx::TxDelta::CellBatch {
             deltas,
             sheet_ids,
@@ -1639,6 +1645,7 @@ impl TxAction {
         };
         let mut touched = Vec::new();
         let mut style_changes = Vec::new();
+        let mut touched_spilled = false;
         let mut excluded = std::collections::HashSet::new();
         let mut applied_coords = std::collections::HashSet::new();
         let mut skipped_coords = std::collections::HashSet::new();
@@ -1670,15 +1677,19 @@ impl TxAction {
                     continue;
                 };
                 let key = CellRef::new(d.row, d.col);
+                let live_spill = sheet.spilled.contains(&key);
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
-                    || (was_spill && !sheet.spilled.contains(&key))
+                    || (was_spill && !live_spill)
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay(sheet, true, guard)
                 {
                     excluded.insert(i);
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
+                }
+                if live_spill || was_spill {
+                    touched_spilled = true;
                 }
                 d.replay_with_spill(sheet, true, was_spill.then_some(false), &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
@@ -1692,15 +1703,19 @@ impl TxAction {
                     continue;
                 };
                 let key = CellRef::new(d.row, d.col);
+                let live_spill = sheet.spilled.contains(&key);
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
-                    || (was_spill && sheet.spilled.contains(&key))
+                    || (was_spill && live_spill)
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay(sheet, false, guard)
                 {
                     excluded.insert(i);
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
+                }
+                if live_spill || was_spill {
+                    touched_spilled = true;
                 }
                 d.replay_with_spill(sheet, false, was_spill.then_some(true), &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
@@ -1794,7 +1809,7 @@ impl TxAction {
             merge_conflict: false,
             total_touched,
         };
-        Some((applied, !deltas.is_empty() || !rich.is_empty()))
+        Some((applied, !deltas.is_empty() || !rich.is_empty(), touched_spilled))
     }
 
     fn apply_meta(
@@ -3534,7 +3549,7 @@ impl NumericSortAction {
 struct ForeignReferences {
     sheet: usize,
     identity: u64,
-    cells: Vec<(CellRef, Cell)>,
+    cells: Vec<(CellRef, Cell, bool)>,
     cf: Option<crate::cf::CfSheet>,
     dv: Option<Vec<crate::dv::DataValidation>>,
     charts: Option<crate::model::SharedList<crate::charts::Chart>>,
@@ -3638,7 +3653,7 @@ impl StructureSnapshot {
                 .filter_map(|key| {
                     let cell = old.get(key.row, key.col)?;
                     (cell.formula.is_some() && cell.formula.as_deref() != new.formula_of(key.row, key.col))
-                        .then(|| (key, cell.into_owned()))
+                        .then(|| (key, cell.into_owned(), old.is_declared_dynamic_formula(key.row, key.col)))
                 }).collect();
             let charts_changed = !chart_refs_match(&old.charts, &new.charts, false);
             if cells.is_empty() && !charts_changed { continue; }
@@ -3649,8 +3664,8 @@ impl StructureSnapshot {
                     cells: Vec::new(), cf: None, dv: None, charts: None, sparklines: None });
                 self.foreign.last_mut().unwrap()
             };
-            let known: HashSet<_> = scope.cells.iter().map(|(k, _)| *k).collect();
-            scope.cells.extend(cells.into_iter().filter(|(k, _)| !known.contains(k)));
+            let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
+            scope.cells.extend(cells.into_iter().filter(|(k, _, _)| !known.contains(k)));
             if charts_changed { scope.charts = Some(old.charts.clone()); }
         }
     }
@@ -3658,7 +3673,7 @@ impl StructureSnapshot {
     /// The original positions include formulas whose new text contains only #REF!.
     pub fn foreign_formula_positions(&self) -> impl Iterator<Item = (usize, Vec<(u32, u32)>)> + '_ {
         self.foreign.iter().filter(|scope| !scope.cells.is_empty()).map(|scope| {
-            (scope.sheet, scope.cells.iter().map(|(key, _)| (key.row, key.col)).collect())
+            (scope.sheet, scope.cells.iter().map(|(key, _, _)| (key.row, key.col)).collect())
         })
     }
 
@@ -3743,7 +3758,20 @@ impl StructureSnapshot {
                 ForeignReferences {
                     sheet: scope.sheet,
                     identity: sheet.identity,
-                    cells: scope.cells.iter().map(|(key, _)| (*key, sheet.get(key.row, key.col).map(|c| c.into_owned()).unwrap_or_default())).collect(),
+                    cells: scope
+                        .cells
+                        .iter()
+                        .map(|(key, _, _)| {
+                            (
+                                *key,
+                                sheet
+                                    .get(key.row, key.col)
+                                    .map(|c| c.into_owned())
+                                    .unwrap_or_default(),
+                                sheet.is_declared_dynamic_formula(key.row, key.col),
+                            )
+                        })
+                        .collect(),
                     cf: scope.cf.as_ref().map(|_| sheet.cf.clone()),
                     dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
                     charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
@@ -3878,9 +3906,10 @@ impl StructureSnapshot {
             && self.foreign.iter().all(|expected| {
                 let Some(sheet) = wb.sheets.get(expected.sheet) else { return false };
                 sheet.identity == expected.identity
-                    && expected.cells.iter().all(|(k, cell)| {
+                    && expected.cells.iter().all(|(k, cell, declared_dynamic)| {
                         let cur = sheet.get(k.row, k.col);
                         same_input(cur.as_deref(), (!cell.is_blank()).then_some(cell))
+                            && sheet.is_declared_dynamic_formula(k.row, k.col) == *declared_dynamic
                     })
                     && expected.cf.as_ref().is_none_or(|cf| &sheet.cf == cf)
                     && expected.dv.as_ref().is_none_or(|dv| &sheet.dv == dv)
@@ -4258,8 +4287,8 @@ fn restore_structure(
     wb.sheets[snap.sheet] = target;
     for foreign in &snap.foreign {
         let Some(sheet) = wb.sheets.get_mut(foreign.sheet) else { continue };
-        for (key, cell) in &foreign.cells {
-            sheet.set(key.row, key.col, cell.clone());
+        for (key, cell, declared_dynamic) in &foreign.cells {
+            sheet.set_with_dynamic_declaration(key.row, key.col, cell.clone(), *declared_dynamic);
             touched.push((foreign.sheet, key.row, key.col));
         }
         if let Some(cf) = &foreign.cf { sheet.cf = cf.clone(); sheet.cf_dirty = true; }
@@ -5456,8 +5485,9 @@ impl UndoStack {
                         crate::tx::TxDelta::CellBatch { overwritten_spills, .. }
                             if !overwritten_spills.is_empty()
                     );
-                    let (applied, keep) = action.apply_cell_batch(sheets, false, &mut guard)?;
-                    if has_overwritten_spills && !applied.touched.is_empty() {
+                    let (applied, keep, touched_spilled) =
+                        action.apply_cell_batch(sheets, false, &mut guard)?;
+                    if (has_overwritten_spills || touched_spilled) && !applied.touched.is_empty() {
                         self.last_needs_recalc = true;
                     }
                     if keep {
@@ -5686,8 +5716,9 @@ impl UndoStack {
                         crate::tx::TxDelta::CellBatch { overwritten_spills, .. }
                             if !overwritten_spills.is_empty()
                     );
-                    let (applied, keep) = action.apply_cell_batch(sheets, true, &mut guard)?;
-                    if has_overwritten_spills && !applied.touched.is_empty() {
+                    let (applied, keep, touched_spilled) =
+                        action.apply_cell_batch(sheets, true, &mut guard)?;
+                    if (has_overwritten_spills || touched_spilled) && !applied.touched.is_empty() {
                         self.last_needs_recalc = true;
                     }
                     if keep {
