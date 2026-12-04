@@ -330,6 +330,7 @@ fn recalc_structural_all_three_regimes_match_full_recalc() {
         style_name: "TableStyleMedium2".into(),
         totals_fns: Vec::new(),
         calculated_columns: calc_cols,
+        filter: None,
     });
 
     // Sheet 1 (Summary): cross-sheet refs + FORMULATEXT + structured Table ref + ROW().

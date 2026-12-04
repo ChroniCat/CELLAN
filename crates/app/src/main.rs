@@ -101,6 +101,8 @@ use error_opts::ErrorCheckOptions;
 #[cfg(test)]
 mod document_tests;
 #[cfg(test)]
+mod multi_table_filter_tests;
+#[cfg(test)]
 mod pivot_collab_sync_tests;
 #[cfg(test)]
 mod open_formula_tests;
@@ -1260,6 +1262,8 @@ struct FilterPopup {
     list: filter_choices::Choices,
     loading: Option<std::sync::mpsc::Receiver<filter_choices::Choices>>,
     source: (u64, u64, u64, (u32, u32, u32, u32)),
+    /// 同一区域在协作期间可能已被另一张表格接管。
+    source_table: Option<String>,
     column_snapshot: sheetcore::sort_filter::FilterColumn,
     initial_allows: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     changed_choices: std::sync::Arc<std::collections::HashMap<String, bool>>,
@@ -1288,6 +1292,7 @@ struct FilterPopup {
     meta_loading: Option<std::sync::mpsc::Receiver<sheetcore::sort_filter::ColumnFilterMeta>>,
     /// 日期树中已勾选的 (年, 月, 日) 叶子集合
     date_selected: std::collections::HashSet<(i32, u32, u32)>,
+    date_draft: filter_choices::DateDraft,
     /// 是否切换到按年/月/日树状筛选视图
     date_mode: bool,
     /// 是否展开「按颜色筛选」区块
@@ -4170,7 +4175,7 @@ impl SheetApp {
         self.tasks.open_path = Some(path.clone());
         self.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         self.status = format!("正在打开 {}…", path.display());
-        std::thread::spawn(move || {
+        open_formulas::spawn_calculation(tx.clone(), move || {
             // 所有可预见的损坏文件 / IO / ZIP / XML 错误均通过 `load_diag` 的 `Result::Err`
             // 传播为 `OpenMsg::Failed`；在 `panic = "unwind"` 下额外用 `catch_unwind` 收敛非预期 panic。
             #[cfg(panic = "unwind")]
@@ -4316,7 +4321,7 @@ impl SheetApp {
         self.tasks.open_path = Some(path.clone());
         self.tasks.open_ctrl = Some(document_tasks::OpenControl::new(ctrl));
         self.status = format!("正在解密 {}…", path.display());
-        std::thread::spawn(move || {
+        open_formulas::spawn_calculation(tx.clone(), move || {
             #[cfg(panic = "unwind")]
             let tx2 = tx.clone();
             let run_open = move || {
@@ -4410,7 +4415,7 @@ impl SheetApp {
         self.tasks.recalc_cancel = Some(cancel.clone());
         self.tasks.recalc_done = Some(done.clone());
         self.tasks.recalc_total = Some(total.clone());
-        std::thread::spawn(move || {
+        open_formulas::spawn_calculation(tx.clone(), move || {
             #[cfg(panic = "unwind")]
             let tx2 = tx.clone();
             let run_recalc = move || {
@@ -4965,10 +4970,10 @@ impl SheetApp {
                     }
                     // 无界面验收：SC_FILTER=1 打开后按当前区域启用筛选
                     if std::env::var("SC_FILTER").is_ok()
-                        && self.wb.sheet(self.sheet_idx).filter.is_none()
+                        && self.wb.sheet(self.sheet_idx).filters().next().is_none()
                     {
                         self.start_filter();
-                        eprintln!("[filter] range={:?}", self.wb.sheet(self.sheet_idx).filter.as_ref().map(|f| f.range));
+                        eprintln!("[filter] range={:?}", self.selected_filter().map(|f| f.range));
                     }
                     // 无界面验收：SC_SPARK=line|column|loss 按当前选区建一条迷你图
                     if let Ok(k) = std::env::var("SC_SPARK") {
@@ -5475,9 +5480,13 @@ impl SheetApp {
                                 .ok()
                                 .and_then(|v| v.parse().ok())
                                 .unwrap_or(0);
-                            if self.wb.sheet(self.sheet_idx).filter.is_none() {
+                            if self.wb.sheet(self.sheet_idx).filters().next().is_none() {
                                 self.start_filter();
                             }
+                            let sh = self.wb.sheet(self.sheet_idx);
+                            let target = sh.filter_at(self.sel.0, col)
+                                .or_else(|| sh.filters().find(|f| (f.range.1..=f.range.3).contains(&col)))
+                                .map(|f| f.range);
                             // SC_FILTER_CRIT="contains,甲" / "between,1,3"
                             if let Ok(spec) = std::env::var("SC_FILTER_CRIT") {
                                 let mut it = spec.split(',');
@@ -5509,7 +5518,7 @@ impl SheetApp {
                                     };
                                     {
                                         let sh = self.wb.sheet_mut(self.sheet_idx);
-                                        if let Some(f) = sh.filter.as_mut() {
+                                        if let Some(f) = target.and_then(|range| sh.filter_for_range_mut(range)) {
                                             f.criteria.insert(col, crit);
                                             f.allows.remove(&col);
                                         }
@@ -5524,13 +5533,17 @@ impl SheetApp {
                                     self.wb.dirty = true;
                                 }
                             }
-                            if let Some(f) = self.wb.sheet(self.sheet_idx).filter.clone() {
+                            if let Some(range) = target {
                                 let sh = self.wb.sheet(self.sheet_idx);
                                 let anchor = std::env::var("SC_FILTER_AT").ok().and_then(|s| {
                                     let (x, y) = s.split_once(',')?;
                                     Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
                                 }).unwrap_or(egui::pos2(240.0, 236.0));
-                                self.filter_popup = FilterPopup::open(sh, self.doc_gen, col, anchor);
+                                // Match the header dropdown's cascading counts and formatted labels.
+                                self.filter_popup = FilterPopup::open_for_range(
+                                    sh, &self.wb.styles, self.wb.date_system, self.doc_gen,
+                                    range, col, anchor, None,
+                                );
                                 if let Some(st) = self.filter_popup.as_mut() {
                                     st.search = std::env::var("SC_FILTER_Q").unwrap_or_default();
                                     st.ops_open = std::env::var("SC_FILTER_OPS").is_ok_and(|v| v == "1");
@@ -6137,7 +6150,7 @@ impl SheetApp {
                     };
                     eprintln!("[open] 后台重算完成 {n} 格");
                     if std::env::var("SC_FILTER").is_ok()
-                        && self.wb.sheet(self.sheet_idx).filter.is_none()
+                        && self.wb.sheet(self.sheet_idx).filters().next().is_none()
                     {
                         self.start_filter();
                     }
@@ -8629,6 +8642,9 @@ impl SheetApp {
                     .sheet_mut(*sheet)
                     .apply_structural_structure_only(op);
             }
+        }
+        for sheet in items.iter().map(|(sheet, _)| *sheet).collect::<std::collections::HashSet<_>>() {
+            self.wb.refresh_table_filter_rows(sheet);
         }
         self.history_planted = self.struct_history.len();
         self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -11323,11 +11339,23 @@ impl SheetApp {
         self.open_data_dlg_with_col(tab, None);
     }
 
+    fn selected_table_sort_range(&self) -> Option<grid::CellRect> {
+        let (r1, c1, r2, c2) = self.sel_rect();
+        self.wb.sheet(self.sheet_idx).tables.iter().find(|t| {
+            grid::rect_contains_cell(t.range, (r1, c1)) && grid::rect_contains_cell(t.range, (r2, c2))
+        }).and_then(|t| t.filter_range())
+    }
+
     fn open_data_dlg_with_col(&mut self, tab: u8, preferred_col: Option<u32>) {
         let orig_col = preferred_col.unwrap_or(self.sel.1);
         let raw = self.sel_rect();
+        let table = (tab == 0).then(|| self.selected_table_sort_range()).flatten();
         let (r1, c1, r2, c2) =
-            if tab == 0 && raw.0 == raw.2 && raw.1 == raw.3 {
+            if let Some(reg) = table {
+                self.sel = (reg.0, reg.1);
+                self.sel_end = (reg.2, reg.3);
+                reg
+            } else if tab == 0 && raw.0 == raw.2 && raw.1 == raw.3 {
                 let reg = sheetcore::sort_filter::current_region(
                     self.wb.sheet(self.sheet_idx),
                     raw.0,
@@ -11349,7 +11377,7 @@ impl SheetApp {
                     .unwrap_or((raw.0, raw.1, raw.0, raw.3.min(raw.1 + 255)))
             };
         let c2_ui = c2.min(c1 + 255);
-        let header = sheetcore::sort_filter::sort_header_rows(
+        let header = table.is_some() || sheetcore::sort_filter::sort_header_rows(
             self.wb.sheet(self.sheet_idx),
             (r1, c1, r2, c2_ui),
         ) > 0;
@@ -12141,6 +12169,8 @@ impl SheetApp {
                 t.display = cand;
             }
             sheet.tables_dirty = true;
+            // A cloned table with no filter was explicitly closed in its source.
+            sheet.filter_dirty = true;
         }
         // 图表对象：清空源部件路径，保存时按新图表写入独立 chartN.xml + drawingN.xml，并改写指向原表的引用
         if !sheet.charts.is_empty() {
@@ -12546,12 +12576,18 @@ impl SheetApp {
             seen.insert(base.to_lowercase());
             names[i] = base;
         }
+        let sh = self.wb.sheet(self.sheet_idx);
+        let overlaps = |(a, b, d, e)| a <= r2 && b <= c2 && d >= r1 && e >= c1;
+        if sh.tables.iter().any(|t| overlaps(t.range))
+            || sh.filter.as_ref().is_some_and(|f| overlaps(f.range) && f.range != (r1, c1, r2, c2))
+        {
+            self.status = "新表格不能与现有表格或其他筛选区域重叠".into();
+            return;
+        }
         let existing: std::collections::HashSet<String> = self
-            .wb
-            .sheet(self.sheet_idx)
-            .tables
-            .iter()
-            .map(|t| t.name.to_lowercase())
+            .wb.sheets.iter()
+            .flat_map(|sh| sh.tables.iter())
+            .flat_map(|t| [t.name.to_lowercase(), t.display.to_lowercase()])
             .collect();
         let mut n = 1usize;
         while existing.contains(&format!("table{n}")) {
@@ -12569,6 +12605,7 @@ impl SheetApp {
             style_name: "TableStyleMedium2".into(),
             totals_fns: Vec::new(),
             calculated_columns: Default::default(),
+            filter: None,
         };
         let si = self.sheet_idx;
         let before_tables = self.wb.sheet(si).tables.clone();
@@ -12576,10 +12613,13 @@ impl SheetApp {
         let before_hidden = self.wb.sheet(si).hidden_rows.clone();
         {
             let sh = self.wb.sheet_mut(si);
+            sh.separate_table_filter();
             sh.tables.push(t);
             sh.tables_dirty = true;
-            // Excel 建表默认带筛选按钮
-            sh.filter = Some(sheetcore::sort_filter::Filter::new(r1, c1, r2, c2));
+            let range = (r1, c1, r2, c2);
+            if sh.filter_for_range(range).is_none() {
+                sh.set_table_filter(&name, range, Some(sheetcore::sort_filter::Filter::new(r1, c1, r2, c2)));
+            }
             sh.filter_dirty = true;
             sh.bump_display_style_revision();
         }
@@ -14318,6 +14358,13 @@ impl SheetApp {
         self.find.record_history();
         let si = self.sheet_idx;
         let (r, c) = self.sel;
+        // 结果跳转会锁定原选区。用户随后可在非模态窗口外移动活动格。
+        if self.find.scope == 2
+            && !self.find_rects().iter().any(|&rect| grid::rect_contains_cell(rect, (r, c)))
+        {
+            self.find_next(false);
+            return;
+        }
         if self.find.skip_hidden {
             let sh = self.wb.sheet(si);
             if sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r) {
@@ -14406,11 +14453,7 @@ impl SheetApp {
         }
         self.find.record_history();
         if self.find.in_comments {
-            if self.find.use_wildcards {
-                self.replace_all_comments_with_opts();
-            } else {
-                self.replace_all_comments();
-            }
+            self.replace_all_comments_with_opts();
             return;
         }
         // 后台查找完成后在当前文档一次提交，生成单个撤销步骤。
@@ -14463,7 +14506,7 @@ impl SheetApp {
                     note_changed = true;
                 }
             }
-        } else if let Some(ref mut n) = new_note {
+        } else if old_thread.is_none() && let Some(ref mut n) = new_note {
             let next = replace_one(&n.text);
             if next != n.text {
                 n.text = next;
@@ -14579,133 +14622,6 @@ impl SheetApp {
             Vec::new(),
         );
         Ok(true)
-    }
-
-    /// 支持通配符（`SearchOpts`）的批量批注/线程「全部替换」（单步撤销 + 写前检查 + 协作广播）。
-    fn replace_all_comments_with_opts(&mut self) -> usize {
-        let needle = self.find.find.clone();
-        if needle.is_empty() {
-            return 0;
-        }
-        let replace = self.find.replace.clone();
-        let opts = self.search_opts();
-        let hits = self.find_hits();
-        if hits.is_empty() {
-            self.status = format!("未找到包含「{needle}」的批注");
-            return 0;
-        }
-        let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
-            std::collections::BTreeMap::new();
-        for h in hits {
-            by_sheet.entry(h.sheet).or_default().push((h.row, h.col));
-        }
-        let replace_one = |src: &str| sheetcore::search::replace_with_opts(src, &needle, &replace, &opts);
-        let changes_thread = by_sheet.iter().any(|(&si, coords)| {
-            coords.iter().any(|&(r, c)| {
-                self.wb
-                    .sheet(si)
-                    .threads
-                    .get(&sheetcore::model::CellRef::new(r, c))
-                    .is_some_and(|tc| tc.entries.iter().any(|entry| replace_one(&entry.text) != entry.text))
-            })
-        });
-        if !self.thread_change_allowed(changes_thread) {
-            return 0;
-        }
-        let mut total = 0usize;
-        for (si, mut coords) in by_sheet {
-            coords.sort_unstable();
-            coords.dedup();
-            if !self.write_preflight_on(si, &coords, "全部替换批注") {
-                continue;
-            }
-            let mut note_diffs = Vec::new();
-            let mut thread_diffs = Vec::new();
-            {
-                let sh = self.wb.sheet_mut(si);
-                for &(r, c) in &coords {
-                    let key = sheetcore::model::CellRef::new(r, c);
-                    let old_note = sh.notes.get(&key).cloned();
-                    let old_thread = sh.threads.get(&key).cloned();
-                    let mut new_thread = old_thread.clone();
-                    let mut tc_changed = false;
-                    if let Some(ref mut tc) = new_thread {
-                        for e in &mut tc.entries {
-                            let next = replace_one(&e.text);
-                            if next != e.text {
-                                e.text = next;
-                                tc_changed = true;
-                            }
-                        }
-                    }
-                    let mut new_note = old_note.clone();
-                    let mut n_changed = false;
-                    if tc_changed {
-                        if let Some(ref tc) = new_thread {
-                            let updated = sheetcore::notes::Note {
-                                r,
-                                c,
-                                text: tc.summary_text(),
-                                author: tc.root_author().to_string(),
-                            };
-                            if new_note.as_ref() != Some(&updated) {
-                                new_note = Some(updated);
-                                n_changed = true;
-                            }
-                        }
-                    } else if let Some(ref mut n) = new_note {
-                        let next = replace_one(&n.text);
-                        if next != n.text {
-                            n.text = next;
-                            n_changed = true;
-                        }
-                    }
-                    if n_changed || tc_changed {
-                        total += 1;
-                        if n_changed && let Some(ref n) = new_note {
-                            sh.notes.insert(key, n.clone());
-                            note_diffs.push(((r, c), old_note, Some(n.clone())));
-                        }
-                        if tc_changed && let Some(ref tc) = new_thread {
-                            sh.threads.insert(key, tc.clone());
-                            thread_diffs.push(((r, c), old_thread, Some(tc.clone())));
-                        }
-                    }
-                }
-                if !note_diffs.is_empty() {
-                    sh.notes_dirty = true;
-                }
-                if !thread_diffs.is_empty() {
-                    sh.threads_dirty = true;
-                }
-                if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                    sh.bump_display_style_revision();
-                }
-            }
-            if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
-                let focus = (si, coords[0].0, coords[0].1);
-                self.commit_meta_tx(
-                    "全部替换批注",
-                    focus,
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        notes: note_diffs,
-                        threads: thread_diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            }
-        }
-        if total > 0 {
-            self.status = format!("已在 {total} 条批注中完成替换");
-        } else {
-            self.status = format!("未在批注中找到可替换的「{needle}」");
-        }
-        total
     }
 
     // ===== 工作表 =====
@@ -15105,6 +15021,9 @@ impl SheetApp {
         if self.editing.is_some() || self.waiting_for_shared_snapshot() {
             return false;
         }
+        if self.undo.next_changes_table_filter(redo) && self.table_filter_sync_unavailable() {
+            return false;
+        }
         if redo && (self.net.is_some() || self.room_lost) {
             if let Some(submitted) = self.replay_local_image_in_room() { return submitted; }
         }
@@ -15203,7 +15122,15 @@ impl SheetApp {
                             self.wb
                                 .sheets
                                 .get(*idx)
-                                .is_some_and(|cur| cur.identity == sh.identity)
+                                .is_some_and(|cur| {
+                                    use sheetcore::pivot_sync::pivot_sheet_removal_digest;
+                                    cur.identity == sh.identity
+                                        && pivot_sheet_removal_digest(&self.wb, *idx, sh)
+                                            .is_some_and(|expected| {
+                                                pivot_sheet_removal_digest(&self.wb, *idx, cur)
+                                                    == Some(expected)
+                                            })
+                                })
                         })
                 } else {
                     let mut sim: Vec<String> = self
@@ -15356,6 +15283,11 @@ impl SheetApp {
         self.sel_end = (row, col);
         self.nav_rect = None;
 
+        if applied.touched_count() > 0 && self.wb.sheets.get(sheet).is_some_and(|sh| {
+            !sh.tables.is_empty() && sh.filters().any(|f| f.has_any_active())
+        }) {
+            self.recalc_filter_hidden_on(sheet);
+        }
         // 重算受影响格子（纯行高/列宽调整无公式与数值变化，无需重算整簿）并走统一后处理
         let pure_size_undo = applied.structural
             && applied.touched_count() == 0
@@ -15401,8 +15333,19 @@ impl SheetApp {
                 for (sheet, rect, on) in applied.merge_changes.iter() {
                     net.broadcast_merge(*sheet, *rect, *on);
                 }
-                for (sheet, kind) in meta_sync {
-                    net.broadcast_sheet_meta(sheet, kind);
+            }
+            for (sheet, kind) in meta_sync {
+                let table = match &kind {
+                    sheetcore::sync::SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
+                    _ => None,
+                };
+                if self.net.as_ref().is_some_and(|n| n.broadcast_sheet_meta(sheet, kind))
+                    && let Some((name, range)) = table
+                {
+                    self.mark_table_filter_synced(sheet, &name, range);
+                    if was_shared_only && self.is_delegated_collab_client() {
+                        self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    }
                 }
             }
         }
@@ -18724,6 +18667,7 @@ impl SheetApp {
                     target,
                     before_sel,
                     before_sel_end,
+                    self.nav_rect,
                     &before_extra,
                 );
                 return true;
@@ -18787,11 +18731,12 @@ impl SheetApp {
         cut: grid::CellRect,
         before_sel: (u32, u32),
         before_sel_end: (u32, u32),
+        before_nav_rect: Option<grid::CellRect>,
         before_extra: &[grid::CellRect],
     ) {
         let mut remaining = grid::subtract_rect_from_all(before_rects, cut);
         if remaining.is_empty() {
-            self.nav_rect = None;
+            self.nav_rect = before_nav_rect;
             self.sel = before_sel;
             self.sel_end = before_sel_end;
             self.extra_sel = before_extra.to_vec();
@@ -30025,7 +29970,15 @@ fn clear_selection(&mut self) {
             .names
             .iter()
             .any(|(n, _, _)| n.eq_ignore_ascii_case(t));
-        if is_defined_name || self.is_dv_list_ref(t) {
+        // OOXML stores formulas without the editor's leading '='. Commas inside
+        // a function call are arguments, while top-level commas delimit choices.
+        let is_dynamic = t.contains('(')
+            && sheetcore::dv::inline_list_literal(t).is_none()
+            && matches!(
+                sheetcore::formula::parse(t),
+                Ok(sheetcore::formula::Node::Func(..) | sheetcore::formula::Node::DynRange(..))
+            );
+        if is_defined_name || self.is_dv_list_ref(t) || is_dynamic {
             return t.to_string();
         }
         format!("\"{}\"", t.replace('，', ","))
@@ -31304,6 +31257,10 @@ impl SheetApp {
 
     /// UI 入口（功能区/右键菜单）：局部列周围有相邻数据时按 WPS 弹出「排序提醒」，否则直接排序。
     pub(crate) fn request_sort(&mut self, col: u32, asc: bool) {
+        if self.selected_table_sort_range().is_some() {
+            self.do_sort(col, asc);
+            return;
+        }
         if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
             if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
                 return;
@@ -31323,6 +31280,10 @@ impl SheetApp {
     /// UI 入口（功能区/右键菜单「自定义排序…」）：局部列周围有相邻数据时先弹 WPS「排序提醒」。
     pub(crate) fn request_multi_sort(&mut self) {
         let orig_col = self.sel.1;
+        if self.selected_table_sort_range().is_some() {
+            self.open_data_dlg_with_col(0, Some(orig_col));
+            return;
+        }
         if let Some((current_rect, expanded_rect)) = self.sort_warn_candidates() {
             if !self.check_sort_outside_pivots(self.sheet_idx, current_rect) {
                 return;
@@ -31340,6 +31301,12 @@ impl SheetApp {
     }
 
     fn do_sort(&mut self, col: u32, asc: bool) {
+        if let Some((top, left, bottom, right)) = self.selected_table_sort_range() {
+            if (left..=right).contains(&col) {
+                self.sort_region_data_only((top + 1, left, bottom, right), col, asc);
+            }
+            return;
+        }
         let (r, c) = self.sel;
         let sheet = self.wb.sheet(self.sheet_idx);
         let bounded = (self.sel != self.sel_end)
@@ -31376,46 +31343,113 @@ impl SheetApp {
         self.run_reorder(data_region, data_reorder::Operation::Rows { col, asc, detect_header: false });
     }
 
-    /// 只清除筛选条件：保留筛选器（表头箭头仍在），恢复被筛选隐藏的行；
-    /// 手动隐藏的 hidden_rows_user 不能被一并取消。
+    fn selected_filter(&self) -> Option<&sheetcore::sort_filter::Filter> {
+        let sh = self.wb.sheet(self.sheet_idx);
+        sh.filter_at(self.sel.0, self.sel.1).or_else(|| {
+            let table = sh.tables.iter().find(|t| grid::rect_contains_cell(t.range, self.sel))?;
+            sh.filter_for_range(table.filter_range()?)
+        }).or_else(|| {
+            // Keep worksheet commands available outside a regular range. Never
+            // clear an unrelated ListObject just because it occupies the legacy slot.
+            sh.filter.as_ref().filter(|f| !sh.tables.iter().any(|t| {
+                t.filter_range() == Some(f.range) || grid::rect_contains_cell(t.range, self.sel)
+            }))
+        })
+    }
+
+    fn table_filter_sync_unavailable(&mut self) -> bool {
+        if self.room_lost || self.in_snapshot || self.net.as_ref().is_some_and(|n| !n.is_live()) {
+            self.status = "请等待协作连接和快照同步完成后再修改表格筛选".into();
+            return true;
+        }
+        if self.net.as_ref().is_some_and(|n| !n.supports_table_filters()) {
+            self.status = "当前协作房间版本不支持同步表格筛选，请升级后再试".into();
+            return true;
+        }
+        false
+    }
+
+    fn block_unsynced_filter_edit(&mut self, range: grid::CellRect, label: &str) -> bool {
+        if self.wb.sheet(self.sheet_idx).tables.iter().any(|t| t.filter_range() == Some(range)) {
+            return self.table_filter_sync_unavailable();
+        }
+        self.block_unsynced_guest_edit(label)
+    }
+
     fn clear_filter_criteria(&mut self) -> bool {
         let si = self.sheet_idx;
-        let Some(f) = self.wb.sheet(si).filter.as_ref() else {
-            self.status = "当前工作表没有筛选".into();
+        let Some(f) = self.selected_filter() else {
+            self.status = "请选择需要清除筛选条件的区域".into();
             return false;
         };
         if !f.has_any_active() {
             self.status = "当前没有活动的筛选条件".into();
             return false;
         }
-        let before_filter = self.wb.sheet(si).filter.clone();
+        let range = f.range;
+        if self.block_unsynced_filter_edit(range, "清除筛选条件") { return false; }
         let before_hidden = self.wb.sheet(si).hidden_rows.clone();
-        if let Some(f) = self.wb.sheet_mut(si).filter.as_mut() {
-            f.clear_all_criteria();
-        }
-        self.wb.sheet_mut(si).filter_dirty = true;
+        let Some(filter) = self.wb.sheet_mut(si).filter_for_range_mut(range) else { return false };
+        let before_filter = filter.clone();
+        filter.clear_all_criteria();
         self.recalc_filter_hidden();
-        let after_filter = self.wb.sheet(si).filter.clone();
-        let after_hidden = self.wb.sheet(si).hidden_rows.clone();
-        if before_filter != after_filter || before_hidden != after_hidden {
-            self.commit_meta_tx(
-                "清除筛选条件",
-                (si, self.sel.0, self.sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    filter: Some((before_filter, after_filter, before_hidden, after_hidden)),
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                Vec::new(),
-            );
-        } else {
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.tasks.last_edit = Some(std::time::Instant::now());
-        }
+        if !self.record_filter_undo_for_range("清除筛选条件", Some(before_filter), before_hidden, range) { return false; }
         self.status = "已清除筛选条件（筛选箭头保留）".into();
+        true
+    }
+
+    fn record_filter_undo_for_range(
+        &mut self,
+        label: &str,
+        before: Option<sheetcore::sort_filter::Filter>,
+        before_hidden: sheetcore::layout::HiddenIndices,
+        range: grid::CellRect,
+    ) -> bool {
+        let si = self.sheet_idx;
+        let sh = self.wb.sheet(si);
+        let Some(table) = sh.tables.iter().find(|t| t.filter_range() == Some(range)) else {
+            self.record_filter_undo(label, before, before_hidden);
+            return true;
+        };
+        let name = table.name.clone();
+        let after = sh.filter_for_range(range).cloned();
+        if before == after { return true; }
+        let after_hidden = sh.hidden_rows.clone();
+        let shared = self.only_shared_cell_edits();
+        // Queue the operation before adding it to history. A failed queue (for
+        // example an oversized list) must not create an unsynced guest edit.
+        if let Some(net) = &self.net {
+            let change = sheetcore::sync::SheetMetaKind::table_filter(
+                &name, range, before.as_ref(), after.as_ref(),
+            );
+            if !net.broadcast_sheet_meta(si, change) {
+                let sh = self.wb.sheet_mut(si);
+                sh.set_table_filter(&name, range, before);
+                sh.hidden_rows = before_hidden;
+                self.recalc_after_filter_visibility_change(si);
+                self.status = "表格筛选未能同步，已保留原条件。请检查连接或缩小筛选列表".into();
+                return false;
+            }
+        }
+        self.commit_meta_tx(
+            label,
+            (si, range.0, range.1),
+            sheetcore::undo::MetaEdit {
+                sheet: si,
+                filter_table: Some((name.clone(), range)),
+                filter: Some((before, after, before_hidden, after_hidden)),
+                ..Default::default()
+            },
+            sheetcore::tx::RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+        if self.net.is_some() {
+            self.mark_table_filter_synced(si, &name, range);
+            if shared && self.is_delegated_collab_client() {
+                self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            }
+        }
         true
     }
 
@@ -31446,9 +31480,9 @@ impl SheetApp {
     }
 
     /// 格式化当前筛选统计：「已筛选：找到 X / Y 条记录」
-    fn filter_match_summary(&self) -> Option<String> {
+    fn filter_match_summary_for_range(&self, range: grid::CellRect) -> Option<String> {
         let sh = self.wb.sheet(self.sheet_idx);
-        let f = sh.filter.as_ref()?;
+        let f = sh.filter_for_range(range)?;
         if !f.has_any_active() {
             return None;
         }
@@ -31472,28 +31506,29 @@ impl SheetApp {
 
     /// 关闭筛选：移除筛选器和箭头，只恢复筛选隐藏行，不动手动隐藏行。
     fn disable_filter(&mut self) -> bool {
-        if self.wb.sheet(self.sheet_idx).filter.is_none() {
-            self.status = "当前工作表没有筛选".into();
+        let Some(before) = self.selected_filter().cloned() else {
+            self.status = "请选择需要关闭筛选的区域".into();
             return false;
-        }
-        let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
-        let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
-        {
-            let sh = self.wb.sheet_mut(self.sheet_idx);
+        };
+        let range = before.range;
+        if self.block_unsynced_filter_edit(range, "关闭筛选") { return false; }
+        let sh = self.wb.sheet_mut(self.sheet_idx);
+        let before_hidden = sh.hidden_rows.clone();
+        if let Some(name) = sh.tables.iter().find(|t| t.filter_range() == Some(range)).map(|t| t.name.clone()) {
+            sh.set_table_filter(&name, range, None);
+        } else {
             sh.filter = None;
             sh.filter_dirty = true;
         }
         self.recalc_filter_hidden();
-        self.record_filter_undo("关闭筛选", before_filter, before_hidden);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
+        if !self.record_filter_undo_for_range("关闭筛选", Some(before), before_hidden, range) { return false; }
         self.status = "已关闭筛选（箭头已移除）".into();
         true
     }
 
     /// 按当前条件重新计算筛选隐藏行，不动手动隐藏行。
     fn reapply_filter(&mut self) -> bool {
-        if self.wb.sheet(self.sheet_idx).filter.is_none() {
+        if self.wb.sheet(self.sheet_idx).filters().next().is_none() {
             self.status = "当前工作表没有筛选".into();
             return false;
         }
@@ -31506,28 +31541,40 @@ impl SheetApp {
     }
 
     fn start_filter(&mut self) {
-        if self.prot_denied(sheetcore::protection::ProtOp::AutoFilter, "使用自动筛选")
-            || self.block_unsynced_guest_edit("自动筛选")
-        {
-            return;
-        }
-        // 已在这个筛选区域内（含纵向合并跨入表头行的列头如 A1:A2）：再点一次就关闭筛选（Excel 的“筛选”是开关）
-        let inside = {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let (sr1, sc1, sr2, sc2) = self.sel_rect();
-            sh.filter
-                .as_ref()
-                .map(|f| {
-                    let (fr1, fc1, fr2, fc2) = f.range;
-                    sr2 >= fr1 && sr1 <= fr2 && sc2 >= fc1 && sc1 <= fc2
-                })
-                .unwrap_or(false)
-        };
-        if inside {
-            self.disable_filter();
+        if self.prot_denied(sheetcore::protection::ProtOp::AutoFilter, "使用自动筛选") {
             return;
         }
         let (r, c) = self.sel;
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.filter_at(r, c).is_some() || sh.tables.iter().any(|t| {
+            grid::rect_contains_cell(t.range, (r, c)) &&
+                t.filter_range().is_some_and(|range| sh.filter_for_range(range).is_some())
+        }) {
+            self.disable_filter();
+            return;
+        }
+        if let Some((name, range)) = sh.tables.iter()
+            .find(|t| grid::rect_contains_cell(t.range, (r, c)))
+            .and_then(|t| Some((t.name.clone(), t.filter_range()?)))
+        {
+            if self.block_unsynced_filter_edit(range, "启用表格筛选") { return; }
+            let sh = self.wb.sheet_mut(self.sheet_idx);
+            let before_hidden = sh.hidden_rows.clone();
+            let f = sheetcore::sort_filter::Filter::new(range.0, range.1, range.2, range.3);
+            sh.set_table_filter(&name, range, Some(f));
+            if !self.record_filter_undo_for_range("启用表格筛选", None, before_hidden, range) { return; }
+            self.status = format!("已启用表格 {name} 的筛选");
+            return;
+        }
+        let (sr1, sc1, sr2, sc2) = self.sel_rect();
+        if self.selected_filter().is_some_and(|f| {
+            let (fr1, fc1, fr2, fc2) = f.range;
+            sr2 >= fr1 && sr1 <= fr2 && sc2 >= fc1 && sc1 <= fc2
+        }) {
+            self.disable_filter();
+            return;
+        }
+        if self.block_unsynced_guest_edit("自动筛选") { return; }
         if self.cell_in_any_pivot(self.sheet_idx, r, c) {
             self.status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
             return;
@@ -31548,11 +31595,20 @@ impl SheetApp {
             self.status = "区域太小，无法筛选".into();
             return;
         }
-        let before_filter = self.wb.sheet(self.sheet_idx).filter.clone();
-        let before_hidden = self.wb.sheet(self.sheet_idx).hidden_rows.clone();
         let sheet = self.wb.sheet_mut(self.sheet_idx);
+        if sheet.tables.iter().any(|t| {
+            let (a,b,d,e) = t.range;
+            a <= r2 && b <= c2 && d >= r1 && e >= c1
+        }) {
+            self.status = "普通筛选区域不能与已有表格重叠".into();
+            return;
+        }
+        sheet.separate_table_filter();
+        let before_filter = sheet.filter.clone();
+        let before_hidden = sheet.hidden_rows.clone();
         sheet.filter = Some(sheetcore::sort_filter::Filter::new(r1, c1, r2, c2));
         sheet.filter_dirty = true;
+        self.recalc_filter_hidden();
         self.record_filter_undo("启用自动筛选", before_filter, before_hidden);
         self.clear_notice_tag("filter_err");
         self.wb.dirty = true;
@@ -31569,13 +31625,14 @@ impl SheetApp {
         let Some(sheet) = self.wb.sheets.get(sheet_idx) else {
             return;
         };
-        if sheet.filter.is_none() && sheet.hidden_rows.is_empty() {
+        if sheet.filters().next().is_none() && sheet.hidden_rows.is_empty() {
             return;
         }
-        let hidden = sheet
-            .filter
-            .as_ref()
-            .map(|f| {
+        let shared = self.only_shared_cell_edits();
+        let hidden = if sheet.tables.iter().any(|t| t.filter.is_some()) {
+            sheet.filtered_rows(&self.wb.styles, self.wb.date_system)
+        } else {
+            sheet.filter.as_ref().map(|f| {
                 let needs_rich = !f.date_groups.is_empty()
                     || !f.color_filters.is_empty()
                     || !f.multi_color_filters.is_empty()
@@ -31600,7 +31657,8 @@ impl SheetApp {
                     )
                 }
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+        };
         let sh = self.wb.sheet_mut(sheet_idx);
         let visibility_changed = sh.hidden_rows != hidden;
         if visibility_changed {
@@ -31610,6 +31668,9 @@ impl SheetApp {
         self.doc_gen = self.doc_gen.wrapping_add(1);
         if visibility_changed {
             self.recalc_after_filter_visibility_change(sheet_idx);
+        }
+        if shared && self.is_delegated_collab_client() && !self.room_lost {
+            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
         }
     }
 
@@ -33782,7 +33843,7 @@ impl SheetApp {
             let trimmed = cleaned.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
-        let header_row = sh.filter.as_ref().map(|f| f.range.0).unwrap_or(0);
+        let header_row = sh.filter_at(row, col).map(|f| f.range.0).unwrap_or(0);
         let col_header = if row > header_row {
             display_at(header_row, col)
         } else {
@@ -34561,11 +34622,9 @@ impl SheetApp {
     /// 动态计算单元格右键菜单各行灰态（保留 Excel 365 固定顺序与高度，不可用项置灰禁用而非隐藏）
     pub(crate) fn cell_ctx_menu_rows(&self) -> Vec<CtxRow> {
         let sh = self.wb.sheet(self.sheet_idx);
-        let has_filter = sh.filter.is_some();
-        let filter_has_criteria = sh
-            .filter
-            .as_ref()
-            .is_some_and(|f| f.has_any_active());
+        let current = self.selected_filter();
+        let has_filter = current.is_some();
+        let filter_has_criteria = current.is_some_and(|f| f.has_any_active());
         let blocked = self.is_edit_blocked();
         let paste_ok = self.has_pasteable_clip() && !blocked;
         let merge_ok = self.can_merge_selection() && !blocked;

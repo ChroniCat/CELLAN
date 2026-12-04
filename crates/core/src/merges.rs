@@ -209,7 +209,15 @@ fn parse_layout(xml: &str) -> SheetLayout {
     parse_layout_with_dxfs(xml, &[])
 }
 
-fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
+pub(crate) fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
+    parse_layout_with_filter_range(xml, dxfs, None)
+}
+
+pub(crate) fn parse_layout_with_filter_range(
+    xml: &str,
+    dxfs: &[crate::cf::Dxf],
+    table_range: Option<(u32, u32, u32, u32)>,
+) -> SheetLayout {
     #[inline]
     fn attr_cow<'a>(raw: &'a str) -> std::borrow::Cow<'a, str> {
         if raw.as_bytes().contains(&b'&') {
@@ -220,16 +228,18 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
     }
     let mut out = SheetLayout::default();
     let mut merges_vec: Vec<MergeRect> = Vec::new();
-    let mut af_range: Option<(u32, u32, u32, u32)> = None;
+    let mut af_range = table_range;
     let mut cur_col: Option<u32> = None;
     let mut af_criteria: std::collections::HashMap<u32, crate::sort_filter::Criterion> =
         std::collections::HashMap::new();
     let mut af_allows: std::collections::HashMap<u32, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
+    let mut af_lists = std::collections::HashSet::new();
     let mut af_date_groups: std::collections::HashMap<u32, Vec<crate::sort_filter::DateGroupItem>> =
         std::collections::HashMap::new();
     let mut af_color_filters: std::collections::HashMap<u32, crate::sort_filter::ColorFilter> =
         std::collections::HashMap::new();
+    let mut af_multi_colors = std::collections::HashMap::new();
     let mut af_top_filters: std::collections::HashMap<u32, crate::sort_filter::TopFilter> =
         std::collections::HashMap::new();
     let mut af_dynamic_filters: std::collections::HashMap<u32, crate::sort_filter::DynamicFilter> =
@@ -454,7 +464,7 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                             }
                         }
                     }
-                } else if name.ends_with("autoFilter") {
+                } else if name.ends_with("autoFilter") && table_range.is_none() {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref().ends_with("ref") {
                             let v = crate::model::xml_unescape(&a.value.to_string());
@@ -465,9 +475,13 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                     }
                 } else if name.ends_with("filterColumn") {
                     cur_custom_and = false;
+                    cur_col = None;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref().ends_with("colId") {
-                            cur_col = crate::model::xml_unescape(&a.value.to_string()).parse().ok();
+                            cur_col = crate::model::xml_unescape(&a.value.to_string()).parse().ok()
+                                .filter(|&col| af_range.is_some_and(|(_, left, _, right)| {
+                                    left.checked_add(col).is_some_and(|absolute| absolute <= right)
+                                }));
                         }
                     }
                 } else if name.ends_with("customFilters") {
@@ -638,6 +652,7 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                     if let (Some(col), Some(range)) = (cur_col, af_range)
                         && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)
                     {
+                        af_lists.insert(key);
                         for a in e.attributes().flatten() {
                             if a.key.as_ref().ends_with("blank") {
                                 let v = crate::model::xml_unescape(&a.value.to_string());
@@ -697,11 +712,14 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                     {
                         let mut dxf_id: Option<usize> = None;
                         let mut cell_color = true;
+                        let mut colors = None;
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
                             let v = crate::model::xml_unescape(&a.value.to_string());
                             if k.ends_with("dxfId") {
                                 dxf_id = v.parse().ok();
+                            } else if k == "cln:colors" {
+                                colors = serde_json::from_str::<Vec<crate::sort_filter::ColorFilter>>(&v).ok();
                             } else if k.ends_with("cellColor") {
                                 cell_color = v != "0" && !v.eq_ignore_ascii_case("false");
                             }
@@ -718,6 +736,12 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
                             }
                         } else if let Some(rgb) = dxf_id.and_then(|id| dxfs.get(id)).and_then(|d| d.color) {
                             af_color_filters.insert(key, crate::sort_filter::ColorFilter::Font(rgb));
+                        }
+                        // An external editor may have changed the standard color.
+                        if let Some(colors) = colors
+                            && colors.len() > 1 && colors.first() == af_color_filters.get(&key)
+                        {
+                            af_multi_colors.insert(key, colors);
                         }
                     }
                 } else if name.ends_with("pane") {
@@ -754,10 +778,19 @@ fn parse_layout_with_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> SheetLayout {
     }
     if let Some(range) = af_range {
         let mut f = crate::sort_filter::Filter::new(range.0, range.1, range.2, range.3);
+        // An empty list selects no values. Date-only lists use their own predicate.
+        for key in af_lists {
+            if !af_date_groups.contains_key(&key) {
+                af_allows.entry(key).or_default();
+            }
+        }
         f.allows = af_allows.into();
         f.criteria = af_criteria;
         f.date_groups = af_date_groups;
         f.color_filters = af_color_filters;
+        for (col, colors) in af_multi_colors {
+            f.set_col_colors(col, colors);
+        }
         f.top_filters = af_top_filters;
         f.dynamic_filters = af_dynamic_filters;
         out.filter = Some(f);

@@ -1117,7 +1117,7 @@ impl SheetApp {
                     note_changed = true;
                 }
             }
-        } else if let Some(ref mut n) = new_note {
+        } else if old_thread.is_none() && let Some(ref mut n) = new_note {
             let next = replace_one(&n.text);
             if next != n.text {
                 n.text = next;
@@ -1215,140 +1215,112 @@ impl SheetApp {
         Ok(true)
     }
 
-    /// 批量替换范围内全部命中的批注正文（支持传统批注与线程回复，单步可撤销 + 协作广播）
-    pub(crate) fn replace_all_comments(&mut self) -> usize {
+    /// 普通与通配符替换共用预检。所有替换结果通过大小检查后才发送并写入。
+    pub(super) fn replace_all_comments_with_opts(&mut self) -> usize {
         let needle = self.find.find.clone();
         if needle.is_empty() {
             return 0;
         }
+        let opts = self.search_opts();
         let replace = self.find.replace.clone();
-        let whole_cell = self.find.whole_cell;
-        let match_case = self.find.match_case;
-        let hits = self.find_hits();
-        if hits.is_empty() {
-            self.status = format!("未找到包含「{needle}」的批注");
-            return 0;
-        }
-        let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
-            std::collections::BTreeMap::new();
-        for h in hits {
-            by_sheet.entry(h.sheet).or_default().push((h.row, h.col));
-        }
-        let replace_one = |src: &str| -> String {
-            if whole_cell {
-                let eq = if match_case {
-                    src == needle
-                } else {
-                    src.to_lowercase() == needle.to_lowercase()
-                };
-                if eq {
-                    replace.clone()
-                } else {
-                    src.to_string()
+        let replace_one = |src: &str| sheetcore::search::replace_with_opts(src, &needle, &replace, &opts);
+        let mut by_sheet = std::collections::BTreeMap::<usize, Vec<_>>::new();
+        for hit in self.find_hits() {
+            let (si, r, c) = (hit.sheet, hit.row, hit.col);
+            let key = CellRef::new(r, c);
+            let sh = self.wb.sheet(si);
+            let old_note = sh.notes.get(&key).cloned();
+            let old_thread = sh.threads.get(&key).cloned();
+            let mut new_thread = old_thread.clone();
+            let new_note = if let Some(tc) = &mut new_thread {
+                for entry in &mut tc.entries {
+                    entry.text = replace_one(&entry.text);
                 }
+                if Some(&*tc) == old_thread.as_ref() {
+                    continue;
+                }
+                if !self.thread_change_allowed(true)
+                    || !self.thread_edit_fits(old_thread.as_ref(), Some(tc))
+                {
+                    return 0;
+                }
+                let texts: Vec<_> = tc.entries.iter().map(|e| e.text.as_str()).collect();
+                let authors: Vec<_> = tc.entries.iter().map(|e| e.author.as_str()).collect();
+                if let Err(err) = Self::validate_thread_limits(tc.entries.len(), &texts, &authors) {
+                    self.status = err;
+                    return 0;
+                }
+                tc.summary_note()
+            } else if let Some(mut note) = old_note.clone() {
+                let next = replace_one(&note.text);
+                if next == note.text {
+                    continue;
+                }
+                if let Err(err) = Self::validate_thread_limits(0, &[&next], &[&note.author]) {
+                    self.status = err;
+                    return 0;
+                }
+                note.text = next;
+                note
             } else {
-                sheetcore::search::replace_in_text(src, &needle, &replace, match_case)
-            }
-        };
-
-        let changes_thread = by_sheet.iter().any(|(&si, coords)| coords.iter().any(|&(r, c)|
-            self.wb.sheet(si).threads.get(&CellRef::new(r, c)).is_some_and(|tc|
-                tc.entries.iter().any(|entry| replace_one(&entry.text) != entry.text))));
-        if !self.thread_change_allowed(changes_thread) { return 0; }
+                continue;
+            };
+            by_sheet.entry(si).or_default().push(((r, c), old_note, new_note, old_thread, new_thread));
+        }
         let mut total = 0usize;
-        for (si, mut coords) in by_sheet {
-            coords.sort_unstable();
-            coords.dedup();
+        let mut failed = 0usize;
+        let mut reason = String::new();
+        for (si, mut changes) in by_sheet {
+            changes.sort_unstable_by_key(|change| change.0);
+            let coords: Vec<_> = changes.iter().map(|change| change.0).collect();
             if !self.write_preflight_on(si, &coords, "全部替换批注") {
+                failed += changes.len();
+                reason = self.status.clone();
                 continue;
             }
-            let mut note_diffs = Vec::new();
-            let mut thread_diffs = Vec::new();
-
-            {
+            let mut edit = sheetcore::undo::MetaEdit { sheet: si, ..Default::default() };
+            let mut focus = None;
+            for ((r, c), old_note, new_note, old_thread, new_thread) in changes {
+                // 协作按格发送。只提交成功入队的格子，失败的格子保留原值和撤销历史。
+                let synced = if let Some(tc) = new_thread.as_ref() {
+                    self.broadcast_thread_change(si, r, c, old_thread.as_ref(), Some(tc), old_note.as_ref(), None)
+                } else {
+                    self.broadcast_note_meta(si, r, c, Some(&new_note))
+                };
+                if !synced {
+                    failed += 1;
+                    reason = format!("{} 的批注未能同步到协作成员", cell_name(r, c));
+                    continue;
+                }
                 let sh = self.wb.sheet_mut(si);
-                for &(r, c) in &coords {
-                    let key = CellRef::new(r, c);
-                    let old_note = sh.notes.get(&key).cloned();
-                    let old_thread = sh.threads.get(&key).cloned();
-                    let mut new_thread = old_thread.clone();
-                    let mut tc_changed = false;
-                    if let Some(ref mut tc) = new_thread {
-                        for e in &mut tc.entries {
-                            let next = replace_one(&e.text);
-                            if next != e.text {
-                                e.text = next;
-                                tc_changed = true;
-                            }
-                        }
-                    }
-                    let mut new_note = old_note.clone();
-                    let mut n_changed = false;
-                    if tc_changed {
-                        if let Some(ref tc) = new_thread {
-                            let updated = Note {
-                                r,
-                                c,
-                                text: tc.summary_text(),
-                                author: tc.root_author().to_string(),
-                            };
-                            if new_note.as_ref() != Some(&updated) {
-                                new_note = Some(updated);
-                                n_changed = true;
-                            }
-                        }
-                    } else if let Some(ref mut n) = new_note {
-                        let next = replace_one(&n.text);
-                        if next != n.text {
-                            n.text = next;
-                            n_changed = true;
-                        }
-                    }
-                    if n_changed || tc_changed {
-                        total += 1;
-                        if n_changed && let Some(ref n) = new_note {
-                            sh.notes.insert(key, n.clone());
-                            note_diffs.push(((r, c), old_note, Some(n.clone())));
-                        }
-                        if tc_changed && let Some(ref tc) = new_thread {
-                            sh.threads.insert(key, tc.clone());
-                            thread_diffs.push(((r, c), old_thread, Some(tc.clone())));
-                        }
-                    }
-                }
-                if !note_diffs.is_empty() {
+                let key = CellRef::new(r, c);
+                if old_note.as_ref() != Some(&new_note) {
+                    sh.notes.insert(key, new_note.clone());
                     sh.notes_dirty = true;
+                    edit.notes.push(((r, c), old_note, Some(new_note)));
                 }
-                if !thread_diffs.is_empty() {
+                if let Some(tc) = new_thread {
+                    sh.threads.insert(key, tc.clone());
                     sh.threads_dirty = true;
+                    edit.threads.push(((r, c), old_thread, Some(tc)));
                 }
-                if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                    sh.bump_display_style_revision();
-                }
+                focus.get_or_insert((si, r, c));
+                total += 1;
             }
-            if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
-                let focus = (si, coords[0].0, coords[0].1);
+            if let Some(focus) = focus {
+                self.wb.sheet_mut(si).bump_display_style_revision();
                 self.commit_meta_tx(
-                    "全部替换批注",
-                    focus,
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        notes: note_diffs,
-                        threads: thread_diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
+                    "全部替换批注", focus, edit, sheetcore::tx::RecalcScope::None, false, Vec::new(),
                 );
             }
         }
-        if total > 0 {
-            self.status = format!("已在 {total} 条批注中完成替换");
+        self.status = if failed > 0 {
+            format!("已替换 {total} 条批注，另有 {failed} 条未修改（{reason}）")
+        } else if total > 0 {
+            format!("已在 {total} 条批注中完成替换")
         } else {
-            self.status = format!("未在批注中找到可替换的「{needle}」");
-        }
+            format!("未在批注中找到可替换的「{needle}」")
+        };
         total
     }
 

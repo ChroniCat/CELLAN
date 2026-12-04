@@ -1264,6 +1264,7 @@ impl CoordTransform {
     /// `CellShift::apply`/`apply_cell_shift_wb`, and `insert_subtotal_rows`.
     pub(crate) fn apply_workbook_references(&self, wb: &mut Workbook) {
         CoordParticipant::apply_all_workbook_refs(wb, self);
+        wb.refresh_table_filter_rows(self.target_sheet());
     }
 
     pub(crate) fn record_pivot_shifts(&self, wb: &mut Workbook, target_name: &str) {

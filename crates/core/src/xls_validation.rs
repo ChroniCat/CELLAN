@@ -408,7 +408,6 @@ fn relative_refs(bytes: &mut [u8], origin: (u32, u32), list: bool) -> Result<()>
 fn compile(
     text: &str,
     list: bool,
-    origin: (u32, u32),
     compiler: &mut Compiler<'_>,
 ) -> Result<Vec<u8>> {
     if text.is_empty() {
@@ -417,7 +416,7 @@ fn compile(
     let expr = crate::formula::parse(text.trim().trim_start_matches('='))
         .map_err(|e| anyhow!("数据验证公式解析失败: {e:?}"))?;
     compiler.extra.clear();
-    let mut tokens = if list {
+    let tokens = if list {
         compiler.compile_name(&expr)?
     } else {
         compiler.compile(&expr)?
@@ -437,7 +436,6 @@ fn compile(
             "数据验证区域须位于同一工作簿内的一张工作表"
         );
     }
-    relative_refs(&mut tokens, origin, list)?;
     Ok(tokens)
 }
 
@@ -482,7 +480,6 @@ fn encode_rule(
         | u32::from(rule.show_prompt) << 18
         | u32::from(rule.show_error) << 19;
     let list = rule.kind == DvKind::List;
-    let (r, c, _, _) = norm_ranges[0];
     ensure!(
         (rule.kind == DvKind::Any) == rule.f1.is_empty()
             && needs_two(rule.kind, rule.op) != rule.f2.is_empty(),
@@ -504,9 +501,9 @@ fn encode_rule(
         flags |= 0x80;
         token
     } else {
-        compile(&rule.f1, list, (r, c), compiler)?
+        compile(&rule.f1, list, compiler)?
     };
-    let second = compile(&rule.f2, false, (r, c), compiler)?;
+    let second = compile(&rule.f2, false, compiler)?;
     let mut prefix = flags.to_le_bytes().to_vec();
     for (text, limit) in [
         (&rule.prompt_title, 32),
@@ -516,13 +513,18 @@ fn encode_rule(
     ] {
         put_field(&mut prefix, text, limit)?;
     }
-    for tokens in [first, second] {
+    // Preserve the unshifted tokens until the first range of each DV record is known.
+    let mut append_formula = |tokens: &[u8]| -> Result<std::ops::Range<usize>> {
         let len = u16::try_from(tokens.len())
             .map_err(|_| anyhow!("数据验证公式超过 .xls 长度上限"))?;
         prefix.extend_from_slice(&len.to_le_bytes());
         prefix.extend_from_slice(&[0; 2]);
-        prefix.extend_from_slice(&tokens);
-    }
+        let start = prefix.len();
+        prefix.extend_from_slice(tokens);
+        Ok(start..prefix.len())
+    };
+    let first_span = append_formula(&first)?;
+    let second_span = append_formula(&second)?;
     let avail = MAX_RECORD
         .checked_sub(prefix.len() + 2)
         .ok_or_else(|| anyhow!("数据验证记录超过 .xls 长度上限"))?;
@@ -533,6 +535,13 @@ fn encode_rule(
     for chunk in norm_ranges.chunks(max_ranges) {
         let mut body = Vec::with_capacity(prefix.len() + 2 + chunk.len() * 8);
         body.extend_from_slice(&prefix);
+        // The decoder rebases each record at its own first area. CELLAN evaluates
+        // every disjoint area with the same A1 formula (see dv::range_anchor).
+        let origin = (chunk[0].0, chunk[0].1);
+        if choices.is_none() {
+            relative_refs(&mut body[first_span.clone()], origin, list)?;
+        }
+        relative_refs(&mut body[second_span.clone()], origin, false)?;
         body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
         for &(r1, c1, r2, c2) in chunk {
             for n in [r1, r2, c1, c2] {

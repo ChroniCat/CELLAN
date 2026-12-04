@@ -992,7 +992,9 @@ impl SheetApp {
                                 if self.wb.sheets[si].layout_dirty {
                                     self.mark_sheet_layout_synced(si, true);
                                 }
-                                if self.wb.sheets[si].tables_dirty || self.wb.sheets[si].filter_dirty {
+                                if self.wb.sheets[si].tables_dirty || self.wb.sheets[si].filter_dirty
+                                    || !self.wb.sheets[si].tables.is_empty()
+                                {
                                     let sh = &self.wb.sheets[si];
                                     self.synced_tables.insert(
                                         (self.doc_uid, sh.identity),
@@ -1432,7 +1434,14 @@ impl SheetApp {
                         self.remote.insert(c.site, (c.sheet, c.name, c.color, c.row, c.col, er, ec));
                     }
                 }
-                net::NetEvent::SheetMeta { site: _, sheet, kind, snapshot } => {
+                net::NetEvent::TableFilterRequest { site, conn, revision, sheet, kind, done } => {
+                    self.accept_table_filter_request(site, conn, revision, sheet, kind);
+                    let _ = done.send(());
+                }
+                net::NetEvent::SheetMeta { site, sheet, kind, snapshot } => {
+                    if site == 0 && !snapshot && matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
+                        self.status = "该表格的筛选已变化，已恢复宿主的筛选条件".into();
+                    }
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                     let shared_cells_only = self.only_shared_cell_edits();
                     self.apply_remote_sheet_meta(sheet, kind, snapshot, hosting, shared_cells_only);

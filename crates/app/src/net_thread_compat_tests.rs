@@ -202,6 +202,10 @@ fn legacy_welcome_keeps_normal_notes_available_and_rejects_conditional_thread_up
         NetEvent::SnapshotDone
     )));
     assert!(!guest.supports_thread_changes());
+    assert!(!guest.supports_table_filters());
+    assert!(!guest.broadcast_sheet_meta(0, SheetMetaKind::table_filter(
+        "Revenue", (0, 1, 2, 1), None, None,
+    )));
     let entry = ThreadEntry {
         id: "root".into(),
         author: "Guest".into(),
@@ -238,4 +242,21 @@ fn legacy_welcome_keeps_normal_notes_available_and_rejects_conditional_thread_up
         old_host.join().unwrap(),
         json!({"Note":{"row":3,"col":5,"author":"Guest","text":"note"}})
     );
+}
+
+#[test]
+fn room_table_filters_legacy_peer_receives_only_supported_live_and_snapshot_metadata() {
+    let _env = crate::test_env::TestEnv::new("legacy-table-filter-wire");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let (mut legacy, _) = LegacyPeer::connect(port, 2, "", 0);
+    let filter = sheetcore::sort_filter::Filter::new(0, 1, 2, 1);
+    assert!(host.broadcast_sheet_meta(0, SheetMetaKind::table_filter(
+        "Revenue", filter.range, None, Some(&filter),
+    )));
+    let supported = SheetMetaKind::ColWidths(vec![(3, 120.0)]);
+    assert!(host.broadcast_sheet_meta(0, supported.clone()));
+    let expected = serde_json::to_value(supported).unwrap();
+    assert_eq!(legacy.next_of("SheetMetaOp")["kind"], expected);
+    let (mut late, _) = LegacyPeer::connect(port, 3, "", 0);
+    assert_eq!(late.next_of("SheetMetaSnapshot")["items"], json!([[0, expected]]));
 }

@@ -2920,6 +2920,17 @@ impl Filter {
             || !self.top_filters.is_empty()
             || !self.dynamic_filters.is_empty()
     }
+
+    /// 候选列表只受其他列的条件限制，显式空允许集也算活动条件。
+    pub fn has_active_except_col(&self, col: u32) -> bool {
+        self.allows.keys().any(|&c| c != col)
+            || self.criteria.keys().any(|&c| c != col)
+            || self.date_groups.iter().any(|(&c, g)| c != col && !g.is_empty())
+            || self.color_filters.keys().any(|&c| c != col)
+            || self.multi_color_filters.iter().any(|(&c, v)| c != col && !v.is_empty())
+            || self.top_filters.keys().any(|&c| c != col)
+            || self.dynamic_filters.keys().any(|&c| c != col)
+    }
 }
 
 /// 级联筛选候选项：仅收集满足**其他列**筛选条件的行，同时返回 `(原始显示键, 带数字/日期格式展示标签)`。
@@ -2976,9 +2987,8 @@ pub fn cascading_column_choices_with_counts_and_hidden(
     let mut map: FxHashMap<String, (String, u32)> = FxHashMap::default();
     let mut all_numeric = true;
     let mut any_nonempty = false;
-    let cap_end = r2.min(r1.saturating_add(200_000));
-    let merges = ColMergeIndex::for_col(sheet, r1, cap_end, col);
-    for r in (r1 + 1)..=cap_end {
+    let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
+    for r in (r1 + 1)..=r2 {
         if other_hidden.is_some_and(|h| h.contains(&r)) {
             continue;
         }
@@ -3253,8 +3263,7 @@ pub fn collect_column_dates_and_colors_with_hidden(
         return meta;
     }
     let first = r1 + 1;
-    let cap_end = r1 + (r2 - r1).min(200_000);
-    let merges = ColMergeIndex::for_col(sheet, r1, cap_end, col);
+    let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
     let mut seen_fills: FxHashMap<Option<[u8; 3]>, usize> = FxHashMap::default();
     let mut seen_fonts: FxHashMap<[u8; 3], usize> = FxHashMap::default();
     let mut sid_color_idx: Vec<Option<(usize, usize, bool)>> = vec![None; styles.len().max(1)];
@@ -3304,7 +3313,7 @@ pub fn collect_column_dates_and_colors_with_hidden(
     };
 
     if !merges.is_empty() {
-        for r in first..=cap_end {
+        for r in first..=r2 {
             if other_hidden.is_some_and(|h| h.contains(&r)) {
                 continue;
             }
@@ -3332,7 +3341,7 @@ pub fn collect_column_dates_and_colors_with_hidden(
     }
 
     let p_lo = first / crate::store::PAGE_ROWS;
-    let p_hi = cap_end / crate::store::PAGE_ROWS;
+    let p_hi = r2 / crate::store::PAGE_ROWS;
     let col_slabs = sheet.cells().col_page_slices(col, p_lo, p_hi);
     let has_row_styles = !sheet.row_styles.is_empty();
     let col_fb = sheet.col_styles.get(&col).copied().unwrap_or(0);
@@ -3341,7 +3350,7 @@ pub fn collect_column_dates_and_colors_with_hidden(
         let pi = p_lo + page_idx as u32;
         let base = pi * crate::store::PAGE_ROWS;
         let lo = first.saturating_sub(base) as usize;
-        let hi = (cap_end - base).min(crate::store::PAGE_ROWS - 1) as usize;
+        let hi = (r2 - base).min(crate::store::PAGE_ROWS - 1) as usize;
         if lo > hi {
             continue;
         }
@@ -4601,6 +4610,40 @@ mod tests {
             zebra.set_style_loaded(r, 0, sid);
         }
         assert_eq!(sort_header_rows(&zebra, (0, 0, 2, 0)), 0);
+    }
+
+    #[test]
+    fn cascading_choices_dates_and_colors_include_visible_rows_beyond_200k() {
+        let mut sheet = Sheet::new("Tail");
+        let mut styles = crate::style::StyleTable::new();
+        let sys = crate::model::DateSystem::D1900;
+        let fill = Some([23, 41, 59]);
+        let font = [61, 73, 89];
+        let date = styles.intern(crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(), fill, color: font, ..Default::default()
+        });
+        let last = 200_004;
+        let mut filter = Filter::new(0, 0, last, 1);
+        filter.allows.insert(0, ["yes".to_owned()].into_iter().collect());
+        for r in [1, last - 2, last - 1, last] {
+            let state = if r == last - 2 { "no" } else { "yes" };
+            sheet.set(r, 0, Cell { value: Value::Text(state.into()), formula: None });
+            if r != last - 1 {
+                sheet.set(r, 1, Cell { value: Value::Number(45_658.0), formula: None });
+                sheet.set_style(r, 1, date);
+            }
+        }
+        let (choices, _) = cascading_column_choices_with_counts(&sheet, &filter, 1, &styles, sys);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0], (String::new(), String::new(), 1));
+        assert_eq!(choices[1].2, 2);
+        let meta = collect_column_dates_and_colors_for_filter(&sheet, &styles, sys, &filter, 1);
+        assert_eq!(meta.date_counts[&(2025, 1, 1)], 2);
+        assert_eq!(meta.blank_count, 1);
+        let fi = meta.fill_colors.iter().position(|color| *color == fill).unwrap();
+        let ti = meta.font_colors.iter().position(|color| *color == font).unwrap();
+        assert_eq!(meta.fill_color_counts[fi], 2);
+        assert_eq!(meta.font_color_counts[ti], 2);
     }
 
     #[test]

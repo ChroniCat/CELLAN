@@ -542,6 +542,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             table_image_sync: true,
             pivot_sync: true,
             validation_sync: true,
+            table_filter_sync: true,
             sort_permutation: true,
             structural_ack: true,
             thread_changes: true,

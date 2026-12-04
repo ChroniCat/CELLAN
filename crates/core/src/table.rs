@@ -31,6 +31,31 @@ pub struct Table {
     /// Calculated column definitions, based at the first data row.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub calculated_columns: BTreeMap<String, String>,
+    /// The ListObject owns its criteria. A legacy sheet-level filter at this exact
+    /// range takes precedence until another worksheet filter is installed.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "filter_wire")]
+    pub filter: Option<Box<crate::sort_filter::Filter>>,
+}
+
+mod filter_wire {
+    use crate::{cell_shift_patch::OverlayFilter, sort_filter::Filter};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(filter: &Option<Box<Filter>>, s: S) -> Result<S::Ok, S::Error> {
+        filter.as_deref().map(OverlayFilter::capture).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Box<Filter>>, D::Error> {
+        Ok(Option::<OverlayFilter>::deserialize(d)?.map(|f| Box::new(f.to_filter())))
+    }
+}
+
+impl Table {
+    pub fn filter_range(&self) -> Option<(u32, u32, u32, u32)> {
+        let (top, left, bottom, right) = self.range;
+        let end = bottom.checked_sub(u32::from(self.totals_row))?;
+        (self.header_row && end > top && left <= right).then_some((top, left, end, right))
+    }
 }
 
 impl Default for Table {
@@ -46,6 +71,7 @@ impl Default for Table {
             style_name: "TableStyleMedium2".to_string(),
             totals_fns: Vec::new(),
             calculated_columns: Default::default(),
+            filter: None,
         }
     }
 }
@@ -180,6 +206,23 @@ fn esc(s: &str) -> String {
 
 /// 从一段 tableDefinition XML 里抠出字段
 pub fn parse_table_xml(xml: &str) -> Option<Table> {
+    let (mut table, xml) = parse_table_with_filter(xml)?;
+    table.filter = parse_filter(&table, xml, &[]);
+    Some(table)
+}
+
+pub(crate) fn parse_filter(
+    table: &Table,
+    xml: Option<&str>,
+    dxfs: &[crate::cf::Dxf],
+) -> Option<Box<crate::sort_filter::Filter>> {
+    // Column ids are relative to the table, even when autoFilter omits its
+    // optional ref or still contains an old extent after a resize.
+    crate::merges::parse_layout_with_filter_range(xml?, dxfs, Some(table.filter_range()?))
+        .filter.map(Box::new)
+}
+
+fn parse_table_with_filter(xml: &str) -> Option<(Table, Option<&str>)> {
     let document = roxmltree::Document::parse(xml).ok()?;
     let root = document.root_element();
     if !root.has_tag_name("table") {
@@ -215,31 +258,42 @@ pub fn parse_table_xml(xml: &str) -> Option<Table> {
     if !table.totals_row && table.totals_fns.iter().all(|v| v == "none") {
         table.totals_fns.clear();
     }
-    Some(table)
+    let filter = root.children().find(|n| n.has_tag_name("autoFilter"))
+        .map(|node| &xml[node.range()]);
+    Some((table, filter))
+}
+
+/// Use the worksheet's relationships for both import and post-save patches.
+/// A copied table can still have the same name as one on another worksheet.
+pub(crate) fn related_parts(rels: &str, xml: &str) -> Result<Vec<String>, roxmltree::Error> {
+    let doc = roxmltree::Document::parse(xml)?;
+    Ok(doc.root_element().children().filter(|rel| {
+        rel.has_tag_name("Relationship")
+            && rel.attribute("Type").is_some_and(|ty| ty.ends_with("/table"))
+            && rel.attribute("TargetMode") != Some("External")
+    }).filter_map(|rel| rel.attribute("Target"))
+        .map(|target| crate::fixups::resolve_target(rels, target))
+        .collect())
 }
 
 /// 读整本文件：表名 → 该表上的表格对象
-/// 关系里的 Target 是相对工作表部件所在目录的：
-/// xl/stress/worksheets/sheet5.xml + ../tables/table1.xml → xl/stress/tables/table1.xml
-fn resolve_rel(base_dir: &str, target: &str) -> String {
-    if let Some(abs) = target.strip_prefix('/') {
-        return abs.to_string();
-    }
-    let mut segs: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for p in target.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                segs.pop();
-            }
-            other => segs.push(other),
-        }
-    }
-    segs.join("/")
+pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
+    let dxfs = crate::fixups::read_part_file(path, "xl/styles.xml")
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|xml| crate::cf::parse_dxfs_with_theme(&xml, &crate::style_theme::load(path, &[])))
+        .unwrap_or_default();
+    load_with_filter_xml(path).into_iter().map(|(sheet, entries)| {
+        (sheet, entries.into_iter().map(|(mut table, xml)| {
+            table.filter = parse_filter(&table, xml.as_deref(), &dxfs);
+            table
+        }).collect())
+    }).collect()
 }
 
-pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
-    let mut out: HashMap<String, Vec<Table>> = HashMap::new();
+// The side scan runs before the workbook's DXFs are available. Keep only
+// the filter element so the main reader can resolve colors with its style table.
+pub(crate) fn load_with_filter_xml(path: &Path) -> HashMap<String, Vec<(Table, Option<String>)>> {
+    let mut out = HashMap::<String, Vec<(Table, Option<String>)>>::new();
     let Ok(targets) = crate::patch::sheet_targets(path) else {
         return out;
     };
@@ -251,7 +305,7 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
     };
     // 工作表 rels：找 table 类型的关系指向哪个部件
     for (sheet_name, part) in targets.iter() {
-        let rels = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
+        let rels = crate::hyperlinks::rels_part(part);
         let mut xml = String::new();
         {
             let Ok(mut f) = zip.by_name(&rels) else { continue };
@@ -259,19 +313,14 @@ pub fn load(path: &Path) -> HashMap<String, Vec<Table>> {
                 continue;
             }
         }
-        let Ok(relationships) = roxmltree::Document::parse(&xml) else { continue };
-        let base_dir = part.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("xl/worksheets");
-        for rel in relationships.root_element().children().filter(|n| n.has_tag_name("Relationship")) {
-            if !rel.attribute("Type").is_some_and(|ty| ty.ends_with("/table"))
-                || rel.attribute("TargetMode") == Some("External")
-            {
-                continue;
-            }
-            let Some(target) = rel.attribute("Target") else { continue };
-            let Ok(mut file) = zip.by_name(&resolve_rel(base_dir, target)) else { continue };
+        let Ok(parts) = related_parts(&rels, &xml) else { continue };
+        for target in parts {
+            let Ok(mut file) = zip.by_name(&target) else { continue };
             let mut definition = String::new();
-            if file.read_to_string(&mut definition).is_ok() && let Some(table) = parse_table_xml(&definition) {
-                out.entry(sheet_name.clone()).or_default().push(table);
+            if file.read_to_string(&mut definition).is_ok()
+                && let Some((table, filter)) = parse_table_with_filter(&definition)
+            {
+                out.entry(sheet_name.clone()).or_default().push((table, filter.map(str::to_owned)));
             }
         }
     }
@@ -282,6 +331,7 @@ impl Table {
     /// Apply a column edit to names and their positional OOXML properties together.
     /// Each slot contains its previous index, or None for a newly inserted column.
     pub(crate) fn remap_columns(&mut self, order: &[Option<usize>]) {
+        self.remap_filter_columns(order);
         let old_ids = self.stable_column_ids();
         let old_names: std::collections::HashSet<&str> =
             self.columns.iter().map(String::as_str).collect();
@@ -394,21 +444,21 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
         raw_display
     };
     let style_name = if t.style_name.is_empty() { "TableStyleMedium2" } else { t.style_name.as_str() };
+    let filter_xml = t.filter.as_deref()
+        .filter(|f| t.filter_range() == Some(f.range))
+        .map(crate::patch::auto_filter_xml)
+        .unwrap_or_default();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"{id}\" \
-name=\"{name}\" displayName=\"{display}\" ref=\"{range}\" totalsRowShown=\"{totals}\"{totals_count}>\
-<autoFilter ref=\"{filter_range}\"/><tableColumns count=\"{count}\">{cols}</tableColumns>\
+name=\"{name}\" displayName=\"{display}\" ref=\"{range}\"{header_count} totalsRowShown=\"{totals}\"{totals_count}>\
+{filter_xml}<tableColumns count=\"{count}\">{cols}</tableColumns>\
 <tableStyleInfo name=\"{style}\" showFirstColumn=\"0\" showLastColumn=\"0\" \
 showRowStripes=\"1\" showColumnStripes=\"0\"/></table>",
         name = esc(&t.name),
         totals = if t.totals_row { 1 } else { 0 },
         totals_count = if t.totals_row { " totalsRowCount=\"1\"" } else { "" },
-        filter_range = if t.totals_row {
-            a1((t.range.0, t.range.1, t.range.2.saturating_sub(1), t.range.3))
-        } else {
-            a1(t.range)
-        },
+        header_count = if t.header_row { "" } else { " headerRowCount=\"0\"" },
         display = esc(&display_fixed),
         range = a1(t.range),
         count = count,
@@ -1285,9 +1335,18 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
     }
     let sh = &mut wb.sheets[si];
     let before = sh.tables.len();
+    let removed_range = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&table_name))
+        .and_then(Table::filter_range);
     sh.tables.retain(|t| !t.name.eq_ignore_ascii_case(&table_name));
     if sh.tables.len() == before {
         return false;
+    }
+    if removed_range.is_some() {
+        if sh.filter.as_ref().is_some_and(|f| Some(f.range) == removed_range) {
+            sh.filter = None;
+        }
+        sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+        sh.filter_dirty = true;
     }
     sh.tables_dirty = true;
     sh.edited = true;

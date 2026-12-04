@@ -813,7 +813,65 @@ fn checkbox_with_count(
     ui_kit::checklist_row_with_count(ui, label, count_text, checked, mixed, 20.0)
 }
 
+/// 同一批元数据的日期按 date_counts 的有序键保存初始勾选状态。
+/// 重扫前仅记下实际改动，未改动项仍能跟随协作更新和新增日期。
+#[derive(Default)]
+pub(super) struct DateDraft {
+    initial: Vec<bool>,
+    changed: HashMap<(i32, u32, u32), bool>,
+    initial_blank: bool,
+    changed_blank: Option<bool>,
+    mode: Option<bool>,
+}
+
 impl FilterPopup {
+    fn remember_date_draft(&mut self) {
+        let Some(meta) = self.meta.as_ref().filter(|meta| !meta.dates.is_empty()) else { return };
+        let draft = &mut self.date_draft;
+        for (&date, &initial) in meta.date_counts.keys().zip(&draft.initial) {
+            let checked = self.date_selected.contains(&date);
+            if checked == initial {
+                draft.changed.remove(&date);
+            } else {
+                draft.changed.insert(date, checked);
+            }
+        }
+        if meta.has_blanks {
+            let checked = self.list.date_include_blanks;
+            draft.changed_blank = (checked != draft.initial_blank).then_some(checked);
+        }
+        draft.mode = Some(self.date_mode);
+    }
+
+    pub(super) fn set_filter_meta(&mut self, filter: &Filter, meta: sheetcore::sort_filter::ColumnFilterMeta) {
+        self.date_selected.clear();
+        if !meta.dates.is_empty() {
+            let groups = filter.date_groups.get(&self.col);
+            let allows = filter.allows.get(&self.col);
+            let no_dates = groups.is_none()
+                && allows.is_some_and(|values| values.is_empty() || (values.len() == 1 && values.contains("")));
+            let draft = &mut self.date_draft;
+            draft.initial.clear();
+            for &date in meta.date_counts.keys() {
+                let (y, m, d) = date;
+                let checked = !no_dates && groups.is_none_or(|items| items.iter().any(|g| g.matches(y, m, d)));
+                draft.initial.push(checked);
+                if draft.changed.get(&date).copied().unwrap_or(checked) {
+                    self.date_selected.insert(date);
+                }
+            }
+            draft.initial_blank = allows.map_or(groups.is_none(), |values| values.contains(""));
+            self.list.date_include_blanks = draft.changed_blank.unwrap_or(draft.initial_blank);
+            self.date_mode = draft.mode.unwrap_or(true);
+        }
+        self.meta = Some(meta);
+    }
+
+    fn table_name_for_range(sheet: &Sheet, range: grid::CellRect) -> Option<&str> {
+        sheet.tables.iter().find(|table| table.filter_range() == Some(range))
+            .map(|table| table.name.as_str())
+    }
+
     pub(super) fn open(sheet: &Sheet, doc_gen: u64, col: u32, anchor: egui::Pos2) -> Option<Self> {
         Self::open_with_ctx(sheet, doc_gen, col, anchor, None)
     }
@@ -827,8 +885,24 @@ impl FilterPopup {
         anchor: egui::Pos2,
         wake: Option<egui::Context>,
     ) -> Option<Self> {
-        let filter = sheet.filter.as_ref()?;
-        let range = filter.range;
+        let range = sheet.filters().find(|f| (f.range.1..=f.range.3).contains(&col))?.range;
+        Self::open_for_range(sheet, styles, sys, doc_gen, range, col, anchor, wake)
+    }
+
+    pub(super) fn open_for_range(
+        sheet: &Sheet,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+        doc_gen: u64,
+        range: (u32, u32, u32, u32),
+        col: u32,
+        anchor: egui::Pos2,
+        wake: Option<egui::Context>,
+    ) -> Option<Self> {
+        if !(range.1..=range.3).contains(&col) {
+            return None;
+        }
+        let filter = sheet.filter_for_range(range)?;
         let column = FilterColumn::new(sheet, range, col);
         let allows = filter.allows.get(&col).cloned().map(Arc::new);
         let mut popup = Self {
@@ -839,6 +913,7 @@ impl FilterPopup {
             },
             loading: None,
             source: (sheet.identity, sheet.cell_revision(), doc_gen, range),
+            source_table: Self::table_name_for_range(sheet, range).map(str::to_owned),
             column_snapshot: column,
             initial_allows: allows.clone(),
             changed_choices: Arc::default(),
@@ -856,12 +931,39 @@ impl FilterPopup {
             meta: None,
             meta_loading: None,
             date_selected: std::collections::HashSet::new(),
+            date_draft: DateDraft::default(),
             date_mode: false,
             color_open: false,
-            use_cascading: range.2.saturating_sub(range.0) <= 100_000,
+            use_cascading: range.2.saturating_sub(range.0) <= 100_000
+                || filter.has_active_except_col(col),
         };
+        popup.prepare_styled_choices(sheet, filter, styles, sys);
+        Some(popup)
+    }
+
+    fn prepare_styled_choices(
+        &mut self,
+        sheet: &Sheet,
+        filter: &Filter,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+    ) {
+        let popup = self;
+        let col = popup.col;
+        let range = filter.range;
+        let wake = popup.list.wake.clone();
+        popup.remember_date_draft();
+        popup.meta = None;
+        popup.meta_loading = None;
+        popup.date_mode = false;
         if popup.use_cascading {
-            let build_cascading = |sheet: &Sheet,
+            popup.cancel_load.store(true, Ordering::Relaxed);
+            popup.cancel_load = Arc::default();
+            popup.loading = None;
+            let allows = popup.initial_allows.clone();
+            let changes = popup.changed_choices.clone();
+            let bulk_draft = popup.list.bulk_draft;
+            let build_cascading = move |sheet: &Sheet,
                                    range: (u32, u32, u32, u32),
                                    col: u32,
                                    styles: &sheetcore::style::StyleTable,
@@ -894,6 +996,7 @@ impl FilterPopup {
                     folded_spans: Vec::with_capacity(pairs.len()),
                     label_folded_spans: Vec::with_capacity(pairs.len()),
                     all_shown: true,
+                    bulk_draft,
                     wake,
                     ..Choices::default()
                 };
@@ -901,7 +1004,8 @@ impl FilterPopup {
                     if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let checked = allows.is_none_or(|a| a.contains(&raw));
+                    let checked = changes.get(&raw).copied().or(bulk_draft)
+                        .unwrap_or_else(|| allows.is_none_or(|a| a.contains(&raw)));
                     list.checked += usize::from(checked);
                     let cnt64 = u64::from(cnt);
                     list.total_rows += cnt64;
@@ -1010,7 +1114,7 @@ impl FilterPopup {
                 } else {
                     None
                 };
-                if let Some(list) = build_cascading(
+                if let Some(mut list) = build_cascading(
                     sheet,
                     range,
                     col,
@@ -1021,13 +1125,33 @@ impl FilterPopup {
                     wake,
                     &popup.cancel_load,
                 ) {
+                    list.preserve_ui_state(&popup.list);
                     popup.list = list;
                 }
             }
         } else {
             popup.prepare_choices();
+            // 保留单列页快照快路径，整列日期与颜色统计同样在后台完成。
+            if let Some(ctx) = wake {
+                let mut snapshot = sheet.search_snapshot();
+                snapshot.merges = sheet.merges.clone();
+                let styles = styles.clone();
+                let cancel = popup.cancel_load.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let meta = sheetcore::sort_filter::collect_column_dates_and_colors(
+                        &snapshot, &styles, sys, range, col,
+                    );
+                    if tx.send(meta).is_ok() {
+                        ctx.request_repaint();
+                    }
+                });
+                popup.meta_loading = Some(rx);
+            }
         }
-        Some(popup)
     }
 
     pub(super) fn open_with_ctx(
@@ -1037,7 +1161,7 @@ impl FilterPopup {
         anchor: egui::Pos2,
         wake: Option<egui::Context>,
     ) -> Option<Self> {
-        let filter = sheet.filter.as_ref()?;
+        let filter = sheet.filters().find(|f| (f.range.1..=f.range.3).contains(&col))?;
         let range = filter.range;
         let column = FilterColumn::new(sheet, range, col);
         let mut popup = Self {
@@ -1048,6 +1172,7 @@ impl FilterPopup {
             },
             loading: None,
             source: (sheet.identity, sheet.cell_revision(), doc_gen, range),
+            source_table: Self::table_name_for_range(sheet, range).map(str::to_owned),
             column_snapshot: column,
             initial_allows: filter.allows.get(&col).cloned().map(Arc::new),
             changed_choices: Arc::default(),
@@ -1065,6 +1190,7 @@ impl FilterPopup {
             meta: None,
             meta_loading: None,
             date_selected: std::collections::HashSet::new(),
+            date_draft: DateDraft::default(),
             date_mode: false,
             color_open: false,
             use_cascading: false,
@@ -1073,12 +1199,20 @@ impl FilterPopup {
         Some(popup)
     }
 
-    pub(super) fn refresh_source(&mut self, sheet: &Sheet, doc_gen: u64) -> bool {
-        let Some(filter) = &sheet.filter else {
+    pub(super) fn refresh_source(
+        &mut self,
+        sheet: &Sheet,
+        doc_gen: u64,
+        styles: &sheetcore::style::StyleTable,
+        sys: sheetcore::model::DateSystem,
+    ) -> bool {
+        let (identity, revision, generation, range) = self.source;
+        let Some(filter) = sheet.filter_for_range(range) else {
             return false;
         };
-        let (identity, revision, generation, range) = self.source;
-        if identity != sheet.identity || range != filter.range {
+        if identity != sheet.identity || !(range.1..=range.3).contains(&self.col)
+            || Self::table_name_for_range(sheet, range) != self.source_table.as_deref()
+        {
             return false;
         }
         if revision == sheet.cell_revision() && generation == doc_gen {
@@ -1088,12 +1222,17 @@ impl FilterPopup {
         self.source.2 = doc_gen;
         let updated = FilterColumn::new(sheet, range, self.col);
         let allowed = filter.allows.get(&self.col);
-        if self.column_snapshot.same_pages(&updated) && self.initial_allows.as_deref() == allowed {
+        // 级联列表依赖其他列的单元格、样式和筛选条件，不能只比较当前列的页。
+        let other_active = filter.has_active_except_col(self.col);
+        if !self.use_cascading && !other_active
+            && self.column_snapshot.same_pages(&updated) && self.initial_allows.as_deref() == allowed
+        {
             return true;
         }
         self.column_snapshot = updated;
         self.initial_allows = allowed.cloned().map(Arc::new);
-        self.prepare_choices();
+        self.use_cascading = range.2.saturating_sub(range.0) <= 100_000 || other_active;
+        self.prepare_styled_choices(sheet, filter, styles, sys);
         true
     }
 
@@ -1591,6 +1730,330 @@ pub(crate) fn compute_filter_hidden_fast(
 mod tests {
     use super::*;
 
+    fn add_filter_table(sheet: &mut Sheet, name: &str, filter: Filter) {
+        let range = filter.range;
+        sheet.tables.push(sheetcore::table::Table {
+            name: name.into(),
+            display: name.into(),
+            range,
+            columns: (range.1..=range.3).map(|col| format!("Column{col}")).collect(),
+            filter: Some(Box::new(filter)),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn table_filter_popup_counts_only_its_other_columns_and_undo_preserves_neighbor() {
+        let _env = crate::test_env::TestEnv::new("neighbor-table-popup");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        for (r, row) in [
+            ["left", "id", "right", "city"],
+            ["yes", "1", "yes", "north"],
+            ["no", "2", "yes", "south"],
+            ["yes", "3", "no", "north"],
+        ].into_iter().enumerate() {
+            for (c, text) in row.into_iter().enumerate() {
+                sh.set(r as u32, c as u32, Cell { value: Value::Text(text.into()), formula: None });
+            }
+        }
+        let mut left = Filter::new(0, 0, 3, 1);
+        left.allows.insert(0, ["yes".to_string()].into_iter().collect());
+        let mut right = Filter::new(0, 2, 3, 3);
+        right.allows.insert(2, ["yes".to_string()].into_iter().collect());
+        add_filter_table(sh, "Left", left.clone());
+        add_filter_table(sh, "Right", right.clone());
+        app.recalc_filter_hidden();
+        let before = app.wb.sheet(0).hidden_rows.clone();
+        assert!(before.contains(&2) && before.contains(&3) && !before.contains(&1));
+        // Keep the active selection in the other table while committing the popup.
+        app.sel = (0, 0);
+        app.filter_popup = FilterPopup::open_for_range(
+            app.wb.sheet(0), &app.wb.styles, app.wb.date_system, app.doc_gen,
+            right.range, 3, egui::pos2(80.0, 60.0), Some(ctx.clone()),
+        );
+        let list = &app.filter_popup.as_ref().unwrap().list;
+        assert_eq!(list.total_rows, 2);
+        assert_eq!(list.items, vec![("north".to_string(), true), ("south".to_string(), true)]);
+        assert_eq!(list.counts, vec![1, 1]);
+        let run = |app: &mut SheetApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 720.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.filter_dialog(ctx));
+        };
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![egui::Event::Text("south".into())]);
+        run(&mut app, vec![egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(app.filter_popup.is_none());
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.filter_for_range(left.range), Some(&left));
+        let applied = sh.filter_for_range(right.range).unwrap();
+        assert_eq!(applied.allows.get(&2), right.allows.get(&2));
+        assert!(applied.allows[&3].contains("south") && !applied.allows[&3].contains("north"));
+        assert!((1..=3).all(|r| sh.hidden_rows.contains(&r)));
+        assert!(app.apply_undo(false));
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.filter_for_range(left.range), Some(&left));
+        assert_eq!(sh.filter_for_range(right.range), Some(&right));
+        assert_eq!(sh.hidden_rows, before);
+    }
+
+    #[test]
+    fn table_filter_date_draft_survives_neighbor_refresh_and_tracks_new_dates() {
+        let _env = crate::test_env::TestEnv::new("date-filter-neighbor-refresh");
+        for last in [4, 2050] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let sys = app.wb.date_system;
+            let date_style = app.wb.styles.intern(sheetcore::style::CellStyle {
+                format: "yyyy-mm-dd".into(), ..Default::default()
+            });
+            let day = |d| Cell {
+                value: Value::Number(sheetcore::formula::functions::date_to_serial_in(sys, 2026, 7, d).unwrap()),
+                formula: None,
+            };
+            let sh = app.wb.sheet_mut(0);
+            let left = (0, 0, last, 0);
+            let right = (0, 1, 4, 1);
+            add_filter_table(sh, "Dates", Filter::new(0, 0, last, 0));
+            add_filter_table(sh, "Neighbor", Filter::new(0, 1, 4, 1));
+            for r in 1..=2 {
+                sh.set(r, 0, day(r));
+                sh.set_style(r, 0, date_style);
+            }
+            for (r, text) in [(1, "keep"), (2, "keep"), (3, "keep"), (4, "hide")] {
+                sh.set(r, 1, Cell { value: Value::Text(text.into()), formula: None });
+            }
+            app.filter_popup = FilterPopup::open_for_range(
+                app.wb.sheet(0), &app.wb.styles, sys, app.doc_gen, left, 0,
+                egui::pos2(60., 60.), Some(ctx.clone()),
+            );
+            let run = |app: &mut SheetApp, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 720.))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.filter_dialog(ctx));
+            };
+            let refresh = |app: &mut SheetApp| {
+                let start = std::time::Instant::now();
+                loop {
+                    run(app, vec![]);
+                    let popup = app.filter_popup.as_ref().unwrap();
+                    if popup.loading.is_none() && popup.meta.is_some() { break; }
+                    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                    std::thread::yield_now();
+                }
+            };
+            refresh(&mut app);
+            let popup = app.filter_popup.as_mut().unwrap();
+            assert!(popup.date_selected.remove(&(2026, 7, 1)));
+            assert!(popup.list.date_include_blanks);
+            popup.list.date_include_blanks = false;
+            // A collaborator changes only the neighboring table while this draft is open.
+            app.wb.sheet_mut(0).filter_for_range_mut(right).unwrap().allows
+                .insert(1, ["keep".to_owned()].into_iter().collect());
+            app.recalc_filter_hidden();
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            refresh(&mut app);
+            let popup = app.filter_popup.as_ref().unwrap();
+            assert_eq!(popup.date_selected, [(2026, 7, 2)].into_iter().collect());
+            assert!(!popup.list.date_include_blanks);
+            // A new day follows the committed default, while both edits remain unchecked.
+            let sh = app.wb.sheet_mut(0);
+            sh.set(3, 0, day(3));
+            sh.set_style(3, 0, date_style);
+            refresh(&mut app);
+            let popup = app.filter_popup.as_ref().unwrap();
+            assert_eq!(popup.date_selected, [(2026, 7, 2), (2026, 7, 3)].into_iter().collect());
+            assert!(!popup.list.date_include_blanks);
+            run(&mut app, vec![egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(app.filter_popup.is_none());
+            let sh = app.wb.sheet(0);
+            assert!(sh.hidden_rows.contains(&1) && sh.hidden_rows.contains(&4));
+            assert!(!sh.hidden_rows.contains(&2) && !sh.hidden_rows.contains(&3));
+            assert!(!sh.filter_for_range(left).unwrap().allows.contains_key(&0));
+            assert!(sh.filter_for_range(right).unwrap().allows[&1].contains("keep"));
+        }
+    }
+
+    #[test]
+    fn table_filter_popup_async_refresh_never_switches_to_another_header_in_same_column() {
+        let _env = crate::test_env::TestEnv::new("stacked-table-popup");
+        let mut sheet = Sheet::new("Stacked");
+        let styles = sheetcore::style::StyleTable::new();
+        let sys = sheetcore::model::DateSystem::D1900;
+        sheet.filter = Some(Filter::new(0, 0, 3, 1));
+        let mut lower = Filter::new(5, 0, 3000, 1);
+        let range = lower.range;
+        lower.allows.insert(0, ["keep".to_string()].into_iter().collect());
+        add_filter_table(&mut sheet, "Lower", lower);
+        let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        sheet.set(1, 1, text("upper"));
+        sheet.set(6, 0, text("keep"));
+        sheet.set(6, 1, text("lower"));
+        let mut popup = FilterPopup::open_for_range(
+            &sheet, &styles, sys, 0, range, 1, egui::Pos2::ZERO, Some(egui::Context::default()),
+        ).unwrap();
+        let first_read = popup.cancel_load.clone();
+        sheet.set(6, 1, text("edited"));
+        assert!(popup.refresh_source(&sheet, 1, &styles, sys));
+        assert!(first_read.load(Ordering::Relaxed));
+        let list = popup.loading.take().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(list.items, vec![("edited".to_string(), true)]);
+        assert_eq!(list.total_rows, 1);
+        sheet.tables[0].name = "Replacement".into();
+        assert!(!popup.refresh_source(&sheet, 1, &styles, sys));
+        sheet.tables[0].name = "Lower".into();
+        sheet.tables[0].filter = None;
+        assert!(!popup.refresh_source(&sheet, 1, &styles, sys));
+        assert!(sheet.filter.is_some());
+    }
+
+    #[test]
+    fn table_filter_cell_actions_enable_the_selected_table_and_undo_restores_disabled_dropdown() {
+        let _env = crate::test_env::TestEnv::new("cell-filter-stacked");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let style = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([255, 242, 204]), color: [192, 0, 0], ..Default::default()
+        });
+        let sh = app.wb.sheet_mut(0);
+        let mut upper = Filter::new(0, 0, 2, 0);
+        upper.allows.insert(0, ["A".to_string()].into_iter().collect());
+        add_filter_table(sh, "Upper", upper.clone());
+        sh.filter = sh.tables[0].filter.take().map(|f| *f);
+        let lower = (4, 0, 6, 0);
+        add_filter_table(sh, "Lower", Filter::new(4, 0, 6, 0));
+        sh.tables[1].filter = None;
+        for (r, text) in [(0, "Key"), (1, "A"), (2, "B"), (4, "Key"), (5, "C"), (6, "D")] {
+            sh.set(r, 0, Cell { value: Value::Text(text.into()), formula: None });
+        }
+        sh.set_style(5, 0, style);
+        app.recalc_filter_hidden();
+        let before = app.wb.sheet(0).hidden_rows.clone();
+        for action in [SheetApp::filter_by_cell_value, SheetApp::filter_by_cell_fill_color, SheetApp::filter_by_cell_font_color] {
+            app.sel = (5, 0);
+            app.sel_end = app.sel;
+            assert!(!app.ctl_state("DataFilter").checked);
+            assert!(!app.ctl_state("FilterClear").enabled);
+            action(&mut app);
+            assert!(app.ctl_state("DataFilter").checked);
+            assert!(app.ctl_state("FilterClear").enabled);
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter_for_range(upper.range), Some(&upper));
+            assert!(sh.filter_for_range(lower).unwrap().has_any_active());
+            assert!(sh.hidden_rows.contains(&2) && sh.hidden_rows.contains(&6));
+            assert!(!sh.hidden_rows.contains(&5));
+            assert!(app.apply_undo(false));
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.filter_for_range(upper.range), Some(&upper));
+            assert!(sh.filter_for_range(lower).is_none());
+            assert_eq!(sh.hidden_rows, before);
+        }
+    }
+
+    #[test]
+    fn table_filter_cell_action_separates_legacy_filter_only_for_disjoint_plain_range() {
+        let _env = crate::test_env::TestEnv::new("cell-filter-plain");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        let table = Filter::new(0, 0, 2, 0);
+        add_filter_table(sh, "Left", table.clone());
+        sh.filter = sh.tables[0].filter.take().map(|f| *f);
+        for c in [0, 1, 3] {
+            for (r, text) in [(0, "Key"), (1, "A"), (2, "B")] {
+                sh.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
+            }
+        }
+        app.sel = (1, 1);
+        app.sel_end = app.sel;
+        app.filter_by_cell_value();
+        assert_eq!(app.wb.sheet(0).filter.as_ref(), Some(&table));
+        assert!(app.wb.sheet(0).hidden_rows.is_empty());
+        app.sel = (1, 3);
+        app.sel_end = app.sel;
+        app.filter_by_cell_value();
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.filter.as_ref().unwrap().range, (0, 3, 2, 3));
+        assert_eq!(sh.filter_for_range(table.range), Some(&table));
+        assert!(sh.hidden_rows.contains(&2));
+        assert!(app.apply_undo(false));
+        let sh = app.wb.sheet(0);
+        assert!(sh.filter.is_none());
+        assert_eq!(sh.filter_for_range(table.range), Some(&table));
+        assert!(sh.hidden_rows.is_empty());
+    }
+
+    #[test]
+    fn table_filter_advanced_in_place_retains_neighbor_hidden_rows_and_undo() {
+        let _env = crate::test_env::TestEnv::new("advanced-filter-neighbor");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        let mut left = Filter::new(0, 0, 2, 0);
+        left.allows.insert(0, ["A".to_string()].into_iter().collect());
+        add_filter_table(sh, "Left", left.clone());
+        add_filter_table(sh, "Right", Filter::new(0, 1, 2, 1));
+        for (r, c, text) in [(0, 0, "Key"), (1, 0, "A"), (2, 0, "B"),
+            (0, 1, "City"), (1, 1, "north"), (2, 1, "south"), (0, 3, "City"), (1, 3, "south")]
+        {
+            sh.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
+        }
+        app.recalc_filter_hidden();
+        let before = app.wb.sheet(0).hidden_rows.clone();
+        app.sel = (1, 1);
+        app.sel_end = app.sel;
+        app.open_adv_filter_dialog();
+        let mut dlg = app.adv_filter_dlg.take().unwrap();
+        assert_eq!(dlg.list_range, "B1:B3");
+        dlg.criteria_range = "D1:D2".into();
+        app.apply_adv_filter_dlg(&dlg).unwrap();
+        let sh = app.wb.sheet(0);
+        assert!(sh.hidden_rows.contains(&1) && sh.hidden_rows.contains(&2));
+        assert_eq!(sh.filter_for_range(left.range), Some(&left));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).hidden_rows, before);
+    }
+
+    #[test]
+    fn table_filter_sort_does_not_expand_into_adjacent_table_or_total_row() {
+        let _env = crate::test_env::TestEnv::new("table-popup-sort");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        add_filter_table(sh, "Left", Filter::new(0, 0, 2, 0));
+        add_filter_table(sh, "Right", Filter::new(0, 1, 2, 1));
+        sh.tables[1].range.2 = 3;
+        sh.tables[1].totals_row = true;
+        for (r, c, text) in [(0, 0, "ID"), (1, 0, "1"), (2, 0, "2"), (0, 1, "Name"),
+            (1, 1, "B"), (2, 1, "A"), (3, 1, "0-total")]
+        {
+            sh.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
+        }
+        app.sort_filter_range((0, 1, 2, 1), 1, true);
+        assert!(app.sort_warn_dlg.is_none());
+        assert_eq!(app.wb.display_cell(0, 0, 1), "Name");
+        assert_eq!(app.wb.display_cell(0, 1, 1), "A");
+        assert_eq!(app.wb.display_cell(0, 2, 1), "B");
+        assert_eq!(app.wb.display_cell(0, 3, 1), "0-total");
+        assert_eq!(app.wb.display_cell(0, 1, 0), "1");
+        assert_eq!(app.wb.display_cell(0, 2, 0), "2");
+    }
+
     #[test]
     fn popup_keeps_checked_drafts_on_source_changes_and_cancels_superseded_reads() {
         let mut sheet = Sheet::new("Data");
@@ -1606,20 +2069,75 @@ mod tests {
         popup.list.items[index].1 = false;
         sheet.set(1, 1, text("unrelated"));
         let old = popup.cancel_load.clone();
-        assert!(popup.refresh_source(&sheet, 1));
+        let styles = sheetcore::style::StyleTable::new();
+        let sys = sheetcore::model::DateSystem::D1900;
+        assert!(popup.refresh_source(&sheet, 1, &styles, sys));
         assert!(Arc::ptr_eq(&old, &popup.cancel_load));
         sheet.set(2, 0, text("B"));
-        assert!(popup.refresh_source(&sheet, 2));
+        assert!(popup.refresh_source(&sheet, 2, &styles, sys));
         assert!(old.load(Ordering::Relaxed));
         assert!(popup.list.items.contains(&("A".into(), false)));
         assert!(popup.list.items.contains(&("B".into(), true)));
         sheet.filter.as_mut().unwrap().range.2 = 100_000;
-        assert!(!popup.refresh_source(&sheet, 3));
+        assert!(!popup.refresh_source(&sheet, 3, &styles, sys));
         let popup = FilterPopup::open(&sheet, 3, 0, egui::Pos2::ZERO).unwrap();
         let flag = popup.cancel_load.clone();
         assert!(popup.loading.is_some());
         drop(popup);
         assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn large_filter_popup_cascades_past_200k_and_refreshes_other_column_changes() {
+        let _env = crate::test_env::TestEnv::new("large-filter-popup-cascade");
+        let ctx = egui::Context::default();
+        let mut sheet = Sheet::new("Data");
+        let styles = sheetcore::style::StyleTable::new();
+        let sys = sheetcore::model::DateSystem::D1900;
+        let last = 200_003;
+        let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        for r in 1..=last {
+            sheet.set(r, 0, Cell {
+                value: Value::Number(if r == 1 || r == last { 1.0 } else { 0.0 }),
+                formula: None,
+            });
+        }
+        for r in [1, 100_001, last] {
+            sheet.set(r, 1, text("east"));
+        }
+        let mut filter = Filter::new(0, 0, last, 1);
+        filter.allows.insert(1, ["east".to_owned()].into_iter().collect());
+        assert!(!filter.has_active_except_col(1));
+        sheet.filter = Some(filter);
+        let mut popup = FilterPopup::open_with_styles(
+            &sheet, &styles, sys, 0, 1, egui::Pos2::ZERO, Some(ctx),
+        ).unwrap();
+        assert!(!popup.use_cascading);
+        let load = |popup: &mut FilterPopup| {
+            let rx = popup.loading.take().unwrap();
+            popup.list = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            popup.list.sync_search("east");
+        };
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 3);
+        sheet.filter.as_mut().unwrap().allows.insert(0, ["1".to_owned()].into_iter().collect());
+        assert!(popup.refresh_source(&sheet, 1, &styles, sys));
+        assert!(popup.use_cascading);
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 2);
+        assert_eq!(popup.list.total_rows, 2);
+
+        Arc::make_mut(&mut popup.changed_choices).insert("east".into(), false);
+        sheet.set(1, 0, text("no"));
+        assert!(popup.refresh_source(&sheet, 2, &styles, sys));
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 1);
+        assert_eq!(popup.list.checked_rows_total, 0);
+        sheet.filter.as_mut().unwrap().allows.remove(&0);
+        assert!(popup.refresh_source(&sheet, 3, &styles, sys));
+        assert!(!popup.use_cascading);
+        load(&mut popup);
+        assert_eq!(popup.list.preview_apply_rows(), 3);
     }
 
     #[test]

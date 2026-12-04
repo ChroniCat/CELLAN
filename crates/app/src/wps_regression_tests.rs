@@ -4421,9 +4421,17 @@ fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
 
     let _ = run(&mut app, vec![], egui::Modifiers::NONE);
     let out = run(&mut app, vec![], egui::Modifiers::NONE);
-    // 在顶部标签栏定位第二个工作簿标签（AccessKit Role::Tab，包含“未命名（有未保存的修改）”）并真实鼠标点击
-    let tab1_rect = dialog_control(&out, Role::Tab, "未命名（有未保存的修改）");
-    let pos = egui::pos2(tab1_rect.left() + 24.0, tab1_rect.center().y);
+    // 当前标签正在编辑公式，另一标签有未保存的数据，两者的无障碍名称相同。
+    // AccessKit 节点顺序不固定，必须按选中状态找到要切换到的工作簿。
+    let tabs = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    let mut targets = tabs.iter().map(|(_, node)| node).filter(|node| {
+        node.role() == Role::Tab
+            && node.label() == Some("未命名（有未保存的修改）")
+            && node.is_selected() == Some(false)
+    });
+    let bounds = targets.next().expect("应有另一个未选中的工作簿标签").bounds().unwrap();
+    assert!(targets.next().is_none(), "目标工作簿标签应唯一");
+    let pos = egui::pos2(bounds.x0 as f32 + 24.0, ((bounds.y0 + bounds.y1) * 0.5) as f32);
     let _ = run(
         &mut app,
         vec![

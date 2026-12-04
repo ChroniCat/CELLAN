@@ -1782,6 +1782,7 @@ impl Sheet {
         snapshot.hidden_rows_user = self.hidden_rows_user.clone();
         if with_filter {
             snapshot.filter = self.filter.clone();
+            snapshot.tables = self.tables.iter().filter(|t| t.filter.is_some()).cloned().collect();
         }
         snapshot
     }

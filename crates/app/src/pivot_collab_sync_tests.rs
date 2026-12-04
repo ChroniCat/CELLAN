@@ -750,6 +750,10 @@ fn pivot_collab_offline_room_lost_guest_reconnect_and_outbox_replay_converges() 
     assert_eq!(guest.wb.sheets.len(), 2);
     assert_eq!(guest.wb.pivots.len(), 2);
 
+    // The host has a newer amount than the cached output in the guest's pivot outbox.
+    host.wb.sheet_mut(0).set(1, 2, cell_num(500.0));
+    host.broadcast_cells(&[(0, 1, 2)]);
+
     // Reconnect Guest to the SAME Host via a fresh client join (simulating recovery after outage).
     if let Some(old) = guest.net.take() {
         old.shutdown();
@@ -777,6 +781,19 @@ fn pivot_collab_offline_room_lost_guest_reconnect_and_outbox_replay_converges() 
     assert!(host.wb.pivots.iter().any(|p| p.id == pid1));
     assert!(host.wb.pivots.iter().any(|p| p.id == pid2));
     assert_peers_converged(&host, &guest, "post-offline-reconnect convergence");
+    host.tick_pivot_auto_refresh();
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps.iter().all(|app| {
+            let p = app.wb.pivots.iter().find(|p| p.id == pid1).unwrap();
+            app.wb.sheet(0).value(1, 2) == Value::Number(500.0)
+                && app.wb.sheet(p.target_sheet).value(p.rect.2, p.rect.3 - 1) == Value::Number(900.0)
+                && app.wb.sheet(p.target_sheet).value(p.rect.2, p.rect.3) == Value::Number(1800.0)
+        })
+    });
+    assert_peers_converged(&host, &guest, "host recomputed offline totals");
+    let stable_gen = host.doc_gen;
+    host.tick_pivot_auto_refresh();
+    assert_eq!(host.doc_gen, stable_gen, "replay refresh must be one-shot");
 
     guest.leave_session();
     host.leave_session();
@@ -898,6 +915,7 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
                 table_image_sync: true,
                 pivot_sync: false, // Legacy host without PivotSync!
                 validation_sync: true,
+                table_filter_sync: true,
                 sort_permutation: true,
                 structural_ack: true,
                 thread_changes: true,
@@ -1010,6 +1028,52 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
 
     guest.leave_session();
     let _ = server.join();
+}
+
+#[test]
+fn pivot_collab_new_sheet_undo_preserves_peer_input_outside_report() {
+    let _env = crate::test_env::TestEnv::new("pivot-collab-new-sheet-undo-peer-input");
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let mut guest = join_room_guest(Workbook::new_blank(), 2, "Guest", &addr, "pw", "未命名");
+    poll_all(&mut [&mut host, &mut guest], |a| a[1].joined_doc && !a[1].in_snapshot);
+
+    host.sel = (0, 0);
+    host.sel_end = (3, 2);
+    host.open_pivot_create_wizard(None);
+    let mut wizard = host.pivot_ui.create_wizard.take().unwrap();
+    wizard.source_text = "Data!A1:C4".into();
+    wizard.dest_new_sheet = true;
+    host.try_create_pivot_from_plan(&wizard, None).unwrap();
+    poll_all(&mut [&mut host, &mut guest], |a| {
+        a[1].wb.sheets.len() == 2 && a[1].wb.pivots.len() == 1
+    });
+
+    // A guest undo prepared against this snapshot must also be rejected if it
+    // reaches the host only after another participant has edited the new sheet.
+    let (_, edit) = host.undo.peek_pivot_undo(false).unwrap();
+    let mut after = host.wb.clone();
+    after.sheets.remove(1);
+    after.pivots.clear();
+    let undo = Arc::new(sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
+        "撤销新建透视表", edit, &after, false,
+    ));
+    assert!(host.validate_pivot_sync_request(2, undo.clone()).is_ok());
+    let mut legacy = undo.clone();
+    Arc::make_mut(&mut legacy).removed_sheet_digests.clear();
+    assert!(host.validate_pivot_sync_request(2, legacy).is_err());
+    guest.wb.sheet_mut(1).set(99, 25, cell_num(777.0));
+    guest.broadcast_cells(&[(1, 99, 25)]);
+    poll_all(&mut [&mut host, &mut guest], |a| {
+        a[0].wb.sheet(1).value(99, 25) == Value::Number(777.0)
+    });
+    assert!(host.validate_pivot_sync_request(2, undo).is_err());
+    assert!(!host.apply_undo(false));
+    assert!(host.undo.next_is_pivot(false));
+    assert_eq!(host.wb.sheets.len(), 2);
+    assert_eq!(host.wb.sheet(1).value(99, 25), Value::Number(777.0));
+    assert_peers_converged(&host, &guest, "undo retained participant input");
+    guest.leave_session();
+    host.leave_session();
 }
 
 #[test]

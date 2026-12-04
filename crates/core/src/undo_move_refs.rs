@@ -271,7 +271,11 @@ impl MoveReferences {
                 && let Some(t) = sh.tables.iter_mut().find(|t| t.name == wanted.name) {
                 t.clone_from(wanted);
                 sh.tables_dirty = true;
-                if *filter && let Some(f) = &mut sh.filter { f.range = wanted.range; sh.filter_dirty = true; }
+                if *filter && let Some(f) = &mut sh.filter { f.range = wanted.range; }
+                if *filter || wanted.filter.is_some() {
+                    sh.filter_dirty = true;
+                    sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+                }
                 sh.bump_display_style_revision();
             }
         }
