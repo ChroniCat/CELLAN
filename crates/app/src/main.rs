@@ -28687,16 +28687,32 @@ fn clear_selection(&mut self) {
             });
         });
         if apply {
-            let (r1, c1, r2, c2) = self.sel_rect();
+            let targets = sheetcore::layout::HiddenIndices::from_intervals(
+                self.sel_rects().into_iter().map(|(r1, c1, r2, c2)| {
+                    if is_col { (c1, c2) } else { (r1, r2) }
+                }),
+            );
             if value <= 0.0 {
-                if is_col {
-                    self.set_cols_hidden_undoable(c1, c2, true);
-                } else {
-                    self.set_rows_hidden_undoable(r1, r2, true);
+                for &(lo, hi) in targets.intervals() {
+                    if is_col {
+                        self.set_cols_hidden_undoable(lo, hi, true);
+                    } else {
+                        self.set_rows_hidden_undoable(lo, hi, true);
+                    }
                 }
                 self.size_dlg = None;
                 return;
             }
+            let (prot_op, prot_label) = if is_col {
+                (sheetcore::protection::ProtOp::FormatColumns, "调整列宽")
+            } else {
+                (sheetcore::protection::ProtOp::FormatRows, "调整行高")
+            };
+            if self.prot_denied(prot_op, prot_label) {
+                self.size_dlg = None;
+                return;
+            }
+            let total_len = targets.len();
             let si = self.sheet_idx;
             let was_shared_only = self.only_shared_cell_edits();
             let layout_ok_before = {
@@ -28706,22 +28722,31 @@ fn clear_selection(&mut self) {
             if is_col {
                 let mut diffs = Vec::new();
                 let mut unhide_cols = Vec::new();
-                if c2.saturating_sub(c1) <= 16_384 {
+                if total_len <= 16_384 {
                     let sh = self.wb.sheet(si);
-                    for c in c1..=c2 {
-                        let old = sh.cols.size(c);
-                        if (old - value).abs() > 0.01 {
-                            diffs.push((c, Some(old), Some(value)));
-                        }
-                        if sh.hidden_cols.contains(&c) {
-                            unhide_cols.push((c, true, false));
+                    for &(c1, c2) in targets.intervals() {
+                        for c in c1..=c2 {
+                            let old = sh.cols.size(c);
+                            if (old - value).abs() > 0.01 {
+                                diffs.push((c, Some(old), Some(value)));
+                            }
+                            if sh.hidden_cols.contains(&c) {
+                                unhide_cols.push((c, true, false));
+                            }
                         }
                     }
                 }
                 let sh = self.wb.sheet_mut(si);
-                sh.cols.set_many((c1..=c2).map(|c| (c, value)));
+                sh.cols.set_many(
+                    targets
+                        .intervals()
+                        .iter()
+                        .flat_map(|&(c1, c2)| (c1..=c2).map(|c| (c, value))),
+                );
                 if !unhide_cols.is_empty() {
-                    sh.hidden_cols.remove_range(c1, c2);
+                    for &(c1, c2) in targets.intervals() {
+                        sh.hidden_cols.remove_range(c1, c2);
+                    }
                 }
                 sh.layout_dirty = true;
                 if !diffs.is_empty() || !unhide_cols.is_empty() {
@@ -28769,41 +28794,52 @@ fn clear_selection(&mut self) {
                 let mut unhide_rows = Vec::new();
                 if self.net.is_some() {
                     let sh = self.wb.sheet(si);
-                    for r in r1..=r2 {
-                        let old = sh.rows.size(r);
-                        if (old - value).abs() > 0.01 {
-                            if diffs.len() >= MAX_COLLAB_ROW_META {
-                                self.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
-                                self.size_dlg = None;
-                                return;
+                    for &(r1, r2) in targets.intervals() {
+                        for r in r1..=r2 {
+                            let old = sh.rows.size(r);
+                            if (old - value).abs() > 0.01 {
+                                if diffs.len() >= MAX_COLLAB_ROW_META {
+                                    self.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
+                                    self.size_dlg = None;
+                                    return;
+                                }
+                                diffs.push((r, Some(old), Some(value)));
                             }
-                            diffs.push((r, Some(old), Some(value)));
-                        }
-                        if sh.hidden_rows_user.contains(&r) {
-                            if unhide_rows.len() >= MAX_COLLAB_ROW_META {
-                                self.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
-                                self.size_dlg = None;
-                                return;
+                            if sh.hidden_rows_user.contains(&r) {
+                                if unhide_rows.len() >= MAX_COLLAB_ROW_META {
+                                    self.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
+                                    self.size_dlg = None;
+                                    return;
+                                }
+                                unhide_rows.push((r, true, false));
                             }
-                            unhide_rows.push((r, true, false));
                         }
                     }
-                } else if r2.saturating_sub(r1) <= 200_000 {
+                } else if total_len <= 200_000 {
                     let sh = self.wb.sheet(si);
-                    for r in r1..=r2 {
-                        let old = sh.rows.size(r);
-                        if (old - value).abs() > 0.01 {
-                            diffs.push((r, Some(old), Some(value)));
-                        }
-                        if sh.hidden_rows_user.contains(&r) {
-                            unhide_rows.push((r, true, false));
+                    for &(r1, r2) in targets.intervals() {
+                        for r in r1..=r2 {
+                            let old = sh.rows.size(r);
+                            if (old - value).abs() > 0.01 {
+                                diffs.push((r, Some(old), Some(value)));
+                            }
+                            if sh.hidden_rows_user.contains(&r) {
+                                unhide_rows.push((r, true, false));
+                            }
                         }
                     }
                 }
                 let sh = self.wb.sheet_mut(si);
-                sh.rows.set_many((r1..=r2).map(|r| (r, value)));
-                if !unhide_rows.is_empty() || r2.saturating_sub(r1) > 200_000 {
-                    sh.hidden_rows_user.remove_range(r1, r2);
+                sh.rows.set_many(
+                    targets
+                        .intervals()
+                        .iter()
+                        .flat_map(|&(r1, r2)| (r1..=r2).map(|r| (r, value))),
+                );
+                if !unhide_rows.is_empty() || total_len > 200_000 {
+                    for &(r1, r2) in targets.intervals() {
+                        sh.hidden_rows_user.remove_range(r1, r2);
+                    }
                 }
                 sh.layout_dirty = true;
                 if !diffs.is_empty() || !unhide_rows.is_empty() {
@@ -28853,6 +28889,8 @@ fn clear_selection(&mut self) {
         }
         if !open {
             self.size_dlg = None;
+        } else {
+            self.size_dlg = Some((is_col, value));
         }
     }
 
