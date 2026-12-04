@@ -1,0 +1,2901 @@
+//! 单元格格式对话框、小数位、样式/边框、合并单元格与格式刷业务模块（M2-2c 窄接口拆离）。
+//!
+//! 约束：
+//! - 本模块生产代码严禁出现 `SheetApp` 标识符，仅依赖窄状态视图 `CellStyleCtx<'_>` 与窄门面 trait `CellStyleHost`；
+//! - 所有写操作仅接收 `host: &mut impl CellStyleHost`，内部通过短生命周期 `host.ctx_mut()` 访问状态并在调用事务/广播/重算钩子前释放借用，彻底避免双 `&mut self` split-borrow 冲突；
+//! - `CellStyleCtx` 保留原始 `wb` 与 `undo` 字段名，确保既有 `wb.sheet_mut(` / `wb.dirty = true` 裸写计数与 `arch_guard_tests` 棘轮 1:1 对齐，不借封装逃逸检测。
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::app_state::FormatDialogState;
+use crate::{
+    FmtMixed, FmtState, FmtTouched, FormatPainter, MergePending, RepeatAction, protected_axis,
+};
+
+/// 单元格样式 / 合并 / 格式刷操作所需的最小可变状态视图。
+pub(crate) struct CellStyleCtx<'a> {
+    pub(crate) wb: &'a mut sheetcore::Workbook,
+    pub(crate) undo: &'a mut sheetcore::undo::UndoStack,
+    pub(crate) sheet_idx: usize,
+    pub(crate) sel: &'a mut (u32, u32),
+    pub(crate) sel_end: &'a mut (u32, u32),
+    pub(crate) extra_sel: &'a [(u32, u32, u32, u32)],
+    pub(crate) doc_gen: &'a mut u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) status: &'a mut String,
+    pub(crate) selected_sheets: &'a BTreeSet<usize>,
+    pub(crate) merge_pending: &'a mut Option<MergePending>,
+    pub(crate) format_painter: &'a mut Option<FormatPainter>,
+    pub(crate) painter_double: &'a mut bool,
+    pub(crate) format_dlg: &'a mut FormatDialogState,
+    pub(crate) deps_pending: bool,
+}
+
+/// 单元格样式 / 合并 / 格式刷窄宿主门面（薄适配器由主程序实现）。
+pub(crate) trait CellStyleHost {
+    fn ctx_mut(&mut self) -> CellStyleCtx<'_>;
+
+    // 选区与可见范围查询
+    fn sel_rect(&self) -> (u32, u32, u32, u32);
+    fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
+    fn visible_rects_for_filter(&self, rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)>;
+
+    // 格式对话框与清除选区钩子
+    fn read_border_draft(&mut self);
+    #[allow(dead_code)]
+    fn clear_selection_contents(&mut self);
+
+    // 编辑门禁、保护与透视表重叠检查
+    fn edit_blocked(&mut self) -> bool;
+    fn rects_have_locked(&self, rects: &[(u32, u32, u32, u32)]) -> bool;
+    fn rect_overlaps_any_pivot(&self, sheet_idx: usize, rect: (u32, u32, u32, u32)) -> bool;
+    fn rect_overlaps_pivot_merges(&self, sheet_idx: usize, rect: (u32, u32, u32, u32)) -> bool;
+    fn write_preflight_on_op(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        what: &str,
+        op: Option<sheetcore::protection::ProtOp>,
+    ) -> bool;
+    fn check_sparse_rect_preflight(
+        &mut self,
+        sheet_idx: usize,
+        rect: (u32, u32, u32, u32),
+        sparse_keys: &[(u32, u32)],
+        op: &str,
+    ) -> bool;
+
+    // 协作租约与网络同步钩子
+    fn has_net(&self) -> bool;
+    fn has_peer_and_net(&self) -> bool;
+    fn should_collect_style_wire(&self) -> bool;
+    fn should_queue_rejoin_outbox(&self) -> bool;
+    fn lock_conflict_rect(
+        &self,
+        sheet_idx: usize,
+        rect: (u32, u32, u32, u32),
+    ) -> Option<(String, u32, u32)>;
+    fn locked_cells_in_rects(
+        &self,
+        sheet_idx: usize,
+        rects: &[(u32, u32, u32, u32)],
+    ) -> Vec<(u32, u32)>;
+    fn broadcast_local_axis_styles(
+        &self,
+        sheet_idx: usize,
+        patch: sheetcore::sync::AxisStylePatch,
+        wire_styles: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+    ) -> bool;
+    fn broadcast_net_style(
+        &self,
+        sheet_idx: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+    );
+    fn broadcast_net_merge(&self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool);
+    fn queue_or_broadcast_style(
+        &mut self,
+        sheet_idx: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+    );
+    fn queue_or_broadcast_merge(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool);
+    fn sync_local_cell_ops_live(&mut self, sheet_idx: usize, cells: &[(u32, u32)]);
+    fn broadcast_peer_cell_ops(&mut self, sheet_idx: usize, cells: &[(u32, u32)]);
+
+    // 事务提交、审计、重算与重复动作钩子
+    fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>);
+    fn commit_cow_batch_tx(
+        &mut self,
+        label: &str,
+        sheet_idx: usize,
+        before_sheet: &sheetcore::Sheet,
+        focus: (usize, u32, u32),
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+    ) -> Option<u64>;
+    fn commit_cell_action_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+    ) -> Option<u64>;
+    fn commit_meta_tx(
+        &mut self,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit: sheetcore::undo::MetaEdit,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+    ) -> u64;
+    fn audit_note_style_rects(
+        &mut self,
+        label: &str,
+        sheet_idx: usize,
+        rects: &[(u32, u32, u32, u32)],
+        undo_id: Option<u64>,
+    );
+    fn recalc_all_and_deps_adaptive(&mut self);
+    fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]);
+    fn set_repeat_action(&mut self, act: RepeatAction);
+    fn mark_last_edit(&mut self);
+}
+
+// ============================================================================
+// 1. 单元格格式对话框（打开、混合采样、预览、取消、提交）
+// ============================================================================
+
+/// 打开单元格格式对话框，先读选区左上角的样式。
+pub(crate) fn open_format_dialog(host: &mut impl CellStyleHost) {
+    {
+        let ctx = host.ctx_mut();
+        let (r, c) = *ctx.sel;
+        let id = ctx.wb.sheet(ctx.sheet_idx).style_of(r, c);
+        let st = ctx.wb.styles.get(id).clone();
+        ctx.format_dlg.fmt_tab = 0;
+        ctx.format_dlg.fmt_state = FmtState {
+            font: st.font.clone(),
+            bold: st.bold,
+            italic: st.italic,
+            underline: st.underline,
+            double_underline: st.double_underline,
+            accounting_underline: st.accounting_underline,
+            vertical_text: st.vertical_text,
+            strikethrough: st.strikethrough,
+            rotation: st.rotation,
+            size: st.size,
+            color: st.color,
+            fill: st.fill,
+            halign: st.halign,
+            valign: st.valign,
+            wrap: st.wrap,
+            shrink_to_fit: st.shrink_to_fit,
+            indent: st.indent,
+            format: st.format.clone(),
+            border: [
+                st.border[0].style != 0,
+                st.border[1].style != 0,
+                st.border[2].style != 0,
+                st.border[3].style != 0,
+            ],
+            border_inside_h: false,
+            border_inside_v: false,
+            locked: st.locked,
+            hidden: st.hidden,
+        };
+        let insp = sheetcore::currency::inspect_number_format(&st.format);
+        ctx.format_dlg.fmt_num_cat = insp.category;
+        ctx.format_dlg.fmt_num_dec = insp.decimals;
+        ctx.format_dlg.fmt_num_sep = insp.thousands_sep;
+        ctx.format_dlg.fmt_num_neg = insp.neg_style;
+        ctx.format_dlg.fmt_num_sym = insp.currency_idx;
+        ctx.format_dlg.fmt_num_cur_mode = insp.currency_mode;
+        ctx.format_dlg.fmt_num_sym_search.clear();
+        ctx.format_dlg.fmt_border_style = 1;
+        ctx.format_dlg.fmt_border_color = [0, 0, 0];
+    }
+    host.read_border_draft();
+    let (r1, c1, r2, c2) = host.sel_rect();
+    {
+        let ctx = host.ctx_mut();
+        ctx.format_dlg.fmt_orig = ctx.format_dlg.fmt_state.clone();
+        ctx.format_dlg.fmt_touched = FmtTouched::default();
+        ctx.format_dlg.fmt_mixed = fmt_mixed_for_rect(ctx.wb, ctx.sheet_idx, r1, c1, r2, c2);
+        ctx.format_dlg.fmt_merge_pending = None;
+        ctx.format_dlg.fmt_dlg = true;
+    }
+}
+
+/// 打开单元格格式对话框并直接切到指定的数字分类（如 `2`=货币、`3`=会计专用）。
+pub(crate) fn open_format_dialog_on_cat(host: &mut impl CellStyleHost, cat: u8) {
+    open_format_dialog(host);
+    let ctx = host.ctx_mut();
+    if ctx.format_dlg.fmt_num_cat != cat {
+        ctx.format_dlg.fmt_num_cat = cat;
+        if cat == 2 || cat == 3 {
+            if ctx.format_dlg.fmt_num_sym == sheetcore::currency::CURRENCY_NONE_IDX {
+                ctx.format_dlg.fmt_num_sym = sheetcore::currency::CURRENCY_CNY_IDX;
+            }
+            ctx.format_dlg.fmt_state.format = if cat == 2 {
+                sheetcore::currency::build_currency_format(
+                    ctx.format_dlg.fmt_num_sym,
+                    ctx.format_dlg.fmt_num_cur_mode,
+                    ctx.format_dlg.fmt_num_dec,
+                    ctx.format_dlg.fmt_num_neg,
+                )
+            } else {
+                sheetcore::currency::build_accounting_format(
+                    ctx.format_dlg.fmt_num_sym,
+                    ctx.format_dlg.fmt_num_cur_mode,
+                    ctx.format_dlg.fmt_num_dec,
+                )
+            };
+            ctx.format_dlg.fmt_touched.format = true;
+        }
+    }
+}
+
+/// 比较选中矩形内各格样式，供格式对话框显示“混合”。最多采样 20000 格，
+/// 避免整表选区拖住 UI；采样范围内有任何差异就标记对应字段。
+pub(crate) fn fmt_mixed_for_rect(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> FmtMixed {
+    let sh = wb.sheet(sheet_idx);
+    let first_id = sh.style_of(r1, c1);
+    let first = wb.styles.get(first_id).clone();
+    let mut m = FmtMixed::default();
+    let mut seen: u32 = 0;
+    'outer: for r in r1..=r2 {
+        for c in c1..=c2 {
+            if seen >= 20_000 {
+                break 'outer;
+            }
+            seen += 1;
+            let id = sh.style_of(r, c);
+            if id == first_id {
+                continue;
+            }
+            let s = wb.styles.get(id);
+            m.font |= s.font != first.font;
+            m.size |= (s.size - first.size).abs() > f32::EPSILON;
+            m.bold |= s.bold != first.bold;
+            m.italic |= s.italic != first.italic;
+            m.underline |= s.underline != first.underline;
+            m.accounting_underline |= s.accounting_underline != first.accounting_underline;
+            m.double_underline |= s.double_underline != first.double_underline;
+            m.vertical_text |= s.vertical_text != first.vertical_text;
+            m.strikethrough |= s.strikethrough != first.strikethrough;
+            m.rotation |= s.rotation != first.rotation;
+            m.color |= s.color != first.color;
+            m.fill |= s.fill != first.fill;
+            m.halign |= s.halign != first.halign;
+            m.valign |= s.valign != first.valign;
+            m.wrap |= s.wrap != first.wrap;
+            m.shrink_to_fit |= s.shrink_to_fit != first.shrink_to_fit;
+            m.indent |= s.indent != first.indent;
+            m.format |= s.format != first.format;
+            for i in 0..4 {
+                m.border[i] |= s.border[i] != first.border[i];
+            }
+            m.locked |= s.locked != first.locked;
+            m.hidden |= s.hidden != first.hidden;
+        }
+    }
+    m
+}
+
+/// 格式对话框的“当前值”预览：用活动格真实值和草稿格式渲染。
+pub(crate) fn format_dialog_preview(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    sel: (u32, u32),
+    format: &str,
+) -> String {
+    let v = wb.sheet(sheet_idx).value(sel.0, sel.1).clone();
+    sheetcore::style::format_value_in(wb.date_system, &v, format)
+}
+
+/// 取消格式对话框：草稿只存在于 `fmt_state`，不碰文档/撤销/脏标记。
+pub(crate) fn cancel_format_dialog(format_dlg: &mut FormatDialogState) {
+    format_dlg.fmt_merge_pending = None;
+    format_dlg.fmt_dlg = false;
+}
+
+/// 提交格式对话框：只覆盖用户改过的字段；未改直接确定不产生事务。
+pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
+    let (st, orig, touched, edited, mut lines, pen) = {
+        let ctx = host.ctx_mut();
+        (
+            ctx.format_dlg.fmt_state.clone(),
+            ctx.format_dlg.fmt_orig.clone(),
+            ctx.format_dlg.fmt_touched.clone(),
+            ctx.format_dlg.fmt_line_edits,
+            ctx.format_dlg.fmt_lines,
+            sheetcore::style::Border {
+                style: ctx.format_dlg.fmt_border_style,
+                color: ctx.format_dlg.fmt_border_color,
+            },
+        )
+    };
+    let border_changed = st.border != orig.border || touched.border.iter().any(|x| *x);
+    let want_font = st.font != orig.font || touched.font;
+    let want_bold = st.bold != orig.bold || touched.bold;
+    let want_italic = st.italic != orig.italic || touched.italic;
+    let want_underline = st.underline != orig.underline || touched.underline;
+    let want_accounting_u =
+        st.accounting_underline != orig.accounting_underline || touched.accounting_underline;
+    let want_double_u = st.double_underline != orig.double_underline || touched.double_underline;
+    let want_vertical = st.vertical_text != orig.vertical_text || touched.vertical_text;
+    let want_strike = st.strikethrough != orig.strikethrough || touched.strikethrough;
+    let want_rotation = st.rotation != orig.rotation || touched.rotation;
+    let want_size = (st.size - orig.size).abs() > f32::EPSILON || touched.size;
+    let want_color = st.color != orig.color || touched.color;
+    let want_fill = st.fill != orig.fill || touched.fill;
+    let want_halign = st.halign != orig.halign || touched.halign;
+    let want_valign = st.valign != orig.valign || touched.valign;
+    let want_wrap = st.wrap != orig.wrap || touched.wrap;
+    let want_shrink = st.shrink_to_fit != orig.shrink_to_fit || touched.shrink_to_fit;
+    let want_indent = st.indent != orig.indent || touched.indent;
+    let want_format = st.format != orig.format || touched.format;
+    let want_locked = st.locked != orig.locked || touched.locked;
+    let want_hidden = st.hidden != orig.hidden || touched.hidden;
+    let inside_h_changed = touched.border_inside_h;
+    let inside_v_changed = touched.border_inside_v;
+    let style_changed = edited[6]
+        || edited[7]
+        || border_changed
+        || inside_h_changed
+        || inside_v_changed
+        || want_font
+        || want_bold
+        || want_italic
+        || want_underline
+        || want_accounting_u
+        || want_double_u
+        || want_vertical
+        || want_strike
+        || want_rotation
+        || want_size
+        || want_color
+        || want_fill
+        || want_halign
+        || want_valign
+        || want_wrap
+        || want_shrink
+        || want_indent
+        || want_format
+        || want_locked
+        || want_hidden;
+
+    if style_changed {
+        let borders = st.border;
+        let side_changed = [
+            st.border[0] != orig.border[0] || touched.border[0],
+            st.border[1] != orig.border[1] || touched.border[1],
+            st.border[2] != orig.border[2] || touched.border[2],
+            st.border[3] != orig.border[3] || touched.border[3],
+        ];
+        for (i, on) in borders
+            .into_iter()
+            .chain([st.border_inside_h, st.border_inside_v])
+            .enumerate()
+        {
+            if !edited[i] {
+                lines[i] = if on { pen } else { Default::default() };
+            }
+        }
+        let font = st.font.clone();
+        let format = st.format.clone();
+        let rects = host.sel_rects();
+        let applied = apply_style_xy(host, move |s, r, c| {
+            if let Some(&(t, l, b, right)) = rects
+                .iter()
+                .find(|&&(t, l, b, right)| r >= t && r <= b && c >= l && c <= right)
+            {
+                for (i, at_edge) in [c == l, c == right, r == t, r == b].into_iter().enumerate() {
+                    if at_edge && side_changed[i] {
+                        s.border[i] = lines[i];
+                    }
+                    if !at_edge && i < 2 && inside_v_changed {
+                        s.border[i] = lines[5];
+                    }
+                    if !at_edge && i >= 2 && inside_h_changed {
+                        s.border[i] = lines[4];
+                    }
+                }
+            }
+            if edited[6] || edited[7] {
+                let old = s.diagonal.as_ref();
+                let up = if edited[6] {
+                    lines[6].style != 0
+                } else {
+                    old.is_some_and(|d| d.up)
+                };
+                let down = if edited[7] {
+                    lines[7].style != 0
+                } else {
+                    old.is_some_and(|d| d.down)
+                };
+                if !up && !down {
+                    s.diagonal = None;
+                } else if let Some(i) = [6, 7]
+                    .into_iter()
+                    .find(|&i| edited[i] && lines[i].style != 0)
+                {
+                    s.diagonal = Some(sheetcore::style_ext::DiagBorder {
+                        style: sheetcore::style::Border::ooxml_name(lines[i].style).into(),
+                        color: lines[i].color,
+                        color_theme: None,
+                        up,
+                        down,
+                    });
+                } else if let Some(d) = &mut s.diagonal {
+                    d.up = up;
+                    d.down = down;
+                }
+            }
+            if want_font { s.font = font.clone(); }
+            if want_bold { s.bold = st.bold; }
+            if want_italic { s.italic = st.italic; }
+            if want_underline { s.underline = st.underline; }
+            if want_accounting_u { s.accounting_underline = st.accounting_underline; }
+            if want_double_u { s.double_underline = st.double_underline; }
+            if want_vertical { s.vertical_text = st.vertical_text; }
+            if want_strike { s.strikethrough = st.strikethrough; }
+            if want_rotation { s.rotation = st.rotation; }
+            if want_size { s.size = st.size; }
+            if want_color { s.color = st.color; }
+            if want_fill { s.fill = st.fill; }
+            if want_halign { s.halign = st.halign; }
+            if want_valign { s.valign = st.valign; }
+            if want_wrap { s.wrap = st.wrap; }
+            if want_shrink { s.shrink_to_fit = st.shrink_to_fit; }
+            if want_indent { s.indent = st.indent; }
+            if want_format { s.format = format.clone(); }
+            if want_locked { s.locked = st.locked; }
+            if want_hidden { s.hidden = st.hidden; }
+        });
+        if !applied {
+            return;
+        }
+        *host.ctx_mut().status = "已应用格式".into();
+    } else {
+        *host.ctx_mut().status = "格式未修改".into();
+    }
+    host.ctx_mut().format_dlg.fmt_dlg = false;
+    commit_fmt_merge(host);
+}
+
+// ============================================================================
+// 2. 数字格式小数位增减
+// ============================================================================
+
+/// 按 UTF-8 字节安全增减自定义数字格式的小数位：
+/// - 支持多段格式（最多修改前 3 个数值段，不碰第 4 段文本格式）
+/// - 跳过 `"..."` 字面量、`[...]` 颜色/条件段与 `\x`/`_x`/`*x` 转义
+/// - 无小数点增加时插在最后一位整数占位符之后（如 `"0%"` -> `"0.0%"`、`"￥#,##0"` -> `"￥#,##0.0"`）
+/// - 减至 0 位时连带去掉小数点（`"#,##0.0"` -> `"#,##0"`）
+pub(crate) fn adjust_format_decimals(fmt: &str, delta: i32) -> Option<String> {
+    if delta == 0 {
+        return None;
+    }
+    // 按非引号内的 ';' 分段
+    let mut sections: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut chars = fmt.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' | '_' | '*' if !in_quote && !in_bracket => {
+                let _ = chars.next();
+            }
+            '"' if !in_bracket => in_quote = !in_quote,
+            '[' if !in_quote => in_bracket = true,
+            ']' if !in_quote => in_bracket = false,
+            ';' if !in_quote && !in_bracket => {
+                sections.push(&fmt[start..i]);
+                start = i + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    sections.push(&fmt[start..]);
+
+    let mut changed = false;
+    let mut out_secs: Vec<String> = Vec::with_capacity(sections.len());
+    for (idx, sec) in sections.iter().enumerate() {
+        if idx >= 3 {
+            out_secs.push((*sec).to_string());
+            continue;
+        }
+        if let Some(updated) = adjust_section_decimals(sec, delta) {
+            changed = true;
+            out_secs.push(updated);
+        } else {
+            out_secs.push((*sec).to_string());
+        }
+    }
+    if changed {
+        Some(out_secs.join(";"))
+    } else {
+        None
+    }
+}
+
+fn adjust_section_decimals(sec: &str, delta: i32) -> Option<String> {
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut dot_byte: Option<usize> = None;
+    let mut last_int_digit_end: Option<usize> = None;
+    let mut last_frac_digit_range: Option<(usize, usize)> = None;
+    let mut frac_digits = 0usize;
+    let mut chars = sec.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' | '_' | '*' if !in_quote && !in_bracket => {
+                let _ = chars.next();
+            }
+            '"' if !in_bracket => in_quote = !in_quote,
+            '[' if !in_quote => in_bracket = true,
+            ']' if !in_quote => in_bracket = false,
+            '.' if !in_quote && !in_bracket && dot_byte.is_none() => {
+                dot_byte = Some(i);
+            }
+            '0' | '#' | '?' if !in_quote && !in_bracket => {
+                let end = i + ch.len_utf8();
+                if dot_byte.is_some() {
+                    frac_digits += 1;
+                    last_frac_digit_range = Some((i, end));
+                } else {
+                    last_int_digit_end = Some(end);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut s = sec.to_string();
+    if let Some(dot) = dot_byte {
+        if delta > 0 {
+            let ins = last_frac_digit_range.map(|(_, e)| e).unwrap_or(dot + 1);
+            s.insert(ins, '0');
+            return Some(s);
+        } else if frac_digits > 0 {
+            if let Some((b0, b1)) = last_frac_digit_range {
+                s.replace_range(b0..b1, "");
+                if frac_digits == 1 {
+                    s.remove(dot);
+                }
+                return Some(s);
+            }
+        }
+        None
+    } else if delta > 0 {
+        let ins = last_int_digit_end?;
+        s.insert_str(ins, ".0");
+        Some(s)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// 3. 清除选区、当前样式读取与批量样式/边框应用
+// ============================================================================
+
+/// 清除内容（保留格式，和 Excel「清除内容」一致）。
+#[allow(dead_code)]
+pub(crate) fn clear_selection(host: &mut impl CellStyleHost) {
+    host.clear_selection_contents();
+}
+
+pub(crate) fn current_style_ref(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    sel: (u32, u32),
+) -> &sheetcore::style::CellStyle {
+    let id = wb.sheet(sheet_idx).style_of(sel.0, sel.1);
+    wb.styles.get(id)
+}
+
+pub(crate) fn current_style(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    sel: (u32, u32),
+) -> sheetcore::style::CellStyle {
+    current_style_ref(wb, sheet_idx, sel).clone()
+}
+
+/// 对选区每个格子套用坐标无关的样式改动：建立 `old_id -> new_id` 缓存，
+/// 按旧样式分区直接走 `set_style_rect`（自动 `Uniform` 页压缩 + `push_cow_batch`），
+/// 彻底解除单人模式 20 万格刷格式上限。
+pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
+    host: &mut impl CellStyleHost,
+    f: F,
+) {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.deps_pending {
+            *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+            return;
+        }
+    }
+    let sel_rects = host.sel_rects();
+    let rects = host.visible_rects_for_filter(&sel_rects);
+    if rects.is_empty() {
+        return;
+    }
+    let prot_denied = {
+        let ctx = host.ctx_mut();
+        ctx.wb
+            .sheet(ctx.sheet_idx)
+            .protection
+            .as_ref()
+            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+    };
+    if prot_denied && host.rects_have_locked(&rects) {
+        *host.ctx_mut().status =
+            "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+        return;
+    }
+    let is_axis_rect = |(r1, c1, r2, c2): (u32, u32, u32, u32)| {
+        (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
+    };
+    let total: u64 = rects
+        .iter()
+        .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
+        .fold(0u64, |a, b| a.saturating_add(b));
+    let pairwise_disjoint = rects.len() <= 1
+        || (0..rects.len()).all(|i| {
+            ((i + 1)..rects.len()).all(|j| {
+                let (a1, b1, a2, b2) = rects[i];
+                let (c1, d1, c2, d2) = rects[j];
+                a2 < c1 || c2 < a1 || b2 < d1 || d2 < b1
+            })
+        });
+    if !host.has_net()
+        && !rects.iter().any(|&rc| is_axis_rect(rc))
+        && pairwise_disjoint
+        && total > 1_024
+    {
+        let si = host.ctx_mut().sheet_idx;
+        for &rect in &rects {
+            if let Some((holder, row, col)) = host.lock_conflict_rect(si, rect) {
+                *host.ctx_mut().status = format!(
+                    "{holder} 正在编辑 {}，不能设置格式",
+                    sheetcore::cell_name(row, col)
+                );
+                return;
+            }
+        }
+        let (before_sheet, focus, recalc) = {
+            let ctx = host.ctx_mut();
+            let before_sheet = ctx.wb.sheet(si).clone();
+            let mut id_map: HashMap<u16, u16> = HashMap::new();
+            let mut map_id = |styles: &mut sheetcore::style::StyleTable, old_id: u16| -> u16 {
+                if let Some(&mapped) = id_map.get(&old_id) {
+                    return mapped;
+                }
+                let mut st = styles.get(old_id).clone();
+                f(&mut st);
+                let new_id = styles.intern_derived(old_id, st);
+                id_map.insert(old_id, new_id);
+                new_id
+            };
+            let default_new = map_id(&mut ctx.wb.styles, 0);
+            for &(r1, c1, r2, c2) in &rects {
+                let explicit_old: Vec<(u32, u32, u16)> = ctx
+                    .wb
+                    .sheet(si)
+                    .styles
+                    .iter_rect((r1, c1, r2, c2))
+                    .map(|(k, sid)| (k.row, k.col, sid))
+                    .collect();
+                let col_old: Vec<(u32, u16)> = ctx
+                    .wb
+                    .sheet(si)
+                    .col_styles
+                    .iter()
+                    .filter(|&(&c, _)| c >= c1 && c <= c2)
+                    .map(|(&c, &sid)| (c, sid))
+                    .collect();
+                let row_old: Vec<(u32, u16)> = ctx
+                    .wb
+                    .sheet(si)
+                    .row_styles
+                    .iter()
+                    .filter(|&(&r, _)| r >= r1 && r <= r2)
+                    .map(|(&r, &sid)| (r, sid))
+                    .collect();
+
+                // Layer in reverse priority order: base(0) -> col_styles -> row_styles -> explicit overrides.
+                ctx.wb.sheet_mut(si).set_style_rect(r1, c1, r2, c2, default_new);
+                for (c, old_sid) in col_old {
+                    let new_sid = map_id(&mut ctx.wb.styles, old_sid);
+                    if new_sid != default_new {
+                        ctx.wb.sheet_mut(si).set_style_rect(r1, c, r2, c, new_sid);
+                    }
+                }
+                for (r, old_sid) in row_old {
+                    let new_sid = map_id(&mut ctx.wb.styles, old_sid);
+                    ctx.wb.sheet_mut(si).set_style_rect(r, c1, r, c2, new_sid);
+                }
+                // Apply explicit overrides grouped into contiguous runs by `(col, new_sid)`.
+                if !explicit_old.is_empty() {
+                    let mut grouped: Vec<(u32, u32, u16)> = explicit_old
+                        .into_iter()
+                        .map(|(r, c, old_sid)| (c, r, map_id(&mut ctx.wb.styles, old_sid)))
+                        .collect();
+                    grouped.sort_unstable_by_key(|&(c, r, _)| (c, r));
+                    let sh = ctx.wb.sheet_mut(si);
+                    let mut idx = 0usize;
+                    while idx < grouped.len() {
+                        let (col, r_start, new_sid) = grouped[idx];
+                        let mut r_end = r_start;
+                        idx += 1;
+                        while idx < grouped.len()
+                            && grouped[idx].0 == col
+                            && grouped[idx].2 == new_sid
+                            && grouped[idx].1 == r_end + 1
+                        {
+                            r_end = grouped[idx].1;
+                            idx += 1;
+                        }
+                        if r_end > r_start {
+                            sh.set_style_rect(r_start, col, r_end, col, new_sid);
+                        } else {
+                            sh.set_style(r_start, col, new_sid);
+                        }
+                    }
+                }
+            }
+            let focus = (si, ctx.sel.0, ctx.sel.1);
+            let recalc = if ctx.wb.precision_as_displayed {
+                sheetcore::tx::RecalcScope::Full
+            } else {
+                sheetcore::tx::RecalcScope::None
+            };
+            (before_sheet, focus, recalc)
+        };
+        host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
+        let undo_id = host.ctx_mut().undo.top_undo_id();
+        host.audit_note_style_rects("设置格式", si, &rects, undo_id);
+        std::thread::spawn(move || drop(before_sheet));
+        return;
+    }
+    apply_style_xy(host, move |st, _r, _c| f(st));
+}
+
+/// 同上，但闭包能拿到格子坐标（画边框要用）。
+pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
+    host: &mut impl CellStyleHost,
+    f: F,
+) -> bool {
+    {
+        let ctx = host.ctx_mut();
+        if ctx.deps_pending {
+            *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+            return false;
+        }
+    }
+    let sel_rects = host.sel_rects();
+    let prot_denied = {
+        let ctx = host.ctx_mut();
+        ctx.wb
+            .sheet(ctx.sheet_idx)
+            .protection
+            .as_ref()
+            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+    };
+    if prot_denied && host.rects_have_locked(&sel_rects) {
+        *host.ctx_mut().status =
+            "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+        return false;
+    }
+    let rects = host.visible_rects_for_filter(&sel_rects);
+    if rects.is_empty() {
+        return false;
+    }
+    let is_axis_rect = |(r1, c1, r2, c2): (u32, u32, u32, u32)| {
+        (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
+    };
+    if rects.iter().any(|&rc| is_axis_rect(rc)) {
+        if host.should_queue_rejoin_outbox() {
+            *host.ctx_mut().status = "与宿主的连接已中断，整行或整列格式需要在重连后设置".into();
+            return false;
+        }
+        let (si, sparse_keys, full_sheet, mut full_cols, mut full_rows) = {
+            let ctx = host.ctx_mut();
+            let si = ctx.sheet_idx;
+            let mut sparse_keys: Vec<(u32, u32)> = Vec::new();
+            let mut full_sheet = false;
+            let mut full_cols: Vec<(u32, u32)> = Vec::new();
+            let mut full_rows: Vec<(u32, u32)> = Vec::new();
+            {
+                let sh = ctx.wb.sheet(si);
+                let mut set = BTreeSet::new();
+                for &(r1, c1, r2, c2) in &rects {
+                    if r1 == 0 && r2 >= 1_000_000 && c1 == 0 && c2 >= 16_000 {
+                        full_sheet = true;
+                        for k in sh.styles.keys() {
+                            set.insert((k.row, k.col));
+                        }
+                    } else if r1 == 0 && r2 >= 1_000_000 {
+                        full_cols.push((c1, c2));
+                        for k in sh.styles.keys() {
+                            if k.col >= c1 && k.col <= c2 {
+                                set.insert((k.row, k.col));
+                            }
+                        }
+                    } else if c1 == 0 && c2 >= 16_000 {
+                        full_rows.push((r1, r2));
+                        for k in sh.styles.keys() {
+                            if k.row >= r1 && k.row <= r2 {
+                                set.insert((k.row, k.col));
+                            }
+                        }
+                    } else if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 <= 200_000 {
+                        for k in sheetcore::undo::rect_keys(r1, c1, r2, c2) {
+                            set.insert(k);
+                        }
+                    }
+                }
+                sparse_keys.extend(set);
+            }
+            (si, sparse_keys, full_sheet, full_cols, full_rows)
+        };
+        // 整行/整列/全表样式会修改默认样式格：必须按整个轴向矩形做编辑租约预检，
+        // 避免只查 `sh.styles.keys()` 时漏掉未显式设过样式但正被他人持锁的单元格。
+        {
+            let mut axis_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+            if full_sheet {
+                axis_rects.push((
+                    0,
+                    0,
+                    sheetcore::sync::MAX_ROWS - 1,
+                    sheetcore::sync::MAX_COLS - 1,
+                ));
+            } else {
+                for &(c1, c2) in &full_cols {
+                    axis_rects.push((0, c1, sheetcore::sync::MAX_ROWS - 1, c2));
+                }
+                for &(r1, r2) in &full_rows {
+                    axis_rects.push((r1, 0, r2, sheetcore::sync::MAX_COLS - 1));
+                }
+            }
+            for rect in axis_rects {
+                if let Some((holder, lr, lc)) = host.lock_conflict_rect(si, rect) {
+                    *host.ctx_mut().status = format!(
+                        "{holder} 正在编辑 {}，不能设置格式",
+                        sheetcore::cell_name(lr, lc)
+                    );
+                    return false;
+                }
+            }
+        }
+        if !host.write_preflight_on_op(
+            si,
+            &sparse_keys,
+            "设置格式",
+            Some(sheetcore::protection::ProtOp::FormatCells),
+        ) {
+            return false;
+        }
+        let has_net = host.has_net();
+        let axis_res = {
+            let ctx = host.ctx_mut();
+            let sh = ctx.wb.sheet(si);
+            let protected = sh.protection.as_ref().filter(|p| p.sheet);
+            if protected.is_some_and(|p| {
+                ((full_sheet || !full_rows.is_empty())
+                    && !p.can(sheetcore::protection::ProtOp::FormatRows))
+                    || ((full_sheet || !full_cols.is_empty())
+                        && !p.can(sheetcore::protection::ProtOp::FormatColumns))
+            }) {
+                *ctx.status = "工作表保护未允许设置所选行或列的格式".into();
+                None
+            } else {
+                let protect_rows = protected.is_some()
+                    && !sh.col_styles.is_empty()
+                    && (full_sheet || !full_rows.is_empty());
+                if protect_rows {
+                    let whole = full_sheet
+                        .then(|| sh.row_styles.keys().copied())
+                        .into_iter()
+                        .flatten();
+                    let selected = full_rows
+                        .iter()
+                        .filter(|_| !full_sheet)
+                        .flat_map(|&(a, b)| a..=b);
+                    let rows = whole.chain(selected).map(|row| {
+                        let old = ctx
+                            .wb
+                            .styles
+                            .get(sh.row_styles.get(&row).copied().unwrap_or(0));
+                        let mut requested = old.clone();
+                        f(&mut requested, row, 0);
+                        (
+                            row,
+                            protected_axis::has_sanitized_default(
+                                old,
+                                Some(&requested),
+                                ctx.wb.styles.get(0),
+                            ),
+                            requested.font.len() + requested.format.len(),
+                        )
+                    });
+                    if protected_axis::exceeds_budget(ctx.wb, si, rows) {
+                        *ctx.status = protected_axis::LIMIT_MESSAGE.into();
+                        return false;
+                    }
+                }
+                let before_axis = protect_rows.then(|| ctx.wb.sheet(si).clone());
+                let preserve_bits = protected.is_some();
+                let mut intersections = protected_axis::ProtectedRowIntersections::default();
+                let txn = sheetcore::undo::capture(ctx.wb.sheet(si), si, &sparse_keys);
+                let mut axis_patch = sheetcore::sync::AxisStylePatch::default();
+                let mut sparse_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> =
+                    Vec::with_capacity(sparse_keys.len());
+                if full_sheet {
+                    full_rows = ctx
+                        .wb
+                        .sheet(si)
+                        .row_styles
+                        .keys()
+                        .map(|&r| (r, r))
+                        .collect();
+                    full_cols = vec![(0, sheetcore::sync::MAX_COLS - 1)];
+                }
+                let format = |style: &mut sheetcore::style::CellStyle, r, c| {
+                    let bits = (style.locked, style.hidden);
+                    f(style, r, c);
+                    if preserve_bits {
+                        (style.locked, style.hidden) = bits;
+                    }
+                };
+                for (r1, r2) in full_rows {
+                    for r in r1..=r2 {
+                        let old = ctx.wb.sheet(si).row_styles.get(&r).copied().unwrap_or(0);
+                        let mut st = ctx.wb.styles.get(old).clone();
+                        format(&mut st, r, 0);
+                        let id = ctx.wb.styles.intern_derived(old, st.clone());
+                        ctx.wb.sheet_mut(si).set_row_style(r, id);
+                        if protect_rows {
+                            intersections.preserve(ctx.wb, si, r, old, id);
+                        }
+                        axis_patch.rows.push((r, (id != 0).then_some(st)));
+                    }
+                }
+                for (c1, c2) in full_cols {
+                    for c in c1..=c2 {
+                        let old = ctx.wb.sheet(si).col_styles.get(&c).copied().unwrap_or(0);
+                        let mut st = ctx.wb.styles.get(old).clone();
+                        format(&mut st, 0, c);
+                        let id = ctx.wb.styles.intern_derived(old, st.clone());
+                        ctx.wb.sheet_mut(si).set_col_style(c, id);
+                        axis_patch.cols.push((c, (id != 0).then_some(st)));
+                    }
+                }
+                for &(r, c) in &sparse_keys {
+                    let old = ctx.wb.sheet(si).style_of(r, c);
+                    let mut st = ctx.wb.styles.get(old).clone();
+                    format(&mut st, r, c);
+                    let id = ctx.wb.styles.intern_derived(old, st.clone());
+                    ctx.wb.sheet_mut(si).set_style(r, c, id);
+                    sparse_wire.push((r, c, st));
+                }
+                let corrected = !intersections.is_empty();
+                let wire_intersections = if has_net {
+                    intersections.into_wire_styles(&ctx.wb.styles).collect()
+                } else {
+                    Vec::new()
+                };
+                let focus = (si, ctx.sel.0, ctx.sel.1);
+                Some((
+                    before_axis,
+                    txn,
+                    axis_patch,
+                    sparse_wire,
+                    corrected,
+                    wire_intersections,
+                    focus,
+                ))
+            }
+        };
+        let Some((
+            before_axis,
+            txn,
+            axis_patch,
+            sparse_wire,
+            corrected,
+            wire_intersections,
+            focus,
+        )) = axis_res
+        else {
+            return false;
+        };
+        if has_net {
+            if !host.broadcast_local_axis_styles(si, axis_patch, wire_intersections) {
+                if let Some(before) = before_axis {
+                    let ctx = host.ctx_mut();
+                    ctx.wb.sheets[si] = before;
+                    *ctx.status = "所选行或列中有其他人正在编辑，格式修改已撤回".into();
+                    return false;
+                }
+            }
+            if !sparse_wire.is_empty() {
+                host.broadcast_net_style(si, sparse_wire);
+            }
+        }
+        if let (true, Some(before)) = (corrected, before_axis) {
+            host.commit_cow_batch_tx(
+                protected_axis::UNDO_LABEL,
+                si,
+                &before,
+                focus,
+                sheetcore::tx::RecalcScope::None,
+                false,
+            );
+        } else {
+            let deltas = {
+                let ctx = host.ctx_mut();
+                sheetcore::undo::finish(txn, ctx.wb.sheet(si))
+            };
+            host.record_deltas("设置格式", deltas);
+        }
+        if host.ctx_mut().wb.precision_as_displayed {
+            host.recalc_all_and_deps_adaptive();
+        }
+        if sparse_keys.is_empty() {
+            let undo_id = host.ctx_mut().undo.top_undo_id();
+            host.audit_note_style_rects("设置整行/整列格式", si, &rects, undo_id);
+        }
+        {
+            let ctx = host.ctx_mut();
+            ctx.wb.dirty = true;
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        }
+        return true;
+    }
+
+    let total: u64 = rects
+        .iter()
+        .map(|(r1, c1, r2, c2)| (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64)
+        .sum();
+    if host.has_net() && total > 200_000 {
+        *host.ctx_mut().status = "选区太大（超过 20 万格），不给整块刷格式".into();
+        return false;
+    }
+    if !host.has_net() && total > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
+        let si = host.ctx_mut().sheet_idx;
+        for &rect in &rects {
+            if let Some((holder, row, col)) = host.lock_conflict_rect(si, rect) {
+                *host.ctx_mut().status = format!(
+                    "{holder} 正在编辑 {}，不能设置格式",
+                    sheetcore::cell_name(row, col)
+                );
+                return false;
+            }
+        }
+        let (before_sheet, focus, recalc) = {
+            let ctx = host.ctx_mut();
+            let before_sheet = ctx.wb.sheet(si).clone();
+            for &(r1, c1, r2, c2) in &rects {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        let old = ctx.wb.sheet(si).style_of(r, c);
+                        let mut st = ctx.wb.styles.get(old).clone();
+                        f(&mut st, r, c);
+                        let id = ctx.wb.styles.intern_derived(old, st);
+                        if id != old {
+                            ctx.wb.sheet_mut(si).set_style(r, c, id);
+                        }
+                    }
+                }
+            }
+            let focus = (si, ctx.sel.0, ctx.sel.1);
+            let recalc = if ctx.wb.precision_as_displayed {
+                sheetcore::tx::RecalcScope::Full
+            } else {
+                sheetcore::tx::RecalcScope::None
+            };
+            (before_sheet, focus, recalc)
+        };
+        host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
+        let undo_id = host.ctx_mut().undo.top_undo_id();
+        host.audit_note_style_rects("设置格式", si, &rects, undo_id);
+        std::thread::spawn(move || drop(before_sheet));
+        return true;
+    }
+
+    let mut keys: Vec<(u32, u32)> = Vec::new();
+    for (r1, c1, r2, c2) in rects.iter() {
+        keys.extend(sheetcore::undo::rect_keys(*r1, *c1, *r2, *c2));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    // 受保护表上如果给了「设置单元格格式」权限，锁定格也要放行；
+    // 没给权限时锁定格在进入本函数前就已被拒，未锁定格照常可改。
+    let (si, fmt_perm, extra_sheets, extra_perms) = {
+        let ctx = host.ctx_mut();
+        let si = ctx.sheet_idx;
+        let fmt_perm = ctx
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.can(sheetcore::protection::ProtOp::FormatCells));
+        let extra_sheets: Vec<usize> = if ctx.selected_sheets.len() > 1
+            && ctx.selected_sheets.contains(&si)
+        {
+            ctx.selected_sheets
+                .iter()
+                .copied()
+                .filter(|&osi| osi != si && osi < ctx.wb.sheets.len())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let extra_perms: Vec<(usize, bool)> = extra_sheets
+            .iter()
+            .map(|&osi| {
+                let perm = ctx
+                    .wb
+                    .sheet(osi)
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.can(sheetcore::protection::ProtOp::FormatCells));
+                (osi, perm)
+            })
+            .collect();
+        (si, fmt_perm, extra_sheets, extra_perms)
+    };
+    let ok = host.write_preflight_on_op(
+        si,
+        &keys,
+        "设置格式",
+        fmt_perm.then_some(sheetcore::protection::ProtOp::FormatCells),
+    );
+    if !ok {
+        return false;
+    }
+    for (osi, e_fmt_perm) in extra_perms {
+        let eok = host.write_preflight_on_op(
+            osi,
+            &keys,
+            "设置格式",
+            e_fmt_perm.then_some(sheetcore::protection::ProtOp::FormatCells),
+        );
+        if !eok {
+            return false;
+        }
+    }
+    let (before_main, before_extras, wire) = {
+        let ctx = host.ctx_mut();
+        let before_main = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+        let before_extras: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = extra_sheets
+            .iter()
+            .map(|&osi| (osi, sheetcore::undo::capture(ctx.wb.sheet(osi), osi, &keys)))
+            .collect();
+        let mut wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::with_capacity(keys.len());
+        for &(r, c) in &keys {
+            let old = ctx.wb.sheet(si).style_of(r, c);
+            let mut st = ctx.wb.styles.get(old).clone();
+            f(&mut st, r, c);
+            let id = ctx.wb.styles.intern_derived(old, st.clone());
+            ctx.wb.sheet_mut(si).set_style(r, c, id);
+            wire.push((r, c, st));
+        }
+        (before_main, before_extras, wire)
+    };
+    host.queue_or_broadcast_style(si, wire);
+    let collect_extra_wire = host.should_collect_style_wire();
+    for &osi in &extra_sheets {
+        let ewire = {
+            let ctx = host.ctx_mut();
+            let mut ewire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+            for &(r, c) in &keys {
+                let old = ctx.wb.sheet(osi).style_of(r, c);
+                let mut st = ctx.wb.styles.get(old).clone();
+                f(&mut st, r, c);
+                let id = ctx.wb.styles.intern_derived(old, st.clone());
+                ctx.wb.sheet_mut(osi).set_style(r, c, id);
+                if collect_extra_wire {
+                    ewire.push((r, c, st));
+                }
+            }
+            ewire
+        };
+        host.queue_or_broadcast_style(osi, ewire);
+    }
+    let all_deltas = {
+        let ctx = host.ctx_mut();
+        let mut all_deltas = sheetcore::undo::finish(before_main, ctx.wb.sheet(si));
+        for (osi, b) in before_extras {
+            all_deltas.extend(sheetcore::undo::finish(b, ctx.wb.sheet(osi)));
+        }
+        all_deltas
+    };
+    host.record_deltas("设置格式", all_deltas);
+    if host.ctx_mut().wb.precision_as_displayed {
+        host.recalc_all_and_deps_adaptive();
+    }
+    {
+        let ctx = host.ctx_mut();
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    }
+    true
+}
+
+/// 只给选区外沿加边框（内部各格不重复画）。
+#[allow(dead_code)]
+pub(crate) fn outer_border(host: &mut impl CellStyleHost, style: u8, color: [u8; 3]) {
+    let (r1, c1, r2, c2) = host.sel_rect();
+    apply_style_xy(host, move |st, r, c| {
+        let mut b = st.border;
+        // 左 右 上 下
+        if c == c1 {
+            b[0] = sheetcore::style::Border { style, color };
+        }
+        if c == c2 {
+            b[1] = sheetcore::style::Border { style, color };
+        }
+        if r == r1 {
+            b[2] = sheetcore::style::Border { style, color };
+        }
+        if r == r2 {
+            b[3] = sheetcore::style::Border { style, color };
+        }
+        st.border = b;
+    });
+}
+
+// ============================================================================
+// 4. 合并 / 取消合并 / 跨越合并 / 合并内容 / 拆分并填充
+// ============================================================================
+
+pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
+    if host.edit_blocked() {
+        return;
+    }
+    if !on {
+        // 取消合并：先判选区内是否存在任何合并区域；无合并时零分配、零标脏、零重算立即返回
+        let rects = host.sel_rects();
+        let (si, matching_merges) = {
+            let ctx = host.ctx_mut();
+            let si = ctx.sheet_idx;
+            let matching_merges: Vec<(u32, u32, u32, u32)> = ctx
+                .wb
+                .sheet(si)
+                .merges
+                .iter()
+                .copied()
+                .filter(|&(mr1, mc1, mr2, mc2)| {
+                    rects.iter().any(|&(sr1, sc1, sr2, sc2)| {
+                        mr1 <= sr2 && mr2 >= sr1 && mc1 <= sc2 && mc2 >= sc1
+                    })
+                })
+                .collect();
+            (si, matching_merges)
+        };
+        if matching_merges.is_empty() {
+            let ctx = host.ctx_mut();
+            *ctx.merge_pending = None;
+            *ctx.status = "所选区域没有合并单元格".into();
+            return;
+        }
+        if rects
+            .iter()
+            .any(|&r| host.rect_overlaps_pivot_merges(si, r))
+        {
+            let ctx = host.ctx_mut();
+            *ctx.merge_pending = None;
+            *ctx.status = "不能取消数据透视表内置的合并单元格".into();
+            return;
+        }
+        let total_merge_cells: u64 = matching_merges
+            .iter()
+            .map(|&(mr1, mc1, mr2, mc2)| (mr2 - mr1 + 1) as u64 * (mc2 - mc1 + 1) as u64)
+            .sum();
+        let mut gate_keys: Vec<(u32, u32)> = Vec::new();
+        if total_merge_cells <= 200_000 {
+            for &(mr1, mc1, mr2, mc2) in &matching_merges {
+                gate_keys.extend(sheetcore::undo::rect_keys(mr1, mc1, mr2, mc2));
+            }
+        } else {
+            for &(mr1, mc1, _, _) in &matching_merges {
+                gate_keys.push((mr1, mc1));
+            }
+            gate_keys.extend(host.locked_cells_in_rects(si, &matching_merges));
+        }
+        gate_keys.sort_unstable();
+        gate_keys.dedup();
+        if !host.write_preflight_on_op(si, &gate_keys, "取消合并", None) {
+            return;
+        }
+        let (before_merges, after_merges, single_anchor_merge, focus) = {
+            let ctx = host.ctx_mut();
+            *ctx.merge_pending = None;
+            let before_merges = ctx.wb.sheet(si).merges.clone();
+            let single_anchor_merge = if *ctx.sel == *ctx.sel_end && ctx.extra_sel.is_empty() {
+                ctx.wb.sheet(si).merge_at(ctx.sel.0, ctx.sel.1)
+            } else {
+                None
+            };
+            {
+                let sheet = ctx.wb.sheet_mut(si);
+                for &(sr1, sc1, sr2, sc2) in &rects {
+                    sheet.unmerge_range(sr1, sc1, sr2, sc2);
+                }
+            }
+            let after_merges = ctx.wb.sheet(si).merges.clone();
+            let focus = (si, ctx.sel.0, ctx.sel.1);
+            (before_merges, after_merges, single_anchor_merge, focus)
+        };
+        if before_merges != after_merges {
+            host.commit_cell_action_tx(
+                sheetcore::undo::Action {
+                    label: "取消合并".into(),
+                    merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
+                    deltas: Vec::new(),
+                    focus,
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    pictures: None,
+                    shapes: None,
+                    refresh_sizes: None,
+                },
+                false,
+                sheetcore::tx::RecalcScope::None,
+                false,
+            );
+            if let Some((mr1, mc1, mr2, mc2)) = single_anchor_merge {
+                let ctx = host.ctx_mut();
+                *ctx.sel = (mr1, mc1);
+                *ctx.sel_end = (mr2, mc2);
+            }
+            for &(sr1, sc1, sr2, sc2) in &rects {
+                host.queue_or_broadcast_merge(si, (sr1, sc1, sr2, sc2), false);
+            }
+            // 取消合并完全不修改任何单元格的值或公式：绝不触发同步 Deps::build 与全表 recalc_all
+            *host.ctx_mut().status = "已取消合并".into();
+        } else {
+            *host.ctx_mut().status = "所选区域没有合并单元格".into();
+        }
+        return;
+    }
+
+    let (r1, c1, r2, c2) = host.sel_rect();
+    if r1 == r2 && c1 == c2 {
+        *host.ctx_mut().status = "请选择两个以上单元格再合并".into();
+        return;
+    }
+    let si = host.ctx_mut().sheet_idx;
+    if host.rect_overlaps_any_pivot(si, (r1, c1, r2, c2)) {
+        *host.ctx_mut().status = "不能在数据透视表区域合并单元格".into();
+        return;
+    }
+    let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
+    if area > 200_000 {
+        *host.ctx_mut().status = "合并范围过大（单次最多支持 20 万个单元格）".into();
+        return;
+    }
+    let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
+    if !host.write_preflight_on_op(si, &keys, "合并单元格", None) {
+        return;
+    }
+    let merge_res = {
+        let ctx = host.ctx_mut();
+        if ctx
+            .wb
+            .sheet(si)
+            .merges
+            .iter()
+            .any(|&m| m == (r1, c1, r2, c2))
+        {
+            *ctx.merge_pending = None;
+            *ctx.status = "所选区域已是合并单元格".into();
+            None
+        } else {
+            // 合并只保留左上角内容；其余非空格会被删掉，先让用户确认。
+            let mut loss = 0u64;
+            let anchor: sheetcore::model::Cell;
+            let mut removed_cells: Vec<(u32, u32, sheetcore::model::Cell)> = Vec::new();
+            {
+                let sheet = ctx.wb.sheet(si);
+                anchor = sheet.get(r1, c1).map(|c| c.into_owned()).unwrap_or_default();
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        if r == r1 && c == c1 {
+                            continue;
+                        }
+                        if let Some(cell) = sheet.get(r, c) {
+                            if !cell.is_blank() {
+                                loss += 1;
+                                removed_cells.push((r, c, cell.into_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+            let confirmed = loss > 0
+                && ctx.merge_pending.as_ref().is_some_and(|p| {
+                    !p.across
+                        && p.wb_epoch == ctx.wb_epoch
+                        && p.doc_gen == *ctx.doc_gen
+                        && p.sheet == si
+                        && p.rect == (r1, c1, r2, c2)
+                        && p.anchor == anchor
+                        && p.removed == removed_cells
+                });
+            if loss > 0 && !confirmed {
+                let anchor_disp = ctx.wb.display_cell(si, r1, c1);
+                let shown = if anchor_disp.is_empty() {
+                    "（空）".to_string()
+                } else {
+                    anchor_disp
+                };
+                *ctx.merge_pending = Some(MergePending {
+                    wb_epoch: ctx.wb_epoch,
+                    doc_gen: *ctx.doc_gen,
+                    sheet: si,
+                    rect: (r1, c1, r2, c2),
+                    anchor,
+                    removed: removed_cells,
+                    across: false,
+                });
+                *ctx.status = format!(
+                    "合并只保留左上角「{shown}」的内容，其余 {loss} 格内容会被删除；再点一次合并确认"
+                );
+                None
+            } else {
+                *ctx.merge_pending = None;
+                let before_merges = ctx.wb.sheet(si).merges.clone();
+                let delta_keys: Vec<(u32, u32)> =
+                    removed_cells.iter().map(|(r, c, _)| (*r, *c)).collect();
+                let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &delta_keys);
+                {
+                    let sheet = ctx.wb.sheet_mut(si);
+                    for (r, c, _) in removed_cells.iter() {
+                        sheet.set(
+                            *r,
+                            *c,
+                            sheetcore::model::Cell {
+                                value: sheetcore::model::Value::Empty,
+                                formula: None,
+                            },
+                        );
+                    }
+                    // 合并区内非左上角若有批注：若锚点无批注则自动迁移至锚点，否则清理非锚点幽灵批注
+                    let anchor_key = sheetcore::model::CellRef::new(r1, c1);
+                    let mut non_anchor_keys: Vec<sheetcore::model::CellRef> = sheet
+                        .notes
+                        .keys()
+                        .copied()
+                        .filter(|k| {
+                            k.row >= r1
+                                && k.row <= r2
+                                && k.col >= c1
+                                && k.col <= c2
+                                && *k != anchor_key
+                        })
+                        .collect();
+                    if !non_anchor_keys.is_empty() {
+                        non_anchor_keys.sort_by_key(|k| (k.row, k.col));
+                        for nk in non_anchor_keys {
+                            if let Some(mut note) = sheet.notes.remove(&nk) {
+                                if !sheet.notes.contains_key(&anchor_key) {
+                                    note.r = r1;
+                                    note.c = c1;
+                                    sheet.notes.insert(anchor_key, note);
+                                }
+                                sheet.notes_dirty = true;
+                            }
+                        }
+                    }
+                    sheet.merge_range(r1, c1, r2, c2);
+                }
+                let after_merges = ctx.wb.sheet(si).merges.clone();
+                let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+                let focus = (si, ctx.sel.0, ctx.sel.1);
+                Some((before_merges, after_merges, deltas, delta_keys, focus))
+            }
+        }
+    };
+    let Some((before_merges, after_merges, deltas, removed_coords, focus)) = merge_res else {
+        return;
+    };
+    let changed = before_merges != after_merges || !deltas.is_empty();
+    if changed {
+        host.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "合并单元格".into(),
+                merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
+                deltas,
+                focus,
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            },
+            false,
+            sheetcore::tx::RecalcScope::None,
+            false,
+        );
+    }
+    host.sync_local_cell_ops_live(si, &removed_coords);
+    host.queue_or_broadcast_merge(si, (r1, c1, r2, c2), true);
+    if !removed_coords.is_empty() {
+        let touched: Vec<(usize, u32, u32)> =
+            removed_coords.iter().map(|&(r, c)| (si, r, c)).collect();
+        host.fast_recalc_cells(&touched);
+    }
+    {
+        let ctx = host.ctx_mut();
+        ctx.wb.dirty = true;
+        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        *ctx.status = "已合并选区".into();
+    }
+    host.mark_last_edit();
+}
+
+/// 切换合并状态（选区内已有合并则取消合并，否则合并居中），并记录供 F4 重复。
+pub(crate) fn merge_toggle(host: &mut impl CellStyleHost) {
+    let rects = host.sel_rects();
+    let has_merge = {
+        let ctx = host.ctx_mut();
+        ctx.wb
+            .sheet(ctx.sheet_idx)
+            .merges
+            .iter()
+            .any(|&(mr1, mc1, mr2, mc2)| {
+                rects.iter().any(|&(sr1, sc1, sr2, sc2)| {
+                    mr1 <= sr2 && mr2 >= sr1 && mc1 <= sc2 && mc2 >= sc1
+                })
+            })
+    };
+    toggle_merge(host, !has_merge);
+    host.set_repeat_action(RepeatAction::MergeToggle);
+}
+
+/// 跨越合并（Excel Merge Across）：将选区内的每一行分别横向合并为单独的合并单元格。
+pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (r1, c1, r2, c2) = host.sel_rect();
+    if c1 == c2 {
+        *host.ctx_mut().status = "跨越合并至少需要选中两列".into();
+        return;
+    }
+    let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
+    if area > 200_000 {
+        *host.ctx_mut().status = "跨越合并范围过大（单次最多支持 20 万个单元格）".into();
+        return;
+    }
+    let si = host.ctx_mut().sheet_idx;
+    let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
+    if !host.write_preflight_on_op(si, &keys, "跨越合并", None) {
+        return;
+    }
+    let res = {
+        let ctx = host.ctx_mut();
+        // 跨越合并会丢弃每行非首列单元格的内容：与普通合并一致，先提示确认，再次点击确认执行
+        let mut removed_cells: Vec<(u32, u32, sheetcore::model::Cell)> = Vec::new();
+        let anchor = ctx
+            .wb
+            .sheet(si)
+            .get(r1, c1)
+            .map(|x| x.into_owned())
+            .unwrap_or_default();
+        {
+            let sh = ctx.wb.sheet(si);
+            for r in r1..=r2 {
+                for c in (c1 + 1)..=c2 {
+                    if let Some(cell) = sh.get(r, c) {
+                        if !cell.is_blank() {
+                            removed_cells.push((r, c, cell.into_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        let loss = removed_cells.len();
+        let confirmed = loss > 0
+            && ctx.merge_pending.as_ref().is_some_and(|p| {
+                p.across
+                    && p.wb_epoch == ctx.wb_epoch
+                    && p.doc_gen == *ctx.doc_gen
+                    && p.sheet == si
+                    && p.rect == (r1, c1, r2, c2)
+                    && p.anchor == anchor
+                    && p.removed == removed_cells
+            });
+        if loss > 0 && !confirmed {
+            *ctx.merge_pending = Some(MergePending {
+                wb_epoch: ctx.wb_epoch,
+                doc_gen: *ctx.doc_gen,
+                sheet: si,
+                rect: (r1, c1, r2, c2),
+                anchor,
+                removed: removed_cells,
+                across: true,
+            });
+            *ctx.status = format!(
+                "跨越合并每行只保留最左侧单元格的内容，其余 {loss} 格内容会被删除；再点一次跨越合并确认"
+            );
+            None
+        } else {
+            *ctx.merge_pending = None;
+            let before_merges = ctx.wb.sheet(si).merges.clone();
+            let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+            let mut cleared_keys: Vec<(u32, u32)> = Vec::new();
+            {
+                let sheet = ctx.wb.sheet_mut(si);
+                sheet.unmerge_range(r1, c1, r2, c2);
+                for r in r1..=r2 {
+                    for c in (c1 + 1)..=c2 {
+                        if sheet.get(r, c).is_some_and(|cell| !cell.is_blank()) {
+                            sheet.set(
+                                r,
+                                c,
+                                sheetcore::model::Cell {
+                                    value: sheetcore::model::Value::Empty,
+                                    formula: None,
+                                },
+                            );
+                            cleared_keys.push((r, c));
+                        }
+                    }
+                    sheet.merge_range(r, c1, r, c2);
+                }
+            }
+            let after_merges = ctx.wb.sheet(si).merges.clone();
+            let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+            let focus = (si, ctx.sel.0, ctx.sel.1);
+            Some((before_merges, after_merges, deltas, cleared_keys, focus))
+        }
+    };
+    let Some((before_merges, after_merges, deltas, cleared_keys, focus)) = res else {
+        return;
+    };
+    let changed = before_merges != after_merges || !deltas.is_empty();
+    if changed {
+        host.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "跨越合并".into(),
+                merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
+                deltas,
+                focus,
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            },
+            false,
+            sheetcore::tx::RecalcScope::None,
+            false,
+        );
+        if host.has_peer_and_net() {
+            host.broadcast_peer_cell_ops(si, &cleared_keys);
+            host.broadcast_net_merge(si, (r1, c1, r2, c2), false);
+            for r in r1..=r2 {
+                host.broadcast_net_merge(si, (r, c1, r, c2), true);
+            }
+        }
+        if !cleared_keys.is_empty() {
+            let touched: Vec<(usize, u32, u32)> =
+                cleared_keys.iter().map(|&(r, c)| (si, r, c)).collect();
+            host.fast_recalc_cells(&touched);
+        }
+        host.set_repeat_action(RepeatAction::MergeAcross);
+        *host.ctx_mut().status = format!("已跨越合并 {} 行", r2 - r1 + 1);
+    }
+}
+
+/// 合并内容（WPS 特性）：按行优先拼接选区内所有非空单元格文本到左上角，再合并为单个单元格。
+pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let (r1, c1, r2, c2) = host.sel_rect();
+    if r1 == r2 && c1 == c2 {
+        *host.ctx_mut().status = "请选择两个以上单元格再合并内容".into();
+        return;
+    }
+    let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
+    if area > 200_000 {
+        *host.ctx_mut().status = "合并内容范围过大（单次最多支持 20 万个单元格）".into();
+        return;
+    }
+    let si = host.ctx_mut().sheet_idx;
+    let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
+    if !host.write_preflight_on_op(si, &keys, "合并内容", None) {
+        return;
+    }
+    let (before_merges, after_merges, deltas, changed_cells, focus) = {
+        let ctx = host.ctx_mut();
+        *ctx.merge_pending = None;
+        let mut parts: Vec<String> = Vec::new();
+        {
+            let sh = ctx.wb.sheet(si);
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    if let Some(cell) = sh.get(r, c) {
+                        if !cell.is_blank() {
+                            let st = ctx.wb.styles.get(sh.style_of(r, c));
+                            let s = sheetcore::style::format_value_in(
+                                ctx.wb.date_system,
+                                &cell.value,
+                                &st.format,
+                            );
+                            if !s.is_empty() {
+                                parts.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let joined = parts.join(" ");
+        let before_merges = ctx.wb.sheet(si).merges.clone();
+        let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+        let mut changed_cells: Vec<(u32, u32)> = Vec::new();
+        {
+            let sheet = ctx.wb.sheet_mut(si);
+            sheet.unmerge_range(r1, c1, r2, c2);
+            if !joined.is_empty() {
+                sheet.set(
+                    r1,
+                    c1,
+                    sheetcore::model::Cell {
+                        value: sheetcore::model::Value::Text(joined.into()),
+                        formula: None,
+                    },
+                );
+                changed_cells.push((r1, c1));
+            }
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    if r == r1 && c == c1 {
+                        continue;
+                    }
+                    if sheet.get(r, c).is_some_and(|cell| !cell.is_blank()) {
+                        sheet.set(
+                            r,
+                            c,
+                            sheetcore::model::Cell {
+                                value: sheetcore::model::Value::Empty,
+                                formula: None,
+                            },
+                        );
+                        changed_cells.push((r, c));
+                    }
+                }
+            }
+            sheet.merge_range(r1, c1, r2, c2);
+        }
+        let after_merges = ctx.wb.sheet(si).merges.clone();
+        let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+        let focus = (si, ctx.sel.0, ctx.sel.1);
+        (before_merges, after_merges, deltas, changed_cells, focus)
+    };
+    if before_merges != after_merges || !deltas.is_empty() {
+        host.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "合并内容".into(),
+                merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
+                deltas,
+                focus,
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            },
+            false,
+            sheetcore::tx::RecalcScope::None,
+            false,
+        );
+        if host.has_peer_and_net() {
+            host.broadcast_peer_cell_ops(si, &changed_cells);
+            host.broadcast_net_merge(si, (r1, c1, r2, c2), true);
+        }
+        if !changed_cells.is_empty() {
+            let touched: Vec<(usize, u32, u32)> =
+                changed_cells.iter().map(|&(r, c)| (si, r, c)).collect();
+            host.fast_recalc_cells(&touched);
+        }
+        host.set_repeat_action(RepeatAction::MergeContents);
+        *host.ctx_mut().status = "已合并单元格并保留全部内容".into();
+    }
+}
+
+/// 拆分并填充内容（WPS 特性）：取消选区内的所有合并单元格，并将每个合并区左上角的值/公式与样式填充到拆出的每个单元格。
+pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
+    if host.edit_blocked() {
+        return;
+    }
+    let rects = host.sel_rects();
+    let (si, matching_merges) = {
+        let ctx = host.ctx_mut();
+        let si = ctx.sheet_idx;
+        let matching_merges: Vec<(u32, u32, u32, u32)> = ctx
+            .wb
+            .sheet(si)
+            .merges
+            .iter()
+            .copied()
+            .filter(|&(mr1, mc1, mr2, mc2)| {
+                rects.iter().any(|&(sr1, sc1, sr2, sc2)| {
+                    mr1 <= sr2 && mr2 >= sr1 && mc1 <= sc2 && mc2 >= sc1
+                })
+            })
+            .collect();
+        (si, matching_merges)
+    };
+    if matching_merges.is_empty() {
+        *host.ctx_mut().status = "所选区域没有合并单元格".into();
+        return;
+    }
+    if rects
+        .iter()
+        .any(|&r| host.rect_overlaps_pivot_merges(si, r))
+    {
+        *host.ctx_mut().status = "不能拆分数据透视表内置的合并单元格".into();
+        return;
+    }
+    let total_cells: u64 = matching_merges
+        .iter()
+        .map(|&(mr1, mc1, mr2, mc2)| (mr2 - mr1 + 1) as u64 * (mc2 - mc1 + 1) as u64)
+        .sum();
+    if total_cells > 200_000 {
+        *host.ctx_mut().status = "拆分并填充范围过大（单次最多支持 20 万个单元格）".into();
+        return;
+    }
+    let mut keys: Vec<(u32, u32)> = Vec::with_capacity(total_cells as usize);
+    for &(mr1, mc1, mr2, mc2) in &matching_merges {
+        keys.extend(sheetcore::undo::rect_keys(mr1, mc1, mr2, mc2));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    if !host.write_preflight_on_op(si, &keys, "拆分并填充内容", None) {
+        return;
+    }
+    let (before_merges, after_merges, deltas, filled_cells, style_wire, focus) = {
+        let ctx = host.ctx_mut();
+        *ctx.merge_pending = None;
+        let before_merges = ctx.wb.sheet(si).merges.clone();
+        let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+        let mut filled_cells: Vec<(u32, u32)> = Vec::new();
+        let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+        for &(mr1, mc1, mr2, mc2) in &matching_merges {
+            let (anchor_cell, anchor_sid) = {
+                let sh = ctx.wb.sheet(si);
+                (
+                    sh.get(mr1, mc1).map(|c| c.into_owned()).unwrap_or_default(),
+                    sh.style_of(mr1, mc1),
+                )
+            };
+            let anchor_style = ctx.wb.styles.get(anchor_sid).clone();
+            let sh = ctx.wb.sheet_mut(si);
+            sh.unmerge_range(mr1, mc1, mr2, mc2);
+            for r in mr1..=mr2 {
+                for c in mc1..=mc2 {
+                    if r == mr1 && c == mc1 {
+                        continue;
+                    }
+                    let next_cell = if let Some(f) = anchor_cell.formula.as_deref() {
+                        sheetcore::model::Cell {
+                            value: anchor_cell.value.clone(),
+                            formula: Some(
+                                sheetcore::cf::shift_formula(f, r - mr1, c - mc1).into(),
+                            ),
+                        }
+                    } else {
+                        anchor_cell.clone()
+                    };
+                    sh.set(r, c, next_cell);
+                    sh.set_style(r, c, anchor_sid);
+                    filled_cells.push((r, c));
+                    style_wire.push((r, c, anchor_style.clone()));
+                }
+            }
+        }
+        let after_merges = ctx.wb.sheet(si).merges.clone();
+        let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
+        let focus = (si, ctx.sel.0, ctx.sel.1);
+        (before_merges, after_merges, deltas, filled_cells, style_wire, focus)
+    };
+    if before_merges != after_merges || !deltas.is_empty() {
+        host.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "拆分并填充内容".into(),
+                merges: sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges),
+                deltas,
+                focus,
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            },
+            false,
+            sheetcore::tx::RecalcScope::None,
+            false,
+        );
+        if host.has_peer_and_net() {
+            for &m in &matching_merges {
+                host.broadcast_net_merge(si, m, false);
+            }
+            host.broadcast_peer_cell_ops(si, &filled_cells);
+            if !style_wire.is_empty() {
+                host.broadcast_net_style(si, style_wire);
+            }
+        }
+        if !filled_cells.is_empty() {
+            let touched: Vec<(usize, u32, u32)> =
+                filled_cells.iter().map(|&(r, c)| (si, r, c)).collect();
+            host.fast_recalc_cells(&touched);
+        }
+        {
+            let ctx = host.ctx_mut();
+            ctx.wb.dirty = true;
+            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            *ctx.status = format!("已拆分 {} 处合并区域并填充内容", matching_merges.len());
+        }
+        host.set_repeat_action(RepeatAction::UnmergeFill);
+        host.mark_last_edit();
+    }
+}
+
+/// 格式对话框点「确定」：先落格式，再执行挂起的合并动作。
+pub(crate) fn commit_fmt_merge(host: &mut impl CellStyleHost) {
+    let pending = host.ctx_mut().format_dlg.fmt_merge_pending.take();
+    if let Some(on) = pending {
+        toggle_merge(host, on);
+    }
+}
+
+// ============================================================================
+// 5. 条件格式规则平移与格式刷
+// ============================================================================
+
+/// 按 `(dr, dc)` 平移条件格式规则中的相对单元格引用（尊重 `$` 绝对锁定，支持正负位移）。
+pub(crate) fn translate_cf_rules(
+    rules: &mut [sheetcore::cf::CfRule],
+    dr: i64,
+    dc: i64,
+    sheet_name: &str,
+) {
+    if dr == 0 && dc == 0 {
+        return;
+    }
+    let shift_expr = |s: &mut String| {
+        if !s.trim().is_empty() {
+            *s = sheetcore::refs::translate(s, dr, dc, sheet_name);
+        }
+    };
+    for rule in rules.iter_mut() {
+        match &mut rule.kind {
+            sheetcore::cf::CfKind::Expr { formula, .. } => shift_expr(formula),
+            sheetcore::cf::CfKind::CellIs { a, b, .. } => {
+                shift_expr(a);
+                shift_expr(b);
+            }
+            sheetcore::cf::CfKind::Scale { points } => {
+                for (cfvo, _) in points.iter_mut() {
+                    if cfvo.kind == sheetcore::cf::CfvoKind::Formula {
+                        shift_expr(&mut cfvo.formula);
+                    }
+                }
+            }
+            sheetcore::cf::CfKind::Bar { min, max, .. } => {
+                if min.kind == sheetcore::cf::CfvoKind::Formula {
+                    shift_expr(&mut min.formula);
+                }
+                if max.kind == sheetcore::cf::CfvoKind::Formula {
+                    shift_expr(&mut max.formula);
+                }
+            }
+            sheetcore::cf::CfKind::IconSet { thresholds, .. } => {
+                for cfvo in thresholds.iter_mut() {
+                    if cfvo.kind == sheetcore::cf::CfvoKind::Formula {
+                        shift_expr(&mut cfvo.formula);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 将格式刷捕获的相对合并单元格与条件格式块高效平铺到目标区域（同时服务常规路径与 >16,384 格 CoW 批处理路径）。
+pub(crate) fn apply_painter_merges_and_cf(
+    sheet: &mut sheetcore::model::Sheet,
+    p: &FormatPainter,
+    target: (u32, u32, u32, u32),
+    sh: u32,
+    sw: u32,
+) {
+    const MAX_PAINTER_TILED_MERGES: usize = 100_000;
+    const MAX_PAINTER_TILED_CF_RANGES: usize = 65_536;
+    let (tr1, tc1, tr2, tc2) = target;
+
+    // 1. 平铺源区域内的相对合并格：仅与目标区原有合并判冲突，避免平铺自身 O(M²) 退化
+    if !p.merges.is_empty() {
+        let existing: Vec<(u32, u32, u32, u32)> = sheet
+            .merges
+            .iter()
+            .copied()
+            .filter(|&(a, b, c, d)| a <= tr2 && tr1 <= c && b <= tc2 && tc1 <= d)
+            .collect();
+        let mut to_add: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut tr_off = 0u32;
+        'merges_outer: while tr1.saturating_add(tr_off) <= tr2 {
+            let mut tc_off = 0u32;
+            while tc1.saturating_add(tc_off) <= tc2 {
+                for &(dr1, dc1, dr2, dc2) in &p.merges {
+                    let nr1 = tr1 + tr_off + dr1;
+                    let nc1 = tc1 + tc_off + dc1;
+                    let nr2 = tr1 + tr_off + dr2;
+                    let nc2 = tc1 + tc_off + dc2;
+                    if nr2 <= tr2
+                        && nc2 <= tc2
+                        && !existing
+                            .iter()
+                            .any(|&(a, b, c, d)| a <= nr2 && nr1 <= c && b <= nc2 && nc1 <= d)
+                    {
+                        to_add.push((nr1, nc1, nr2, nc2));
+                        if to_add.len() >= MAX_PAINTER_TILED_MERGES {
+                            break 'merges_outer;
+                        }
+                    }
+                }
+                let Some(next_c) = tc_off.checked_add(sw) else {
+                    break;
+                };
+                tc_off = next_c;
+            }
+            let Some(next_r) = tr_off.checked_add(sh) else {
+                break;
+            };
+            tr_off = next_r;
+        }
+        if !to_add.is_empty() {
+            sheet.merge_ranges(to_add);
+        }
+    }
+
+    // 2. 平铺命中源区域的条件格式块（整块/整高/整宽自动折叠为紧凑矩形，避免大选区产生百万碎片范围）
+    if !p.cf_blocks.is_empty() {
+        let mut dxf_map = Vec::with_capacity(p.cf_dxfs.len());
+        for dxf in &p.cf_dxfs {
+            if let Some(pos) = sheet.cf.dxfs.iter().position(|x| x == dxf) {
+                dxf_map.push(pos);
+            } else {
+                dxf_map.push(sheet.cf.dxfs.len());
+                sheet.cf.dxfs.push(dxf.clone());
+            }
+        }
+        for blk in &p.cf_blocks {
+            let mut tiled_ranges: Vec<(u32, u32, u32, u32)> = Vec::new();
+            if blk.ranges.len() == 1 && blk.ranges[0] == (0, 0, sh - 1, sw - 1) {
+                tiled_ranges.push((tr1, tc1, tr2, tc2));
+            } else {
+                for &(dr1, dc1, dr2, dc2) in &blk.ranges {
+                    let full_h = dr1 == 0 && dr2 + 1 >= sh;
+                    let full_w = dc1 == 0 && dc2 + 1 >= sw;
+                    if full_h && full_w {
+                        tiled_ranges.push((tr1, tc1, tr2, tc2));
+                    } else if full_h {
+                        let mut tc_off = 0u32;
+                        while tc1.saturating_add(tc_off) <= tc2
+                            && tiled_ranges.len() < MAX_PAINTER_TILED_CF_RANGES
+                        {
+                            let nc1 = tc1 + tc_off + dc1;
+                            let nc2 = (tc1 + tc_off + dc2).min(tc2);
+                            if nc1 <= nc2 {
+                                tiled_ranges.push((tr1, nc1, tr2, nc2));
+                            }
+                            let Some(next_c) = tc_off.checked_add(sw) else {
+                                break;
+                            };
+                            tc_off = next_c;
+                        }
+                    } else if full_w {
+                        let mut tr_off = 0u32;
+                        while tr1.saturating_add(tr_off) <= tr2
+                            && tiled_ranges.len() < MAX_PAINTER_TILED_CF_RANGES
+                        {
+                            let nr1 = tr1 + tr_off + dr1;
+                            let nr2 = (tr1 + tr_off + dr2).min(tr2);
+                            if nr1 <= nr2 {
+                                tiled_ranges.push((nr1, tc1, nr2, tc2));
+                            }
+                            let Some(next_r) = tr_off.checked_add(sh) else {
+                                break;
+                            };
+                            tr_off = next_r;
+                        }
+                    } else {
+                        let mut tr_off = 0u32;
+                        'cf_tile_outer: while tr1.saturating_add(tr_off) <= tr2 {
+                            let mut tc_off = 0u32;
+                            while tc1.saturating_add(tc_off) <= tc2 {
+                                let nr1 = tr1 + tr_off + dr1;
+                                let nc1 = tc1 + tc_off + dc1;
+                                let nr2 = (tr1 + tr_off + dr2).min(tr2);
+                                let nc2 = (tc1 + tc_off + dc2).min(tc2);
+                                if nr1 <= nr2 && nc1 <= nc2 {
+                                    tiled_ranges.push((nr1, nc1, nr2, nc2));
+                                    if tiled_ranges.len() >= MAX_PAINTER_TILED_CF_RANGES {
+                                        break 'cf_tile_outer;
+                                    }
+                                }
+                                let Some(next_c) = tc_off.checked_add(sw) else {
+                                    break;
+                                };
+                                tc_off = next_c;
+                            }
+                            let Some(next_r) = tr_off.checked_add(sh) else {
+                                break;
+                            };
+                            tr_off = next_r;
+                        }
+                    }
+                }
+            }
+            if !tiled_ranges.is_empty() {
+                let mut rules = blk.rules.clone();
+                for r_item in &mut rules {
+                    r_item.kind.remap_dxf(&dxf_map);
+                }
+                if let (Some(&(rel_r1, rel_c1, _, _)), Some(&(dst_r1, dst_c1, _, _))) =
+                    (blk.ranges.first(), tiled_ranges.first())
+                {
+                    let src_ar = p.rect.0.saturating_add(rel_r1);
+                    let src_ac = p.rect.1.saturating_add(rel_c1);
+                    let dr = i64::from(dst_r1) - i64::from(src_ar);
+                    let dc = i64::from(dst_c1) - i64::from(src_ac);
+                    translate_cf_rules(&mut rules, dr, dc, &sheet.name);
+                }
+                sheet.cf.blocks.push(sheetcore::cf::CfBlock {
+                    ranges: tiled_ranges,
+                    rules,
+                });
+                sheet.cf_dirty = true;
+            }
+        }
+    }
+}
+
+/// 格式刷：把源区域样式（含同簿跨表、合并格与条件格式）按行列重复铺到当前选区，支持撤销。
+pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
+    let p = {
+        let ctx = host.ctx_mut();
+        let Some(p) = ctx.format_painter.clone() else {
+            return;
+        };
+        if p.wb_epoch != ctx.wb_epoch {
+            *ctx.format_painter = None;
+            *ctx.painter_double = false;
+            *ctx.status = "文档已切换，格式刷已取消".into();
+            return;
+        }
+        p
+    };
+    if host.edit_blocked() {
+        return;
+    }
+    let (tr1, tc1, tr2, tc2) = host.sel_rect();
+    let area = (tr2 - tr1 + 1) as u64 * (tc2 - tc1 + 1) as u64;
+    if host.has_net() && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
+        *host.ctx_mut().status = "目标区域太大（超过 50 万格），格式刷不执行".into();
+        return;
+    }
+    let (sr1, sc1, sr2, sc2) = p.rect;
+    let sh = sr2 - sr1 + 1;
+    let sw = sc2 - sc1 + 1;
+    if sh == 0 || sw == 0 {
+        *host.ctx_mut().format_painter = None;
+        return;
+    }
+    let si = host.ctx_mut().sheet_idx;
+    let allow_painter_merges = !host.rect_overlaps_any_pivot(si, (tr1, tc1, tr2, tc2));
+    let p_eff = if allow_painter_merges || p.merges.is_empty() {
+        p.clone()
+    } else {
+        let mut stripped = p.clone();
+        stripped.merges.clear();
+        stripped
+    };
+    if !host.has_net() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
+        if !host.check_sparse_rect_preflight(si, (tr1, tc1, tr2, tc2), &[], "格式刷") {
+            return;
+        }
+        let (before_sheet, focus) = {
+            let ctx = host.ctx_mut();
+            let before_sheet = ctx.wb.sheet(si).clone();
+            {
+                let sheet = &mut ctx.wb.sheets[si];
+                if sh == 1 && sw == 1 {
+                    sheet.set_style_rect(tr1, tc1, tr2, tc2, p.styles[0][0]);
+                } else {
+                    for row in tr1..=tr2 {
+                        let pat_row = &p.styles[((row - tr1) % sh) as usize];
+                        for col in tc1..=tc2 {
+                            let sid = pat_row[((col - tc1) % sw) as usize];
+                            if sheet.style_of(row, col) != sid {
+                                sheet.set_style(row, col, sid);
+                            }
+                        }
+                    }
+                }
+                apply_painter_merges_and_cf(sheet, &p_eff, (tr1, tc1, tr2, tc2), sh, sw);
+            }
+            let focus = (si, ctx.sel.0, ctx.sel.1);
+            (before_sheet, focus)
+        };
+        host.commit_cow_batch_tx(
+            "格式刷",
+            si,
+            &before_sheet,
+            focus,
+            sheetcore::tx::RecalcScope::None,
+            true,
+        );
+        let undo_id = host.ctx_mut().undo.top_undo_id();
+        host.audit_note_style_rects("格式刷", si, &[(tr1, tc1, tr2, tc2)], undo_id);
+        std::thread::spawn(move || drop(before_sheet));
+        let ctx = host.ctx_mut();
+        if p.continuous {
+            *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
+        } else {
+            *ctx.format_painter = None;
+            *ctx.status = "已套用格式".into();
+        }
+        return;
+    }
+    let keys = sheetcore::undo::rect_keys(tr1, tc1, tr2, tc2);
+    if !host.write_preflight_on_op(si, &keys, "格式刷", None) {
+        return;
+    }
+    let has_net = host.has_net();
+    let (changes, wire, before_merges, after_merges, before_cf, cf_after, focus, undo_site) = {
+        let ctx = host.ctx_mut();
+        let mut changes = Vec::new();
+        let mut wire = Vec::new();
+        let before_merges = ctx.wb.sheet(si).merges.to_vec();
+        let before_cf = (!p.cf_blocks.is_empty()).then(|| ctx.wb.sheet(si).cf.clone());
+        {
+            let sheet = &mut ctx.wb.sheets[si];
+            for (row, col) in keys {
+                let sid = p.styles[((row - tr1) % sh) as usize][((col - tc1) % sw) as usize];
+                let before_style = sheet.style_of(row, col);
+                if before_style != sid {
+                    let value = sheet.get(row, col).map(|c| c.into_owned()).unwrap_or_default();
+                    changes.push(sheetcore::undo::CellDelta {
+                        dynamic: None,
+                        sheet: si,
+                        row,
+                        col,
+                        before: value.clone(),
+                        after: value,
+                        before_style,
+                        after_style: sid,
+                    });
+                }
+                sheet.set_style(row, col, sid);
+                if has_net && before_style != sid {
+                    wire.push((row, col, ctx.wb.styles.get(sid).clone()));
+                }
+            }
+            apply_painter_merges_and_cf(sheet, &p_eff, (tr1, tc1, tr2, tc2), sh, sw);
+        }
+        let after_merges = ctx.wb.sheet(si).merges.to_vec();
+        let cf_after = before_cf.as_ref().map(|_| ctx.wb.sheet(si).cf.clone());
+        let focus = (si, ctx.sel.0, ctx.sel.1);
+        let undo_site = ctx.undo.site;
+        (
+            changes,
+            wire,
+            before_merges,
+            after_merges,
+            before_cf,
+            cf_after,
+            focus,
+            undo_site,
+        )
+    };
+    let merge_edit = sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges);
+    if has_net {
+        host.broadcast_net_style(si, wire);
+        if merge_edit.is_some() {
+            let before_set: HashSet<_> = before_merges.iter().copied().collect();
+            for &m in &after_merges {
+                if !before_set.contains(&m) {
+                    host.broadcast_net_merge(si, m, true);
+                }
+            }
+        }
+    }
+    if !changes.is_empty() || merge_edit.is_some() {
+        host.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "格式刷".into(),
+                deltas: changes,
+                focus,
+                snap_before: None,
+                snap_after: None,
+                by_site: undo_site,
+                shapes: None,
+                pictures: None,
+                merges: merge_edit,
+                refresh_sizes: None,
+            },
+            false,
+            sheetcore::tx::RecalcScope::None,
+            false,
+        );
+    }
+    if let (Some(cf_before), Some(cf_after)) = (before_cf, cf_after) {
+        if cf_after != cf_before {
+            host.commit_meta_tx(
+                "格式刷（条件格式）",
+                focus,
+                sheetcore::undo::MetaEdit {
+                    sheet: si,
+                    cf: Some((cf_before, cf_after)),
+                    ..Default::default()
+                },
+                sheetcore::tx::RecalcScope::None,
+                true,
+                Vec::new(),
+            );
+        }
+    }
+    let ctx = host.ctx_mut();
+    ctx.wb.dirty = true;
+    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    if p.continuous {
+        *ctx.status = "格式刷（连续）：继续选择目标区域，Esc 结束".into();
+    } else {
+        *ctx.format_painter = None;
+        *ctx.status = "已套用格式".into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::{Cell, Value, Workbook};
+
+    struct MockCellStyleHost {
+        wb: Workbook,
+        undo: sheetcore::undo::UndoStack,
+        sheet_idx: usize,
+        sel: (u32, u32),
+        sel_end: (u32, u32),
+        extra_sel: Vec<(u32, u32, u32, u32)>,
+        doc_gen: u64,
+        wb_epoch: u64,
+        status: String,
+        selected_sheets: BTreeSet<usize>,
+        merge_pending: Option<MergePending>,
+        format_painter: Option<FormatPainter>,
+        painter_double: bool,
+        format_dlg: FormatDialogState,
+        deps_pending: bool,
+        repeat_actions: Vec<RepeatAction>,
+        recalc_calls: usize,
+        clear_calls: usize,
+    }
+
+    impl MockCellStyleHost {
+        fn new() -> Self {
+            Self {
+                wb: Workbook::new_blank(),
+                undo: sheetcore::undo::UndoStack::default(),
+                sheet_idx: 0,
+                sel: (0, 0),
+                sel_end: (0, 0),
+                extra_sel: Vec::new(),
+                doc_gen: 1,
+                wb_epoch: 1,
+                status: String::new(),
+                selected_sheets: BTreeSet::new(),
+                merge_pending: None,
+                format_painter: None,
+                painter_double: false,
+                format_dlg: FormatDialogState {
+                    fmt_dlg: false,
+                    fmt_pending: false,
+                    fmt_merge_pending: None,
+                    fmt_state: FmtState::default(),
+                    fmt_orig: FmtState::default(),
+                    fmt_mixed: FmtMixed::default(),
+                    fmt_touched: FmtTouched::default(),
+                    fmt_tab: 0,
+                    fmt_num_cat: 0,
+                    fmt_num_dec: 2,
+                    fmt_num_sep: false,
+                    fmt_num_neg: 0,
+                    fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
+                    fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
+                    fmt_num_sym_search: String::new(),
+                    fmt_lines: [Default::default(); 8],
+                    fmt_line_edits: [false; 8],
+                    fmt_border_style: 1,
+                    fmt_border_color: [0, 0, 0],
+                },
+                deps_pending: false,
+                repeat_actions: Vec::new(),
+                recalc_calls: 0,
+                clear_calls: 0,
+            }
+        }
+    }
+
+    impl CellStyleHost for MockCellStyleHost {
+        fn ctx_mut(&mut self) -> CellStyleCtx<'_> {
+            CellStyleCtx {
+                wb: &mut self.wb,
+                undo: &mut self.undo,
+                sheet_idx: self.sheet_idx,
+                sel: &mut self.sel,
+                sel_end: &mut self.sel_end,
+                extra_sel: &self.extra_sel,
+                doc_gen: &mut self.doc_gen,
+                wb_epoch: self.wb_epoch,
+                status: &mut self.status,
+                selected_sheets: &self.selected_sheets,
+                merge_pending: &mut self.merge_pending,
+                format_painter: &mut self.format_painter,
+                painter_double: &mut self.painter_double,
+                format_dlg: &mut self.format_dlg,
+                deps_pending: self.deps_pending,
+            }
+        }
+
+        fn sel_rect(&self) -> (u32, u32, u32, u32) {
+            (
+                self.sel.0.min(self.sel_end.0),
+                self.sel.1.min(self.sel_end.1),
+                self.sel.0.max(self.sel_end.0),
+                self.sel.1.max(self.sel_end.1),
+            )
+        }
+
+        fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
+            let mut rects = vec![self.sel_rect()];
+            rects.extend_from_slice(&self.extra_sel);
+            rects
+        }
+
+        fn visible_rects_for_filter(
+            &self,
+            rects: &[(u32, u32, u32, u32)],
+        ) -> Vec<(u32, u32, u32, u32)> {
+            rects.to_vec()
+        }
+
+        fn read_border_draft(&mut self) {
+            self.format_dlg.fmt_lines = Default::default();
+            self.format_dlg.fmt_line_edits = [false; 8];
+        }
+
+        fn clear_selection_contents(&mut self) {
+            self.clear_calls += 1;
+        }
+
+        fn edit_blocked(&mut self) -> bool {
+            false
+        }
+
+        fn rects_have_locked(&self, _rects: &[(u32, u32, u32, u32)]) -> bool {
+            false
+        }
+
+        fn rect_overlaps_any_pivot(&self, _sheet_idx: usize, _rect: (u32, u32, u32, u32)) -> bool {
+            false
+        }
+
+        fn rect_overlaps_pivot_merges(
+            &self,
+            _sheet_idx: usize,
+            _rect: (u32, u32, u32, u32),
+        ) -> bool {
+            false
+        }
+
+        fn write_preflight_on_op(
+            &mut self,
+            _sheet: usize,
+            _keys: &[(u32, u32)],
+            _what: &str,
+            _op: Option<sheetcore::protection::ProtOp>,
+        ) -> bool {
+            true
+        }
+
+        fn check_sparse_rect_preflight(
+            &mut self,
+            _sheet_idx: usize,
+            _rect: (u32, u32, u32, u32),
+            _sparse_keys: &[(u32, u32)],
+            _op: &str,
+        ) -> bool {
+            true
+        }
+
+        fn has_net(&self) -> bool {
+            false
+        }
+
+        fn has_peer_and_net(&self) -> bool {
+            false
+        }
+
+        fn should_collect_style_wire(&self) -> bool {
+            false
+        }
+
+        fn should_queue_rejoin_outbox(&self) -> bool {
+            false
+        }
+
+        fn lock_conflict_rect(
+            &self,
+            _sheet_idx: usize,
+            _rect: (u32, u32, u32, u32),
+        ) -> Option<(String, u32, u32)> {
+            None
+        }
+
+        fn locked_cells_in_rects(
+            &self,
+            _sheet_idx: usize,
+            _rects: &[(u32, u32, u32, u32)],
+        ) -> Vec<(u32, u32)> {
+            Vec::new()
+        }
+
+        fn broadcast_local_axis_styles(
+            &self,
+            _sheet_idx: usize,
+            _patch: sheetcore::sync::AxisStylePatch,
+            _wire_styles: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        ) -> bool {
+            true
+        }
+
+        fn broadcast_net_style(
+            &self,
+            _sheet_idx: usize,
+            _items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        ) {
+        }
+
+        fn broadcast_net_merge(&self, _sheet_idx: usize, _rect: (u32, u32, u32, u32), _on: bool) {}
+
+        fn queue_or_broadcast_style(
+            &mut self,
+            _sheet_idx: usize,
+            _items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        ) {
+        }
+
+        fn queue_or_broadcast_merge(
+            &mut self,
+            _sheet_idx: usize,
+            _rect: (u32, u32, u32, u32),
+            _on: bool,
+        ) {
+        }
+
+        fn sync_local_cell_ops_live(&mut self, _sheet_idx: usize, _cells: &[(u32, u32)]) {}
+
+        fn broadcast_peer_cell_ops(&mut self, _sheet_idx: usize, _cells: &[(u32, u32)]) {}
+
+        fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>) {
+            if deltas.is_empty() {
+                return;
+            }
+            self.undo.push(sheetcore::undo::Action {
+                label: label.to_owned(),
+                deltas,
+                focus: (self.sheet_idx, self.sel.0, self.sel.1),
+                merges: None,
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            });
+        }
+
+        fn commit_cow_batch_tx(
+            &mut self,
+            label: &str,
+            sheet_idx: usize,
+            before_sheet: &sheetcore::Sheet,
+            focus: (usize, u32, u32),
+            _recalc: sheetcore::tx::RecalcScope,
+            _invalidate_render_caches: bool,
+        ) -> Option<u64> {
+            self.undo.push_cow_batch(
+                label.to_owned(),
+                sheet_idx,
+                before_sheet,
+                self.wb.sheet(sheet_idx),
+                focus,
+            );
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.undo.top_undo_id()
+        }
+
+        fn commit_cell_action_tx(
+            &mut self,
+            action: sheetcore::undo::Action,
+            _record_revision: bool,
+            _recalc: sheetcore::tx::RecalcScope,
+            _invalidate_render_caches: bool,
+        ) -> Option<u64> {
+            if action.is_empty() {
+                return None;
+            }
+            self.undo.push(action);
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.undo.top_undo_id()
+        }
+
+        fn commit_meta_tx(
+            &mut self,
+            label: &str,
+            focus: (usize, u32, u32),
+            edit: sheetcore::undo::MetaEdit,
+            _recalc: sheetcore::tx::RecalcScope,
+            _invalidate_render_caches: bool,
+            _sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
+        ) -> u64 {
+            let commit = sheetcore::tx::TxCommit::from_meta(label.to_owned(), focus, edit);
+            self.undo.push_tx(commit)
+        }
+
+        fn audit_note_style_rects(
+            &mut self,
+            _label: &str,
+            _sheet_idx: usize,
+            _rects: &[(u32, u32, u32, u32)],
+            _undo_id: Option<u64>,
+        ) {
+        }
+
+        fn recalc_all_and_deps_adaptive(&mut self) {
+            self.recalc_calls += 1;
+        }
+
+        fn fast_recalc_cells(&mut self, _keys: &[(usize, u32, u32)]) {
+            self.recalc_calls += 1;
+        }
+
+        fn set_repeat_action(&mut self, act: RepeatAction) {
+            self.repeat_actions.push(act);
+        }
+
+        fn mark_last_edit(&mut self) {}
+    }
+
+    #[test]
+    fn adjust_format_decimals_handles_currency_percent_and_multisection() {
+        assert_eq!(adjust_format_decimals("0", 1).as_deref(), Some("0.0"));
+        assert_eq!(adjust_format_decimals("0.0", -1).as_deref(), Some("0"));
+        assert_eq!(adjust_format_decimals("0", -1), None);
+        assert_eq!(adjust_format_decimals("0%", 1).as_deref(), Some("0.0%"));
+        assert_eq!(
+            adjust_format_decimals("￥#,##0", 1).as_deref(),
+            Some("￥#,##0.0")
+        );
+        assert_eq!(
+            adjust_format_decimals("#,##0.0;(#,##0.0);\"-\";@", -1).as_deref(),
+            Some("#,##0;(#,##0);\"-\";@")
+        );
+        // 第 4 段文本格式不改，引号内字符跳过
+        assert_eq!(
+            adjust_format_decimals("0.0;0.0;0.0;\"0.0\"@", 1).as_deref(),
+            Some("0.00;0.00;0.00;\"0.0\"@")
+        );
+    }
+
+    #[test]
+    fn format_dialog_open_preview_apply_and_cancel_work_standalone() {
+        let mut host = MockCellStyleHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1234.5),
+                formula: None,
+            },
+        );
+        host.sel = (0, 0);
+        host.sel_end = (0, 1);
+
+        // 先给 B1 加粗，打开对话框时应识别出 bold 混合态
+        let bold_id = {
+            let mut st = host.wb.styles.get(0).clone();
+            st.bold = true;
+            host.wb.styles.intern(st)
+        };
+        host.wb.sheet_mut(0).set_style(0, 1, bold_id);
+
+        open_format_dialog(&mut host);
+        assert!(host.format_dlg.fmt_dlg);
+        assert!(host.format_dlg.fmt_mixed.bold);
+
+        host.format_dlg.fmt_state.format = "#,##0.00".into();
+        host.format_dlg.fmt_touched.format = true;
+        assert_eq!(
+            format_dialog_preview(&host.wb, 0, host.sel, &host.format_dlg.fmt_state.format),
+            "1,234.50"
+        );
+
+        apply_format_dialog(&mut host);
+        assert!(!host.format_dlg.fmt_dlg);
+        assert_eq!(current_style_ref(&host.wb, 0, (0, 0)).format, "#,##0.00");
+        assert_eq!(current_style_ref(&host.wb, 0, (0, 1)).format, "#,##0.00");
+        // 未动过的 bold 字段在 B1 上必须保留
+        assert!(current_style_ref(&host.wb, 0, (0, 1)).bold);
+
+        open_format_dialog(&mut host);
+        host.format_dlg.fmt_merge_pending = Some(true);
+        cancel_format_dialog(&mut host.format_dlg);
+        assert!(!host.format_dlg.fmt_dlg);
+        assert!(host.format_dlg.fmt_merge_pending.is_none());
+    }
+
+    #[test]
+    fn merge_confirm_across_contents_and_unmerge_fill_work_standalone() {
+        let mut host = MockCellStyleHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("A".into()),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("B".into()),
+                formula: None,
+            },
+        );
+        host.sel = (0, 0);
+        host.sel_end = (0, 1);
+
+        // 首次合并不直接删 B1，先进入确认态；再次点击确认执行
+        toggle_merge(&mut host, true);
+        assert!(host.merge_pending.is_some());
+        assert!(host.wb.sheet(0).merges.is_empty());
+
+        toggle_merge(&mut host, true);
+        assert!(host.merge_pending.is_none());
+        assert_eq!(host.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
+        assert!(host.wb.sheet(0).value(0, 1).is_empty());
+
+        // 拆分并填充：恢复 A1 值到 B1
+        unmerge_and_fill(&mut host);
+        assert!(host.wb.sheet(0).merges.is_empty());
+        assert_eq!(host.wb.sheet(0).value(0, 1), Value::Text("A".into()));
+        assert!(matches!(
+            host.repeat_actions.last(),
+            Some(RepeatAction::UnmergeFill)
+        ));
+
+        // 合并内容：把 A1("A") 和 B1("A") 拼成 "A A"
+        merge_contents(&mut host);
+        assert_eq!(host.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
+        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("A A".into()));
+
+        // 跨越合并（空第 2 行，2 行 x 2 列）
+        toggle_merge(&mut host, false);
+        assert!(host.wb.sheet(0).merges.is_empty());
+        host.sel = (1, 0);
+        host.sel_end = (2, 1);
+        merge_across(&mut host);
+        assert_eq!(host.wb.sheet(0).merges, vec![(1, 0, 1, 1), (2, 0, 2, 1)]);
+    }
+
+    #[test]
+    fn format_painter_tiles_styles_merges_and_translates_cf_rules() {
+        let mut host = MockCellStyleHost::new();
+        let red_id = {
+            let mut st = host.wb.styles.get(0).clone();
+            st.fill = Some([255, 0, 0]);
+            host.wb.styles.intern(st)
+        };
+        let dxf = sheetcore::cf::Dxf {
+            bold: true,
+            ..Default::default()
+        };
+        host.format_painter = Some(FormatPainter {
+            rect: (0, 0, 0, 1),
+            styles: vec![vec![red_id, 0]],
+            merges: vec![(0, 0, 0, 1)],
+            cf_blocks: vec![sheetcore::cf::CfBlock {
+                ranges: vec![(0, 0, 0, 1)],
+                rules: vec![sheetcore::cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: sheetcore::cf::CfKind::Expr {
+                        formula: "=A1>0".into(),
+                        dxf: 0,
+                    },
+                }],
+            }],
+            cf_dxfs: vec![dxf],
+            continuous: false,
+            wb_epoch: host.wb_epoch,
+            sheet: 0,
+        });
+        host.sel = (2, 2);
+        host.sel_end = (3, 3);
+
+        apply_format_painter(&mut host);
+        assert!(host.format_painter.is_none());
+        assert_eq!(host.wb.sheet(0).style_of(2, 2), red_id);
+        assert_eq!(host.wb.sheet(0).style_of(3, 2), red_id);
+        assert_eq!(host.wb.sheet(0).style_of(2, 3), 0);
+        assert_eq!(host.wb.sheet(0).merges, vec![(2, 2, 2, 3), (3, 2, 3, 3)]);
+        assert_eq!(host.wb.sheet(0).cf.blocks.len(), 1);
+        match &host.wb.sheet(0).cf.blocks[0].rules[0].kind {
+            sheetcore::cf::CfKind::Expr { formula, .. } => assert_eq!(formula, "=C3>0"),
+            other => panic!("unexpected cf kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_style_outer_border_and_clear_selection_work_standalone() {
+        let mut host = MockCellStyleHost::new();
+        host.sel = (1, 1);
+        host.sel_end = (2, 2);
+
+        apply_style(&mut host, |st| st.italic = true);
+        assert!(current_style(&host.wb, 0, (1, 1)).italic);
+        assert!(current_style_ref(&host.wb, 0, (2, 2)).italic);
+
+        outer_border(&mut host, 2, [10, 20, 30]);
+        let top_left = current_style_ref(&host.wb, 0, (1, 1));
+        assert_eq!(top_left.border[0].style, 2); // left
+        assert_eq!(top_left.border[1].style, 0); // inside right untouched
+        assert_eq!(top_left.border[2].style, 2); // top
+        assert_eq!(top_left.border[3].style, 0); // inside bottom untouched
+        let bot_right = current_style_ref(&host.wb, 0, (2, 2));
+        assert_eq!(bot_right.border[1].style, 2); // right
+        assert_eq!(bot_right.border[3].style, 2); // bottom
+
+        clear_selection(&mut host);
+        assert_eq!(host.clear_calls, 1);
+    }
+}
