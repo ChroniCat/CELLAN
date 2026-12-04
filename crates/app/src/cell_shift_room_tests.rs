@@ -4420,7 +4420,6 @@ fn m3c_protocol_rejection_preserves_unsaved_edits_outbox_failover_autoupdate_and
         };
         net.inject_event_for_test(crate::net::NetEvent::ProtocolUpgradeNotice {
             negotiation: neg,
-            peer_name: None,
             message: neg
                 .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None)
                 .unwrap(),

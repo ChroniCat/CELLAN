@@ -1517,12 +1517,18 @@ impl SheetApp {
                         }
                     }
                 }
-                net::NetEvent::ProtocolUpgradeNotice { message, .. } => {
-                    eprintln!("[net] protocol upgrade notice: {message}");
+                net::NetEvent::ProtocolUpgradeNotice { negotiation, message } => {
+                    let peer_gen = negotiation.peer_gen();
+                    eprintln!("[net] protocol upgrade notice (peer_gen={peer_gen}): {message}");
                     self.status = message.clone();
+                    let title = if peer_gen < sheetcore::sync::PROTOCOL_GEN_CURRENT {
+                        format!("检测到第 {peer_gen} 代过渡协作协议，建议升级")
+                    } else {
+                        format!("检测到第 {peer_gen} 代新版协作协议，建议升级本机")
+                    };
                     self.set_notice(NoticeBanner {
                         level: NoticeLevel::Info,
-                        title: "检测到相邻代际协作兼容模式，建议升级".into(),
+                        title,
                         detail: message,
                         actions: vec![
                             ("检查更新".into(), NoticeAction::CheckUpdate),

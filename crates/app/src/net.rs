@@ -212,7 +212,6 @@ pub enum NetEvent {
     /// 协作握手成功但双方处于相邻协议代际（`N ↔ N-1` / `N ↔ N+1`），给出非阻塞升级引导
     ProtocolUpgradeNotice {
         negotiation: sheetcore::sync::ProtocolNegotiation,
-        peer_name: Option<String>,
         message: String,
     },
     Denied(String),
@@ -4933,7 +4932,8 @@ impl Net {
     pub fn protocol_upgrade_notice(&self) -> Option<String> {
         lock_unpoison(&self.protocol_upgrade_notice).clone()
     }
-    pub fn peer_protocol_gen(&self) -> Option<u16> {
+    #[cfg(test)]
+    pub(crate) fn peer_protocol_gen(&self) -> Option<u16> {
         self.protocol_negotiation().map(|n| n.peer_gen())
     }
     pub(crate) fn force_full_snapshot_on_reconnect(&self) {
@@ -7730,7 +7730,6 @@ fn host_initialized(
                                         Some(message.clone());
                                     let _ = evt_tx.send(NetEvent::ProtocolUpgradeNotice {
                                         negotiation,
-                                        peer_name: Some(canonical_name.clone()),
                                         message,
                                     });
                                 } else {
@@ -10129,7 +10128,6 @@ fn join_session(
                             if let Some(message) = upgrade_notice {
                                 let _ = evt_tx.send(NetEvent::ProtocolUpgradeNotice {
                                     negotiation,
-                                    peer_name: None,
                                     message,
                                 });
                             }
@@ -14076,7 +14074,6 @@ mod integrity_tests {
                         ..
                     },
                     ref message,
-                    ..
                 }) if message.contains("过渡版协作协议") && message.contains("升级")
             ),
             "host should emit ProtocolUpgradeNotice for N-1 peer: {host_notice:?}"
@@ -14163,7 +14160,7 @@ mod integrity_tests {
                 .events
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             {
-                Ok(NetEvent::ProtocolUpgradeNotice { negotiation, message, .. }) => {
+                Ok(NetEvent::ProtocolUpgradeNotice { negotiation, message }) => {
                     saw_notice = Some((negotiation, message));
                 }
                 Ok(NetEvent::SnapshotDone) => saw_snap = true,
