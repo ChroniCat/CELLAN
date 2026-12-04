@@ -610,6 +610,29 @@ pub(crate) fn format_sandbox_progress(
     }
 }
 
+/// Extracts a concise single-line diagnostic tail from a host-path-scrubbed sandbox error
+/// so failed tool steps surface the root cause directly in the AI timeline & hover tooltip.
+pub(crate) fn concise_sandbox_error_snippet(msg: &str) -> String {
+    let tail = msg
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .trim();
+    if tail.is_empty() {
+        return String::new();
+    }
+    let clean: String = tail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let snippet: String = chars.by_ref().take(90).collect();
+    if chars.next().is_some() {
+        format!("{snippet}…")
+    } else {
+        snippet
+    }
+}
+
 impl Drop for PendingSandboxJob {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -849,6 +872,7 @@ impl AiState {
             let mut updated = turn.cfg.clone();
             updated.native_tools = cfg.native_tools;
             updated.allow_unframed_text = cfg.allow_unframed_text;
+            updated.execution_mode = cfg.execution_mode;
             if updated == *cfg {
                 turn.cfg = updated;
             }
@@ -1283,12 +1307,40 @@ impl SheetApp {
                 Ok(done) => {
                     match done.and_then(|plan| plan.preview(self).map(|preview| (plan, preview))) {
                         Ok((plan, (label, preview))) => {
-                            self.ai.pending_object = Some(plan);
-                            self.ai.pending_command_revision = Some(job.revision);
-                            self.ai.preview_revision = Some(job.revision);
-                            self.ai.pending_preview = Some(Arc::new(preview));
-                            self.ai.confirmation_label = Some(label);
-                            self.ai.status_hint = "正在等待你确认分析操作".into();
+                            let auto_apply = self
+                                .ai
+                                .active_round
+                                .as_ref()
+                                .and_then(|t| t.pending_calls.front())
+                                .is_some_and(|call| {
+                                    !self.ai_call_requires_confirmation_in_mode(
+                                        &call.spec,
+                                        self.ai.cfg.execution_mode,
+                                    )
+                                });
+                            if auto_apply {
+                                if let Some(call) = self
+                                    .ai
+                                    .active_round
+                                    .as_mut()
+                                    .and_then(|t| t.pending_calls.pop_front())
+                                {
+                                    let checkpoint = self.undo.checkpoint();
+                                    let (applied_label, result) = plan.apply(self);
+                                    if let Some(last) = self.ai.messages.last_mut() {
+                                        last.undo_ids.extend(self.undo.ids_since(checkpoint));
+                                    }
+                                    self.record_ai_tool_result(&call, applied_label, result);
+                                    self.continue_ai_tools(ctx, false);
+                                }
+                            } else {
+                                self.ai.pending_object = Some(plan);
+                                self.ai.pending_command_revision = Some(job.revision);
+                                self.ai.preview_revision = Some(job.revision);
+                                self.ai.pending_preview = Some(Arc::new(preview));
+                                self.ai.confirmation_label = Some(label);
+                                self.ai.status_hint = "正在等待你确认分析操作".into();
+                            }
                         }
                         Err(error) => {
                             if let Some(call) = self
@@ -1321,9 +1373,24 @@ impl SheetApp {
             }
             match diff.rx.try_recv() {
                 Ok(Ok(preview)) => {
+                    let auto_apply = self
+                        .ai
+                        .active_round
+                        .as_ref()
+                        .and_then(|t| t.pending_calls.front())
+                        .is_some_and(|call| {
+                            !self.ai_call_requires_confirmation_in_mode(
+                                &call.spec,
+                                self.ai.cfg.execution_mode,
+                            )
+                        });
                     self.ai.pending_preview = Some(Arc::new(preview));
-                    self.ai.confirmation_label = Some(diff.label);
-                    self.ai.status_hint = "正在等待你确认表格操作".into();
+                    if auto_apply {
+                        self.validate_ai_action(TurnAction::Confirm, ctx);
+                    } else {
+                        self.ai.confirmation_label = Some(diff.label);
+                        self.ai.status_hint = "正在等待你确认表格操作".into();
+                    }
                 }
                 Ok(Err(e)) => self.fail_ai_round(e, false),
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.ai.diff_job = Some(diff),
@@ -1507,9 +1574,15 @@ impl SheetApp {
                     Ok(Err(err)) => {
                         let msg = err.user_message();
                         let stdout = err.stdout().to_owned();
+                        let short_err = concise_sandbox_error_snippet(&msg);
+                        let log_label = if short_err.is_empty() {
+                            format!("Python 沙箱执行失败：{summary}")
+                        } else {
+                            format!("Python 沙箱执行失败：{summary}（{short_err}）")
+                        };
                         self.record_ai_tool_result(
                             &call,
-                            format!("Python 沙箱执行失败：{summary}"),
+                            log_label,
                             json!({
                                 "ok": false,
                                 "summary": summary,
@@ -1752,6 +1825,45 @@ impl SheetApp {
         }
     }
 
+    pub(super) fn pending_confirmation_allows_auto(&self) -> bool {
+        self.ai
+            .active_round
+            .as_ref()
+            .and_then(|t| t.pending_calls.front())
+            .is_some_and(|call| {
+                !self.ai_call_requires_confirmation_in_mode(&call.spec, AiExecutionMode::Auto)
+            })
+    }
+
+    /// 实时切换 AI 执行模式（手动 / Auto / Turbo），持久化写入 `ai.ini`，
+    /// 并在当前存在待确认操作且新模式允许自动放行时立即批准继续执行。
+    pub(crate) fn set_ai_execution_mode(&mut self, mode: AiExecutionMode, ctx: &egui::Context) {
+        let changed = self.ai.cfg.execution_mode != mode;
+        self.ai.cfg.execution_mode = mode;
+        self.ai.draft_cfg.execution_mode = mode;
+        if let Some(turn) = self.ai.active_round.as_mut() {
+            turn.cfg.execution_mode = mode;
+        }
+        if changed {
+            self.ai.cfg.save();
+        }
+        if self.ai.confirmation_label.is_some() {
+            let can_auto_approve = self
+                .ai
+                .active_round
+                .as_ref()
+                .and_then(|t| t.pending_calls.front())
+                .is_some_and(|call| !self.ai_call_requires_confirmation_in_mode(&call.spec, mode));
+            if can_auto_approve {
+                self.answer_ai_confirmation(true, ctx);
+                return;
+            }
+        }
+        if changed && !self.ai.busy {
+            self.ai.status_hint = mode.switch_status_text().into();
+        }
+    }
+
     pub(crate) fn answer_ai_confirmation(&mut self, approved: bool, ctx: &egui::Context) {
         if self.ai.confirmation_label.is_none() {
             return;
@@ -1835,8 +1947,15 @@ impl SheetApp {
                 let staged = (|| {
                     if workbook_commands::TOOLS.contains(&call.spec.name.as_str()) {
                         let (label, preview) = self.stage_ai_workbook_command(&call.spec)?;
-                        workbook_preview = Some(preview);
-                        Ok(Some(label))
+                        if !self.ai_call_requires_confirmation_in_mode(
+                            &call.spec,
+                            self.ai.cfg.execution_mode,
+                        ) {
+                            Ok(None)
+                        } else {
+                            workbook_preview = Some(preview);
+                            Ok(Some(label))
+                        }
                     } else {
                         self.stage_ai_confirmation(&mut call.spec)
                     }
@@ -2075,6 +2194,11 @@ impl SheetApp {
                     }
                 }
                 continue;
+            }
+            if call.spec.name == "edit_structure"
+                && self.ai.cfg.execution_mode == AiExecutionMode::Turbo
+            {
+                self.approve_ai_native_structure(&call.spec);
             }
             let sheet = self.ai_read_sheet(&call.spec);
             match self.execute_ai_tool(&call.spec, ctx) {

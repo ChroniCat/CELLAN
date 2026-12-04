@@ -183,12 +183,12 @@ fn tool_definitions() -> Vec<JsonValue> {
         (
             "run_python",
             concat!(
-                "在隔离 Python 沙箱中执行脚本（始终需用户确认后运行，工作簿写入支持一键撤销）。",
-                "尽量将目录检查、数据解析与写入合并为尽可能少的脚本轮次，多格写入优先批量调用 wb_set_cells，减少用户重复确认。",
-                "可用标准库：csv、decimal、re、json、datetime、pathlib、math、statistics、collections、itertools。",
-                "仅可访问用户已授权的虚拟只读目录（/input、/input_2…）与可选新建输出目录（/output，严禁覆盖或删除已有文件）。",
+                "在隔离 Python 沙箱中执行脚本（按用户所选执行模式决定是否确认：手动模式需确认，Auto 模式仅向 /output 外盘导出前确认，Turbo 模式直接运行；工作簿写入支持一键撤销）。",
+                "尽量将目录检查、数据解析与写入合并为尽可能少的脚本轮次，多格写入优先批量调用 wb_set_cells，减少不必要的往返。",
+                "可用标准库：os（仅只读查询）、fnmatch、csv、decimal、re、json、datetime、time、random、pathlib、math、statistics、collections、itertools；未安装第三方库（如 PIL/openpyxl/pandas/glob），请直接用下方内置宿主函数读写图片与表格。",
+                "仅可访问用户已授权的虚拟只读目录（/input、/input_2…，可列举 / 查看挂载点）与可选新建输出目录（/output，严禁覆盖或删除已有文件）。",
                 "可用宿主函数（行/列均从 1 开始；数值请传 int/float，如 Decimal 汇总后转 float(d)，字符串按纯文本原样写入）：",
-                "1) 读取与检查：list_files(virtual_dir='/input', recursive=False, exts=None)、read_text(virtual_path, max_bytes=1048576)、read_table(virtual_path, sheet=None, max_rows=5000, max_cols=100)、image_info(virtual_path)、wb_sheets()、wb_read_range(sheet=None, range='A1:Z50')。",
+                "1) 读取与检查：list_files(virtual_dir='/input', recursive=False, exts=None, include_dirs=False)（每项含 path/name/stem/ext/size/mtime/is_dir；若顶层为空可传 recursive=True 或 include_dirs=True 查看子目录）、read_text(virtual_path, max_bytes=1048576)、read_table(virtual_path, sheet=None, max_rows=5000, max_cols=100)、image_info(virtual_path)、wb_sheets()、wb_read_range(sheet=None, range='A1:Z50')。",
                 "2) 写入与排版：wb_set_cell(row, col, value, sheet=None, formula=None, format=None, bold=None, fill_hex=None, font_hex=None)；",
                 "wb_set_cells(edits, sheet=None)（批量写入首选，示例：edits=[{\"row\":2,\"col\":1,\"value\":\"文本\",\"formula\":\"=SUM(B2:B10)\",\"format\":\"0.00\",\"bold\":True,\"fill_hex\":\"#EEF5FF\"}]，也接受 \"cell\":\"A2\"）；",
                 "wb_set_row_height(row, px, sheet=None)、wb_set_col_width(col, px, sheet=None)、wb_manage_sheet(op, name, new_name=None)。",
@@ -199,7 +199,7 @@ fn tool_definitions() -> Vec<JsonValue> {
             ),
             json!({
                 "code": {"type": "string", "description": "要在隔离沙箱中执行的 Python 3 脚本源码"},
-                "summary": {"type": "string", "description": "简明中文说明脚本将读取什么、写入哪些工作表/输出文件，展示在执行前确认卡片中"}
+                "summary": {"type": "string", "description": "简明中文说明脚本将读取什么、写入哪些工作表/输出文件，展示在确认卡片或执行日志中"}
             }),
             vec!["code", "summary"],
         ),

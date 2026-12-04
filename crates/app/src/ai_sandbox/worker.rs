@@ -10,15 +10,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, Write};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use monty::{MontyRun, RunProgress};
 use monty_fs::MountCallOutcome;
 use monty_types::unstable::{self, MontyNode};
 use monty_types::{
-    CallArgs, CompileOptions, ExcType, ExtFunctionResult, IMPORT_CALL, IMPORT_STUBS_CALL,
-    MontyException, MontyObject, NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy,
-    PrintWriter, ResourceTracker, SleepMode,
+    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, IMPORT_CALL,
+    IMPORT_STUBS_CALL, MontyDate, MontyDateTime, MontyException, MontyObject, NameLookupResult,
+    ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, ResourceTracker, SleepMode,
+    local_wall_clock,
 };
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
@@ -372,6 +373,72 @@ fn handle_sandbox_os_call(os_call: OsFunctionCall, mounts: &mut ReadOnlyMounts) 
             ExcType::PermissionError,
             Some("sleep is disabled in CELLAN sandbox".into()),
         )),
+        OsFunctionCall::Urandom(args) => {
+            const MAX_URANDOM_BYTES: u64 = 65_536;
+            if args.size > MAX_URANDOM_BYTES {
+                return ExtFunctionResult::Error(MontyException::new(
+                    ExcType::ValueError,
+                    Some(format!(
+                        "os.urandom size ({}) exceeds sandbox limit ({MAX_URANDOM_BYTES} bytes)",
+                        args.size
+                    )),
+                ));
+            }
+            let mut buf = vec![0u8; args.size as usize];
+            match getrandom::fill(&mut buf) {
+                Ok(()) => ExtFunctionResult::Return(MontyObject::bytes(buf)),
+                Err(err) => ExtFunctionResult::Error(MontyException::new(
+                    ExcType::OSError,
+                    Some(format!("failed to read entropy: {err}")),
+                )),
+            }
+        }
+        OsFunctionCall::Time(_) => {
+            let secs = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            ExtFunctionResult::Return(MontyObject::float(secs))
+        }
+        OsFunctionCall::DateToday => match DateTimeSource::System.read() {
+            Some(dt) => ExtFunctionResult::Return(MontyObject::date(MontyDate {
+                year: i32::from(dt.year()),
+                month: dt.month().max(1) as u8,
+                day: dt.day().max(1) as u8,
+            })),
+            None => ExtFunctionResult::Error(MontyException::new(
+                ExcType::OSError,
+                Some("system clock unavailable".into()),
+            )),
+        },
+        OsFunctionCall::DateTimeNow(tz) => {
+            let Some(utc) = DateTimeSource::System.read() else {
+                return ExtFunctionResult::Error(MontyException::new(
+                    ExcType::OSError,
+                    Some("system clock unavailable".into()),
+                ));
+            };
+            let (offset_seconds, timezone_name) = match tz {
+                Some(z) => (Some(z.offset_seconds), z.name),
+                None => (None, None),
+            };
+            let Some(local) = local_wall_clock(utc, offset_seconds.unwrap_or(0)) else {
+                return ExtFunctionResult::Error(MontyException::new(
+                    ExcType::OverflowError,
+                    Some("datetime out of range".into()),
+                ));
+            };
+            ExtFunctionResult::Return(MontyObject::datetime(MontyDateTime {
+                year: i32::from(local.year()),
+                month: local.month().max(1) as u8,
+                day: local.day().max(1) as u8,
+                hour: local.hour().max(0) as u8,
+                minute: local.minute().max(0) as u8,
+                second: local.second().max(0) as u8,
+                microsecond: (local.subsec_nanosecond().max(0) as u32) / 1_000,
+                offset_seconds,
+                timezone_name,
+            }))
+        }
         other => match mounts.handle_os_call(other) {
             MountCallOutcome::Handled(Ok(obj)) => ExtFunctionResult::Return(obj),
             MountCallOutcome::Handled(Err(err)) => {

@@ -142,9 +142,90 @@ pub(super) fn ai_sort_key(args: &JsonValue, c1: u32, c2: u32) -> Result<u32, Str
     Err("key_column 需要是排序范围内的工作表列字母".into())
 }
 
+/// Returns `true` if a Python sandbox script may write external files to `/output`.
+pub(crate) fn python_code_may_export_disk(code: &str) -> bool {
+    const EXPORT_HINTS: &[&str] = &[
+        "export_new_xlsx",
+        "export_filtered_xlsx",
+        "export_sheet_image",
+        "/output",
+    ];
+    EXPORT_HINTS.iter().any(|hint| code.contains(hint))
+}
+
 /// Resolve implicit targets when this call reaches the front of the tool queue.
 /// The selection can move while the approval card is open.
 impl SheetApp {
+    /// Determines whether a validated tool call requires explicit user confirmation
+    /// under `mode` (`Confirm` / `Auto` / `Turbo`).
+    ///
+    /// Note: callers still validate and normalize arguments even when this returns `false`.
+    pub(crate) fn ai_call_requires_confirmation_in_mode(
+        &self,
+        call: &ToolCallSpec,
+        mode: AiExecutionMode,
+    ) -> bool {
+        match mode {
+            AiExecutionMode::Turbo => false,
+            AiExecutionMode::Confirm => true,
+            AiExecutionMode::Auto => match call.name.as_str() {
+                "run_python" => {
+                    self.ai.sandbox_output_dir.is_some()
+                        && call
+                            .arguments
+                            .get("code")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(python_code_may_export_disk)
+                }
+                "data_operation" => matches!(
+                    call.arguments.get("op").and_then(JsonValue::as_str),
+                    Some("clear_contents" | "deduplicate")
+                ),
+                "manage_comments" => self.ai_comment_call_deletes_existing(call),
+                "manage_chart" | "manage_pivot" => {
+                    call.arguments.get("operation").and_then(JsonValue::as_str) == Some("delete")
+                }
+                "edit_structure" => {
+                    matches!(
+                        call.arguments.get("operation").and_then(JsonValue::as_str),
+                        Some("delete_rows" | "delete_columns")
+                    ) || self.ai_edit_structure_needs_native_consent()
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn ai_comment_call_deletes_existing(&self, call: &ToolCallSpec) -> bool {
+        let Some(ops) = call.arguments.get("ops").and_then(JsonValue::as_array) else {
+            return false;
+        };
+        let requested_sheet = call.arguments.get("sheet").and_then(JsonValue::as_str);
+        let Some(index) = self.resolve_sheet_index(requested_sheet) else {
+            return false;
+        };
+        let sheet = self.wb.sheet(index);
+        for op in ops {
+            if op.get("action").and_then(JsonValue::as_str) != Some("delete") {
+                continue;
+            }
+            let Some(addr) = op.get("cell").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some((r, c)) = checked_address(addr) else {
+                continue;
+            };
+            let (nr, nc) = sheet
+                .merge_at(r, c)
+                .map(|(mr1, mc1, _, _)| (mr1, mc1))
+                .unwrap_or((r, c));
+            let key = sheetcore::model::CellRef::new(nr, nc);
+            if sheet.notes.contains_key(&key) || sheet.threads.contains_key(&key) {
+                return true;
+            }
+        }
+        false
+    }
     pub(super) fn start_reorder_diff(
         &self,
         call: &ToolCallSpec,
@@ -188,6 +269,7 @@ impl SheetApp {
         &self,
         call: &mut ToolCallSpec,
     ) -> Result<Option<String>, String> {
+        let mode = self.ai.cfg.execution_mode;
         if call.name == "run_python" {
             let code = call
                 .arguments
@@ -199,6 +281,9 @@ impl SheetApp {
             if code.len() > 256 * 1024 {
                 return Err("run_python 脚本超出 256 KiB 长度上限".into());
             }
+            if !self.ai_call_requires_confirmation_in_mode(call, mode) {
+                return Ok(None);
+            }
             let summary = call
                 .arguments
                 .get("summary")
@@ -209,13 +294,18 @@ impl SheetApp {
             return Ok(Some(summary.to_owned()));
         }
         if workbook_commands::TOOLS.contains(&call.name.as_str()) {
-            return self
-                .stage_ai_workbook_command(call)
-                .map(|(label, _)| Some(label));
+            let (label, _) = self.stage_ai_workbook_command(call)?;
+            if !self.ai_call_requires_confirmation_in_mode(call, mode) {
+                return Ok(None);
+            }
+            return Ok(Some(label));
         }
         if call.name == "manage_sheet" {
             let args = &call.arguments;
             let name = args["name"].as_str().unwrap_or("").trim();
+            if !self.ai_call_requires_confirmation_in_mode(call, mode) {
+                return Ok(None);
+            }
             return match args["op"].as_str() {
                 Some("create") => Ok(Some(format!("新建工作表「{name}」"))),
                 Some("rename") => Ok(Some(format!(
@@ -269,7 +359,9 @@ impl SheetApp {
                             .iter()
                             .any(|k| e.get(k).is_some())
                     });
-                    if !self.ai.cfg.confirm_blank_writes && pure_entries {
+                    if mode != AiExecutionMode::Confirm
+                        || (!self.ai.cfg.confirm_blank_writes && pure_entries)
+                    {
                         return Ok(None);
                     }
                     return Ok(Some(format!(
@@ -317,6 +409,9 @@ impl SheetApp {
                     }
                 }
                 if deleting.is_empty() {
+                    if mode != AiExecutionMode::Confirm {
+                        return Ok(None);
+                    }
                     return Ok(Some(format!(
                         "修改批注 · {}（{} 项）",
                         sheet.name,
@@ -391,6 +486,9 @@ impl SheetApp {
                 format!("{action} · {}!{range}", sheet.name)
             }
         };
+        if !self.ai_call_requires_confirmation_in_mode(call, mode) {
+            return Ok(None);
+        }
         Ok(Some(label))
     }
 
