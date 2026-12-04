@@ -803,7 +803,7 @@ impl SheetApp {
                         refresh_sizes: None,
                     });
                 }
-                if !broadcast_keys.is_empty() && (self.net.is_some() || self.room_lost) {
+                if !broadcast_keys.is_empty() && (self.net.is_some() || self.doc.collab.room_lost) {
                     self.broadcast_cells(&broadcast_keys);
                 }
                 let old_max = self.wb.links.len() + 1;
@@ -826,7 +826,7 @@ impl SheetApp {
                     }
                 }
                 self.set_deps(sheetcore::formula::deps::Deps::build(&self.wb).into());
-                self.deps_built = true;
+                self.doc.calc.deps_built = true;
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.status = format!("已断开 {name}，并将 {converted} 处公式转为当前数值");
@@ -835,11 +835,11 @@ impl SheetApp {
         if do_refresh {
             self.xlinks_trusted_docs.insert(uid);
             if self
-                .notice
+                .doc.load.notice
                 .as_ref()
                 .is_some_and(|n| n.tag == Some("xlink_trust"))
             {
-                self.notice = None;
+                self.doc.load.notice = None;
             }
             let tab_synced = self.sync_xlinks_from_open_tabs(Some(ctx));
             let (rep, _) = sheetcore::xlinks::refresh_with_hints(&mut self.wb, &hints);

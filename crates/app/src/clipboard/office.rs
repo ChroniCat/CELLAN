@@ -90,7 +90,7 @@ impl SheetApp {
             return false;
         }
         let area = rows.saturating_mul(cols);
-        if ((self.net.is_some() || self.room_lost) && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64)
+        if ((self.net.is_some() || self.doc.collab.room_lost) && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64)
             || u64::from(r0) + rows > 1_048_576
             || u64::from(c0) + cols > 16_384
         {
@@ -108,7 +108,7 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return true;
         }
-        let use_cow = self.net.is_none() && !self.room_lost && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
+        let use_cow = self.net.is_none() && !self.doc.collab.room_lost && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
         let keys = if use_cow { Vec::new() } else { dest_rows.keys(c0, target_rect.3) };
         if !dest_rows.preflight(self, si, c0, target_rect.3, &keys, "从 Excel 粘贴") {
             return true;
@@ -129,7 +129,7 @@ impl SheetApp {
                 if sheet == si && on {
                     added_merges.push(rect);
                 }
-                if self.net.is_some() || self.room_lost {
+                if self.net.is_some() || self.doc.collab.room_lost {
                     self.queue_or_broadcast_merge(sheet, rect, on);
                 }
             }
@@ -386,13 +386,13 @@ impl SheetApp {
         if let Some(before_sheet) = before_cow {
             self.undo
                 .push_cow_batch("从 Excel 粘贴", si, &before_sheet, self.wb.sheet(si), (si, r0, c0));
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             std::thread::spawn(move || drop(before_sheet));
         } else {
             self.fast_recalc_cells(&touched);
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-            if self.net.is_some() || self.room_lost {
+            if self.net.is_some() || self.doc.collab.room_lost {
                 let style_keys: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                     .map(|d| (d.sheet, d.row, d.col)).collect();
                 self.broadcast_cell_styles(&style_keys);
@@ -638,7 +638,7 @@ impl SheetApp {
                 c2.value = Value::Number(5.0);
                 self.wb.sheet_mut(self.sheet_idx).set(0, 0, c2);
                 self.update_dependency(key);
-                sheetcore::formula::recalc_dirty(&mut self.wb, &self.deps, &[key]);
+                sheetcore::formula::recalc_dirty(&mut self.wb, &self.doc.calc.deps, &[key]);
                 let b1 = self
                     .wb
                     .sheet(self.sheet_idx)

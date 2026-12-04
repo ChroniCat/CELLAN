@@ -184,7 +184,7 @@ impl SheetApp {
             Ok(next) => next,
             Err(reason) => { self.status=reason.into(); return Some(false); }
         };
-        if self.shift_intro.conditional_queue.iter().any(|q| q.local_image_redo==Some(entry)) {
+        if self.doc.collab.shift_intro.conditional_queue.iter().any(|q| q.local_image_redo==Some(entry)) {
             self.status="正在等待宿主确认图片重做".into();
             return Some(true);
         }
@@ -198,7 +198,7 @@ impl SheetApp {
         let Ok(id)=getrandom::u64() else { self.status="无法创建图片协作事务".into(); return Some(false) };
         let submitted=self.queue_room_paste(id,sheetcore::sync::CellShiftPhase::Forward,
             Arc::new(sheetcore::tx::RoomTxPatch::ConditionalPaste(patch)),None);
-        if submitted && let Some(last)=self.shift_intro.conditional_queue.back_mut() {
+        if submitted && let Some(last)=self.doc.collab.shift_intro.conditional_queue.back_mut() {
             last.local_image_redo=Some(entry);
         }
         Some(submitted)
@@ -228,7 +228,7 @@ impl SheetApp {
             formula: Some(formula.into()),
             value: sheetcore::model::Value::Text(asset.alt.clone().into()),
         };
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let original = self.wb.clone();
             self.wb.cell_images.insert(id, asset);
             self.wb
@@ -326,7 +326,7 @@ impl SheetApp {
         let failed = paths.len().saturating_sub(count);
         let first_target = targets[0];
 
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let original = self.wb.clone();
             for (&target, asset) in targets.iter().zip(loaded.into_iter()) {
                 let id = allocate_cell_image_id(&self.wb, &asset);
@@ -345,7 +345,7 @@ impl SheetApp {
             }
             self.sel = first_target;
             self.sel_end = first_target;
-            self.extra_sel.clear();
+            self.doc.view.extra_sel.clear();
             self.pic_sel = None;
             self.chart_sel = None;
             self.tb_sel = None;
@@ -385,7 +385,7 @@ impl SheetApp {
         if inserted > 0 {
             self.sel = first_target;
             self.sel_end = first_target;
-            self.extra_sel.clear();
+            self.doc.view.extra_sel.clear();
             self.pic_sel = None;
             self.chart_sel = None;
             self.tb_sel = None;
@@ -443,7 +443,7 @@ impl SheetApp {
                         rect.left_center() + Vec2::new(2., 0.),
                         egui::Align2::LEFT_CENTER,
                         status,
-                        egui::FontId::proportional(13. * self.zoom),
+                        egui::FontId::proportional(13. * self.doc.view.zoom),
                         Color32::from_rgb(145, 56, 43),
                     );
                     return;
@@ -462,13 +462,13 @@ impl SheetApp {
         }
         let draw_size = match spec.size {
             1 => fit.size(),
-            2 => size * self.zoom,
+            2 => size * self.doc.view.zoom,
             3 => {
                 let w = spec
                     .width
                     .unwrap_or_else(|| spec.height.unwrap_or(size.y) * size.x / size.y);
                 let h = spec.height.unwrap_or(w * size.y / size.x);
-                Vec2::new(w, h) * self.zoom
+                Vec2::new(w, h) * self.doc.view.zoom
             }
             _ => size * (fit.width() / size.x).min(fit.height() / size.y),
         };

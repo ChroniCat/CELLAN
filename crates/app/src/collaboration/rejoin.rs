@@ -15,7 +15,7 @@ impl SheetApp {
         }
         let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
         use sheetcore::structural::Structural as S;
-        for ((sh, r, c), h) in self.locks.iter() {
+        for ((sh, r, c), h) in self.doc.collab.locks.iter() {
             if sh != sheet || h.site == my_site {
                 continue;
             }
@@ -36,7 +36,7 @@ impl SheetApp {
         op: &sheetcore::structural::Structural,
     ) {
         let uid = self.doc_uid;
-        if let Some((owner, ops)) = self.rejoin_outbox.as_mut() {
+        if let Some((owner, ops)) = self.doc.collab.rejoin_outbox.as_mut() {
             if *owner == uid && !ops.is_empty() {
                 let names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let shifts = sheetcore::sync::structural_reference_shifts(&names, sheet, op);
@@ -58,8 +58,8 @@ impl SheetApp {
                 }
                 *ops = shifted;
                 if ops.is_empty() {
-                    self.rejoin_outbox = None;
-                    self.rejoin_outbox_meta = None;
+                    self.doc.collab.rejoin_outbox = None;
+                    self.doc.collab.rejoin_outbox_meta = None;
                 }
             }
         }
@@ -72,20 +72,20 @@ impl SheetApp {
     ) {
         let uid = self.doc_uid;
         let cur_room = self.current_outbox_coord().room_id;
-        let ops_match = self.rejoin_outbox_meta.as_ref().is_none_or(|meta| {
+        let ops_match = self.doc.collab.rejoin_outbox_meta.as_ref().is_none_or(|meta| {
             meta.doc_uid == uid && meta.coord.matches_room(&cur_room)
         });
         if ops_match {
             self.shift_rejoin_cell_ops(sheet, op);
-            if let Some(meta) = self.rejoin_outbox_meta.as_mut() {
+            if let Some(meta) = self.doc.collab.rejoin_outbox_meta.as_mut() {
                 if meta.doc_uid == uid && meta.coord.matches_room(&cur_room) {
                     meta.coord.epoch.struct_rev = meta.coord.epoch.struct_rev.saturating_add(1);
                 }
             }
         }
-        if !self.rejoin_style_outbox.is_empty() {
-            let mut next_styles = Vec::with_capacity(self.rejoin_style_outbox.len());
-            for mut entry in std::mem::take(&mut self.rejoin_style_outbox) {
+        if !self.doc.collab.rejoin_style_outbox.is_empty() {
+            let mut next_styles = Vec::with_capacity(self.doc.collab.rejoin_style_outbox.len());
+            for mut entry in std::mem::take(&mut self.doc.collab.rejoin_style_outbox) {
                 if entry.doc_uid == uid && entry.coord.matches_room(&cur_room) {
                     entry.coord.epoch.struct_rev = entry.coord.epoch.struct_rev.saturating_add(1);
                     if entry.sheet == sheet {
@@ -107,11 +107,11 @@ impl SheetApp {
                     next_styles.push(entry);
                 }
             }
-            self.rejoin_style_outbox = next_styles;
+            self.doc.collab.rejoin_style_outbox = next_styles;
         }
-        if !self.rejoin_merge_outbox.is_empty() {
-            let mut next_merges = Vec::with_capacity(self.rejoin_merge_outbox.len());
-            for mut entry in std::mem::take(&mut self.rejoin_merge_outbox) {
+        if !self.doc.collab.rejoin_merge_outbox.is_empty() {
+            let mut next_merges = Vec::with_capacity(self.doc.collab.rejoin_merge_outbox.len());
+            for mut entry in std::mem::take(&mut self.doc.collab.rejoin_merge_outbox) {
                 if entry.doc_uid == uid && entry.coord.matches_room(&cur_room) {
                     entry.coord.epoch.struct_rev = entry.coord.epoch.struct_rev.saturating_add(1);
                     if entry.sheet == sheet {
@@ -128,7 +128,7 @@ impl SheetApp {
                     next_merges.push(entry);
                 }
             }
-            self.rejoin_merge_outbox = next_merges;
+            self.doc.collab.rejoin_merge_outbox = next_merges;
         }
         self.advance_deferred_paste_struct_rev(&cur_room, None);
     }
@@ -146,7 +146,7 @@ impl SheetApp {
         if cur_room.is_empty() {
             return;
         }
-        if let Some(meta) = self.rejoin_outbox_meta.clone() {
+        if let Some(meta) = self.doc.collab.rejoin_outbox_meta.clone() {
             if meta.doc_uid == uid
                 && meta.coord.room_id == cur_room
                 && meta.coord.epoch.struct_rev < items.len()
@@ -154,14 +154,14 @@ impl SheetApp {
                 for (sh, op) in &items[meta.coord.epoch.struct_rev..] {
                     self.shift_rejoin_cell_ops(*sh, op);
                 }
-                if let Some(meta_mut) = self.rejoin_outbox_meta.as_mut() {
+                if let Some(meta_mut) = self.doc.collab.rejoin_outbox_meta.as_mut() {
                     meta_mut.coord.epoch.struct_rev = items.len();
                 }
             }
         }
-        if !self.rejoin_style_outbox.is_empty() {
-            let mut next_styles = Vec::with_capacity(self.rejoin_style_outbox.len());
-            for mut entry in std::mem::take(&mut self.rejoin_style_outbox) {
+        if !self.doc.collab.rejoin_style_outbox.is_empty() {
+            let mut next_styles = Vec::with_capacity(self.doc.collab.rejoin_style_outbox.len());
+            for mut entry in std::mem::take(&mut self.doc.collab.rejoin_style_outbox) {
                 if entry.doc_uid == uid
                     && entry.coord.room_id == cur_room
                     && entry.coord.epoch.struct_rev < items.len()
@@ -187,11 +187,11 @@ impl SheetApp {
                     next_styles.push(entry);
                 }
             }
-            self.rejoin_style_outbox = next_styles;
+            self.doc.collab.rejoin_style_outbox = next_styles;
         }
-        if !self.rejoin_merge_outbox.is_empty() {
-            let mut next_merges = Vec::with_capacity(self.rejoin_merge_outbox.len());
-            for mut entry in std::mem::take(&mut self.rejoin_merge_outbox) {
+        if !self.doc.collab.rejoin_merge_outbox.is_empty() {
+            let mut next_merges = Vec::with_capacity(self.doc.collab.rejoin_merge_outbox.len());
+            for mut entry in std::mem::take(&mut self.doc.collab.rejoin_merge_outbox) {
                 if entry.doc_uid == uid
                     && entry.coord.room_id == cur_room
                     && entry.coord.epoch.struct_rev < items.len()
@@ -218,7 +218,7 @@ impl SheetApp {
                     next_merges.push(entry);
                 }
             }
-            self.rejoin_merge_outbox = next_merges;
+            self.doc.collab.rejoin_merge_outbox = next_merges;
         }
         self.advance_deferred_paste_struct_rev(&cur_room, Some(items.len()));
     }
@@ -228,27 +228,27 @@ impl SheetApp {
         sheet: usize,
         op: &sheetcore::structural::Structural,
     ) {
-        self.locks.shift_structural(sheet, op);
-        if let Some(peer) = self.peer.as_mut() {
+        self.doc.collab.locks.shift_structural(sheet, op);
+        if let Some(peer) = self.doc.collab.peer.as_mut() {
             let names: Vec<_> = self.wb.sheets.iter().map(|sheet| sheet.name.clone()).collect();
             peer.shift_structural_with_formulas(&names, sheet, op);
         }
         self.shift_rejoin_outboxes(sheet, op);
-        if let Some((ls, lr, lc)) = self.my_lock {
+        if let Some((ls, lr, lc)) = self.doc.collab.my_lock {
             if ls == sheet {
                 match sheetcore::sync::shift_structural_coord(lr, lc, op) {
-                    Some((nr, nc)) => self.my_lock = Some((ls, nr, nc)),
+                    Some((nr, nc)) => self.doc.collab.my_lock = Some((ls, nr, nc)),
                     None => {
-                        self.my_lock = None;
-                        self.pending_edit = None;
+                        self.doc.collab.my_lock = None;
+                        self.doc.collab.pending_edit = None;
                         self.editing = None;
                     }
                 }
             }
         }
-        if let Some((ls, lr, lc)) = self.requested_lock {
+        if let Some((ls, lr, lc)) = self.doc.collab.requested_lock {
             if ls == sheet {
-                self.requested_lock =
+                self.doc.collab.requested_lock =
                     sheetcore::sync::shift_structural_coord(lr, lc, op).map(|(nr, nc)| (ls, nr, nc));
             }
         }
@@ -257,16 +257,16 @@ impl SheetApp {
                 self.edit_sel = sheetcore::sync::shift_structural_coord(er, ec, op);
             }
         }
-        let old_remote = std::mem::take(&mut self.remote);
+        let old_remote = std::mem::take(&mut self.doc.collab.remote);
         for (site, (rsh, rname, rcol, rr, rc, er, ec)) in old_remote {
             if rsh == sheet {
                 if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(rr, rc, op) {
                     let (ner, nec) = sheetcore::sync::shift_structural_coord(er, ec, op)
                         .unwrap_or((nr, nc));
-                    self.remote.insert(site, (rsh, rname, rcol, nr, nc, ner, nec));
+                    self.doc.collab.remote.insert(site, (rsh, rname, rcol, nr, nc, ner, nec));
                 }
             } else {
-                self.remote.insert(site, (rsh, rname, rcol, rr, rc, er, ec));
+                self.doc.collab.remote.insert(site, (rsh, rname, rcol, rr, rc, er, ec));
             }
         }
     }
@@ -286,32 +286,32 @@ impl SheetApp {
         let acked_ts = self.net.as_ref().map(|n| n.acked_op_ts()).unwrap_or(0);
         let cur_net_room = self.net.as_ref().map(|n| n.connected_room_id()).unwrap_or_default();
         if acked_ts > 0 {
-            let same_room_meta = self.rejoin_outbox_meta.as_ref().is_none_or(|meta| {
+            let same_room_meta = self.doc.collab.rejoin_outbox_meta.as_ref().is_none_or(|meta| {
                 meta.doc_uid == uid && meta.coord.matches_room(&cur_net_room)
             });
             if same_room_meta {
-                if let Some((owner, ops)) = self.rejoin_outbox.as_mut() {
+                if let Some((owner, ops)) = self.doc.collab.rejoin_outbox.as_mut() {
                     if *owner == uid {
                         ops.retain(|o| o.ts > acked_ts);
                         if ops.is_empty() {
-                            self.rejoin_outbox = None;
-                            self.rejoin_outbox_meta = None;
+                            self.doc.collab.rejoin_outbox = None;
+                            self.doc.collab.rejoin_outbox_meta = None;
                         }
                     }
                 }
             }
         }
-        let Some(peer) = self.peer.as_ref() else { return };
+        let Some(peer) = self.doc.collab.peer.as_ref() else { return };
         // ts = 1 是宿主播种的磁盘基准格；ts <= acked_ts 已由宿主确认提交，均不属于待补发的断线编辑
         let sorts = self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default();
-        let pre_shift_stale_ts = self.shift_intro.pre_shift_stale_ts;
+        let pre_shift_stale_ts = self.doc.collab.shift_intro.pre_shift_stale_ts;
         let mut stale_pre_shift_ops: Vec<sheetcore::sync::Op> = Vec::new();
         let mut mine: Vec<sheetcore::sync::Op> = Vec::new();
         for op in peer.cells.values() {
             if op.site != peer.site || op.ts <= 1 || op.ts <= acked_ts {
                 continue;
             }
-            if self.shift_intro.is_committed_shift_ts(op.ts) {
+            if self.doc.collab.shift_intro.is_committed_shift_ts(op.ts) {
                 continue;
             }
             let i = sorts.partition_point(|(first, _)| *first <= op.ts);
@@ -332,13 +332,13 @@ impl SheetApp {
             };
             let stale_epoch = net::CoordEpoch {
                 struct_rev: coord.epoch.struct_rev,
-                shift_seq: self.shift_intro.pre_shift_seq,
+                shift_seq: self.doc.collab.shift_intro.pre_shift_seq,
             };
-            self.shift_intro.pending_cancelled_edits = self
-                .shift_intro
+            self.doc.collab.shift_intro.pending_cancelled_edits = self
+                .doc.collab.shift_intro
                 .pending_cancelled_edits
                 .saturating_add(stale_pre_shift_ops.len());
-            self.shift_intro.needs_delta_resync_for_stale = true;
+            self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
             for op in &stale_pre_shift_ops {
                 self.archive_cancelled_offline_op(
                     stale_room.clone(),
@@ -352,18 +352,18 @@ impl SheetApp {
             return;
         }
         let existing_compatible = self
-            .rejoin_outbox_meta
+            .doc.collab.rejoin_outbox_meta
             .as_ref()
             .is_some_and(|meta| meta.doc_uid == uid && meta.coord == coord);
         if !existing_compatible {
             let old_room = self
-                .rejoin_outbox_meta
+                .doc.collab.rejoin_outbox_meta
                 .as_ref()
                 .map(|m| m.coord.room_id.clone())
                 .filter(|r| !r.is_empty())
                 .unwrap_or_else(|| cur_net_room.clone());
             let old_epoch = self
-                .rejoin_outbox_meta
+                .doc.collab.rejoin_outbox_meta
                 .as_ref()
                 .map(|m| m.coord.epoch)
                 .unwrap_or_default();
@@ -375,13 +375,13 @@ impl SheetApp {
             } else {
                 "工作表坐标已改变".to_string()
             };
-            if let Some((owner, old_ops)) = self.rejoin_outbox.take() {
+            if let Some((owner, old_ops)) = self.doc.collab.rejoin_outbox.take() {
                 if owner == uid && !old_ops.is_empty() {
-                    self.shift_intro.pending_cancelled_edits = self
-                        .shift_intro
+                    self.doc.collab.shift_intro.pending_cancelled_edits = self
+                        .doc.collab.shift_intro
                         .pending_cancelled_edits
                         .saturating_add(old_ops.len());
-                    self.shift_intro.needs_delta_resync_for_stale = true;
+                    self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
                     for op in &old_ops {
                         self.archive_cancelled_offline_op(
                             old_room.clone(),
@@ -392,9 +392,9 @@ impl SheetApp {
                     }
                 }
             }
-            self.rejoin_outbox_meta = None;
+            self.doc.collab.rejoin_outbox_meta = None;
         }
-        match self.rejoin_outbox.as_mut() {
+        match self.doc.collab.rejoin_outbox.as_mut() {
             Some((owner, ops)) if *owner == uid => {
                 // O(M log M) BTreeMap 去重合并，消除断线期间数万格编辑触发的 O(M²) 线性查找卡死
                 let mut by_key: std::collections::BTreeMap<
@@ -431,15 +431,15 @@ impl SheetApp {
                         }
                     }
                 }
-                self.rejoin_outbox = Some((uid, by_key.into_values().collect()));
+                self.doc.collab.rejoin_outbox = Some((uid, by_key.into_values().collect()));
             }
         }
         if self
-            .rejoin_outbox_meta
+            .doc.collab.rejoin_outbox_meta
             .as_ref()
             .is_none_or(|meta| meta.doc_uid != uid || meta.coord != coord)
         {
-            self.rejoin_outbox_meta = Some(cell_shift::RejoinOutboxMeta {
+            self.doc.collab.rejoin_outbox_meta = Some(cell_shift::RejoinOutboxMeta {
                 doc_uid: uid,
                 coord,
             });
@@ -736,7 +736,7 @@ impl SheetApp {
             }
             self.doc_gen = self.doc_gen.wrapping_add(1);
             if !hosting && shared_cells_only {
-                self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
             }
         }
     }
@@ -749,15 +749,15 @@ impl SheetApp {
             self.clear_doc_rejoin_outboxes();
             return;
         }
-        self.rejoin_outbox_meta = None;
+        self.doc.collab.rejoin_outbox_meta = None;
         let acked_ts = self.net.as_ref().map(|n| n.acked_op_ts()).unwrap_or(0);
         let mut replayed_count = 0usize;
-        if let Some((owner, ops)) = self.rejoin_outbox.take() {
+        if let Some((owner, ops)) = self.doc.collab.rejoin_outbox.take() {
             if owner == uid {
-                if let Some(my_site) = self.peer.as_ref().map(|p| p.site) {
+                if let Some(my_site) = self.doc.collab.peer.as_ref().map(|p| p.site) {
                     let mut keys = Vec::new();
                     let mut to_send = Vec::new();
-                    if let Some(peer) = self.peer.as_mut() {
+                    if let Some(peer) = self.doc.collab.peer.as_mut() {
                         for mut op in ops {
                             if op.sheet >= self.wb.sheets.len() || op.ts <= acked_ts {
                                 continue;
@@ -770,7 +770,7 @@ impl SheetApp {
                         }
                     }
                     if !keys.is_empty() {
-                        if let Some(peer) = self.peer.as_ref() {
+                        if let Some(peer) = self.doc.collab.peer.as_ref() {
                             peer.apply_list_to_workbook(&mut self.wb, &keys);
                         }
                         if let Some(net) = self.net.as_ref() {
@@ -787,14 +787,14 @@ impl SheetApp {
         let style_items: Vec<_> = {
             let mut keep = Vec::new();
             let mut take = Vec::new();
-            for entry in std::mem::take(&mut self.rejoin_style_outbox) {
+            for entry in std::mem::take(&mut self.doc.collab.rejoin_style_outbox) {
                 if entry.doc_uid == uid {
                     take.push((entry.sheet, entry.items));
                 } else {
                     keep.push(entry);
                 }
             }
-            self.rejoin_style_outbox = keep;
+            self.doc.collab.rejoin_style_outbox = keep;
             take
         };
         for (sh, items) in style_items {
@@ -812,14 +812,14 @@ impl SheetApp {
         let merge_items: Vec<_> = {
             let mut keep = Vec::new();
             let mut take = Vec::new();
-            for entry in std::mem::take(&mut self.rejoin_merge_outbox) {
+            for entry in std::mem::take(&mut self.doc.collab.rejoin_merge_outbox) {
                 if entry.doc_uid == uid {
                     take.push((entry.sheet, entry.rect, entry.on));
                 } else {
                     keep.push(entry);
                 }
             }
-            self.rejoin_merge_outbox = keep;
+            self.doc.collab.rejoin_merge_outbox = keep;
             take
         };
         for (sh, rect, on) in merge_items {
@@ -842,19 +842,19 @@ impl SheetApp {
         let pivot_items: Vec<_> = {
             let mut keep = Vec::new();
             let mut take = Vec::new();
-            for entry in std::mem::take(&mut self.rejoin_pivot_outbox) {
+            for entry in std::mem::take(&mut self.doc.collab.rejoin_pivot_outbox) {
                 if entry.doc_uid == uid {
                     take.push(entry);
                 } else {
                     keep.push(entry);
                 }
             }
-            self.rejoin_pivot_outbox = keep;
+            self.doc.collab.rejoin_pivot_outbox = keep;
             take
         };
         if !pivot_items.is_empty() {
             replayed_count += pivot_items.len();
-            self.shift_intro.replay_pivot_queue.extend(pivot_items);
+            self.doc.collab.shift_intro.replay_pivot_queue.extend(pivot_items);
             self.pump_next_replay_pivot();
         }
         if replayed_count > 0 {

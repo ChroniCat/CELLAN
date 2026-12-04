@@ -110,7 +110,7 @@ fn recovery_saves_newer_active_and_parked_edits_while_document_save_is_pending()
         wait_until(|| {
             app.poll_save();
             if park {
-                matches!(&app.tabs[tab], TabSlot::Parked(doc) if doc.tasks.saving.is_none())
+                matches!(&app.tabs[tab], TabSlot::Parked(doc) if doc.core.tasks.saving.is_none())
             } else {
                 app.tasks.saving.is_none()
             }
@@ -237,7 +237,7 @@ impl SheetApp {
         if !active_needs_snapshot
             && !self.tabs.iter().any(|tab| {
                 matches!(tab, TabSlot::Parked(doc)
-                if needs_snapshot(doc.doc_uid, doc.doc_gen, doc.wb.dirty, doc.tasks.open_rx.is_some()))
+                if needs_snapshot(doc.core.doc_uid, doc.core.doc_gen, doc.core.wb.dirty, doc.core.tasks.open_rx.is_some()))
             })
         {
             return;
@@ -252,9 +252,9 @@ impl SheetApp {
         }
         for tab in &self.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
-            if needs_snapshot(doc.doc_uid, doc.doc_gen, doc.wb.dirty, doc.tasks.open_rx.is_some()) {
-                dirty_cells = dirty_cells.saturating_add(doc.wb.sheets.iter().map(|s| s.len()).sum::<usize>());
-                dirty_tab_opening_or_saving |= doc.tasks.saving.is_some() || doc.tasks.open_rx.is_some();
+            if needs_snapshot(doc.core.doc_uid, doc.core.doc_gen, doc.core.wb.dirty, doc.core.tasks.open_rx.is_some()) {
+                dirty_cells = dirty_cells.saturating_add(doc.core.wb.sheets.iter().map(|s| s.len()).sum::<usize>());
+                dirty_tab_opening_or_saving |= doc.core.tasks.saving.is_some() || doc.core.tasks.open_rx.is_some();
             }
         }
         let mut interval =
@@ -289,7 +289,7 @@ impl SheetApp {
                 .tasks
                 .last_edit
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
-            || self.bg_recalc_rx.is_some()
+            || self.doc.calc.bg_recalc_rx.is_some()
             || ctx.input(|i| i.pointer.any_down())
             || self.col_drag.is_some()
             || self.row_drag.is_some()
@@ -314,13 +314,13 @@ impl SheetApp {
         }
         for tab in &self.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
-            if needs_snapshot(doc.doc_uid, doc.doc_gen, doc.wb.dirty, doc.tasks.open_rx.is_some()) {
+            if needs_snapshot(doc.core.doc_uid, doc.core.doc_gen, doc.core.wb.dirty, doc.core.tasks.open_rx.is_some()) {
                 jobs.push((
-                    doc.doc_uid,
+                    doc.core.doc_uid,
                     doc.title.clone(),
-                    doc.wb.path.clone(),
-                    doc.wb.clone(),
-                    doc.doc_gen,
+                    doc.core.wb.path.clone(),
+                    doc.core.wb.clone(),
+                    doc.core.doc_gen,
                 ));
             }
         }

@@ -65,7 +65,7 @@ impl SheetApp {
             .edit_sel
             .filter(|_| self.is_on_edit_origin())
             .unwrap_or(self.sel);
-        let scroll_bits = (self.scroll.x.to_bits(), self.scroll.y.to_bits());
+        let scroll_bits = (self.doc.view.scroll.x.to_bits(), self.doc.view.scroll.y.to_bits());
         let cur_pass = ctx.cumulative_pass_nr();
         let cached = ctx
             .data(|d| {
@@ -302,7 +302,7 @@ impl SheetApp {
                 .filter(|_| self.is_on_edit_origin())
                 .unwrap_or(self.sel);
             let editor_doc_uid = self.doc_uid;
-            let editor_scroll = self.scroll;
+            let editor_scroll = self.doc.view.scroll;
             let mut rendered_editor_rect = rect;
             if let Some(ed) = self.editing.as_mut() {
                 // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 纯白填充 + 0px 锐角 2px 主题绿内描边
@@ -945,7 +945,7 @@ impl SheetApp {
             cell_st.size * 4.0 / 3.0 * self.paint_scale
         } else {
             12.0
-        } * self.zoom)
+        } * self.doc.view.zoom)
             .clamp(10.0, 32.0);
         FontId::proportional(edit_fs)
     }

@@ -106,9 +106,9 @@ impl SheetApp {
         };
         let Some(d) = drag else { return };
         let raw = if columns {
-            d.start_size + (pos.x - d.start_pos) / self.zoom
+            d.start_size + (pos.x - d.start_pos) / self.doc.view.zoom
         } else {
-            d.start_size + (pos.y - d.start_pos) / self.zoom
+            d.start_size + (pos.y - d.start_pos) / self.doc.view.zoom
         };
         // Dragging past 1 model px collapses the column/row to 0 (hidden), matching Excel/WPS.
         let size = if raw <= 1.0 {
@@ -127,7 +127,7 @@ impl SheetApp {
             d.targets
                 .iter()
                 .filter(|(i, _)| unhiding || base.size(*i) > 0.)
-                .map(|&(i, _)| (i, size * self.zoom)),
+                .map(|&(i, _)| (i, size * self.doc.view.zoom)),
         );
         d.preview = Some((size, Arc::new(preview)));
         self.status = if size <= 0.0 {
@@ -185,7 +185,7 @@ impl SheetApp {
         } else {
             ("调整行高", ProtOp::FormatRows)
         };
-        if self.room_lost {
+        if self.doc.collab.room_lost {
             self.status = format!("协作连接中断，重连后再{label}");
             return;
         }
@@ -299,7 +299,7 @@ impl SheetApp {
                 vec![],
             );
             if was_shared_only && self.is_delegated_collab_client() {
-                self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
             }
             self.status = if to_hide.len() == 1 {
                 if columns {
@@ -409,7 +409,7 @@ impl SheetApp {
             vec![],
         );
         if was_shared_only && self.is_delegated_collab_client() {
-            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
         }
         if unhiding {
             self.status = if columns {

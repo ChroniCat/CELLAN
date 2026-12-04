@@ -71,7 +71,7 @@ impl SheetApp {
             let holder = self.net.as_ref().and_then(|n| n.host_lock_conflict_rect(si,rect))
                 .map(|(_,name,r,c)| (name,r,c)).or_else(|| {
                     let site = self.net.as_ref().map_or(0, |n| n.site);
-                    self.locks.conflicts_rect(si,rect.0,rect.1,rect.2,rect.3,site,self.lock_now())
+                    self.doc.collab.locks.conflicts_rect(si,rect.0,rect.1,rect.2,rect.3,site,self.lock_now())
                         .map(|((r,c),h)| (h.name.clone(),r,c))
                 });
             if let Some((name,r,c)) = holder { self.status = format!("{name} 正在编辑 {}，不能粘贴列宽",cell_name(r,c)); return; }
@@ -116,7 +116,7 @@ impl SheetApp {
                     Vec::new(),
                 );
                 if was_shared_only && self.is_delegated_collab_client() {
-                    self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
             }
             self.last_paste = None;
@@ -274,7 +274,7 @@ impl SheetApp {
                     .and_then(|n| n.host_lock_conflict_rect(si_cur, rect))
                     .map(|(_, name, r, c)| (name, r, c))
                     .or_else(|| {
-                        self.locks
+                        self.doc.collab.locks
                             .conflicts_rect(si_cur, rect.0, rect.1, rect.2, rect.3, site, now)
                             .map(|((r, c), h)| (h.name.clone(), r, c))
                     });
@@ -760,7 +760,7 @@ impl SheetApp {
                 }
                 if matches!(self.ps_kind, 0 | 3 | 4 | 6 | 7) {
                     sheet.set_style(r, c, style);
-                    if self.net.is_some() || self.room_lost {
+                    if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(style).clone()));
                     }
                 }

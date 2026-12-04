@@ -288,19 +288,19 @@ impl SheetApp {
         if let Some(net) = self.net.as_ref() {
             CoordEpoch {
                 struct_rev: net.structure_seen(),
-                shift_seq: self.shift_intro.applied_seq,
+                shift_seq: self.doc.collab.shift_intro.applied_seq,
             }
         } else {
             CoordEpoch {
-                struct_rev: self.shift_intro.last_struct_rev,
-                shift_seq: self.shift_intro.applied_seq,
+                struct_rev: self.doc.collab.shift_intro.last_struct_rev,
+                shift_seq: self.doc.collab.shift_intro.applied_seq,
             }
         }
     }
 
     pub(super) fn current_outbox_coord(&self) -> OutboxCoord {
-        let room_id = if !self.shift_intro.room_id.is_empty() {
-            self.shift_intro.room_id.clone()
+        let room_id = if !self.doc.collab.shift_intro.room_id.is_empty() {
+            self.doc.collab.shift_intro.room_id.clone()
         } else {
             self.net
                 .as_ref()
@@ -324,7 +324,7 @@ impl SheetApp {
         }
         let acked = net.acked_op_ts();
         let coord = self.current_outbox_coord();
-        let pastes = &mut self.shift_intro.deferred_pastes;
+        let pastes = &mut self.doc.collab.shift_intro.deferred_pastes;
         pastes.retain(|p| p.coord.room_id != coord.room_id || p.through > acked);
         if through > acked {
             pastes.push(DeferredPasteWrites {
@@ -340,7 +340,7 @@ impl SheetApp {
         cur_room: &str,
         target_rev: Option<usize>,
     ) {
-        for p in &mut self.shift_intro.deferred_pastes {
+        for p in &mut self.doc.collab.shift_intro.deferred_pastes {
             if p.coord.matches_room(cur_room) {
                 if let Some(rev) = target_rev {
                     if p.coord.epoch.struct_rev < rev {
@@ -380,8 +380,8 @@ impl SheetApp {
             draft.row,
             draft.col,
         );
-        if let Some(&idx) = self.cancelled_offline_draft_index.get(&key) {
-            if let Some(existing) = self.cancelled_offline_drafts.get_mut(idx) {
+        if let Some(&idx) = self.doc.collab.cancelled_offline_draft_index.get(&key) {
+            if let Some(existing) = self.doc.collab.cancelled_offline_drafts.get_mut(idx) {
                 match draft.value {
                     CancelledDraftValue::Unchanged => {}
                     CancelledDraftValue::Cleared | CancelledDraftValue::Value { .. } => {
@@ -400,14 +400,14 @@ impl SheetApp {
                 return DraftArchiveOutcome::Updated;
             }
         }
-        if self.cancelled_offline_drafts.len() >= MAX_CANCELLED_OFFLINE_DRAFTS {
-            self.cancelled_offline_drafts_dropped =
-                self.cancelled_offline_drafts_dropped.saturating_add(1);
+        if self.doc.collab.cancelled_offline_drafts.len() >= MAX_CANCELLED_OFFLINE_DRAFTS {
+            self.doc.collab.cancelled_offline_drafts_dropped =
+                self.doc.collab.cancelled_offline_drafts_dropped.saturating_add(1);
             return DraftArchiveOutcome::Truncated;
         }
-        let idx = self.cancelled_offline_drafts.len();
-        self.cancelled_offline_drafts.push(draft);
-        self.cancelled_offline_draft_index.insert(key, idx);
+        let idx = self.doc.collab.cancelled_offline_drafts.len();
+        self.doc.collab.cancelled_offline_drafts.push(draft);
+        self.doc.collab.cancelled_offline_draft_index.insert(key, idx);
         DraftArchiveOutcome::Stored
     }
 
@@ -445,14 +445,14 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_cancelled_offline_drafts(&mut self) {
-        self.cancelled_offline_drafts.clear();
-        self.cancelled_offline_draft_index.clear();
-        self.cancelled_offline_drafts_dropped = 0;
+        self.doc.collab.cancelled_offline_drafts.clear();
+        self.doc.collab.cancelled_offline_draft_index.clear();
+        self.doc.collab.cancelled_offline_drafts_dropped = 0;
     }
 
     pub(crate) fn conflict_drafts_button_label(&self) -> String {
-        let retained = self.cancelled_offline_drafts.len();
-        let dropped = self.cancelled_offline_drafts_dropped;
+        let retained = self.doc.collab.cancelled_offline_drafts.len();
+        let dropped = self.doc.collab.cancelled_offline_drafts_dropped;
         if dropped > 0 {
             format!("复制冲突草稿({retained}，已丢弃{dropped})")
         } else {
@@ -461,8 +461,8 @@ impl SheetApp {
     }
 
     pub(crate) fn format_cancelled_edits_status(&self, cancelled: usize) -> String {
-        let retained = self.cancelled_offline_drafts.len();
-        let dropped = self.cancelled_offline_drafts_dropped;
+        let retained = self.doc.collab.cancelled_offline_drafts.len();
+        let dropped = self.doc.collab.cancelled_offline_drafts_dropped;
         if dropped > 0 {
             format!(
                 "工作表坐标已改变，已取消断线前未确认的 {cancelled} 处修改（本地冲突草稿已达上限：保留 {retained} 条，已丢弃 {dropped} 条）"
@@ -475,13 +475,13 @@ impl SheetApp {
     }
 
     pub(crate) fn export_cancelled_offline_drafts_tsv(&self) -> String {
-        if self.cancelled_offline_drafts.is_empty() && self.cancelled_offline_drafts_dropped == 0 {
+        if self.doc.collab.cancelled_offline_drafts.is_empty() && self.doc.collab.cancelled_offline_drafts_dropped == 0 {
             return String::new();
         }
         use std::fmt::Write as _;
         let mut out =
             String::from("房间\t坐标纪元\t工作表\t单元格\t原值\t公式\t样式变更\t合并区域\t原因");
-        for d in &self.cancelled_offline_drafts {
+        for d in &self.doc.collab.cancelled_offline_drafts {
             let cell = sheetcore::cell_name(d.row, d.col);
             let epoch = format!("s{}/m{}", d.coord_epoch.struct_rev, d.coord_epoch.shift_seq);
             let merge = d
@@ -522,13 +522,13 @@ impl SheetApp {
                 sanitize_tsv_field(&d.reason),
             );
         }
-        if self.cancelled_offline_drafts_dropped > 0 {
+        if self.doc.collab.cancelled_offline_drafts_dropped > 0 {
             let _ = write!(
                 out,
                 "\n# 截断提示\t\t\t\t\t\t\t\t已保留 {} 条本地冲突草稿，超出上限 {} 条，已丢弃 {} 条",
-                self.cancelled_offline_drafts.len(),
+                self.doc.collab.cancelled_offline_drafts.len(),
                 MAX_CANCELLED_OFFLINE_DRAFTS,
-                self.cancelled_offline_drafts_dropped,
+                self.doc.collab.cancelled_offline_drafts_dropped,
             );
         }
         out
@@ -539,16 +539,16 @@ impl SheetApp {
         if tsv.is_empty() {
             return false;
         }
-        let ok_status = if self.cancelled_offline_drafts_dropped > 0 {
+        let ok_status = if self.doc.collab.cancelled_offline_drafts_dropped > 0 {
             format!(
                 "已复制 {} 条本地冲突草稿到剪贴板（TSV；另有 {} 条超出上限已丢弃）",
-                self.cancelled_offline_drafts.len(),
-                self.cancelled_offline_drafts_dropped,
+                self.doc.collab.cancelled_offline_drafts.len(),
+                self.doc.collab.cancelled_offline_drafts_dropped,
             )
         } else {
             format!(
                 "已复制 {} 条本地冲突草稿到剪贴板（TSV）",
-                self.cancelled_offline_drafts.len()
+                self.doc.collab.cancelled_offline_drafts.len()
             )
         };
         #[cfg(test)]
@@ -588,7 +588,7 @@ impl SheetApp {
 
         // 1. Check ordinary cell outbox against its bound room & unified CoordEpoch.
         let (ops_stale, ops_room, ops_epoch, ops_reason) =
-            match (&self.rejoin_outbox, &self.rejoin_outbox_meta) {
+            match (&self.doc.collab.rejoin_outbox, &self.doc.collab.rejoin_outbox_meta) {
                 (Some((owner, _)), Some(meta)) if *owner == uid && meta.doc_uid == uid => {
                     let stale = meta.coord.is_stale(&cur_room, cur_epoch);
                     let room = if meta.coord.room_id.is_empty() {
@@ -608,7 +608,7 @@ impl SheetApp {
                 _ => (false, String::new(), CoordEpoch::default(), String::new()),
             };
         if ops_stale {
-            if let Some((_, ops)) = self.rejoin_outbox.take() {
+            if let Some((_, ops)) = self.doc.collab.rejoin_outbox.take() {
                 for op in ops {
                     if op.ts > acked {
                         discarded += 1;
@@ -621,17 +621,17 @@ impl SheetApp {
                     }
                 }
             }
-            self.rejoin_outbox_meta = None;
+            self.doc.collab.rejoin_outbox_meta = None;
         } else if self
-            .rejoin_outbox_meta
+            .doc.collab.rejoin_outbox_meta
             .as_ref()
             .is_some_and(|meta| meta.doc_uid == uid && meta.coord.is_stale(&cur_room, cur_epoch))
         {
-            self.rejoin_outbox_meta = None;
+            self.doc.collab.rejoin_outbox_meta = None;
         }
 
         // 2. Check deferred background pastes (in case a paste predated a shift while other ops didn't).
-        let pastes = &mut self.shift_intro.deferred_pastes;
+        let pastes = &mut self.doc.collab.shift_intro.deferred_pastes;
         let stale_pastes: Vec<_> = pastes
             .iter()
             .filter(|p| p.coord.is_stale(&cur_room, cur_epoch))
@@ -648,7 +648,7 @@ impl SheetApp {
         pastes.retain(|p| !p.coord.is_stale(&cur_room, cur_epoch) && p.through > acked);
         if !stale_pastes.is_empty() {
             let mut removed_paste_ops = Vec::new();
-            if let Some((owner, ops)) = &mut self.rejoin_outbox {
+            if let Some((owner, ops)) = &mut self.doc.collab.rejoin_outbox {
                 if *owner == uid {
                     let mut keep = Vec::with_capacity(ops.len());
                     for op in ops.drain(..) {
@@ -666,8 +666,8 @@ impl SheetApp {
                     }
                     *ops = keep;
                     if ops.is_empty() {
-                        self.rejoin_outbox = None;
-                        self.rejoin_outbox_meta = None;
+                        self.doc.collab.rejoin_outbox = None;
+                        self.doc.collab.rejoin_outbox_meta = None;
                     }
                 }
             }
@@ -677,10 +677,10 @@ impl SheetApp {
         }
 
         // 3. Check style outbox entries against their bound room & unified CoordEpoch.
-        if !self.rejoin_style_outbox.is_empty() {
-            let mut keep = Vec::with_capacity(self.rejoin_style_outbox.len());
+        if !self.doc.collab.rejoin_style_outbox.is_empty() {
+            let mut keep = Vec::with_capacity(self.doc.collab.rejoin_style_outbox.len());
             let mut archived = Vec::new();
-            for entry in std::mem::take(&mut self.rejoin_style_outbox) {
+            for entry in std::mem::take(&mut self.doc.collab.rejoin_style_outbox) {
                 if entry.doc_uid == uid && entry.coord.is_stale(&cur_room, cur_epoch) {
                     discarded += entry.items.len();
                     let room = if entry.coord.room_id.is_empty() {
@@ -694,7 +694,7 @@ impl SheetApp {
                     keep.push(entry);
                 }
             }
-            self.rejoin_style_outbox = keep;
+            self.doc.collab.rejoin_style_outbox = keep;
             for (room, epoch, sheet, items, reason) in archived {
                 let sheet_name = self.draft_sheet_name(sheet);
                 for (row, col, _) in items {
@@ -716,10 +716,10 @@ impl SheetApp {
         }
 
         // 4. Check merge outbox entries against their bound room & unified CoordEpoch.
-        if !self.rejoin_merge_outbox.is_empty() {
-            let mut keep = Vec::with_capacity(self.rejoin_merge_outbox.len());
+        if !self.doc.collab.rejoin_merge_outbox.is_empty() {
+            let mut keep = Vec::with_capacity(self.doc.collab.rejoin_merge_outbox.len());
             let mut archived = Vec::new();
-            for entry in std::mem::take(&mut self.rejoin_merge_outbox) {
+            for entry in std::mem::take(&mut self.doc.collab.rejoin_merge_outbox) {
                 if entry.doc_uid == uid && entry.coord.is_stale(&cur_room, cur_epoch) {
                     discarded += 1;
                     let room = if entry.coord.room_id.is_empty() {
@@ -740,7 +740,7 @@ impl SheetApp {
                     keep.push(entry);
                 }
             }
-            self.rejoin_merge_outbox = keep;
+            self.doc.collab.rejoin_merge_outbox = keep;
             for (room, epoch, sheet, rect, on, reason) in archived {
                 let sheet_name = self.draft_sheet_name(sheet);
                 self.push_cancelled_offline_draft(CancelledOfflineDraft {
@@ -760,12 +760,12 @@ impl SheetApp {
         }
 
         // 5. Check offline pivot outbox chain against room, CoordEpoch, and host sheet names.
-        if !self.rejoin_pivot_outbox.is_empty() {
-            let mut keep = Vec::with_capacity(self.rejoin_pivot_outbox.len());
+        if !self.doc.collab.rejoin_pivot_outbox.is_empty() {
+            let mut keep = Vec::with_capacity(self.doc.collab.rejoin_pivot_outbox.len());
             let mut expected_sheets: Vec<String> =
                 self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             let mut chain_broken = false;
-            for entry in std::mem::take(&mut self.rejoin_pivot_outbox) {
+            for entry in std::mem::take(&mut self.doc.collab.rejoin_pivot_outbox) {
                 if entry.doc_uid != uid {
                     keep.push(entry);
                     continue;
@@ -781,7 +781,7 @@ impl SheetApp {
                     keep.push(entry);
                 }
             }
-            self.rejoin_pivot_outbox = keep;
+            self.doc.collab.rejoin_pivot_outbox = keep;
         }
 
         discarded
@@ -805,7 +805,7 @@ impl SheetApp {
         let forward = !matches!(phase, CellShiftPhase::Undo);
         let effective_insert = patch.insert == forward;
 
-        self.shift_intro.record_live_shift(
+        self.doc.collab.shift_intro.record_live_shift(
             !hosting && site == my_site,
             first_ts,
             patch.cells.len(),
@@ -833,20 +833,20 @@ impl SheetApp {
         // Release any local lock entries in the shifted band / touched cells (host does not
         // shift locks across partial CellShift and already fenced other peers' active locks).
         let stale_locks: Vec<(usize, u32, u32, u32)> = self
-            .locks
+            .doc.collab.locks
             .iter()
             .filter_map(|((ls, lr, lc), holder)| {
                 touched_by_patch(ls, lr, lc).then_some((ls, lr, lc, holder.site))
             })
             .collect();
         for (ls, lr, lc, lsite) in stale_locks {
-            self.locks.release(ls, lr, lc, lsite);
+            self.doc.collab.locks.release(ls, lr, lc, lsite);
         }
 
         let mut cancelled_edit = false;
-        if let Some((ls, lr, lc)) = self.my_lock {
+        if let Some((ls, lr, lc)) = self.doc.collab.my_lock {
             if touched_by_patch(ls, lr, lc) {
-                self.my_lock = None;
+                self.doc.collab.my_lock = None;
                 if let Some(net) = self.net.as_ref() {
                     net.release_lock(ls, lr, lc);
                 }
@@ -857,17 +857,17 @@ impl SheetApp {
                     if self.editing.take().is_some() {
                         cancelled_edit = true;
                     }
-                    self.pending_edit = None;
+                    self.doc.collab.pending_edit = None;
                     self.edit_doc_uid = None;
                     self.edit_sel = None;
                     self.edit_sheet = None;
                 }
             }
         }
-        if let Some((ls, lr, lc)) = self.requested_lock {
+        if let Some((ls, lr, lc)) = self.doc.collab.requested_lock {
             if touched_by_patch(ls, lr, lc) {
-                self.requested_lock = None;
-                self.pending_edit = None;
+                self.doc.collab.requested_lock = None;
+                self.doc.collab.pending_edit = None;
                 if let Some(net) = self.net.as_ref() {
                     net.release_lock(ls, lr, lc);
                 }
@@ -894,7 +894,7 @@ impl SheetApp {
                     if self.editing.take().is_some() {
                         cancelled_edit = true;
                     }
-                    self.pending_edit = None;
+                    self.doc.collab.pending_edit = None;
                     self.edit_doc_uid = None;
                     self.edit_sel = None;
                     self.edit_sheet = None;
@@ -903,7 +903,7 @@ impl SheetApp {
         }
 
         // Shift or remove remote cursors on the target sheet.
-        let old_remote = std::mem::take(&mut self.remote);
+        let old_remote = std::mem::take(&mut self.doc.collab.remote);
         for (rsite, (rsh, rname, rcol, rr, rc, er, ec)) in old_remote {
             if rsh == target_sheet {
                 if let Some((nr, nc)) =
@@ -917,11 +917,11 @@ impl SheetApp {
                         effective_insert,
                     )
                     .unwrap_or((nr, nc));
-                    self.remote
+                    self.doc.collab.remote
                         .insert(rsite, (rsh, rname, rcol, nr, nc, ner, nec));
                 }
             } else {
-                self.remote
+                self.doc.collab.remote
                     .insert(rsite, (rsh, rname, rcol, rr, rc, er, ec));
             }
         }
@@ -929,11 +929,11 @@ impl SheetApp {
         // Discard any queued rejoin outboxes from older shift epochs.
         let discarded = self.discard_stale_rejoin_outboxes();
         if discarded > 0 {
-            self.shift_intro.pending_cancelled_edits = self
-                .shift_intro
+            self.doc.collab.shift_intro.pending_cancelled_edits = self
+                .doc.collab.shift_intro
                 .pending_cancelled_edits
                 .saturating_add(discarded);
-            self.shift_intro.needs_delta_resync_for_stale = true;
+            self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
         }
         if cancelled_edit {
             self.status.push_str("；当前编辑单元格受位移影响，已取消编辑");
@@ -1170,7 +1170,7 @@ impl SheetApp {
             .sheets
             .get(sheet)
             .ok_or("目标工作表已更改，已保留历史记录")?;
-        if self.deps_pending {
+        if self.doc.calc.deps_pending {
             return Err("工作簿正在建立依赖关系，请稍后重试".into());
         }
         let effective_op = sheetcore::structural::CellShift::new(
@@ -1211,24 +1211,24 @@ impl SheetApp {
         if Self::rect_has_protected_locked_cell(&self.wb, target, rect) {
             return Err("位移区域包含受保护的单元格".into());
         }
-        if self.locks.iter().any(|((si, r, c), _)| {
+        if self.doc.collab.locks.iter().any(|((si, r, c), _)| {
             si == sheet
                 && (rect.0..=rect.2).contains(&r)
                 && (rect.1..=rect.3).contains(&c)
-                && self.locks.is_locked_by_other(si, r, c, site)
+                && self.doc.collab.locks.is_locked_by_other(si, r, c, site)
         }) {
             return Err("位移区域正由其他成员编辑，已保留历史记录".into());
         }
         for cell in &patch.cells {
             let (si, r, c) = (cell.sheet, cell.row, cell.col);
             if (self.wb.sheet(si).protection.is_some() && self.cell_locked_on(si, r, c))
-                || self.locks.is_locked_by_other(si, r, c, site)
+                || self.doc.collab.locks.is_locked_by_other(si, r, c, site)
             {
                 return Err("关联单元格已锁定，已保留历史记录".into());
             }
             if !matches!(phase, CellShiftPhase::Forward)
                 && self
-                    .peer
+                    .doc.collab.peer
                     .as_ref()
                     .and_then(|peer| peer.cells.get(&(si, r, c)))
                     .is_some_and(|op| op.site != site)
@@ -1274,7 +1274,7 @@ impl SheetApp {
                 value: (&op.value).into(),
                 formula: op.formula.clone(),
             };
-            if self.peer.as_mut().is_none_or(|p| p.apply(op)) {
+            if self.doc.collab.peer.as_mut().is_none_or(|p| p.apply(op)) {
                 let sheet = self.wb.sheet_mut(cell.sheet);
                 if !sheet
                     .get(cell.row, cell.col)
@@ -1338,7 +1338,7 @@ impl SheetApp {
     }
 
     pub(super) fn discard_room_peer(&mut self) {
-        if let Some(peer) = self.peer.take() {
+        if let Some(peer) = self.doc.collab.peer.take() {
             self.undo.preserve_room_shift_ownership(&peer);
         }
     }
@@ -1375,7 +1375,7 @@ impl SheetApp {
             if self.sheet_idx != patch.target_sheet() {
                 self.switch_sheet_view(patch.target_sheet());
             }
-            self.extra_sel.clear();
+            self.doc.view.extra_sel.clear();
             self.sel = (patch.rect.0, patch.rect.1);
             self.sel_end = self.sel;
             self.nav_rect = None;
@@ -1528,7 +1528,7 @@ impl SheetApp {
         phase: CellShiftPhase,
         patch: &RoomTxPatch,
     ) -> Result<(), String> {
-        if self.deps_pending {
+        if self.doc.calc.deps_pending {
             return Err("工作簿正在建立依赖关系，请稍后重试".into());
         }
         let forward = !matches!(phase, CellShiftPhase::Undo);
@@ -1640,7 +1640,7 @@ impl SheetApp {
                     return Err("工作表已受保护，无法移动行或列".into());
                 }
                 let (axis, eff_from, eff_n, eff_at) = ap.effective_move(forward);
-                if let Some(((r, c), holder)) = self.locks.conflicts_axis_permute(
+                if let Some(((r, c), holder)) = self.doc.collab.locks.conflicts_axis_permute(
                     ap.sheet,
                     axis,
                     eff_from,
@@ -1685,7 +1685,7 @@ impl SheetApp {
                 let carries_formula_values = p.carries_formula_values();
                 let previously_shared = (p.uses_table_or_image() || p.uses_validations() || record_move) && self.host_receipt_covers_workbook();
                 if local && !p.cells.is_empty() {
-                    self.shift_intro
+                    self.doc.collab.shift_intro
                         .committed_shift_ts_ranges
                         .push((first_ts, first_ts + p.cells.len() as u64 - 1));
                 }
@@ -1697,7 +1697,7 @@ impl SheetApp {
                     .zip(crate::net::paste_cell_ops(site, first_ts, &p.cells, phase))
                 {
                     let v = if forward { &c.after } else { &c.before };
-                    if self.peer.as_mut().is_none_or(|peer| peer.apply(op)) {
+                    if self.doc.collab.peer.as_mut().is_none_or(|peer| peer.apply(op)) {
                         let sh = self.wb.sheet_mut(c.sheet);
                         let prev = sh.get(c.row, c.col).map(|old| old.into_owned()).unwrap_or_default();
                         let prev_sid = sh.style_of(c.row, c.col);
@@ -1756,19 +1756,19 @@ impl SheetApp {
                     for s in &p.sheets {
                         if record_move {
                             let sh = self.wb.sheet(s.sheet);
-                            self.synced_record_metadata.insert((self.doc_uid, sh.identity),
+                            self.doc.collab.synced_record_metadata.insert((self.doc_uid, sh.identity),
                                 crate::data_reorder::SharedRecordMetadata::capture(sh));
                         }
                         if s.table_edit.is_some() || (p.reorder_rect().is_some() && s.sheet == p.destination) {
                             let sh = self.wb.sheet(s.sheet);
-                            self.synced_tables.insert((self.doc_uid, sh.identity), (sh.tables.clone(), sh.filter.clone()));
+                            self.doc.collab.synced_tables.insert((self.doc_uid, sh.identity), (sh.tables.clone(), sh.filter.clone()));
                         }
                         if s.validations.is_some() {
                             let sh = self.wb.sheet(s.sheet);
-                            self.synced_validations.insert((self.doc_uid, sh.identity), sh.dv.clone());
+                            self.doc.collab.synced_validations.insert((self.doc_uid, sh.identity), sh.dv.clone());
                         }
                     }
-                    self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                    self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
                 self.status = format!(
                     "已{}{}",
@@ -1864,32 +1864,32 @@ impl SheetApp {
             sheetcore::sync::permute_axis_coord(r, c, axis, eff_from, eff_n, eff_at)
         };
 
-        self.shift_intro
+        self.doc.collab.shift_intro
             .record_live_shift(false, 0, 0, seq, old_seq, pre_clock);
         if let Some(net) = self.net.as_ref() {
             net.set_shift_seq(seq);
         }
 
-        self.locks.permute_axis(sheet, axis, eff_from, eff_n, eff_at);
-        if let Some(peer) = self.peer.as_mut() {
+        self.doc.collab.locks.permute_axis(sheet, axis, eff_from, eff_n, eff_at);
+        if let Some(peer) = self.doc.collab.peer.as_mut() {
             let names: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             peer.permute_axis_with_formulas(&names, sheet, axis, eff_from, eff_n, eff_at);
         }
-        if let Some((ls, lr, lc)) = self.my_lock {
+        if let Some((ls, lr, lc)) = self.doc.collab.my_lock {
             if ls == sheet {
                 match map(lr, lc) {
-                    Some((nr, nc)) => self.my_lock = Some((ls, nr, nc)),
+                    Some((nr, nc)) => self.doc.collab.my_lock = Some((ls, nr, nc)),
                     None => {
-                        self.my_lock = None;
-                        self.pending_edit = None;
+                        self.doc.collab.my_lock = None;
+                        self.doc.collab.pending_edit = None;
                         self.editing = None;
                     }
                 }
             }
         }
-        if let Some((ls, lr, lc)) = self.requested_lock {
+        if let Some((ls, lr, lc)) = self.doc.collab.requested_lock {
             if ls == sheet {
-                self.requested_lock = map(lr, lc).map(|(nr, nc)| (ls, nr, nc));
+                self.doc.collab.requested_lock = map(lr, lc).map(|(nr, nc)| (ls, nr, nc));
             }
         }
         if self.is_on_edit_origin_doc() && self.edit_sheet == Some(sheet) {
@@ -1897,27 +1897,27 @@ impl SheetApp {
                 self.edit_sel = map(er, ec);
             }
         }
-        let old_remote = std::mem::take(&mut self.remote);
+        let old_remote = std::mem::take(&mut self.doc.collab.remote);
         for (rsite, (rsh, rname, rcol, rr, rc, er, ec)) in old_remote {
             if rsh == sheet {
                 if let Some((nr, nc)) = map(rr, rc) {
                     let (ner, nec) = map(er, ec).unwrap_or((nr, nc));
-                    self.remote
+                    self.doc.collab.remote
                         .insert(rsite, (rsh, rname, rcol, nr, nc, ner, nec));
                 }
             } else {
-                self.remote
+                self.doc.collab.remote
                     .insert(rsite, (rsh, rname, rcol, rr, rc, er, ec));
             }
         }
 
         let discarded = self.discard_stale_rejoin_outboxes();
         if discarded > 0 {
-            self.shift_intro.pending_cancelled_edits = self
-                .shift_intro
+            self.doc.collab.shift_intro.pending_cancelled_edits = self
+                .doc.collab.shift_intro
                 .pending_cancelled_edits
                 .saturating_add(discarded);
-            self.shift_intro.needs_delta_resync_for_stale = true;
+            self.doc.collab.shift_intro.needs_delta_resync_for_stale = true;
         }
     }
 

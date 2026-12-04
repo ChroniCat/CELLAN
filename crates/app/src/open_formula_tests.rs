@@ -104,8 +104,8 @@ fn settle(app: &mut SheetApp, ctx: &egui::Context, path: &Path) -> Vec<String> {
         if app.wb.path.as_deref() == Some(path)
             && app.tasks.open_rx.is_none()
             && !app.tasks.busy
-            && app.bg_recalc_rx.is_none()
-            && (app.manual_calc || !app.tasks.recalc_pending())
+            && app.doc.calc.bg_recalc_rx.is_none()
+            && (app.doc.calc.manual_calc || !app.tasks.recalc_pending())
         {
             return texts;
         }
@@ -194,7 +194,7 @@ fn preserved_biff_reference_opens_offline_with_its_saved_result() {
     {
         let (mut app, ctx) = start_open(&no_inputs);
         settle(&mut app, &ctx, &no_inputs);
-        assert!(!app.show_load_diag && app.wb.calc_pending);
+        assert!(!app.doc.load.show_load_diag && app.wb.calc_pending);
         assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
         assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(55.25));
         assert!(app.status.contains("尚未重算"), "{}", app.status);
@@ -224,7 +224,7 @@ fn preserved_biff_reference_opens_offline_with_its_saved_result() {
     let original = std::fs::read(&path).unwrap();
     let (mut app, ctx) = start_open(&path);
     settle(&mut app, &ctx, &path);
-    assert!(app.wb.load_incomplete && !app.show_load_diag);
+    assert!(app.wb.load_incomplete && !app.doc.load.show_load_diag);
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
     assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(43.0));
     assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -237,7 +237,7 @@ fn preserved_biff_reference_opens_offline_with_its_saved_result() {
     sheetcore::xlsx::save_atomic(&path, &retained).unwrap();
     let (mut app, ctx) = start_open(&path);
     settle(&mut app, &ctx, &path);
-    assert!(!app.show_load_diag && app.wb.links.is_empty());
+    assert!(!app.doc.load.show_load_diag && app.wb.links.is_empty());
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(42.0));
     assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(57.25));
 }
@@ -260,7 +260,7 @@ fn preserved_biff_reference_rechecks_local_formulas_after_in_place_edit() {
     sheetcore::xlsx::save_atomic(&path, &retained).unwrap();
     let (mut app, ctx) = start_open(&path);
     settle(&mut app, &ctx, &path);
-    assert!(!app.show_load_diag);
+    assert!(!app.doc.load.show_load_diag);
     assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(28.5));
 }
 
@@ -332,7 +332,7 @@ fn open_password_set_before_parking_survives_arrival_of_recalculated_xlsx() {
     let TabSlot::Parked(owner) = &app.tabs[0] else {
         panic!("打开的文档应在后台标签页")
     };
-    assert!(owner.tasks.open_rx.is_none(), "结果应在切回标签前就完成");
+    assert!(owner.core.tasks.open_rx.is_none(), "结果应在切回标签前就完成");
     app.switch_tab(0);
     assert_eq!(app.wb.path.as_ref(), Some(&path));
     assert!(
@@ -418,7 +418,7 @@ fn manual_xlsx_retains_cached_values_until_keyboard_f9() {
     write_fixture(&path, MANUAL, TIMES_TWO, Some(-901), -902, 1);
     let (mut app, ctx) = start_open(&path);
     let texts = settle(&mut app, &ctx, &path);
-    assert!(app.manual_calc && app.wb.calc_manual);
+    assert!(app.doc.calc.manual_calc && app.wb.calc_manual);
     check_row(&app, "-901", "-902", LEGACY_TEXT);
     assert!(texts.iter().any(|s| s == "-902"));
     frame(
@@ -435,7 +435,7 @@ fn manual_xlsx_retains_cached_values_until_keyboard_f9() {
     let texts = settle(&mut app, &ctx, &path);
     check_row(&app, "40246", "40247", RECALCULATED_TEXT);
     assert!(texts.iter().any(|s| s == "40247"));
-    assert!(app.manual_calc && app.wb.calc_manual);
+    assert!(app.doc.calc.manual_calc && app.wb.calc_manual);
 }
 
 #[test]

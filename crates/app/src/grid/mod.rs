@@ -150,7 +150,7 @@ struct VisibleCells<'a> {
 impl SheetApp {
     /// 主入口：没有比较对象时整块画；有就左右各一半
     pub(crate) fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.compare.is_none() || self.compare_window {
+        if self.doc.compare.compare.is_none() || self.doc.compare.compare_window {
             self.grid_scrollbars(ui);
             self.draw_grid_pane(ui, ctx, false);
             self.flush_dump();
@@ -205,7 +205,7 @@ impl SheetApp {
         let view = self.last_view;
         let view_h = (view.y - HEAD_H).max(1.0);
         let hard_max_y = (rows.pos(1_048_576) - view_h).max(0.0);
-        let mut sy = self.scroll.y;
+        let mut sy = self.doc.view.scroll.y;
         let total_h = {
             let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
             self.cf_inputs.activate_sheet(
@@ -260,14 +260,14 @@ impl SheetApp {
                 }
                 scrollbar(ui, "vsb", track, false, &mut sy, total_h, view_h);
             });
-        self.scroll.y = sy.clamp(0.0, hard_max_y);
+        self.doc.view.scroll.y = sy.clamp(0.0, hard_max_y);
     }
 
     /// 当前表的显示版式：隐藏的行/列按 0 尺寸（和 Excel 一样，不是删数据）
     pub(crate) fn view_axes(&self) -> (std::sync::Arc<sheetcore::layout::Axis>, std::sync::Arc<sheetcore::layout::Axis>) {
         let s = self.wb.sheet(self.sheet_idx);
         // UI-12：缩放只作用于表格几何（行高/列宽/命中），不回写模型，也不缩放功能区。
-        let z = self.zoom.clamp(0.1, 4.0);
+        let z = self.doc.view.zoom.clamp(0.1, 4.0);
         let revisions = [
             s.cols.revision(),
             s.rows.revision(),
@@ -339,7 +339,7 @@ impl SheetApp {
     /// 冻结区不随滚动，所以锚点按「冻结宽度 + scroll」换算（直接按缩放比线性换算新滚动偏移，消除单帧二次重建 `view_axes`）。
     pub(crate) fn set_zoom(&mut self, z: f32) {
         let z = z.clamp(0.1, 4.0);
-        let old_z = self.zoom.clamp(0.1, 4.0);
+        let old_z = self.doc.view.zoom.clamp(0.1, 4.0);
         if (z - old_z).abs() < 0.0001 {
             return;
         }
@@ -351,16 +351,16 @@ impl SheetApp {
         };
         let fw = cols.pos(fx);
         let fh = rows.pos(fy);
-        let ax = fw + self.scroll.x;
-        let ay = fh + self.scroll.y;
+        let ax = fw + self.doc.view.scroll.x;
+        let ay = fh + self.doc.view.scroll.y;
         let cx = cols.index_at(ax);
         let cy = rows.index_at(ay);
         let fx_frac = ((ax - cols.pos(cx)) / cols.size(cx).max(1.0)).clamp(0.0, 1.0);
         let fy_frac = ((ay - rows.pos(cy)) / rows.size(cy).max(1.0)).clamp(0.0, 1.0);
         let ratio = z / old_z;
-        self.zoom = z;
-        self.scroll.x = ((cols.pos(cx) + fx_frac * cols.size(cx) - fw) * ratio).max(0.0);
-        self.scroll.y = ((rows.pos(cy) + fy_frac * rows.size(cy) - fh) * ratio).max(0.0);
+        self.doc.view.zoom = z;
+        self.doc.view.scroll.x = ((cols.pos(cx) + fx_frac * cols.size(cx) - fw) * ratio).max(0.0);
+        self.doc.view.scroll.y = ((rows.pos(cy) + fy_frac * rows.size(cy) - fh) * ratio).max(0.0);
         let pct = (z * 100.0).round().clamp(10.0, 400.0) as u16;
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if sh.zoom_scale != pct {
@@ -372,9 +372,9 @@ impl SheetApp {
     /// 交互式连续缩放（Ribbon 视图滑杆 / 状态栏滑杆）：统一走表格几何缩放（绝不污染 `egui::Context::set_zoom_factor`），
     /// 并在连续拖动期间启用 5% 档位字号光栅防抖，松手 100ms 后补绘最终清晰字号。
     pub(crate) fn set_zoom_interactive(&mut self, z: f32, ctx: &egui::Context) {
-        let prev = self.zoom;
+        let prev = self.doc.view.zoom;
         self.set_zoom(z);
-        if (self.zoom - prev).abs() >= 0.0001 {
+        if (self.doc.view.zoom - prev).abs() >= 0.0001 {
             self.normal_page_breaks.wheel_zoom_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
             ctx.request_repaint_after(std::time::Duration::from_millis(110));
@@ -383,8 +383,8 @@ impl SheetApp {
 
     /// UI-24.2：活动单元格的可访问名字（所有字符串格式化与合并格二分查询全部放入惰性闭包，无读屏器时每帧零堆分配）。
     pub(crate) fn draw_grid_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
-        if !readonly && self.view_mode == 0 && self.wb.sheet(self.sheet_idx).freeze.is_none()
-            && let Some(split) = self.split_panes.take()
+        if !readonly && self.doc.view.view_mode == 0 && self.wb.sheet(self.sheet_idx).freeze.is_none()
+            && let Some(split) = self.doc.view.split_panes.take()
         {
             self.draw_split_grid(ui,ctx,split);
         } else {
@@ -442,11 +442,11 @@ impl SheetApp {
         // 列/行分级大纲轨道：有分级组合且开启分级符号时，在列标上方/行号左侧开辟独立大纲区
         let outline = self.outline_groups();
         let outline_metrics = headers::OutlineMetrics::from_sheet(
-            self.show_headings,
+            self.doc.view.show_headings,
             self.wb.sheet(self.sheet_idx).outline_symbols,
             &outline,
         );
-        let hh = if self.show_headings {
+        let hh = if self.doc.view.show_headings {
             outline_metrics.col_gutter_h + HEAD_H
         } else {
             0.0
@@ -459,13 +459,13 @@ impl SheetApp {
         let cols = self.col_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_cols.clone(), |(_, axis)| axis.clone());
         let rows = self.row_drag.as_ref().and_then(|d| d.preview.as_ref()).map_or_else(|| base_rows.clone(), |(_, axis)| axis.clone());
         // ---- 页面布局 / 分页预览几何 ----
-        let page_mode = self.view_mode != 0;
+        let page_mode = self.doc.view.view_mode != 0;
         // 冻结窗格 / 拆分窗格：页面视图下关闭（与页间距叠在一起会错位）
-        let is_split = !page_mode && self.wb.sheet(self.sheet_idx).freeze.is_none() && self.split_panes.is_some();
+        let is_split = !page_mode && self.wb.sheet(self.sheet_idx).freeze.is_none() && self.doc.view.split_panes.is_some();
         let (fy, fx) = if page_mode {
             (0, 0)
         } else if is_split {
-            let s = self.split_panes.unwrap_or((0, 0));
+            let s = self.doc.view.split_panes.unwrap_or((0, 0));
             (s.0.min(200), s.1.min(50))
         } else {
             let f = self.wb.sheet(self.sheet_idx).freeze.unwrap_or((0, 0));
@@ -499,15 +499,15 @@ impl SheetApp {
                 let scale_y = if self.wheel_scroll_lines == u32::MAX {
                     (avail.y * 0.85) / 50.0
                 } else {
-                    (self.wheel_scroll_lines.max(1) as f32 * ROW_H * self.zoom) / 50.0
+                    (self.wheel_scroll_lines.max(1) as f32 * ROW_H * self.doc.view.zoom) / 50.0
                 };
                 let delta = if shift && d.x.abs() < 0.5 {
                     Vec2::new(-d.y * scale_y, 0.0)
                 } else {
                     Vec2::new(-d.x * scale_y, -d.y * scale_y)
                 };
-                let pre_head_w = if self.show_headings {
-                    let lr = rows.index_at(self.scroll.y + avail.y - hh) + 1;
+                let pre_head_w = if self.doc.view.show_headings {
+                    let lr = rows.index_at(self.doc.view.scroll.y + avail.y - hh) + 1;
                     ((lr.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W) + outline_metrics.row_gutter_w
                 } else {
                     0.0
@@ -516,35 +516,35 @@ impl SheetApp {
                 let in_split_left = is_split && fx > 0 && hover_pos.is_some_and(|p| p.x >= origin.x + pre_head_w && p.x < origin.x + pre_head_w + frozen_w);
                 if in_split_top || in_split_left {
                     if in_split_left {
-                        self.split_scroll.x = (self.split_scroll.x + delta.x).max(0.0);
+                        self.doc.view.split_scroll.x = (self.doc.view.split_scroll.x + delta.x).max(0.0);
                     } else if delta.x.abs() > 0.01 {
-                        self.scroll.x = (self.scroll.x + delta.x).max(0.0);
+                        self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
                         self.scroll_target = None;
                     }
                     if in_split_top {
-                        self.split_scroll.y = (self.split_scroll.y + delta.y).max(0.0);
+                        self.doc.view.split_scroll.y = (self.doc.view.split_scroll.y + delta.y).max(0.0);
                     } else if delta.y.abs() > 0.01 {
-                        self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                        self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                         self.scroll_target = None;
                     }
                 } else if self.prefs.smooth_scroll && !cfg!(test) && !debug_flags::is_set("SC_DUMP") {
-                    let base = self.scroll_target.unwrap_or(self.scroll);
+                    let base = self.scroll_target.unwrap_or(self.doc.view.scroll);
                     self.scroll_target = Some(Vec2::new((base.x + delta.x).max(0.0), (base.y + delta.y).max(0.0)));
                 } else {
                     self.scroll_target = None;
-                    self.scroll = Vec2::new((self.scroll.x + delta.x).max(0.0), (self.scroll.y + delta.y).max(0.0));
+                    self.doc.view.scroll = Vec2::new((self.doc.view.scroll.x + delta.x).max(0.0), (self.doc.view.scroll.y + delta.y).max(0.0));
                 }
             }
         }
         if let Some(target) = self.scroll_target {
             let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
             let alpha = 1.0 - (-18.0 * dt).exp();
-            let diff = target - self.scroll;
+            let diff = target - self.doc.view.scroll;
             if diff.length_sq() <= 0.36 {
-                self.scroll = target;
+                self.doc.view.scroll = target;
                 self.scroll_target = None;
             } else {
-                self.scroll += diff * alpha;
+                self.doc.view.scroll += diff * alpha;
                 ctx.request_repaint();
             }
         }
@@ -553,7 +553,7 @@ impl SheetApp {
         self.paint_scale = 1.0;
         if page_mode {
             let sh = self.wb.sheet(self.sheet_idx);
-            let key = (sh.identity, sh.cell_revision(), rows.revision(), cols.revision(), self.view_mode, self.zoom.to_bits());
+            let key = (sh.identity, sh.cell_revision(), rows.revision(), cols.revision(), self.doc.view.view_mode, self.doc.view.zoom.to_bits());
             if let Some((_, _, existing)) = self.page_geometry.as_ref()
                 .filter(|(k, setup, _)| *k == key && setup == &sh.page) {
                 self.paint_scale = existing.scale;
@@ -562,17 +562,17 @@ impl SheetApp {
                 let ps = sh.page.clone();
                 let scale = ps.scale_factor(sh).max(0.1);
                 let (pw_print, ph_print) = ps.printable_px();
-                let (pw_print, ph_print) = (pw_print * self.zoom, ph_print * self.zoom);
+                let (pw_print, ph_print) = (pw_print * self.doc.view.zoom, ph_print * self.doc.view.zoom);
                 let content_w = pw_print / scale;
                 let content_h = ph_print / scale;
-                let (ml, mr, mt, mb) = if self.view_mode == 2 {
+                let (ml, mr, mt, mb) = if self.doc.view.view_mode == 2 {
                     (0.0, 0.0, 0.0, 0.0)
                 } else {
                     (
-                        ps.margins[0] * 96.0 * self.zoom,
-                        ps.margins[1] * 96.0 * self.zoom,
-                        ps.margins[2] * 96.0 * self.zoom,
-                        ps.margins[3] * 96.0 * self.zoom,
+                        ps.margins[0] * 96.0 * self.doc.view.zoom,
+                        ps.margins[1] * 96.0 * self.doc.view.zoom,
+                        ps.margins[2] * 96.0 * self.doc.view.zoom,
+                        ps.margins[3] * 96.0 * self.doc.view.zoom,
                     )
                 };
                 // 纸张尺寸按 100% 的可打印区 + 页边距；content_w/h 是能放进一页的内容量
@@ -580,8 +580,8 @@ impl SheetApp {
                 let paper_h = ph_print + mt + mb;
                 let (bx, by) = sheetcore::page::page_breaks(sh);
                 // 分页位置是内容坐标；画到纸面上要乘缩放比例
-                let bx: Vec<f32> = bx.iter().map(|v| v * scale * self.zoom).collect();
-                let by: Vec<f32> = by.iter().map(|v| v * scale * self.zoom).collect();
+                let bx: Vec<f32> = bx.iter().map(|v| v * scale * self.doc.view.zoom).collect();
+                let by: Vec<f32> = by.iter().map(|v| v * scale * self.doc.view.zoom).collect();
                 let pages_x = bx.len() + 1;
                 let pages_y = by.len() + 1;
                 let total_w =
@@ -622,16 +622,16 @@ impl SheetApp {
             Some(g) => (g.total_h + PAGE_PAD - (avail.y - hh)).max(0.0),
             None => (rows.pos(1_048_576) - avail.y).max(0.0),
         };
-        self.scroll.x = self.scroll.x.clamp(0.0, max_x);
-        self.scroll.y = self.scroll.y.clamp(0.0, max_y);
+        self.doc.view.scroll.x = self.doc.view.scroll.x.clamp(0.0, max_x);
+        self.doc.view.scroll.y = self.doc.view.scroll.y.clamp(0.0, max_y);
         if is_split {
-            self.split_scroll.x = self.split_scroll.x.clamp(0.0, max_x);
-            self.split_scroll.y = self.split_scroll.y.clamp(0.0, max_y);
+            self.doc.view.split_scroll.x = self.doc.view.split_scroll.x.clamp(0.0, max_x);
+            self.doc.view.split_scroll.y = self.doc.view.split_scroll.y.clamp(0.0, max_y);
         }
 
-        let (off_x, off_y) = (self.scroll.x, self.scroll.y);
-        let split_off_x = if is_split { self.split_scroll.x } else { 0.0 };
-        let split_off_y = if is_split { self.split_scroll.y } else { 0.0 };
+        let (off_x, off_y) = (self.doc.view.scroll.x, self.doc.view.scroll.y);
+        let split_off_x = if is_split { self.doc.view.split_scroll.x } else { 0.0 };
+        let split_off_y = if is_split { self.doc.view.split_scroll.y } else { 0.0 };
         if debug_flags::scroll_dbg() {
             static ONCE3: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if ONCE3.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
@@ -646,7 +646,7 @@ impl SheetApp {
         }
         // 行号列宽跟着最多位数的行号走（Excel 在滚到 5 位数行时会变宽），左侧独立留出行分级大纲轨道
         let last_vis_row = rows.index_at(off_y.max(split_off_y) + avail.y - hh) + 1;
-        let head_w = if self.show_headings {
+        let head_w = if self.doc.view.show_headings {
             ((last_vis_row.to_string().len() as f32) * 6.5 + 10.0).max(HEAD_W)
                 + outline_metrics.row_gutter_w
         } else {
@@ -688,7 +688,7 @@ impl SheetApp {
             egui::vec2(split_off_x, split_off_y),
             is_split,
             pg.as_deref(),
-            self.zoom,
+            self.doc.view.zoom,
         )
         .with_outline_gutter(egui::vec2(
             outline_metrics.row_gutter_w,
@@ -790,7 +790,7 @@ impl SheetApp {
             (grid_pal.grid_bg.lerp_to_gamma(grid_pal.grid_line, 0.82),
              grid_pal.header_bg.lerp_to_gamma(grid_pal.header_text, 0.19))
         };
-        let grid_stroke = if self.show_gridlines { Stroke::new(pixel, grid_line) } else { Stroke::NONE };
+        let grid_stroke = if self.doc.view.show_gridlines { Stroke::new(pixel, grid_line) } else { Stroke::NONE };
         let lines = GridLines {painter: &painter, pixel};
         let visible = VisibleCells { body_rows: &body_rows, body_cols: &body_cols, frozen_rows: &frozen_rows, frozen_cols: &frozen_cols };
         let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
@@ -1151,7 +1151,7 @@ impl SheetApp {
         let body_clip = body_area.intersect(painter.clip_rect());
 
         // 计算当前帧字体缩放与二级保留式缓存键
-        let (font_zoom, zoom_debouncing) = self.normal_page_breaks.effective_font_zoom(self.zoom);
+        let (font_zoom, zoom_debouncing) = self.normal_page_breaks.effective_font_zoom(self.doc.view.zoom);
         if zoom_debouncing {
             ctx.request_repaint_after(std::time::Duration::from_millis(95));
         }
@@ -1203,9 +1203,9 @@ impl SheetApp {
                 rows_rev: rows.revision(),
                 hidden_cols_rev: sh.hidden_cols.revision(),
                 font_zoom_bits: font_zoom.to_bits(),
-                layout_zoom_bits: self.zoom.to_bits(),
+                layout_zoom_bits: self.doc.view.zoom.to_bits(),
                 paint_scale_bits: self.paint_scale.to_bits(),
-                show_formulas: self.show_formulas,
+                show_formulas: self.doc.view.show_formulas,
                 protected: sh.protection.is_some(),
                 date_system: self.wb.date_system,
                 text_spill: self.text_spill,
@@ -1235,8 +1235,8 @@ impl SheetApp {
                 fx,
                 fy,
                 page_mode,
-                view_mode: self.view_mode,
-                show_gridlines: self.show_gridlines,
+                view_mode: self.doc.view.view_mode,
+                show_gridlines: self.doc.view.show_gridlines,
                 ec_background: self.ec.background,
                 ec_color: self.ec.color,
                 error_marks_fp: if self.ec.background {
@@ -1374,16 +1374,16 @@ impl SheetApp {
                 let rc = CellRenderCtx {
                     wb: &self.wb,
                     sheet_idx: si,
-                    layout_zoom: self.zoom.clamp(0.1, 4.0),
+                    layout_zoom: self.doc.view.zoom.clamp(0.1, 4.0),
                     font_zoom,
                     paint_scale: self.paint_scale,
-                    show_formulas: self.show_formulas,
+                    show_formulas: self.doc.view.show_formulas,
                     text_spill: self.text_spill,
                     ec_bg: self.ec.background,
                     ec_color: Color32::from_rgb(self.ec.color[0], self.ec.color[1], self.ec.color[2]),
                     error_marks: &self.error_marks,
                     net_site,
-                    locks: &self.locks,
+                    locks: &self.doc.collab.locks,
                     has_notes,
                     cf_map: &cf_map,
                     painter: &painter,
@@ -1574,7 +1574,7 @@ impl SheetApp {
 
         let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, viewport_hit, dumping, &mut dump);
 
-        let dragging_page_break = if (self.show_pages && !page_mode) || self.view_mode == 2 {
+        let dragging_page_break = if (self.doc.view.show_pages && !page_mode) || self.doc.view.view_mode == 2 {
             let sh = self.wb.sheet(self.sheet_idx);
             let (r1, c1, _, _) = sh.page.print_area.or_else(|| sh.used_bounds()).unwrap_or_default();
             let sh_id_for_break = sh.identity;
@@ -1585,13 +1585,13 @@ impl SheetApp {
                 let positions = if horizontal { &breaks.1 } else { &breaks.0 };
                 for (i, distance) in positions.iter().enumerate() {
                     let (index, edge) = if horizontal {
-                        let index = rows.index_at(rows.pos(r1) + distance * self.zoom + 0.25);
+                        let index = rows.index_at(rows.pos(r1) + distance * self.doc.view.zoom + 0.25);
                         let edge = pg.as_ref().map_or_else(|| view.y.body(index), |g| {
                             body_y + PAGE_PAD + (i + 1) as f32 * (g.paper_h + PAGE_GAP) - PAGE_GAP - off_y
                         });
                         (index, edge)
                     } else {
-                        let index = cols.index_at(cols.pos(c1) + distance * self.zoom + 0.25);
+                        let index = cols.index_at(cols.pos(c1) + distance * self.doc.view.zoom + 0.25);
                         let edge = pg.as_ref().map_or_else(|| view.x.body(index), |g| {
                             body_x + PAGE_PAD + (i + 1) as f32 * (g.paper_w + PAGE_GAP) - PAGE_GAP - off_x
                         });
@@ -1740,7 +1740,7 @@ impl SheetApp {
         let (mut er1, mut ec1, mut er2, mut ec2) = self.sel_rect();
         if er1 == er2 && ec1 == ec2 {
             let sh_m = if readonly && active_brush.is_none() {
-                self.compare.as_ref().map(|(w, s, _)| w.sheet(*s)).or_else(|| Some(self.wb.sheet(self.sheet_idx)))
+                self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s)).or_else(|| Some(self.wb.sheet(self.sheet_idx)))
             } else {
                 Some(self.wb.sheet(self.sheet_idx))
             };
@@ -1808,13 +1808,13 @@ impl SheetApp {
                 // QA-05.3：选区外框的实测几何，用来核对缩放后是否和格线对齐
                 dump.push(format!(
                     "selrect at=({:.2},{:.2},{:.2},{:.2}) zoom={:.2}",
-                    sx, sy, sw, sh, self.zoom
+                    sx, sy, sw, sh, self.doc.view.zoom
                 ));
             }
         }
 
         // 圈释无效数据：红椭圆
-        if self.circle_invalid && !self.invalid_cells.is_empty() {
+        if self.doc.analysis.circle_invalid && !self.invalid_cells.is_empty() {
             let cells = frozen_rows.iter().chain(&body_rows).flat_map(|&r| {
                 frozen_cols.iter().chain(&body_cols).map(move |&c| (r, c))
             }).filter(|rc| self.invalid_cells.contains(rc));
@@ -1858,7 +1858,7 @@ impl SheetApp {
             split_scroll: egui::vec2(split_off_x, split_off_y),
             split: is_split,
             page: pg.clone(),
-            zoom: self.zoom,
+            zoom: self.doc.view.zoom,
         });
         let sel_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
         let hit_zones = SelectionHitZones::new(sel_box, sel_clip);
@@ -1912,7 +1912,7 @@ impl SheetApp {
                         let last = self.fill_down_limit(sc1, sc2);
                         if last > sr2 {
                             if self.fill_to_checked(last, true)
-                                && self.shift_intro.conditional_queue.is_empty()
+                                && self.doc.collab.shift_intro.conditional_queue.is_empty()
                             {
                                 self.status = format!("已填充到第 {} 行", last + 1);
                             }
@@ -1935,8 +1935,8 @@ impl SheetApp {
                         let delta = edge_autoscroll(p, grid_content_rect, dt);
                         if delta.length_sq() > 0.01 {
                             self.scroll_target = None;
-                            self.scroll.x = (self.scroll.x + delta.x).max(0.0);
-                            self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                            self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
+                            self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                             ctx.request_repaint();
                         }
                         let cp = egui::pos2(
@@ -2162,8 +2162,8 @@ impl SheetApp {
                 self.edit_doc_uid
                     .and_then(|ouid| {
                         self.tabs.iter().find_map(|tab| match tab {
-                            TabSlot::Parked(doc) if doc.doc_uid == ouid => Some(
-                                doc.wb
+                            TabSlot::Parked(doc) if doc.core.doc_uid == ouid => Some(
+                                doc.core.wb
                                     .links
                                     .iter()
                                     .map(|l| (l.index, l.file_name()))

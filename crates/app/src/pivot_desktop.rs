@@ -142,7 +142,7 @@ impl SheetApp {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.recalc_all_and_deps_adaptive();
-            if self.net.is_some() || self.room_lost {
+            if self.net.is_some() || self.doc.collab.room_lost {
                 let deltas: Vec<sheetcore::undo::CellDelta> = before_cells
                     .into_iter()
                     .map(|(row, col, before, before_style)| sheetcore::undo::CellDelta {

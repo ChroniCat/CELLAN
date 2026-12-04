@@ -153,7 +153,7 @@ fn clipboard_data_validation_protection_and_room_preflight_precede_cell_writes()
     assert!(app.status.contains("受保护"), "{}", app.status);
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Empty);
     app.wb.sheet_mut(1).protection = None;
-    app.room_lost = true;
+    app.doc.collab.room_lost = true;
     app.clip_paste(false, app.clip_stamp.clone());
     assert!(app.status.contains("协作房间"), "{}", app.status);
     assert!(app.wb.sheet(1).dv.is_empty());
@@ -498,12 +498,12 @@ fn cut_reference_conflicts_leave_values_history_and_clipboard_intact() {
     sh.set(0, 1, number(22.0));
     let original = app.wb.clone();
     app.net = Some(crate::net::host_for_test(91, "host", "cut", "pw").0);
-    app.peer = Some(sheetcore::sync::Peer::new(91));
+    app.doc.collab.peer = Some(sheetcore::sync::Peer::new(91));
     app.undo.set_site(91);
     let history = app.undo.depth();
     paste(&mut app, (0, 0, 1, 0), 0, (0, 1), true);
     // The source and clipboard stay live until host acceptance of the complete transaction.
-    assert_eq!(app.shift_intro.conditional_queue.len(),1,"{}",app.status);
+    assert_eq!(app.doc.collab.shift_intro.conditional_queue.len(),1,"{}",app.status);
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.0));
     assert_eq!(app.undo.depth(), history);
     assert!(app.clip.as_ref().is_some_and(|clip| clip.cut));
@@ -551,14 +551,14 @@ fn eager_cut_does_not_clear_peer_edits_and_ignores_formula_cache_changes() {
     let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
     let ctx = egui::Context::default();
     let mut peer = sheetcore::sync::Peer::new(22);
-    app.peer = Some(sheetcore::sync::Peer::new(11));
+    app.doc.collab.peer = Some(sheetcore::sync::Peer::new(11));
     app.net = Some(crate::net::host_for_test(11, "host", "eager-cut", "pw").0);
     app.wb.sheet_mut(0).set(0, 0, number(11.0));
     app.sel = (0, 0);
     app.sel_end = app.sel;
     app.clip_copy(true, &ctx);
     let op = peer.local_set(0, 0, 0, &number(99.0));
-    let local = app.peer.as_mut().unwrap();
+    let local = app.doc.collab.peer.as_mut().unwrap();
     assert!(local.apply(op));
     local.apply_list_to_workbook(&mut app.wb, &[(0, 0, 0)]);
     app.sel = (0, 1);
@@ -899,8 +899,8 @@ fn goto_visible_selects_every_disjoint_area() {
     app.sel = (0, 0);
     app.sel_end = (last, 0);
     app.select_special(crate::wps_menus::SpecialTarget::VisibleCells);
-    assert_eq!(app.extra_sel.len(), 65_537);
-    assert_eq!(app.extra_sel.last(), Some(&(last, 0, last, 0)));
+    assert_eq!(app.doc.view.extra_sel.len(), 65_537);
+    assert_eq!(app.doc.view.extra_sel.last(), Some(&(last, 0, last, 0)));
 }
 
 #[test]
@@ -947,11 +947,11 @@ fn paste_options_restore_conditional_rules_when_switching_to_values_and_back() {
     paste(&mut app,(0,0,0,0),0,(2,2),false);
     let pasted=app.wb.sheet(0).cf.clone();
     assert_eq!(pasted.blocks.len(),2);
-    app.room_lost = true;
+    app.doc.collab.room_lost = true;
     app.do_undo(false);
     assert!(app.status.contains("尚无宿主事务记录"), "{}",app.status);
     assert_eq!(app.wb.sheet(0).cf,pasted);
-    app.room_lost = false;
+    app.doc.collab.room_lost = false;
     app.reapply_last_paste(1);
     assert_eq!(app.wb.sheet(0).cf,original);
     app.reapply_last_paste(0);
@@ -1019,7 +1019,7 @@ fn conditional_rule_paste_respects_room_reconnect_and_cut_source_permissions() {
     assert_eq!(app.wb.sheet(0).value(0,0),Value::Number(9.));
     assert_eq!(app.wb.sheet(1).value(1,1),Value::Empty);
     app.switch_sheet_view(0);
-    app.room_lost = true;
+    app.doc.collab.room_lost = true;
     paste(&mut app,(0,0,0,0),1,(1,1),false);
     assert!(app.status.contains("尚未协商条件格式"),"{}",app.status);
     assert_eq!(app.wb.sheet(1).value(1,1),Value::Empty);
@@ -1509,7 +1509,7 @@ fn large_tiled_paste_handles_merges_formula_shift_filtered_cf_rich_and_multirow_
     app_r.sel = (11, 14);
     app_r.sel_end = (11, 14);
     app_r.clip_copy(false, &ctx);
-    app_r.room_lost = true;
+    app_r.doc.collab.room_lost = true;
     app_r.wb.dirty = false;
     app_r.sel = (0, 15);
     app_r.sel_end = (1_048_575, 15);

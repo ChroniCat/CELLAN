@@ -38,13 +38,13 @@ pub(crate) fn sort_apps_with_baseline(
     baseline(&mut host.wb);
     baseline(&mut guest.wb);
     net.seed_snapshot(&peer,&host.wb,Cursor { site:1, name:"H".into(), color:1, sheet:0, row:0, col:0, end_row: None, end_col: None });
-    host.peer = Some(peer);
+    host.doc.collab.peer = Some(peer);
     host.net = Some(net);
     host.undo.set_site(1);
     guest.net = Some(crate::net::join(2,"G".into(),"doc".into(),&format!("127.0.0.1:{port}"),"sort".into()).unwrap());
-    guest.peer = Some(Peer::new(2));
+    guest.doc.collab.peer = Some(Peer::new(2));
     guest.undo.set_site(2);
-    until(&mut host,&mut guest,|_,g| g.joined_doc && !g.in_snapshot && g.wb.sheet(0).value(0,0)==Value::Number(2.));
+    until(&mut host,&mut guest,|_,g| g.doc.collab.joined_doc && !g.doc.collab.in_snapshot && g.wb.sheet(0).value(0,0)==Value::Number(2.));
     (host,guest)
 }
 
@@ -80,8 +80,8 @@ fn plain_room_cut_rejects_new_destination_lease_without_saving_partial_move() {
         host.sel_end = host.sel;
         host.begin_edit(None);
         host.poll_net();
-        assert_eq!(host.my_lock, Some((0, 1, 1)));
-        assert!(guest.locks.is_empty());
+        assert_eq!(host.doc.collab.my_lock, Some((0, 1, 1)));
+        assert!(guest.doc.collab.locks.is_empty());
         guest.sel = (1, 1);
         guest.sel_end = guest.sel;
         guest.clip_paste(false, clipboard);
@@ -260,9 +260,9 @@ fn filtered_cut_names_and_charts_converge_on_host_guest_late_join_and_undo() {
         )
         .unwrap(),
     );
-    late.peer = Some(sheetcore::sync::Peer::new(3));
+    late.doc.collab.peer = Some(sheetcore::sync::Peer::new(3));
     late.undo.set_site(3);
-    until(&mut host, &mut late, |_, l| !l.in_snapshot && moved(l));
+    until(&mut host, &mut late, |_, l| !l.doc.collab.in_snapshot && moved(l));
     for app in [&host, &guest, &late] {
         let mut chart = app.wb.sheet(1).charts[0].clone();
         sheetcore::charts::refresh_chart_from_sheets(
@@ -335,10 +335,10 @@ fn merge_same_cells_replaces_peer_merges_and_undo_restores_them() {
     guest.sel_end = (1, 2);
     // D1 belongs to the old merge and is outside the selected column.
     host.sel = (0, 3);
-    host.pending_edit = Some(String::new());
+    host.doc.collab.pending_edit = Some(String::new());
     host.net.as_ref().unwrap().request_lock(0, 0, 3, "H");
     until(&mut host, &mut guest, |h, g| {
-        h.my_lock == Some((0, 0, 3)) && g.lock_holder_on(0, 0, 3).is_some()
+        h.doc.collab.my_lock == Some((0, 0, 3)) && g.lock_holder_on(0, 0, 3).is_some()
     });
     let history = guest.undo.depth();
     guest.merge_same_cells();
@@ -346,7 +346,7 @@ fn merge_same_cells_replaces_peer_merges_and_undo_restores_them() {
     assert!(guest.wb.sheet(0).merges.contains(&(0, 2, 0, 3)));
     assert_eq!(guest.wb.sheet(0).value(1, 2), Value::Number(2.));
     host.cancel_edit();
-    until(&mut host, &mut guest, |_, g| g.locks.is_empty());
+    until(&mut host, &mut guest, |_, g| g.doc.collab.locks.is_empty());
     guest.merge_same_cells();
     let matches = |app: &SheetApp, merged: bool| {
         let sh = app.wb.sheet(0);
@@ -379,7 +379,7 @@ fn guest_structural_denial_keeps_coordinates_and_next_sort_converges() {
     assert_eq!(guest.undo.depth().0,0);
     assert_eq!(guest.net.as_ref().unwrap().structure_seen(),0);
     host.net.as_ref().unwrap().release_lock(0,1,0);
-    until(&mut host,&mut guest,|_,g| g.locks.is_empty());
+    until(&mut host,&mut guest,|_,g| g.doc.collab.locks.is_empty());
     guest.sort_region((0,0,1,0),0,true);
     until(&mut host,&mut guest,|h,g| h.wb.sheet(0).value(0,0)==Value::Number(1.)
         && g.net.as_ref().unwrap().pending_sort_ranges().is_empty());
@@ -404,7 +404,7 @@ fn future_sort_epoch_repairs_the_guest_without_disconnecting() {
         && g.net.as_ref().unwrap().pending_sort_ranges().is_empty());
     assert_eq!(guest.wb.sheet(0).value(0,0),Value::Number(2.));
     assert_eq!(guest.undo.depth().0,0);
-    assert!(!guest.room_lost);
+    assert!(!guest.doc.collab.room_lost);
     guest.send_legacy_sort_for_test((0,0,1,0),0,true);
     until(&mut host,&mut guest,|h,g| h.wb.sheet(0).value(0,0)==Value::Number(1.)
         && g.net.as_ref().unwrap().pending_sort_ranges().is_empty());
@@ -460,7 +460,7 @@ fn disconnected_sort_is_not_replayed_as_cells_but_a_later_ordinary_edit_is() {
     guest.wb.sheet_mut(0).set(3,0,Cell {value:Value::Number(77.),formula:None});
     guest.broadcast_cells(&[(0,3,0)]);
     release.send(()).unwrap();
-    until(&mut host,&mut guest,|h,g| g.undo.depth().0==0 && !g.in_snapshot
+    until(&mut host,&mut guest,|h,g| g.undo.depth().0==0 && !g.doc.collab.in_snapshot
         && h.wb.sheet(0).value(3,0)==Value::Number(77.) && g.wb.sheet(0).value(1,0)==Value::Number(1.));
     for app in [&host,&guest] {
         assert_eq!(app.wb.sheet(0).value(0,0),Value::Number(2.));
@@ -582,7 +582,7 @@ fn negotiated_sort_and_guarded_undo_converge_through_both_apps() {
     guest.send_legacy_sort_for_test((0,0,1,0),0,true);
     until(&mut host,&mut guest,|h,_| h.wb.sheet(0).value(1,0)==Value::Number(2.));
     assert!(host.wb.styles.get(host.wb.sheet(0).style_of(1,0)).bold);
-    assert!(host.rev.iter().any(|e| e.remote && e.label=="远端排序"));
+    assert!(host.doc.audit.rev.iter().any(|e| e.remote && e.label=="远端排序"));
     assert!(guest.apply_undo(false));
     until(&mut host,&mut guest,|h,_| h.wb.sheet(0).value(1,0)==Value::Number(1.));
     assert!(guest.apply_undo(true));
@@ -700,7 +700,7 @@ fn dense_numeric_sort_keeps_revision_count_and_replays_through_app() {
     assert_eq!(app.sheet_idx, 1);
     assert_eq!(app.wb.sheet(0).value(1001,0),sheetcore::Value::Number(81.));
     assert_eq!(app.wb.sheet(1).value(0,0),sheetcore::Value::Empty);
-    let log = app.rev.last().unwrap();
+    let log = app.doc.audit.rev.last().unwrap();
     assert_eq!(log.cells.len(), sheetcore::revision::MAX_CELLS);
     assert!(log.note.contains("101000"));
     assert_eq!(app.wb.sheets[0].value(0, 0), sheetcore::Value::Number(1.0));
@@ -954,7 +954,7 @@ impl SheetApp {
         sheet: usize,
         deltas: &[sheetcore::undo::CellDelta],
     ) {
-        if self.net.is_none() && !self.room_lost {
+        if self.net.is_none() && !self.doc.collab.room_lost {
             return;
         }
         for chunk in deltas.chunks(sheetcore::sync::LIVE_OP_BATCH) {
@@ -984,7 +984,7 @@ impl SheetApp {
 
     pub(super) fn repair_rejected_sort(&mut self, sheet: usize, first_ts: u64, items: Vec<sheetcore::sync::SortRepair>) {
         self.undo.reject_sort(first_ts);
-        let Some(peer) = &mut self.peer else { return };
+        let Some(peer) = &mut self.doc.collab.peer else { return };
         if self.wb.sheets.get(sheet).is_none() { return; }
         let mut touched = Vec::new();
         let mut styles_changed = false;
@@ -1015,7 +1015,7 @@ impl SheetApp {
         let site = batch.plan.site;
         let cells_only = self.only_shared_cell_edits() && batch.styles.is_empty()
             && self.net.as_ref().is_some_and(|n| !n.hosting);
-        let Some(peer) = self.peer.as_mut() else { return };
+        let Some(peer) = self.doc.collab.peer.as_mut() else { return };
         let Some(sh) = self.wb.sheets.get_mut(sheet) else { return };
         let mut changes = 0;
         let mut sample = Vec::new();
@@ -1061,7 +1061,7 @@ impl SheetApp {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
-        if cells_only { self.shared_cell_generation = Some((self.doc_uid,self.doc_gen)); }
+        if cells_only { self.doc.collab.shared_cell_generation = Some((self.doc_uid,self.doc_gen)); }
         if let Some(path) = self.wb.path.clone() {
             let mut entry = sheetcore::revision::Entry::new(&self.peer_display_name(site),site,"远端排序",&name);
             entry.remote = true;
@@ -1075,7 +1075,7 @@ impl SheetApp {
         &mut self, sheet: usize, (region, horizontal, order): data_tools::LinePermutation,
         cells: impl Iterator<Item=(u32,u32,bool)>,
     ) -> Option<u64> {
-        let (Some(peer), Some(net)) = (self.peer.as_mut(), self.net.as_ref()) else { return None };
+        let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) else { return None };
         let sh = self.wb.sheet(sheet);
         let blank = sheetcore::Cell::default();
         let mut ops = Vec::new();
@@ -1115,7 +1115,7 @@ impl SheetApp {
 
     pub(super) fn reorder_formula_results_pending(&self, sheet: usize, rect: Rect) -> bool {
         !self.wb.calc_manual
-            && (self.tasks.recalc_pending() || self.bg_recalc_rx.is_some() || self.tasks.open_rx.is_some())
+            && (self.tasks.recalc_pending() || self.doc.calc.bg_recalc_rx.is_some() || self.tasks.open_rx.is_some())
             && self.wb.sheet(sheet).iter_rect_views(rect).any(|(_, v)| v.formula().is_some())
     }
 
@@ -1144,7 +1144,7 @@ impl SheetApp {
             .map(|(_, name, r, c)| (name, r, c))
             .or_else(|| {
                 let site = self.net.as_ref().map_or(0, |n| n.site);
-                self.locks
+                self.doc.collab.locks
                     .conflicts_rect(sheet, r1, c1, r2, c2, site, self.lock_now())
                     .map(|((r, c), h)| (h.name.clone(), r, c))
             });
@@ -1166,7 +1166,7 @@ impl SheetApp {
         if !self.preflight_reorder(self.sheet_idx, rect, &operation) {
             return;
         }
-        let shared = self.net.is_some() || self.room_lost;
+        let shared = self.net.is_some() || self.doc.collab.room_lost;
         if shared && self.net.is_none() {
             self.status = "协作房间已关闭，请重新连接后再执行数据重排".into();
             return;
@@ -1342,7 +1342,7 @@ impl SheetApp {
                     draft.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
                     self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,count);
                 }
-                PreparedChanges::Cells(changes) if self.net.is_some() || self.room_lost => {
+                PreparedChanges::Cells(changes) if self.net.is_some() || self.doc.collab.room_lost => {
                     let mut draft = self.wb.clone();
                     draft.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
                     self.submit_shared_reorder(pending.sheet,pending.rect,&pending.operation,draft,changes.count);

@@ -429,12 +429,12 @@ mod tests {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.open_format_dialog();
         app.toggle_line(0);
-        app.deps_pending = true;
+        app.doc.calc.deps_pending = true;
         app.apply_format_dialog();
         assert!(app.fmt_dlg);
         assert!(app.status.contains("后台构建依赖图"));
         assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).border[0].is_none());
-        app.deps_pending = false;
+        app.doc.calc.deps_pending = false;
         app.apply_format_dialog();
         assert!(!app.fmt_dlg);
         assert_eq!(

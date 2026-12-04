@@ -312,7 +312,7 @@ fn pivot_move_and_clear_keep_the_report_intact_when_an_edit_cannot_be_applied() 
     let addr = listener.local_addr().unwrap().to_string();
     let _host = crate::net::host_on(listener, 1, "主持人".into(), "透视表".into(), "pw".into()).unwrap();
     app.net = Some(crate::net::join(2, "访客".into(), "透视表".into(), &addr, "pw".into()).unwrap());
-    app.joined_doc = true;
+    app.doc.collab.joined_doc = true;
     wiz.dest_new_sheet = false;
     wiz.dest_cell_text = "Report!F1".into();
     assert!(app.try_create_pivot_from_plan(&wiz, None).is_ok());
@@ -1342,7 +1342,7 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
                     crate::net::join(2, "CollabGuest".into(), "pivot.xlsx".into(), &addr, "pw".into())
                         .unwrap(),
                 );
-                app.joined_doc = true;
+                app.doc.collab.joined_doc = true;
             }
             Mode::OfflineRoomLost => {
                 let (host_net, port) = crate::net::host_for_test(1, "HostPeer", "pivot.xlsx", "pw");
@@ -1352,11 +1352,11 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
                     crate::net::join(2, "LostGuest".into(), "pivot.xlsx".into(), &addr, "pw".into())
                         .unwrap(),
                 );
-                app.joined_doc = true;
-                app.room_lost = true;
+                app.doc.collab.joined_doc = true;
+                app.doc.collab.room_lost = true;
             }
             Mode::OfflineRoomLostNoNet => {
-                app.room_lost = true;
+                app.doc.collab.room_lost = true;
             }
         }
 

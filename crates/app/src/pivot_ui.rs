@@ -930,7 +930,7 @@ impl SheetApp {
         }
         self.sel = anchor;
         self.sel_end = anchor;
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.ensure_visible();
         self.pivot_ui.active_pivot_id = Some(new_id);
         self.pivot_ui.sidebar_open = true;
@@ -1059,7 +1059,7 @@ impl SheetApp {
         };
         // Local auto-refresh (`!record_undo && !collab`) only needs this single pivot for error
         // rollback / old-name lookup, avoiding cloning every `PivotTableModel` in the workbook.
-        let need_full_pivots_before = record_undo || self.net.is_some() || self.room_lost;
+        let need_full_pivots_before = record_undo || self.net.is_some() || self.doc.collab.room_lost;
         let pivots_before = pending_before.unwrap_or_else(|| {
             if need_full_pivots_before {
                 self.wb.pivots.clone()
@@ -1460,7 +1460,7 @@ impl SheetApp {
             pidx,
             old_name,
             target_sheet,
-            record_undo || self.net.is_some() || self.room_lost,
+            record_undo || self.net.is_some() || self.doc.collab.room_lost,
         );
 
         let deltas = build_rect_deltas(
@@ -1504,7 +1504,7 @@ impl SheetApp {
             let mut changed: Vec<_> = deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect();
             changed.push((target_sheet, anchor.0, anchor.1));
             let was_shared_only = self.only_shared_or_pending_pivot_edits();
-            let sync_payload = (self.net.is_some() || self.room_lost).then(|| {
+            let sync_payload = (self.net.is_some() || self.doc.collab.room_lost).then(|| {
                 let full_pivots_before = if pivots_before.len() == self.wb.pivots.len() {
                     pivots_before
                 } else {
@@ -1562,7 +1562,7 @@ impl SheetApp {
             let nc = self.sel.1.clamp(new_rect.1, new_rect.3);
             self.sel = (nr, nc);
             self.sel_end = (nr, nc);
-            self.extra_sel.clear();
+            self.doc.view.extra_sel.clear();
         }
         self.status = format!(
             "透视表「{name}」已更新：{} 行 × {} 列",
@@ -1973,9 +1973,9 @@ impl SheetApp {
     }
 
     fn pivot_auto_refresh_blocked(&self) -> bool {
-        (self.is_collab_guest() && !self.joined_doc && !self.room_lost)
+        (self.is_collab_guest() && !self.doc.collab.joined_doc && !self.doc.collab.room_lost)
             || self.net.as_ref().is_some_and(crate::net::Net::pending_structure)
-            || self.deps_pending
+            || self.doc.calc.deps_pending
     }
 
     /// P2：自动检测源表修改，若透视表开启了「自动刷新」则静默重算。
@@ -1992,18 +1992,18 @@ impl SheetApp {
         if self.editing.is_some()
             || self.pivot_ui.bg_rx.is_some()
             || self.pivot_auto_refresh_blocked()
-            || self.load_diag.as_ref().is_some_and(|d| d.has_fatal())
+            || self.doc.load.load_diag.as_ref().is_some_and(|d| d.has_fatal())
             || self.tasks.open_rx.is_some()
             || self.tasks.checking_open_formulas
         {
             return;
         }
         if !self.tasks.refresh_pivots_on_open.is_empty() {
-            if !self.manual_calc && !self.wb.calc_manual && self.tasks.recalc_pending() {
+            if !self.doc.calc.manual_calc && !self.wb.calc_manual && self.tasks.recalc_pending() {
                 return;
             }
             let ids = std::mem::take(&mut self.tasks.refresh_pivots_on_open);
-            if !self.joined_doc && !self.in_snapshot {
+            if !self.doc.collab.joined_doc && !self.doc.collab.in_snapshot {
                 for id in ids {
                     self.recompute_pivot_by_id(id, "打开文件时刷新透视表", false);
                 }
@@ -2014,7 +2014,7 @@ impl SheetApp {
         // so host broadcasts a single authoritative `PivotSyncCommitted` (zero ping-pong).
         // Local, solo host, multi-user host, offline `room_lost` guests, and legacy `!pivot_sync`
         // guests run auto-refresh locally without restriction.
-        if !self.room_lost
+        if !self.doc.collab.room_lost
             && self
                 .net
                 .as_ref()
@@ -2267,7 +2267,7 @@ impl SheetApp {
         self.load_sheet_view(ins_idx);
         self.sel = (0, 0);
         self.sel_end = (0, 0);
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.ensure_visible();
         self.status = format!("已下钻明细「{sh_name}」：共 {data_rows} 条源记录（可 Ctrl+Z 撤销）");
         true
@@ -2588,7 +2588,7 @@ impl SheetApp {
                         };
                         self.sel = (sr1, sc1);
                         self.sel_end = (sr2, sc2);
-                        self.extra_sel.clear();
+                        self.doc.view.extra_sel.clear();
                     }
                     _ => self.clear_pivot_items(index, action == "PivotClearFields"),
                 }
@@ -8409,9 +8409,9 @@ mod tests {
             "在筛选下拉框右侧悬停滚动滚轮必须真正向下滚动列表：scroll_y_after={scroll_y_after:.1}"
         );
         assert!(
-            app.scroll.y.abs() <= 0.1,
+            app.doc.view.scroll.y.abs() <= 0.1,
             "在透视表筛选下拉框内滚动滚轮不应滚动背后主网格：grid scroll.y={}",
-            app.scroll.y
+            app.doc.view.scroll.y
         );
 
         // 3. 仅保留 2021/9/1（序列号 44440）并应用筛选，验证 B2 页筛选格展示 2021/9/1 而非 44440

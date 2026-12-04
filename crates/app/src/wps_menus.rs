@@ -1365,7 +1365,7 @@ impl SheetApp {
                 }
                 if let Some(nsid) = new_style_id {
                     self.wb.sheet_mut(si).set_style(r, c, nsid);
-                    if self.net.is_some() || self.room_lost {
+                    if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(nsid).clone()));
                         if !write_cell { touched_cells.push((si, r, c)); }
                     }
@@ -1771,8 +1771,8 @@ impl SheetApp {
                 if !sample.is_empty() {
                     self.record_revision_sample("向上填充", &sample, changed.max(1));
                 }
-                self.wb.calc_manual |= self.manual_calc;
-                let recalc = if has_formula || !self.deps.is_empty() {
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
+                let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -2010,8 +2010,8 @@ impl SheetApp {
                 if !sample.is_empty() {
                     self.record_revision_sample("向左填充", &sample, changed.max(1));
                 }
-                self.wb.calc_manual |= self.manual_calc;
-                let recalc = if has_formula || !self.deps.is_empty() {
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
+                let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -2466,8 +2466,8 @@ impl SheetApp {
             }
             if written > 0 {
                 self.record_revision_sample("序列填充", &sample, written);
-                self.wb.calc_manual |= self.manual_calc;
-                let recalc = if !self.deps.is_empty() {
+                self.wb.calc_manual |= self.doc.calc.manual_calc;
+                let recalc = if !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -2676,7 +2676,7 @@ impl SheetApp {
     pub(crate) fn open_goto_dlg(&mut self, tab: u8) {
         // 优先预填最近一次跳转前位置（goto_history 栈顶），使 F5 / Ctrl+G 直接回车可返回原位
         let default_ref = self
-            .goto_history
+            .doc.analysis.goto_history
             .iter()
             .rev()
             .find_map(|&(hsi, hr, hc)| {
@@ -2738,7 +2738,7 @@ impl SheetApp {
                 self.push_goto_history(si, self.sel.0, self.sel.1);
                 self.sel = (r1, c1);
                 self.sel_end = (r2, c2);
-                self.extra_sel.clear();
+                self.doc.view.extra_sel.clear();
                 self.ensure_visible();
                 self.status = format!("已选中当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2));
                 return;
@@ -2757,7 +2757,7 @@ impl SheetApp {
                 self.push_goto_history(si, self.sel.0, self.sel.1);
                 self.sel = (mr, mc);
                 self.sel_end = (mr, mc);
-                self.extra_sel.clear();
+                self.doc.view.extra_sel.clear();
                 self.ensure_visible();
                 self.status = format!("已定位到最后一个单元格 {}", cell_name(mr, mc));
                 return;
@@ -2783,7 +2783,7 @@ impl SheetApp {
                     self.push_goto_history(si, ar, ac);
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);
-                    self.extra_sel.clear();
+                    self.doc.view.extra_sel.clear();
                     self.ensure_visible();
                     self.status = format!("已选中当前数组 {}:{}", cell_name(r1, c1), cell_name(r2, c2));
                 } else {
@@ -2970,7 +2970,7 @@ impl SheetApp {
             let first = rects.remove(0);
             self.sel = (first.0, first.1);
             self.sel_end = (first.2, first.3);
-            self.extra_sel = rects;
+            self.doc.view.extra_sel = rects;
             self.ensure_visible();
             self.status = format!("已选中 {merge_cnt} 个「合并单元格」区域");
             return;
@@ -3224,7 +3224,7 @@ impl SheetApp {
         let first = merged.remove(0);
         self.sel = (first.0, first.1);
         self.sel_end = (first.2, first.3);
-        self.extra_sel = merged;
+        self.doc.view.extra_sel = merged;
         self.ensure_visible();
         self.status = format!("已选中 {count} 个「{}」单元格", target.label());
     }
@@ -3252,7 +3252,7 @@ impl SheetApp {
 
         // 收集历史记录、已定义名称与表格名供一键点击/双击定位
         let mut quick_items: Vec<(String, String)> = Vec::new();
-        for &(hsi, hr, hc) in self.goto_history.iter().rev().take(8) {
+        for &(hsi, hr, hc) in self.doc.analysis.goto_history.iter().rev().take(8) {
             if let Some(rtxt) = self.format_goto_history_ref(hsi, hr, hc) {
                 if !quick_items.iter().any(|(v, _)| v == &rtxt) {
                     quick_items.push((rtxt.clone(), format!("[历史] {rtxt}")));
@@ -4601,7 +4601,7 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
-        if self.deps_pending {
+        if self.doc.calc.deps_pending {
             self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
             return;
         }

@@ -415,15 +415,15 @@ mod sheet_tab_tests {
         let last = frame(&ctx, &mut app, Vec::new());
         let (text, clip, elided) = text_rect(&last, &app.wb.sheets[11].name).unwrap();
         assert!(elided && clip.contains_rect(text));
-        assert!(app.tab_scroll > 0.0);
+        assert!(app.doc.view.tab_scroll > 0.0);
         assert!(text_rect(&last, &app.wb.sheets[10].name).is_none());
         let list = ctx.read_response(egui::Id::new("sheet_list_button")).unwrap().rect;
         let left = ctx.read_response(egui::Id::new(("tabscroll", 0usize))).unwrap().rect.center();
-        let old_offset = app.tab_scroll;
+        let old_offset = app.doc.view.tab_scroll;
         frame(&ctx, &mut app, button_event(left, true));
         frame(&ctx, &mut app, button_event(left, false));
         frame(&ctx, &mut app, Vec::new());
-        assert!(app.tab_scroll < old_offset, "manual browsing must survive the next frame");
+        assert!(app.doc.view.tab_scroll < old_offset, "manual browsing must survive the next frame");
         assert_eq!(app.sheet_idx, 11);
         frame(&ctx, &mut app, button_event(list.center(), true));
         frame(&ctx, &mut app, button_event(list.center(), false));
@@ -433,7 +433,7 @@ mod sheet_tab_tests {
         let home = frame(&ctx, &mut app, Vec::new());
         let (text, clip, _) = text_rect(&home, &app.wb.sheets[0].name).unwrap();
         assert!(clip.contains_rect(text));
-        assert_eq!(app.tab_scroll, 0.0);
+        assert_eq!(app.doc.view.tab_scroll, 0.0);
         let count = app.wb.sheets.len();
         let plus = ctx.read_response(egui::Id::new("newsheet")).unwrap().rect.center();
         frame(&ctx, &mut app, button_event(plus, true));
@@ -1278,7 +1278,7 @@ impl SheetApp {
                 }
                 let dirty = match &self.tabs[i] {
                     TabSlot::Active => self.wb.dirty || self.tasks.saving.is_some() || self.editing.is_some(),
-                    TabSlot::Parked(d) => d.wb.dirty || d.tasks.saving.is_some(),
+                    TabSlot::Parked(d) => d.core.wb.dirty || d.core.tasks.saving.is_some(),
                 };
                 tab_metas.push((uid, title, dirty, !self.show_start && i == self.active_tab));
             }
@@ -1992,7 +1992,7 @@ impl SheetApp {
         let (cols, _) = self.view_axes();
         let view_w = (self.last_view.x - crate::HEAD_W).max(1.0);
         let hard_max_x = (cols.pos(16_384) - view_w).max(0.0);
-        let mut sx = self.scroll.x;
+        let mut sx = self.doc.view.scroll.x;
         self.cf_inputs
             .merges
             .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.wb_epoch);
@@ -2130,12 +2130,12 @@ impl SheetApp {
                             true
                         });
                         if reveal {
-                            self.tab_scroll = self.tab_scroll.max(tab_end - scroll_rect.width()).min(tab.start);
+                            self.doc.view.tab_scroll = self.doc.view.tab_scroll.max(tab_end - scroll_rect.width()).min(tab.start);
                         }
                     }
                 }
                 let max_tab_scroll = (tab_end - scroll_rect.width()).max(0.0);
-                self.tab_scroll = self.tab_scroll.clamp(0.0, max_tab_scroll);
+                self.doc.view.tab_scroll = self.doc.view.tab_scroll.clamp(0.0, max_tab_scroll);
 
                 // 底栏工作表标签拖拽微动效状态：兄弟标签弹簧让位 + 悬浮拖拽胶囊 + 松手丝滑落位
                 // 保持“松手才提交一次 swap_sheet_positions”的不变量，不破坏撤销栈与局域网协同协议。
@@ -2182,7 +2182,7 @@ impl SheetApp {
                     for tab in &sheet_tabs {
                         let sid = self.wb.sheets[tab.index].identity;
                         if let Some(prev_x) = pending.get(&sid) {
-                            let new_slot_x = scroll_rect.left() - self.tab_scroll + tab.start;
+                            let new_slot_x = scroll_rect.left() - self.doc.view.tab_scroll + tab.start;
                             sheet_anim.offsets.insert(sid, TabSpring { x: prev_x - new_slot_x, v: 0.0 });
                         }
                     }
@@ -2193,11 +2193,11 @@ impl SheetApp {
                     if let Some(p) = pointer_pos.filter(|p| scroll_rect.expand2(Vec2::new(8.0, 12.0)).contains(*p)) {
                         let edge = 26.0;
                         let step_dt = dt.clamp(0.0, 0.05);
-                        if p.x < scroll_rect.left() + edge && self.tab_scroll > 0.0 {
-                            self.tab_scroll = (self.tab_scroll - 260.0 * step_dt).max(0.0);
+                        if p.x < scroll_rect.left() + edge && self.doc.view.tab_scroll > 0.0 {
+                            self.doc.view.tab_scroll = (self.doc.view.tab_scroll - 260.0 * step_dt).max(0.0);
                             ctx.request_repaint();
-                        } else if p.x > scroll_rect.right() - edge && self.tab_scroll < max_tab_scroll {
-                            self.tab_scroll = (self.tab_scroll + 260.0 * step_dt).min(max_tab_scroll);
+                        } else if p.x > scroll_rect.right() - edge && self.doc.view.tab_scroll < max_tab_scroll {
+                            self.doc.view.tab_scroll = (self.doc.view.tab_scroll + 260.0 * step_dt).min(max_tab_scroll);
                             ctx.request_repaint();
                         }
                     }
@@ -2208,7 +2208,7 @@ impl SheetApp {
                 });
                 let hover_vis = from_vis.and_then(|_| {
                     let p = pointer_pos.filter(|p| scroll_rect.contains(*p))?;
-                    let local_x = p.x - scroll_rect.left() + self.tab_scroll;
+                    let local_x = p.x - scroll_rect.left() + self.doc.view.tab_scroll;
                     sheet_tabs
                         .iter()
                         .position(|t| local_x >= t.start && local_x <= t.start + t.width())
@@ -2235,7 +2235,7 @@ impl SheetApp {
                         .id_salt("sheet_tabs")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .auto_shrink([false, false])
-                        .horizontal_scroll_offset(self.tab_scroll);
+                        .horizontal_scroll_offset(self.doc.view.tab_scroll);
                     let out = area.show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (vis_i, tab) in sheet_tabs.iter().enumerate() {
@@ -2355,7 +2355,7 @@ impl SheetApp {
                             }
                         });
                     });
-                    self.tab_scroll = out.state.offset.x;
+                    self.doc.view.tab_scroll = out.state.offset.x;
                 });
 
                 // 渲染工作表拖拽悬浮胶囊 + 柔和落点预览与圆头插入指示条
@@ -2386,7 +2386,7 @@ impl SheetApp {
                     let max_x = (scroll_rect.left() + tab_end - w + 2.0)
                         .min(scroll_rect.right() - w + 2.0)
                         .max(min_x);
-                    let default_x = dragged_source_rect.map_or(scroll_rect.left() - self.tab_scroll + tab.start, |r| r.left());
+                    let default_x = dragged_source_rect.map_or(scroll_rect.left() - self.doc.view.tab_scroll + tab.start, |r| r.left());
                     let pill_x = pointer_pos
                         .map_or(default_x, |p| p.x - sheet_anim.grab_offset_x)
                         .clamp(min_x, max_x);
@@ -2437,7 +2437,7 @@ impl SheetApp {
                 if overflow {
                     for (i, (d, label)) in [(-1.0, "工作表标签左移"), (1.0, "工作表标签右移")].into_iter().enumerate() {
                         let b = Rect::from_min_size(egui::pos2(content_left + i as f32 * 24.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
-                        let can = if d < 0.0 { self.tab_scroll > 0.5 } else { self.tab_scroll + 0.5 < max_tab_scroll };
+                        let can = if d < 0.0 { self.doc.view.tab_scroll > 0.5 } else { self.doc.view.tab_scroll + 0.5 < max_tab_scroll };
                         let sense = if can { Sense::click() } else { Sense::hover() };
                         let resp = ui.interact(b, egui::Id::new(("tabscroll", i)), sense);
                         ui_kit::a11y_name(&resp, label, can, None);
@@ -2448,12 +2448,12 @@ impl SheetApp {
                         }
                         if resp.clicked() && can {
                             let boundary = if d < 0.0 {
-                                sheet_tabs.iter().rev().find(|tab| tab.start < self.tab_scroll - 0.5)
+                                sheet_tabs.iter().rev().find(|tab| tab.start < self.doc.view.tab_scroll - 0.5)
                             } else {
-                                sheet_tabs.iter().find(|tab| tab.start > self.tab_scroll + 0.5)
+                                sheet_tabs.iter().find(|tab| tab.start > self.doc.view.tab_scroll + 0.5)
                             };
                             let edge = if d < 0.0 { 0.0 } else { max_tab_scroll };
-                            self.tab_scroll = boundary.map_or(edge, |tab| tab.start).clamp(0.0, max_tab_scroll);
+                            self.doc.view.tab_scroll = boundary.map_or(edge, |tab| tab.start).clamp(0.0, max_tab_scroll);
                             ctx.request_repaint();
                         }
                         let c = b.center();
@@ -2561,7 +2561,7 @@ impl SheetApp {
                     Vec2::new((hsb_rect.width() - 10.0).max(16.0), 14.0),
                 );
                 crate::scrollbar(ui, "hsb", hsb_bar, true, &mut sx, total_w, view_w);
-                self.scroll.x = sx.clamp(0.0, hard_max_x);
+                self.doc.view.scroll.x = sx.clamp(0.0, hard_max_x);
 
                 if let Some((from, to)) = move_sheet {
                     self.swap_sheet_positions(from, to);

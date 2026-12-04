@@ -11,7 +11,7 @@ fn late_join(
     baseline(&mut app.wb);
     let addr = &guest.net.as_ref().unwrap().addr;
     app.net = Some(crate::net::join(3, "Late".into(), "doc".into(), addr, "sort".into()).unwrap());
-    app.peer = Some(sheetcore::sync::Peer::new(3));
+    app.doc.collab.peer = Some(sheetcore::sync::Peer::new(3));
     app.undo.set_site(3);
     app
 }
@@ -23,7 +23,7 @@ fn partial_cell_shift_room_new_join_sees_names_edited_after_room_creation() {
     host.wb.names.push(("Amount".into(), None, "Sheet1!$B$4".into()));
     let mut late = late_join(&env, &guest, |_| {});
     until(&mut host, &mut late, |_, app| {
-        app.joined_doc && !app.in_snapshot && app.wb.names.iter().any(|(name, _, formula)| {
+        app.doc.collab.joined_doc && !app.doc.collab.in_snapshot && app.wb.names.iter().any(|(name, _, formula)| {
             name == "Amount" && formula == "Sheet1!$B$4"
         })
     });
@@ -253,10 +253,10 @@ fn partial_cell_shift_room_late_join_restores_sources_and_cells() {
 
     let mut late = late_join(&env, &guest, baseline);
     until(&mut host, &mut late, |_, l| {
-        l.joined_doc && matches(l, true)
+        l.doc.collab.joined_doc && matches(l, true)
     });
     assert!(
-        !late.snapshot_is_delta,
+        !late.doc.collab.snapshot_is_delta,
         "exercise a full snapshot against the original file"
     );
     for redo in [false, true] {
@@ -340,8 +340,8 @@ fn partial_cell_shift_room_rejects_undo_after_a_reply_at_the_moved_thread() {
         revisions
     );
     let mut late = late_join(&env, &guest, |_| {});
-    until(&mut host, &mut late, |_, l| l.joined_doc && moved(l, true));
-    assert!(!late.snapshot_is_delta);
+    until(&mut host, &mut late, |_, l| l.doc.collab.joined_doc && moved(l, true));
+    assert!(!late.doc.collab.snapshot_is_delta);
 }
 
 #[test]
@@ -383,7 +383,7 @@ fn partial_cell_shift_room_history_after_leaving_preserves_peer_edits() {
             );
             host.broadcast_cells(&[(0, 2, 0)]);
             until(&mut host, &mut guest, |_, g| {
-                g.peer
+                g.doc.collab.peer
                     .as_ref()
                     .unwrap()
                     .cells
@@ -432,9 +432,9 @@ fn partial_cell_shift_room_reconnect_cancels_all_stale_unacked_edits_and_replays
         };
         // Model the gap between local optimistic commit and transport acknowledgement.
         // Keep the real replica and workbook optimistic without delivering either write to the host.
-        let start = guest.peer.as_ref().unwrap().clock;
+        let start = guest.doc.collab.peer.as_ref().unwrap().clock;
         let paste_ts = guest
-            .peer
+            .doc.collab.peer
             .as_mut()
             .unwrap()
             .local_set(0, 3, 0, &number(42.0))
@@ -442,7 +442,7 @@ fn partial_cell_shift_room_reconnect_cancels_all_stale_unacked_edits_and_replays
         guest.wb.sheet_mut(0).set(3, 0, number(42.0));
         guest.track_deferred_paste(start, paste_ts);
         let ordinary_ts = guest
-            .peer
+            .doc.collab.peer
             .as_mut()
             .unwrap()
             .local_set(0, 6, 1, &number(77.0))
@@ -480,10 +480,10 @@ fn partial_cell_shift_room_reconnect_cancels_all_stale_unacked_edits_and_replays
         guest.net.as_ref().unwrap().disconnect_socket_for_test();
         if host_shifted {
             until(&mut host, &mut guest, |_, g| {
-                g.joined_doc
-                    && !g.in_snapshot
-                    && !g.room_lost
-                    && g.shift_intro.applied_seq > 0
+                g.doc.collab.joined_doc
+                    && !g.doc.collab.in_snapshot
+                    && !g.doc.collab.room_lost
+                    && g.doc.collab.shift_intro.applied_seq > 0
                     && g.wb.sheet(0).value(3, 0) == Value::Empty
                     && g.wb.sheet(0).value(6, 1) == Value::Empty
                     && g.status.contains("已取消断线前未确认")
@@ -496,8 +496,8 @@ fn partial_cell_shift_room_reconnect_cancels_all_stale_unacked_edits_and_replays
         } else {
             // Neither cell was sent normally; arrival proves SnapshotDone ran the real outbox.
             until(&mut host, &mut guest, |h, g| {
-                g.joined_doc
-                    && !g.in_snapshot
+                g.doc.collab.joined_doc
+                    && !g.doc.collab.in_snapshot
                     && h.wb.sheet(0).value(6, 1) == Value::Number(77.0)
                     && h.wb.sheet(0).value(3, 0) == Value::Number(42.0)
             });
@@ -530,7 +530,7 @@ fn partial_cell_shift_room_reconnect_cancels_all_stale_unacked_edits_and_replays
                 Value::Number(1.0)
             );
         }
-        assert!(guest.rejoin_outbox.is_none());
+        assert!(guest.doc.collab.rejoin_outbox.is_none());
     }
 }
 
@@ -549,7 +549,7 @@ fn partial_cell_shift_room_reconnect_cancels_ordinary_cell_style_merge_on_full_a
         } else {
             guest.net.as_ref().unwrap().disconnect_socket_for_test();
         }
-        until(&mut host, &mut guest, |_, g| g.room_lost);
+        until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
         // Make ordinary unacknowledged cell, style, and merge edits while offline.
         let offline_cell = Cell {
@@ -557,7 +557,7 @@ fn partial_cell_shift_room_reconnect_cancels_ordinary_cell_style_merge_on_full_a
             formula: None,
         };
         let _ = guest
-            .peer
+            .doc.collab.peer
             .as_mut()
             .unwrap()
             .local_set(0, 6, 1, &offline_cell);
@@ -569,7 +569,7 @@ fn partial_cell_shift_room_reconnect_cancels_ordinary_cell_style_merge_on_full_a
         guest.sel_end = (7, 2);
         guest.toggle_merge(true);
         assert!(
-            !guest.rejoin_style_outbox.is_empty() && !guest.rejoin_merge_outbox.is_empty(),
+            !guest.doc.collab.rejoin_style_outbox.is_empty() && !guest.doc.collab.rejoin_merge_outbox.is_empty(),
             "offline style & merge edits should queue into epoch-bound outboxes"
         );
         assert!(guest.wb.sheet(0).merges.contains(&(7, 1, 7, 2)));
@@ -579,18 +579,18 @@ fn partial_cell_shift_room_reconnect_cancels_ordinary_cell_style_merge_on_full_a
         host.sel_end = (1, 0);
         host.shift_cells(true, false);
         until(&mut host, &mut guest, |h, _| {
-            h.wb.sheet(0).value(2, 0) == Value::Number(1.0) && h.shift_intro.applied_seq > 0
+            h.wb.sheet(0).value(2, 0) == Value::Number(1.0) && h.doc.collab.shift_intro.applied_seq > 0
         });
 
         let mut saw_delta = false;
         until(&mut host, &mut guest, |_, g| {
-            if g.snapshot_is_delta {
+            if g.doc.collab.snapshot_is_delta {
                 saw_delta = true;
             }
-            g.joined_doc
-                && !g.in_snapshot
-                && !g.room_lost
-                && g.shift_intro.applied_seq > 0
+            g.doc.collab.joined_doc
+                && !g.doc.collab.in_snapshot
+                && !g.doc.collab.room_lost
+                && g.doc.collab.shift_intro.applied_seq > 0
                 && g.wb.sheet(0).value(6, 1) == Value::Empty
                 && g.status.contains("已取消断线前未确认")
         });
@@ -608,13 +608,13 @@ fn partial_cell_shift_room_reconnect_cancels_ordinary_cell_style_merge_on_full_a
                 "delta-snapshot case should hit delta sync first then force full resync"
             );
             assert!(
-                !guest.snapshot_is_delta,
+                !guest.doc.collab.snapshot_is_delta,
                 "forced full resync should complete on non-delta snapshot"
             );
         }
-        assert!(guest.rejoin_outbox.is_none());
-        assert!(guest.rejoin_style_outbox.is_empty());
-        assert!(guest.rejoin_merge_outbox.is_empty());
+        assert!(guest.doc.collab.rejoin_outbox.is_none());
+        assert!(guest.doc.collab.rejoin_style_outbox.is_empty());
+        assert!(guest.doc.collab.rejoin_merge_outbox.is_empty());
         assert!(
             guest.status.contains("工作表坐标已改变") && guest.status.contains("已取消"),
             "unexpected status: {}",
@@ -659,9 +659,9 @@ fn whole_row_structural_shifts_and_replays_offline_cell_style_merge_even_after_p
         until(&mut host, &mut guest, |h, g| {
             h.wb.sheet(0).value(2, 0) == Value::Number(1.0)
                 && g.wb.sheet(0).value(2, 0) == Value::Number(1.0)
-                && g.shift_intro.applied_seq > 0
+                && g.doc.collab.shift_intro.applied_seq > 0
         });
-        let prior_shift_seq = guest.shift_intro.applied_seq;
+        let prior_shift_seq = guest.doc.collab.shift_intro.applied_seq;
         assert!(prior_shift_seq > 0);
 
         if force_full {
@@ -669,7 +669,7 @@ fn whole_row_structural_shifts_and_replays_offline_cell_style_merge_even_after_p
         } else {
             guest.net.as_ref().unwrap().disconnect_socket_for_test();
         }
-        until(&mut host, &mut guest, |_, g| g.room_lost);
+        until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
         // Offline ordinary cell + style + merge edits made at shift_seq == prior_shift_seq.
         let offline_cell = Cell {
@@ -677,7 +677,7 @@ fn whole_row_structural_shifts_and_replays_offline_cell_style_merge_even_after_p
             formula: None,
         };
         let _ = guest
-            .peer
+            .doc.collab.peer
             .as_mut()
             .unwrap()
             .local_set(0, 4, 1, &offline_cell);
@@ -697,14 +697,14 @@ fn whole_row_structural_shifts_and_replays_offline_cell_style_merge_even_after_p
 
         // Guest reconnects -> offline edits shift by +2 rows and replay accurately!
         until(&mut host, &mut guest, |h, g| {
-            g.joined_doc
-                && !g.in_snapshot
-                && !g.room_lost
+            g.doc.collab.joined_doc
+                && !g.doc.collab.in_snapshot
+                && !g.doc.collab.room_lost
                 && h.wb.sheet(0).value(6, 1) == Value::Number(55.0)
                 && h.wb.sheet(0).merges.contains(&(8, 1, 8, 2))
         });
 
-        assert_eq!(guest.shift_intro.applied_seq, prior_shift_seq);
+        assert_eq!(guest.doc.collab.shift_intro.applied_seq, prior_shift_seq);
         assert_eq!(guest.net.as_ref().unwrap().coord_epoch().struct_rev, 1);
         assert_eq!(
             guest.net.as_ref().unwrap().coord_epoch().shift_seq,
@@ -735,17 +735,17 @@ fn live_cell_shift_committed_updates_remote_cursors_and_clears_stale_edit_and_lo
     let (mut host, mut guest) = sort_apps(&env);
 
     // 1. Live vertical INSERT at (1, 0): cells in col 0 at row >= 1 shift down by +1.
-    guest.remote.insert(10, (0, "InBand".into(), 2, 2, 0, 3, 0));
-    guest.remote.insert(11, (0, "OutBand".into(), 3, 2, 3, 2, 3));
+    guest.doc.collab.remote.insert(10, (0, "InBand".into(), 2, 2, 0, 3, 0));
+    guest.doc.collab.remote.insert(11, (0, "OutBand".into(), 3, 2, 3, 2, 3));
     let now = guest.lock_now();
-    guest.locks.request(0, 2, 0, 2, "G", now);
-    guest.locks.request(0, 0, 5, 9, "Other", now);
-    guest.my_lock = Some((0, 2, 0));
-    guest.requested_lock = Some((0, 2, 0));
+    guest.doc.collab.locks.request(0, 2, 0, 2, "G", now);
+    guest.doc.collab.locks.request(0, 0, 5, 9, "Other", now);
+    guest.doc.collab.my_lock = Some((0, 2, 0));
+    guest.doc.collab.requested_lock = Some((0, 2, 0));
     guest.edit_sheet = Some(0);
     guest.edit_sel = Some((2, 0));
     guest.editing = Some(Default::default());
-    guest.pending_edit = Some("draft".into());
+    guest.doc.collab.pending_edit = Some("draft".into());
 
     host.sel = (1, 0);
     host.sel_end = (1, 0);
@@ -753,29 +753,29 @@ fn live_cell_shift_committed_updates_remote_cursors_and_clears_stale_edit_and_lo
     until(&mut host, &mut guest, |h, g| {
         h.wb.sheet(0).value(2, 0) == Value::Number(1.0)
             && g.wb.sheet(0).value(2, 0) == Value::Number(1.0)
-            && g.shift_intro.applied_seq > 0
+            && g.doc.collab.shift_intro.applied_seq > 0
     });
 
     assert!(guest.editing.is_none(), "active edit in shifted band must cancel");
     assert!(guest.edit_sel.is_none());
     assert!(guest.edit_sheet.is_none());
-    assert!(guest.pending_edit.is_none());
-    assert!(guest.my_lock.is_none());
-    assert!(guest.requested_lock.is_none());
-    assert!(guest.locks.holder(0, 2, 0).is_none());
+    assert!(guest.doc.collab.pending_edit.is_none());
+    assert!(guest.doc.collab.my_lock.is_none());
+    assert!(guest.doc.collab.requested_lock.is_none());
+    assert!(guest.doc.collab.locks.holder(0, 2, 0).is_none());
     assert!(
-        guest.locks.holder(0, 0, 5).is_some(),
+        guest.doc.collab.locks.holder(0, 0, 5).is_some(),
         "lock outside shifted band must remain"
     );
-    let in_band = guest.remote.get(&10).expect("in-band cursor should shift");
+    let in_band = guest.doc.collab.remote.get(&10).expect("in-band cursor should shift");
     assert_eq!((in_band.0, in_band.3, in_band.4, in_band.5, in_band.6), (0, 3, 0, 4, 0));
-    let out_band = guest.remote.get(&11).expect("out-of-band cursor should stay");
+    let out_band = guest.doc.collab.remote.get(&11).expect("out-of-band cursor should stay");
     assert_eq!((out_band.0, out_band.3, out_band.4, out_band.5, out_band.6), (0, 2, 3, 2, 3));
 
     // 2. Live vertical DELETE at (2, 0): cursor on deleted cell is dropped, while an active edit
     //    outside the shifted band stays intact.
-    let seq_before = guest.shift_intro.applied_seq;
-    guest.remote.insert(12, (0, "DeletedCell".into(), 4, 2, 0, 2, 0));
+    let seq_before = guest.doc.collab.shift_intro.applied_seq;
+    guest.doc.collab.remote.insert(12, (0, "DeletedCell".into(), 4, 2, 0, 2, 0));
     guest.edit_sheet = Some(0);
     guest.edit_sel = Some((0, 5));
     guest.editing = Some(Default::default());
@@ -785,11 +785,11 @@ fn live_cell_shift_committed_updates_remote_cursors_and_clears_stale_edit_and_lo
     until(&mut host, &mut guest, |h, g| {
         h.wb.sheet(0).value(2, 0) == Value::Empty
             && g.wb.sheet(0).value(2, 0) == Value::Empty
-            && g.shift_intro.applied_seq > seq_before
+            && g.doc.collab.shift_intro.applied_seq > seq_before
     });
 
     assert!(
-        !guest.remote.contains_key(&12),
+        !guest.doc.collab.remote.contains_key(&12),
         "remote cursor on deleted cell should be removed"
     );
     assert!(
@@ -960,13 +960,13 @@ fn room_change_discards_stale_rejoin_outboxes_instead_of_replaying_onto_new_room
 
     // Disconnect from Room 1 and make offline cell + style + merge edits.
     guest.net.as_ref().unwrap().disconnect_socket_for_test();
-    until(&mut host1, &mut guest, |_, g| g.room_lost);
+    until(&mut host1, &mut guest, |_, g| g.doc.collab.room_lost);
     let red = [240, 20, 20];
     let offline = Cell {
         value: Value::Number(88.0),
         formula: None,
     };
-    let _ = guest.peer.as_mut().unwrap().local_set(0, 5, 2, &offline);
+    let _ = guest.doc.collab.peer.as_mut().unwrap().local_set(0, 5, 2, &offline);
     guest.wb.sheet_mut(0).set(5, 2, offline);
     guest.sel = (5, 2);
     guest.sel_end = (5, 2);
@@ -981,11 +981,11 @@ fn room_change_discards_stale_rejoin_outboxes_instead_of_replaying_onto_new_room
     if let Some(old_host) = host1.net.take() {
         old_host.shutdown();
     }
-    guest.room_password = "sort".into();
+    guest.doc.collab.room_password = "sort".into();
     guest.join_addr = host2_addr;
     guest.join_shared();
     until(&mut host2, &mut guest, |_, g| {
-        g.joined_doc && !g.in_snapshot && !g.room_lost
+        g.doc.collab.joined_doc && !g.doc.collab.in_snapshot && !g.doc.collab.room_lost
     });
     for _ in 0..15 {
         host2.poll_net();
@@ -995,9 +995,9 @@ fn room_change_discards_stale_rejoin_outboxes_instead_of_replaying_onto_new_room
 
     let room2 = guest.net.as_ref().unwrap().connected_room_id();
     assert_ne!(room1, room2);
-    assert!(guest.rejoin_outbox.is_none());
-    assert!(guest.rejoin_style_outbox.is_empty());
-    assert!(guest.rejoin_merge_outbox.is_empty());
+    assert!(guest.doc.collab.rejoin_outbox.is_none());
+    assert!(guest.doc.collab.rejoin_style_outbox.is_empty());
+    assert!(guest.doc.collab.rejoin_merge_outbox.is_empty());
     assert!(
         guest.status.contains("工作表坐标已改变") && guest.status.contains("已取消"),
         "expected cancellation status on room change, got: {}",
@@ -1028,31 +1028,31 @@ fn guest_authored_cell_shift_repeated_disconnect_without_offline_edits_creates_n
         until(&mut host, &mut guest, |h, g| {
             h.wb.sheet(0).value(2, 0) == Value::Number(1.0)
                 && g.wb.sheet(0).value(2, 0) == Value::Number(1.0)
-                && g.shift_intro.applied_seq > 0
+                && g.doc.collab.shift_intro.applied_seq > 0
                 && !g.net.as_ref().unwrap().pending_structure()
                 && g.net.as_ref().unwrap().acked_op_ts() > 0
         });
-        let shift1_seq = guest.shift_intro.applied_seq;
+        let shift1_seq = guest.doc.collab.shift_intro.applied_seq;
         let shift1_acked = guest.net.as_ref().unwrap().acked_op_ts();
         assert!(shift1_acked > 1, "host must ack guest-authored shift op timestamps");
 
         // 2. Disconnect #1 (full snapshot resync) with zero offline edits -> repopulates guest peer.cells
         //    with site=2 shift ops and wipes in-memory committed_shift_ts_ranges.
         guest.net.as_ref().unwrap().request_snapshot_resync();
-        until(&mut host, &mut guest, |_, g| g.room_lost);
+        until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
         until(&mut host, &mut guest, |_, g| {
-            g.joined_doc && !g.in_snapshot && !g.room_lost && g.shift_intro.applied_seq == shift1_seq
+            g.doc.collab.joined_doc && !g.doc.collab.in_snapshot && !g.doc.collab.room_lost && g.doc.collab.shift_intro.applied_seq == shift1_seq
         });
         assert!(
             guest.net.as_ref().unwrap().acked_op_ts() >= shift1_acked,
             "Welcome must carry host_acked_ts across reconnect"
         );
-        assert!(guest.rejoin_outbox.is_none());
+        assert!(guest.doc.collab.rejoin_outbox.is_none());
 
         // 3. Disconnect #2 with ZERO offline edits while host commits either another CellShift
         //    or a whole-row Structural.
         guest.net.as_ref().unwrap().disconnect_socket_for_test();
-        until(&mut host, &mut guest, |_, g| g.room_lost);
+        until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
         if host_does_shift {
             host.sel = (1, 0);
@@ -1060,13 +1060,13 @@ fn guest_authored_cell_shift_repeated_disconnect_without_offline_edits_creates_n
             host.shift_cells(true, false);
             until(&mut host, &mut guest, |h, _| {
                 h.wb.sheet(0).value(3, 0) == Value::Number(1.0)
-                    && h.shift_intro.applied_seq > shift1_seq
+                    && h.doc.collab.shift_intro.applied_seq > shift1_seq
             });
             until(&mut host, &mut guest, |_, g| {
-                g.joined_doc
-                    && !g.in_snapshot
-                    && !g.room_lost
-                    && g.shift_intro.applied_seq > shift1_seq
+                g.doc.collab.joined_doc
+                    && !g.doc.collab.in_snapshot
+                    && !g.doc.collab.room_lost
+                    && g.doc.collab.shift_intro.applied_seq > shift1_seq
             });
             for _ in 0..15 {
                 host.poll_net();
@@ -1074,7 +1074,7 @@ fn guest_authored_cell_shift_repeated_disconnect_without_offline_edits_creates_n
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(
-                guest.snapshot_is_delta,
+                guest.doc.collab.snapshot_is_delta,
                 "zero offline edits must not trigger a spurious delta->full resync"
             );
             assert!(
@@ -1082,7 +1082,7 @@ fn guest_authored_cell_shift_repeated_disconnect_without_offline_edits_creates_n
                 "must not show false cancellation banner: {}",
                 guest.status
             );
-            assert!(guest.rejoin_outbox.is_none());
+            assert!(guest.doc.collab.rejoin_outbox.is_none());
             for app in [&host, &guest] {
                 let sh = app.wb.sheet(0);
                 assert_eq!(sh.value(0, 0), Value::Number(2.0));
@@ -1096,9 +1096,9 @@ fn guest_authored_cell_shift_repeated_disconnect_without_offline_edits_creates_n
             host.shift_collab_coordinates(0, &ins);
             host.net.as_ref().unwrap().broadcast_structural(0, &ins).unwrap();
             until(&mut host, &mut guest, |_, g| {
-                g.joined_doc
-                    && !g.in_snapshot
-                    && !g.room_lost
+                g.doc.collab.joined_doc
+                    && !g.doc.collab.in_snapshot
+                    && !g.doc.collab.room_lost
                     && g.net.as_ref().unwrap().structure_seen() == 1
             });
             for _ in 0..15 {
@@ -1111,7 +1111,7 @@ fn guest_authored_cell_shift_repeated_disconnect_without_offline_edits_creates_n
                 "committed guest shift ops must not replay as phantom edits: {}",
                 guest.status
             );
-            assert!(guest.rejoin_outbox.is_none());
+            assert!(guest.doc.collab.rejoin_outbox.is_none());
             for app in [&host, &guest] {
                 let sh = app.wb.sheet(0);
                 assert_eq!(sh.value(0, 0), Value::Empty);
@@ -1304,8 +1304,8 @@ fn phase5_tx_room_defined_names_add_edit_delete_undo_and_late_join() {
     // 3) Late joiner receives updated DefinedNames via CellShiftOverlay and evaluates formula to 50.
     let mut late = late_join(&env, &guest, |_| {});
     until(&mut host, &mut late, |_, l| {
-        l.joined_doc
-            && !l.in_snapshot
+        l.doc.collab.joined_doc
+            && !l.doc.collab.in_snapshot
             && l.wb.names.iter().any(|(n, _, f)| n == "TaxRate" && f == "0.5")
             && l.wb.sheet(0).value(0, 3) == Value::Number(50.0)
     });
@@ -1400,10 +1400,10 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
     host.sel_end = (0, 0);
     host.edit_sheet = Some(0);
     host.edit_sel = Some((0, 0));
-    host.pending_edit = Some("2".into());
+    host.doc.collab.pending_edit = Some("2".into());
     host.net.as_ref().unwrap().request_lock(0, 0, 0, "H");
     until(&mut host, &mut guest, |h, g| {
-        h.my_lock == Some((0, 0, 0)) && g.locks.is_locked_by_other(0, 0, 0, 2)
+        h.doc.collab.my_lock == Some((0, 0, 0)) && g.doc.collab.locks.is_locked_by_other(0, 0, 0, 2)
     });
     assert!(!guest.move_axis_headers(true, 0, 1, 3));
     assert!(
@@ -1412,14 +1412,14 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
         guest.status
     );
     host.editing = None;
-    host.pending_edit = None;
+    host.doc.collab.pending_edit = None;
     host.edit_sel = None;
     host.edit_sheet = None;
-    host.my_lock = None;
-    host.locks.release(0, 0, 0, 1);
+    host.doc.collab.my_lock = None;
+    host.doc.collab.locks.release(0, 0, 0, 1);
     host.net.as_ref().unwrap().release_lock(0, 0, 0);
     until(&mut host, &mut guest, |h, g| {
-        !h.locks.is_locked_by_other(0, 0, 0, 2) && !g.locks.is_locked_by_other(0, 0, 0, 2)
+        !h.doc.collab.locks.is_locked_by_other(0, 0, 0, 2) && !g.doc.collab.locks.is_locked_by_other(0, 0, 0, 2)
     });
 
     // Place a remote cursor on row 0 from host so we verify cursor permutation too.
@@ -1434,7 +1434,7 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
         end_col: Some(0),
     });
     until(&mut host, &mut guest, |_, g| {
-        g.remote.get(&1).is_some_and(|c| c.3 == 0 && c.4 == 0)
+        g.doc.collab.remote.get(&1).is_some_and(|c| c.3 == 0 && c.4 == 0)
     });
 
     // 2) Guest executes move_axis_headers (move row 0 before drop=3 -> ends up at row 2!).
@@ -1448,10 +1448,10 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
     });
     assert!(host.wb.coord_epoch() > host_epoch_before);
     assert!(guest.wb.coord_epoch() > guest_epoch_before);
-    assert!(guest.shift_intro.applied_seq > 0);
-    assert!(host.shift_intro.applied_seq > 0);
+    assert!(guest.doc.collab.shift_intro.applied_seq > 0);
+    assert!(host.doc.collab.shift_intro.applied_seq > 0);
     // Remote cursor on row 0 moved to row 2 on guest.
-    assert_eq!(guest.remote.get(&1).map(|c| (c.3, c.4)), Some((2, 0)));
+    assert_eq!(guest.doc.collab.remote.get(&1).map(|c| (c.3, c.4)), Some((2, 0)));
 
     for peer in [&host, &guest] {
         let sh = peer.wb.sheet(0);
@@ -1478,7 +1478,7 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
             shift_seq: 0,
         },
     };
-    guest.rejoin_outbox = Some((
+    guest.doc.collab.rejoin_outbox = Some((
         guest.doc_uid,
         vec![sheetcore::sync::Op {
             site: 2,
@@ -1490,18 +1490,18 @@ fn phase5_tx_room_axis_permute_converges_and_fences_locks_and_rejoin_outbox() {
             formula: None,
         }],
     ));
-    guest.rejoin_outbox_meta = Some(crate::cell_shift::RejoinOutboxMeta {
+    guest.doc.collab.rejoin_outbox_meta = Some(crate::cell_shift::RejoinOutboxMeta {
         doc_uid: guest.doc_uid,
         coord: stale_coord,
     });
     assert_eq!(guest.discard_stale_rejoin_outboxes(), 1);
-    assert!(guest.rejoin_outbox.is_none());
+    assert!(guest.doc.collab.rejoin_outbox.is_none());
 
     // 4) Late joiner receives full authoritative post-permute state.
     let mut late = late_join(&env, &guest, baseline);
     until(&mut host, &mut late, |_, l| {
-        l.joined_doc
-            && !l.in_snapshot
+        l.doc.collab.joined_doc
+            && !l.doc.collab.in_snapshot
             && l.wb.sheet(0).value(2, 0) == Value::Number(2.0)
             && l.wb.sheet(0).value(3, 1) == Value::Number(21.0)
             && l.wb.sheet(0).sparklines.first().is_some_and(|sp| sp.r == 2)
@@ -1581,8 +1581,8 @@ fn phase5_tx_room_cell_shift_updates_chart_and_sparkline_and_rejects_straddling_
     // Late joiner sees updated chart ref and shifted sparkline via CellShiftOverlay.
     let mut late = late_join(&env, &guest, baseline);
     until(&mut host, &mut late, |_, l| {
-        l.joined_doc
-            && !l.in_snapshot
+        l.doc.collab.joined_doc
+            && !l.doc.collab.in_snapshot
             && l.wb.sheet(0).charts[0].series[0].val_ref == "Sheet1!$A$3:$A$5"
             && l.wb.sheet(0).sparklines[0].r == 6
             && l.wb.sheet(0).sparklines[0].rect == (2, 0, 4, 0)
@@ -1668,11 +1668,11 @@ fn phase5_tx_room_tx_reconnect_receipt_clears_pending_structure() {
         .arm_room_tx_pending_for_test(tx_id, CellShiftPhase::Forward, patch);
     assert!(guest.net.as_ref().unwrap().pending_structure());
     guest.net.as_ref().unwrap().request_snapshot_resync();
-    until(&mut host, &mut guest, |_, g| g.room_lost);
+    until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
     until(&mut host, &mut guest, |_, g| {
-        g.joined_doc
-            && !g.in_snapshot
-            && !g.room_lost
+        g.doc.collab.joined_doc
+            && !g.doc.collab.in_snapshot
+            && !g.doc.collab.room_lost
             && g.undo.depth() == (1, 0)
             && !g.net.as_ref().unwrap().pending_structure()
     });
@@ -1911,19 +1911,19 @@ fn phase6_a1_axis_permute_late_join_restores_all_metadata_row_and_col_moves() {
     // Prime late_row's view_axes cache before snapshot completes to verify cache invalidation.
     let _ = late_row.view_axes();
     until(&mut host, &mut late_row, |_, l| {
-        l.joined_doc && !l.in_snapshot && l.shift_intro.applied_seq > 0
+        l.doc.collab.joined_doc && !l.doc.collab.in_snapshot && l.doc.collab.shift_intro.applied_seq > 0
     });
-    assert!(!late_row.snapshot_is_delta);
+    assert!(!late_row.doc.collab.snapshot_is_delta);
     assert_eq!(late_row.wb.sheet(0).tables[0].range, (2, 0, 3, 1));
     assert!((late_row.wb.sheet(0).rows.size(2) - 60.0).abs() < 1e-4);
     assert_phase6_a1_metadata_matches_host(&host, &late_row, "late-join-after-row-move");
 
     // 2) Column move: move cols 0..=1 before drop=4 -> Table1 A3:B4 moves to C3:D4, col 0 width 140 -> col 2.
-    let prev_seq = host.shift_intro.applied_seq;
+    let prev_seq = host.doc.collab.shift_intro.applied_seq;
     assert!(guest.move_axis_headers(false, 0, 2, 4), "{}", guest.status);
     until(&mut host, &mut guest, |h, g| {
-        h.shift_intro.applied_seq > prev_seq
-            && g.shift_intro.applied_seq > prev_seq
+        h.doc.collab.shift_intro.applied_seq > prev_seq
+            && g.doc.collab.shift_intro.applied_seq > prev_seq
             && h.wb.sheet(0).tables[0].range == (2, 2, 3, 3)
             && g.wb.sheet(0).tables[0].range == (2, 2, 3, 3)
             && !g.net.as_ref().unwrap().pending_structure()
@@ -1940,13 +1940,13 @@ fn phase6_a1_axis_permute_late_join_restores_all_metadata_row_and_col_moves() {
         seed_phase6_a1_rich_metadata_baseline(&mut app.wb);
         let addr = &guest.net.as_ref().unwrap().addr;
         app.net = Some(crate::net::join(4, "LateCol".into(), "doc".into(), addr, "sort".into()).unwrap());
-        app.peer = Some(sheetcore::sync::Peer::new(4));
+        app.doc.collab.peer = Some(sheetcore::sync::Peer::new(4));
         app.undo.set_site(4);
         app
     };
     let _ = late_col.view_axes();
     until(&mut host, &mut late_col, |_, l| {
-        l.joined_doc && !l.in_snapshot && l.shift_intro.applied_seq > prev_seq
+        l.doc.collab.joined_doc && !l.doc.collab.in_snapshot && l.doc.collab.shift_intro.applied_seq > prev_seq
     });
     assert_eq!(late_col.wb.sheet(0).tables[0].range, (2, 2, 3, 3));
     assert!((late_col.wb.sheet(0).rows.size(2) - 60.0).abs() < 1e-4);
@@ -1974,7 +1974,7 @@ fn phase6_a1_axis_permute_reconnect_full_and_delta_converges_all_metadata() {
         } else {
             guest.net.as_ref().unwrap().disconnect_socket_for_test();
         }
-        until(&mut host, &mut guest, |_, g| g.room_lost);
+        until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
         // Host commits AxisPermute (rows 0..=1 -> rows 2..=3) while guest is offline.
         assert!(host.move_axis_headers(true, 0, 2, 4), "{}", host.status);
@@ -1982,14 +1982,14 @@ fn phase6_a1_axis_permute_reconnect_full_and_delta_converges_all_metadata() {
             h.wb.sheet(0).tables[0].range == (2, 0, 3, 1)
                 && !h.net.as_ref().unwrap().pending_structure()
         });
-        let permute_seq = host.shift_intro.applied_seq;
+        let permute_seq = host.doc.collab.shift_intro.applied_seq;
         assert!(permute_seq > 0);
 
         until(&mut host, &mut guest, |_, g| {
-            g.joined_doc
-                && !g.in_snapshot
-                && !g.room_lost
-                && g.shift_intro.applied_seq >= permute_seq
+            g.doc.collab.joined_doc
+                && !g.doc.collab.in_snapshot
+                && !g.doc.collab.room_lost
+                && g.doc.collab.shift_intro.applied_seq >= permute_seq
         });
         assert!(
             guest.pivot_ui.options_pivot_id.is_none(),
@@ -2018,14 +2018,14 @@ fn phase6_a1_axis_permute_reconnect_full_and_delta_converges_all_metadata() {
     until(&mut host, &mut guest, |h, g| {
         h.wb.sheet(0).tables[0].range == (2, 0, 3, 1)
             && g.wb.sheet(0).tables[0].range == (2, 0, 3, 1)
-            && g.shift_intro.applied_seq == h.shift_intro.applied_seq
-            && g.shift_intro.applied_seq > 0
+            && g.doc.collab.shift_intro.applied_seq == h.doc.collab.shift_intro.applied_seq
+            && g.doc.collab.shift_intro.applied_seq > 0
     });
     // Prime guest's cached view_axes at height 60.0.
     assert!((guest.view_axes().1.size(2) - 60.0).abs() < 1e-4);
 
     guest.net.as_ref().unwrap().disconnect_socket_for_test();
-    until(&mut host, &mut guest, |_, g| g.room_lost);
+    until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
     // Host mutates a cell + row 2 height to 85.0 + freeze pane while guest is disconnected.
     host.wb.sheet_mut(0).set(
@@ -2041,13 +2041,13 @@ fn phase6_a1_axis_permute_reconnect_full_and_delta_converges_all_metadata() {
     host.broadcast_cells(&[(0, 5, 0)]);
 
     until(&mut host, &mut guest, |_, g| {
-        g.joined_doc
-            && !g.in_snapshot
-            && !g.room_lost
+        g.doc.collab.joined_doc
+            && !g.doc.collab.in_snapshot
+            && !g.doc.collab.room_lost
             && g.wb.sheet(0).value(5, 0) == Value::Number(555.0)
     });
     assert!(
-        guest.snapshot_is_delta,
+        guest.doc.collab.snapshot_is_delta,
         "post-permute brief disconnect must exercise true delta snapshot path"
     );
     assert!((guest.wb.sheet(0).rows.size(2) - 85.0).abs() < 1e-4);
@@ -2283,7 +2283,7 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     let red = [235, 30, 30];
 
     guest.net.as_ref().unwrap().disconnect_socket_for_test();
-    until(&mut host, &mut guest, |_, g| g.room_lost);
+    until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
     // Make offline unacknowledged edits: numeric cell + formula cell + style + merge.
     let val_cell = Cell {
@@ -2294,9 +2294,9 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
         value: Value::Number(4.0),
         formula: Some("=A1*2".into()),
     };
-    let _ = guest.peer.as_mut().unwrap().local_set(0, 6, 1, &val_cell);
+    let _ = guest.doc.collab.peer.as_mut().unwrap().local_set(0, 6, 1, &val_cell);
     guest.wb.sheet_mut(0).set(6, 1, val_cell);
-    let _ = guest.peer.as_mut().unwrap().local_set(0, 6, 2, &formula_cell);
+    let _ = guest.doc.collab.peer.as_mut().unwrap().local_set(0, 6, 2, &formula_cell);
     guest.wb.sheet_mut(0).set(6, 2, formula_cell);
     guest.sel = (6, 1);
     guest.sel_end = (6, 1);
@@ -2310,14 +2310,14 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     host.sel_end = (1, 0);
     host.shift_cells(true, false);
     until(&mut host, &mut guest, |h, _| {
-        h.wb.sheet(0).value(2, 0) == Value::Number(1.0) && h.shift_intro.applied_seq > 0
+        h.wb.sheet(0).value(2, 0) == Value::Number(1.0) && h.doc.collab.shift_intro.applied_seq > 0
     });
 
     until(&mut host, &mut guest, |_, g| {
-        g.joined_doc
-            && !g.in_snapshot
-            && !g.room_lost
-            && g.shift_intro.applied_seq > 0
+        g.doc.collab.joined_doc
+            && !g.doc.collab.in_snapshot
+            && !g.doc.collab.room_lost
+            && g.doc.collab.shift_intro.applied_seq > 0
             && g.status.contains("已取消断线前未确认")
     });
     for _ in 0..10 {
@@ -2344,10 +2344,10 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     );
 
     // 2) Cancelled offline edits are preserved & deduplicated in `cancelled_offline_drafts`.
-    assert_eq!(guest.cancelled_offline_drafts.len(), 3);
-    assert_eq!(guest.cancelled_offline_drafts_dropped, 0);
+    assert_eq!(guest.doc.collab.cancelled_offline_drafts.len(), 3);
+    assert_eq!(guest.doc.collab.cancelled_offline_drafts_dropped, 0);
     let b7 = guest
-        .cancelled_offline_drafts
+        .doc.collab.cancelled_offline_drafts
         .iter()
         .find(|d| (d.sheet, d.row, d.col, d.merge_rect) == (0, 6, 1, None))
         .expect("missing B7 value+style draft");
@@ -2363,7 +2363,7 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     assert!(b7.style_changed);
 
     let c7 = guest
-        .cancelled_offline_drafts
+        .doc.collab.cancelled_offline_drafts
         .iter()
         .find(|d| (d.sheet, d.row, d.col, d.merge_rect) == (0, 6, 2, None))
         .expect("missing C7 formula draft");
@@ -2378,7 +2378,7 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     assert!(!c7.style_changed);
 
     let m = guest
-        .cancelled_offline_drafts
+        .doc.collab.cancelled_offline_drafts
         .iter()
         .find(|d| d.merge_rect == Some((7, 1, 7, 2)))
         .expect("missing B8:C8 merge draft");
@@ -2401,8 +2401,8 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
 
     // 4) Switching / opening a new document tab clears cancelled_offline_drafts.
     guest.open_in_new_tab(std::path::PathBuf::new());
-    assert!(guest.cancelled_offline_drafts.is_empty());
-    assert_eq!(guest.cancelled_offline_drafts_dropped, 0);
+    assert!(guest.doc.collab.cancelled_offline_drafts.is_empty());
+    assert_eq!(guest.doc.collab.cancelled_offline_drafts_dropped, 0);
     assert!(guest.export_cancelled_offline_drafts_tsv().is_empty());
 }
 
@@ -2598,7 +2598,7 @@ fn phase7_r1_same_batch_full_snapshot_with_structural_history_and_v1_overlay_no_
         )
         .unwrap(),
     );
-    guest.peer = Some(Peer::new(2));
+    guest.doc.collab.peer = Some(Peer::new(2));
     guest.undo.set_site(2);
 
     // Enqueue Welcome + StructuralHistory + Ops + v1 TxOverlay + SnapshotDone in ONE poll_net batch.
@@ -2620,7 +2620,7 @@ fn phase7_r1_same_batch_full_snapshot_with_structural_history_and_v1_overlay_no_
 
     // Run the EXACT real UI frame order: poll_net -> poll_open -> poll_reorder -> sync_history.
     tick_ui_frame(&mut guest);
-    assert!(guest.joined_doc && !guest.in_snapshot);
+    assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot);
     assert_eq!(guest.wb.sheet(0).tables[0].range, (1, 0, 2, 1), "Table1 must stay at A2:B3, not double-shift to A3:B4");
     assert!((guest.wb.sheet(0).rows.size(1) - 60.0).abs() < 1e-4, "row 1 height must stay 60");
     assert!((guest.wb.sheet(0).rows.size(0) - DEFAULT_ROW_H).abs() < 1e-4);
@@ -2629,8 +2629,8 @@ fn phase7_r1_same_batch_full_snapshot_with_structural_history_and_v1_overlay_no_
     assert_eq!(guest.wb.sheet(0).value(2, 1), Value::Number(100.0));
     assert_eq!(array_rect_at(guest.wb.sheet(0), 1, 3), Some((1, 3, 2, 4)));
     assert!(guest.wb.sheet(0).spilled.contains(&sheetcore::model::CellRef { row: 2, col: 4 }));
-    assert_eq!(guest.history_planted, guest.struct_history.len());
-    assert_eq!(guest.history_last_epoch, guest.wb_epoch);
+    assert_eq!(guest.doc.collab.history_planted, guest.doc.collab.struct_history.len());
+    assert_eq!(guest.doc.collab.history_last_epoch, guest.wb_epoch);
 
     // Additional UI frames must remain completely idempotent.
     for _ in 0..3 {
@@ -2657,11 +2657,11 @@ fn phase7_r1_same_batch_full_snapshot_with_structural_history_and_v1_overlay_no_
         host.poll_net();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    until_ui_frame(&mut host, &mut late, |_, l| l.joined_doc && !l.in_snapshot);
+    until_ui_frame(&mut host, &mut late, |_, l| l.doc.collab.joined_doc && !l.doc.collab.in_snapshot);
     for _ in 0..3 {
         tick_ui_frame(&mut late);
     }
-    assert!(!late.snapshot_is_delta);
+    assert!(!late.doc.collab.snapshot_is_delta);
     assert_eq!(late.wb.sheet(0).tables[0].range, (1, 0, 2, 1));
     assert!((late.wb.sheet(0).rows.size(1) - 60.0).abs() < 1e-4);
     assert!((late.wb.sheet(0).rows.size(2) - DEFAULT_ROW_H).abs() < 1e-4);
@@ -2735,7 +2735,7 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             )
             .unwrap(),
         );
-        guest.peer = Some(Peer::new(2));
+        guest.doc.collab.peer = Some(Peer::new(2));
         guest.undo.set_site(2);
 
         // Frame 1: Welcome + StructuralHistory arrive BEFORE SnapshotDone.
@@ -2752,7 +2752,7 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             )]));
         }
         tick_ui_frame(&mut guest);
-        assert!(guest.in_snapshot, "{label}: still in snapshot on frame 1");
+        assert!(guest.doc.collab.in_snapshot, "{label}: still in snapshot on frame 1");
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (0, 0, 1, 1),
@@ -2762,7 +2762,7 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             (guest.wb.sheet(0).rows.size(0) - 60.0).abs() < 1e-4,
             "{label}: row height must not shift prematurely in frame 1"
         );
-        assert_eq!(guest.history_planted, 0, "{label}: history must stay unplanted until SnapshotDone");
+        assert_eq!(guest.doc.collab.history_planted, 0, "{label}: history must stay unplanted until SnapshotDone");
 
         // Frame 2: Ops + optional overlay + SnapshotDone arrive.
         {
@@ -2777,7 +2777,7 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             net.inject_event_for_test(crate::net::NetEvent::SnapshotDone);
         }
         tick_ui_frame(&mut guest);
-        assert!(guest.joined_doc && !guest.in_snapshot, "{label}: snapshot settled");
+        assert!(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot, "{label}: snapshot settled");
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (1, 0, 2, 1),
@@ -2801,7 +2801,7 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
             Some((1, 3, 2, 4)),
             "{label}: array range must shift exactly once"
         );
-        assert_eq!(guest.history_planted, guest.struct_history.len());
+        assert_eq!(guest.doc.collab.history_planted, guest.doc.collab.struct_history.len());
 
         // Frame 3: subsequent UI ticks must never shift again.
         for _ in 0..3 {
@@ -2830,7 +2830,7 @@ fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_
 
     // 2) Force full rejoin while host performs another InsertRows + an AxisPermute.
     guest.net.as_ref().unwrap().request_snapshot_resync();
-    until_ui_frame(&mut host, &mut guest, |_, g| g.room_lost);
+    until_ui_frame(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
 
     host.structural(Structural::InsertRows { at: 0, n: 1 });
     assert_eq!(host.wb.sheet(0).tables[0].range, (2, 0, 3, 1));
@@ -2841,28 +2841,28 @@ fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_
         h.wb.sheet(0).tables[0].range == (4, 0, 5, 1)
             && !h.net.as_ref().unwrap().pending_structure()
     });
-    let permute_seq = host.shift_intro.applied_seq;
+    let permute_seq = host.doc.collab.shift_intro.applied_seq;
     assert!(permute_seq > 0);
     assert!((host.wb.sheet(0).rows.size(4) - 60.0).abs() < 1e-4);
 
     // Wait for guest's full rejoin to settle under real UI frame order.
     until_ui_frame(&mut host, &mut guest, |_, g| {
-        g.joined_doc
-            && !g.in_snapshot
-            && !g.room_lost
-            && g.shift_intro.applied_seq >= permute_seq
+        g.doc.collab.joined_doc
+            && !g.doc.collab.in_snapshot
+            && !g.doc.collab.room_lost
+            && g.doc.collab.shift_intro.applied_seq >= permute_seq
     });
     for _ in 0..4 {
         tick_ui_frame(&mut guest);
     }
-    assert!(!guest.snapshot_is_delta);
+    assert!(!guest.doc.collab.snapshot_is_delta);
     assert_eq!(guest.wb.sheet(0).tables[0].range, (4, 0, 5, 1));
     assert!((guest.wb.sheet(0).rows.size(4) - 60.0).abs() < 1e-4);
-    assert_eq!(guest.history_planted, guest.struct_history.len());
+    assert_eq!(guest.doc.collab.history_planted, guest.doc.collab.struct_history.len());
     assert_phase6_a1_metadata_matches_host(&host, &guest, "after-full-rejoin-structural-and-permute");
 
     // 3) Live Structural op AFTER SnapshotDone must shift ONCE and advance history_planted.
-    let planted_before = guest.history_planted;
+    let planted_before = guest.doc.collab.history_planted;
     host.structural(Structural::InsertRows { at: 0, n: 1 });
     until_ui_frame(&mut host, &mut guest, |h, g| {
         h.wb.sheet(0).tables[0].range == (5, 0, 6, 1)
@@ -2873,8 +2873,8 @@ fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_
     }
     assert_eq!(guest.wb.sheet(0).tables[0].range, (5, 0, 6, 1));
     assert!((guest.wb.sheet(0).rows.size(5) - 60.0).abs() < 1e-4);
-    assert_eq!(guest.history_planted, planted_before + 1);
-    assert_eq!(guest.history_planted, guest.struct_history.len());
+    assert_eq!(guest.doc.collab.history_planted, planted_before + 1);
+    assert_eq!(guest.doc.collab.history_planted, guest.doc.collab.struct_history.len());
     assert_phase6_a1_metadata_matches_host(&host, &guest, "after-post-rejoin-live-insert");
 }
 
@@ -2929,9 +2929,9 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
         app.archive_cancelled_offline_op("room-1".into(), ep1, &op_clear, "工作表坐标已改变".into()),
         DraftArchiveOutcome::Updated
     );
-    assert_eq!(app.cancelled_offline_drafts.len(), 1);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts.len(), 1);
     assert_eq!(
-        app.cancelled_offline_drafts[0].value,
+        app.doc.collab.cancelled_offline_drafts[0].value,
         CancelledDraftValue::Cleared
     );
 
@@ -2953,10 +2953,10 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
         DraftArchiveOutcome::Updated
     );
     assert_eq!(
-        app.cancelled_offline_drafts[0].value,
+        app.doc.collab.cancelled_offline_drafts[0].value,
         CancelledDraftValue::Cleared
     );
-    assert!(app.cancelled_offline_drafts[0].style_changed);
+    assert!(app.doc.collab.cancelled_offline_drafts[0].style_changed);
 
     assert_eq!(
         app.push_cancelled_offline_draft(CancelledOfflineDraft {
@@ -2994,15 +2994,15 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
         DraftArchiveOutcome::Updated
     );
     assert_eq!(
-        app.cancelled_offline_drafts[1].value,
+        app.doc.collab.cancelled_offline_drafts[1].value,
         CancelledDraftValue::Value {
             display: "42".into(),
             formula: Some("=21*2".into()),
         }
     );
-    assert!(app.cancelled_offline_drafts[1].style_changed);
+    assert!(app.doc.collab.cancelled_offline_drafts[1].style_changed);
     assert_eq!(
-        app.cancelled_offline_drafts[1].merge_rect,
+        app.doc.collab.cancelled_offline_drafts[1].merge_rect,
         Some((1, 0, 1, 1))
     );
 
@@ -3060,8 +3060,8 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
         }),
         DraftArchiveOutcome::Stored
     );
-    assert_eq!(app.cancelled_offline_drafts.len(), 5);
-    assert_eq!(app.cancelled_offline_drafts_dropped, 0);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts.len(), 5);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 0);
 
     let tsv = app.export_cancelled_offline_drafts_tsv();
     assert!(tsv.contains("坐标纪元"), "TSV header must include coord_epoch column: {tsv}");
@@ -3074,8 +3074,8 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
 
     // 4) 10,001 distinct drafts: 10,000 retained + 1 dropped/truncated surfaced in UI & TSV.
     app.clear_cancelled_offline_drafts();
-    assert!(app.cancelled_offline_drafts.is_empty());
-    assert_eq!(app.cancelled_offline_drafts_dropped, 0);
+    assert!(app.doc.collab.cancelled_offline_drafts.is_empty());
+    assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 0);
 
     for i in 0..(MAX_CANCELLED_OFFLINE_DRAFTS + 1) {
         let outcome = app.push_cancelled_offline_draft(CancelledOfflineDraft {
@@ -3100,8 +3100,8 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
             assert_eq!(outcome, DraftArchiveOutcome::Truncated);
         }
     }
-    assert_eq!(app.cancelled_offline_drafts.len(), MAX_CANCELLED_OFFLINE_DRAFTS);
-    assert_eq!(app.cancelled_offline_drafts_dropped, 1);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts.len(), MAX_CANCELLED_OFFLINE_DRAFTS);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 1);
 
     // Updating an already-retained coordinate while at capacity succeeds without incrementing dropped.
     assert_eq!(
@@ -3120,10 +3120,10 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
         }),
         DraftArchiveOutcome::Updated
     );
-    assert_eq!(app.cancelled_offline_drafts.len(), MAX_CANCELLED_OFFLINE_DRAFTS);
-    assert_eq!(app.cancelled_offline_drafts_dropped, 1);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts.len(), MAX_CANCELLED_OFFLINE_DRAFTS);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 1);
     assert_eq!(
-        app.cancelled_offline_drafts[0].value,
+        app.doc.collab.cancelled_offline_drafts[0].value,
         CancelledDraftValue::Cleared
     );
 
@@ -3152,8 +3152,8 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
     );
 
     app.clear_cancelled_offline_drafts();
-    assert!(app.cancelled_offline_drafts.is_empty());
-    assert_eq!(app.cancelled_offline_drafts_dropped, 0);
+    assert!(app.doc.collab.cancelled_offline_drafts.is_empty());
+    assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 0);
 }
 
 #[test]
@@ -3302,11 +3302,11 @@ fn phase7_f2_new_guest_against_legacy_host_gates_axis_permute_and_handles_v0_sna
         )
         .unwrap(),
     );
-    guest.peer = Some(Peer::new(2));
+    guest.doc.collab.peer = Some(Peer::new(2));
     guest.undo.set_site(2);
 
     let start = std::time::Instant::now();
-    while !(guest.joined_doc && !guest.in_snapshot) {
+    while !(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot) {
         tick_ui_frame(&mut guest);
         assert!(start.elapsed().as_secs() < 5, "status={}", guest.status);
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3408,7 +3408,7 @@ fn phase7_r3_app_ai_rich_only_cell_batch_remote_edit_leave_session_undo_skips_cl
             let sh = app.wb.sheet_mut(0);
             sh.set(0, 0, initial.clone());
             sh.rich.insert((0, 0), a1_runs.clone());
-            if let Some(peer) = app.peer.as_mut() {
+            if let Some(peer) = app.doc.collab.peer.as_mut() {
                 peer.seed_cell(0, 0, 0, &initial);
             }
         }
@@ -3447,9 +3447,9 @@ fn phase7_r3_app_ai_rich_only_cell_batch_remote_edit_leave_session_undo_skips_cl
         assert_eq!(guest.undo.depth().0, 1, "{label}: rich-only CellBatch recorded");
 
         // Let host observe guest's AI write so host's LWW clock advances past guest's op.
-        let guest_ts = guest.peer.as_ref().unwrap().clock;
+        let guest_ts = guest.doc.collab.peer.as_ref().unwrap().clock;
         until(&mut host, &mut guest, |h, _| {
-            h.peer.as_ref().unwrap().clock >= guest_ts
+            h.doc.collab.peer.as_ref().unwrap().clock >= guest_ts
         });
 
         // 2) Remote peer (host) edits A1 to `peer_cell` and broadcasts it to guest.
@@ -3551,7 +3551,7 @@ fn phase7_r1_aborted_snapshot_denied_or_disconnected_clears_struct_history() {
             )
             .unwrap(),
         );
-        guest.peer = Some(Peer::new(2));
+        guest.doc.collab.peer = Some(Peer::new(2));
         guest.undo.set_site(2);
 
         // Enqueue Welcome -> StructuralHistory -> CellShiftOverlay -> abort (Denied or Disconnected)
@@ -3579,15 +3579,15 @@ fn phase7_r1_aborted_snapshot_denied_or_disconnected_clears_struct_history() {
         }
 
         tick_ui_frame(&mut guest);
-        assert!(!guest.in_snapshot, "{abort_kind}: in_snapshot must clear");
-        assert!(!guest.joined_doc, "{abort_kind}: joined_doc must stay false");
+        assert!(!guest.doc.collab.in_snapshot, "{abort_kind}: in_snapshot must clear");
+        assert!(!guest.doc.collab.joined_doc, "{abort_kind}: joined_doc must stay false");
         assert!(
-            guest.struct_history.is_empty(),
+            guest.doc.collab.struct_history.is_empty(),
             "{abort_kind}: aborted snapshot must clear struct_history"
         );
-        assert_eq!(guest.history_planted, 0);
-        assert!(guest.shift_intro.overlay.is_none());
-        assert_eq!(guest.shift_intro.baseline_struct_rev, 0);
+        assert_eq!(guest.doc.collab.history_planted, 0);
+        assert!(guest.doc.collab.shift_intro.overlay.is_none());
+        assert_eq!(guest.doc.collab.shift_intro.baseline_struct_rev, 0);
         assert_eq!(
             guest.wb.sheet(0).tables[0].range,
             (0, 0, 1, 1),
@@ -3670,7 +3670,7 @@ fn conditional_paste_room_copies_cuts_undo_redo_and_late_join() {
         assert_eq!(guest.undo.depth().0, initial.0 + 1);
         if cut {
             let mut late = late_join(&env, &guest, baseline);
-            until(&mut host, &mut late, |_, l| l.joined_doc && pasted(l));
+            until(&mut host, &mut late, |_, l| l.doc.collab.joined_doc && pasted(l));
         }
         assert!(guest.apply_undo(false), "{}", guest.status);
         until(&mut host, &mut guest, |h, g| {
@@ -3713,7 +3713,7 @@ fn conditional_paste_room_retains_offline_request_across_reconnect() {
         });
     });
     guest.net.as_ref().unwrap().disconnect_socket_for_test();
-    guest.room_lost = true;
+    guest.doc.collab.room_lost = true;
     guest.sel = (0, 0);
     guest.sel_end = guest.sel;
     guest.clip_copy(false, &eframe::egui::Context::default());
@@ -3722,7 +3722,7 @@ fn conditional_paste_room_retains_offline_request_across_reconnect() {
     guest.sel_end = guest.sel;
     guest.clip_paste(false, text);
     assert!(
-        !guest.shift_intro.conditional_queue.is_empty(),
+        !guest.doc.collab.shift_intro.conditional_queue.is_empty(),
         "{}",
         guest.status
     );
@@ -3734,7 +3734,7 @@ fn conditional_paste_room_retains_offline_request_across_reconnect() {
         guest.poll_net();
         if [&host, &guest].into_iter().all(|a| {
             a.wb.sheet(0).value(3, 2) == Value::Number(2.) && a.wb.sheet(0).cf.blocks.len() == 2
-        }) && guest.shift_intro.conditional_queue.is_empty()
+        }) && guest.doc.collab.shift_intro.conditional_queue.is_empty()
         {
             break;
         }
@@ -3744,14 +3744,14 @@ fn conditional_paste_room_retains_offline_request_across_reconnect() {
             host.status,
             guest.status,
             guest
-                .shift_intro
+                .doc.collab.shift_intro
                 .conditional_queue
                 .front()
                 .map(|q| q.test_state()),
             guest.current_outbox_coord(),
-            guest.joined_doc,
-            guest.in_snapshot,
-            guest.room_lost,
+            guest.doc.collab.joined_doc,
+            guest.doc.collab.in_snapshot,
+            guest.doc.collab.room_lost,
             guest.net.as_ref().is_some_and(|n| n.pending_structure()),
             host.wb.sheet(0).value(3, 2),
             guest.wb.sheet(0).value(3, 2)
@@ -3759,10 +3759,10 @@ fn conditional_paste_room_retains_offline_request_across_reconnect() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     guest.net.as_ref().unwrap().disconnect_socket_for_test();
-    guest.room_lost=true;
+    guest.doc.collab.room_lost=true;
     assert!(guest.apply_undo(false),"{}",guest.status);
     assert_eq!(guest.wb.sheet(0).value(3,2),Value::Number(2.));
-    until(&mut host,&mut guest,|h,g|g.shift_intro.conditional_queue.is_empty() && [h,g].into_iter().all(|v|v.wb.sheet(0).value(3,2)==Value::Empty && v.wb.sheet(0).cf.blocks.len()==1));
+    until(&mut host,&mut guest,|h,g|g.doc.collab.shift_intro.conditional_queue.is_empty() && [h,g].into_iter().all(|v|v.wb.sheet(0).value(3,2)==Value::Empty && v.wb.sheet(0).cf.blocks.len()==1));
 
 }
 
@@ -3995,7 +3995,7 @@ fn room_table_growth_and_cell_images_converge_on_live_peers_undo_and_late_join()
     until(&mut host, &mut guest, |h, g| has_image(h) && has_image(g));
     let mut late = late_join(&env, &guest, |_| {});
     until(&mut host, &mut late, |_, l| {
-        l.joined_doc && grown(l) && has_image(l)
+        l.doc.collab.joined_doc && grown(l) && has_image(l)
     });
     let saved = env.path("guest-copy.xlsx");
     sheetcore::xlsx::save_atomic(&saved, &late.wb).unwrap();
@@ -4055,7 +4055,7 @@ fn room_image_catalog_converges_when_selector_changes_after_late_join() {
     });
     let mut late = late_join(&env, &guest, |_| {});
     until(&mut host, &mut late, |_, l| {
-        l.joined_doc && selected(l, "ID_first")
+        l.doc.collab.joined_doc && selected(l, "ID_first")
     });
     assert!(late.wb.cell_image_catalog.contains("ID_second"));
     guest.sel = (6, 3);
@@ -4087,10 +4087,10 @@ fn room_image_redo_after_local_undo_sends_only_on_explicit_redo() {
     let mut peer=Peer::new(1);
     peer.seed_workbook(&host.wb);
     net.seed_snapshot(&peer,&host.wb,Cursor {site:1,name:"Host".into(),color:1,sheet:0,row:0,col:0,end_row:None,end_col:None});
-    host.net=Some(net); host.peer=Some(peer); host.undo.begin_host_history(1);
+    host.net=Some(net); host.doc.collab.peer=Some(peer); host.undo.begin_host_history(1);
     guest.net=Some(crate::net::join(2,"Guest".into(),"doc".into(),&format!("127.0.0.1:{port}"),"sort".into()).unwrap());
-    guest.peer=Some(Peer::new(2)); guest.undo.set_site(2);
-    until(&mut host,&mut guest,|_,g|g.joined_doc && !g.in_snapshot);
+    guest.doc.collab.peer=Some(Peer::new(2)); guest.undo.set_site(2);
+    until(&mut host,&mut guest,|_,g|g.doc.collab.joined_doc && !g.doc.collab.in_snapshot);
     assert!(guest.wb.cell_images.is_empty());
     assert!(host.apply_undo(true),"{}",host.status);
     until(&mut host,&mut guest,|h,g| h.wb.cell_image_catalog.len()==1 && g.wb.cell_image_catalog==h.wb.cell_image_catalog);
@@ -4174,7 +4174,7 @@ fn room_data_validation_set_copy_paste_whole_column_fill_move_and_undo_converge(
     });
     let mut late = late_join(&env, &guest, |_| {});
     until(&mut host, &mut late, |h, l| {
-        l.joined_doc && !l.in_snapshot && l.wb.sheet(0).dv == h.wb.sheet(0).dv
+        l.doc.collab.joined_doc && !l.doc.collab.in_snapshot && l.wb.sheet(0).dv == h.wb.sheet(0).dv
     });
 }
 
@@ -4186,7 +4186,7 @@ fn room_data_validation_edits_keep_host_receipt_covered_and_delegated_save_clear
     let env = crate::test_env::TestEnv::new("room-dv-delegated-save");
     let (mut host, mut guest) = sort_apps(&env);
     let guest_path = guest.wb.path.clone().expect("guest path");
-    guest.shared_client_source = Some((guest.doc_uid, guest_path));
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, guest_path));
 
     let rule = DataValidation {
         ranges: vec![(11, 14, 11, 14)],
@@ -4247,7 +4247,7 @@ fn room_data_validation_edits_keep_host_receipt_covered_and_delegated_save_clear
     assert!(guest.wb.dirty);
     guest.save(false);
     assert!(
-        guest.delegated_save_pending.is_some(),
+        guest.doc.collab.delegated_save_pending.is_some(),
         "delegated save should be pending, status={}",
         guest.status
     );
@@ -4255,7 +4255,7 @@ fn room_data_validation_edits_keep_host_receipt_covered_and_delegated_save_clear
     while host.wb.dirty
         || guest.wb.dirty
         || guest.wb.sheet(0).dv_dirty
-        || guest.delegated_save_pending.is_some()
+        || guest.doc.collab.delegated_save_pending.is_some()
     {
         host.poll_net();
         host.poll_save();
@@ -4266,7 +4266,7 @@ fn room_data_validation_edits_keep_host_receipt_covered_and_delegated_save_clear
             host.wb.dirty,
             guest.wb.dirty,
             guest.wb.sheet(0).dv_dirty,
-            guest.delegated_save_pending.is_some(),
+            guest.doc.collab.delegated_save_pending.is_some(),
             guest.status
         );
         std::thread::yield_now();
@@ -4278,7 +4278,7 @@ fn room_data_validation_edits_keep_host_receipt_covered_and_delegated_save_clear
     // 6) Late joiner adopting overlay with DV also records synced_validations.
     let mut late = late_join(&env, &guest, |_| {});
     until(&mut host, &mut late, |h, l| {
-        l.joined_doc && !l.in_snapshot && l.wb.sheet(0).dv == h.wb.sheet(0).dv
+        l.doc.collab.joined_doc && !l.doc.collab.in_snapshot && l.wb.sheet(0).dv == h.wb.sheet(0).dv
     });
     assert!(late.validations_synced(late.wb.sheet(0)));
     host.sel = (5, 0);

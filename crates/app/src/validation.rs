@@ -67,7 +67,7 @@ mod tests {
         assert!(app.invalid_cells.is_empty());
         app.sheet_idx = 0;
         app.refresh_invalid(&ctx);
-        app.circle_invalid = false;
+        app.doc.analysis.circle_invalid = false;
         app.refresh_invalid(&ctx);
         assert!(app.invalid_job.as_ref().is_none_or(|job| job.cancel.load(Ordering::Relaxed)));
         app.wb.sheets[0].set(900_000, 0, text("new"));
@@ -848,14 +848,14 @@ impl SheetApp {
     }
 
     pub(super) fn show_invalid(&mut self, ctx: &egui::Context) {
-        self.circle_invalid = true;
+        self.doc.analysis.circle_invalid = true;
         self.invalid_gen = u64::MAX;
         self.status = "正在检查无效数据…".into();
         self.refresh_invalid(ctx);
     }
 
     pub(super) fn refresh_invalid(&mut self, ctx: &egui::Context) {
-        if !self.circle_invalid {
+        if !self.doc.analysis.circle_invalid {
             if let Some(job) = &self.invalid_job {
                 job.cancel.store(true, Ordering::Relaxed);
                 // Keep the worker slot until a long formula or sort has returned,

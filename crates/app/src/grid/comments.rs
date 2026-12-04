@@ -16,7 +16,7 @@ impl SheetApp {
         let body_x = surface.view.x.body_start;
         let body_y = surface.view.y.body_start;
         let readonly = surface.readonly;
-        if self.split_panes.is_some() && readonly {
+        if self.doc.view.split_panes.is_some() && readonly {
             return;
         }
         if !readonly {
@@ -105,7 +105,7 @@ impl SheetApp {
         // 悬停 180ms 离开宽限、文本可选中/一键复制、点击直编、拖拽调位、长批注内部滚动条）
         let has_any_comments = has_notes
             || if readonly {
-                self.compare.as_ref().is_some_and(|(w, s, _)| !w.sheet(*s).threads.is_empty())
+                self.doc.compare.compare.as_ref().is_some_and(|(w, s, _)| !w.sheet(*s).threads.is_empty())
             } else {
                 !self.wb.sheet(self.sheet_idx).threads.is_empty()
             };
@@ -133,20 +133,20 @@ impl SheetApp {
             }
 
             let cur_sheet_id = if readonly {
-                self.compare.as_ref().map(|(w, s, _)| w.sheet(*s).identity).unwrap_or(0)
+                self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s).identity).unwrap_or(0)
             } else {
                 self.wb.sheet(self.sheet_idx).identity
             };
 
             let resolve_card = |hr: u32, hc: u32, ephemeral: bool| -> Option<CalloutCard> {
                 let sh_ref = if readonly {
-                    self.compare.as_ref().map(|(w, s, _)| w.sheet(*s))?
+                    self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))?
                 } else {
                     self.wb.sheet(self.sheet_idx)
                 };
                 let (mr1, mc1, mr2, mc2) = sh_ref.merge_at(hr, hc).unwrap_or((hr, hc, hr, hc));
                 let key = sheetcore::model::CellRef::new(mr1, mc1);
-                let pinned = !readonly && self.pinned_comments.contains(&(sh_ref.identity, key));
+                let pinned = !readonly && self.doc.comments.pinned_comments.contains(&(sh_ref.identity, key));
                 if let Some(tc) = sh_ref.threads.get(&key) {
                     return Some(CalloutCard {
                         mr1,
@@ -189,9 +189,9 @@ impl SheetApp {
                 }
             } else {
                 // 1) 单格固定常显批注
-                if !readonly && !self.pinned_comments.is_empty() {
+                if !readonly && !self.doc.comments.pinned_comments.is_empty() {
                     let mut pin_keys: Vec<(u32, u32)> = self
-                        .pinned_comments
+                        .doc.comments.pinned_comments
                         .iter()
                         .filter(|&&(sid, _)| sid == cur_sheet_id)
                         .map(|&(_, k)| (k.row, k.col))
@@ -334,7 +334,7 @@ impl SheetApp {
                 let est_box_h = (est_body_h + 52.0 + footer_h).max(58.0);
 
                 let user_offset = self
-                    .comment_card_offsets
+                    .doc.comments.comment_card_offsets
                     .get(&(cur_sheet_id, key))
                     .copied()
                     .unwrap_or(Vec2::ZERO);
@@ -755,7 +755,7 @@ impl SheetApp {
                     CalloutAction::Edit(cr, cc, anchor) => {
                         self.sel = (cr, cc);
                         self.sel_end = (cr, cc);
-                        self.extra_sel.clear();
+                        self.doc.view.extra_sel.clear();
                         self.note_hover_hold = None;
                         self.open_note_editor_at(Some(ctx), Some(anchor));
                     }
@@ -766,18 +766,18 @@ impl SheetApp {
                     CalloutAction::Delete(cr, cc) => {
                         self.sel = (cr, cc);
                         self.sel_end = (cr, cc);
-                        self.extra_sel.clear();
+                        self.doc.view.extra_sel.clear();
                         self.note_hover_hold = None;
                         self.delete_comments_in_selection("删除批注");
                         ctx.request_repaint();
                     }
                     CalloutAction::DragOffset(sid, k, delta) => {
-                        let e = self.comment_card_offsets.entry((sid, k)).or_insert(Vec2::ZERO);
+                        let e = self.doc.comments.comment_card_offsets.entry((sid, k)).or_insert(Vec2::ZERO);
                         *e += delta;
                         ctx.request_repaint();
                     }
                     CalloutAction::ResetOffset(sid, k) => {
-                        self.comment_card_offsets.remove(&(sid, k));
+                        self.doc.comments.comment_card_offsets.remove(&(sid, k));
                         ctx.request_repaint();
                     }
                     CalloutAction::ScrollJump(sid, k, to_bottom) => {

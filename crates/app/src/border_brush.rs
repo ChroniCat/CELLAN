@@ -61,7 +61,7 @@ impl SheetApp {
             self.sel,
             self.sel_end,
             self.nav_rect.take(),
-            std::mem::take(&mut self.extra_sel),
+            std::mem::take(&mut self.doc.view.extra_sel),
         );
         self.sel = (r1, c1);
         self.sel_end = (r2, c2);
@@ -83,7 +83,7 @@ impl SheetApp {
                     for c in left..=right {
                         let opposing = self.wb.styles.get(sh.style_of(r, c)).border[i ^ 1];
                         if opposing.style != 0 && opposing != pen {
-                            self.extra_sel.push((r, c, r, c));
+                            self.doc.view.extra_sel.push((r, c, r, c));
                         }
                     }
                 }
@@ -111,7 +111,7 @@ impl SheetApp {
                 }
             }
         });
-        (self.sel, self.sel_end, self.nav_rect, self.extra_sel) = previous;
+        (self.sel, self.sel_end, self.nav_rect, self.doc.view.extra_sel) = previous;
     }
 }
 

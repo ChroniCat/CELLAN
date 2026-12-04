@@ -169,7 +169,7 @@ impl SheetApp {
                     let (ar, ac) = self.note_anchor(self.sel.0, self.sel.1);
                     let key = sheetcore::model::CellRef::new(ar, ac);
                     st.checked = self.show_all_comments
-                        || self.pinned_comments.contains(&(sh.identity, key));
+                        || self.doc.comments.pinned_comments.contains(&(sh.identity, key));
                     st.tip = Some(if st.checked {
                         "当前批注已固定显示：再点一次取消固定".into()
                     } else {
@@ -192,11 +192,11 @@ impl SheetApp {
             "PrintHeadings" | "PrintHeadingsToggle" => {
                 st.checked = self.wb.sheet(self.sheet_idx).page.headings;
             }
-            "ShowGridlines" | "ViewGridlines" => st.checked = self.show_gridlines,
-            "ShowHeadings" | "ViewHeadings" => st.checked = self.show_headings,
+            "ShowGridlines" | "ViewGridlines" => st.checked = self.doc.view.show_gridlines,
+            "ShowHeadings" | "ViewHeadings" => st.checked = self.doc.view.show_headings,
             "ShowFormulaBar" => st.checked = self.show_formula_bar,
             "TextSpill" => st.checked = self.text_spill,
-            "ShowFormulas" => st.checked = self.show_formulas,
+            "ShowFormulas" => st.checked = self.doc.view.show_formulas,
             "ShowAllComments" => st.checked = self.show_all_comments,
             "CommentsPanel" => st.checked = self.comments_panel.open,
             "ExportCommentsSheet" => {
@@ -223,12 +223,12 @@ impl SheetApp {
             "FreezeFirstColumn" => {
                 st.checked = self.wb.sheet(self.sheet_idx).freeze == Some((0, 1))
             }
-            "CompareSync" => st.checked = self.compare_sync,
-            "NormalView" => st.checked = self.view_mode == 0,
-            "PageLayoutView" => st.checked = self.view_mode == 1,
-            "PageBreakPreview" => st.checked = self.view_mode == 2,
+            "CompareSync" => st.checked = self.doc.compare.compare_sync,
+            "NormalView" => st.checked = self.doc.view.view_mode == 0,
+            "PageLayoutView" => st.checked = self.doc.view.view_mode == 1,
+            "PageBreakPreview" => st.checked = self.doc.view.view_mode == 2,
             "ToggleSpotlight" => st.checked = self.prefs.spotlight,
-            "SplitPanes" | "ViewSplitPanes" => st.checked = self.split_panes.is_some(),
+            "SplitPanes" | "ViewSplitPanes" => st.checked = self.doc.view.split_panes.is_some(),
             "TableTotals" => {
                 if let Some(t) = self.table_at_sel() {
                     st.checked = t.totals_row;
@@ -242,14 +242,14 @@ impl SheetApp {
             | "AutoShare" | "AutoAutoShare" => {
                 st.visible = self.net.is_none();
                 if id == "AutoShare" || id == "AutoAutoShare" {
-                    st.checked = self.auto_share;
+                    st.checked = self.doc.collab.auto_share;
                 }
             }
             "FileOnlinePeers" | "ReviewOnlinePeers" => {
                 st.visible = self.net.is_some();
-                st.label = Some(format!("在线 {}", self.peers_list.len()));
+                st.label = Some(format!("在线 {}", self.doc.collab.peers_list.len()));
             }
-            "PromoteHost" => st.visible = self.net.is_some() && self.room_lost,
+            "PromoteHost" => st.visible = self.net.is_some() && self.doc.collab.room_lost,
             "PaperSize" => {
                 let page = &self.wb.sheet(self.sheet_idx).page;
                 st.label = Some(if page.paper == 9 {
@@ -325,7 +325,7 @@ impl SheetApp {
                 st.enabled = !p.fit_to_page;
             }
             "ZoomLevel" | "ZoomPercent" => {
-                st.text = Some(format!("{:.0}%", self.zoom * 100.0))
+                st.text = Some(format!("{:.0}%", self.doc.view.zoom * 100.0))
             }
             "ToggleFileTree" => {
                 st.label = Some(if self.tree_open {
@@ -1145,18 +1145,18 @@ impl SheetApp {
             "TracePrecedents" => self.trace_precedents(),
             "TraceDependents" => self.trace_dependents(),
             "RemoveArrows" => {
-                self.trace_arrows.clear();
-                self.cross_sheet_traces.clear();
-                self.cross_trace_popup = None;
+                self.doc.analysis.trace_arrows.clear();
+                self.doc.analysis.cross_sheet_traces.clear();
+                self.doc.analysis.cross_trace_popup = None;
                 self.status = "已移去追踪箭头".into();
             }
-            "ShowFormulas" => self.show_formulas = !self.show_formulas,
+            "ShowFormulas" => self.doc.view.show_formulas = !self.doc.view.show_formulas,
             "ErrorChecking" => self.open_error_check(),
             "EvaluateFormula" => self.open_evaluate_formula(),
             "CalculateNow" => self.recalc_all_async(),
             "CalculateSheet" => self.recalc_sheet_async(self.sheet_idx),
             "CalcAuto" => {
-                self.manual_calc = false;
+                self.doc.calc.manual_calc = false;
                 self.wb.calc_manual = false;
                 self.wb.calc_pending = false;
                 self.wb.calc_pending_sheets.clear();
@@ -1171,7 +1171,7 @@ impl SheetApp {
                     self.wb.calc_pending = true;
                     self.wb.calc_pending_sheets.extend(0..self.wb.sheets.len());
                 }
-                self.manual_calc = true;
+                self.doc.calc.manual_calc = true;
                 self.wb.calc_manual = true;
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -1481,20 +1481,20 @@ impl SheetApp {
                 self.a11y_scan();
                 self.a11y_open = true;
             }
-            "AutoShare" => self.auto_share = !self.auto_share,
+            "AutoShare" => self.doc.collab.auto_share = !self.doc.collab.auto_share,
 
             // ---------------------------------------------------- 视图
             "ShowGridlines" => {
-                self.show_gridlines = !self.show_gridlines;
+                self.doc.view.show_gridlines = !self.doc.view.show_gridlines;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.show_gridlines = self.show_gridlines;
+                sh.show_gridlines = self.doc.view.show_gridlines;
                 sh.view_dirty = true;
                 self.wb.dirty = true;
             }
             "ShowHeadings" => {
-                self.show_headings = !self.show_headings;
+                self.doc.view.show_headings = !self.doc.view.show_headings;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
-                sh.show_headings = self.show_headings;
+                sh.show_headings = self.doc.view.show_headings;
                 sh.view_dirty = true;
                 self.wb.dirty = true;
             }
@@ -1502,11 +1502,11 @@ impl SheetApp {
             "TextSpill" => self.text_spill = !self.text_spill,
             "Zoom100" => self.set_zoom(1.0),
             "ToggleFileTree" => self.tree_open = !self.tree_open,
-            "ZoomIn" => self.set_zoom(self.zoom + 0.1),
-            "ZoomOut" => self.set_zoom(self.zoom - 0.1),
+            "ZoomIn" => self.set_zoom(self.doc.view.zoom + 0.1),
+            "ZoomOut" => self.set_zoom(self.doc.view.zoom - 0.1),
             "FreezeTopRow" => {
-                self.split_panes = None;
-                self.split_scroll = egui::Vec2::ZERO;
+                self.doc.view.split_panes = None;
+                self.doc.view.split_scroll = egui::Vec2::ZERO;
                 let on = self.wb.sheet(self.sheet_idx).freeze == Some((1, 0));
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.freeze = if on { None } else { Some((1, 0)) };
@@ -1514,8 +1514,8 @@ impl SheetApp {
                 self.wb.dirty = true;
             }
             "FreezeFirstColumn" => {
-                self.split_panes = None;
-                self.split_scroll = egui::Vec2::ZERO;
+                self.doc.view.split_panes = None;
+                self.doc.view.split_scroll = egui::Vec2::ZERO;
                 let on = self.wb.sheet(self.sheet_idx).freeze == Some((0, 1));
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.freeze = if on { None } else { Some((0, 1)) };
@@ -1523,20 +1523,20 @@ impl SheetApp {
                 self.wb.dirty = true;
             }
             "ViewNew" => {
-                self.view_new = Some(format!("视图 {}", self.views.len() + 1));
+                self.view_new = Some(format!("视图 {}", self.doc.analysis.views.len() + 1));
             }
-            "ViewKeep" => match self.view_active {
+            "ViewKeep" => match self.doc.analysis.view_active {
                 Some(i) => {
-                    let name = self.views[i].name.clone();
+                    let name = self.doc.analysis.views[i].name.clone();
                     let v = self.view_capture(&name);
-                    self.views[i] = v;
-                    ui_prefs::save_views(&self.views_key(), &self.views);
+                    self.doc.analysis.views[i] = v;
+                    ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
                     self.status = format!("已保留「{name}」的当前状态");
                 }
                 None => self.status = "先切换到一个视图，再点「保留」".into(),
             },
             "ViewExit" => {
-                self.view_active = None;
+                self.doc.analysis.view_active = None;
                 self.status = "已退出工作表视图（不改变当前缩放/冻结）".into();
             }
             "ViewSwitch" => self.views_open = true,
@@ -1544,8 +1544,8 @@ impl SheetApp {
             "UnhideSheet" => self.unhide_open = true,
             "FreezePanes" => {
                 // 冻结当前单元格上方的行与左侧的列（和 Excel 的「冻结窗格」一致，与拆分互斥）
-                self.split_panes = None;
-                self.split_scroll = egui::Vec2::ZERO;
+                self.doc.view.split_panes = None;
+                self.doc.view.split_scroll = egui::Vec2::ZERO;
                 let (r, c) = self.sel;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.freeze = if r == 0 && c == 0 { None } else { Some((r, c)) };
@@ -1560,8 +1560,8 @@ impl SheetApp {
             // UI-30：旧「页面布局」菜单里的并排比较，搬到视图页签的窗口组
             "CompareBooks" => self.open_compare(),
             "CompareSync" => {
-                self.compare_sync = !self.compare_sync;
-                self.status = if self.compare_sync {
+                self.doc.compare.compare_sync = !self.doc.compare.compare_sync;
+                self.status = if self.doc.compare.compare_sync {
                     "并排比较：同步滚动已打开".into()
                 } else {
                     "并排比较：同步滚动已关闭".into()
@@ -1639,7 +1639,7 @@ impl SheetApp {
             "ZoomToSelection" => {
                 let (r1, c1, r2, c2) = self.sel_rect();
                 let (cur_cols, cur_rows) = self.view_axes();
-                let cur_z = self.zoom.clamp(0.1, 4.0);
+                let cur_z = self.doc.view.zoom.clamp(0.1, 4.0);
                 // 还原为 100% 真实可见尺寸（已自动跳过隐藏行列）
                 let w = ((cur_cols.pos(c2.saturating_add(1)) - cur_cols.pos(c1)) / cur_z).max(0.0);
                 let h = ((cur_rows.pos(r2.saturating_add(1)) - cur_rows.pos(r1)) / cur_z).max(0.0);
@@ -1653,25 +1653,25 @@ impl SheetApp {
                     let (new_cols, new_rows) = self.view_axes();
                     let fw = new_cols.pos(fx.min(16_383));
                     let fh = new_rows.pos(fy.min(1_048_575));
-                    self.scroll = egui::Vec2::new(
+                    self.doc.view.scroll = egui::Vec2::new(
                         (x0_unscaled * z - fw).max(0.0),
                         (y0_unscaled * z - fh).max(0.0),
                     );
                     self.status = format!("缩放到选定区域：{:.0}%", z * 100.0);
                 }
             }
-            "ZoomDialog" => self.zoom_dlg = Some(self.zoom),
+            "ZoomDialog" => self.zoom_dlg = Some(self.doc.view.zoom),
             "NormalView" => {
-                self.view_mode = 0;
-                self.scroll = egui::Vec2::ZERO;
+                self.doc.view.view_mode = 0;
+                self.doc.view.scroll = egui::Vec2::ZERO;
             }
             "PageLayoutView" => {
-                self.view_mode = 1;
-                self.scroll = egui::Vec2::ZERO;
+                self.doc.view.view_mode = 1;
+                self.doc.view.scroll = egui::Vec2::ZERO;
             }
             "PageBreakPreview" => {
-                self.view_mode = 2;
-                self.scroll = egui::Vec2::ZERO;
+                self.doc.view.view_mode = 2;
+                self.doc.view.scroll = egui::Vec2::ZERO;
             }
 
             // ---------------------------------------------------- 帮助
@@ -1858,7 +1858,7 @@ impl SheetApp {
             "SymStar" => self.insert_quick_symbol('★'),
             "SymCircle1" => self.insert_quick_symbol('①'),
             "DvCircleInvalid" => self.show_invalid(ctx),
-            "DvClearCircles" => { self.circle_invalid = false; self.invalid_cells.clear(); self.status = "已清除无效数据圈释".into(); }
+            "DvClearCircles" => { self.doc.analysis.circle_invalid = false; self.invalid_cells.clear(); self.status = "已清除无效数据圈释".into(); }
             "DvClearValidation" => self.clear_dv_in_sel(),
 
             // 快捷会计币种（AccountingCur:CNY / HKD / USD / NONE ...）

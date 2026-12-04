@@ -828,7 +828,7 @@ impl<'a> AiSelectionScope<'a> {
             app.sheet_idx,
             app.sel,
             app.sel_end,
-            std::mem::take(&mut app.extra_sel),
+            std::mem::take(&mut app.doc.view.extra_sel),
         );
         app.sheet_idx = si;
         app.sel = (r1, c1);
@@ -842,7 +842,7 @@ impl Drop for AiSelectionScope<'_> {
         self.app.sheet_idx = self.saved.0;
         self.app.sel = self.saved.1;
         self.app.sel_end = self.saved.2;
-        self.app.extra_sel = std::mem::take(&mut self.saved.3);
+        self.app.doc.view.extra_sel = std::mem::take(&mut self.saved.3);
     }
 }
 
@@ -1526,8 +1526,8 @@ impl SheetApp {
         let sheet_id = self.wb.sheet(si).identity;
         let (applied,skipped,errors,removed) = comment_plan::apply(self.wb.sheet_mut(si),parsed_ops,&default_author,&ts);
         for key in removed {
-            self.pinned_comments.remove(&(sheet_id,key));
-            self.comment_card_offsets.remove(&(sheet_id,key));
+            self.doc.comments.pinned_comments.remove(&(sheet_id,key));
+            self.doc.comments.comment_card_offsets.remove(&(sheet_id,key));
         }
 
         let mut note_diffs = Vec::new();
@@ -4316,7 +4316,7 @@ impl SheetApp {
                     self.switch_sheet_view(prev.sheet_idx);
                 }
                 if let Some(&(r1, c1, r2, c2)) = prev.rects.first() {
-                    self.extra_sel.clear();
+                    self.doc.view.extra_sel.clear();
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);
                     self.ensure_visible();

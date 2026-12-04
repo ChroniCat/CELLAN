@@ -78,8 +78,6 @@ pub(crate) struct PrintPreviewCache {
 pub(super) struct PageBreaks {
     source: Option<(u64, Option<(u32, u32, u32, u32)>, u64, u64, PageSetup)>,
     lines: Arc<(Vec<f32>, Vec<f32>)>,
-    /// 大批量「全部替换」在局域网协同模式下的按帧流式广播队列 `(sheet_idx, keys, cursor)`。
-    pub(crate) replace_broadcast: VecDeque<(usize, Vec<(u32, u32)>, usize)>,
     /// 系统字体按需扫描缓存键 `(doc_uid, styles_len)`，避免无新增样式时每 30 帧重复遍历样式表。
     pub(crate) last_font_scan: Option<(u64, usize)>,
     /// 连续 `Ctrl+滚轮` 缩放防抖截止时刻：滚动中字号光栅化按 5% 档位量化，停顿 90ms 后精确定位，防止撑爆字形图集。
@@ -103,7 +101,6 @@ impl Default for PageBreaks {
         Self {
             source: None,
             lines: Arc::new((Vec::new(), Vec::new())),
-            replace_broadcast: VecDeque::new(),
             last_font_scan: None,
             wheel_zoom_until: None,
             base_axes: std::cell::RefCell::new(None),
@@ -2192,7 +2189,7 @@ mod tests {
             vec![74.0, 90.0, 66.0]
         );
         app.sel = (0, 9);
-        app.locks.request(0, 999_999, 10, 2, "peer", app.lock_now());
+        app.doc.collab.locks.request(0, 999_999, 10, 2, "peer", app.lock_now());
         app.paste_special_apply_text(&ctx, None);
         assert!(app.status.contains("peer"), "{}", app.status);
         assert_eq!(app.wb.sheets[0].cols.size(9), app.wb.sheets[0].cols.size(12));
@@ -2536,7 +2533,7 @@ mod tests {
         );
 
         // Page Layout mode (`view_mode = 2`): mutating `sh.page` without bumping `doc_gen` must invalidate viewport key
-        app.view_mode = 2;
+        app.doc.view.view_mode = 2;
         run_frame(&mut app);
         let k_portrait = app.cf_inputs.grid.viewport.key.clone().unwrap();
         app.wb.sheet_mut(0).page.landscape = !app.wb.sheet(0).page.landscape;
@@ -2699,7 +2696,7 @@ mod tests {
             .expect("chart shapes still cached");
         assert_eq!(ptr1, ptr2, "chart shape Arc must be reused on hover/selection frames");
 
-        app.compare = Some((Workbook::new_blank(), 0, egui::Vec2::ZERO));
+        app.doc.compare.compare = Some((Workbook::new_blank(), 0, egui::Vec2::ZERO));
         let run_compare = |app: &mut SheetApp| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

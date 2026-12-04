@@ -398,7 +398,7 @@ fn cat1_four_way_smart_fill_and_reapply_fill_mode() {
 
     // A lease acquired after the first fill must leave the filled cells intact.
     let now = app.lock_now();
-    app.locks.request(0, 0, 0, 93, "协作者", now);
+    app.doc.collab.locks.request(0, 0, 0, 93, "协作者", now);
     app.reapply_last_fill(fill_seq::FillMode::Smart);
     assert_eq!(app.wb.sheet(0).value(3, 0).display(), "星期一");
     assert!(app.status.contains("协作者"));
@@ -430,8 +430,8 @@ fn cat1_wheel_zoom_vs_horizontal_scroll() {
     let mut app = wps_app(&ctx);
     let inside = egui::pos2(500.0, 500.0);
     wps_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(inside)], egui::Modifiers::NONE);
-    let z0 = app.zoom;
-    let s0 = app.scroll;
+    let z0 = app.doc.view.zoom;
+    let s0 = app.doc.view.scroll;
 
     // Ctrl+wheel: zoom changes, scroll stays unchanged
     let ctrl_mod = egui::Modifiers {
@@ -452,8 +452,8 @@ fn cat1_wheel_zoom_vs_horizontal_scroll() {
         ],
         ctrl_mod,
     );
-    assert!(app.zoom > z0, "Ctrl+滚轮应放大视图");
-    assert_eq!(app.scroll, s0, "Ctrl+滚轮松手前不得连带滚动网格");
+    assert!(app.doc.view.zoom > z0, "Ctrl+滚轮应放大视图");
+    assert_eq!(app.doc.view.scroll, s0, "Ctrl+滚轮松手前不得连带滚动网格");
 
     // Shift+wheel: horizontal scroll changes
     let shift_mod = egui::Modifiers {
@@ -473,7 +473,7 @@ fn cat1_wheel_zoom_vs_horizontal_scroll() {
         ],
         shift_mod,
     );
-    assert!(app.scroll.x > 0.0, "Shift+滚轮应触发横向滚动：scroll={:?}", app.scroll);
+    assert!(app.doc.view.scroll.x > 0.0, "Shift+滚轮应触发横向滚动：scroll={:?}", app.doc.view.scroll);
 }
 
 #[test]
@@ -572,15 +572,15 @@ fn cat4_spotlight_split_duplicates_merge_same_datetime_and_paste_reapply() {
     app.sel = (3, 2);
     app.sel_end = (3, 2);
     app.toggle_split_panes();
-    assert_eq!(app.split_panes, Some((3, 2)));
+    assert_eq!(app.doc.view.split_panes, Some((3, 2)));
     assert_eq!(app.wb.sheet(0).freeze, None);
 
     app.ribbon_action("FreezePanes", &ctx);
-    assert_eq!(app.split_panes, None, "冻结窗格应互斥关闭拆分窗格");
+    assert_eq!(app.doc.view.split_panes, None, "冻结窗格应互斥关闭拆分窗格");
     assert_eq!(app.wb.sheet(0).freeze, Some((3, 2)));
 
     app.toggle_split_panes();
-    assert_eq!(app.split_panes, Some((3, 2)));
+    assert_eq!(app.doc.view.split_panes, Some((3, 2)));
     assert_eq!(app.wb.sheet(0).freeze, None, "拆分窗格应互斥取消冻结");
     app.toggle_split_panes();
 
@@ -1828,7 +1828,7 @@ fn bottom_horizontal_scrollbar_mouse_wheel_moves_scroll_and_thumb() {
         },
         |ctx| eframe::App::update(&mut app, ctx, &mut frame),
     );
-    assert_eq!(app.scroll.x, 0.0);
+    assert_eq!(app.doc.view.scroll.x, 0.0);
 
     let find_hsb_thumb_left = |shapes: &[egui::epaint::ClippedShape]| -> f32 {
         let mut candidates = Vec::new();
@@ -1873,9 +1873,9 @@ fn bottom_horizontal_scrollbar_mouse_wheel_moves_scroll_and_thumb() {
     );
     let thumb_x1 = find_hsb_thumb_left(&out1.shapes);
     assert!(
-        app.scroll.x > 100.0,
+        app.doc.view.scroll.x > 100.0,
         "光标悬停横向滚动条滚动滚轮应推动横向偏移，实际 scroll.x={}",
-        app.scroll.x
+        app.doc.view.scroll.x
     );
     assert!(
         thumb_x1 > thumb_x0 + 5.0,
@@ -1902,7 +1902,7 @@ fn bottom_horizontal_scrollbar_mouse_wheel_moves_scroll_and_thumb() {
         |ctx| eframe::App::update(&mut app, ctx, &mut frame),
     );
     let thumb_x2 = find_hsb_thumb_left(&out2.shapes);
-    assert_eq!(app.scroll.x, 0.0, "向上滚轮滚到底应回到 0");
+    assert_eq!(app.doc.view.scroll.x, 0.0, "向上滚轮滚到底应回到 0");
     assert!(
         (thumb_x2 - thumb_x0).abs() < 1.0,
         "回到最左端后滑块应归位：init={thumb_x0}, now={thumb_x2}"
@@ -2301,7 +2301,7 @@ fn frozen_corner_and_cross_freeze_merge_never_overlap_scrolled_rows() {
     }
     app.sel = (202, 2);
     app.sel_end = (202, 2);
-    app.scroll = egui::vec2(0.0, 4200.0);
+    app.doc.view.scroll = egui::vec2(0.0, 4200.0);
 
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -2956,7 +2956,7 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
     app.note_show();
     assert!(app.note_edit.is_none(), "ShowComment 应切换固定显示而非强制打开编辑弹窗");
     let sid = app.wb.sheet(0).identity;
-    assert!(app.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
+    assert!(app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
 
     // 把选区移到无批注的 B5，A1 的固定浮签仍持续显示
     app.sel = (4, 1);
@@ -2981,7 +2981,7 @@ fn comments_phase1_pin_toggle_and_auto_show_selected_pref() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.note_show();
-    assert!(!app.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
+    assert!(!app.doc.comments.pinned_comments.contains(&(sid, CellRef::new(0, 0))));
 
     app.auto_show_selected_comment = false;
     app.sel = (2, 2);
@@ -3025,8 +3025,8 @@ fn comments_phase1_frozen_pane_callout_no_drift_and_no_bleed() {
         );
     }
     let sid = app.wb.sheet(0).identity;
-    app.pinned_comments.insert((sid, CellRef::new(0, 0)));
-    app.pinned_comments.insert((sid, CellRef::new(1, 1)));
+    app.doc.comments.pinned_comments.insert((sid, CellRef::new(0, 0)));
+    app.doc.comments.pinned_comments.insert((sid, CellRef::new(1, 1)));
     app.sel = (5, 5);
     app.sel_end = (5, 5);
 
@@ -3059,7 +3059,7 @@ fn comments_phase1_frozen_pane_callout_no_drift_and_no_bleed() {
     );
 
     // 大幅向右下滚动：B2 被卷入冻结区下方不可见，A1 仍固定在冻结区左上角原位
-    app.scroll = egui::vec2(600.0, 600.0);
+    app.doc.view.scroll = egui::vec2(600.0, 600.0);
     let _ = run_once(&mut app, &ctx, &mut frame);
     let items1 = run_once(&mut app, &ctx, &mut frame);
     let frozen_pos1 = items1
@@ -3839,9 +3839,9 @@ fn long_comment_callout_card_scrolls_isolates_wheel_and_sidebar_collapses() {
         ],
     );
     assert!(
-        app.scroll.y.abs() < 0.01,
+        app.doc.view.scroll.y.abs() < 0.01,
         "在超长批注浮签上滚动滚轮不得穿透滚动底层工作表: scroll={:?}",
-        app.scroll
+        app.doc.view.scroll
     );
 
     // 验证侧边栏中 60 行超长批注默认折叠，展开后切换为收起提示
@@ -4105,7 +4105,7 @@ fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
     wps_frame(&mut app, &ctx, vec![key_enter.clone()], egui::Modifiers::NONE);
     assert!(app.goto_dlg.is_none());
     assert_eq!(app.sel, (4, 3), "应定位到 D5");
-    assert_eq!(app.goto_history.last(), Some(&(0, 0, 0)), "应记录跳转前原位 A1");
+    assert_eq!(app.doc.analysis.goto_history.last(), Some(&(0, 0, 0)), "应记录跳转前原位 A1");
 
     // 2) 再按 F5 直接回车：应通过预填历史一键返回 A1！
     let key_f5 = egui::Event::Key {
@@ -4123,7 +4123,7 @@ fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
     // 3) 多重区域（含中文逗号）、R1C1 与跨表表格名定位
     app.goto_ref_from_dialog("A1:B2，D4:E5").unwrap();
     assert_eq!(app.sel_rect(), (0, 0, 1, 1));
-    assert_eq!(app.extra_sel, vec![(3, 3, 4, 4)]);
+    assert_eq!(app.doc.view.extra_sel, vec![(3, 3, 4, 4)]);
 
     app.goto_ref_from_dialog("R3C4").unwrap();
     assert_eq!(app.sel, (2, 3));
@@ -4166,16 +4166,16 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     app.sel_end = (0, 0);
     app.select_special(crate::wps_menus::SpecialTarget::MergedCells);
     assert_eq!(app.sel_rect(), (0, 0, 2, 0));
-    assert_eq!(app.extra_sel, vec![(4, 0, 5, 0)]);
+    assert_eq!(app.doc.view.extra_sel, vec![(4, 0, 5, 0)]);
 
     // 点击整列 A:A 定位空值：自动裁剪到已用边界并跳过合并区内部格，仅选中 A4！
     app.sel = (0, 0);
     app.sel_end = (1_048_575, 0);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.select_special(crate::wps_menus::SpecialTarget::Blanks);
     assert_eq!(app.sel, (3, 0), "整列定位空值应跳过合并内部格，仅命中 A4");
     assert_eq!(app.sel_end, (3, 0));
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
 
     // 2) 行内容差异单元格：识别相对公式等价（=A1*2 与 =B1*2 结构一致不算差异，=C1*3 算差异）
     {
@@ -4187,10 +4187,10 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     }
     app.sel = (8, 1);
     app.sel_end = (8, 3);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.select_special(crate::wps_menus::SpecialTarget::RowDifferences);
     assert_eq!(app.sel, (8, 3), "仅 D9 公式结构不同应被选中");
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
 
     // 3) 引用/从属单元格：区分「仅直接」与「所有级别」
     {
@@ -4201,7 +4201,7 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     }
     app.sel = (10, 2);
     app.sel_end = (10, 2);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.select_special_with_options(
         crate::wps_menus::SpecialTarget::Precedents,
         crate::wps_menus::SpecialOptions {
@@ -4210,11 +4210,11 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
         },
     );
     assert_eq!(app.sel, (10, 1), "仅直接引用应只选中 B11");
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
 
     app.sel = (10, 2);
     app.sel_end = (10, 2);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.select_special_with_options(
         crate::wps_menus::SpecialTarget::Precedents,
         crate::wps_menus::SpecialOptions {
@@ -4249,7 +4249,7 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     }
     app.sel = (12, 0);
     app.sel_end = (12, 0);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.select_special_with_options(
         crate::wps_menus::SpecialTarget::CondFormats,
         crate::wps_menus::SpecialOptions {
@@ -4258,7 +4258,7 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
         },
     );
     assert_eq!(app.sel_rect(), (12, 0, 12, 1), "相同条件格式只应选中第 13 行对应规则块");
-    assert!(app.extra_sel.is_empty());
+    assert!(app.doc.view.extra_sel.is_empty());
 
     // 5) 同时隐藏行 + 隐藏列：定位可见单元格 (Alt+;) -> Ctrl+C -> Ctrl+V 必须完整成功！
     {
@@ -4280,7 +4280,7 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     }
     app.sel = (20, 0);
     app.sel_end = (22, 2);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.select_special(crate::wps_menus::SpecialTarget::VisibleCells);
     assert_eq!(app.sel_rects().len(), 4, "2 个可见行带 × 2 个可见列带 = 4 块可见选区");
     app.clip_copy(false, &ctx);
@@ -4288,7 +4288,7 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
     let stamp = app.clip_stamp.clone();
     app.sel = (30, 0);
     app.sel_end = (30, 0);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.clip_paste(false, stamp);
     assert_eq!(app.wb.sheet(0).value(30, 0), Value::Text("R0C0".into()));
     assert_eq!(app.wb.sheet(0).value(30, 1), Value::Text("R0C2".into()));

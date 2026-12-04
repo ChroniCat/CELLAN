@@ -42,8 +42,8 @@ impl StructureReceipt {
             return Some(done.clone());
         }
         if app.doc_uid != self.document
-            || app.room_lost
-            || app.in_snapshot
+            || app.doc.collab.room_lost
+            || app.doc.collab.in_snapshot
             || !app
                 .net
                 .as_ref()
@@ -181,12 +181,12 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
         return Err("请先完成当前单元格输入，再更改工作簿结构或规则".into());
     }
     let waiting_sync = if name == "manage_pivot" {
-        app.is_collab_guest() && !app.joined_doc && !app.room_lost
+        app.is_collab_guest() && !app.doc.collab.joined_doc && !app.doc.collab.room_lost
     } else {
-        app.is_collab_guest() && (!app.joined_doc || app.room_lost)
+        app.is_collab_guest() && (!app.doc.collab.joined_doc || app.doc.collab.room_lost)
     };
-    if app.deps_pending
-        || app.in_snapshot
+    if app.doc.calc.deps_pending
+        || app.doc.collab.in_snapshot
         || waiting_sync
         || app
             .net
@@ -199,7 +199,7 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
         return Err("该工作簿元数据操作需由协作宿主执行".into());
     }
     let site = app.net.as_ref().map_or(0, |n| n.site);
-    if let Some(((.., r, c), h)) = app.locks.iter().find(|((s, r, c), h)| {
+    if let Some(((.., r, c), h)) = app.doc.collab.locks.iter().find(|((s, r, c), h)| {
         *s == sheet && h.site != site && (r1..=r2).contains(r) && (c1..=c2).contains(c)
     }) {
         return Err(format!("{} 正在编辑 {}", h.name, crate::cell_name(r, c)));

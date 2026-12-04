@@ -288,7 +288,7 @@ impl SheetApp {
         }
         self.clip_generation=self.clip_generation.wrapping_add(1);
         // 多区域复制（Excel / WPS 语义：同行、同列或行列同时隐藏形成的笛卡尔网格可见块，均自动压紧为连续矩形复制）
-        if !self.extra_sel.is_empty() {
+        if !self.doc.view.extra_sel.is_empty() {
             if cut {
                 self.status = "不支持对多个不连续区域同时剪切".into();
                 return;

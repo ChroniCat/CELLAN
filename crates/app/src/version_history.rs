@@ -579,9 +579,9 @@ impl SheetApp {
         }
         for tab in &mut self.tabs {
             if let TabSlot::Parked(doc) = tab
-                && let Some(notice) = warning(doc.doc_uid, &mut doc.tasks)
+                && let Some(notice) = warning(doc.core.doc_uid, &mut doc.core.tasks)
             {
-                doc.notice = Some(notice);
+                doc.state.load.notice = Some(notice);
             }
         }
     }

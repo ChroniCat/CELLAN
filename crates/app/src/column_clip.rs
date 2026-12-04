@@ -354,7 +354,7 @@ impl SheetApp {
             .map(|(_, name, row, col)| (name, row, col))
             .or_else(|| {
                 let site = self.net.as_ref().map_or(0, |net| net.site);
-                self.locks
+                self.doc.collab.locks
                     .conflicts_rect(si, 0, dest, ROWS - 1, dest_last, site, self.lock_now())
                     .map(|((row, col), holder)| (holder.name.clone(), row, col))
             });
@@ -464,7 +464,7 @@ mod tests {
         .unwrap();
         wait_event(&remote, |e| matches!(e, net::NetEvent::SnapshotDone));
         app.net = Some(host);
-        app.peer = Some(Peer::new(88));
+        app.doc.collab.peer = Some(Peer::new(88));
         app.undo.set_site(88);
         remote
     }
@@ -533,7 +533,7 @@ mod tests {
         assert!(dest.explicit_style_of(ROWS - 1, 4).is_none());
         assert_eq!(dest.value(ROWS - 1, 6), Value::Number(99.0));
         let remote_tail = |app: &SheetApp| {
-            app.peer.as_ref().unwrap().cells[&(1, ROWS - 1, 4)]
+            app.doc.collab.peer.as_ref().unwrap().cells[&(1, ROWS - 1, 4)]
                 .value
                 .clone()
         };
@@ -559,12 +559,12 @@ mod tests {
         app.wb.sheets[0].set(0, 0, num(4.0));
         let source = app.wb.clone();
         app.sel = (0, 4);
-        app.locks
+        app.doc.collab.locks
             .request(0, ROWS - 1, 6, 42, "peer", app.lock_now());
         app.paste_full_columns(&source, 0, 2, false);
         assert!(app.status.contains("peer"));
         assert!(app.wb.sheets[0].get(0, 4).is_none());
-        app.locks.release(0, ROWS - 1, 6, 42);
+        app.doc.collab.locks.release(0, ROWS - 1, 6, 42);
         app.wb.sheets[0].protection = Some(Default::default());
         app.paste_full_columns(&source, 0, 2, false);
         assert!(app.status.contains("受保护"));

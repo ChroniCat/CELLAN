@@ -1119,8 +1119,8 @@ impl SheetApp {
                     let rm_t = sh.threads.remove(&key);
                     if rm_n.is_some() || rm_t.is_some() {
                         total_deleted += 1;
-                        self.pinned_comments.remove(&(sid, key));
-                        self.comment_card_offsets.remove(&(sid, key));
+                        self.doc.comments.pinned_comments.remove(&(sid, key));
+                        self.doc.comments.comment_card_offsets.remove(&(sid, key));
                         if let Some(old_n) = rm_n {
                             note_diffs.push(((r, c), Some(old_n), None));
                         }
@@ -2035,7 +2035,7 @@ impl SheetApp {
                                 .get(item.sheet_idx)
                                 .map(|s| s.identity)
                                 .unwrap_or(0);
-                            let pinned = self.pinned_comments.contains(&(
+                            let pinned = self.doc.comments.pinned_comments.contains(&(
                                 sheet_id,
                                 CellRef::new(item.row, item.col),
                             ));
@@ -2462,7 +2462,7 @@ impl SheetApp {
                     }
                     self.sel = (r, c);
                     self.sel_end = (r, c);
-                    self.extra_sel.clear();
+                    self.doc.view.extra_sel.clear();
                     self.ensure_visible();
                 }
                 PanelAction::Edit(si, r, c) => {
@@ -2471,7 +2471,7 @@ impl SheetApp {
                     }
                     self.sel = (r, c);
                     self.sel_end = (r, c);
-                    self.extra_sel.clear();
+                    self.doc.view.extra_sel.clear();
                     self.ensure_visible();
                     self.open_note_editor(Some(ctx));
                 }

@@ -350,7 +350,7 @@ impl SheetApp {
         };
         self.sel = first_anchor;
         self.sel_end = first_anchor;
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.chart_sel = None;
         self.tb_sel = None;
         self.pic_sel = Some(last_idx);
@@ -451,7 +451,7 @@ impl SheetApp {
             }
         };
 
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             if let Err(e) = self.insert_cell_image_at(anchor, asset) {
                 self.status = e.to_string();
                 return;
@@ -459,7 +459,7 @@ impl SheetApp {
             self.pic_delete(i);
             self.sel = anchor;
             self.sel_end = anchor;
-            self.extra_sel.clear();
+            self.doc.view.extra_sel.clear();
             self.status = format!(
                 "已将图片嵌入单元格 {}",
                 cell_name(anchor.0, anchor.1)
@@ -516,7 +516,7 @@ impl SheetApp {
         }
         self.sel = anchor;
         self.sel_end = anchor;
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
 
         let delta = sheetcore::undo::CellDelta {
             dynamic: before_dynamic.then_some((true, false)),

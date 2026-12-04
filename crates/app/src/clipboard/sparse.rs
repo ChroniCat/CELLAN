@@ -168,7 +168,7 @@ impl SheetApp {
         let valid = paste.gate.matches_sheet(self.doc_uid, &self.wb) == Some(self.sheet_idx)
             && self.sheet_idx == paste.target.sheet
             && paste.target.valid(self)
-            && !self.in_snapshot
+            && !self.doc.collab.in_snapshot
             && self.net.as_ref().is_none_or(|net| net.is_live())
             && !self.net.as_ref().is_some_and(crate::net::Net::pending_structure);
         let anchor = paste.target.at;
@@ -181,10 +181,10 @@ impl SheetApp {
             Ok(sparse) => {
                 let saved = self.sel;
                 self.sel = anchor;
-                let prior_clock = self.peer.as_ref().map(|p| p.clock);
+                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
                 if !self.paste_sparse_xmlss_ext(&sparse, values_only) {
                     self.sel = saved;
-                } else if let (Some(first), Some(peer)) = (prior_clock, self.peer.as_ref()) {
+                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
                     self.track_deferred_paste(first, peer.clock);
                 }
             }
@@ -247,7 +247,7 @@ impl SheetApp {
         if !self.can_move_validations(carry_dv, clip_cut.then_some(clip_sheet)) { return; }
         if carry_cf && !self.can_cut_rules(clip_cut.then_some(clip_sheet)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
-        let uncapped_cow = self.net.is_none() && !self.room_lost && !clip_cut;
+        let uncapped_cow = self.net.is_none() && !self.doc.collab.room_lost && !clip_cut;
         // Fast streaming CoW batch path for non-collab huge deferred pastes:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
@@ -531,7 +531,7 @@ impl SheetApp {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             std::thread::spawn(move || drop(before_sheet));
@@ -645,7 +645,7 @@ impl SheetApp {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             std::thread::spawn(move || drop(before_sheet));
@@ -899,7 +899,7 @@ impl SheetApp {
                 deltas.extend(changes);
             }
         }
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let styles: Vec<_> = deltas
                 .iter()
                 .filter(|d| d.before_style != d.after_style)
@@ -984,7 +984,7 @@ impl SheetApp {
             return true;
         }
         let max_keys = sheetcore::undo::MAX_DENSE_RECT_KEYS;
-        let use_cow = self.net.is_none() && !self.room_lost
+        let use_cow = self.net.is_none() && !self.doc.collab.room_lost
             && (block.cells.len() > sheetcore::undo::COW_BATCH_THRESHOLD
                 || u64::from(block.rows) * u64::from(block.cols)
                     > sheetcore::undo::COW_BATCH_THRESHOLD as u64);
@@ -1068,7 +1068,7 @@ impl SheetApp {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
                 return true;
             };
-            if self.net.is_some() || self.room_lost {
+            if self.net.is_some() || self.doc.collab.room_lost {
                 for (sheet, rect, on) in changes {
                     self.queue_or_broadcast_merge(sheet, rect, on);
                 }
@@ -1292,7 +1292,7 @@ impl SheetApp {
         if let Some(before_sheet) = before_cow {
             self.undo
                 .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r0, c0));
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             std::thread::spawn(move || drop(before_sheet));
         } else {
@@ -1303,7 +1303,7 @@ impl SheetApp {
                 .map(|d| (d.sheet, d.row, d.col))
                 .collect();
             self.fast_recalc_cells(&touched);
-            if self.net.is_some() || self.room_lost {
+            if self.net.is_some() || self.doc.collab.room_lost {
                 let style_keys: Vec<_> = deltas
                     .iter()
                     .filter(|d| d.before_style != d.after_style)

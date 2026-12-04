@@ -347,8 +347,8 @@ impl SheetApp {
                     let delta = edge_autoscroll(p, grid_content_rect, dt);
                     if delta.length_sq() > 0.01 {
                         self.scroll_target = None;
-                        self.scroll.x = (self.scroll.x + delta.x).max(0.0);
-                        self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                        self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
+                        self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                         autoscrolled = true;
                         ctx.request_repaint();
                     }
@@ -456,8 +456,8 @@ impl SheetApp {
                     let delta = edge_autoscroll(pos, grid_content_rect, dt);
                     if delta.length_sq() > 0.01 {
                         self.scroll_target = None;
-                        self.scroll.x = (self.scroll.x + delta.x).max(0.0);
-                        self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                        self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
+                        self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                         ctx.request_repaint();
                     }
                     let cp = egui::pos2(
@@ -714,7 +714,7 @@ impl SheetApp {
                                                 before_sel: self.sel,
                                                 before_sel_end: self.sel_end,
                                                 before_nav_rect: self.nav_rect,
-                                                before_extra: self.extra_sel.clone(),
+                                                before_extra: self.doc.view.extra_sel.clone(),
                                                 before_rects,
                                             }
                                         })
@@ -801,7 +801,7 @@ impl SheetApp {
                                                 before_sel: self.sel,
                                                 before_sel_end: self.sel_end,
                                                 before_nav_rect: self.nav_rect,
-                                                before_extra: self.extra_sel.clone(),
+                                                before_extra: self.doc.view.extra_sel.clone(),
                                                 before_rects,
                                             }
                                         })
@@ -838,7 +838,7 @@ impl SheetApp {
                         if drag.is_row {
                             if delta.y.abs() > 0.01 {
                                 self.scroll_target = None;
-                                self.scroll.y = (self.scroll.y + delta.y).max(0.0);
+                                self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                                 ctx.request_repaint();
                             }
                             let cur = view.y.index_at(p.y.clamp(content_rect.top() + 1.0, content_rect.bottom() - 1.0));
@@ -873,7 +873,7 @@ impl SheetApp {
                         } else {
                             if delta.x.abs() > 0.01 {
                                 self.scroll_target = None;
-                                self.scroll.x = (self.scroll.x + delta.x).max(0.0);
+                                self.doc.view.scroll.x = (self.doc.view.scroll.x + delta.x).max(0.0);
                                 ctx.request_repaint();
                             }
                             let cur = view.x.index_at(p.x.clamp(content_rect.left() + 1.0, content_rect.right() - 1.0));
@@ -949,7 +949,7 @@ impl SheetApp {
                     if self.rect_sel_blocked((0, 0), (1_048_575, 16_383)) {
                         self.block_selection();
                     } else {
-                        self.extra_sel.clear();
+                        self.doc.view.extra_sel.clear();
                         self.nav_rect = None;
                         self.sel = (0, 0);
                         self.sel_end = (1_048_575, 16_383);
@@ -1055,7 +1055,7 @@ impl SheetApp {
                         };
                         self.sel = hit;
                         self.sel_end = hit;
-                        self.extra_sel.clear();
+                        self.doc.view.extra_sel.clear();
                         self.nav_rect = None;
                     }
                 }
@@ -1486,7 +1486,7 @@ impl SheetApp {
                 let before_sel = self.sel;
                 let before_sel_end = self.sel_end;
                 let before_nav_rect = self.nav_rect;
-                let before_extra = self.extra_sel.clone();
+                let before_extra = self.doc.view.extra_sel.clone();
                 let hit_rect = self.expand_single_merge_rect((hit.0, hit.1, hit.0, hit.1));
                 self.apply_deselect_from_snapshot(
                     &before_rects,
@@ -1506,13 +1506,13 @@ impl SheetApp {
                 });
             }
             let previous = self.expand_single_merge_rect(self.sel_rect());
-            if !self.extra_sel.contains(&previous) {
-                self.extra_sel.push(previous);
+            if !self.doc.view.extra_sel.contains(&previous) {
+                self.doc.view.extra_sel.push(previous);
             }
             self.nav_rect = None;
             self.sel = hit;
             self.sel_end = hit;
-            self.status = format!("已选 {} 块区域", self.extra_sel.len() + 1);
+            self.status = format!("已选 {} 块区域", self.doc.view.extra_sel.len() + 1);
             return Some(GridPressMode::CtrlAdd);
         }
         if ctrl && shift {
@@ -1522,8 +1522,8 @@ impl SheetApp {
             }
             self.nav_rect = None;
             self.sel_end = hit;
-            if !self.extra_sel.is_empty() {
-                self.status = format!("已选 {} 块区域", self.extra_sel.len() + 1);
+            if !self.doc.view.extra_sel.is_empty() {
+                self.status = format!("已选 {} 块区域", self.doc.view.extra_sel.len() + 1);
             }
             return Some(GridPressMode::CtrlShiftExtend);
         }
@@ -1532,7 +1532,7 @@ impl SheetApp {
                 self.block_selection();
                 return None;
             }
-            self.extra_sel.clear();
+            self.doc.view.extra_sel.clear();
             self.nav_rect = None;
             self.sel = hit;
             return Some(GridPressMode::ShiftExtend);
@@ -1541,7 +1541,7 @@ impl SheetApp {
             self.block_selection();
             return None;
         }
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.nav_rect = None;
         self.sel = hit;
         self.sel_end = hit;

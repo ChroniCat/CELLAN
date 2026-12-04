@@ -238,7 +238,31 @@ function Collect-StructuralMetrics {
     $mainPath = Join-Path $RepoRoot "crates\app\src\main.rs"
     $mainLines = [System.IO.File]::ReadAllLines($mainPath)
     $sheetAppInfo = Count-StructTopLevelFields -Lines $mainLines -StructName "SheetApp"
-    $parkedDocInfo = Count-StructTopLevelFields -Lines $mainLines -StructName "ParkedDoc"
+    $docSessionPath = Join-Path $RepoRoot "crates\app\src\doc_session.rs"
+    $docSessionInfo = $null
+    if (Test-Path -LiteralPath $docSessionPath) {
+        $docSessionLines = [System.IO.File]::ReadAllLines($docSessionPath)
+        $ds = Count-StructTopLevelFields -Lines $docSessionLines -StructName "DocSession"
+        $dc = Count-StructTopLevelFields -Lines $docSessionLines -StructName "DocCore"
+        $dst = Count-StructTopLevelFields -Lines $docSessionLines -StructName "DocState"
+        $docSessionInfo = [ordered]@{
+            file                 = "crates/app/src/doc_session.rs"
+            start_line           = $ds.start_line
+            end_line             = $ds.end_line
+            span_lines           = $ds.span_lines
+            fields               = $ds.fields
+            doc_core_fields      = $dc.fields
+            doc_state_substructs = $dst.fields
+        }
+        $parkedDocInfo = [ordered]@{
+            start_line = $ds.start_line
+            end_line   = $ds.end_line
+            span_lines = $ds.span_lines
+            fields     = $ds.fields
+        }
+    } else {
+        $parkedDocInfo = Count-StructTopLevelFields -Lines $mainLines -StructName "ParkedDoc"
+    }
 
     $inlineTestStart = $mainLines.Count
     for ($i = 0; $i -lt $mainLines.Count; $i++) {
@@ -330,19 +354,27 @@ function Collect-StructuralMetrics {
     $rxCommitTx = [regex]'\bcommit_(?:meta|chart|pivot|structure|cell_action|cow_batch)_tx\('
 
     $appFiles = Get-ChildItem -Path $appSrcDir -Recurse -Filter "*.rs" | Sort-Object FullName
+    $implSheetAppFiles = New-Object System.Collections.Generic.List[string]
+    $rxImplSheetApp = [regex]'\bimpl\b[^{;]*\bSheetApp\b'
     foreach ($f in $appFiles) {
         $rel = $f.FullName.Substring($RepoRoot.Length + 1).Replace('\', '/')
         if ($f.Name -like "*_tests.rs" -or $f.Name -eq "tests.rs" -or $f.Name -eq "perf_wave_bench.rs") { continue }
         $rawText = [System.IO.File]::ReadAllText($f.FullName)
-        if ($rawText.IndexOf('wb.sheet_mut(') -lt 0 -and $rawText.IndexOf('.undo.push') -lt 0 -and `
-            $rawText.IndexOf('wb.dirty') -lt 0 -and $rawText.IndexOf('_tx(') -lt 0 -and $rawText.IndexOf('_tx_') -lt 0) {
+        $hasImplCandidate = ($rawText.IndexOf('SheetApp') -ge 0 -and $rawText.IndexOf('impl') -ge 0)
+        $hasMutCandidate = ($rawText.IndexOf('wb.sheet_mut(') -ge 0 -or $rawText.IndexOf('.undo.push') -ge 0 -or `
+            $rawText.IndexOf('wb.dirty') -ge 0 -or $rawText.IndexOf('_tx(') -ge 0 -or $rawText.IndexOf('_tx_') -ge 0)
+        if (-not $hasImplCandidate -and -not $hasMutCandidate) {
             continue
         }
         $isTxExec = ($rel -eq "crates/app/src/tx_exec.rs")
         $isMain = ($rel -eq "crates/app/src/main.rs")
         $prod = Strip-RustCommentsAndTests -Lines ($rawText -split "`r?`n")
+        $fileHasImplSheetApp = $false
         foreach ($entry in $prod) {
             $c = $entry.Code
+            if ($hasImplCandidate -and -not $fileHasImplSheetApp -and $c.IndexOf('impl') -ge 0 -and $c.IndexOf('SheetApp') -ge 0 -and $rxImplSheetApp.IsMatch($c)) {
+                $fileHasImplSheetApp = $true
+            }
             if ($c.IndexOf('wb.sheet_mut(') -ge 0) {
                 $mSheetMut = $rxWbSheetMut.Matches($c).Count
                 $appWbSheetMut += $mSheetMut
@@ -367,6 +399,9 @@ function Collect-StructuralMetrics {
                     $appCommitWrapperTx += $rxCommitTx.Matches($c).Count
                 }
             }
+        }
+        if ($fileHasImplSheetApp) {
+            $implSheetAppFiles.Add($rel)
         }
     }
 
@@ -408,6 +443,9 @@ function Collect-StructuralMetrics {
         main_rs_inline_test_lines    = $mainTestLines
         sheet_app_struct             = $sheetAppInfo
         parked_doc_struct            = $parkedDocInfo
+        doc_session_struct           = $docSessionInfo
+        impl_sheet_app_file_count    = $implSheetAppFiles.Count
+        impl_sheet_app_files         = $implSheetAppFiles.ToArray()
         rolling_main_touch_30_all    = Get-RollingRate -Items $commits -Window 30 -ExcludeChore $false
         rolling_main_touch_30_feat   = Get-RollingRate -Items $commits -Window 30 -ExcludeChore $true
         rolling_main_touch_50_all    = Get-RollingRate -Items $commits -Window 50 -ExcludeChore $false
@@ -428,7 +466,14 @@ function Collect-StructuralMetrics {
     }
 
     Write-Host ("    main.rs: {0} lines ({1} prod, {2} inline tests)" -f $metrics.main_rs_total_lines, $metrics.main_rs_prod_lines, $metrics.main_rs_inline_test_lines) -ForegroundColor Green
-    Write-Host ("    SheetApp top-level fields: {0} (ParkedDoc: {1})" -f $metrics.sheet_app_struct.fields, $metrics.parked_doc_struct.fields) -ForegroundColor Green
+    if ($null -ne $metrics.doc_session_struct) {
+        Write-Host ("    SheetApp top-level fields: {0} (DocSession: {1}, DocCore={2}, DocState domains={3}; impl SheetApp files={4})" -f `
+            $metrics.sheet_app_struct.fields, $metrics.doc_session_struct.fields, $metrics.doc_session_struct.doc_core_fields, `
+            $metrics.doc_session_struct.doc_state_substructs, $metrics.impl_sheet_app_file_count) -ForegroundColor Green
+    } else {
+        Write-Host ("    SheetApp top-level fields: {0} (ParkedDoc: {1}; impl SheetApp files={2})" -f `
+            $metrics.sheet_app_struct.fields, $metrics.parked_doc_struct.fields, $metrics.impl_sheet_app_file_count) -ForegroundColor Green
+    }
     Write-Host ("    Rolling main.rs touch: 30-commit={0}% ({1}/{2}, non-chore={3}%), 50-commit={4}% ({5}/{6}, non-chore={7}%)" -f `
         $metrics.rolling_main_touch_30_all.pct, $metrics.rolling_main_touch_30_all.touched, $metrics.rolling_main_touch_30_all.denominator, $metrics.rolling_main_touch_30_feat.pct, `
         $metrics.rolling_main_touch_50_all.pct, $metrics.rolling_main_touch_50_all.touched, $metrics.rolling_main_touch_50_all.denominator, $metrics.rolling_main_touch_50_feat.pct) -ForegroundColor Green

@@ -101,7 +101,7 @@ fn contains(rect: Region, r: u32, c: u32) -> bool {
 fn check_object_area(app: &SheetApp, sheet: usize, rect: Region) -> Result<(), String> {
     let site = app.net.as_ref().map_or(0, |net| net.site);
     if let Some(((_, r, c), holder)) = app
-        .locks
+        .doc.collab.locks
         .iter()
         .find(|((s, r, c), holder)| *s == sheet && holder.site != site && contains(rect, *r, *c))
     {
@@ -140,7 +140,7 @@ impl ObjectPlan {
             self.action,
             Action::NewChart(_) | Action::EditChart { .. } | Action::DeleteChart(_)
         );
-        if !is_pivot && (app.room_lost || app.is_collab_guest()) {
+        if !is_pivot && (app.doc.collab.room_lost || app.is_collab_guest()) {
             return Err("请在本地工作簿或协作宿主上管理分析对象".into());
         }
         if is_pivot && app.pivot_ui.bg_rx.is_some() {
@@ -973,7 +973,7 @@ mod tests {
             let (host_net, port) = crate::net::host_for_test(1, "Host", "ai-pivot.xlsx", "pw");
             let addr = format!("127.0.0.1:{port}");
             app.net = Some(crate::net::join(2, "Guest".into(), "ai-pivot.xlsx".into(), &addr, "pw".into()).unwrap());
-            app.joined_doc = true;
+            app.doc.collab.joined_doc = true;
             let create_args = json!({
                 "sheet": "Sheet1",
                 "range": "A1:B3",
@@ -1029,12 +1029,12 @@ mod tests {
                 let (host_net, port) = crate::net::host_for_test(1, "Host", "ai-pivot-lost.xlsx", "pw");
                 let addr = format!("127.0.0.1:{port}");
                 app.net = Some(crate::net::join(2, "LostGuest".into(), "ai-pivot-lost.xlsx".into(), &addr, "pw".into()).unwrap());
-                app.joined_doc = true;
+                app.doc.collab.joined_doc = true;
                 Some(host_net)
             } else {
                 None
             };
-            app.room_lost = true;
+            app.doc.collab.room_lost = true;
             let create_args = json!({
                 "sheet": "Sheet1",
                 "range": "A1:B3",

@@ -39,10 +39,10 @@ impl SheetApp {
     /// cell-shift / snapshot update.
     pub(crate) fn sync_coord_epoch_side_effects(&mut self) -> bool {
         let epoch = self.wb.coord_epoch();
-        if epoch == self.last_seen_coord_epoch {
+        if epoch == self.doc.calc.last_seen_coord_epoch {
             return false;
         }
-        self.last_seen_coord_epoch = epoch;
+        self.doc.calc.last_seen_coord_epoch = epoch;
         self.invalidate_render_and_layout_caches();
         self.clear_transient_pivot_popups();
         true
@@ -72,12 +72,12 @@ impl SheetApp {
         } else {
             match recalc {
                 RecalcScope::Full => {
-                    self.wb.calc_manual |= self.manual_calc;
+                    self.wb.calc_manual |= self.doc.calc.manual_calc;
                     self.recalc_all_and_deps_adaptive();
                 }
                 RecalcScope::Cells(keys) => {
                     if invalidate_deps {
-                        self.wb.calc_manual |= self.manual_calc;
+                        self.wb.calc_manual |= self.doc.calc.manual_calc;
                         self.recalc_all_and_deps_adaptive();
                     } else if !keys.is_empty() {
                         self.fast_recalc_cells(keys);
@@ -85,7 +85,7 @@ impl SheetApp {
                 }
                 RecalcScope::None => {
                     if invalidate_deps {
-                        self.deps_built = false;
+                        self.doc.calc.deps_built = false;
                     }
                 }
             }
@@ -154,7 +154,7 @@ impl SheetApp {
         let entry_id = self.undo.push_tx(commit);
 
         if let Some(deleted_id) = deleted_sheet_id {
-            self.sheet_views.remove(&deleted_id);
+            self.doc.view.sheet_views.remove(&deleted_id);
         }
         if is_sheet_tab {
             self.selected_sheets.clear();
@@ -235,7 +235,7 @@ impl SheetApp {
     ) -> u64 {
         let label = label.into();
         let was_shared_only = self.only_shared_or_pending_pivot_edits();
-        let sync_payload = (self.net.is_some() || self.room_lost).then(|| {
+        let sync_payload = (self.net.is_some() || self.doc.collab.room_lost).then(|| {
             let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
                 &label, &edit, &self.wb, true,
             );
@@ -435,7 +435,7 @@ impl SheetApp {
                     self.drop_merge_confirmation();
                     self.load_sheet_view(target);
                     if (row, col) != (0, 0) {
-                        self.extra_sel.clear();
+                        self.doc.view.extra_sel.clear();
                         self.sel = (row, col);
                         self.sel_end = (row, col);
                         self.nav_rect = None;
@@ -449,7 +449,7 @@ impl SheetApp {
                         self.load_sheet_view(target);
                     }
                     if self.sel != (row, col) {
-                        self.extra_sel.clear();
+                        self.doc.view.extra_sel.clear();
                         self.sel = (row, col);
                         self.sel_end = (row, col);
                         self.nav_rect = None;

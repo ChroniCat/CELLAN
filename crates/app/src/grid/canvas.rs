@@ -144,7 +144,7 @@ impl SheetApp {
                 }
             }
             if !tb.text.is_empty() {
-                let fs = (tb.size * 4.0 / 3.0 * self.paint_scale * self.zoom).max(6.0);
+                let fs = (tb.size * 4.0 / 3.0 * self.paint_scale * self.doc.view.zoom).max(6.0);
                 let (fam, fsz, _) = if tb.bold { bold_font("", fs) } else { (cell_family(""), fs, false) };
                 let font = FontId::new(fsz, fam);
                 let col = Color32::from_rgb(tb.color[0], tb.color[1], tb.color[2]);

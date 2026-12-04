@@ -19,7 +19,7 @@ impl SheetApp {
     /// Returns `true` when the active document has queued offline pivot edits awaiting replay.
     pub(crate) fn has_doc_rejoin_pivot_outbox(&self) -> bool {
         let uid = self.doc_uid;
-        self.rejoin_pivot_outbox.iter().any(|e| e.doc_uid == uid)
+        self.doc.collab.rejoin_pivot_outbox.iter().any(|e| e.doc_uid == uid)
     }
 
     /// Returns `true` if every unsaved local edit so far is either already a shared
@@ -27,7 +27,7 @@ impl SheetApp {
     pub(crate) fn only_shared_or_pending_pivot_edits(&self) -> bool {
         self.only_shared_cell_edits()
             || self
-                .shift_intro
+                .doc.collab.shift_intro
                 .pending_pivot_sync
                 .back()
                 .is_some_and(|p| p.local_doc_gen == Some(self.doc_gen))
@@ -69,12 +69,12 @@ impl SheetApp {
             return;
         }
         for &idx in removed_sheets.iter().rev() {
-            if let Some(peer) = self.peer.as_mut() {
+            if let Some(peer) = self.doc.collab.peer.as_mut() {
                 peer.remove_sheets(idx, 1);
             }
-            self.locks.shift_sheets_delete(idx, 1);
-            if let Some((sh, r, c)) = self.my_lock {
-                self.my_lock = if sh == idx {
+            self.doc.collab.locks.shift_sheets_delete(idx, 1);
+            if let Some((sh, r, c)) = self.doc.collab.my_lock {
+                self.doc.collab.my_lock = if sh == idx {
                     None
                 } else if sh > idx {
                     Some((sh - 1, r, c))
@@ -82,8 +82,8 @@ impl SheetApp {
                     Some((sh, r, c))
                 };
             }
-            if let Some((sh, r, c)) = self.requested_lock {
-                self.requested_lock = if sh == idx {
+            if let Some((sh, r, c)) = self.doc.collab.requested_lock {
+                self.doc.collab.requested_lock = if sh == idx {
                     None
                 } else if sh > idx {
                     Some((sh - 1, r, c))
@@ -92,7 +92,7 @@ impl SheetApp {
                 };
             }
             let clamp_max = self.wb.sheets.len().saturating_sub(1);
-            for entry in self.remote.values_mut() {
+            for entry in self.doc.collab.remote.values_mut() {
                 if entry.0 > idx {
                     entry.0 -= 1;
                 } else if entry.0 == idx {
@@ -101,21 +101,21 @@ impl SheetApp {
             }
         }
         for &idx in inserted_sheets {
-            if let Some(peer) = self.peer.as_mut() {
+            if let Some(peer) = self.doc.collab.peer.as_mut() {
                 peer.insert_sheets(idx, 1);
             }
-            self.locks.shift_sheets_insert(idx, 1);
-            if let Some((sh, r, c)) = self.my_lock {
+            self.doc.collab.locks.shift_sheets_insert(idx, 1);
+            if let Some((sh, r, c)) = self.doc.collab.my_lock {
                 if sh >= idx {
-                    self.my_lock = Some((sh + 1, r, c));
+                    self.doc.collab.my_lock = Some((sh + 1, r, c));
                 }
             }
-            if let Some((sh, r, c)) = self.requested_lock {
+            if let Some((sh, r, c)) = self.doc.collab.requested_lock {
                 if sh >= idx {
-                    self.requested_lock = Some((sh + 1, r, c));
+                    self.doc.collab.requested_lock = Some((sh + 1, r, c));
                 }
             }
-            for entry in self.remote.values_mut() {
+            for entry in self.doc.collab.remote.values_mut() {
                 if entry.0 >= idx {
                     entry.0 += 1;
                 }
@@ -135,7 +135,7 @@ impl SheetApp {
             return;
         }
         let last_ts = first_ts.saturating_add(ops.len() as u64 - 1);
-        if let Some(peer) = self.peer.as_mut() {
+        if let Some(peer) = self.doc.collab.peer.as_mut() {
             for op in ops {
                 peer.apply(op);
             }
@@ -143,7 +143,7 @@ impl SheetApp {
         }
         let is_local_author = self.net.as_ref().is_some_and(|n| n.site == site);
         if is_local_author {
-            self.shift_intro
+            self.doc.collab.shift_intro
                 .committed_shift_ts_ranges
                 .push((first_ts, last_ts));
         }
@@ -166,7 +166,7 @@ impl SheetApp {
                 continue;
             };
             let cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
-            let op = if let Some(peer) = self.peer.as_mut() {
+            let op = if let Some(peer) = self.doc.collab.peer.as_mut() {
                 peer.local_set(si, r, c, &cell)
             } else {
                 sheetcore::sync::Op {
@@ -219,7 +219,7 @@ impl SheetApp {
             return;
         }
         let coord = self.current_outbox_coord();
-        self.rejoin_pivot_outbox.push(cell_shift::RejoinPivotEntry {
+        self.doc.collab.rejoin_pivot_outbox.push(cell_shift::RejoinPivotEntry {
             doc_uid: self.doc_uid,
             coord,
             base_sheet_names,
@@ -235,12 +235,12 @@ impl SheetApp {
     /// and in-flight offline outbox replays) back into `rejoin_pivot_outbox` in causal
     /// order ahead of remaining `replay_pivot_queue` entries on `NetEvent::Disconnected`.
     pub(crate) fn rescue_pending_pivot_sync_on_disconnect(&mut self) {
-        let pending = std::mem::take(&mut self.shift_intro.pending_pivot_sync);
-        let queued = std::mem::take(&mut self.shift_intro.replay_pivot_queue);
+        let pending = std::mem::take(&mut self.doc.collab.shift_intro.pending_pivot_sync);
+        let queued = std::mem::take(&mut self.doc.collab.shift_intro.replay_pivot_queue);
         let mut rescued = false;
         let coord = self.current_outbox_coord();
         for p in pending {
-            self.rejoin_pivot_outbox.push(cell_shift::RejoinPivotEntry {
+            self.doc.collab.rejoin_pivot_outbox.push(cell_shift::RejoinPivotEntry {
                 doc_uid: self.doc_uid,
                 coord: coord.clone(),
                 base_sheet_names: p.base_sheet_names,
@@ -250,7 +250,7 @@ impl SheetApp {
             rescued = true;
         }
         for q in queued {
-            self.rejoin_pivot_outbox.push(q);
+            self.doc.collab.rejoin_pivot_outbox.push(q);
             rescued = true;
         }
         if rescued {
@@ -272,17 +272,17 @@ impl SheetApp {
         base_sheet_names: Vec<String>,
         was_shared_only: bool,
     ) {
-        if self.net.is_none() && !self.room_lost {
+        if self.net.is_none() && !self.doc.collab.room_lost {
             return;
         }
         // Stamp causal base digest from our last-known synced/sent pivot chain head so
         // callers that mutate `wb.pivots` in-place before `recompute_pivot_by_id` still
         // chain cleanly while real concurrent conflicts across peers are caught by CAS.
-        if let Some(prev_digest) = self.shift_intro.last_known_pivots_digest {
+        if let Some(prev_digest) = self.doc.collab.shift_intro.last_known_pivots_digest {
             patch.base_pivots_digest = Some(prev_digest);
         }
         let post_digest = sheetcore::pivot_sync::pivots_digest(&self.wb);
-        self.shift_intro.last_known_pivots_digest = Some(post_digest);
+        self.doc.collab.shift_intro.last_known_pivots_digest = Some(post_digest);
         let after_sheet_names: Vec<String> =
             self.wb.sheets.iter().map(|s| s.name.clone()).collect();
         let inserted_indices: Vec<usize> = patch.inserted_sheets.iter().map(|s| s.index).collect();
@@ -293,7 +293,7 @@ impl SheetApp {
             if patch.changes_sheets() {
                 self.remap_local_collab_sheets(&removed_indices, &inserted_indices);
             }
-            let id = self.shift_intro.alloc_pivot_sync_id();
+            let id = self.doc.collab.shift_intro.alloc_pivot_sync_id();
             let site = self.net.as_ref().map(|n| n.site).unwrap_or(1);
             let changes_sheets = patch.changes_sheets();
             let has_recompute = !patch.recompute_targets.is_empty();
@@ -336,12 +336,12 @@ impl SheetApp {
                         }
                     }
                     if changes_sheets {
-                        self.shift_intro.applied_seq = self.shift_intro.applied_seq.max(seq);
+                        self.doc.collab.shift_intro.applied_seq = self.doc.collab.shift_intro.applied_seq.max(seq);
                         if let Some(net) = &self.net {
                             net.set_shift_seq(seq);
                         }
                     }
-                    self.shift_intro.synced_pivots_digest =
+                    self.doc.collab.shift_intro.synced_pivots_digest =
                         Some(sheetcore::pivot_sync::pivots_digest(&self.wb));
                 }
                 Err(reason) => {
@@ -355,12 +355,12 @@ impl SheetApp {
         let is_live = self
             .net
             .as_ref()
-            .is_some_and(|n| n.is_live() && !self.room_lost);
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost);
         if !is_live {
             if patch.changes_sheets() {
                 self.remap_local_collab_sheets(&removed_indices, &inserted_indices);
             }
-            self.shift_intro.synced_pivots_digest = None;
+            self.doc.collab.shift_intro.synced_pivots_digest = None;
             self.enqueue_rejoin_pivot_patch(
                 base_sheet_names,
                 after_sheet_names,
@@ -378,9 +378,9 @@ impl SheetApp {
             if patch.changes_sheets() {
                 self.remap_local_collab_sheets(&removed_indices, &inserted_indices);
             }
-            let id = self.shift_intro.alloc_pivot_sync_id();
+            let id = self.doc.collab.shift_intro.alloc_pivot_sync_id();
             let patch_arc = Arc::new(patch);
-            self.shift_intro.synced_pivots_digest = None;
+            self.doc.collab.shift_intro.synced_pivots_digest = None;
             let send_res = self
                 .net
                 .as_ref()
@@ -388,7 +388,7 @@ impl SheetApp {
                 .request_pivot_sync(id, patch_arc.clone());
             match send_res {
                 Ok(()) => {
-                    self.shift_intro
+                    self.doc.collab.shift_intro
                         .pending_pivot_sync
                         .push_back(cell_shift::PendingPivotSync {
                             id,
@@ -412,7 +412,7 @@ impl SheetApp {
         }
 
         // 4. Connected legacy `!pivot_sync` host: ZERO blocking; gracefully broadcast same-sheet rendered output.
-        self.shift_intro.synced_pivots_digest = None;
+        self.doc.collab.shift_intro.synced_pivots_digest = None;
         if patch.changes_sheets() {
             self.remap_local_collab_sheets(&removed_indices, &inserted_indices);
             return;
@@ -449,7 +449,7 @@ impl SheetApp {
         site: u32,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
     ) -> Result<Arc<sheetcore::pivot_sync::PivotSyncPatch>, String> {
-        if self.deps_pending {
+        if self.doc.calc.deps_pending {
             return Err("大型工作簿正在后台构建依赖图，请稍候再操作".into());
         }
         if !patch.wire_valid() {
@@ -533,7 +533,7 @@ impl SheetApp {
             let Some(pre_sh) = patch.map_post_sheet_to_pre(c.sheet) else {
                 continue;
             };
-            if self.locks.is_locked_by_other(pre_sh, c.row, c.col, site) {
+            if self.doc.collab.locks.is_locked_by_other(pre_sh, c.row, c.col, site) {
                 return Err(format!(
                     "目标单元格 {} 正由其他成员编辑，请稍后重试",
                     sheetcore::model::cell_name(c.row, c.col)
@@ -546,7 +546,7 @@ impl SheetApp {
             if let Some(old_rect) = t.old_rect
                 && let Some(pre_sh) = patch.map_post_sheet_to_pre(t.old_sheet)
             {
-                if let Some(((r, c), _)) = self.locks.conflicts_rect(
+                if let Some(((r, c), _)) = self.doc.collab.locks.conflicts_rect(
                     pre_sh,
                     old_rect.0,
                     old_rect.1,
@@ -566,7 +566,7 @@ impl SheetApp {
                 && let Some(p) = patch.pivots.iter().find(|p| p.id == pid)
                 && let Some(pre_sh) = patch.map_post_sheet_to_pre(p.target_sheet)
             {
-                if let Some(((r, c), _)) = self.locks.conflicts_rect(
+                if let Some(((r, c), _)) = self.doc.collab.locks.conflicts_rect(
                     pre_sh,
                     p.rect.0,
                     p.rect.1,
@@ -684,7 +684,7 @@ impl SheetApp {
                 layout_sheets.insert(ins.index);
                 if let Some(sh) = app.wb.sheets.get(ins.index) {
                     if sh.filter_dirty || sh.tables_dirty {
-                        app.synced_tables.insert(
+                        app.doc.collab.synced_tables.insert(
                             (app.doc_uid, sh.identity),
                             (sh.tables.clone(), sh.filter.clone()),
                         );
@@ -701,20 +701,20 @@ impl SheetApp {
 
         if is_guest {
             let front_matches = self
-                .shift_intro
+                .doc.collab.shift_intro
                 .pending_pivot_sync
                 .front()
                 .is_some_and(|f| is_local_guest_author && f.id == id);
             if front_matches {
-                let pending = self.shift_intro.pending_pivot_sync.pop_front().unwrap();
+                let pending = self.doc.collab.shift_intro.pending_pivot_sync.pop_front().unwrap();
                 if pending.already_local {
                     if *pending.patch == *patch {
                         // Optimistic local state matches host commit bit-for-bit: stamp peer ops & ack only.
-                        let pre_clock = self.peer.as_ref().map(|p| p.clock).unwrap_or(0);
-                        let old_seq = self.shift_intro.applied_seq;
+                        let pre_clock = self.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
+                        let old_seq = self.doc.collab.shift_intro.applied_seq;
                         self.stamp_pivot_sync_peer_ops(site, first_ts, &patch);
                         if patch.changes_sheets() {
-                            self.shift_intro.record_live_shift(
+                            self.doc.collab.shift_intro.record_live_shift(
                                 true,
                                 first_ts,
                                 patch.cell_op_count(),
@@ -727,39 +727,39 @@ impl SheetApp {
                                 net.ack_pivot_sync(seq);
                             }
                         } else {
-                            self.shift_intro.applied_seq = self.shift_intro.applied_seq.max(seq);
+                            self.doc.collab.shift_intro.applied_seq = self.doc.collab.shift_intro.applied_seq.max(seq);
                         }
                         mark_patch_sheets_synced(self, &patch);
                         if pending.local_doc_gen == Some(self.doc_gen) {
-                            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                         }
-                        if self.shift_intro.pending_pivot_sync.is_empty()
-                            && self.shift_intro.replay_pivot_queue.is_empty()
+                        if self.doc.collab.shift_intro.pending_pivot_sync.is_empty()
+                            && self.doc.collab.shift_intro.replay_pivot_queue.is_empty()
                         {
-                            self.shift_intro.synced_pivots_digest =
+                            self.doc.collab.shift_intro.synced_pivots_digest =
                                 Some(sheetcore::pivot_sync::pivots_digest(&self.wb));
                         }
                         self.pump_next_replay_pivot();
                         return;
                     }
                     // Host canonicalized differently from our optimistic local state: resync cleanly.
-                    self.shift_intro.pending_pivot_sync.clear();
-                    self.shift_intro.replay_pivot_queue.clear();
+                    self.doc.collab.shift_intro.pending_pivot_sync.clear();
+                    self.doc.collab.shift_intro.replay_pivot_queue.clear();
                     self.resync_room_cell_shift();
                     return;
                 }
                 // `already_local == false` (replayed from offline outbox after full snapshot):
                 // fall through to apply `patch` onto `self.wb` cleanly!
             } else if self
-                .shift_intro
+                .doc.collab.shift_intro
                 .pending_pivot_sync
                 .iter()
                 .any(|p| p.already_local)
             {
                 // A remote peer's pivot commit arrived while we had optimistic unconfirmed local pivot edits:
                 // force an authoritative full snapshot so we converge cleanly without clobbering.
-                self.shift_intro.pending_pivot_sync.clear();
-                self.shift_intro.replay_pivot_queue.clear();
+                self.doc.collab.shift_intro.pending_pivot_sync.clear();
+                self.doc.collab.shift_intro.replay_pivot_queue.clear();
                 self.resync_room_cell_shift();
                 return;
             }
@@ -773,8 +773,8 @@ impl SheetApp {
             Err(reason) => {
                 eprintln!("[pivot_sync] apply_to_workbook failed: {reason}");
                 if is_guest {
-                    self.shift_intro.pending_pivot_sync.clear();
-                    self.shift_intro.replay_pivot_queue.clear();
+                    self.doc.collab.shift_intro.pending_pivot_sync.clear();
+                    self.doc.collab.shift_intro.replay_pivot_queue.clear();
                     self.resync_room_cell_shift();
                 }
                 return;
@@ -794,8 +794,8 @@ impl SheetApp {
             }
         }
 
-        let pre_clock = self.peer.as_ref().map(|p| p.clock).unwrap_or(0);
-        let old_seq = self.shift_intro.applied_seq;
+        let pre_clock = self.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
+        let old_seq = self.doc.collab.shift_intro.applied_seq;
         self.stamp_pivot_sync_peer_ops(site, first_ts, &patch);
 
         // If host applied an oversize `recompute_targets` guest commit, mirror recomputed cells into host shadow state.
@@ -826,7 +826,7 @@ impl SheetApp {
         }
 
         if apply_res.sheets_changed {
-            self.shift_intro.record_live_shift(
+            self.doc.collab.shift_intro.record_live_shift(
                 is_local_guest_author,
                 first_ts,
                 patch.cell_op_count(),
@@ -839,17 +839,17 @@ impl SheetApp {
                 net.ack_pivot_sync(seq);
             }
         } else {
-            self.shift_intro.applied_seq = self.shift_intro.applied_seq.max(seq);
+            self.doc.collab.shift_intro.applied_seq = self.doc.collab.shift_intro.applied_seq.max(seq);
         }
 
-        if self.shift_intro.pending_pivot_sync.is_empty()
-            && self.shift_intro.replay_pivot_queue.is_empty()
+        if self.doc.collab.shift_intro.pending_pivot_sync.is_empty()
+            && self.doc.collab.shift_intro.replay_pivot_queue.is_empty()
         {
             let d = sheetcore::pivot_sync::pivots_digest(&self.wb);
-            self.shift_intro.synced_pivots_digest = Some(d);
-            self.shift_intro.last_known_pivots_digest = Some(d);
+            self.doc.collab.shift_intro.synced_pivots_digest = Some(d);
+            self.doc.collab.shift_intro.last_known_pivots_digest = Some(d);
         } else {
-            self.shift_intro.last_known_pivots_digest =
+            self.doc.collab.shift_intro.last_known_pivots_digest =
                 Some(sheetcore::pivot_sync::pivots_digest(&self.wb));
         }
 
@@ -870,7 +870,7 @@ impl SheetApp {
         self.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
         mark_patch_sheets_synced(self, &patch);
         if shared_cells_only {
-            self.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
         }
         self.pivot_ui.profiles_cache = None;
         self.pivot_ui.distinct_items_cache.clear();
@@ -885,17 +885,17 @@ impl SheetApp {
     pub(crate) fn handle_pivot_sync_rejected(&mut self, id: u64, reason: String) {
         let mut matched_local = false;
         if let Some(pos) = self
-            .shift_intro
+            .doc.collab.shift_intro
             .pending_pivot_sync
             .iter()
             .position(|p| p.id == id)
         {
-            if let Some(removed) = self.shift_intro.pending_pivot_sync.remove(pos) {
+            if let Some(removed) = self.doc.collab.shift_intro.pending_pivot_sync.remove(pos) {
                 matched_local = removed.already_local;
             }
         }
-        self.shift_intro.pending_pivot_sync.clear();
-        self.shift_intro.replay_pivot_queue.clear();
+        self.doc.collab.shift_intro.pending_pivot_sync.clear();
+        self.doc.collab.shift_intro.replay_pivot_queue.clear();
         self.status = reason;
         if self.net.as_ref().is_some_and(|n| !n.hosting) && matched_local {
             // Guest mutated optimistically locally; resync to authoritative host state cleanly.
@@ -905,21 +905,21 @@ impl SheetApp {
 
     /// Send the next queued offline pivot edit (one at a time, in causal order) after reconnect.
     pub(crate) fn pump_next_replay_pivot(&mut self) {
-        if !self.shift_intro.pending_pivot_sync.is_empty() {
+        if !self.doc.collab.shift_intro.pending_pivot_sync.is_empty() {
             return;
         }
         let Some(net) = self.net.as_ref() else {
             return;
         };
-        if net.hosting || !net.is_live() || self.room_lost {
+        if net.hosting || !net.is_live() || self.doc.collab.room_lost {
             return;
         }
-        let Some(entry) = self.shift_intro.replay_pivot_queue.pop_front() else {
+        let Some(entry) = self.doc.collab.shift_intro.replay_pivot_queue.pop_front() else {
             return;
         };
         let cur_sheets: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
         if entry.base_sheet_names != cur_sheets {
-            self.shift_intro.replay_pivot_queue.clear();
+            self.doc.collab.shift_intro.replay_pivot_queue.clear();
             self.status = "断线期间工作表列表已变化，部分离线透视表改动已跳过".into();
             return;
         }
@@ -944,9 +944,9 @@ impl SheetApp {
             self.pump_next_replay_pivot();
             return;
         }
-        let id = self.shift_intro.alloc_pivot_sync_id();
+        let id = self.doc.collab.shift_intro.alloc_pivot_sync_id();
         let mut patch = entry.patch;
-        if self.shift_intro.replay_pivot_queue.is_empty()
+        if self.doc.collab.shift_intro.replay_pivot_queue.is_empty()
             && patch.pivots.iter().any(|p| p.options.auto_refresh)
         {
             Arc::make_mut(&mut patch).refresh_after_replay = true;
@@ -958,7 +958,7 @@ impl SheetApp {
             .request_pivot_sync(id, patch.clone())
             .is_ok()
         {
-            self.shift_intro
+            self.doc.collab.shift_intro
                 .pending_pivot_sync
                 .push_back(cell_shift::PendingPivotSync {
                     id,
@@ -969,7 +969,7 @@ impl SheetApp {
                     patch,
                 });
         } else {
-            self.shift_intro.replay_pivot_queue.push_front(
+            self.doc.collab.shift_intro.replay_pivot_queue.push_front(
                 cell_shift::RejoinPivotEntry {
                     doc_uid: entry.doc_uid,
                     coord: entry.coord,

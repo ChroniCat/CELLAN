@@ -113,7 +113,7 @@ impl SheetApp {
         };
         let (sheet, selected) = match &self.tabs[slot] {
             TabSlot::Active => (self.wb.sheet(self.sheet_idx).identity, self.sel),
-            TabSlot::Parked(p) => (p.wb.sheet(p.sheet_idx).identity, p.sel),
+            TabSlot::Parked(p) => (p.core.wb.sheet(p.core.sheet_idx).identity, p.core.sel),
         };
         self.workbook_windows.push(WorkbookWindow {
             id: egui::ViewportId::from_hash_of(("workbook", crate::next_doc_uid())),
@@ -136,7 +136,7 @@ impl SheetApp {
             let title = format!("{} · 工作簿窗口", self.tab_title(slot));
             let book = match &self.tabs[slot] {
                 TabSlot::Active => &self.wb,
-                TabSlot::Parked(p) => &p.wb,
+                TabSlot::Parked(p) => &p.core.wb,
             };
             let Some(first) = book.sheets.iter().find(|s| !s.hidden) else {
                 return w.show_unavailable_draft(ctx);
@@ -165,7 +165,7 @@ impl SheetApp {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let (book, generation) = match &mut self.tabs[slot] {
                             TabSlot::Active => (&mut self.wb, self.doc_gen),
-                            TabSlot::Parked(p) => (&mut p.wb, p.doc_gen),
+                            TabSlot::Parked(p) => (&mut p.core.wb, p.core.doc_gen),
                         };
                         let sheet_idx = book
                             .sheets
@@ -297,7 +297,7 @@ impl SheetApp {
                     if self.doc_uid == w.doc {
                         let main_sheet = self.wb.sheet(self.sheet_idx).identity;
                         self.remember_sheet_view_for(main_sheet);
-                        let main_view = self.sheet_views[&main_sheet].clone();
+                        let main_view = self.doc.view.sheet_views[&main_sheet].clone();
                         self.do_undo(redo);
                         w.notice.clone_from(&self.status);
                         if let Some(idx) = self
@@ -306,7 +306,7 @@ impl SheetApp {
                             .iter()
                             .position(|sh| sh.identity == main_sheet && !sh.hidden)
                         {
-                            self.sheet_views.insert(main_sheet, main_view);
+                            self.doc.view.sheet_views.insert(main_sheet, main_view);
                             self.load_sheet_view(idx);
                         }
                     }
@@ -349,9 +349,9 @@ impl SheetApp {
             return Err(self.status.clone());
         }
         let previous_si = self.sheet_idx;
-        let previous_sel = (self.sel, self.sel_end, std::mem::take(&mut self.extra_sel));
+        let previous_sel = (self.sel, self.sel_end, std::mem::take(&mut self.doc.view.extra_sel));
         let grouped = std::mem::take(&mut self.selected_sheets);
-        let scroll = (self.scroll, self.scroll_target);
+        let scroll = (self.doc.view.scroll, self.scroll_target);
         let result = (|| {
             let si = self
                 .wb
@@ -388,8 +388,8 @@ impl SheetApp {
         self.selected_sheets = grouped;
         if self.dv_alert.is_none() {
             self.sheet_idx = previous_si;
-            (self.scroll, self.scroll_target) = scroll;
-            (self.sel, self.sel_end, self.extra_sel) = previous_sel;
+            (self.doc.view.scroll, self.scroll_target) = scroll;
+            (self.sel, self.sel_end, self.doc.view.extra_sel) = previous_sel;
             if let Some(slot) = self.find_tab_by_uid(previous) {
                 self.switch_tab(slot);
             }
@@ -455,19 +455,19 @@ impl SheetApp {
             .split_grids
             .remove(&key)
             .map(|mut panes| {
-                panes.offsets[panes.active] = self.scroll;
+                panes.offsets[panes.active] = self.doc.view.scroll;
                 panes
             })
             .unwrap_or_else(|| {
                 let displacement = Vec2::new(
-                    (cols.pos(split.1) - self.scroll.x).clamp(0., rect.width().max(0.)),
-                    (rows.pos(split.0) - self.scroll.y).clamp(0., rect.height().max(0.)),
+                    (cols.pos(split.1) - self.doc.view.scroll.x).clamp(0., rect.width().max(0.)),
+                    (rows.pos(split.0) - self.doc.view.scroll.y).clamp(0., rect.height().max(0.)),
                 );
                 let offsets = [
-                    self.scroll,
-                    self.scroll + Vec2::new(displacement.x, 0.),
-                    self.scroll + Vec2::new(0., displacement.y),
-                    self.scroll + displacement,
+                    self.doc.view.scroll,
+                    self.doc.view.scroll + Vec2::new(displacement.x, 0.),
+                    self.doc.view.scroll + Vec2::new(0., displacement.y),
+                    self.doc.view.scroll + displacement,
                 ];
                 SplitGrid {
                     sizes: displacement + Vec2::new(crate::HEAD_W, crate::HEAD_H),
@@ -591,7 +591,7 @@ impl SheetApp {
         // The active pane renders last so keyboard navigation and the formula editor retain its geometry.
         tiles.sort_by_key(|(i, _)| *i == panes.active);
         for (i, tile) in tiles {
-            self.scroll = panes.offsets[i];
+            self.doc.view.scroll = panes.offsets[i];
             self.scroll_target = None;
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
@@ -601,15 +601,15 @@ impl SheetApp {
             child.set_clip_rect(tile.intersect(ui.clip_rect()));
             self.draw_grid_contents(&mut child, ctx, i != panes.active);
             // Keep wheel scrolling responsive when another quadrant has keyboard focus.
-            panes.offsets[i] = self.scroll_target.take().unwrap_or(self.scroll);
+            panes.offsets[i] = self.scroll_target.take().unwrap_or(self.doc.view.scroll);
         }
         for bar in bars {
             ui.painter().rect_filled(bar, 0., Color32::from_gray(160));
         }
-        self.scroll = panes.offsets[panes.active];
-        self.split_scroll = panes.offsets[0];
+        self.doc.view.scroll = panes.offsets[panes.active];
+        self.doc.view.split_scroll = panes.offsets[0];
         self.split_grids.insert(key, panes);
-        self.split_panes = Some(split);
+        self.doc.view.split_panes = Some(split);
     }
 }
 
@@ -976,8 +976,8 @@ mod window_and_object_review {
         let _env = crate::test_env::TestEnv::new("page-preview-edge-drag");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
-        app.view_mode = 2;
-        app.show_pages = false;
+        app.doc.view.view_mode = 2;
+        app.doc.view.show_pages = false;
         app.wb.sheets[0].page.print_area = Some((0, 0, 40, 8));
         app.wb.sheets[0].page.row_breaks = vec![10, 30];
         let draw = |app: &mut SheetApp, events: Vec<egui::Event>| {

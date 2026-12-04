@@ -118,8 +118,8 @@ fn room_dedup_new_lease_or_changed_kept_record_leaves_every_row_intact_after_sav
             h.sel_end = h.sel;
             h.begin_edit(None);
             h.poll_net();
-            assert_eq!(h.my_lock, Some((0, 3, 1)));
-            assert!(g.locks.is_empty());
+            assert_eq!(h.doc.collab.my_lock, Some((0, 3, 1)));
+            assert!(g.doc.collab.locks.is_empty());
         } else {
             // An unchanged retained key also participates in the decision to drop a row.
             h.wb.sheets[0].set(2, 0, number(505.));

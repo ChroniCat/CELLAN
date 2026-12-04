@@ -86,7 +86,7 @@ impl SheetApp {
         if !carry {
             return true;
         }
-        if (self.net.is_some() || self.room_lost)
+        if (self.net.is_some() || self.doc.collab.room_lost)
             && self.net.as_ref().is_none_or(|n| !n.supports_validation_sync())
         {
             self.status = "此协作房间尚未协商数据验证同步，请升级后重试或仅粘贴值".into();
@@ -446,7 +446,7 @@ impl SheetApp {
                                 self.wb.sheet(si).col_styles.get(&cc).copied().unwrap_or(0);
                             src_st == col_style
                         });
-                    let in_room = self.net.is_some() || self.room_lost;
+                    let in_room = self.net.is_some() || self.doc.collab.room_lost;
                     if in_room && !(all_blank && all_styles_match_col) {
                         self.status = "粘贴内容过大（单次最多支持 20 万个单元格）".into();
                         return;
@@ -724,12 +724,12 @@ impl SheetApp {
                     }
                     let label = if values_only { "粘贴数值" } else { "粘贴" };
                     if let Some(before) = before_sheet {
-                        let recalc = if has_formula || !self.deps.is_empty() {
+                        let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                             sheetcore::tx::RecalcScope::Full
                         } else {
                             sheetcore::tx::RecalcScope::None
                         };
-                        self.wb.calc_manual |= self.manual_calc;
+                        self.wb.calc_manual |= self.doc.calc.manual_calc;
                         self.commit_cow_batch_tx(
                             label,
                             si,
@@ -896,7 +896,7 @@ impl SheetApp {
         let h = rows.len() as u32;
         let w = rows.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
         let area = (h as u64) * (w as u64);
-        if (self.net.is_some() || self.room_lost || cut_src.is_some())
+        if (self.net.is_some() || self.doc.collab.room_lost || cut_src.is_some())
             && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
         {
             self.status = "粘贴内容过大（单次最多支持 50 万个单元格）".into();
@@ -955,7 +955,7 @@ impl SheetApp {
         if carry_cf && !self.can_cut_rules(cut_src.as_ref().map(|src| src.0)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
         // Fast CoW batch path for large non-collab pastes (no 500k cap, no dense `Vec<CellDelta>`).
-        if self.net.is_none() && !self.room_lost
+        if self.net.is_none() && !self.doc.collab.room_lost
             && cut_src.is_none()
             && dst_rows.is_none()
             && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64
@@ -1057,7 +1057,7 @@ impl SheetApp {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.tasks.last_edit = Some(std::time::Instant::now());
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             std::thread::spawn(move || drop(before_sheet));
@@ -1258,7 +1258,7 @@ impl SheetApp {
                 deltas.extend(changes);
             }
         }
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let styles: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                 .map(|d| (d.sheet, d.row, d.col)).collect();
             self.broadcast_cell_styles(&styles);

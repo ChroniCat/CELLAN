@@ -1543,7 +1543,7 @@ fn edit(
         ui.spacing_mut().interact_size.y = 21.0;
         let buf: &mut String = match c.id.as_str() {
             "JoinAddress" => &mut app.join_addr,
-            "RoomPassword" => &mut app.room_password,
+            "RoomPassword" => &mut app.doc.collab.room_password,
             _ => return,
         };
         let resp = ui.add(
@@ -2613,7 +2613,7 @@ fn slider(
     if !st.visible {
         return;
     }
-    let mut z = app.zoom;
+    let mut z = app.doc.view.zoom;
     ui.spacing_mut().slider_width = c.width.unwrap_or(120.0);
     let r = ui.add_enabled(
         on_enabled(c, &st),

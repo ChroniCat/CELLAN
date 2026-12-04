@@ -152,11 +152,11 @@ fn table_filter_disconnected_undo_and_cloned_closed_filter_are_preserved() {
     let _env = test_env::TestEnv::new("table-filter-disconnected");
     let mut app = two_tables();
     let saved = app.wb.sheet(0).tables.clone();
-    app.room_lost = true;
+    app.doc.collab.room_lost = true;
     assert!(!app.apply_undo(false));
     assert!(!app.disable_filter());
     assert_eq!(app.wb.sheet(0).tables, saved);
-    app.room_lost = false;
+    app.doc.collab.room_lost = false;
     assert!(app.disable_filter());
     let mut copy = app.wb.sheet(0).clone();
     copy.filter_dirty = false;

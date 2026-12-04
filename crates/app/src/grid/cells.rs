@@ -156,7 +156,7 @@ impl SheetApp {
         if let Some(cell) = self.wb.sheet(self.sheet_idx).get(r, c) {
             // UI-14.3：常规格式按当前列宽决定显示（放不下就科学计数），
             // 宽度换算回字符数：px = 字符×8+5，再按缩放折回逻辑像素。
-            let cap = (((rect.width() / self.zoom.max(0.01)) - 5.0) / 8.0)
+            let cap = (((rect.width() / self.doc.view.zoom.max(0.01)) - 5.0) / 8.0)
                 .floor()
                 .max(1.0) as usize;
             let hide_for_icon = ov
@@ -166,7 +166,7 @@ impl SheetApp {
                     .and_then(|o| o.bar_ext)
                     .is_some_and(|b| !b.show_value);
             let formula_hidden = self.wb.sheet(self.sheet_idx).protection.is_some() && st.hidden;
-            let showing_formula = self.show_formulas && !formula_hidden && cell.formula.is_some();
+            let showing_formula = self.doc.view.show_formulas && !formula_hidden && cell.formula.is_some();
             let mut txt = if hide_for_icon {
                 String::new()
             } else if showing_formula {
@@ -216,7 +216,7 @@ impl SheetApp {
                     || pivot_vis.is_some_and(|pv| pv.bold);
                 let italic = st.italic || ov.is_some_and(|o| o.italic);
                 // 样式里的 size 是磅值（Excel 的 11 磅 ≈ 14.7px），画到屏幕上要换算
-                let fs = (st.size * 4.0 / 3.0 * self.paint_scale * self.zoom).max(5.0);
+                let fs = (st.size * 4.0 / 3.0 * self.paint_scale * self.doc.view.zoom).max(5.0);
                 let (family, fs_bold, _synth_bold) = if bold {
                     bold_font(font_name, fs)
                 } else {
@@ -312,7 +312,7 @@ impl SheetApp {
                         .map(|run| {
                             let size = (run.size.unwrap_or(st.size) * 4.0 / 3.0
                                 * self.paint_scale
-                                * self.zoom)
+                                * self.doc.view.zoom)
                                 .max(5.0);
                             let run_name = run.font.as_deref().unwrap_or(font_name);
                             // 富文本 run 没写 b 时继承单元格字重（Excel 的语义），
@@ -471,7 +471,7 @@ impl SheetApp {
                             let blank = sh.get(r, nc).is_none_or(|x| x.is_blank());
                             let nst = self.wb.styles.get(sh.style_of(r, nc));
                             if blank && nst.halign == 4 {
-                                end_x += sh.cols.size(nc) * self.zoom * self.paint_scale;
+                                end_x += sh.cols.size(nc) * self.doc.view.zoom * self.paint_scale;
                             } else {
                                 break;
                             }
@@ -624,7 +624,7 @@ impl SheetApp {
         }
         // 别人正在编辑：暖琥珀禁用底纹 + 斜纹锁定纹理 + 醒目边框（明确传达「已禁用不可改」）
         if let Some(site) = self.net.as_ref().map(|n| n.site) {
-            if self.locks.is_locked_by_other(self.sheet_idx, r, c, site) {
+            if self.doc.collab.locks.is_locked_by_other(self.sheet_idx, r, c, site) {
                 painter.rect_filled(
                     rect.shrink(0.5),
                     0.0,
@@ -657,7 +657,7 @@ impl SheetApp {
                 if dumping {
                     dump.push(format!(
                         "locked ({r},{c}) by={:?}",
-                        self.locks.holder(self.sheet_idx, r, c).map(|h| h.name.clone())
+                        self.doc.collab.locks.holder(self.sheet_idx, r, c).map(|h| h.name.clone())
                     ));
                 }
             }
@@ -665,9 +665,9 @@ impl SheetApp {
         // 自己持有的编辑租约也要能在 dump 里看到：单机自检无法制造「别人锁住」，但
         // 「这一格被租约占着」是可核查状态，别拿单元格文字冒充锁标记。
         if dumping {
-            if let Some((ls, lr, lc)) = self.my_lock {
+            if let Some((ls, lr, lc)) = self.doc.collab.my_lock {
                 if ls == self.sheet_idx && lr == r && lc == c {
-                    dump.push(format!("lock ({r},{c}) mine=true ttl_ms={}", self.locks.ttl_ms));
+                    dump.push(format!("lock ({r},{c}) mine=true ttl_ms={}", self.doc.collab.locks.ttl_ms));
                 }
             }
         }

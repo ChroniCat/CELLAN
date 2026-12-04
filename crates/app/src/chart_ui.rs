@@ -685,7 +685,7 @@ impl SheetApp {
     }
 
     pub(super) fn object_edit_allowed(&mut self, action: &str) -> bool {
-        if self.room_lost {
+        if self.doc.collab.room_lost {
             self.status = format!("协作连接中断，重连后再{action}");
             return false;
         }

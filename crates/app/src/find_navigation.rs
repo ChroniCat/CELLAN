@@ -386,13 +386,12 @@ impl SheetApp {
         sheets: &std::collections::BTreeMap<usize, (sheetcore::Sheet, Vec<(u32, u32)>)>,
     ) {
         while self.drain_replace_broadcast() {}
-        if self.peer.is_none() || self.net.is_none() {
+        if self.doc.collab.peer.is_none() || self.net.is_none() {
             return;
         }
         for (&si, (_, keys)) in sheets {
             if !keys.is_empty() {
-                self.normal_page_breaks
-                    .replace_broadcast
+                self.replace_broadcast
                     .push_back((si, keys.clone(), 0));
             }
         }
@@ -401,23 +400,23 @@ impl SheetApp {
 
     /// 按每帧 8,192 格预算流式生成并发送超大批量「全部替换」的协同 CRDT Op；仍有剩余分片时返回 `true`。
     pub(super) fn drain_replace_broadcast(&mut self) -> bool {
-        if self.normal_page_breaks.replace_broadcast.is_empty() {
+        if self.replace_broadcast.is_empty() {
             return false;
         }
-        let (Some(peer), Some(net)) = (self.peer.as_mut(), self.net.as_ref()) else {
-            self.normal_page_breaks.replace_broadcast.clear();
+        let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) else {
+            self.replace_broadcast.clear();
             return false;
         };
         const FRAME_BUDGET: usize = 16 * sheetcore::sync::LIVE_OP_BATCH; // 8,192 格/帧（< 1.5ms）
         let blank = sheetcore::Cell::default();
         let mut sent = 0usize;
         while sent < FRAME_BUDGET {
-            let Some((si, keys, cursor)) = self.normal_page_breaks.replace_broadcast.front_mut() else {
+            let Some((si, keys, cursor)) = self.replace_broadcast.front_mut() else {
                 break;
             };
             let si = *si;
             let Some(sh) = self.wb.sheets.get(si) else {
-                self.normal_page_breaks.replace_broadcast.pop_front();
+                self.replace_broadcast.pop_front();
                 continue;
             };
             let end = (*cursor + sheetcore::sync::LIVE_OP_BATCH).min(keys.len());
@@ -434,10 +433,10 @@ impl SheetApp {
                 net.broadcast_ops(ops);
             }
             if *cursor >= keys.len() {
-                self.normal_page_breaks.replace_broadcast.pop_front();
+                self.replace_broadcast.pop_front();
             }
         }
-        !self.normal_page_breaks.replace_broadcast.is_empty()
+        !self.replace_broadcast.is_empty()
     }
 
     pub(super) fn poll_find_scan(&mut self) {
@@ -552,9 +551,9 @@ impl SheetApp {
                 if self.net.is_some() {
                     self.enqueue_or_send_replace_broadcast(&plan.sheets);
                 }
-                if plan.formula_edit || !self.deps_built || !self.deps.is_empty()
+                if plan.formula_edit || !self.doc.calc.deps_built || !self.doc.calc.deps.is_empty()
                     || self.wb.sheets.iter().any(|s| s.has_formulas() || !s.arrays.is_empty() || !s.spilled.is_empty()) {
-                    self.wb.calc_manual |= self.manual_calc;
+                    self.wb.calc_manual |= self.doc.calc.manual_calc;
                     self.recalc_all_and_deps_adaptive();
                 }
             } else {
@@ -641,7 +640,7 @@ impl SheetApp {
         }
         self.sel = (hit.row, hit.col);
         self.sel_end = self.sel;
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.nav_rect = None;
         self.find.observed_sel = Some(self.current_sel_signature());
         self.find.scroll_to_hit = Some(hit);
@@ -661,7 +660,7 @@ impl SheetApp {
         }
         self.sel = (hit.row, hit.col);
         self.sel_end = (hit.row, hit.col);
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.nav_rect = None;
         self.find.observed_sel = Some(self.current_sel_signature());
         self.ensure_visible();
@@ -748,7 +747,7 @@ impl SheetApp {
         let first = coords[0];
         self.sel = first;
         self.sel_end = first;
-        self.extra_sel = coords[1..].iter().map(|&(r, c)| (r, c, r, c)).collect();
+        self.doc.view.extra_sel = coords[1..].iter().map(|&(r, c)| (r, c, r, c)).collect();
         self.nav_rect = None;
         self.find.observed_sel = Some(self.current_sel_signature());
         self.ensure_visible();
@@ -1005,7 +1004,7 @@ impl SheetApp {
                 if !p.steps.is_empty()
                     && p.cursor == cur
                     && p.selection_end == self.sel_end
-                    && p.extra_selection == self.extra_sel
+                    && p.extra_selection == self.doc.view.extra_sel
                 {
                     p.steps.push(backwards);
                     return;
@@ -1022,7 +1021,7 @@ impl SheetApp {
             let pending = Pending {
                 cursor: self.find_cursor(),
                 selection_end: self.sel_end,
-                extra_selection: self.extra_sel.clone(),
+                extra_selection: self.doc.view.extra_sel.clone(),
                 status: self.status.clone(),
                 steps,
             };
@@ -1094,7 +1093,7 @@ impl SheetApp {
             return;
         }
         let Some(p) = nav.pending.take() else { return };
-        if p.cursor != cur || p.selection_end != self.sel_end || p.extra_selection != self.extra_sel
+        if p.cursor != cur || p.selection_end != self.sel_end || p.extra_selection != self.doc.view.extra_sel
         {
             return;
         }
@@ -1193,7 +1192,7 @@ mod tests {
         app.start_replace_scan();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         app.net = Some(crate::net::host_on(listener, 1, "host".into(), "test".into(), "pw".into()).unwrap());
-        app.peer = Some(sheetcore::sync::Peer::new(1));
+        app.doc.collab.peer = Some(sheetcore::sync::Peer::new(1));
         let op = |sheet, row, col, val: &str| sheetcore::sync::Op {
             sheet, row, col, value: sheetcore::sync::ValueWire::Text(val.into()),
             formula: None, ts: 3, site: 2,
@@ -1242,11 +1241,11 @@ mod tests {
         assert_eq!(app.undo.depth(),(0,0));
         assert_eq!(app.wb.sheets[0].get(0,0).as_deref(),Some(&text("old")));
         stage(&mut app);
-        app.locks.request(1,1,2,66,"late holder",app.lock_now());
+        app.doc.collab.locks.request(1,1,2,66,"late holder",app.lock_now());
         finish(&mut app);
         assert!(app.status.contains("late holder"));
         assert_eq!(app.undo.depth(),(0,0));
-        app.locks.release(1,1,2,66);
+        app.doc.collab.locks.release(1,1,2,66);
         stage(&mut app);
         app.wb.sheets[0].set(5,0,text("old edited by another user"));
         app.wb.sheets[0].set(4,1,text("unrelated"));
@@ -1519,7 +1518,7 @@ mod tests {
         app.find.open = false;
         app.sel = (0, 0);
         app.sel_end = (0, 0);
-        app.extra_sel.clear();
+        app.doc.view.extra_sel.clear();
         app.find_open_new_session();
         assert_eq!(app.find.scope, 0, "单格新会话必须自动恢复为当前工作表");
         let _ = ctx.run(raw, |ctx| app.find_dialog(ctx));
@@ -2202,7 +2201,7 @@ mod tests {
         // 3. 一键「全选命中」：选中当前工作表全部 3 个命中且不破坏当前范围
         assert_eq!(app.select_all_find_hits(), 3);
         assert_eq!(app.sel, (1, 1));
-        assert_eq!(app.extra_sel, vec![(3, 9, 3, 9), (4, 1, 4, 1)]);
+        assert_eq!(app.doc.view.extra_sel, vec![(3, 9, 3, 9), (4, 1, 4, 1)]);
         // 下一帧 find_dialog 渲染后不得误把 scope 改写成 2
         let _ = ctx.run(
             egui::RawInput {
@@ -2217,7 +2216,7 @@ mod tests {
         app.find.open = false;
         app.sel = (0, 0);
         app.sel_end = (0, 0);
-        app.extra_sel.clear();
+        app.doc.view.extra_sel.clear();
         run_key(&mut app, Key::F3, false);
         assert_eq!(app.sel, (1, 1), "关闭对话框后 F3 应跳到下一个命中");
         run_key(&mut app, Key::F3, false);
@@ -2247,7 +2246,7 @@ mod tests {
         assert_eq!(app.select_all_find_hits(), 2);
         assert!(!app.find.session_rects.is_empty(), "全选命中必须先锁定 B 列选区");
         assert_eq!(app.sel, (1, 1));
-        assert_eq!(app.extra_sel, vec![(4, 1, 4, 1)]);
+        assert_eq!(app.doc.view.extra_sel, vec![(4, 1, 4, 1)]);
         assert_eq!(app.current_find_hits().unwrap().len(), 2);
     }
 
@@ -2397,7 +2396,7 @@ mod tests {
         app.find.scope = 2;
         app.sel = (0, 0);
         app.sel_end = (4, 0);
-        app.extra_sel = vec![(0, 2, 4, 2)];
+        app.doc.view.extra_sel = vec![(0, 2, 4, 2)];
 
         let expected = vec![
             Hit { sheet: 0, row: 0, col: 0 },
@@ -2496,7 +2495,7 @@ mod tests {
         app.find.scope = 2;
         app.sel = (0, 0);
         app.sel_end = (4, 0);
-        app.extra_sel = vec![(0, 2, 4, 2)];
+        app.doc.view.extra_sel = vec![(0, 2, 4, 2)];
         app.find.session_rect = None;
         app.find.session_rects.clear();
         app.find_navigation = None;

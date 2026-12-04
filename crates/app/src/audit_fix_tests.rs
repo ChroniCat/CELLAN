@@ -210,7 +210,7 @@ fn audit_3_2_and_3_3_goto_blanks_ctrl_enter_and_cse_array() {
     app.wb.sheet_mut(0).set(1, 2, Cell { value: Value::Number(3.0), formula: None });
     app.sel = (0, 3);
     app.sel_end = (0, 3);
-    app.extra_sel.clear();
+    app.doc.view.extra_sel.clear();
     app.begin_edit(Some("=SUM(C1:C2*10)".into()));
     app.cse_pending = true;
     assert!(app.commit_edit(None));
@@ -348,7 +348,7 @@ fn audit_3_10_and_3_11_cross_sheet_trace_eval_formula_and_date_color_filter() {
     app.sel = (0, 1);
     app.sel_end = (0, 1);
     app.trace_precedents();
-    assert!(!app.cross_sheet_traces.is_empty(), "应记录跨表引用追踪");
+    assert!(!app.doc.analysis.cross_sheet_traces.is_empty(), "应记录跨表引用追踪");
 
     // 公式求值步进至最终结果 50
     app.open_evaluate_formula();
@@ -803,7 +803,7 @@ fn reg_m2_cf_edit_and_scroll_same_frame_clears_stale_overlay() {
     app.wb.sheet_mut(0).freeze = Some((1, 0));
     app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
     app.doc_gen = app.doc_gen.wrapping_add(1);
-    app.scroll.y += 40.0;
+    app.doc.view.scroll.y += 40.0;
     run_frame(&mut app, &ctx);
     assert!(
         app.cf_cache.as_ref().is_some_and(|(_, m, _)| !m.contains_key(&(0, 0))),
@@ -850,10 +850,10 @@ fn reg_m3_m4_m5_m6_restart_session_notice_theme_and_window_bounds() {
     app2.open_in_new_tab(std::path::PathBuf::new());
     let uid_b = app2.doc_uid;
     assert_ne!(uid_a, uid_b);
-    assert!(app2.notice.is_none(), "切到新标签后不应继续把标签 A 的报错挂在标签 B 上");
+    assert!(app2.doc.load.notice.is_none(), "切到新标签后不应继续把标签 A 的报错挂在标签 B 上");
     app2.switch_tab(0);
     assert_eq!(
-        app2.notice.as_ref().and_then(|n| n.target_doc_uid),
+        app2.doc.load.notice.as_ref().and_then(|n| n.target_doc_uid),
         Some(uid_a)
     );
 

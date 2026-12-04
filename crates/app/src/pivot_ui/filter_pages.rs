@@ -279,7 +279,7 @@ impl SheetApp {
         self.load_sheet_view(first);
         self.sel = (0, 0);
         self.sel_end = self.sel;
-        self.extra_sel.clear();
+        self.doc.view.extra_sel.clear();
         self.pivot_ui.active_pivot_id = Some(first_id);
         self.ensure_visible();
         self.status = format!("已创建 {count} 个报表筛选页");
@@ -590,12 +590,12 @@ mod tests {
         assert!(app.show_pivot_filter_pages(id, 0).is_err());
         assert_eq!(app.wb.sheets.len(), 2);
         app.wb.protection = None;
-        app.room_lost = true;
+        app.doc.collab.room_lost = true;
         assert!(app.can_show_pivot_filter_pages());
         assert_eq!(app.show_pivot_filter_pages(id, 0).unwrap(), 8);
         assert!(app.apply_undo(false));
         assert_eq!(app.wb.sheets.len(), 2);
-        app.room_lost = false;
+        app.doc.collab.room_lost = false;
         app.wb.pivots[0].spec.filters[0].keep = vec!["West".into()];
         assert_eq!(app.show_pivot_filter_pages(id, 0).unwrap(), 7);
         assert!(

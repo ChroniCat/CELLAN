@@ -16,7 +16,7 @@ impl SheetApp {
         let Some(sh) = self.wb.sheets.get(sheet) else {
             return;
         };
-        let Some((tables, primary)) = self.synced_tables.get_mut(&(self.doc_uid, sh.identity))
+        let Some((tables, primary)) = self.doc.collab.synced_tables.get_mut(&(self.doc_uid, sh.identity))
         else {
             return;
         };
@@ -160,7 +160,7 @@ mod tests {
     fn room_table_filters_concurrent_undo_late_join_and_reconnect_keep_independent_criteria() {
         let env = crate::test_env::TestEnv::new("room-table-filters");
         let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
-        guest.shared_client_source = Some((guest.doc_uid, guest.wb.path.clone().unwrap()));
+        guest.doc.collab.shared_client_source = Some((guest.doc_uid, guest.wb.path.clone().unwrap()));
         assert!(guest.net.as_ref().unwrap().supports_table_filters());
         // Same worksheet, overlapping rows, no delivery between the two edits.
         keep(&mut host, LEFT, "X");
@@ -198,17 +198,17 @@ mod tests {
         let addr = &guest.net.as_ref().unwrap().addr;
         late.net =
             Some(crate::net::join(3, "Late".into(), "doc".into(), addr, "sort".into()).unwrap());
-        late.peer = Some(sheetcore::sync::Peer::new(3));
+        late.doc.collab.peer = Some(sheetcore::sync::Peer::new(3));
         until(&mut host, &mut late, |_, g| {
-            g.joined_doc && !g.in_snapshot && visible_state(g, true, true)
+            g.doc.collab.joined_doc && !g.doc.collab.in_snapshot && visible_state(g, true, true)
         });
         late.leave_session();
 
         guest.net.as_ref().unwrap().disconnect_socket_for_test();
-        until(&mut host, &mut guest, |_, g| g.room_lost);
+        until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
         assert!(host.apply_undo(false), "{}", host.status);
         until(&mut host, &mut guest, |_, g| {
-            !g.room_lost && g.joined_doc && !g.in_snapshot && visible_state(g, false, true)
+            !g.doc.collab.room_lost && g.doc.collab.joined_doc && !g.doc.collab.in_snapshot && visible_state(g, false, true)
         });
         assert_eq!(
             guest.wb.sheet(0).filter_for_range(RIGHT),

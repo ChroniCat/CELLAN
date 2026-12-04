@@ -255,16 +255,16 @@ impl SheetApp {
                     let rc = CellRenderCtx {
                         wb: &self.wb,
                         sheet_idx: si,
-                        layout_zoom: self.zoom.clamp(0.1, 4.0),
+                        layout_zoom: self.doc.view.zoom.clamp(0.1, 4.0),
                         font_zoom,
                         paint_scale: self.paint_scale,
-                        show_formulas: self.show_formulas,
+                        show_formulas: self.doc.view.show_formulas,
                         text_spill: self.text_spill,
                         ec_bg: self.ec.background,
                         ec_color: Color32::from_rgb(self.ec.color[0], self.ec.color[1], self.ec.color[2]),
                         error_marks: &self.error_marks,
                         net_site,
-                        locks: &self.locks,
+                        locks: &self.doc.collab.locks,
                         has_notes,
                         cf_map: &cf_map,
                         painter: &painter,
@@ -272,7 +272,7 @@ impl SheetApp {
                     if fx > 0 && clip_left.width() > 0.0 && clip_left.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();
                         bg_mesh.add_colored_rect(clip_left, grid_pal.grid_bg);
-                        if self.show_gridlines {
+                        if self.doc.view.show_gridlines {
                             for cc in frozen_cols.iter().copied().chain(std::iter::once(if is_split { frozen_cols.last().map_or(0, |&c| c + 1) } else { fx })) {
                                 let vx = view.x.frozen(cc);
                                 lines.vertical(&mut bg_mesh, vx, body_y, origin.y + avail.y, grid_line);
@@ -373,7 +373,7 @@ impl SheetApp {
                     if fy > 0 && clip_top.width() > 0.0 && clip_top.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();
                         bg_mesh.add_colored_rect(clip_top, grid_pal.grid_bg);
-                        if self.show_gridlines {
+                        if self.doc.view.show_gridlines {
                             for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
                                 let hy = view.y.frozen(rr);
                                 lines.horizontal(&mut bg_mesh, body_x, origin.x + avail.x, hy, grid_line);
@@ -474,7 +474,7 @@ impl SheetApp {
                     if fx > 0 && fy > 0 && clip_corner.width() > 0.0 && clip_corner.height() > 0.0 {
                         let mut bg_mesh = egui::Mesh::default();
                         bg_mesh.add_colored_rect(clip_corner, grid_pal.grid_bg);
-                        if self.show_gridlines {
+                        if self.doc.view.show_gridlines {
                             for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
                                 let hy = view.y.frozen(rr);
                                 lines.horizontal(&mut bg_mesh, origin.x + head_w, body_x, hy, grid_line);
@@ -584,14 +584,14 @@ impl SheetApp {
                         if sr.dragged() {
                             if let Some(p) = sr.interact_pointer_pos() {
                                 let new_c = cols.index_at((p.x - (origin.x + head_w)).max(0.0)).clamp(1, 50);
-                                if let Some((r0, _)) = self.split_panes {
-                                    self.split_panes = Some((r0, new_c));
+                                if let Some((r0, _)) = self.doc.view.split_panes {
+                                    self.doc.view.split_panes = Some((r0, new_c));
                                 }
                             }
                         }
                         if sr.double_clicked() {
-                            if let Some((r0, _)) = self.split_panes {
-                                self.split_panes = if r0 == 0 { None } else { Some((r0, 0)) };
+                            if let Some((r0, _)) = self.doc.view.split_panes {
+                                self.doc.view.split_panes = if r0 == 0 { None } else { Some((r0, 0)) };
                             }
                         }
                     }
@@ -610,14 +610,14 @@ impl SheetApp {
                         if sr.dragged() {
                             if let Some(p) = sr.interact_pointer_pos() {
                                 let new_r = rows.index_at((p.y - (origin.y + hh)).max(0.0)).clamp(1, 200);
-                                if let Some((_, c0)) = self.split_panes {
-                                    self.split_panes = Some((new_r, c0));
+                                if let Some((_, c0)) = self.doc.view.split_panes {
+                                    self.doc.view.split_panes = Some((new_r, c0));
                                 }
                             }
                         }
                         if sr.double_clicked() {
-                            if let Some((_, c0)) = self.split_panes {
-                                self.split_panes = if c0 == 0 { None } else { Some((0, c0)) };
+                            if let Some((_, c0)) = self.doc.view.split_panes {
+                                self.doc.view.split_panes = if c0 == 0 { None } else { Some((0, c0)) };
                             }
                         }
                     }

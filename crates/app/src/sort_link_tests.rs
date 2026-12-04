@@ -187,7 +187,7 @@ fn room_insert_drag_reports_only_conflicting_leases() {
         ((i64::from(last_row) - 1, 0), 0, last_row, 9, 2, false), // Two rows cannot fit.
     ] {
         let now = app.lock_now();
-        app.locks.request(sheet, row, col, owner, "编辑者", now);
+        app.doc.collab.locks.request(sheet, row, col, owner, "编辑者", now);
         app.shift_insert_by(delta.0, delta.1);
         if conflicts {
             assert!(app.status.contains("编辑者"), "{}", app.status);
@@ -197,7 +197,7 @@ fn room_insert_drag_reports_only_conflicting_leases() {
         }
         assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("invoice".into()));
         assert_eq!((app.wb.dirty, app.doc_gen, app.undo.depth()), initial);
-        assert!(app.locks.release(sheet, row, col, owner));
+        assert!(app.doc.collab.locks.release(sheet, row, col, owner));
     }
 }
 

@@ -920,7 +920,7 @@ impl SheetApp {
     pub(super) fn refresh_import(&mut self) {
         if !self.wb.sources.is_empty() {
             self.start_import(Input::Refresh, Target::current(self, self.sel));
-        } else if let Some((path, r, c)) = self.last_import.clone() {
+        } else if let Some((path, r, c)) = self.doc.analysis.last_import.clone() {
             self.start_import(
                 Input::Import {
                     path,
@@ -1061,7 +1061,7 @@ impl SheetApp {
         }
         self.broadcast_cells(&update.broadcast);
         if update.changed != 0 {
-            self.wb.calc_manual |= self.manual_calc;
+            self.wb.calc_manual |= self.doc.calc.manual_calc;
             self.recalc_all_and_deps_adaptive();
         }
         self.status = update.status;
@@ -1070,7 +1070,7 @@ impl SheetApp {
     }
 
     pub(super) fn csv_job_ui(&mut self, ctx: &egui::Context) {
-        if let Some(hash) = self.tasks.poll_base_hash(&self.wb, &mut self.wb_base_hash) {
+        if let Some(hash) = self.tasks.poll_base_hash(&self.wb, &mut self.doc.collab.wb_base_hash) {
             if let Some(n) = &self.net {
                 if n.hosting && !self.wb.dirty {
                     n.set_base_hash(hash);
@@ -1349,25 +1349,25 @@ mod tests {
         std::fs::write(&path, "7,8").unwrap();
         app.import_csv_from(&path);
         app.net = Some(crate::net::host_for_test(91, "test", "csv-room", "test").0);
-        app.peer = Some(sheetcore::sync::Peer::new(91));
+        app.doc.collab.peer = Some(sheetcore::sync::Peer::new(91));
         app.undo.set_site(91);
         app.finish_csv_probe();
         assert!(app.wb.sources.is_empty());
         app.import_csv_from(&path);
-        app.locks.request(0, 0, 1, 92, "other", 0);
+        app.doc.collab.locks.request(0, 0, 1, 92, "other", 0);
         app.finish_csv_probe();
         assert!(app.status.contains("other"), "{}", app.status);
         assert!(app.wb.sources.is_empty() && !app.wb.dirty);
-        app.locks.release(0, 0, 1, 92);
+        app.doc.collab.locks.release(0, 0, 1, 92);
         app.import_csv_from(&path);
         app.finish_csv_probe();
         assert_eq!(
-            app.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
+            app.doc.collab.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
             sheetcore::sync::ValueWire::Number(8.)
         );
         app.do_undo(false);
         assert_eq!(
-            app.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
+            app.doc.collab.peer.as_ref().unwrap().cells[&(0, 0, 1)].value,
             sheetcore::sync::ValueWire::Empty
         );
     }

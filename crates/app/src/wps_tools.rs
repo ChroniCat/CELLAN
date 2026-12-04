@@ -69,9 +69,9 @@ impl SheetApp {
     /// 拆分窗格开关：与冻结窗格互斥
     pub(crate) fn toggle_split_panes(&mut self) {
         self.split_grids.remove(&(self.doc_uid, self.wb.sheet(self.sheet_idx).identity));
-        if self.split_panes.is_some() {
-            self.split_panes = None;
-            self.split_scroll = egui::Vec2::ZERO;
+        if self.doc.view.split_panes.is_some() {
+            self.doc.view.split_panes = None;
+            self.doc.view.split_scroll = egui::Vec2::ZERO;
             self.status = "已取消拆分窗格".into();
         } else {
             let (mut r, mut c) = self.sel;
@@ -84,8 +84,8 @@ impl SheetApp {
                 sh.freeze = None;
                 sh.freeze_dirty = true;
             }
-            self.split_panes = Some((r, c));
-            self.split_scroll = egui::Vec2::ZERO;
+            self.doc.view.split_panes = Some((r, c));
+            self.doc.view.split_scroll = egui::Vec2::ZERO;
             self.status = format!("已在 {} 拆分窗格（可拖动分隔条调整）", cell_name(r, c));
         }
     }
@@ -543,7 +543,7 @@ impl SheetApp {
             sh.remove(rr, cc);
         }
         let deltas = sheetcore::undo::finish(txn, sh);
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             let new_set: std::collections::HashSet<_> = to_merge.iter().copied().collect();
             for &rect in removed.iter().filter(|rect| !new_set.contains(*rect)) {
                 self.queue_or_broadcast_merge(si, rect, false);
@@ -716,7 +716,7 @@ impl SheetApp {
         let site = self.net.as_ref().map_or(0, |net| net.site);
         let conflict = self.net.as_ref().and_then(|net| net.host_lock_conflict_rect(self.sheet_idx, (r1, c1, r2, c2)))
             .map(|(_, name, r, c)| (name, r, c))
-            .or_else(|| self.locks.conflicts_rect(self.sheet_idx, r1, c1, r2, c2, site, self.lock_now())
+            .or_else(|| self.doc.collab.locks.conflicts_rect(self.sheet_idx, r1, c1, r2, c2, site, self.lock_now())
                 .map(|((r, c), holder)| (holder.name.clone(), r, c)));
         if let Some((name, r, c)) = conflict {
             self.status = format!("{name} 正在编辑 {}，不能智能填充", super::cell_name(r, c));
@@ -1263,7 +1263,7 @@ impl SheetApp {
             self.last_fill = Some(lf);
             return;
         }
-        if self.net.is_some() || self.room_lost {
+        if self.net.is_some() || self.doc.collab.room_lost {
             self.sel = prev_sel.0;
             self.sel_end = prev_sel.1;
         } else {
@@ -1457,7 +1457,7 @@ impl SheetApp {
         let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
         let touched: Vec<_> = deltas.iter()
             .map(|d| (si, d.row, d.col)).collect();
-        if room_original.is_none() && (self.net.is_some() || self.room_lost) {
+        if room_original.is_none() && (self.net.is_some() || self.doc.collab.room_lost) {
             let styles: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                 .map(|d| (si, d.row, d.col)).collect();
             self.broadcast_cell_styles(&styles);
