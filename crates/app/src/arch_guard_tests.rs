@@ -1725,6 +1725,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/data.rs", 8),
     ("crates/app/src/app_dialogs/formulas.rs", 3),
     ("crates/app/src/cell_edit.rs", 2),
+    ("crates/app/src/cell_edit_ops.rs", 5),
     ("crates/app/src/chart_ui.rs", 1),
     ("crates/app/src/clipboard/office.rs", 1),
     ("crates/app/src/clipboard/paste.rs", 3),
@@ -1739,7 +1740,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
-    ("crates/app/src/main.rs", 69),
+    ("crates/app/src/main.rs", 64),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
@@ -1762,6 +1763,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/autofit.rs", 2),
     ("crates/app/src/canvas_objects.rs", 17),
     ("crates/app/src/cell_edit.rs", 12), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
+    ("crates/app/src/cell_edit_ops.rs", 15),
     ("crates/app/src/cell_images.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/cell_shift.rs", 2),
     ("crates/app/src/chart_ui.rs", 5),
@@ -1782,7 +1784,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 145), // 含 1 处后台单变量求解闭包参数 |wb|（其余 144 处为 self.wb）；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 130), // 含 1 处后台单变量求解闭包参数 |wb|（其余 129 处为 self.wb）；preview/snapshot 已豁免
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
@@ -2403,10 +2405,11 @@ const ALLOWED_SHEET_APP_TOP_LEVEL_FIELDS: &[&str] = &[
     "probes",
 ];
 
-/// M2 窄接口状态域模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
+/// M2 窄接口状态域/业务模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
 const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/doc_session.rs",
     "crates/app/src/app_state.rs",
+    "crates/app/src/cell_edit_ops.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。
