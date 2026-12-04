@@ -605,6 +605,8 @@ struct EditState {
     alt_frame: u64,
     /// 光标位置（字符下标）：点选单元格建立引用时按它插入/替换
     caret: usize,
+    /// 当前编辑框中非空文本选区（归一化字符区间 `[start, end)`，用于点选单元格时替换括号内选中内容）
+    text_selection: Option<(usize, usize)>,
     /// 下一步要把 TextEdit 的光标强制搬到这个字符位置（补全/点选引用后）
     caret_override: Option<usize>,
     /// 下一步要把 TextEdit 的选区设为 `(start, end)`（点击参数提示选中实参时）
@@ -664,6 +666,7 @@ impl EditState {
             complete_idx: 0,
             alt_frame: u64::MAX,
             caret,
+            text_selection: None,
             caret_override: None,
             selection_override: None,
             help_dismissed_at: None,
@@ -1552,6 +1555,8 @@ struct SheetApp {
     note_focus_requested: bool,
     /// 就地便签式编辑器初始锚点屏幕坐标（打开时贴近目标单元格右上角，仍可拖拽移动）
     note_edit_anchor: Option<egui::Pos2>,
+    /// 批注便签编辑器的阅读辅助状态（大窗切换、批注内查找、回顶/到底跳转）
+    note_editor_ui: comments_panel::NoteEditorUiState,
     /// 最近一帧当前活动单元格（归一化合并锚点）的屏幕矩形，用于就地弹出批注便签编辑器
     last_sel_cell_rect: Option<Rect>,
     /// 内部剪贴板附带的批注与线程会话快照（按紧凑矩阵相对坐标 `(row_idx, col_idx)` 存储）
@@ -1854,6 +1859,10 @@ struct SheetApp {
     comment_card_offsets: std::collections::HashMap<(u64, sheetcore::model::CellRef), egui::Vec2>,
     /// 交互式悬停浮签的离开宽限保持：`(sheet.identity, anchor CellRef, last_seen)`
     note_hover_hold: Option<(u64, sheetcore::model::CellRef, std::time::Instant)>,
+    /// 最近一帧已绘制的批注浮签矩形集合（用于拦截滚轮事件，避免滚动浮签正文时穿透滚表）
+    last_comment_callout_rects: Vec<Rect>,
+    /// 批注浮签单帧跳转指令：`false` 回顶、`true` 到底
+    callout_scroll_cmds: std::collections::HashMap<(u64, sheetcore::model::CellRef), bool>,
     /// 选中含批注单元格时是否自动展开批注浮签（默认开启，可在浮签按钮关闭免打扰）
     pub(crate) auto_show_selected_comment: bool,
     /// 批注线程新回复输入框缓冲
@@ -1915,6 +1924,8 @@ struct SheetApp {
     /// UI-11.5：点选/拖动列标或行号建立整列/整行引用时的锚点 `(是否列, 索引)`
     pick_header_axis: Option<(bool, u32)>,
     pick_span: Option<(usize, usize)>,
+    /// UI-11.5：鼠标按住拖动拾取公式引用的激活态（仅由网格/表头有效按下启动，松开即清零）
+    pick_drag: grid::FormulaPickDrag,
     /// UI-11：向导里点「拾取」后，下一帧起在表格里按下并松手就把区域填进该参数（允许先切工作表再拖选）
     wiz_pick: Option<usize>,
     wiz_pick_time: f64,
@@ -2205,7 +2216,9 @@ struct SheetApp {
     fmt_num_dec: u8,
     fmt_num_sep: bool,
     fmt_num_neg: u8,
-    fmt_num_sym: u8,
+    fmt_num_sym: usize,
+    fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode,
+    fmt_num_sym_search: String,
     fmt_lines: [sheetcore::style::Border; 8],
     fmt_line_edits: [bool; 8],
     fmt_border_style: u8,
@@ -3276,6 +3289,7 @@ impl SheetApp {
             note_edit_sheet: 0,
             note_focus_requested: false,
             note_edit_anchor: None,
+            note_editor_ui: comments_panel::NoteEditorUiState::default(),
             last_sel_cell_rect: None,
             clip_notes: Vec::new(),
             clip_threads: Vec::new(),
@@ -3461,6 +3475,8 @@ impl SheetApp {
             pinned_comments: std::collections::HashSet::new(),
             comment_card_offsets: std::collections::HashMap::new(),
             note_hover_hold: None,
+            last_comment_callout_rects: Vec::new(),
+            callout_scroll_cmds: std::collections::HashMap::new(),
             auto_show_selected_comment: true,
             note_reply_buf: String::new(),
             csv_export_dlg: None,
@@ -3514,6 +3530,7 @@ impl SheetApp {
             pick_anchor: None,
             pick_header_axis: None,
             pick_span: None,
+            pick_drag: grid::FormulaPickDrag::None,
             wiz_pick: None,
             wiz_pick_time: 0.0,
             wiz_pick_armed: false,
@@ -3668,7 +3685,9 @@ impl SheetApp {
             fmt_num_dec: 2,
             fmt_num_sep: false,
             fmt_num_neg: 0,
-            fmt_num_sym: 0,
+            fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
+            fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
+            fmt_num_sym_search: String::new(),
             fmt_lines: [Default::default(); 8],
             fmt_line_edits: [false; 8],
             fmt_border_style: 1,
@@ -14621,8 +14640,15 @@ impl SheetApp {
         if !self.find.session_rects.is_empty() {
             return self.find.session_rects.clone();
         }
-        let mut rects = self.extra_sel.clone();
-        rects.push(self.find.session_rect.unwrap_or_else(|| self.sel_rect()));
+        let mut rects: Vec<(u32, u32, u32, u32)> = self
+            .extra_sel
+            .iter()
+            .copied()
+            .chain(std::iter::once(
+                self.find.session_rect.unwrap_or_else(|| self.sel_rect()),
+            ))
+            .map(|(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+            .collect();
         rects.sort_unstable();
         rects.dedup();
         rects
@@ -14632,9 +14658,15 @@ impl SheetApp {
         if self.find.scope != 2 || !self.find.session_rects.is_empty() {
             return;
         }
-        self.find.session_rect = Some(self.sel_rect());
-        let mut rects = self.extra_sel.clone();
-        rects.push(self.sel_rect());
+        let main = self.sel_rect();
+        self.find.session_rect = Some(main);
+        let mut rects: Vec<(u32, u32, u32, u32)> = self
+            .extra_sel
+            .iter()
+            .copied()
+            .chain(std::iter::once(main))
+            .map(|(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+            .collect();
         rects.sort_unstable();
         rects.dedup();
         self.find.session_rects = rects;
@@ -14642,37 +14674,7 @@ impl SheetApp {
 
     /// 当前范围（选区/工作表/工作簿）的全部命中，按选定顺序排序
     fn find_hits(&self) -> Vec<sheetcore::search::Hit> {
-        let opts = self.search_opts();
-        let needle = sheetcore::search::normalize_needle(&self.find.find, &opts);
-        if needle.is_empty() && !self.find.has_format_filter() {
-            return Vec::new();
-        }
-        let order = self.search_order();
-        match self.find.scope {
-            1 => sheetcore::search::hits(&self.wb, None, &needle, &opts, order),
-            2 => {
-                let mut out = Vec::new();
-                for (r1, c1, r2, c2) in self.find_rects() {
-                    out.extend(sheetcore::search::hits_in_rect(
-                        &self.wb,
-                        self.sheet_idx,
-                        (r1, c1, r2, c2),
-                        &needle,
-                        &opts,
-                        order,
-                    ));
-                }
-                match order {
-                    sheetcore::search::SearchOrder::RowMajor => out.sort_unstable(),
-                    sheetcore::search::SearchOrder::ColumnMajor => {
-                        out.sort_unstable_by_key(|h| (h.sheet, h.col, h.row))
-                    }
-                }
-                out.dedup();
-                out
-            }
-            _ => sheetcore::search::hits(&self.wb, Some(self.sheet_idx), &needle, &opts, order),
-        }
+        self.compiled_search().all_hits(&self.wb, self.search_order())
     }
 
     fn start_scan(&mut self, purpose: u8) {
@@ -14690,118 +14692,85 @@ impl SheetApp {
         }
     }
 
-    /// 按匹配规则算出替换后的格子；没有实际变化时返回 None。
-    /// 值模式默认不碰公式格：命中公式结果时必须由用户显式勾选“替换公式结果”。
-    fn replacement_at(
-        &self,
-        sheet: usize,
-        r: u32,
-        c: u32,
-        cell: &sheetcore::model::Cell,
-    ) -> Option<sheetcore::model::Cell> {
-        find_navigation::replacement(&self.wb, sheet, r, c, cell, &self.find.find,
-            &self.search_opts(), &self.find.replace, self.find.replace_formula_results)
-    }
-
-
     fn replace_current(&mut self) {
-        if self.find.find.is_empty() {
-            return;
-        }
-        self.find.record_history();
         let si = self.sheet_idx;
         let (r, c) = self.sel;
-        // 结果跳转会锁定原选区。用户随后可在非模态窗口外移动活动格。
-        if self.find.scope == 2
-            && !self.find_rects().iter().any(|&rect| grid::rect_contains_cell(rect, (r, c)))
-        {
-            self.find_next(false);
-            return;
-        }
-        if self.find.skip_hidden {
-            let sh = self.wb.sheet(si);
-            if sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r) {
-                self.find_next(false);
-                return;
-            }
-        }
-        if self.find.has_format_filter() {
-            let opts = self.search_opts();
-            let norm = sheetcore::search::normalize_needle(&self.find.find, &opts);
-            if !sheetcore::search::cell_matches(&self.wb, si, r, c, &norm, &opts) {
-                self.find_next(false);
-                return;
-            }
-        }
-        if self.find.in_comments {
-            let needle = self.find.find.clone();
-            let replace = self.find.replace.clone();
-            let opts = self.search_opts();
-            let res = if opts.use_wildcards {
-                self.replace_comment_text_at_opts(si, r, c, &needle, &replace, &opts)
-            } else {
-                self.replace_comment_text_at(
-                    si,
-                    r,
-                    c,
-                    &needle,
-                    &replace,
-                    self.find.whole_cell,
-                    self.find.match_case,
-                )
-            };
-            match res {
-                Ok(true) => {
-                    self.status = format!("已替换 {} 的批注", cell_name(r, c));
-                    self.find_next(false);
+        match self.plan_single_replace(si, r, c) {
+            find_navigation::SingleReplacePlan::EmptyNeedle => {
+                if self.find.has_format_filter() {
+                    self.status = "仅按格式查找不支持空关键词替换，请先输入要查找的内容".into();
                 }
-                Ok(false) => {
-                    self.find_next(false);
-                }
-                Err(_) => {}
             }
-            return;
+            find_navigation::SingleReplacePlan::NotAMatch
+            | find_navigation::SingleReplacePlan::NoChange => {
+                self.find.record_history();
+                self.find_next(false);
+            }
+            find_navigation::SingleReplacePlan::Comment => {
+                self.find.record_history();
+                let needle = self.find.find.clone();
+                let replace = self.find.replace.clone();
+                let opts = self.search_opts();
+                let res = if opts.use_wildcards {
+                    self.replace_comment_text_at_opts(si, r, c, &needle, &replace, &opts)
+                } else {
+                    self.replace_comment_text_at(
+                        si,
+                        r,
+                        c,
+                        &needle,
+                        &replace,
+                        self.find.whole_cell,
+                        self.find.match_case,
+                    )
+                };
+                match res {
+                    Ok(true) => {
+                        self.status = format!("已替换 {} 的批注", cell_name(r, c));
+                        self.find_next(false);
+                    }
+                    Ok(false) => {
+                        self.find_next(false);
+                    }
+                    Err(_) => {}
+                }
+            }
+            find_navigation::SingleReplacePlan::FormulaResultProtected => {
+                self.find.record_history();
+                let msg = format!(
+                    "{} 是公式结果：值模式不替换公式，请勾选“替换公式结果”或切到公式模式",
+                    cell_name(r, c)
+                );
+                self.find_next(false);
+                // find_next 会写“找到…”，这里要保留真正的拒绝原因
+                self.status = msg;
+            }
+            find_navigation::SingleReplacePlan::PivotProtected => {
+                self.find.record_history();
+                self.status = "不能替换数据透视表中的单元格".into();
+            }
+            find_navigation::SingleReplacePlan::Ready(new_cell) => {
+                self.find.record_history();
+                if !self.write_preflight(&[(r, c)], "替换") {
+                    return;
+                }
+                let txn = self.txn_begin(&[(r, c)]);
+                self.wb.sheet_mut(si).set(r, c, new_cell);
+                self.txn_end("替换", txn);
+                self.recalc_and_broadcast(&[(si, r, c)]);
+                self.wb.dirty = true;
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+                self.status = format!("已替换 {}", cell_name(r, c));
+                self.find_next(false);
+            }
         }
-        let Some(cell) = self.wb.sheet(si).get(r, c).map(|c| c.into_owned()) else {
-            self.find_next(false);
-            return;
-        };
-        if !self.find.in_formula
-            && cell.formula.is_some()
-            && !self.find.replace_formula_results
-        {
-            let msg = format!(
-                "{} 是公式结果：值模式不替换公式，请勾选“替换公式结果”或切到公式模式",
-                cell_name(r, c)
-            );
-            self.find_next(false);
-            // find_next 会写“找到…”，这里要保留真正的拒绝原因
-            self.status = msg;
-            return;
-        }
-        let Some(new_cell) = self.replacement_at(self.sheet_idx, r, c, &cell) else {
-            self.find_next(false);
-            return;
-        };
-        if self.cell_in_any_pivot(si, r, c) {
-            self.status = "不能替换数据透视表中的单元格".into();
-            return;
-        }
-        if !self.write_preflight(&[(r, c)], "替换") {
-            return;
-        }
-        let txn = self.txn_begin(&[(r, c)]);
-        self.wb.sheet_mut(si).set(r, c, new_cell);
-        self.txn_end("替换", txn);
-        self.recalc_and_broadcast(&[(si, r, c)]);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已替换 {}", cell_name(r, c));
-        self.find_next(false);
     }
 
     fn replace_all(&mut self) {
         if self.find.find.is_empty() {
+            if self.find.has_format_filter() {
+                self.status = "仅按格式查找不支持空关键词替换，请先输入要查找的内容".into();
+            }
             return;
         }
         self.find.record_history();
@@ -15934,32 +15903,14 @@ impl SheetApp {
             locked: st.locked,
             hidden: st.hidden,
         };
-        let fl = st.format.to_ascii_lowercase();
-        self.fmt_num_cat = if st.format.is_empty() {
-            0
-        } else if st.format == "@" {
-            9
-        } else if fl.contains("[dbnum") {
-            10
-        } else if fl.contains('%') {
-            6
-        } else if fl.contains("e+") {
-            8
-        } else if fl.contains("hh") || fl.contains("mm:ss") {
-            5
-        } else if fl.contains("yy") || fl.contains("dd") {
-            4
-        } else if fl.contains('?') {
-            7
-        } else if st.format.contains("_*") {
-            3
-        } else if st.format.contains('¥') || st.format.contains('$') || st.format.contains('€') {
-            2
-        } else if st.format.contains("#,##0") || st.format.contains('0') {
-            1
-        } else {
-            11
-        };
+        let insp = sheetcore::currency::inspect_number_format(&st.format);
+        self.fmt_num_cat = insp.category;
+        self.fmt_num_dec = insp.decimals;
+        self.fmt_num_sep = insp.thousands_sep;
+        self.fmt_num_neg = insp.neg_style;
+        self.fmt_num_sym = insp.currency_idx;
+        self.fmt_num_cur_mode = insp.currency_mode;
+        self.fmt_num_sym_search.clear();
         self.fmt_border_style = 1;
         self.fmt_border_color = [0, 0, 0];
         self.read_border_draft();
@@ -15969,6 +15920,34 @@ impl SheetApp {
         self.fmt_mixed = self.fmt_mixed_for_rect(r1, c1, r2, c2);
         self.fmt_merge_pending = None;
         self.fmt_dlg = true;
+    }
+
+    /// 打开单元格格式对话框并直接切到指定的数字分类（如 `2`=货币、`3`=会计专用）。
+    pub(crate) fn open_format_dialog_on_cat(&mut self, cat: u8) {
+        self.open_format_dialog();
+        if self.fmt_num_cat != cat {
+            self.fmt_num_cat = cat;
+            if cat == 2 || cat == 3 {
+                if self.fmt_num_sym == sheetcore::currency::CURRENCY_NONE_IDX {
+                    self.fmt_num_sym = sheetcore::currency::CURRENCY_CNY_IDX;
+                }
+                self.fmt_state.format = if cat == 2 {
+                    sheetcore::currency::build_currency_format(
+                        self.fmt_num_sym,
+                        self.fmt_num_cur_mode,
+                        self.fmt_num_dec,
+                        self.fmt_num_neg,
+                    )
+                } else {
+                    sheetcore::currency::build_accounting_format(
+                        self.fmt_num_sym,
+                        self.fmt_num_cur_mode,
+                        self.fmt_num_dec,
+                    )
+                };
+                self.fmt_touched.format = true;
+            }
+        }
     }
 
     /// 比较选中矩形内各格样式，供格式对话框显示“混合”。最多采样 20000 格，
@@ -16815,6 +16794,7 @@ impl SheetApp {
         self.pick_header_axis = None;
         self.pick_span = None;
         self.pick_rect = None;
+        self.pick_drag = grid::FormulaPickDrag::None;
         // 切离源表时将焦点平滑切到顶部编辑栏（Excel 同款），防止格内编辑框悬浮遮挡目标表 A1 等格子
         let move_to_fx = self.show_formula_bar && !self.is_on_edit_origin();
         if let Some(ed) = self.editing.as_mut() {
@@ -16887,6 +16867,15 @@ impl SheetApp {
         self.pick_anchor = None;
         self.pick_header_axis = None;
         self.pick_rect = None;
+        self.pick_drag = grid::FormulaPickDrag::None;
+    }
+
+    /// 手动在输入框内点击定位或拖选文字后，仅退出交互式拾取会话，保留公式自身的彩色引用高亮。
+    pub(crate) fn clear_formula_pick_interaction(&mut self) {
+        self.pick_span = None;
+        self.pick_anchor = None;
+        self.pick_header_axis = None;
+        self.pick_drag = grid::FormulaPickDrag::None;
     }
 
     /// 接受公式自动补全候选并同步 egui `TextEdit` 光标与焦点（同时适配键盘 `Tab`/`Enter` 与鼠标单击）。
@@ -16943,6 +16932,7 @@ impl SheetApp {
                 let len = ed.buf.chars().count();
                 let (s, e) = (s.min(len), e.min(len));
                 ed.caret = e;
+                ed.text_selection = (s < e).then_some((s, e));
                 ed.caret_override = None;
                 ed.selection_override = Some((s, e));
                 selected_span = Some((s, e));
@@ -16971,13 +16961,21 @@ impl SheetApp {
             .unwrap_or_else(|| self.qualify_pick_cell(r, c));
         let mut span = None;
         if let Some(ed) = self.editing.as_mut() {
-            let (buf, caret) = if ctrl {
+            let char_len = ed.buf.chars().count();
+            let active_sel = (!ctrl)
+                .then_some(ed.text_selection)
+                .flatten()
+                .filter(|&(s, e)| s < e && e <= char_len && (ed.caret == s || ed.caret == e));
+            let (buf, caret) = if let Some(sel_span) = active_sel {
+                replace_char_span(&ed.buf, sel_span, &label)
+            } else if ctrl {
                 insert_reference_ctrl(&ed.buf, ed.caret, &label)
             } else {
                 insert_reference(&ed.buf, ed.caret, &label)
             };
             ed.buf = buf;
             ed.caret = caret;
+            ed.text_selection = None;
             ed.caret_override = Some(caret);
             ed.focus_requested = true;
             span = Some((caret.saturating_sub(label.chars().count()), caret));
@@ -26021,49 +26019,103 @@ fn clear_selection(&mut self) {
                         .color(theme::palette().text_weak),
                 );
                 ui.add_space(4.0);
-                let cats: [(&str, &[&str]); 6] = [
+                let cats: [(&str, &[(&str, &str)]); 7] = [
                     (
                         "常用",
                         &[
-                            "×", "÷", "±", "≈", "≠", "≤", "≥", "∞", "√", "∑",
-                            "∏", "∫", "°", "′", "″", "℃", "¥", "$", "€", "£",
-                            "‰", "§", "¶", "※",
+                            ("×", "乘号"), ("÷", "除号"), ("±", "正负号"), ("≈", "约等于"),
+                            ("≠", "不等于"), ("≤", "小于等于"), ("≥", "大于等于"), ("∞", "无穷大"),
+                            ("√", "对勾 / 根号"), ("∑", "求和"), ("∏", "连乘"), ("∫", "积分"),
+                            ("°", "度"), ("′", "分"), ("″", "秒"), ("℃", "摄氏度"),
+                            ("¥", "人民币 / 日元"), ("$", "美元"), ("€", "欧元"), ("£", "英镑"),
+                            ("‰", "千分号"), ("§", "章节号"), ("¶", "段落号"), ("※", "参考标记"),
+                        ],
+                    ),
+                    (
+                        "货币",
+                        &[
+                            ("¥", "人民币 / 日元 (CNY / JPY)"),
+                            ("￥", "全角人民币符号 (CNY)"),
+                            ("$", "美元 / 通用元符号 (USD)"),
+                            ("€", "欧元 (EUR)"),
+                            ("£", "英镑 (GBP)"),
+                            ("₩", "韩元 (KRW)"),
+                            ("₹", "印度卢比 (INR)"),
+                            ("₽", "俄罗斯卢布 (RUB)"),
+                            ("฿", "泰铢 (THB)"),
+                            ("₫", "越南盾 (VND)"),
+                            ("₱", "菲律宾比索 (PHP)"),
+                            ("₺", "土耳其里拉 (TRY)"),
+                            ("₪", "以色列新谢克尔 (ILS)"),
+                            ("₴", "乌克兰格里夫纳 (UAH)"),
+                            ("₦", "尼日利亚奈拉 (NGN)"),
+                            ("৳", "孟加拉塔卡 (BDT)"),
+                            ("₵", "加纳塞地 (GHS)"),
+                            ("₡", "哥斯达黎加科朗 (CRC)"),
+                            ("₲", "巴拉圭瓜拉尼 (PYG)"),
+                            ("₸", "哈萨克斯坦坚戈 (KZT)"),
+                            ("₼", "阿塞拜疆马纳特 (AZN)"),
+                            ("₾", "格鲁吉亚拉里 (GEL)"),
+                            ("₮", "蒙古图格里克 (MNT)"),
+                            ("₭", "老挝基普 (LAK)"),
+                            ("៛", "柬埔寨瑞尔 (KHR)"),
+                            ("֏", "亚美尼亚德拉姆 (AMD)"),
+                            ("ƒ", "弗罗林 / 盾"),
+                            ("¢", "美分"),
+                            ("¤", "通用货币占位符"),
+                            ("₿", "比特币符号"),
                         ],
                     ),
                     (
                         "箭头",
                         &[
-                            "←", "↑", "→", "↓", "↔", "↕", "⇐", "⇒",
-                            "⇔", "▲", "▼", "◀", "▶", "△", "▽",
+                            ("←", "←"), ("↑", "↑"), ("→", "→"), ("↓", "↓"),
+                            ("↔", "↔"), ("↕", "↕"), ("⇐", "⇐"), ("⇒", "⇒"),
+                            ("⇔", "⇔"), ("▲", "▲"), ("▼", "▼"), ("◀", "◀"),
+                            ("▶", "▶"), ("△", "△"), ("▽", "▽"),
                         ],
                     ),
                     (
                         "数学",
                         &[
-                            "∀", "∂", "∃", "∅", "∇", "∈", "∉", "∋", "∝", "∠",
-                            "⊥", "∥", "∩", "∪", "⊂", "⊃", "⊆", "⊇", "⊕", "⊗",
+                            ("∀", "∀"), ("∂", "∂"), ("∃", "∃"), ("∅", "∅"),
+                            ("∇", "∇"), ("∈", "∈"), ("∉", "∉"), ("∋", "∋"),
+                            ("∝", "∝"), ("∠", "∠"), ("⊥", "⊥"), ("∥", "∥"),
+                            ("∩", "∩"), ("∪", "∪"), ("⊂", "⊂"), ("⊃", "⊃"),
+                            ("⊆", "⊆"), ("⊇", "⊇"), ("⊕", "⊕"), ("⊗", "⊗"),
                         ],
                     ),
                     (
                         "希腊",
                         &[
-                            "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ",
-                            "λ", "μ", "ν", "ξ", "π", "ρ", "σ", "τ", "υ", "φ",
-                            "χ", "ψ", "ω", "Δ", "Ω", "Σ", "Π", "Λ", "Θ", "Φ",
+                            ("α", "α"), ("β", "β"), ("γ", "γ"), ("δ", "δ"),
+                            ("ε", "ε"), ("ζ", "ζ"), ("η", "η"), ("θ", "θ"),
+                            ("ι", "ι"), ("κ", "κ"), ("λ", "λ"), ("μ", "μ"),
+                            ("ν", "ν"), ("ξ", "ξ"), ("π", "π"), ("ρ", "ρ"),
+                            ("σ", "σ"), ("τ", "τ"), ("υ", "υ"), ("φ", "φ"),
+                            ("χ", "χ"), ("ψ", "ψ"), ("ω", "ω"), ("Δ", "Δ"),
+                            ("Ω", "Ω"), ("Σ", "Σ"), ("Π", "Π"), ("Λ", "Λ"),
+                            ("Θ", "Θ"), ("Φ", "Φ"),
                         ],
                     ),
                     (
                         "图形",
                         &[
-                            "●", "○", "◆", "◇", "■", "□", "★", "☆", "♀", "♂",
-                            "♪", "♫", "♠", "♣", "♥", "♦", "✓", "✗",
+                            ("●", "●"), ("○", "○"), ("◆", "◆"), ("◇", "◇"),
+                            ("■", "■"), ("□", "□"), ("★", "★"), ("☆", "☆"),
+                            ("♀", "♀"), ("♂", "♂"), ("♪", "♪"), ("♫", "♫"),
+                            ("♠", "♠"), ("♣", "♣"), ("♥", "♥"), ("♦", "♦"),
+                            ("✓", "✓"), ("✗", "✗"),
                         ],
                     ),
                     (
                         "编号",
                         &[
-                            "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
-                            "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "½", "¼", "¾",
+                            ("①", "①"), ("②", "②"), ("③", "③"), ("④", "④"),
+                            ("⑤", "⑤"), ("⑥", "⑥"), ("⑦", "⑦"), ("⑧", "⑧"),
+                            ("⑨", "⑨"), ("⑩", "⑩"), ("Ⅰ", "Ⅰ"), ("Ⅱ", "Ⅱ"),
+                            ("Ⅲ", "Ⅲ"), ("Ⅳ", "Ⅳ"), ("Ⅴ", "Ⅴ"), ("½", "½"),
+                            ("¼", "¼"), ("¾", "¾"),
                         ],
                     ),
                 ];
@@ -26075,13 +26127,13 @@ fn clear_selection(&mut self) {
                         ui.label(egui::RichText::new(name).font(ui_kit::bold(ui_kit::T_BODY)));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                            for sy in list {
+                            for &(sy, tip) in list {
                                 if ui
                                     .add_sized(
                                         [26.0, 26.0],
-                                        egui::Button::new(egui::RichText::new(*sy).size(14.0)),
+                                        egui::Button::new(egui::RichText::new(sy).size(14.0)),
                                     )
-                                    .on_hover_text(*sy)
+                                    .on_hover_text(tip)
                                     .clicked()
                                 {
                                     insert = sy.chars().next();
@@ -28012,6 +28064,7 @@ fn clear_selection(&mut self) {
         self.note_edit = Some((r, c, cur));
         self.note_edit_sheet = self.sheet_idx;
         self.note_edit_anchor = anchor;
+        self.note_editor_ui.reset();
         self.note_reply_buf.clear();
         self.note_focus_requested = true;
         if let Some(ctx) = ctx {
@@ -30578,24 +30631,73 @@ fn clear_selection(&mut self) {
         let title = format!("批注 {}  ·  {}", cell_name(r, c), existing_author);
         let te_id = egui::Id::new("note_dialog_text");
         let reply_id = egui::Id::new("note_dialog_reply");
+        let find_id = egui::Id::new("note_dialog_find");
         let win_id = egui::Id::new(("note_sticky_editor", target_sheet, r, c));
 
-        // 优先紧贴目标单元格右上角外侧弹出便签式编辑框（屏幕放不下自动左翻/上提）
+        // 根据批注行数与字符数自适应初始宽高，并严格约束在视口内，彻底避免超长批注撑爆屏幕
         let screen = ctx.screen_rect();
-        let init_w = 368.0f32;
-        let est_h = if thread_snap.is_some() { 340.0f32 } else { 225.0f32 };
+        let line_count = if text.is_empty() { 0 } else { text.split('\n').count() };
+        let char_count = text.chars().count();
+        let is_long_note = line_count > 8 || char_count > 260;
+        let max_w = (screen.width() - 24.0).max(320.0);
+        let max_h = (screen.height() - 48.0).max(260.0);
+        let init_w = if self.note_editor_ui.expanded {
+            540.0f32.min(max_w - 28.0)
+        } else if is_long_note {
+            432.0f32.min(max_w - 28.0)
+        } else {
+            368.0f32.min(max_w - 28.0)
+        }
+        .max(300.0);
+        let show_meta_bar = line_count > 1 || self.note_editor_ui.find_open || is_long_note;
+        let chrome_overhead = 64.0
+            + 26.0
+            + if show_meta_bar { 24.0 } else { 0.0 }
+            + if self.note_editor_ui.find_open { 34.0 } else { 0.0 }
+            + 78.0
+            + if self.comments_panel.phrases_manage_open { 68.0 } else { 0.0 }
+            + if thread_snap.is_some() { 184.0 } else { 0.0 }
+            + 118.0;
+        let hard_editor_cap = (max_h - chrome_overhead).max(96.0);
+        let editor_max_h = if self.note_editor_ui.expanded {
+            hard_editor_cap
+        } else {
+            hard_editor_cap.min(320.0)
+        };
+        let chars_per_line = ((init_w - 36.0) / 11.5).max(18.0);
+        let est_vis_lines = text
+            .split('\n')
+            .map(|l| (l.chars().count() as f32 / chars_per_line).ceil().max(1.0))
+            .sum::<f32>()
+            .max(5.0);
+        let est_text_h = est_vis_lines * 16.5 + 14.0;
+        let editor_needs_scroll = est_text_h > editor_max_h - 4.0;
+        let est_h = (est_text_h.clamp(92.0, editor_max_h) + chrome_overhead).min(max_h);
+        let est_outer_w = (init_w + 28.0).min(max_w);
+
+        // 优先紧贴目标单元格右上角外侧弹出便签式编辑框（屏幕放不下自动左翻/上提）
         let default_pos = if let Some(anchor) = self.note_edit_anchor {
             let mut x = anchor.x + 14.0;
-            if x + init_w > screen.right() - 12.0 {
-                x = (anchor.x - init_w - 80.0).max(screen.left() + 12.0);
+            if x + est_outer_w > screen.right() - 12.0 {
+                x = (anchor.x - est_outer_w - 80.0).max(screen.left() + 12.0);
             }
+            let x = x.clamp(
+                screen.left() + 12.0,
+                (screen.right() - est_outer_w - 12.0).max(screen.left() + 12.0),
+            );
             let y = (anchor.y - 6.0)
-                .clamp(screen.top() + 36.0, (screen.bottom() - est_h - 12.0).max(screen.top() + 36.0));
+                .clamp(screen.top() + 16.0, (screen.bottom() - est_h - 12.0).max(screen.top() + 16.0));
             egui::pos2(x, y)
         } else {
             egui::pos2(
-                (screen.center().x - init_w * 0.5).max(screen.left() + 12.0),
-                (screen.center().y - est_h * 0.5).max(screen.top() + 36.0),
+                (screen.center().x - est_outer_w * 0.5).clamp(
+                    screen.left() + 12.0,
+                    (screen.right() - est_outer_w - 12.0).max(screen.left() + 12.0),
+                ),
+                (screen.center().y - est_h * 0.5).clamp(
+                    screen.top() + 16.0,
+                    (screen.bottom() - est_h - 12.0).max(screen.top() + 16.0),
+                ),
             )
         };
 
@@ -30610,22 +30712,40 @@ fn clear_selection(&mut self) {
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(12, 10));
 
-        let max_w = (screen.width() - 24.0).max(init_w);
-        let max_h = (screen.height() - 48.0).max(260.0);
+        let min_w = if self.note_editor_ui.expanded {
+            init_w.min(520.0).max(300.0)
+        } else {
+            300.0
+        };
         let win_resp = egui::Window::new(title)
             .id(win_id)
             .frame(sticky_frame)
             .collapsible(false)
             .resizable(true)
+            .constrain_to(screen.shrink(8.0))
             .default_width(init_w)
-            .min_width(300.0)
+            .min_width(min_w)
             .max_width(max_w)
             .max_height(max_h)
             .default_pos(default_pos)
             .open(&mut open)
             .show(ctx, |ui| {
+                if ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::F)
+                }) {
+                    self.note_editor_ui.find_open = true;
+                    self.note_editor_ui.find_focus_requested = true;
+                }
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                    cancel = true;
+                    if self.note_editor_ui.find_open {
+                        self.note_editor_ui.find_open = false;
+                        self.note_editor_ui.find_query.clear();
+                        self.note_editor_ui.find_idx = 0;
+                        ui.ctx().memory_mut(|m| m.request_focus(te_id));
+                    } else {
+                        cancel = true;
+                    }
                 }
                 if ui.input_mut(|i| {
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
@@ -30650,7 +30770,7 @@ fn clear_selection(&mut self) {
                 }
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Ctrl+Enter 保存 · Ctrl+; 时间戳 · Esc 取消")
+                        egui::RichText::new("Ctrl+Enter 保存 · Ctrl+; 时间戳 · Ctrl+F 查找")
                             .size(11.0)
                             .weak(),
                     );
@@ -30680,12 +30800,305 @@ fn clear_selection(&mut self) {
                         }
                     });
                 });
-                let out = egui::TextEdit::multiline(&mut text)
-                    .id(te_id)
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("输入批注内容…")
-                    .show(ui);
+
+                // 多行/超长批注阅读辅助条：行数统计 + 一键回顶/到底 + 批注内查找 + 大窗阅读切换
+                let mut scroll_cmd = self.note_editor_ui.scroll_cmd.take();
+                if show_meta_bar {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "共 {} 行 · {} 字",
+                                line_count, char_count
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(120, 92, 36)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let exp_lbl = if self.note_editor_ui.expanded { "还原" } else { "大窗" };
+                            if (editor_needs_scroll || is_long_note || self.note_editor_ui.expanded)
+                                && ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new(exp_lbl).size(11.0))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text("切换大窗口查看更多批注行")
+                                    .clicked()
+                            {
+                                self.note_editor_ui.expanded = !self.note_editor_ui.expanded;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(if self.note_editor_ui.find_open {
+                                            "收起查找"
+                                        } else {
+                                            "查找"
+                                        })
+                                        .size(11.0),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("在当前批注内快速查找定位 (Ctrl+F)")
+                                .clicked()
+                            {
+                                self.note_editor_ui.find_open = !self.note_editor_ui.find_open;
+                                if self.note_editor_ui.find_open {
+                                    self.note_editor_ui.find_focus_requested = true;
+                                } else {
+                                    self.note_editor_ui.find_query.clear();
+                                    self.note_editor_ui.find_idx = 0;
+                                }
+                            }
+                            if editor_needs_scroll || line_count > 10 {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("底部").size(11.0))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text("滚动到批注末尾查看最新记录")
+                                    .clicked()
+                                {
+                                    scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("顶部").size(11.0))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text("滚动回批注开头")
+                                    .clicked()
+                                {
+                                    scroll_cmd = Some(comments_panel::NoteScrollCmd::Top);
+                                }
+                            }
+                        });
+                    });
+                }
+
+                // 批注内快速查找条（按需展开，不占默认空间）
+                let find_matches = if self.note_editor_ui.find_open {
+                    let mut matches = comments_panel::find_comment_matches(
+                        &text,
+                        &self.note_editor_ui.find_query,
+                    );
+                    if !matches.is_empty() {
+                        self.note_editor_ui.find_idx %= matches.len();
+                    } else {
+                        self.note_editor_ui.find_idx = 0;
+                    }
+                    let mut close_find = false;
+                    let mut step_find: Option<isize> = None;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("关闭查找 (Esc)")
+                                .clicked()
+                            {
+                                close_find = true;
+                            }
+                            if ui
+                                .add_enabled(!matches.is_empty(), egui::Button::new("下一处").small())
+                                .on_hover_text("跳转到下一处匹配 (Enter)")
+                                .clicked()
+                            {
+                                step_find = Some(1);
+                            }
+                            if ui
+                                .add_enabled(!matches.is_empty(), egui::Button::new("上一处").small())
+                                .on_hover_text("跳转到上一处匹配 (Shift+Enter)")
+                                .clicked()
+                            {
+                                step_find = Some(-1);
+                            }
+                            if !self.note_editor_ui.find_query.trim().is_empty() {
+                                let badge = if matches.is_empty() {
+                                    "0/0".to_string()
+                                } else {
+                                    format!("{}/{}", self.note_editor_ui.find_idx + 1, matches.len())
+                                };
+                                ui.label(egui::RichText::new(badge).size(11.0).weak());
+                            }
+                            let f_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.note_editor_ui.find_query)
+                                    .id(find_id)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("在当前批注内查找关键词（如单号、日期）…"),
+                            );
+                            if self.note_editor_ui.find_focus_requested {
+                                f_resp.request_focus();
+                                self.note_editor_ui.find_focus_requested = false;
+                            }
+                            if f_resp.changed() {
+                                matches = comments_panel::find_comment_matches(
+                                    &text,
+                                    &self.note_editor_ui.find_query,
+                                );
+                                self.note_editor_ui.find_idx = 0;
+                                if !matches.is_empty() {
+                                    scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(0));
+                                }
+                            }
+                            let enter_in_find = f_resp.lost_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        && !i.modifiers.ctrl
+                                        && !i.modifiers.command
+                                });
+                            if enter_in_find {
+                                let rev = ui.input(|i| i.modifiers.shift);
+                                step_find = Some(if rev { -1 } else { 1 });
+                                f_resp.request_focus();
+                            }
+                        });
+                    });
+                    if close_find {
+                        self.note_editor_ui.find_open = false;
+                        self.note_editor_ui.find_query.clear();
+                        self.note_editor_ui.find_idx = 0;
+                        matches.clear();
+                    } else if let Some(dir) = step_find
+                        && !matches.is_empty()
+                    {
+                        let len = matches.len();
+                        self.note_editor_ui.find_idx = if dir < 0 {
+                            (self.note_editor_ui.find_idx + len - 1) % len
+                        } else {
+                            (self.note_editor_ui.find_idx + 1) % len
+                        };
+                        scroll_cmd = Some(comments_panel::NoteScrollCmd::Match(
+                            self.note_editor_ui.find_idx,
+                        ));
+                    }
+                    matches
+                } else {
+                    Vec::new()
+                };
+
+                // 带独立纵向滚动条与清晰边框的多行批注编辑区：内容再长也不会撑破窗口
+                let te_focused = ui.ctx().memory(|m| m.has_focus(te_id));
+                let box_fill = if ui.visuals().dark_mode {
+                    ui.visuals().extreme_bg_color
+                } else {
+                    Color32::WHITE
+                };
+                let box_stroke = if te_focused {
+                    ui.visuals().selection.stroke
+                } else {
+                    Stroke::new(1.0_f32, border_col)
+                };
+                let out = egui::Frame::NONE
+                    .fill(box_fill)
+                    .stroke(box_stroke)
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 5))
+                    .show(ui, |ui| {
+                        ui.scope(|ui| {
+                            let orig_widgets = ui.visuals().widgets.clone();
+                            ui_kit::style_list_scrollbar(ui);
+                            let scroll_id = egui::Id::new((
+                                "note_dialog_text_scroll",
+                                target_sheet,
+                                r,
+                                c,
+                            ));
+                            let mut sa = egui::ScrollArea::vertical()
+                                .id_salt(scroll_id)
+                                .max_height(editor_max_h)
+                                .auto_shrink([false, true])
+                                .scroll_bar_visibility(if editor_needs_scroll {
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                                } else {
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                                });
+                            if matches!(scroll_cmd, Some(comments_panel::NoteScrollCmd::Top)) {
+                                sa = sa.vertical_scroll_offset(0.0);
+                            }
+                            sa.show(ui, |ui| {
+                                ui.visuals_mut().widgets = orig_widgets;
+                                let out = egui::TextEdit::multiline(&mut text)
+                                    .id(te_id)
+                                    .frame(false)
+                                    .margin(egui::Margin::ZERO)
+                                    .desired_rows(5)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("输入批注内容…")
+                                    .show(ui);
+
+                                // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
+                                if !find_matches.is_empty() {
+                                    let painter = ui.painter();
+                                    let active_idx = self.note_editor_ui.find_idx.min(find_matches.len() - 1);
+                                    for (mi, &(cs, ce)) in find_matches.iter().enumerate() {
+                                        let col = if mi == active_idx {
+                                            Color32::from_rgba_unmultiplied(245, 158, 11, 128)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(250, 204, 21, 78)
+                                        };
+                                        let p_start = out.galley.pos_from_ccursor(egui::text::CCursor::new(cs));
+                                        let p_end = out.galley.pos_from_ccursor(egui::text::CCursor::new(ce));
+                                        if (p_start.min.y - p_end.min.y).abs() < 1.0 {
+                                            let r_hi = Rect::from_min_max(
+                                                out.galley_pos + p_start.min.to_vec2(),
+                                                out.galley_pos + p_end.max.to_vec2(),
+                                            );
+                                            painter.rect_filled(r_hi, 2.0, col);
+                                        } else {
+                                            let r1 = Rect::from_min_max(
+                                                out.galley_pos + p_start.min.to_vec2(),
+                                                egui::pos2(
+                                                    out.galley_pos.x + out.galley.size().x,
+                                                    out.galley_pos.y + p_start.max.y,
+                                                ),
+                                            );
+                                            let r2 = Rect::from_min_max(
+                                                egui::pos2(
+                                                    out.galley_pos.x,
+                                                    out.galley_pos.y + p_end.min.y,
+                                                ),
+                                                out.galley_pos + p_end.max.to_vec2(),
+                                            );
+                                            painter.rect_filled(r1, 2.0, col);
+                                            painter.rect_filled(r2, 2.0, col);
+                                        }
+                                    }
+                                }
+
+                                // 响应回底或查找定位滚动指令
+                                match scroll_cmd {
+                                    Some(comments_panel::NoteScrollCmd::Bottom) => {
+                                        let rr = out.response.rect;
+                                        let bottom_sliver = Rect::from_min_size(
+                                            egui::pos2(rr.left(), (rr.bottom() - 2.0).max(rr.top())),
+                                            Vec2::new(2.0, 2.0),
+                                        );
+                                        ui.scroll_to_rect(bottom_sliver, Some(egui::Align::BOTTOM));
+                                    }
+                                    Some(comments_panel::NoteScrollCmd::Match(mi)) => {
+                                        if let Some(&(cs, _)) = find_matches.get(mi) {
+                                            let p = out
+                                                .galley
+                                                .pos_from_ccursor(egui::text::CCursor::new(cs));
+                                            let target_rect = Rect::from_min_max(
+                                                out.galley_pos + p.min.to_vec2(),
+                                                out.galley_pos + p.max.to_vec2(),
+                                            )
+                                            .expand(24.0);
+                                            ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                out
+                            })
+                            .inner
+                        })
+                        .inner
+                    })
+                    .inner;
                 // 快捷时间戳与高频财务常用语芯片条
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
@@ -30779,6 +31192,10 @@ fn clear_selection(&mut self) {
                         .set_char_range(Some(egui::text::CCursorRange::one(end)));
                     state.store(ui.ctx(), out.response.id);
                     self.note_focus_requested = false;
+                    if inserted_snippet {
+                        self.note_editor_ui.scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
+                        ui.ctx().request_repaint();
+                    }
                 }
                 if let Some(ref tc) = thread_snap {
                     ui.add_space(4.0);
@@ -30800,24 +31217,30 @@ fn clear_selection(&mut self) {
                             }
                         });
                     });
-                    egui::ScrollArea::vertical()
-                        .max_height(130.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                        for entry in &tc.entries {
-                            let hdr = if entry.timestamp.is_empty() {
-                                entry.author.clone()
-                            } else {
-                                format!("{} · {}", entry.author, entry.timestamp)
-                            };
-                            ui.label(egui::RichText::new(hdr).size(11.0).weak());
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&entry.text).size(12.0))
-                                    .selectable(true)
-                                    .wrap(),
-                            );
-                            ui.add_space(2.0);
-                        }
+                    ui.scope(|ui| {
+                        let orig_widgets = ui.visuals().widgets.clone();
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("note_dialog_thread_scroll", target_sheet, r, c))
+                            .max_height(130.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.visuals_mut().widgets = orig_widgets;
+                                for entry in &tc.entries {
+                                    let hdr = if entry.timestamp.is_empty() {
+                                        entry.author.clone()
+                                    } else {
+                                        format!("{} · {}", entry.author, entry.timestamp)
+                                    };
+                                    ui.label(egui::RichText::new(hdr).size(11.0).weak());
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(&entry.text).size(12.0))
+                                            .selectable(true)
+                                            .wrap(),
+                                    );
+                                    ui.add_space(2.0);
+                                }
+                            });
                     });
                 }
                 ui.add_space(4.0);
@@ -31066,6 +31489,7 @@ fn clear_selection(&mut self) {
             self.note_focus_requested = false;
             self.note_reply_buf.clear();
             self.note_edit_anchor = None;
+            self.note_editor_ui.reset();
             if self.thread_change_allowed(self.wb.sheet(target_sheet).threads.contains_key(&key))
                 && self.write_preflight_on(target_sheet, &[(r, c)], "删除批注") {
                 let sheet_id = self.wb.sheet(target_sheet).identity;
@@ -31227,9 +31651,11 @@ fn clear_selection(&mut self) {
                     self.open_note_editor_at(Some(ctx), None);
                 } else {
                     self.note_edit_anchor = None;
+                    self.note_editor_ui.reset();
                 }
             } else {
                 self.note_edit_anchor = None;
+                self.note_editor_ui.reset();
             }
             ctx.request_repaint();
         } else if !cancel && open {
@@ -31238,6 +31664,7 @@ fn clear_selection(&mut self) {
             self.note_focus_requested = false;
             self.note_reply_buf.clear();
             self.note_edit_anchor = None;
+            self.note_editor_ui.reset();
             ctx.request_repaint();
         }
     }
@@ -41161,17 +41588,54 @@ impl eframe::App for SheetApp {
                 }
                 if self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid) {
                     // 严格隔离光标所有权：格内编辑时编辑栏仅作实时只读彩色预览，不渲染第二个 TextEdit，
-                    // 避免双 TextEdit 抢焦点与 IME 上下文；点击预览条立即无缝切换至编辑栏编辑。
+                    // 避免双 TextEdit 抢焦点与 IME 上下文；点击预览条立即无缝切换至编辑栏编辑并按点击位置落光标。
                     // 实际文本在下方 CentralPanel (`draw_cell_editor`) 消费完本帧键入后直接绘制到本图层，
                     // 从而消除编辑栏预览固定滞后 1 帧且缓存 Galley 避免闪烁帧重复排版。
                     let font = egui::TextStyle::Body.resolve(ui.style());
-                    fx_grid_preview = Some((ed_rect, ui.layer_id(), fx_pal.text, row_resp.id, font));
-                    if row_resp.clicked() {
+                    fx_grid_preview = Some((ed_rect, ui.layer_id(), fx_pal.text, row_resp.id, font.clone()));
+                    let fx_preview_pressed = row_resp.is_pointer_button_down_on()
+                        && ui.input(|i| i.pointer.primary_pressed());
+                    if fx_preview_pressed || row_resp.clicked() {
+                        let click_pos = ui.input(|i| {
+                            i.pointer
+                                .press_origin()
+                                .or_else(|| i.pointer.interact_pos())
+                        });
+                        self.clear_formula_pick_interaction();
                         if let Some(ed) = self.editing.as_mut() {
+                            let target_caret = click_pos
+                                .map(|p| {
+                                    let max_w = ed_rect.width().max(1.0);
+                                    let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
+                                    let mut job = formula_layout_job_with_caret(
+                                        &ed.buf,
+                                        caret_key,
+                                        font.clone(),
+                                        fx_pal.text,
+                                    );
+                                    job.wrap.max_width = max_w;
+                                    job.wrap.max_rows = 1;
+                                    job.wrap.break_anywhere = true;
+                                    job.wrap.overflow_character = Some('…');
+                                    let galley = ui.ctx().fonts(|f| f.layout_job(job));
+                                    let origin = egui::pos2(
+                                        ed_rect.left(),
+                                        ed_rect.center().y - galley.size().y * 0.5,
+                                    );
+                                    galley
+                                        .cursor_from_pos(p - origin)
+                                        .ccursor
+                                        .index
+                                        .min(ed.buf.chars().count())
+                                })
+                                .unwrap_or(ed.caret);
                             ed.spot = EditSpot::FormulaBar;
+                            ed.mode = EditMode::Edit;
                             ed.ime_composing = false;
                             ed.focus_requested = true;
-                            ed.caret_override = Some(ed.caret);
+                            ed.caret = target_caret;
+                            ed.text_selection = None;
+                            ed.caret_override = Some(target_caret);
                         }
                         ctx.request_discard("switch_grid_to_fx");
                     }
@@ -41299,6 +41763,7 @@ impl eframe::App for SheetApp {
                     }
                     EditState::strip_ime_enabled_on_first_focus(ui.ctx(), fx_id);
                     let mut clear_pick = picked;
+                    let mut clear_pick_interaction = false;
                     // 公式智能输入预处理：自动配对 `(` / `"`、覆盖跳过 `)` / `"`、成对退格删除 `(|)` / `"|"`
                     let smart = if !picked && !ime_active {
                         if let Some(ed) = self.editing.as_mut() {
@@ -41416,6 +41881,14 @@ impl eframe::App for SheetApp {
                                 ed.mode = EditMode::Enter;
                             }
                         }
+                        if te.clicked()
+                            || te.drag_started()
+                            || (te.is_pointer_button_down_on()
+                                && ui.input(|i| i.pointer.primary_pressed()))
+                        {
+                            clear_pick_interaction = true;
+                            ed.mode = EditMode::Edit;
+                        }
                         if picked || ed.caret_override.is_some() {
                             let target = ed
                                 .caret_override
@@ -41424,15 +41897,22 @@ impl eframe::App for SheetApp {
                                 .min(ed.buf.chars().count());
                             sync_text_edit_cursor(ui.ctx(), fx_id, (target, target));
                             ed.caret = target;
+                            ed.text_selection = None;
                             ed.focus_requested = true;
                         } else if let Some((s, e)) = ed.selection_override.take() {
                             let len = ed.buf.chars().count();
                             let (s, e) = (s.min(len), e.min(len));
                             sync_text_edit_cursor(ui.ctx(), fx_id, (s, e));
                             ed.caret = e;
+                            ed.text_selection = (s < e).then_some((s, e));
                         } else if let Some(st) = egui::TextEdit::load_state(ui.ctx(), fx_id) {
                             if let Some(r) = st.cursor.char_range() {
                                 ed.caret = r.primary.index;
+                                let (lo, hi) = (
+                                    r.primary.index.min(r.secondary.index),
+                                    r.primary.index.max(r.secondary.index),
+                                );
+                                ed.text_selection = (lo < hi).then_some((lo, hi));
                             }
                         }
                         if ed.buf.starts_with('=')
@@ -41485,6 +41965,8 @@ impl eframe::App for SheetApp {
                     }
                     if clear_pick {
                         self.clear_formula_pick_state();
+                    } else if clear_pick_interaction {
+                        self.clear_formula_pick_interaction();
                     }
                     let mut drew_formula_help = false;
                     if !commit

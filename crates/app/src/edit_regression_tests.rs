@@ -1218,7 +1218,10 @@ fn large_structural_edits_preserve_cross_sheet_undo_and_save_pending_calculation
     app.wb.sheets[0].set(1, 0, number(41.0));
     let mut large = sheetcore::Sheet::new("Large");
     for r in 0..10_000 { large.set(r, 0, number(r as f64)); }
-    large.get_mut(9_999, 0).unwrap().formula = Some("='sOurCe DaTa'!A2".into());
+    large.set(9_999, 0, sheetcore::model::Cell {
+        value: sheetcore::model::Value::Number(9_999.0),
+        formula: Some("='sOurCe DaTa'!A2".into()),
+    });
     app.wb.sheets.push(large);
     app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
     assert!(app.tasks.needs_full && !app.deps_built);
@@ -10685,6 +10688,434 @@ fn xlookup_cell_pick_preserves_sel_end_and_editor_focus() {
     assert_eq!(app.editing.as_ref().unwrap().buf, "=XLOOKUP(A1:C4");
     assert_eq!(app.sel, (1, 4));
     assert_eq!(app.sel_end, (1, 4), "拖选引用不能篡改原选区终点 sel_end");
+}
+
+#[test]
+fn formula_editor_click_and_drag_after_range_pick_never_hits_cells_underneath() {
+    let _env = crate::test_env::TestEnv::new("formula-editor-click-through");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.sel = (1, 2); // C2
+    app.sel_end = (1, 2);
+    app.begin_edit(Some("=SUM()".into()));
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.caret = 5;
+        ed.caret_override = Some(5);
+    }
+    // 预热一帧让网格底板与 grid_edit 完成布局注册
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let a1 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(0) + 8.0,
+    );
+    let b4 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(1) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(3) + 8.0,
+    );
+    // 1) 框选 A1:B4，松开鼠标
+    drag_grid(&mut app, &ctx, a1, b4);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:B4)");
+    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
+    assert_eq!(app.pick_drag, grid::FormulaPickDrag::None);
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    // 2) 计算格内输入框覆盖区（=SUM(A1:B4) 会从 C2 向右延展覆盖到 D2）
+    let (ed_rect, _, _) = {
+        let sh = &app.wb.sheets[0];
+        let sx = HEAD_W + sh.cols.pos(2);
+        let sy = HEAD_H + sh.rows.pos(1);
+        let sw = sh.cols.size(2);
+        let sh_h = sh.rows.size(1);
+        app.grid_editor_rect(&ctx, &app.editing.as_ref().unwrap().buf, sx, sy, sw, sh_h, 800.0, false)
+    };
+    assert!(
+        ed_rect.right() > HEAD_W + app.wb.sheets[0].cols.pos(2) + 40.0,
+        "输入框应覆盖括号内容区域"
+    );
+    // 模拟真实多帧点击（按下 -> 按住保持两帧 -> 松开）落在输入框括号内容处
+    let inside_parens = egui::pos2(ed_rect.left() + 48.0, ed_rect.center().y);
+    assert!(ed_rect.contains(inside_parens));
+    let m = egui::Modifiers::default();
+    run_grid_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(inside_parens),
+            egui::Event::PointerButton {
+                pos: inside_parens,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+        ],
+    );
+    // 真实人手点击通常会持续多个渲染帧（primary_down && !primary_pressed）
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(inside_parens + egui::vec2(1.0, 0.0))]);
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(inside_parens)]);
+    run_grid_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerButton {
+            pos: inside_parens,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        }],
+    );
+
+    assert_eq!(
+        app.editing.as_ref().unwrap().buf,
+        "=SUM(A1:B4)",
+        "点击输入框括号内内容不得穿透到底层单元格改写公式"
+    );
+    assert_eq!(
+        app.pick_rect,
+        Some((0, 0, 3, 1)),
+        "点击输入框不得把框选区扩到输入框下方单元格"
+    );
+    assert_eq!(app.editing.as_ref().unwrap().mode, EditMode::Edit);
+    assert!(app.pick_anchor.is_none());
+    assert!(app.pick_span.is_none());
+    assert!(
+        ctx.memory(|mem| mem.has_focus(egui::Id::new("grid_edit"))),
+        "点击输入框后格内编辑器应保持焦点"
+    );
+
+    // 3) 在输入框内从右向左拖选括号内文本，再点选网格 E1 替换选中内容
+    let drag_from = egui::pos2(ed_rect.right() - 10.0, ed_rect.center().y);
+    let drag_to = egui::pos2(ed_rect.left() + 34.0, ed_rect.center().y);
+    drag_grid(&mut app, &ctx, drag_from, drag_to);
+    assert_eq!(
+        app.editing.as_ref().unwrap().buf,
+        "=SUM(A1:B4)",
+        "在输入框内拖选文本绝不能触发底层网格框选"
+    );
+    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
+    let (s, e) = app
+        .editing
+        .as_ref()
+        .unwrap()
+        .text_selection
+        .expect("在输入框内拖选应形成有效文本选区");
+    assert!(s < e, "在输入框内拖选应形成有效文本选区");
+    let e1 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(4) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(0) + 8.0,
+    );
+    click_grid(&mut app, &ctx, e1);
+    let after = &app.editing.as_ref().unwrap().buf;
+    assert!(
+        after.contains("E1") && !after.contains("E1A1:B4"),
+        "点选网格单元格应替换输入框内选中的括号内容，实际为 {after:?}"
+    );
+}
+
+#[test]
+fn formula_editor_click_never_grabs_adjacent_reference_resize_handle() {
+    let _env = crate::test_env::TestEnv::new("formula-editor-resize-handle-guard");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    // 在 B2 输入公式，紧贴其正下方框选 B3:C5：B3:C5 的上边角点句柄紧贴 B2/C2 底边（6px 半径深入输入框内）
+    app.sel = (1, 1); // B2
+    app.sel_end = (1, 1);
+    app.begin_edit(Some("=SUM()".into()));
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.caret = 5;
+        ed.caret_override = Some(5);
+    }
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let b3 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(1) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(2) + 8.0,
+    );
+    let c5 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(2) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(4) + 8.0,
+    );
+    drag_grid(&mut app, &ctx, b3, c5);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(B3:C5)");
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let sh = &app.wb.sheets[0];
+    let sx = HEAD_W + sh.cols.pos(1);
+    let sy = HEAD_H + sh.rows.pos(1);
+    let sw = sh.cols.size(1);
+    let sh_h = sh.rows.size(1);
+    let (ed_rect, _, _) =
+        app.grid_editor_rect(&ctx, &app.editing.as_ref().unwrap().buf, sx, sy, sw, sh_h, 800.0, false);
+
+    // 点击落在输入框底缘内侧 2px（距离 B3 左上角句柄仅 2px，远小于 6px 句柄半径，但仍在输入框内部）
+    let near_handle_inside_editor = egui::pos2(ed_rect.left() + 2.0, ed_rect.bottom() - 2.0);
+    assert!(ed_rect.contains(near_handle_inside_editor));
+    let drag_target = egui::pos2(ed_rect.left() + 18.0, HEAD_H + sh.rows.pos(0) + 6.0);
+    drag_grid(&mut app, &ctx, near_handle_inside_editor, drag_target);
+
+    let ed = app.editing.as_ref().expect("编辑态必须保持");
+    assert!(ed.reference_resize.is_none(), "输入框内点击不得触发下方引用角点拖拽");
+    assert_eq!(
+        ed.buf, "=SUM(B3:C5)",
+        "输入框内紧邻角点处的点击/拖动不得改写引用区域"
+    );
+    assert!(ctx.memory(|mem| mem.has_focus(egui::Id::new("grid_edit"))));
+}
+
+#[test]
+fn formula_editor_tall_cell_padding_click_does_not_fall_through_or_commit() {
+    let _env = crate::test_env::TestEnv::new("formula-editor-padding-absorb");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    // 加高第 2 行，制造明显的上下白底留白区
+    app.wb.sheets[0].rows.set(1, 46.0);
+    app.sel = (1, 2); // C2
+    app.sel_end = (1, 2);
+    app.begin_edit(Some("=SUM(".into()));
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let a1 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(0) + 8.0,
+    );
+    let a3 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(2) + 8.0,
+    );
+    drag_grid(&mut app, &ctx, a1, a3);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:A3");
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let sh = &app.wb.sheets[0];
+    let sx = HEAD_W + sh.cols.pos(2);
+    let sy = HEAD_H + sh.rows.pos(1);
+    let sw = sh.cols.size(2);
+    let sh_h = sh.rows.size(1);
+    let (ed_rect, _, _) =
+        app.grid_editor_rect(&ctx, &app.editing.as_ref().unwrap().buf, sx, sy, sw, sh_h, 800.0, false);
+
+    // 点击输入框底部白底留白处（离下边 3px，TextEdit 单行文字高度之外）
+    let bottom_pad = egui::pos2(ed_rect.left() + 30.0, ed_rect.bottom() - 3.0);
+    assert!(ed_rect.contains(bottom_pad));
+    let m = egui::Modifiers::default();
+    run_grid_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(bottom_pad),
+            egui::Event::PointerButton {
+                pos: bottom_pad,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+        ],
+    );
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(bottom_pad)]);
+    run_grid_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerButton {
+            pos: bottom_pad,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        }],
+    );
+
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:A3");
+    assert_eq!(app.pick_rect, Some((0, 0, 2, 0)));
+    assert!(ctx.memory(|mem| mem.has_focus(egui::Id::new("grid_edit"))));
+
+    // 普通文本编辑下点击白底留白也不能误提交结束编辑
+    app.cancel_edit();
+    app.begin_edit(Some("hello".into()));
+    run_grid_frame(&mut app, &ctx, vec![]);
+    click_grid(&mut app, &ctx, bottom_pad);
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("hello"),
+        "普通编辑下点击输入框留白不得误提交退出编辑"
+    );
+}
+
+#[test]
+fn formula_editor_multi_cell_selection_anchors_on_active_cell_and_picks_other_cells() {
+    let _env = crate::test_env::TestEnv::new("formula-editor-multisel-anchor");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    // 先框选 B2:B5，再在活动格 B2 开始输入公式（无参数提示浮层遮挡）
+    app.sel = (1, 1); // B2
+    app.sel_end = (4, 1); // B5
+    app.begin_edit(Some("=A1+".into()));
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    // B4 在 B2:B5 选区内，但不在活动格 B2 的输入框内：点选 B4 必须正常插入引用，而不是被过度拉高的输入框吞掉
+    let b4 = egui::pos2(
+        HEAD_W + app.wb.sheets[0].cols.pos(1) + 12.0,
+        HEAD_H + app.wb.sheets[0].rows.pos(3) + 8.0,
+    );
+    click_grid(&mut app, &ctx, b4);
+    assert_eq!(
+        app.editing.as_ref().unwrap().buf,
+        "=A1+B4",
+        "多格选区下格内输入框只应锚定活动格，不得遮挡选区内下方其他单元格"
+    );
+}
+
+#[test]
+fn formula_editor_full_ui_click_cell_and_formula_bar_after_drag_pick() {
+    let _env = crate::test_env::TestEnv::new("formula-editor-full-ui-click");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    ui_frame(&mut app, &ctx, vec![]);
+    app.sel = (1, 2); // C2
+    app.sel_end = (1, 2);
+    app.begin_edit(Some("=SUM()".into()));
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.caret = 5;
+        ed.caret_override = Some(5);
+    }
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let pane = app.last_pane;
+    let a1 = pane
+        + egui::vec2(
+            HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0,
+            HEAD_H + app.wb.sheets[0].rows.pos(0) + 8.0,
+        );
+    let b4 = pane
+        + egui::vec2(
+            HEAD_W + app.wb.sheets[0].cols.pos(1) + 12.0,
+            HEAD_H + app.wb.sheets[0].rows.pos(3) + 8.0,
+        );
+    let m = egui::Modifiers::default();
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(a1),
+            egui::Event::PointerButton {
+                pos: a1,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+        ],
+    );
+    ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(b4)]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerButton {
+            pos: b4,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        }],
+    );
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:B4)");
+    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 1) 全界面下多帧点击格内输入框括号区域：绝不穿透到下方单元格
+    let in_grid_editor = pane
+        + egui::vec2(
+            HEAD_W + app.wb.sheets[0].cols.pos(2) + 46.0,
+            HEAD_H + app.wb.sheets[0].rows.pos(1) + app.wb.sheets[0].rows.size(1) * 0.5,
+        );
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(in_grid_editor),
+            egui::Event::PointerButton {
+                pos: in_grid_editor,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+        ],
+    );
+    ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(in_grid_editor + egui::vec2(1.0, 0.0))]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerButton {
+            pos: in_grid_editor,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        }],
+    );
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A1:B4)");
+    assert_eq!(app.pick_rect, Some((0, 0, 3, 1)));
+
+    // 2) 再点击顶部编辑栏文本处（左起偏前位置）：无缝切换到编辑栏并落入括号内部光标，绝不误框选下方单元格
+    let fx_y = app.last_pane.y - ui_kit::FX_H * 0.5;
+    let fx_click_inside = egui::pos2(248.0, fx_y);
+    click(&mut app, &ctx, fx_click_inside);
+    let ed = app.editing.as_ref().expect("编辑态必须保留");
+    assert_eq!(ed.spot, EditSpot::FormulaBar);
+    assert_eq!(ed.buf, "=SUM(A1:B4)");
+    assert_eq!(ed.mode, EditMode::Edit);
+    assert!(
+        ed.caret < ed.buf.chars().count(),
+        "点击顶部编辑栏前部应把光标落在对应字符处而非强制跳到末尾，caret={}",
+        ed.caret
+    );
+}
+
+#[test]
+fn formula_header_pick_drag_does_not_leak_when_clicking_editor_after_release() {
+    let _env = crate::test_env::TestEnv::new("formula-header-drag-no-leak");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.sel = (1, 4); // E2
+    app.sel_end = (1, 4);
+    app.begin_edit(Some("=SUM(".into()));
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let col_a = egui::pos2(HEAD_W + app.wb.sheets[0].cols.pos(0) + 12.0, HEAD_H / 2.0);
+    let col_b = egui::pos2(HEAD_W + app.wb.sheets[0].cols.pos(1) + 12.0, HEAD_H / 2.0);
+    drag_grid(&mut app, &ctx, col_a, col_b);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A:B");
+    assert_eq!(app.pick_drag, grid::FormulaPickDrag::None);
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let sh = &app.wb.sheets[0];
+    let sx = HEAD_W + sh.cols.pos(4);
+    let sy = HEAD_H + sh.rows.pos(1);
+    let inside_ed = egui::pos2(sx + 24.0, sy + sh.rows.size(1) * 0.5);
+    let m = egui::Modifiers::default();
+    run_grid_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(inside_ed),
+            egui::Event::PointerButton {
+                pos: inside_ed,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+        ],
+    );
+    run_grid_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(inside_ed)]);
+    run_grid_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerButton {
+            pos: inside_ed,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        }],
+    );
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=SUM(A:B");
+    assert!(app.pick_header_axis.is_none());
 }
 
 #[test]

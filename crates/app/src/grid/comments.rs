@@ -19,6 +19,9 @@ impl SheetApp {
         if self.split_panes.is_some() && readonly {
             return;
         }
+        if !readonly {
+            self.last_comment_callout_rects.clear();
+        }
         // 计算任意（可能合并的）单元格在当前窗格中的精确屏幕矩形与所属窗格裁剪边界：
         // 彻底修复冻结首行/首列末尾格调用 view.x.position(mc2+1)/view.y.position(mr2+1) 跌入滚动区导致浮签漂移或穿模的问题。
         let cell_screen_bounds = |mr1: u32, mc1: u32, mr2: u32, mc2: u32| -> Option<(Rect, Rect)> {
@@ -126,6 +129,7 @@ impl SheetApp {
                 Delete(u32, u32),
                 DragOffset(u64, sheetcore::model::CellRef, egui::Vec2),
                 ResetOffset(u64, sheetcore::model::CellRef),
+                ScrollJump(u64, sheetcore::model::CellRef, bool),
             }
 
             let cur_sheet_id = if readonly {
@@ -201,7 +205,7 @@ impl SheetApp {
                         }
                     }
                 }
-                // 2) 动态悬停（含 180ms 移出宽限，便于鼠标滑入卡片复制/点击编辑）
+                // 2) 动态悬停（含 360ms 移出宽限，便于鼠标跨缝滑入卡片滚轮翻阅/复制/点击编辑）
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                 let hovered_cell_card = resp
                     .hover_pos()
@@ -220,7 +224,7 @@ impl SheetApp {
                     if hold_sid == cur_sheet_id
                         && pointer_pos.is_some()
                         && now.saturating_duration_since(last_at)
-                            <= std::time::Duration::from_millis(180)
+                            <= std::time::Duration::from_millis(360)
                     {
                         if let Some(hc) = resolve_card(hold_key.row, hold_key.col, true) {
                             dynamic_card = Some(hc);
@@ -272,17 +276,32 @@ impl SheetApp {
                 if card.resolved {
                     hdr.push_str(" [已解决]");
                 }
-                let max_card_w = if multi_mode { 300.0f32 } else { 380.0f32 };
-                let min_card_w = if edit_blocked_now { 168.0f32 } else { 228.0f32 };
+                let line_count = card.text.split('\n').count().max(1);
+                let is_long_card = line_count > 10 || card.text.chars().count() > 260;
+                let screen_max_w = (screen.width() - 32.0).max(220.0);
+                let max_card_w = if multi_mode {
+                    320.0f32.min(screen_max_w)
+                } else if is_long_card {
+                    440.0f32.min(screen_max_w)
+                } else {
+                    380.0f32.min(screen_max_w)
+                };
+                let min_card_w = (if edit_blocked_now { 168.0f32 } else { 228.0f32 }).min(max_card_w);
+                let screen_body_cap = (screen.height() - 108.0).max(110.0);
+                let max_body_h = if multi_mode {
+                    (screen.height() * 0.30).clamp(150.0, 240.0).min(screen_body_cap)
+                } else {
+                    (screen.height() * 0.48).clamp(200.0, 420.0).min(screen_body_cap)
+                };
                 let measure_p = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::new("note_callout_leader_layer"),
                 ));
-                let body_g = measure_p.layout(
+                let body_g_initial = measure_p.layout(
                     card.text.clone(),
                     FontId::proportional(12.0),
                     Color32::from_rgb(31, 41, 55),
-                    max_card_w - 24.0,
+                    (max_card_w - 22.0).max(120.0),
                 );
                 let hdr_g = measure_p.layout_no_wrap(
                     hdr.clone(),
@@ -291,10 +310,28 @@ impl SheetApp {
                 );
                 let toolbar_extra = if edit_blocked_now { 46.0 } else { 116.0 };
                 let box_w = (hdr_g.size().x + toolbar_extra)
-                    .max(body_g.size().x + 26.0)
+                    .max(body_g_initial.size().x + 26.0)
                     .clamp(min_card_w, max_card_w);
-                let est_body_h = body_g.size().y.min(240.0);
-                let est_box_h = (est_body_h + 44.0).max(58.0);
+                let body_g_fit = measure_p.layout(
+                    card.text.clone(),
+                    FontId::proportional(12.0),
+                    Color32::from_rgb(31, 41, 55),
+                    (box_w - 20.0).max(100.0),
+                );
+                let needs_scroll = body_g_fit.size().y > max_body_h + 1.0;
+                let body_g = if needs_scroll {
+                    measure_p.layout(
+                        card.text.clone(),
+                        FontId::proportional(12.0),
+                        Color32::from_rgb(31, 41, 55),
+                        (box_w - 30.0).max(96.0),
+                    )
+                } else {
+                    body_g_fit
+                };
+                let footer_h = if needs_scroll { 26.0 } else { 0.0 };
+                let est_body_h = body_g.size().y.min(max_body_h);
+                let est_box_h = (est_body_h + 52.0 + footer_h).max(58.0);
 
                 let user_offset = self
                     .comment_card_offsets
@@ -354,7 +391,7 @@ impl SheetApp {
                     .order(egui::Order::Foreground)
                     .fixed_pos(egui::pos2(bx, by))
                     .default_size(Vec2::new(box_w, est_box_h))
-                    .constrain(false)
+                    .constrain_to(screen.shrink(4.0))
                     .fade_in(false)
                     .interactable(true)
                     .show(ctx, |ui| {
@@ -372,6 +409,7 @@ impl SheetApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(box_w);
                                 ui.set_max_width(box_w);
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 // 顶部便签栏（可拖拽微调位置；双击重置位置）
                                 let hdr_frame = egui::Frame::new()
                                     .fill(hdr_bg)
@@ -455,11 +493,16 @@ impl SheetApp {
                                         });
                                     });
                                 let _ = hdr_frame;
-                                // 正文区：支持选中复制；超长内容启用 240px 上限的平滑滚动条
+                                // 正文区：支持选中复制；超长内容启用随视口自适应上限与清晰暖色调常驻滚动条
+                                let scroll_cmd = if needs_scroll {
+                                    self.callout_scroll_cmds.remove(&(cur_sheet_id, key))
+                                } else {
+                                    None
+                                };
                                 egui::Frame::new()
                                     .inner_margin(egui::Margin::symmetric(10, 7))
                                     .show(ui, |ui| {
-                                        let mut show_body_label = |ui: &mut egui::Ui| {
+                                        let mut show_body_label = |ui: &mut egui::Ui| -> Rect {
                                             let body_resp = ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(&card.text)
@@ -476,29 +519,171 @@ impl SheetApp {
                                                     cell_rect.right_top(),
                                                 ));
                                             }
+                                            body_resp.rect
                                         };
-                                        if body_g.size().y > 240.0 {
-                                            let body_scroll_id = egui::Id::new((
-                                                "note_callout_scroll",
-                                                cur_sheet_id,
-                                                card.mr1,
-                                                card.mc1,
-                                            ));
-                                            egui::ScrollArea::vertical()
-                                                .id_salt(body_scroll_id)
-                                                .min_scrolled_height(240.0)
-                                                .max_height(240.0)
-                                                .auto_shrink([false, false])
-                                                .show(ui, |ui| show_body_label(ui));
+                                        if needs_scroll {
+                                            ui.scope(|ui| {
+                                                let orig_widgets = ui.visuals().widgets.clone();
+                                                ui.spacing_mut().scroll.floating = false;
+                                                ui.spacing_mut().scroll.foreground_color = false;
+                                                ui.spacing_mut().scroll.bar_width = 7.0;
+                                                ui.spacing_mut().scroll.bar_inner_margin = 3.0;
+                                                ui.spacing_mut().scroll.handle_min_length = 24.0;
+                                                let (thumb_idle, thumb_hover, thumb_active) = if card.resolved {
+                                                    (
+                                                        Color32::from_rgb(138, 194, 158),
+                                                        Color32::from_rgb(94, 162, 120),
+                                                        Color32::from_rgb(64, 134, 92),
+                                                    )
+                                                } else {
+                                                    (
+                                                        Color32::from_rgb(204, 180, 126),
+                                                        Color32::from_rgb(172, 142, 82),
+                                                        Color32::from_rgb(140, 110, 52),
+                                                    )
+                                                };
+                                                ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;
+                                                ui.visuals_mut().widgets.hovered.bg_fill = thumb_hover;
+                                                ui.visuals_mut().widgets.active.bg_fill = thumb_active;
+
+                                                let body_scroll_id = egui::Id::new((
+                                                    "note_callout_scroll",
+                                                    cur_sheet_id,
+                                                    card.mr1,
+                                                    card.mc1,
+                                                ));
+                                                let mut sa = egui::ScrollArea::vertical()
+                                                    .id_salt(body_scroll_id)
+                                                    .min_scrolled_height(max_body_h)
+                                                    .max_height(max_body_h)
+                                                    .auto_shrink([false, false])
+                                                    .scroll_bar_visibility(
+                                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                                    );
+                                                if scroll_cmd == Some(false) {
+                                                    sa = sa.vertical_scroll_offset(0.0);
+                                                }
+                                                sa.show(ui, |ui| {
+                                                    ui.visuals_mut().widgets = orig_widgets;
+                                                    let body_rect = show_body_label(ui);
+                                                    if scroll_cmd == Some(true) {
+                                                        let bottom_sliver = Rect::from_min_size(
+                                                            egui::pos2(
+                                                                body_rect.left(),
+                                                                (body_rect.bottom() - 2.0)
+                                                                    .max(body_rect.top()),
+                                                            ),
+                                                            Vec2::new(2.0, 2.0),
+                                                        );
+                                                        ui.scroll_to_rect(
+                                                            bottom_sliver,
+                                                            Some(egui::Align::BOTTOM),
+                                                        );
+                                                    }
+                                                });
+                                            });
                                         } else {
                                             show_body_label(ui);
                                         }
                                     });
+                                // 超长批注底栏提示：显式告知行数并支持一键回顶/到底或打开大窗编辑
+                                if needs_scroll {
+                                    egui::Frame::new()
+                                        .fill(hdr_bg)
+                                        .stroke(Stroke::new(0.5_f32, border_col))
+                                        .corner_radius(egui::CornerRadius {
+                                            nw: 0,
+                                            ne: 0,
+                                            sw: 6,
+                                            se: 6,
+                                        })
+                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "共 {} 行 · 滚轮翻阅",
+                                                        line_count
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(hdr_color),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if !edit_blocked_now
+                                                            && ui
+                                                                .add(
+                                                                    egui::Button::new(
+                                                                        egui::RichText::new("大窗")
+                                                                            .size(10.5)
+                                                                            .color(hdr_color),
+                                                                    )
+                                                                    .frame(false)
+                                                                    .min_size(Vec2::new(24.0, 16.0)),
+                                                                )
+                                                                .on_hover_text("打开可查找、可缩放的批注窗口")
+                                                                .clicked()
+                                                        {
+                                                            actions.push(CalloutAction::Edit(
+                                                                card.mr1,
+                                                                card.mc1,
+                                                                cell_rect.right_top(),
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("底部")
+                                                                        .size(10.5)
+                                                                        .color(hdr_color),
+                                                                )
+                                                                .frame(false)
+                                                                .min_size(Vec2::new(24.0, 16.0)),
+                                                            )
+                                                            .on_hover_text("跳到批注末尾")
+                                                            .clicked()
+                                                        {
+                                                            actions.push(CalloutAction::ScrollJump(
+                                                                cur_sheet_id,
+                                                                key,
+                                                                true,
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("顶部")
+                                                                        .size(10.5)
+                                                                        .color(hdr_color),
+                                                                )
+                                                                .frame(false)
+                                                                .min_size(Vec2::new(24.0, 16.0)),
+                                                            )
+                                                            .on_hover_text("回到批注开头")
+                                                            .clicked()
+                                                        {
+                                                            actions.push(CalloutAction::ScrollJump(
+                                                                cur_sheet_id,
+                                                                key,
+                                                                false,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
                             });
                     });
 
                 let actual_rect = area_resp.response.rect;
                 occupied.push(actual_rect);
+                if !readonly {
+                    self.last_comment_callout_rects.push(actual_rect);
+                }
 
                 // egui::Area 首帧会进入不可见的 sizing_pass 测量真实尺寸；
                 // 首帧直接用测得的 actual_rect 在同一前景层补绘卡片本体，彻底消除 1 帧闪烁并保证首帧即刻可见。
@@ -518,7 +703,7 @@ impl SheetApp {
                     );
                     let body_clip = Rect::from_min_max(
                         egui::pos2(actual_rect.left() + 8.0, hdr_rect.bottom() + 2.0),
-                        egui::pos2(actual_rect.right() - 8.0, actual_rect.bottom() - 4.0),
+                        egui::pos2(actual_rect.right() - 8.0, (actual_rect.bottom() - 4.0 - footer_h).max(hdr_rect.bottom())),
                     );
                     if body_clip.is_positive() {
                         measure_p.with_clip_rect(body_clip).galley(
@@ -531,7 +716,7 @@ impl SheetApp {
 
                 if card.ephemeral {
                     if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
-                        if actual_rect.expand(4.0).contains(p) {
+                        if actual_rect.expand(6.0).contains(p) {
                             hovered_card_key = Some(key);
                         }
                     }
@@ -593,6 +778,10 @@ impl SheetApp {
                     }
                     CalloutAction::ResetOffset(sid, k) => {
                         self.comment_card_offsets.remove(&(sid, k));
+                        ctx.request_repaint();
+                    }
+                    CalloutAction::ScrollJump(sid, k, to_bottom) => {
+                        self.callout_scroll_cmds.insert((sid, k), to_bottom);
                         ctx.request_repaint();
                     }
                 }

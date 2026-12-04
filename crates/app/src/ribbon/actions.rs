@@ -40,24 +40,8 @@ pub(super) fn preset_edges(action: &str, outside: [bool; 4], pen: u8) -> [Option
     edges
 }
 
-fn fmt_label(code: &str) -> &str {
-    match code {
-        "" => "常规",
-        "#,##0.00" => "数值",
-        "¥#,##0.00" => "货币",
-        "0%" => "百分比",
-        "0.0%" => "百分比 (0.0%)",
-        "[DBNum2][$¥-804]#,##0.00" => "人民币大写",
-        "[DBNum2]G/通用格式" => "中文大写数字",
-        "[DBNum1]G/通用格式" => "中文小写数字",
-        "yyyy-mm-dd" => "日期",
-        "_-* ¥#,##0.00_-;-* ¥#,##0.00_-;_-* \"-\"??_-;_-@_-" => "会计",
-        "_-* #,##0.00_-;-* #,##0.00_-;_-* \"-\"??_-;_-@_-" => "会计（无符号）",
-        "0.00E+00" => "科学计数",
-        "# ?/?" => "分数",
-        "@" => "文本",
-        other => other,
-    }
+fn fmt_label(code: &str) -> String {
+    sheetcore::currency::friendly_format_label(code)
 }
 
 fn size_text(v: f32) -> String {
@@ -201,7 +185,7 @@ impl SheetApp {
                 let c = self.last_font_color;
                 st.swatch = Some(egui::Color32::from_rgb(c[0], c[1], c[2]));
             }
-            "NumberFormat" => st.text = Some(fmt_label(&cur.format).to_string()),
+            "NumberFormat" => st.text = Some(fmt_label(&cur.format)),
             "PrintGridlines" | "PrintGridlinesToggle" | "PrintPrintGridlines" => {
                 st.checked = self.wb.sheet(self.sheet_idx).page.gridlines;
             }
@@ -1793,9 +1777,14 @@ impl SheetApp {
             "SplitPanes" => self.toggle_split_panes(),
             "TextRotateUp" => self.apply_style(|s| s.rotation = 45),
             "TextRotateDown" => self.apply_style(|s| s.rotation = -45),
-            "AccountingStyle" => self.apply_style(|s| {
-                s.format = "_-* ¥#,##0.00_-;-* ¥#,##0.00_-;_-* \"-\"??_-;_-@_-".into()
-            }),
+            "AccountingStyle" => {
+                let fmt = sheetcore::currency::quick_accounting_format_by_code("CNY");
+                let fmt_apply = fmt.clone();
+                self.apply_style(move |s| s.format = fmt_apply.clone());
+                self.set_repeat_action(crate::RepeatAction::NumberFormat(fmt));
+            }
+            "MoreAccountingFormats" => self.open_format_dialog_on_cat(3),
+            "MoreCurrencyFormats" => self.open_format_dialog_on_cat(2),
             "AutoAverage" => self.auto_func("AVERAGE"),
             "AutoCount" => self.auto_func("COUNT"),
             "AutoMax" => self.auto_func("MAX"),
@@ -1856,6 +1845,11 @@ impl SheetApp {
             "SymRmb" => self.insert_quick_symbol('¥'),
             "SymUsd" => self.insert_quick_symbol('$'),
             "SymEur" => self.insert_quick_symbol('€'),
+            "SymGbp" => self.insert_quick_symbol('£'),
+            "SymKrw" => self.insert_quick_symbol('₩'),
+            "SymInr" => self.insert_quick_symbol('₹'),
+            "SymRub" => self.insert_quick_symbol('₽'),
+            "SymThb" => self.insert_quick_symbol('฿'),
             "SymCheck" => self.insert_quick_symbol('√'),
             "SymCross" => self.insert_quick_symbol('×'),
             "SymPlusMinus" => self.insert_quick_symbol('±'),
@@ -1867,6 +1861,34 @@ impl SheetApp {
             "DvClearCircles" => { self.circle_invalid = false; self.invalid_cells.clear(); self.status = "已清除无效数据圈释".into(); }
             "DvClearValidation" => self.clear_dv_in_sel(),
 
+            // 快捷会计币种（AccountingCur:CNY / HKD / USD / NONE ...）
+            _ if action.starts_with("AccountingCur:") => {
+                let code = &action["AccountingCur:".len()..];
+                let fmt = sheetcore::currency::quick_accounting_format_by_code(code);
+                let fmt_apply = fmt.clone();
+                self.apply_style(move |s| s.format = fmt_apply.clone());
+                self.set_repeat_action(crate::RepeatAction::NumberFormat(fmt));
+                if let Some(idx) = sheetcore::currency::find_by_code(code) {
+                    let spec = sheetcore::currency::get(idx);
+                    self.status = if spec.is_none() {
+                        "已应用无符号会计格式".into()
+                    } else {
+                        format!("已应用会计格式：{} ({})", spec.zh_name, spec.code)
+                    };
+                }
+            }
+            // 快捷货币币种（CurrencyCur:CNY / USD / EUR / HKD ...）
+            _ if action.starts_with("CurrencyCur:") => {
+                let code = &action["CurrencyCur:".len()..];
+                let fmt = sheetcore::currency::quick_currency_format_by_code(code);
+                let fmt_apply = fmt.clone();
+                self.apply_style(move |s| s.format = fmt_apply.clone());
+                self.set_repeat_action(crate::RepeatAction::NumberFormat(fmt));
+                if let Some(idx) = sheetcore::currency::find_by_code(code) {
+                    let spec = sheetcore::currency::get(idx);
+                    self.status = format!("已应用货币格式：{} ({})", spec.zh_name, spec.code);
+                }
+            }
             // UI-11.4：函数库「最近使用的函数」菜单项（InsertFn:NAME）
             _ if action.starts_with("InsertFn:") => {
                 let name = action["InsertFn:".len()..].to_string();

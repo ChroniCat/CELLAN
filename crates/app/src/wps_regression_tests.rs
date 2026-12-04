@@ -3550,6 +3550,325 @@ fn comments_editor_window_width_stable_and_sidebar_close_no_tofu() {
 }
 
 #[test]
+fn long_comment_editor_scrolls_stays_in_viewport_and_supports_find_and_jump() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::Note;
+
+    let _env = crate::test_env::TestEnv::new("long_comment_editor_scroll");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    let mut lines = Vec::new();
+    for i in 1..=65 {
+        if i == 5 {
+            lines.push("2025.3.14从预收款挪$50000至K5048 (-$50000)".to_string());
+        } else if i == 42 {
+            lines.push("2025.6.17从预收款挪$75460至k5048 (-$75460)".to_string());
+        } else if i == 65 {
+            lines.push("2025.8.15晨辉OCBC收$284264 FINAL_TAIL_MARK".to_string());
+        } else {
+            lines.push(format!(
+                "2025.{}.{:02}从预收款挪${}至YK{:03} (-${})",
+                3 + (i % 6),
+                1 + (i % 28),
+                50000 + i * 100,
+                900 + i,
+                50000 + i * 100
+            ));
+        }
+    }
+    let long_text = lines.join("\n");
+    assert_eq!(
+        crate::comments_panel::find_comment_matches(&long_text, "K5048").len(),
+        2,
+        "批注内查找应对英文单号大小写无关且准确返回全部命中"
+    );
+
+    app.wb.sheet_mut(0).notes.insert(
+        CellRef::new(10, 5),
+        Note {
+            r: 10,
+            c: 5,
+            text: long_text,
+            author: "财务专员".into(),
+        },
+    );
+
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    let run_frame = |app: &mut SheetApp,
+                     ctx: &egui::Context,
+                     frame: &mut eframe::Frame,
+                     events: Vec<egui::Event>,
+                     modifiers: egui::Modifiers| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, frame),
+        )
+    };
+
+    app.sel = (10, 5);
+    app.sel_end = (10, 5);
+    app.open_note_editor_at(Some(&ctx), Some(egui::pos2(540.0, 620.0)));
+    let win_id = egui::Id::new(("note_sticky_editor", 0usize, 10u32, 5u32));
+
+    let mut widths = Vec::new();
+    let mut last_out = None;
+    for _ in 0..12 {
+        let out = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+        let rect = ctx
+            .memory(|m| m.area_rect(win_id))
+            .expect("超长批注编辑窗口必须存在有效布局矩形");
+        assert!(
+            rect.top() >= screen.top() && rect.bottom() <= screen.bottom(),
+            "65 行超长批注编辑窗口不得超出上下视口边界: rect={rect:?}, screen={screen:?}"
+        );
+        assert!(
+            rect.height() <= screen.height() - 16.0,
+            "65 行超长批注编辑窗口高度必须受滚动区约束: h={}",
+            rect.height()
+        );
+        widths.push(rect.width());
+        last_out = Some(out);
+    }
+    let w_settled = widths[3];
+    let w_last = *widths.last().unwrap();
+    assert!(
+        w_last <= 480.0 && (w_last - w_settled).abs() < 1.0,
+        "超长批注编辑窗口宽度应保持稳定不漂移: w3={w_settled}, w_last={w_last}"
+    );
+
+    let mut items = Vec::new();
+    for cs in &last_out.unwrap().shapes {
+        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut items);
+    }
+    assert!(
+        items.iter().any(|(t, _)| t.contains("共 65 行")),
+        "超长批注编辑窗口应展示行数统计"
+    );
+    let ok_pos = items
+        .iter()
+        .find(|(t, _)| t == "确定")
+        .map(|(_, p)| *p)
+        .expect("底部「确定」按钮必须可见");
+    assert!(
+        ok_pos.y > 0.0 && ok_pos.y < screen.bottom(),
+        "底部「确定」按钮不得被超长批注顶出屏幕底部: ok_pos={ok_pos:?}"
+    );
+
+    // 验证「底部」与「顶部」快捷滚动指令确实驱动批注正文 ScrollArea 偏移
+    app.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Bottom);
+    let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+    let out_bot = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+    let mut bot_items = Vec::new();
+    for cs in &out_bot.shapes {
+        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut bot_items);
+    }
+    let tail_pos = bot_items
+        .iter()
+        .find(|(t, _)| t.contains("FINAL_TAIL_MARK"))
+        .map(|(_, p)| *p)
+        .expect("滚到底部后应渲染末尾行文本");
+    let win_rect = ctx.memory(|m| m.area_rect(win_id)).unwrap();
+    assert!(
+        tail_pos.y >= win_rect.top() && tail_pos.y <= win_rect.bottom(),
+        "滚到底部后末尾行应位于编辑窗可视区域内: tail_pos={tail_pos:?}, win_rect={win_rect:?}"
+    );
+
+    app.note_editor_ui.scroll_cmd = Some(crate::comments_panel::NoteScrollCmd::Top);
+    let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+    let out_top = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+    let mut top_items = Vec::new();
+    for cs in &out_top.shapes {
+        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut top_items);
+    }
+    let head_pos = top_items
+        .iter()
+        .find(|(t, _)| t.contains("YK901"))
+        .map(|(_, p)| *p)
+        .expect("回顶后首行文本应可见");
+    assert!(
+        head_pos.y >= win_rect.top() && head_pos.y <= win_rect.bottom(),
+        "回顶后首行应位于编辑窗可视区域内: head_pos={head_pos:?}, win_rect={win_rect:?}"
+    );
+
+    // 验证大窗切换仍严格约束在视口内
+    app.note_editor_ui.expanded = true;
+    let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+    let _ = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+    let exp_rect = ctx.memory(|m| m.area_rect(win_id)).unwrap();
+    assert!(
+        exp_rect.top() >= screen.top()
+            && exp_rect.bottom() <= screen.bottom()
+            && exp_rect.left() >= screen.left()
+            && exp_rect.right() <= screen.right(),
+        "切换大窗后仍必须完全留在视口内: exp_rect={exp_rect:?}"
+    );
+
+    // 验证 Ctrl+F 打开批注内查找，首按 Esc 仅关闭查找条，再按 Esc 才关闭批注窗口
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: Some(egui::Key::F),
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+        ctrl,
+    );
+    assert!(app.note_editor_ui.find_open, "Ctrl+F 应打开批注内查找条");
+    app.note_editor_ui.find_query = "K5048".into();
+    let out_find = run_frame(&mut app, &ctx, &mut frame, vec![], egui::Modifiers::NONE);
+    let mut find_items = Vec::new();
+    for cs in &out_find.shapes {
+        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut find_items);
+    }
+    assert!(
+        find_items.iter().any(|(t, _)| t == "1/2"),
+        "批注内查找「K5048」应显示 1/2 匹配计数"
+    );
+
+    let esc_ev = vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: Some(egui::Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let _ = run_frame(&mut app, &ctx, &mut frame, esc_ev.clone(), egui::Modifiers::NONE);
+    assert!(!app.note_editor_ui.find_open, "首次 Esc 应先收起查找条");
+    assert!(app.note_edit.is_some(), "首次 Esc 关闭查找条时不得关闭整个批注窗口");
+    let _ = run_frame(&mut app, &ctx, &mut frame, esc_ev, egui::Modifiers::NONE);
+    assert!(app.note_edit.is_none(), "查找条关闭后再按 Esc 应取消并关闭批注窗口");
+}
+
+#[test]
+fn long_comment_callout_card_scrolls_isolates_wheel_and_sidebar_collapses() {
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::Note;
+
+    let _env = crate::test_env::TestEnv::new("long_comment_callout_and_sidebar");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    let long_text: String = (1..=60)
+        .map(|i| format!("2025.07.{:02} 客户预收款台账明细行 #{i:02} 金额 $50,000", 1 + (i % 28)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(crate::comments_panel::comment_needs_collapse(&long_text));
+    let preview = crate::comments_panel::collapsed_comment_preview(&long_text);
+    assert!(preview.ends_with('…') && preview.lines().count() <= 6);
+
+    app.wb.sheet_mut(0).notes.insert(
+        CellRef::new(3, 2),
+        Note {
+            r: 3,
+            c: 2,
+            text: long_text,
+            author: "出纳".into(),
+        },
+    );
+    app.sel = (3, 2);
+    app.sel_end = (3, 2);
+    app.auto_show_selected_comment = true;
+
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    let run_frame = |app: &mut SheetApp,
+                     ctx: &egui::Context,
+                     frame: &mut eframe::Frame,
+                     events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, frame),
+        )
+    };
+
+    // 跑 2 帧完成浮签布局与矩形记录
+    let _ = run_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = run_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert_eq!(app.last_comment_callout_rects.len(), 1, "应记录 1 张当前可见批注浮签矩形");
+    let card_rect = app.last_comment_callout_rects[0];
+    assert!(
+        card_rect.top() >= screen.top()
+            && card_rect.bottom() <= screen.bottom()
+            && card_rect.height() < 520.0,
+        "超长批注浮签卡片高度必须受视口滚动上限约束: card_rect={card_rect:?}"
+    );
+    let mut items = Vec::new();
+    for cs in &out.shapes {
+        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut items);
+    }
+    assert!(
+        items.iter().any(|(t, _)| t.contains("共 60 行 · 滚轮翻阅")),
+        "超长批注浮签底栏应显示行数与滚轮提示"
+    );
+
+    // 鼠标停在浮签正文中心滚轮向下：必须拦截滚轮不穿透滚表（app.scroll.y 保持 0）
+    let card_center = card_rect.center();
+    let _ = run_frame(
+        &mut app,
+        &ctx,
+        &mut frame,
+        vec![
+            egui::Event::PointerMoved(card_center),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -180.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        app.scroll.y.abs() < 0.01,
+        "在超长批注浮签上滚动滚轮不得穿透滚动底层工作表: scroll={:?}",
+        app.scroll
+    );
+
+    // 验证侧边栏中 60 行超长批注默认折叠，展开后切换为收起提示
+    app.comments_panel.open = true;
+    let _ = run_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out_sb1 = run_frame(&mut app, &ctx, &mut frame, vec![]);
+    let mut sb1_items = Vec::new();
+    for cs in &out_sb1.shapes {
+        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut sb1_items);
+    }
+    assert!(
+        sb1_items.iter().any(|(t, _)| t.contains("展开全文（共 60 行）")),
+        "侧边栏超长批注默认应折叠并展示「展开全文（共 60 行）」"
+    );
+    app.comments_panel.expanded_cards.insert((0, 3, 2));
+    let out_sb2 = run_frame(&mut app, &ctx, &mut frame, vec![]);
+    let mut sb2_items = Vec::new();
+    for cs in &out_sb2.shapes {
+        collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut sb2_items);
+    }
+    assert!(
+        sb2_items.iter().any(|(t, _)| t.contains("收起（共 60 行）")),
+        "侧边栏展开超长批注后应显示「收起（共 60 行）」"
+    );
+}
+
+#[test]
 fn shell_geometry_and_focus_anchors_align_across_themes_and_sizes() {
     fn collect_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<egui::epaint::RectShape>) {
         for s in shapes {
@@ -4509,4 +4828,91 @@ fn cross_workbook_full_ui_frame_click_tab_and_unsaved_source_upgrade() {
         app.format_cell_edit_text(1, 9),
         "=XLOOKUP(F2,[客户台账.xlsx]Sheet1!$A:$A,[客户台账.xlsx]Sheet1!$B:$B)"
     );
+}
+
+#[test]
+fn multi_currency_dialog_ribbon_input_and_roundtrip() {
+    let _env = crate::test_env::TestEnv::new("multi_currency_e2e");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    // 1) 手动输入多币种金额自动识别为可计算数值 + 标准格式
+    for (row, input, expected_num, expected_prefix) in [
+        (0u32, "HK$1,234.50", 1234.5, "HK$"),
+        (1, "₩50,000", 50000.0, "₩"),
+        (2, "CHF 2,500.00", 2500.0, "CHF "),
+        (3, "(USD 800.25)", -800.25, "(USD "),
+    ] {
+        app.sel = (row, 0);
+        app.sel_end = (row, 0);
+        app.begin_edit(Some(input.into()));
+        assert!(app.commit_edit(None), "提交 {input} 失败");
+        assert_eq!(app.wb.sheet(0).value(row, 0), Value::Number(expected_num));
+        let st = app.wb.styles.get(app.wb.sheet(0).style_of(row, 0));
+        let shown = sheetcore::style::format_value(&Value::Number(expected_num), &st.format);
+        assert!(
+            shown.starts_with(expected_prefix),
+            "{input} 显示应以 {expected_prefix} 开头，实际：{shown} (fmt={})",
+            st.format
+        );
+    }
+
+    // 2) Ribbon 快捷币种下拉（会计 / 货币 / 无符号 / 更多格式）+ NumberFormat 标签展示
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(9876.5), formula: None });
+    app.ribbon_action("AccountingCur:HKD", &ctx);
+    assert!(app.unhandled_action.is_none());
+    let hkd_fmt = app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).format.clone();
+    assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("会计 (HKD)"));
+    let split = sheetcore::style::format_accounting_split(
+        app.wb.date_system,
+        &Value::Number(9876.5),
+        &hkd_fmt,
+    )
+    .expect("港币会计格式应触发左右贴边拆分");
+    assert!(split.0.contains("HK$"), "会计左段应含 HK$: {split:?}");
+
+    // 打开 Ctrl+1 必须准确回显为「会计专用」(cat=3) + HKD，不能误判为「分数」(cat=7)
+    app.open_format_dialog();
+    assert_eq!(app.fmt_num_cat, 3);
+    assert_eq!(
+        sheetcore::currency::get(app.fmt_num_sym).code,
+        "HKD"
+    );
+    assert_eq!(app.fmt_num_dec, 2);
+
+    // 无头渲染 Ctrl+1 对话框（货币 / 会计专用）不应 panic
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    app.fmt_num_cat = 2;
+    let _ = ctx.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    app.cancel_format_dialog();
+
+    // Ribbon 快捷货币格式（AED / GBP / JPY）+ MoreAccountingFormats / MoreCurrencyFormats
+    app.ribbon_action("CurrencyCur:AED", &ctx);
+    assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("货币 (AED)"));
+    app.open_format_dialog();
+    assert_eq!(app.fmt_num_cat, 2);
+    assert_eq!(sheetcore::currency::get(app.fmt_num_sym).code, "AED");
+    app.cancel_format_dialog();
+
+    app.ribbon_action("AccountingCur:NONE", &ctx);
+    assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("会计（无符号）"));
+    app.open_format_dialog();
+    assert_eq!(app.fmt_num_cat, 3);
+    assert_eq!(app.fmt_num_sym, sheetcore::currency::CURRENCY_NONE_IDX);
+    app.cancel_format_dialog();
+
+    app.ribbon_action("MoreCurrencyFormats", &ctx);
+    assert!(app.fmt_dlg && app.fmt_num_cat == 2);
+    app.cancel_format_dialog();
+
+    app.ribbon_action("MoreAccountingFormats", &ctx);
+    assert!(app.fmt_dlg && app.fmt_num_cat == 3);
+    app.cancel_format_dialog();
 }

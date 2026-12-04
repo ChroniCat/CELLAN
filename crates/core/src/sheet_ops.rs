@@ -480,9 +480,7 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
     match *field {
         ReferenceField::Formula(si, key) => {
             if let Some(sheet) = wb.sheets.get_mut(si) {
-                if sheet.cells_mut().set_formula_in_place(key.row, key.col, next.into()) {
-                    sheet.edited = true;
-                }
+                sheet.set_formula_in_place(key.row, key.col, next.into());
             }
         }
         ReferenceField::Conditional(si, bi, ri, num) => {
@@ -674,8 +672,7 @@ fn visit_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &s
             })
             .collect();
         for (key, text) in changes {
-            sheet.cells_mut().set_formula_in_place(key.row, key.col, text.into());
-            sheet.edited = true;
+            sheet.set_formula_in_place(key.row, key.col, text.into());
         }
         for (bi, block) in sheet.cf.blocks.iter_mut().enumerate() {
             for (ri, rule) in block.rules.iter_mut().enumerate() {

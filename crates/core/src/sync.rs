@@ -3456,10 +3456,10 @@ impl Peer {
             if let Some(op) = self.cells.get(&(*si, *r, *c)) {
                 if let Some(sheet) = wb.sheets.get_mut(*si) {
                     let cell = Cell { value: Value::from(&op.value), formula: op.formula.clone() };
-                    sheet.set(*r, *c, cell);
+                    sheet.apply_collab_cell(*r, *c, cell);
                 }
             } else if let Some(sheet) = wb.sheets.get_mut(*si) {
-                sheet.set(*r, *c, Cell::default());
+                sheet.apply_collab_cell(*r, *c, Cell::default());
             }
         }
     }
@@ -3471,7 +3471,7 @@ impl Peer {
                 if let Some(dst) = wb.sheets.get_mut(si) {
                     for (k, cell) in sh.iter_views() {
                         if !self.cells.removed_baseline.contains(&(si, k.row, k.col)) {
-                            dst.set(k.row, k.col, cell.to_cell());
+                            dst.apply_collab_cell(k.row, k.col, cell.to_cell());
                         }
                     }
                 }
@@ -3480,7 +3480,7 @@ impl Peer {
         for ((si, r, c), op) in self.cells.iter() {
             if let Some(sheet) = wb.sheets.get_mut(*si) {
                 let cell = Cell { value: Value::from(&op.value), formula: op.formula.clone() };
-                sheet.set(*r, *c, cell);
+                sheet.apply_collab_cell(*r, *c, cell);
             }
         }
     }
@@ -3491,7 +3491,7 @@ impl Peer {
             if let Some(src) = base.sheets.first() {
                 for (k, cell) in src.iter_views() {
                     if !self.cells.removed_baseline.contains(&(0, k.row, k.col)) {
-                        sheet.set(k.row, k.col, cell.to_cell());
+                        sheet.apply_collab_cell(k.row, k.col, cell.to_cell());
                     }
                 }
             }
@@ -3501,7 +3501,7 @@ impl Peer {
                 continue;
             }
             let cell = Cell { value: Value::from(&op.value), formula: op.formula.clone() };
-            sheet.set(*r, *c, cell);
+            sheet.apply_collab_cell(*r, *c, cell);
         }
     }
 }

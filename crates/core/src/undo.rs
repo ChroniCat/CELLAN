@@ -48,15 +48,28 @@ impl CellDelta {
     }
 
     fn replay(&self, sheet: &mut Sheet, redo: bool, style_changes: &mut Vec<(usize,u32,u32)>) {
-        if !self.before.same_input(&self.after) {
-            sheet.set(self.row, self.col, if redo { self.after.clone() } else { self.before.clone() });
-        }
+        self.replay_with_spill(sheet, redo, None, style_changes);
+    }
+
+    fn replay_with_spill(
+        &self,
+        sheet: &mut Sheet,
+        redo: bool,
+        restore_spilled: Option<bool>,
+        style_changes: &mut Vec<(usize, u32, u32)>,
+    ) {
+        let cell = if !self.before.same_input(&self.after) || restore_spilled == Some(false) {
+            Some(if redo { self.after.clone() } else { self.before.clone() })
+        } else {
+            None
+        };
+        sheet.restore_cell_from_history(self.row, self.col, cell, restore_spilled);
         if self.before_style != self.after_style {
-            sheet.set_style(self.row,self.col,if redo { self.after_style } else { self.before_style });
-            style_changes.push((self.sheet,self.row,self.col));
+            sheet.set_style(self.row, self.col, if redo { self.after_style } else { self.before_style });
+            style_changes.push((self.sheet, self.row, self.col));
         }
-        if let Some((before,after)) = self.dynamic {
-            sheet.set_dynamic_formula_declaration(self.row,self.col,if redo { after } else { before });
+        if let Some((before, after)) = self.dynamic {
+            sheet.set_dynamic_formula_declaration(self.row, self.col, if redo { after } else { before });
         }
     }
 }
@@ -1624,7 +1637,6 @@ impl TxAction {
         else {
             return None;
         };
-        for sheet in sheets.iter_mut() { sheet.finish_metadata_cell_edit(); }
         let mut touched = Vec::new();
         let mut style_changes = Vec::new();
         let mut excluded = std::collections::HashSet::new();
@@ -1668,10 +1680,7 @@ impl TxAction {
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 }
-                d.replay(sheet, true, &mut style_changes);
-                if was_spill {
-                    sheet.spilled.remove_if_present(&key);
-                }
+                d.replay_with_spill(sheet, true, was_spill.then_some(false), &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
@@ -1693,10 +1702,7 @@ impl TxAction {
                     skipped_coords.insert((d.sheet, d.row, d.col));
                     continue;
                 }
-                d.replay(sheet, false, &mut style_changes);
-                if was_spill {
-                    sheet.spilled.insert(key);
-                }
+                d.replay_with_spill(sheet, false, was_spill.then_some(true), &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
@@ -3352,7 +3358,6 @@ impl CowBatchAction {
                             occupied_masks,
                         });
                     }
-                    sheet.finish_metadata_cell_edit();
                     let mut cleared = std::mem::take(&mut sheet.cleared);
                     sheet.cells_mut().install_gathered_columns(
                         p_lo,

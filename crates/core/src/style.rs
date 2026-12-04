@@ -1062,7 +1062,7 @@ impl FormatSection {
             | SectionKind::Number(_) => true,
             SectionKind::Fallback => {
                 let cleaned = strip_brackets(self.raw.trim());
-                cleaned.contains('/') && cleaned.contains('?')
+                count_unquoted(&cleaned, '/') > 0 && count_unquoted(&cleaned, '?') > 0
             }
         }
     }
@@ -1169,7 +1169,7 @@ impl FormatSection {
                         plus: after.starts_with('+'),
                         scale: base_scale / 1000f64.powi(scale_commas),
                     }
-                } else if sec.contains('/') && sec.contains('?') {
+                } else if count_unquoted(sec, '/') > 0 && count_unquoted(sec, '?') > 0 {
                     SectionKind::Fallback
                 } else if let Some(mask) = MaskSection::from_pattern(sec, base_scale) {
                     SectionKind::Mask(mask)
@@ -1178,7 +1178,7 @@ impl FormatSection {
                 } else {
                     SectionKind::Fallback
                 }
-            } else if sec.contains('/') && sec.contains('?') {
+            } else if count_unquoted(sec, '/') > 0 && count_unquoted(sec, '?') > 0 {
                 SectionKind::Fallback
             } else if let Some(mask) = MaskSection::from_pattern(sec, base_scale) {
                 SectionKind::Mask(mask)
@@ -1910,10 +1910,13 @@ pub(crate) fn displayed_precision(n: f64, fmt: &str) -> f64 {
         }
         SectionKind::Fallback => {
             let raw = strip_brackets(&section.raw);
+            if count_unquoted(&raw, '/') == 0 || count_unquoted(&raw, '?') == 0 {
+                return n;
+            }
             let Some((_, denominator)) = raw.split_once('/') else { return n };
             let end = denominator.find(|c: char| !c.is_ascii_digit() && !matches!(c, '?' | '#'))
                 .unwrap_or(denominator.len());
-            if end == 0 || !raw.contains('?') { return n; }
+            if end == 0 { return n; }
             let (num, den) = fraction_parts(n.abs().fract(), &denominator[..end]);
             return crate::formula::functions::round_sig15(n.abs().trunc() + f64::from(num) / f64::from(den)).copysign(n);
         }
@@ -2537,12 +2540,22 @@ fn render_text_section(text: &str, sec: &str) -> String {
     out
 }
 
-/// 去掉 [Red]/[>=100] 这类元数据；[$€-407] 换成货币符号
+/// 去掉 [Red]/[>=100] 这类元数据；[$€-407]/[$B/.-180A]/[$Rs.-439] 换成带双引号的字面货币符号，
+/// 防止符号里的 `.`/`/`/`E-` 等字符被后续数字/分数/科学计数解析误当作格式令牌。
 fn strip_brackets(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
+    let mut in_quote = false;
     while let Some(c) = chars.next() {
-        if c == '[' {
+        if c == '"' {
+            in_quote = !in_quote;
+            out.push(c);
+        } else if !in_quote && c == '\\' {
+            out.push(c);
+            if let Some(c2) = chars.next() {
+                out.push(c2);
+            }
+        } else if !in_quote && c == '[' {
             let mut buf = String::new();
             for c2 in chars.by_ref() {
                 if c2 == ']' {
@@ -2551,7 +2564,18 @@ fn strip_brackets(s: &str) -> String {
                 buf.push(c2);
             }
             if let Some(rest) = buf.strip_prefix('$') {
-                out.push_str(rest.split('-').next().unwrap_or(""));
+                let sym = rest.split('-').next().unwrap_or("");
+                if !sym.is_empty() {
+                    out.push('"');
+                    for sc in sym.chars() {
+                        if sc == '"' {
+                            out.push_str("\"\\\"\"");
+                        } else {
+                            out.push(sc);
+                        }
+                    }
+                    out.push('"');
+                }
             }
         } else {
             out.push(c);
@@ -2589,8 +2613,8 @@ fn render_section_numeric(val: f64, raw: &str) -> String {
     }
     // 百分比 / 千分比：值先放大，% 号作为字面量保留在原位
     let mut v = val;
-    let pct = sec.matches('%').count() as i32;
-    let permille = sec.matches('‰').count() as i32;
+    let pct = count_unquoted(sec, '%') as i32;
+    let permille = count_unquoted(sec, '‰') as i32;
     v *= 100f64.powi(pct);
     v *= 1000f64.powi(permille);
 
@@ -2645,7 +2669,7 @@ fn render_section_numeric(val: f64, raw: &str) -> String {
     }
 
     // 分数
-    if sec.contains('/') && sec.contains('?') {
+    if count_unquoted(sec, '/') > 0 && count_unquoted(sec, '?') > 0 {
         if let Some(f) = render_fraction(v, sec) {
             return f;
         }

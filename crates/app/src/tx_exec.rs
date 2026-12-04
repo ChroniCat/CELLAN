@@ -465,197 +465,21 @@ impl SheetApp {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-
-    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_rs_files(&path, out);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                out.push(path);
-            }
-        }
-    }
-
-    /// Strip line/block comments, `#[test]` functions and `#[cfg(test)]` items from Rust source
-    /// so architectural guardrails inspect only production code.
-    fn strip_comments_and_cfg_tests(src: &str) -> Vec<(usize, String)> {
-        let mut cleaned: Vec<(usize, String)> = Vec::new();
-        let mut in_block_comment = false;
-        let mut pending_cfg_test = false;
-        let mut cfg_test_brace_depth: usize = 0;
-
-        for (idx, raw_line) in src.lines().enumerate() {
-            let line_no = idx + 1;
-            let bytes = raw_line.as_bytes();
-            let mut out = String::with_capacity(raw_line.len());
-            let mut i = 0usize;
-            let mut in_string = false;
-            while i < bytes.len() {
-                if in_block_comment {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        in_block_comment = false;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if in_string {
-                    let ch = raw_line[i..].chars().next().unwrap();
-                    out.push(ch);
-                    if ch == '\\' && i + 1 < bytes.len() {
-                        let next = raw_line[i + 1..].chars().next().unwrap();
-                        out.push(next);
-                        i += 1 + next.len_utf8();
-                    } else {
-                        if ch == '"' {
-                            in_string = false;
-                        }
-                        i += ch.len_utf8();
-                    }
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    in_block_comment = true;
-                    i += 2;
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                if ch == '"' {
-                    in_string = true;
-                }
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-
-            let trimmed = out.trim();
-            if cfg_test_brace_depth > 0 {
-                for ch in trimmed.chars() {
-                    match ch {
-                        '{' => cfg_test_brace_depth += 1,
-                        '}' => {
-                            cfg_test_brace_depth -= 1;
-                            if cfg_test_brace_depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-            if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[test]") {
-                if trimmed.contains('{') {
-                    let opens = trimmed.matches('{').count();
-                    let closes = trimmed.matches('}').count();
-                    cfg_test_brace_depth = opens.saturating_sub(closes);
-                } else if !trimmed.ends_with(';') {
-                    pending_cfg_test = true;
-                }
-                continue;
-            }
-            if pending_cfg_test {
-                if trimmed.is_empty() || trimmed.starts_with("#[") {
-                    continue;
-                }
-                let opens = trimmed.matches('{').count();
-                let closes = trimmed.matches('}').count();
-                if opens > 0 {
-                    cfg_test_brace_depth = opens.saturating_sub(closes);
-                    pending_cfg_test = false;
-                    continue;
-                }
-                if trimmed.ends_with(';') {
-                    pending_cfg_test = false;
-                    continue;
-                }
-                continue;
-            }
-
-            cleaned.push((line_no, out));
-        }
-        cleaned
-    }
+    use crate::arch_guard_tests;
 
     #[test]
     fn guardrail_skips_test_fixtures_but_checks_the_next_production_function() {
-        let lines = strip_comments_and_cfg_tests(
+        let parsed = arch_guard_tests::parse_production_source(
             "#[test]\nfn fixture() {\nwb.names.push(test_name);\n}\nfn actual() {\nwb.names.push(real_name);\n}",
         );
-        assert_eq!(lines.iter().filter(|(_,line)| line.contains("wb.names.push(")).count(), 1);
-        assert!(lines.iter().any(|(_,line)| line.contains("real_name")));
+        let hits = arch_guard_tests::find_forbidden_defined_name_hits(&parsed);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 6);
+        assert!(parsed.snippet(hits[0].line).contains("real_name"));
     }
 
     #[test]
     fn phase5_tx_architecture_guardrail_no_bypassed_undo_or_defined_names() {
-        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        collect_rs_files(&src_dir, &mut files);
-        files.sort();
-        assert!(
-            !files.is_empty(),
-            "expected Rust sources under {}",
-            src_dir.display()
-        );
-
-        let forbidden_undo = [
-            ".undo.push_structure(",
-            ".undo.push_chart_edit(",
-            ".undo.push_pivot_edit(",
-            ".undo.push_meta(",
-        ];
-        let forbidden_names = ["wb.names.push(", "wb.names.remove("];
-        let mut violations = Vec::new();
-
-        for path in files {
-            let file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if file_name.ends_with("_tests.rs") {
-                continue;
-            }
-            let rel = path
-                .strip_prefix(&src_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let content = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let prod_lines = strip_comments_and_cfg_tests(&content);
-
-            if rel != "tx_exec.rs" {
-                for (line_no, line) in &prod_lines {
-                    for pat in forbidden_undo {
-                        if line.contains(pat) {
-                            violations.push(format!("{rel}:{line_no}: forbidden `{pat}` outside tx_exec.rs"));
-                        }
-                    }
-                }
-            }
-            if rel != "tx_exec.rs" && file_name != "tests.rs" {
-                for (line_no, line) in &prod_lines {
-                    for pat in forbidden_names {
-                        if line.contains(pat) {
-                            violations.push(format!("{rel}:{line_no}: direct defined-name mutation `{pat}`"));
-                        }
-                    }
-                }
-            }
-        }
-
-        assert!(
-            violations.is_empty(),
-            "Phase 5 transaction convergence guardrail violations:\n{}",
-            violations.join("\n")
-        );
+        arch_guard_tests::assert_no_bypassed_phase5_undo_or_defined_names();
     }
 }
