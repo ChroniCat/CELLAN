@@ -4877,6 +4877,137 @@ fn restore_sheet_flags(book: &mut Workbook, flags: &mut Vec<OriginalSheetFlags>)
     }
 }
 
+fn parse_pivot_a1_cell(s: &str) -> Option<(u32, u32)> {
+    let s = s.trim();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let col_start = i;
+    let mut col = 0u32;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        col = col
+            .checked_mul(26)?
+            .checked_add((bytes[i].to_ascii_uppercase() - b'A') as u32 + 1)?;
+        i += 1;
+    }
+    if i == col_start {
+        return None;
+    }
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let row: u32 = s[i..].parse().ok()?;
+    if col == 0 || row == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+fn parse_pivot_a1_range(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let (a, b) = s.split_once(':').unwrap_or((s, s));
+    let (r1, c1) = parse_pivot_a1_cell(a)?;
+    let (r2, c2) = parse_pivot_a1_cell(b)?;
+    Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+}
+
+/// 同步未重建导入透视表的 `<location ref="..."/>` 输出区域。
+///
+/// 结构化增删行列会在内存中平移 `PivotTableModel.rect`（`transform.rs::remap_pivots`），
+/// 而未修改的导入透视表会原样保留原 `xl/pivotTables/pivotTable*.xml`；此处按当前权威
+/// `model.rect` 与页筛选偏移幂等写回 `<location ref>`，并与 `wb.external_pivots` 按部件路径去重，
+/// 避免重复保存二次位移，同时完整保留导入 XML 中的其余扩展属性与 `pageFields` 行偏移。
+fn sync_imported_pivot_locations(
+    path: &Path,
+    wb: &Workbook,
+    removed_pivot_parts: &std::collections::HashSet<String>,
+) -> Result<()> {
+    let external_parts: std::collections::HashSet<&str> = wb
+        .external_pivots
+        .iter()
+        .map(|p| p.part.trim_start_matches('/'))
+        .collect();
+    let parts: std::collections::HashMap<&str, &crate::pivot_engine::PivotTableModel> = wb
+        .pivots
+        .iter()
+        .filter(|p| !p.needs_rebuild(wb) && p.target_sheet < wb.sheets.len())
+        .filter_map(|p| {
+            let part = p.imported_part.as_deref()?.trim_start_matches('/');
+            if part.is_empty()
+                || removed_pivot_parts.contains(part)
+                || external_parts.contains(part)
+            {
+                return None;
+            }
+            Some((part, p))
+        })
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    crate::patch::rewrite_zip_borrowed(
+        path,
+        |name| parts.contains_key(name.trim_start_matches('/')),
+        |name, bytes| {
+            let model = parts[name.trim_start_matches('/')];
+            let xml = std::str::from_utf8(bytes)?;
+            let doc = roxmltree::Document::parse(xml)?;
+            let loc = doc
+                .root_element()
+                .children()
+                .find(|n| n.has_tag_name("location"))
+                .ok_or_else(|| anyhow::anyhow!("导入透视表缺少 location 节点"))?;
+            let attr = loc
+                .attribute_node("ref")
+                .ok_or_else(|| anyhow::anyhow!("导入透视表缺少输出区域 ref"))?;
+            let current_loc = parse_pivot_a1_range(attr.value());
+            let has_row_page_count = loc
+                .attribute("rowPageCount")
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|v| v > 0);
+            if !has_row_page_count && current_loc == Some(model.rect) {
+                return Ok(None);
+            }
+            let out = model.rect;
+            let target_rect = if !model.spec.filters.is_empty()
+                && model.last_meta.page_filter_rows > 0
+                && out.0 + model.last_meta.page_filter_rows <= out.2
+            {
+                let body_r1 = out.0 + model.last_meta.page_filter_rows;
+                let page_max_cols = model
+                    .last_meta
+                    .page_filter_offsets
+                    .iter()
+                    .map(|&(_, _, c2)| c2 + 1)
+                    .max()
+                    .unwrap_or(0);
+                let body_c2 = if model.last_meta.body_cols > 0
+                    && page_max_cols > model.last_meta.body_cols
+                {
+                    (out.1 + model.last_meta.body_cols - 1).min(out.3)
+                } else {
+                    out.3
+                };
+                (body_r1, out.1, out.2, body_c2)
+            } else {
+                out
+            };
+            if current_loc == Some(target_rect) {
+                return Ok(None);
+            }
+            let next = format!(
+                "{}:{}",
+                crate::model::cell_name(target_rect.0, target_rect.1),
+                crate::model::cell_name(target_rect.2, target_rect.3)
+            );
+            let mut updated = xml.to_owned();
+            updated.replace_range(attr.range_value(), &next);
+            Ok(Some(updated.into_bytes()))
+        },
+    )
+}
+
 fn save_plain_base(
     path: &Path, input: &mut Cow<'_, Workbook>, base_override: Option<&Path>,
 ) -> Result<CellWrite> {
@@ -5228,6 +5359,17 @@ fn save_plain_at(
                 &wb.sources,
                 has_restore_base.then_some(restore_base.as_path()),
             )
+        );
+    }
+
+    if wb
+        .pivots
+        .iter()
+        .any(|p| p.imported_part.is_some() && !p.needs_rebuild(wb))
+    {
+        must_save!(
+            "imported-pivot-location",
+            sync_imported_pivot_locations(path, wb, &prepared_base.removed_pivot_parts)
         );
     }
 
