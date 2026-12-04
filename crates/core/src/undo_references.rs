@@ -268,7 +268,8 @@ fn visit(
                 for (key, text, cell_opt) in part {
                     emit_or_return!((Location::Cell(id, key), text));
                     if let Some(cell) = cell_opt {
-                        foreign_cells.push((key, cell));
+                        let dyn_decl = sheet.is_declared_dynamic_formula(key.row, key.col);
+                        foreign_cells.push((key, cell, dyn_decl));
                     }
                 }
             }
@@ -290,7 +291,8 @@ fn visit(
                 for (key, text, cell_opt) in buf.drain(..) {
                     emit_or_return!((Location::Cell(id, key), text));
                     if let Some(cell) = cell_opt {
-                        foreign_cells.push((key, cell));
+                        let dyn_decl = sheet.is_declared_dynamic_formula(key.row, key.col);
+                        foreign_cells.push((key, cell, dyn_decl));
                     }
                 }
             }
