@@ -19451,3 +19451,248 @@ fn ctrl_click_hyperlink_keeps_existing_selection_on_press_and_follows_link() {
     run(&mut app, Some(false), ctrl);
     assert_eq!(app.sel, (4, 4), "Ctrl+点击内部超链接应跳转到目标 E5");
 }
+
+#[test]
+fn size_dialog_row_height_spin_clicks_persist_and_apply_to_selected_rows() {
+    use egui::accesskit::Role;
+    let _env = crate::test_env::TestEnv::new("size-dialog-row-height-spin");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.show_start = false;
+
+    // 连续选中第 2–4 行，再 Ctrl 追加选中不连续的第 6 行
+    assert!(app.select_axis_header(1, false, false, false));
+    assert!(app.select_axis_header(3, false, false, true));
+    assert!(app.select_axis_header(5, false, true, false));
+    let base_h = app.wb.sheet(0).rows.size(1);
+
+    app.ribbon_action("RowHeight", &ctx);
+    assert_eq!(app.size_dlg, Some((false, base_h)));
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+    let mut now = 0.0_f64;
+    let mut frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        now += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(now),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.size_dialog(ctx))
+    };
+    let click_at = |frame: &mut dyn FnMut(&mut SheetApp, Vec<egui::Event>) -> egui::FullOutput,
+                    app: &mut SheetApp,
+                    pos: egui::Pos2| {
+        for pressed in [true, false] {
+            let _ = frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        // 多跑一帧空事件，确保状态写回而非在下一帧回弹
+        frame(app, vec![])
+    };
+    let find_spin_rect = |out: &egui::FullOutput| {
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let node = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.numeric_value().is_some() && n.max_numeric_value().is_some())
+            .expect("行高弹窗应包含像素步进框");
+        let b = node.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        )
+    };
+    let find_button_rect = |out: &egui::FullOutput, label: &str| {
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let node = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("找不到按钮 {label}"));
+        let b = node.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        )
+    };
+    let has_painted_text = |out: &egui::FullOutput, target: &str| {
+        out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == target,
+            _ => false,
+        })
+    };
+
+    // 首两帧让弹窗完成测量并稳定定位
+    let _ = frame(&mut app, vec![]);
+    let out = frame(&mut app, vec![]);
+    let spin_rect = find_spin_rect(&out);
+    let up_pos = egui::pos2(spin_rect.right() - 10.0, spin_rect.top() + spin_rect.height() * 0.25);
+    let dn_pos = egui::pos2(spin_rect.right() - 10.0, spin_rect.top() + spin_rect.height() * 0.75);
+
+    // 连续点击上箭头 3 次，数值应递增并在后续帧保持
+    for step in 1..=3 {
+        let out = click_at(&mut frame, &mut app, up_pos);
+        let expected = base_h + step as f32;
+        assert_eq!(
+            app.size_dlg,
+            Some((false, expected)),
+            "第 {step} 次点击上箭头后像素值应保持为 {expected}"
+        );
+        assert!(
+            has_painted_text(&out, &format!("{expected:.0}")),
+            "弹窗应绘制递增后的像素值 {expected:.0}"
+        );
+    }
+
+    // 点击下箭头 1 次，数值应递减并保持
+    let out = click_at(&mut frame, &mut app, dn_pos);
+    let target_h = base_h + 2.0;
+    assert_eq!(app.size_dlg, Some((false, target_h)));
+    assert!(has_painted_text(&out, &format!("{target_h:.0}")));
+
+    // 点击确定，所有选中行（含 Ctrl 多选的不连续行）应统一生效且支持单步撤销
+    let ok_rect = find_button_rect(&out, "确定");
+    let _ = click_at(&mut frame, &mut app, ok_rect.center());
+    assert!(app.size_dlg.is_none(), "点击确定后应关闭行高弹窗");
+    for r in [1u32, 2, 3, 5] {
+        assert!(
+            (app.wb.sheet(0).rows.size(r) - target_h).abs() < 0.01,
+            "第 {} 行行高应变为 {target_h}，实际 {}",
+            r + 1,
+            app.wb.sheet(0).rows.size(r)
+        );
+    }
+    for r in [0u32, 4] {
+        assert!(
+            (app.wb.sheet(0).rows.size(r) - base_h).abs() < 0.01,
+            "未选中的第 {} 行行高不应变化",
+            r + 1
+        );
+    }
+
+    app.do_undo(false);
+    for r in [1u32, 2, 3, 5] {
+        assert!(
+            (app.wb.sheet(0).rows.size(r) - base_h).abs() < 0.01,
+            "撤销后第 {} 行行高应恢复为 {base_h}",
+            r + 1
+        );
+    }
+}
+
+#[test]
+fn size_dialog_col_width_spin_clicks_persist_and_cancel_discards() {
+    use egui::accesskit::Role;
+    let _env = crate::test_env::TestEnv::new("size-dialog-col-width-spin");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.show_start = false;
+
+    assert!(app.select_axis_header(1, true, false, false));
+    assert!(app.select_axis_header(2, true, false, true));
+    let base_w = app.wb.sheet(0).cols.size(1);
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+    let mut now = 0.0_f64;
+    let mut frame = |app: &mut SheetApp, events: Vec<egui::Event>| {
+        now += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(now),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.size_dialog(ctx))
+    };
+    let click_at = |frame: &mut dyn FnMut(&mut SheetApp, Vec<egui::Event>) -> egui::FullOutput,
+                    app: &mut SheetApp,
+                    pos: egui::Pos2| {
+        for pressed in [true, false] {
+            let _ = frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        frame(app, vec![])
+    };
+    let find_spin_rect = |out: &egui::FullOutput| {
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let node = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.numeric_value().is_some() && n.max_numeric_value().is_some())
+            .expect("列宽弹窗应包含像素步进框");
+        let b = node.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        )
+    };
+    let find_button_rect = |out: &egui::FullOutput, label: &str| {
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let node = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("找不到按钮 {label}"));
+        let b = node.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        )
+    };
+
+    // 调整后点取消不应修改列宽
+    app.ribbon_action("ColumnWidth", &ctx);
+    let _ = frame(&mut app, vec![]);
+    let out = frame(&mut app, vec![]);
+    let spin_rect = find_spin_rect(&out);
+    let up_pos = egui::pos2(spin_rect.right() - 10.0, spin_rect.top() + spin_rect.height() * 0.25);
+    let dn_pos = egui::pos2(spin_rect.right() - 10.0, spin_rect.top() + spin_rect.height() * 0.75);
+    let out = click_at(&mut frame, &mut app, up_pos);
+    assert_eq!(app.size_dlg, Some((true, base_w + 1.0)));
+    let cancel_rect = find_button_rect(&out, "取消");
+    let _ = click_at(&mut frame, &mut app, cancel_rect.center());
+    assert!(app.size_dlg.is_none());
+    assert!((app.wb.sheet(0).cols.size(1) - base_w).abs() < 0.01);
+    assert!((app.wb.sheet(0).cols.size(2) - base_w).abs() < 0.01);
+
+    // 重新打开后点击下箭头两次并确定，B/C 两列均应生效
+    app.ribbon_action("ColumnWidth", &ctx);
+    let _ = frame(&mut app, vec![]);
+    let _ = frame(&mut app, vec![]);
+    let _ = click_at(&mut frame, &mut app, dn_pos);
+    let out = click_at(&mut frame, &mut app, dn_pos);
+    assert_eq!(app.size_dlg, Some((true, base_w - 2.0)));
+    let ok_rect = find_button_rect(&out, "确定");
+    let _ = click_at(&mut frame, &mut app, ok_rect.center());
+    assert!(app.size_dlg.is_none());
+    assert!((app.wb.sheet(0).cols.size(1) - (base_w - 2.0)).abs() < 0.01);
+    assert!((app.wb.sheet(0).cols.size(2) - (base_w - 2.0)).abs() < 0.01);
+}

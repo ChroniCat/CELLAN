@@ -2,6 +2,195 @@
 
 use super::*;
 
+pub(crate) const SUPPORTED_IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico",
+];
+
+const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+const MAX_DROP_DISPLAY_W_PX: f32 = 320.0;
+const MAX_DROP_DISPLAY_H_PX: f32 = 240.0;
+const PHOTO_SLOT_MIN_W_PX: f32 = 72.0;
+const PHOTO_SLOT_MIN_H_PX: f32 = 48.0;
+const MULTI_DROP_STACK_GAP_PX: f32 = 6.0;
+const EMU_PER_PX_F64: f64 = 9525.0;
+const SHEET_MAX_ROW: u32 = 1_048_575;
+const SHEET_MAX_COL: u32 = 16_383;
+
+/// 仅检查路径扩展名（零磁盘/网络盘 I/O，可安全在拖放悬停时每帧调用）。
+pub(crate) fn is_supported_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            SUPPORTED_IMAGE_EXTS
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
+}
+
+struct LoadedFloatingImage {
+    bytes: Vec<u8>,
+    ext: String,
+    width: u32,
+    height: u32,
+    name: String,
+}
+
+fn sanitize_image_name(path: &std::path::Path) -> String {
+    let raw = path
+        .file_stem()
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    clean.trim().to_string()
+}
+
+fn load_floating_image_payload(p: &std::path::Path) -> Result<LoadedFloatingImage, String> {
+    let meta = std::fs::metadata(p).map_err(|e| format!("读图片失败：{e}"))?;
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err("图片大于 32 MiB，已拒绝插入".into());
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("读图片失败：{e}"))?;
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err("图片大于 32 MiB，已拒绝插入".into());
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "这张图无法解码（文件可能损坏）".to_string())?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "不支持的图片格式或文件已损坏".to_string())?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| "这张图无法解码（文件可能损坏）".to_string())?;
+    if w == 0
+        || h == 0
+        || w > MAX_IMAGE_DIM
+        || h > MAX_IMAGE_DIM
+        || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS
+    {
+        return Err(format!("图片尺寸超出安全上限（{w}×{h}），已拒绝插入"));
+    }
+    let (final_bytes, ext) = match format {
+        image::ImageFormat::Png => (bytes, "png".to_string()),
+        image::ImageFormat::Jpeg => (bytes, "jpeg".to_string()),
+        image::ImageFormat::Gif => (bytes, "gif".to_string()),
+        image::ImageFormat::Bmp => (bytes, "bmp".to_string()),
+        // Excel 旧版 drawing 对 WebP/TIFF/ICO 支持不稳定，转为 PNG 以保证跨 Excel/WPS 100% 兼容
+        image::ImageFormat::WebP | image::ImageFormat::Tiff | image::ImageFormat::Ico => {
+            let decoded = image::load_from_memory(&bytes)
+                .map_err(|_| "这张图无法解码（文件可能损坏）".to_string())?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            decoded
+                .write_to(&mut png, image::ImageFormat::Png)
+                .map_err(|e| format!("图片转码失败：{e}"))?;
+            (png.into_inner(), "png".to_string())
+        }
+        _ => return Err("不支持的图片格式".into()),
+    };
+    Ok(LoadedFloatingImage {
+        bytes: final_bytes,
+        ext,
+        width: w,
+        height: h,
+        name: sanitize_image_name(p),
+    })
+}
+
+/// 将未缩放工作表像素矩形 `(x0, y0, x1, y1)` 精确换算为 OOXML `twoCellAnchor`（格坐标 + EMU 偏移），
+/// 保证图片在任意列宽、行高、隐藏行列及缩放比例下都严格保持原始纵横比。
+pub(crate) fn picture_anchor_for_px(
+    cols: &sheetcore::layout::Axis,
+    rows: &sheetcore::layout::Axis,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> ((u32, u32, u32, u32), [i64; 4]) {
+    let max_x = (cols.pos(SHEET_MAX_COL) + cols.size(SHEET_MAX_COL).max(1.0)).max(2.0);
+    let max_y = (rows.pos(SHEET_MAX_ROW) + rows.size(SHEET_MAX_ROW).max(1.0)).max(2.0);
+    let x0 = x0.clamp(0.0, (max_x - 1.0).max(0.0));
+    let y0 = y0.clamp(0.0, (max_y - 1.0).max(0.0));
+    let x1 = x1.max(x0 + 1.0).min(max_x);
+    let y1 = y1.max(y0 + 1.0).min(max_y);
+
+    let c1 = cols.index_at(x0).min(SHEET_MAX_COL);
+    let r1 = rows.index_at(y0).min(SHEET_MAX_ROW);
+    let dx1 = ((f64::from(x0) - f64::from(cols.pos(c1))).max(0.0) * EMU_PER_PX_F64).round() as i64;
+    let dy1 = ((f64::from(y0) - f64::from(rows.pos(r1))).max(0.0) * EMU_PER_PX_F64).round() as i64;
+
+    let c2 = cols.index_at(x1).min(SHEET_MAX_COL);
+    let r2 = rows.index_at(y1).min(SHEET_MAX_ROW);
+    let dx2 = ((f64::from(x1) - f64::from(cols.pos(c2))).max(0.0) * EMU_PER_PX_F64).round() as i64;
+    let dy2 = ((f64::from(y1) - f64::from(rows.pos(r2))).max(0.0) * EMU_PER_PX_F64).round() as i64;
+
+    ((r1, c1, r2, c2), [dx1, dy1, dx2, dy2])
+}
+
+/// 将图片等比居中贴合到指定像素槽位 `(slot_x0, slot_y0, slot_x1, slot_y1)` 内（四周留安全边距）。
+fn contain_box_in_slot(
+    slot_x0: f32,
+    slot_y0: f32,
+    slot_x1: f32,
+    slot_y1: f32,
+    img_w: u32,
+    img_h: u32,
+) -> (f32, f32, f32, f32) {
+    let slot_w = (slot_x1 - slot_x0).max(1.0);
+    let slot_h = (slot_y1 - slot_y0).max(1.0);
+    let pad_x = if slot_w >= 12.0 { 2.0 } else if slot_w >= 4.0 { 1.0 } else { 0.0 };
+    let pad_y = if slot_h >= 12.0 { 2.0 } else if slot_h >= 4.0 { 1.0 } else { 0.0 };
+    let avail_w = (slot_w - 2.0 * pad_x).max(1.0);
+    let avail_h = (slot_h - 2.0 * pad_y).max(1.0);
+    let iw = (img_w.max(1)) as f32;
+    let ih = (img_h.max(1)) as f32;
+    let scale = (avail_w / iw).min(avail_h / ih);
+    let draw_w = (iw * scale).min(avail_w).max(1.0);
+    let draw_h = (ih * scale).min(avail_h).max(1.0);
+    let x0 = slot_x0 + ((slot_w - draw_w) * 0.5).max(0.0);
+    let y0 = slot_y0 + ((slot_h - draw_h) * 0.5).max(0.0);
+    (x0, y0, x0 + draw_w, y0 + draw_h)
+}
+
+/// 计算单张浮动图片在目标单元格（或合并区）内的显示像素盒：
+/// - 若目标单元格已手动拉大为“图片槽位”（宽≥72px 且高≥48px），则等比居中贴合该格内部；
+/// - 否则按原始纵横比缩放到舒适可读尺寸（最大 320×240px，不放大原图），左上角贴齐目标格。
+fn compute_floating_image_box_px(
+    cols: &sheetcore::layout::Axis,
+    rows: &sheetcore::layout::Axis,
+    slot: (u32, u32, u32, u32),
+    img_w: u32,
+    img_h: u32,
+) -> ((f32, f32, f32, f32), bool) {
+    let (mr1, mc1, mr2, mc2) = slot;
+    let slot_x0 = cols.pos(mc1);
+    let slot_y0 = rows.pos(mr1);
+    let slot_x1 = cols.pos(mc2) + cols.size(mc2).max(0.0);
+    let slot_y1 = rows.pos(mr2) + rows.size(mr2).max(0.0);
+    let slot_w = (slot_x1 - slot_x0).max(0.0);
+    let slot_h = (slot_y1 - slot_y0).max(0.0);
+    if slot_w >= PHOTO_SLOT_MIN_W_PX && slot_h >= PHOTO_SLOT_MIN_H_PX {
+        return (
+            contain_box_in_slot(slot_x0, slot_y0, slot_x1, slot_y1, img_w, img_h),
+            true,
+        );
+    }
+    let iw = (img_w.max(1)) as f32;
+    let ih = (img_h.max(1)) as f32;
+    let scale = (MAX_DROP_DISPLAY_W_PX / iw)
+        .min(MAX_DROP_DISPLAY_H_PX / ih)
+        .min(1.0);
+    let draw_w = (iw * scale).max(1.0);
+    let draw_h = (ih * scale).max(1.0);
+    ((slot_x0, slot_y0, slot_x0 + draw_w, slot_y0 + draw_h), false)
+}
+
 impl SheetApp {
     /// 记录一次图片改动（插入/移动/缩放/删除）到撤销栈
     pub(crate) fn pic_commit(&mut self, label: &str, before: Vec<sheetcore::pic::Picture>) {
@@ -39,65 +228,337 @@ impl SheetApp {
 
     /// 从文件读一张图，放进内存模型（不写盘；保存时才写回）
     pub(crate) fn insert_picture_file(&mut self, p: &std::path::Path) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入图片")
-            || self.block_unsynced_guest_edit("插入图片")
-        {
-            return;
+        self.insert_picture_files_at(&[p.to_path_buf()], self.sel);
+    }
+
+    /// 批量从本地图片文件插入浮动图片到指定单元格（单步可撤销，严格保持纵横比）。返回成功插入数。
+    pub(crate) fn insert_picture_files_at(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        anchor: (u32, u32),
+    ) -> usize {
+        if paths.is_empty() {
+            return 0;
         }
-        let ext = p
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_else(|| "png".into());
-        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") {
-            self.status = format!("不支持的图片格式：{ext}");
-            return;
-        }
-        match std::fs::read(p) {
-            Ok(bytes) => {
-                const MAX_IMAGE_DIM: u32 = 16_384;
-                const MAX_IMAGE_PIXELS: u64 = 100_000_000;
-                let dims = match image::ImageReader::new(std::io::Cursor::new(&bytes))
-                    .with_guessed_format()
-                    .ok()
-                    .and_then(|r| r.into_dimensions().ok())
-                {
-                    Some(d) => d,
-                    None => {
-                        self.status = "这张图无法解码（文件可能损坏）".into();
-                        return;
-                    }
-                };
-                let (w, h) = dims;
-                if w == 0
-                    || h == 0
-                    || w > MAX_IMAGE_DIM
-                    || h > MAX_IMAGE_DIM
-                    || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS
-                {
-                    self.status = format!("图片尺寸超出安全上限（{w}×{h}），已拒绝插入");
-                    return;
-                }
-                let cols = ((w + 63) / 64).max(2);
-                let rows = ((h + 19) / 20).max(2);
-                let (r, c) = self.sel;
-                let r2 = r.saturating_add(rows).min(1_048_575);
-                let c2 = c.saturating_add(cols).min(16_383);
-                let before = self.wb.sheet(self.sheet_idx).pictures.clone();
-                let name = format!("图片 {}", before.len() + 1);
-                self.wb.sheet_mut(self.sheet_idx).pictures.push(sheetcore::pic::Picture {
-                    rect: (r, c, r2, c2),
-                    off: [0; 4],
-                    part: sheetcore::pic_write::memory_part(&bytes, &ext),
-                    data: Some(std::sync::Arc::new(bytes)),
-                    ext,
-                    name,
-                    ..Default::default()
-                });
-                self.pic_commit("插入图片", before);
-                self.status = "已插入图片（保存后才写回文件，可撤销）".into();
+        if !self.object_edit_allowed("插入图片") {
+            if self.is_collab_guest() {
+                self.status = "协同访客暂不支持同步浮动图片，可按住 Shift 拖入以单元格图片同步插入".into();
             }
-            Err(e) => self.status = format!("读图片失败：{e}"),
+            return 0;
         }
+        let mut loaded = Vec::with_capacity(paths.len());
+        let mut first_err: Option<String> = None;
+        for path in paths {
+            match load_floating_image_payload(path) {
+                Ok(img) => loaded.push(img),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if loaded.is_empty() {
+            if let Some(err) = first_err {
+                self.status = err;
+            }
+            return 0;
+        }
+
+        let start_slot = self
+            .merge_rect_at(anchor.0.min(SHEET_MAX_ROW), anchor.1.min(SHEET_MAX_COL))
+            .unwrap_or((
+                anchor.0.min(SHEET_MAX_ROW),
+                anchor.1.min(SHEET_MAX_COL),
+                anchor.0.min(SHEET_MAX_ROW),
+                anchor.1.min(SHEET_MAX_COL),
+            ));
+        let first_anchor = (start_slot.0, start_slot.1);
+        let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+        let base_num = before.len();
+        let mut cur_row = start_slot.0;
+        let anchor_col = start_slot.1;
+        let mut stack_y: Option<f32> = None;
+        let mut new_pics = Vec::with_capacity(loaded.len());
+
+        for (idx, img) in loaded.into_iter().enumerate() {
+            let slot = self
+                .merge_rect_at(cur_row, anchor_col)
+                .unwrap_or((cur_row, anchor_col, cur_row, anchor_col));
+            let ((x0, y0, x1, y1), in_slot) = {
+                let sh = self.wb.sheet(self.sheet_idx);
+                if let Some(prev_y) = stack_y {
+                    let iw = (img.width.max(1)) as f32;
+                    let ih = (img.height.max(1)) as f32;
+                    let scale = (MAX_DROP_DISPLAY_W_PX / iw)
+                        .min(MAX_DROP_DISPLAY_H_PX / ih)
+                        .min(1.0);
+                    let draw_w = (iw * scale).max(1.0);
+                    let draw_h = (ih * scale).max(1.0);
+                    let x0 = sh.cols.pos(anchor_col);
+                    ((x0, prev_y, x0 + draw_w, prev_y + draw_h), false)
+                } else {
+                    compute_floating_image_box_px(&sh.cols, &sh.rows, slot, img.width, img.height)
+                }
+            };
+            let (rect, off) = {
+                let sh = self.wb.sheet(self.sheet_idx);
+                picture_anchor_for_px(&sh.cols, &sh.rows, x0, y0, x1, y1)
+            };
+            let name = if img.name.is_empty() {
+                format!("图片 {}", base_num + idx + 1)
+            } else {
+                img.name
+            };
+            let part = sheetcore::pic_write::memory_part(&img.bytes, &img.ext);
+            new_pics.push(sheetcore::pic::Picture {
+                rect,
+                off,
+                part,
+                data: Some(std::sync::Arc::new(img.bytes)),
+                ext: img.ext,
+                name,
+                ..Default::default()
+            });
+
+            if in_slot {
+                let next_start = slot.2.saturating_add(1);
+                if next_start <= SHEET_MAX_ROW {
+                    if let Some(nr) = self.wb.sheet(self.sheet_idx).rows.next_visible(next_start) {
+                        cur_row = nr.min(SHEET_MAX_ROW);
+                    } else {
+                        stack_y = Some(y1 + MULTI_DROP_STACK_GAP_PX);
+                    }
+                } else {
+                    stack_y = Some(y1 + MULTI_DROP_STACK_GAP_PX);
+                }
+            } else {
+                stack_y = Some(y1 + MULTI_DROP_STACK_GAP_PX);
+            }
+        }
+
+        let inserted = new_pics.len();
+        let last_idx = {
+            let sh = self.wb.sheet_mut(self.sheet_idx);
+            sh.pictures.extend(new_pics);
+            sh.pictures.len() - 1
+        };
+        let label = if inserted == 1 {
+            "插入图片".to_string()
+        } else {
+            format!("插入 {inserted} 张图片")
+        };
+        self.sel = first_anchor;
+        self.sel_end = first_anchor;
+        self.extra_sel.clear();
+        self.chart_sel = None;
+        self.tb_sel = None;
+        self.pic_sel = Some(last_idx);
+        self.pic_commit(&label, before);
+
+        let failed = paths.len().saturating_sub(inserted);
+        let cell_lbl = cell_name(first_anchor.0, first_anchor.1);
+        self.status = if inserted == 1 && failed == 0 {
+            format!("已插入图片到 {cell_lbl}（可拖动缩放，或点上方「嵌入单元格」）")
+        } else if failed == 0 {
+            format!("已从 {cell_lbl} 起插入 {inserted} 张图片（可撤销）")
+        } else {
+            format!("已从 {cell_lbl} 起插入 {inserted} 张图片（{failed} 张失败，可撤销）")
+        };
+        inserted
+    }
+
+    /// 读取工作表上某张浮动图片的原始字节（兼容未保存的内存图与已保存的工作簿包内图）。
+    fn read_picture_bytes(&self, pic: &sheetcore::pic::Picture) -> Option<Vec<u8>> {
+        if let Some(data) = &pic.data {
+            return Some(data.as_ref().clone());
+        }
+        let wb_path = self.wb.path.as_deref()?;
+        sheetcore::pic::read_part(wb_path, &pic.part)
+    }
+
+    /// 将选中的浮动图片等比居中贴合到其左上角锚点所在单元格（或合并单元格）内（可撤销）。
+    pub(crate) fn pic_fit_to_cell(&mut self, i: usize) {
+        if !self.object_edit_allowed("图片贴合单元格") {
+            return;
+        }
+        let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(i).cloned() else {
+            return;
+        };
+        let Some(raw) = self.read_picture_bytes(&pic) else {
+            self.status = "无法读取原图片数据".into();
+            return;
+        };
+        let Some((w, h)) = image::ImageReader::new(std::io::Cursor::new(&raw))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+            .filter(|&(w, h)| w > 0 && h > 0)
+        else {
+            self.status = "无法解析图片尺寸".into();
+            return;
+        };
+        let slot = self
+            .merge_rect_at(pic.rect.0, pic.rect.1)
+            .unwrap_or((pic.rect.0, pic.rect.1, pic.rect.0, pic.rect.1));
+        let (rect, off) = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let slot_x0 = sh.cols.pos(slot.1);
+            let slot_y0 = sh.rows.pos(slot.0);
+            let slot_x1 = sh.cols.pos(slot.3) + sh.cols.size(slot.3).max(1.0);
+            let slot_y1 = sh.rows.pos(slot.2) + sh.rows.size(slot.2).max(1.0);
+            let (x0, y0, x1, y1) = contain_box_in_slot(slot_x0, slot_y0, slot_x1, slot_y1, w, h);
+            picture_anchor_for_px(&sh.cols, &sh.rows, x0, y0, x1, y1)
+        };
+        let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+        if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(i) {
+            p.rect = rect;
+            p.off = off;
+        }
+        self.pic_commit("图片贴合单元格", before);
+        self.status = format!(
+            "已将图片等比贴合到单元格 {}（可撤销）",
+            cell_name(slot.0, slot.1)
+        );
+    }
+
+    /// 将选中的浮动图片转为嵌入单元格图片（`DISPIMG`），单步可同时撤销单元格与浮动图。
+    pub(crate) fn pic_embed_in_cell(&mut self, i: usize) {
+        if !self.object_edit_allowed("图片嵌入单元格") {
+            return;
+        }
+        let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(i).cloned() else {
+            return;
+        };
+        let anchor = self.merge_anchor_at(pic.rect.0, pic.rect.1);
+        if !self.write_preflight(&[anchor], "图片嵌入单元格") {
+            return;
+        }
+        let Some(raw) = self.read_picture_bytes(&pic) else {
+            self.status = "无法读取原工作簿中的图片数据".into();
+            return;
+        };
+        let alt = if pic.name.trim().is_empty() {
+            format!("图片 {}", i + 1)
+        } else {
+            pic.name.clone()
+        };
+        let asset = match crate::cell_images::make_asset(raw, alt) {
+            Ok(a) => a,
+            Err(e) => {
+                self.status = e.to_string();
+                return;
+            }
+        };
+
+        if self.net.is_some() || self.room_lost {
+            if let Err(e) = self.insert_cell_image_at(anchor, asset) {
+                self.status = e.to_string();
+                return;
+            }
+            self.pic_delete(i);
+            self.sel = anchor;
+            self.sel_end = anchor;
+            self.extra_sel.clear();
+            self.status = format!(
+                "已将图片嵌入单元格 {}",
+                cell_name(anchor.0, anchor.1)
+            );
+            return;
+        }
+
+        let id = crate::cell_images::allocate_cell_image_id(&self.wb, &asset);
+        let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
+        let new_cell = sheetcore::model::Cell {
+            formula: Some(formula.into()),
+            value: sheetcore::model::Value::Text(asset.alt.clone().into()),
+        };
+
+        let si = self.sheet_idx;
+        let (before_pics, after_pics, depths, before_cell, before_style, before_dynamic) = {
+            let sh = self.wb.sheet_mut(si);
+            let before_pics = sh.pictures.clone();
+            let before_cell = sh
+                .get(anchor.0, anchor.1)
+                .map(|c| c.as_ref().clone())
+                .unwrap_or_default();
+            let before_style = sh.style_of(anchor.0, anchor.1);
+            let before_dynamic = sh.is_declared_dynamic_formula(anchor.0, anchor.1);
+
+            sh.pictures.remove(i);
+            let mut depths = Vec::new();
+            for chart in &mut sh.charts {
+                let old = chart.picture_depth;
+                if old != usize::MAX && i < old {
+                    chart.picture_depth -= 1;
+                    depths.push((chart.uid.raw(), old, chart.picture_depth));
+                }
+            }
+            sh.pictures_dirty = true;
+            sh.charts_dirty |= !depths.is_empty();
+            sh.set_with_dynamic_declaration(anchor.0, anchor.1, new_cell.clone(), false);
+            let after_pics = sh.pictures.clone();
+            (
+                before_pics,
+                after_pics,
+                depths,
+                before_cell,
+                before_style,
+                before_dynamic,
+            )
+        };
+
+        self.wb.cell_images.insert(id.clone(), asset.clone());
+        self.wb.retired_cell_images.remove(&id);
+        self.pic_sel = None;
+        if self.pic_crop_dlg == Some(i) {
+            self.pic_crop_dlg = None;
+        }
+        self.sel = anchor;
+        self.sel_end = anchor;
+        self.extra_sel.clear();
+
+        let delta = sheetcore::undo::CellDelta {
+            dynamic: before_dynamic.then_some((true, false)),
+            sheet: si,
+            row: anchor.0,
+            col: anchor.1,
+            before: before_cell,
+            after: new_cell,
+            before_style,
+            after_style: before_style,
+        };
+        let entry_id = self.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "图片嵌入单元格".into(),
+                merges: None,
+                deltas: vec![delta],
+                focus: (si, anchor.0, anchor.1),
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: Some(sheetcore::undo::PictureEdit {
+                    sheet: si,
+                    before: before_pics,
+                    after: after_pics,
+                    chart_depths: depths,
+                }),
+                shapes: None,
+                refresh_sizes: None,
+            },
+            true,
+            sheetcore::tx::RecalcScope::Cells(vec![(si, anchor.0, anchor.1)]),
+            true,
+        );
+        if self.wb.cell_image_catalog.insert(id.clone())
+            && let Some(eid) = entry_id
+        {
+            self.undo.attach_added_image(eid, id, asset);
+        }
+        self.status = format!(
+            "已将图片嵌入单元格 {}（可撤销）",
+            cell_name(anchor.0, anchor.1)
+        );
     }
 
     /// Delete 命中选中的图片：删除并进撤销栈
@@ -766,5 +1227,486 @@ impl SheetApp {
             return;
         }
         self.tb_dlg = if open { Some((idx, d)) } else { None };
+    }
+}
+
+#[cfg(test)]
+mod drag_drop_image_tests {
+    use super::*;
+
+    fn write_test_image(
+        path: &std::path::Path,
+        w: u32,
+        h: u32,
+        rgb: [u8; 3],
+        format: image::ImageFormat,
+    ) {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            w,
+            h,
+            image::Rgb(rgb),
+        ));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cur, format).unwrap();
+        std::fs::write(path, cur.into_inner()).unwrap();
+    }
+
+    fn picture_px_bounds(sh: &sheetcore::Sheet, pic: &sheetcore::pic::Picture) -> (f32, f32, f32, f32) {
+        let (r1, c1, r2, c2) = pic.rect;
+        let x0 = sh.cols.pos(c1) + pic.off[0] as f32 / 9525.0;
+        let y0 = sh.rows.pos(r1) + pic.off[1] as f32 / 9525.0;
+        let x1 = sh.cols.pos(c2) + pic.off[2] as f32 / 9525.0;
+        let y1 = sh.rows.pos(r2) + pic.off[3] as f32 / 9525.0;
+        (x0, y0, x1, y1)
+    }
+
+    fn run_app_frame(
+        app: &mut SheetApp,
+        ctx: &egui::Context,
+        mut raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        if raw.screen_rect.is_none() {
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            ));
+        }
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+    }
+
+    fn cell_center_in_hit(app: &SheetApp, r: u32, c: u32) -> egui::Pos2 {
+        let snap = app.last_grid_hit.as_ref().expect("grid hit snapshot should exist");
+        let sh = app.wb.sheet(app.sheet_idx);
+        let x = snap.body.x + (sh.cols.pos(c) + sh.cols.size(c) * 0.5) * snap.zoom - snap.scroll.x;
+        let y = snap.body.y + (sh.rows.pos(r) + sh.rows.size(r) * 0.5) * snap.zoom - snap.scroll.y;
+        egui::pos2(x, y)
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn drag_drop_single_image_hits_exact_cell_preserves_aspect_and_roundtrips_xlsx() {
+        let env = crate::test_env::TestEnv::new("drop-img-single");
+        let img_path = env.path("VLY224115A.jpg");
+        write_test_image(&img_path, 1200, 600, [40, 120, 200], image::ImageFormat::Jpeg);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+
+        // Prime last_grid_hit via a normal frame
+        let _ = run_app_frame(&mut app, &ctx, egui::RawInput::default());
+        let drop_pt = cell_center_in_hit(&app, 3, 2); // C4
+
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerMoved(drop_pt));
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(img_path.clone()),
+            ..Default::default()
+        });
+        let _ = run_app_frame(&mut app, &ctx, raw);
+
+        assert!(!app.status.contains("无法作为工作簿打开"), "{}", app.status);
+        assert_eq!(app.sel, (3, 2), "drop should focus target cell C4");
+        assert_eq!(app.pic_sel, Some(0));
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.pictures.len(), 1);
+        let pic = &sh.pictures[0];
+        assert_eq!(pic.name, "VLY224115A");
+        assert_eq!((pic.rect.0, pic.rect.1), (3, 2));
+        let (x0, y0, x1, y1) = picture_px_bounds(sh, pic);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        assert!((w - 320.0).abs() <= 1.0, "expected bounded width ~320, got {w}");
+        assert!((h - 160.0).abs() <= 1.0, "expected 2:1 height ~160, got {h}");
+
+        // Save and reload XLSX roundtrip
+        let xlsx = env.path("with_dropped_photo.xlsx");
+        sheetcore::xlsx::save_atomic(&xlsx, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&xlsx).unwrap();
+        assert_eq!(reloaded.sheet(0).pictures.len(), 1);
+        let rpic = &reloaded.sheet(0).pictures[0];
+        assert_eq!((rpic.rect.0, rpic.rect.1), (3, 2));
+
+        // Undo & Redo
+        app.do_undo(false);
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+    }
+
+    #[test]
+    fn drag_drop_image_into_enlarged_photo_slot_fits_proportionally_inside_cell() {
+        let env = crate::test_env::TestEnv::new("drop-img-slot");
+        let img_path = env.path("fabric.png");
+        write_test_image(&img_path, 800, 400, [210, 80, 60], image::ImageFormat::Png);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.wb.sheet_mut(0).cols.set(1, 160.0);
+        app.wb.sheet_mut(0).rows.set(1, 120.0);
+        app.sel = (1, 1);
+
+        let mut raw = egui::RawInput::default();
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(img_path),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
+
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.pictures.len(), 1);
+        let pic = &sh.pictures[0];
+        assert_eq!(pic.rect, (1, 1, 1, 1), "enlarged slot picture should stay inside B2");
+        let (x0, y0, x1, y1) = picture_px_bounds(sh, pic);
+        let slot_x0 = sh.cols.pos(1);
+        let slot_y0 = sh.rows.pos(1);
+        assert!(x0 >= slot_x0 && x1 <= slot_x0 + 160.0);
+        assert!(y0 >= slot_y0 && y1 <= slot_y0 + 120.0);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        assert!((w - 156.0).abs() <= 1.0, "expected ~156px width, got {w}");
+        assert!((h - 78.0).abs() <= 1.0, "expected ~78px height (2:1), got {h}");
+    }
+
+    #[test]
+    fn drag_drop_webp_and_misnamed_webp_as_jpg_transcode_to_valid_png() {
+        let env = crate::test_env::TestEnv::new("drop-img-webp");
+        let webp_path = env.path("real.webp");
+        let fake_jpg = env.path("from_wechat.jpg");
+        write_test_image(&webp_path, 200, 100, [10, 180, 90], image::ImageFormat::WebP);
+        write_test_image(&fake_jpg, 100, 200, [180, 10, 90], image::ImageFormat::WebP);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.sel = (1, 0);
+
+        let mut raw = egui::RawInput::default();
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(webp_path),
+            ..Default::default()
+        });
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(fake_jpg),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
+
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.pictures.len(), 2, "status={}", app.status);
+        for pic in &sh.pictures {
+            assert_eq!(pic.ext, "png");
+            let bytes = pic.data.as_ref().expect("in-memory transcoded PNG bytes");
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+    }
+
+    #[test]
+    fn drag_drop_multiple_images_stack_cleanly_in_single_undo_step() {
+        let env = crate::test_env::TestEnv::new("drop-img-multi");
+        let p1 = env.path("p1.png");
+        let p2 = env.path("p2.png");
+        let p3 = env.path("p3.png");
+        write_test_image(&p1, 160, 80, [255, 0, 0], image::ImageFormat::Png);
+        write_test_image(&p2, 160, 80, [0, 255, 0], image::ImageFormat::Png);
+        write_test_image(&p3, 160, 80, [0, 0, 255], image::ImageFormat::Png);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.sel = (1, 1);
+
+        let mut raw = egui::RawInput::default();
+        for p in [&p1, &p2, &p3] {
+            raw.dropped_files.push(egui::DroppedFile {
+                path: Some(p.clone()),
+                ..Default::default()
+            });
+        }
+        let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
+
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.pictures.len(), 3);
+        let b0 = picture_px_bounds(sh, &sh.pictures[0]);
+        let b1 = picture_px_bounds(sh, &sh.pictures[1]);
+        let b2 = picture_px_bounds(sh, &sh.pictures[2]);
+        assert!(b1.1 > b0.3, "second image must start below first: {b0:?} vs {b1:?}");
+        assert!(b2.1 > b1.3, "third image must start below second: {b1:?} vs {b2:?}");
+
+        // Single undo removes all 3; single redo restores all 3
+        app.do_undo(false);
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 3);
+
+        // Multi-drop onto enlarged photo slots skips hidden rows cleanly
+        let mut app2 = SheetApp::new_with_context(&ctx, None);
+        app2.show_start = false;
+        app2.has_open_workbook = true;
+        app2.wb.sheet_mut(0).cols.set(0, 120.0);
+        app2.wb.sheet_mut(0).rows.set(1, 90.0);
+        app2.wb.sheet_mut(0).rows.set(2, 0.0); // hidden row 3
+        app2.wb.sheet_mut(0).rows.set(3, 90.0);
+        app2.sel = (1, 0);
+        let mut raw2 = egui::RawInput::default();
+        for p in [&p1, &p2] {
+            raw2.dropped_files.push(egui::DroppedFile {
+                path: Some(p.clone()),
+                ..Default::default()
+            });
+        }
+        let _ = ctx.run(raw2, |ctx| app2.open_dropped_workbooks(ctx));
+        assert_eq!(app2.wb.sheet(0).pictures.len(), 2);
+        assert_eq!(app2.wb.sheet(0).pictures[0].rect, (1, 0, 1, 0));
+        assert_eq!(app2.wb.sheet(0).pictures[1].rect, (3, 0, 3, 0));
+    }
+
+    #[test]
+    fn drag_drop_with_shift_embeds_dispimg_cell_images_and_undoes_cleanly() {
+        let env = crate::test_env::TestEnv::new("drop-img-shift-embed");
+        let p1 = env.path("a.png");
+        let p2 = env.path("b.jpg");
+        write_test_image(&p1, 40, 30, [200, 40, 40], image::ImageFormat::Png);
+        write_test_image(&p2, 30, 40, [40, 200, 40], image::ImageFormat::Jpeg);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.sel = (1, 1); // B2
+
+        let mut raw = egui::RawInput::default();
+        raw.modifiers.shift = true;
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(p1),
+            ..Default::default()
+        });
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(p2),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
+
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        assert_eq!(app.wb.cell_images.len(), 2);
+        assert!(
+            app.wb.sheet(0).get(1, 1).unwrap().formula.as_deref().unwrap().contains("DISPIMG")
+        );
+        assert!(
+            app.wb.sheet(0).get(2, 1).unwrap().formula.as_deref().unwrap().contains("DISPIMG")
+        );
+
+        app.do_undo(false);
+        app.do_undo(false);
+        assert!(app.wb.sheet(0).get(1, 1).is_none());
+        assert!(app.wb.sheet(0).get(2, 1).is_none());
+        assert!(app.wb.cell_images.is_empty());
+    }
+
+    #[test]
+    fn floating_picture_embed_in_cell_and_fit_to_cell_single_undo_and_disk_backed() {
+        let env = crate::test_env::TestEnv::new("pic-embed-fit");
+        let p1 = env.path("swatch.png");
+        write_test_image(&p1, 400, 200, [50, 90, 220], image::ImageFormat::Png);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.sel = (1, 1); // B2
+        app.insert_picture_file(&p1);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+
+        // Save and reload so picture is disk-backed (pic.data == None)
+        let saved = env.path("disk_backed.xlsx");
+        sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&saved).unwrap();
+        app.wb.path = Some(saved.clone());
+        assert!(app.wb.sheet(0).pictures[0].data.is_none());
+
+        // Resize B2 and fit-to-cell
+        app.wb.sheet_mut(0).cols.set(1, 150.0);
+        app.wb.sheet_mut(0).rows.set(1, 100.0);
+        app.pic_fit_to_cell(0);
+        assert_eq!(app.wb.sheet(0).pictures[0].rect, (1, 1, 1, 1));
+        app.do_undo(false);
+        assert_ne!(app.wb.sheet(0).pictures[0].rect, (1, 1, 1, 1));
+
+        // Convert disk-backed floating picture into embedded DISPIMG cell image in one undo step
+        app.pic_embed_in_cell(0);
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        assert_eq!(app.wb.cell_images.len(), 1);
+        assert!(
+            app.wb.sheet(0).get(1, 1).unwrap().formula.as_deref().unwrap().contains("DISPIMG")
+        );
+
+        // Single undo restores floating picture AND clears cell + cell_images asset
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        assert!(app.wb.sheet(0).get(1, 1).is_none());
+        assert!(app.wb.cell_images.is_empty());
+
+        // Single redo re-embeds it cleanly
+        app.do_undo(true);
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        assert_eq!(app.wb.cell_images.len(), 1);
+        assert!(
+            app.wb.sheet(0).get(1, 1).unwrap().formula.as_deref().unwrap().contains("DISPIMG")
+        );
+    }
+
+    #[test]
+    fn drag_drop_image_on_start_screen_opens_blank_workbook_and_inserts() {
+        let env = crate::test_env::TestEnv::new("drop-img-start");
+        let p1 = env.path("start.jpg");
+        write_test_image(&p1, 200, 150, [100, 150, 50], image::ImageFormat::Jpeg);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = true;
+        app.has_open_workbook = false;
+
+        let mut raw = egui::RawInput::default();
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(p1),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
+
+        assert!(app.has_open_workbook);
+        assert!(!app.show_start);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        assert_eq!((app.wb.sheet(0).pictures[0].rect.0, app.wb.sheet(0).pictures[0].rect.1), (0, 0));
+    }
+
+    #[test]
+    fn drag_drop_image_hover_overlay_renders_target_cell_and_shift_hint() {
+        let env = crate::test_env::TestEnv::new("drop-img-hover");
+        let p1 = env.path("hover.jpg");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+
+        // First frame initializes last_grid_hit
+        let _ = run_app_frame(&mut app, &ctx, egui::RawInput::default());
+        let b2_pt = cell_center_in_hit(&app, 1, 1);
+
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerMoved(b2_pt));
+        raw.hovered_files.push(egui::HoveredFile {
+            path: Some(p1.clone()),
+            mime: String::new(),
+        });
+        let out = run_app_frame(&mut app, &ctx, raw);
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("松手插入图片到 B2"), "{joined}");
+        assert!(joined.contains("按住 Shift 嵌入单元格"), "{joined}");
+
+        // Now with Shift held
+        let mut raw_shift = egui::RawInput::default();
+        raw_shift.modifiers.shift = true;
+        raw_shift.events.push(egui::Event::PointerMoved(b2_pt));
+        raw_shift.hovered_files.push(egui::HoveredFile {
+            path: Some(p1),
+            mime: String::new(),
+        });
+        let out_shift = run_app_frame(&mut app, &ctx, raw_shift);
+        let mut shift_texts = Vec::new();
+        for cs in &out_shift.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut shift_texts);
+        }
+        let joined_shift = shift_texts.join("\n");
+        assert!(joined_shift.contains("松手将图片嵌入单元格 B2"), "{joined_shift}");
+        assert!(joined_shift.contains("松开 Shift 改为浮动图片"), "{joined_shift}");
+    }
+
+    #[test]
+    fn drag_drop_image_preserves_batch_while_invalid_dv_draft_active() {
+        let env = crate::test_env::TestEnv::new("drop-img-dv-guard");
+        let p1 = env.path("waiting.png");
+        write_test_image(&p1, 100, 100, [80, 80, 200], image::ImageFormat::Png);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+        app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 0, 0, 0)],
+            kind: sheetcore::dv::DvKind::Whole,
+            f1: "1".into(),
+            f2: "10".into(),
+            ..Default::default()
+        });
+        app.sel = (0, 0);
+        app.begin_edit(Some("abc".into()));
+
+        let mut raw = egui::RawInput::default();
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(p1),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw, |ctx| app.open_dropped_workbooks(ctx));
+        assert!(app.drop_waits_for_edit);
+        assert_eq!(app.dropped_images.len(), 1);
+        assert!(app.wb.sheet(0).pictures.is_empty());
+
+        app.editing.as_mut().unwrap().buf = "5".into();
+        assert!(app.commit_edit(None));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.open_dropped_workbooks(ctx));
+        assert!(app.dropped_images.is_empty());
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+    }
+
+    #[test]
+    fn drag_drop_corrupt_image_and_non_image_report_clear_errors() {
+        let env = crate::test_env::TestEnv::new("drop-img-errors");
+        let bad_jpg = env.path("broken.jpg");
+        let txt = env.path("readme.txt");
+        std::fs::write(&bad_jpg, b"not a real jpeg").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.show_start = false;
+        app.has_open_workbook = true;
+
+        let mut raw_bad = egui::RawInput::default();
+        raw_bad.dropped_files.push(egui::DroppedFile {
+            path: Some(bad_jpg),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw_bad, |ctx| app.open_dropped_workbooks(ctx));
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        assert!(!app.status.contains("无法作为工作簿打开"), "{}", app.status);
+
+        let mut raw_txt = egui::RawInput::default();
+        raw_txt.dropped_files.push(egui::DroppedFile {
+            path: Some(txt),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw_txt, |ctx| app.open_dropped_workbooks(ctx));
+        assert!(app.status.contains("无法作为工作簿打开"), "{}", app.status);
     }
 }
