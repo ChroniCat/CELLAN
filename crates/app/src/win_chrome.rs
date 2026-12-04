@@ -831,6 +831,58 @@ pub fn sync_cell_cursor(active: bool, native_ppp: f32) {
     }
 }
 
+/// 在 Windows 原生 OLE 文件拖放（`IDropTarget::DragEnter/DragOver/Drop`）期间，
+/// `winit` 不会派发 `CursorMoved`，导致 `egui` 的 `pointer.hover_pos()` 停留在拖放前的旧位置。
+/// 这里直接读取实时屏幕指针并转换为主窗口客户区逻辑坐标，供拖放悬停高亮与精确落点命中单元格使用。
+pub fn live_cursor_client_pos(ppp: f32) -> Option<egui::Pos2> {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+
+        if !ppp.is_finite() || ppp <= 0.0 {
+            return None;
+        }
+        let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
+                return None;
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return None;
+            }
+            if pt.x < 0 || pt.y < 0 || pt.x > client.right || pt.y > client.bottom {
+                return None;
+            }
+            Some(egui::pos2(pt.x as f32 / ppp, pt.y as f32 / ppp))
+        }
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        let _ = ppp;
+        None
+    }
+}
+
+/// 在 Windows 原生 OLE 文件拖放期间读取实时 Shift 键状态（拖放时系统不会向未聚焦窗口派发 `WM_KEYDOWN`）。
+pub fn shift_key_down() -> bool {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) < 0 }
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        false
+    }
+}
+
 /// Convert an `egui::Color32` into a Win32 `COLORREF` (`0x00BBGGRR`) for DWM attributes.
 #[cfg(windows)]
 fn to_colorref(c: egui::Color32) -> u32 {
