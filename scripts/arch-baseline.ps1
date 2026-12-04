@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("Metrics", "Gate", "Perf", "All")]
+    [ValidateSet("Metrics", "Gate", "Perf", "All", "Release")]
     [string]$Mode = "Gate",
     [string]$WorktreePath = "",
     [string]$OutJson = "",
@@ -350,8 +350,8 @@ function Collect-StructuralMetrics {
     $rxWbSheetMut = [regex]'wb\.sheet_mut\('
     $rxUndoRaw = [regex]'\.undo\.push[a-z0-9_]*\('
     $rxDirtyRaw = [regex]'\bwb\.dirty\s*=\s*true\b'
-    $rxExecTx = [regex]'\bexecute_(?:local|cell_batch)_tx(?:_with_recalc|_opts)?\('
-    $rxCommitTx = [regex]'\bcommit_(?:meta|chart|pivot|structure|cell_action|cow_batch)_tx\('
+    $rxExecTx = [regex]'\bexecute_(?:local|cell_batch)_tx(?:_with_recalc|_opts|_detailed)?\('
+    $rxCommitTx = [regex]'\bcommit_(?:meta|chart|pivot|structure|cell_action|cow_batch|rich_cell_batch)_tx\('
 
     $appFiles = Get-ChildItem -Path $appSrcDir -Recurse -Filter "*.rs" | Sort-Object FullName
     $implSheetAppFiles = New-Object System.Collections.Generic.List[string]
@@ -569,6 +569,8 @@ function Invoke-CargoTestSuite {
         "FAIL(NO_SUMMARY)"
     } elseif ($matched -eq 0) {
         "FAIL(0_MATCH)"
+    } elseif ($passed -eq 0) {
+        "FAIL(0_PASSED)"
     } else {
         "PASS"
     }
@@ -592,104 +594,219 @@ function Invoke-CargoTestSuite {
 function Run-GateSuites {
     param([string]$RepoRoot)
 
-    return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
-        $suites = New-Object System.Collections.Generic.List[object]
-        $swAll = [System.Diagnostics.Stopwatch]::StartNew()
+    $prevStrictRatchet = [Environment]::GetEnvironmentVariable("CELLAN_ARCH_STRICT_RATCHET", "Process")
+    [Environment]::SetEnvironmentVariable("CELLAN_ARCH_STRICT_RATCHET", "1", "Process")
+    Write-Host "==> [Gate] Strict architecture ratchet enabled (CELLAN_ARCH_STRICT_RATCHET=1)" -ForegroundColor Cyan
 
-        $coreTests = @(
-            "tx_invariants",
-            "formula_state_machine",
-            "room_transaction_state_machine",
-            "peer_delivery_state_machine",
-            "layout_state_machine",
-            "multi_table_filters",
-            "biff8_rich_source",
-            "biff8_validation",
-            "biff8_semantic_roundtrip",
-            "biff_formula_state_machine"
-        )
+    try {
+        return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
+            $suites = New-Object System.Collections.Generic.List[object]
+            $swAll = [System.Diagnostics.Stopwatch]::StartNew()
 
-        # Pre-compile selected core integration targets once so runtime measurements are cleaner
-        $buildCoreArgs = @("test", "--locked", "--offline", "-p", "sheetcore", "--no-run")
-        foreach ($t in $coreTests) {
-            $buildCoreArgs += @("--test", $t)
-        }
-        $suites.Add((Invoke-CargoTestSuite -Name "sheetcore (compile gate tests)" -CargoArgs $buildCoreArgs -BuildOnly))
+            $coreLibFilters = @(
+                [ordered]@{ name = "sheetcore::lib::transfer"; filter = "transfer" },
+                [ordered]@{ name = "sheetcore::lib::sync::protocol"; filter = "sync::tests::protocol_" }
+            )
 
-        foreach ($t in $coreTests) {
-            $suites.Add((Invoke-CargoTestSuite -Name ("sheetcore::{0}" -f $t) -CargoArgs @("test", "--locked", "--offline", "-p", "sheetcore", "--test", $t)))
-        }
+            $coreTestsList = New-Object System.Collections.Generic.List[string]
+            foreach ($t in @(
+                "tx_invariants",
+                "workbook_tx",
+                "search_matches",
+                "formula_state_machine",
+                "room_transaction_state_machine",
+                "peer_delivery_state_machine",
+                "layout_state_machine",
+                "multi_table_filters",
+                "biff8_rich_source",
+                "biff8_validation",
+                "biff8_semantic_roundtrip",
+                "biff_formula_state_machine"
+            )) {
+                $coreTestsList.Add($t)
+            }
 
-        # Pre-compile app test binary once
-        $suites.Add((Invoke-CargoTestSuite -Name "app (compile glow tests)" -CargoArgs @(
-            "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", "--no-run"
-        ) -BuildOnly))
+            # Auto-detect M4 core suites when present (required to run with passed > 0 once landed)
+            $m4Detections = New-Object System.Collections.Generic.List[object]
+            $m4SuiteIndex = @{}
+            $m4CoreSpecs = @(
+                [ordered]@{ target = "format_contracts"; rel = "crates/core/tests/format_contracts.rs"; suite = "sheetcore::format_contracts" },
+                [ordered]@{ target = "m4_cross_invariants"; rel = "crates/core/tests/m4_cross_invariants.rs"; suite = "sheetcore::m4_cross_invariants" }
+            )
+            foreach ($spec in $m4CoreSpecs) {
+                $fullPath = Join-Path $RepoRoot ($spec.rel.Replace('/', '\'))
+                $exists = Test-Path -LiteralPath $fullPath
+                $entry = [ordered]@{
+                    suite   = $spec.suite
+                    file    = $spec.rel
+                    present = $exists
+                    status  = if ($exists) { "PENDING" } else { "NOT_PRESENT" }
+                    passed  = 0
+                    ignored = 0
+                    seconds = 0.0
+                }
+                $m4Detections.Add($entry)
+                $m4SuiteIndex[$spec.suite] = $entry
+                if ($exists) {
+                    Write-Host ("==> [Gate] Auto-detected M4 core suite: {0} ({1})" -f $spec.suite, $spec.rel) -ForegroundColor Cyan
+                    $coreTestsList.Add($spec.target)
+                } else {
+                    Write-Host ("    [Gate] M4 core suite not present yet (auto-enrolled when added): {0}" -f $spec.rel) -ForegroundColor DarkGray
+                }
+            }
+            $coreTests = $coreTestsList.ToArray()
 
-        $appFilters = @(
-            "arch_guard_tests",
-            "tx_exec::tests",
-            "perf_typing_input_tests",
-            "multi_table_filter_tests",
-            "find_navigation",
-            "clipboard::regression_tests",
-            "pivot_collab_sync_tests",
-            "ai_sandbox::tests",
-            "ai_agent::workflow_tests"
-        )
-        foreach ($flt in $appFilters) {
-            $suites.Add((Invoke-CargoTestSuite -Name ("app::{0}" -f $flt) -CargoArgs @(
-                "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", $flt, "--", "--test-threads=1"
-            )))
-        }
+            # Pre-compile sheetcore lib and selected core integration targets once so runtime measurements are cleaner
+            $buildCoreArgsList = New-Object System.Collections.Generic.List[string]
+            foreach ($a in @("test", "--locked", "--offline", "-p", "sheetcore", "--no-run", "--lib")) {
+                $buildCoreArgsList.Add($a)
+            }
+            foreach ($t in $coreTests) {
+                $buildCoreArgsList.Add("--test")
+                $buildCoreArgsList.Add($t)
+            }
+            $suites.Add((Invoke-CargoTestSuite -Name "sheetcore (compile gate tests)" -CargoArgs $buildCoreArgsList.ToArray() -BuildOnly))
 
-        # Also execute the release data-integrity gate script so M0 gate stays a strict superset
-        Write-Host "==> [release-gate] scripts/test-data-integrity.ps1" -ForegroundColor Cyan
-        $swDi = [System.Diagnostics.Stopwatch]::StartNew()
-        $diScript = Join-Path $RepoRoot "scripts\test-data-integrity.ps1"
-        $prevPrefDi = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $diOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $diScript 2>&1
-            $diExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevPrefDi
-        }
-        $swDi.Stop()
-        $diLines = @($diOut | ForEach-Object { $_.ToString() })
-        if ($diExit -ne 0) {
-            $diLines | ForEach-Object { Write-Host $_ }
-            throw ("scripts/test-data-integrity.ps1 failed with exit code {0}" -f $diExit)
-        }
-        $diPassed = 0
-        foreach ($dl in $diLines) {
-            if ($dl -match '^test .+ \.\.\. ok$') { $diPassed += 1 }
-        }
-        Write-Host ("    ok: data-integrity gate passed ({0} checks, {1:F2}s)" -f $diPassed, $swDi.Elapsed.TotalSeconds) -ForegroundColor Green
-        $suites.Add([ordered]@{
-            suite   = "scripts/test-data-integrity.ps1"
-            passed  = $diPassed
-            failed  = 0
-            ignored = 0
-            seconds = [Math]::Round($swDi.Elapsed.TotalSeconds, 2)
-            status  = "PASS"
-        })
+            foreach ($libSpec in $coreLibFilters) {
+                $suites.Add((Invoke-CargoTestSuite -Name $libSpec.name -CargoArgs @("test", "--locked", "--offline", "-p", "sheetcore", "--lib", $libSpec.filter)))
+            }
 
-        $swAll.Stop()
-        $totalPassed = 0
-        $totalIgnored = 0
-        foreach ($s in $suites) {
-            if ($s.status -eq "PASS") {
-                $totalPassed += [int]$s.passed
-                $totalIgnored += [int]$s.ignored
+            foreach ($t in $coreTests) {
+                $suiteName = "sheetcore::{0}" -f $t
+                $res = Invoke-CargoTestSuite -Name $suiteName -CargoArgs @("test", "--locked", "--offline", "-p", "sheetcore", "--test", $t)
+                $suites.Add($res)
+                if ($m4SuiteIndex.ContainsKey($suiteName)) {
+                    $m4SuiteIndex[$suiteName].status = $res.status
+                    $m4SuiteIndex[$suiteName].passed = $res.passed
+                    $m4SuiteIndex[$suiteName].ignored = $res.ignored
+                    $m4SuiteIndex[$suiteName].seconds = $res.seconds
+                }
+            }
+
+            # Pre-compile app test binary once
+            $suites.Add((Invoke-CargoTestSuite -Name "app (compile glow tests)" -CargoArgs @(
+                "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", "--no-run"
+            ) -BuildOnly))
+
+            $appFiltersList = New-Object System.Collections.Generic.List[string]
+            foreach ($flt in @(
+                "arch_guard_tests",
+                "tx_exec::tests",
+                "doc_io::tests",
+                "perf_typing_input_tests",
+                "multi_table_filter_tests",
+                "find_navigation",
+                "clipboard::regression_tests",
+                "m3c_protocol_",
+                "pivot_collab_sync_tests",
+                "ai_sandbox::tests",
+                "ai_agent::workflow_tests"
+            )) {
+                $appFiltersList.Add($flt)
+            }
+
+            # Auto-detect M4 app E2E invariant suite when present (required to run with passed > 0 once landed)
+            $m4AppSpecs = @(
+                [ordered]@{ filter = "m4_e2e_invariant_tests"; rel = "crates/app/src/m4_e2e_invariant_tests.rs"; suite = "app::m4_e2e_invariant_tests" }
+            )
+            foreach ($spec in $m4AppSpecs) {
+                $fullPath = Join-Path $RepoRoot ($spec.rel.Replace('/', '\'))
+                $exists = Test-Path -LiteralPath $fullPath
+                $entry = [ordered]@{
+                    suite   = $spec.suite
+                    file    = $spec.rel
+                    present = $exists
+                    status  = if ($exists) { "PENDING" } else { "NOT_PRESENT" }
+                    passed  = 0
+                    ignored = 0
+                    seconds = 0.0
+                }
+                $m4Detections.Add($entry)
+                $m4SuiteIndex[$spec.suite] = $entry
+                if ($exists) {
+                    Write-Host ("==> [Gate] Auto-detected M4 app suite: {0} ({1})" -f $spec.suite, $spec.rel) -ForegroundColor Cyan
+                    $appFiltersList.Add($spec.filter)
+                } else {
+                    Write-Host ("    [Gate] M4 app suite not present yet (auto-enrolled when added): {0}" -f $spec.rel) -ForegroundColor DarkGray
+                }
+            }
+            $appFilters = $appFiltersList.ToArray()
+
+            foreach ($flt in $appFilters) {
+                $suiteName = "app::{0}" -f $flt
+                $res = Invoke-CargoTestSuite -Name $suiteName -CargoArgs @(
+                    "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", $flt, "--", "--test-threads=1"
+                )
+                $suites.Add($res)
+                if ($m4SuiteIndex.ContainsKey($suiteName)) {
+                    $m4SuiteIndex[$suiteName].status = $res.status
+                    $m4SuiteIndex[$suiteName].passed = $res.passed
+                    $m4SuiteIndex[$suiteName].ignored = $res.ignored
+                    $m4SuiteIndex[$suiteName].seconds = $res.seconds
+                }
+            }
+
+            # Also execute the release data-integrity gate script so Gate stays a strict superset (inherits CELLAN_ARCH_STRICT_RATCHET=1)
+            Write-Host "==> [release-gate] scripts/test-data-integrity.ps1" -ForegroundColor Cyan
+            $swDi = [System.Diagnostics.Stopwatch]::StartNew()
+            $diScript = Join-Path $RepoRoot "scripts\test-data-integrity.ps1"
+            $prevPrefDi = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $diOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $diScript 2>&1
+                $diExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevPrefDi
+            }
+            $swDi.Stop()
+            $diLines = @($diOut | ForEach-Object { $_.ToString() })
+            if ($diExit -ne 0) {
+                $diLines | ForEach-Object { Write-Host $_ }
+                throw ("scripts/test-data-integrity.ps1 failed with exit code {0}" -f $diExit)
+            }
+            $diPassed = 0
+            foreach ($dl in $diLines) {
+                if ($dl -match '^test .+ \.\.\. ok$') { $diPassed += 1 }
+            }
+            if ($diPassed -le 0) {
+                $diLines | ForEach-Object { Write-Host $_ }
+                throw "scripts/test-data-integrity.ps1 reported 0 passing checks"
+            }
+            Write-Host ("    ok: data-integrity gate passed ({0} checks, {1:F2}s)" -f $diPassed, $swDi.Elapsed.TotalSeconds) -ForegroundColor Green
+            $suites.Add([ordered]@{
+                suite   = "scripts/test-data-integrity.ps1"
+                passed  = $diPassed
+                failed  = 0
+                ignored = 0
+                seconds = [Math]::Round($swDi.Elapsed.TotalSeconds, 2)
+                status  = "PASS"
+            })
+
+            $swAll.Stop()
+            $totalSuitesPassed = 0
+            $totalPassed = 0
+            $totalIgnored = 0
+            foreach ($s in $suites) {
+                if ($s.status -eq "PASS") {
+                    $totalSuitesPassed += 1
+                    $totalPassed += [int]$s.passed
+                    $totalIgnored += [int]$s.ignored
+                }
+            }
+            $suiteArray = $suites.ToArray()
+            $m4Array = $m4Detections.ToArray()
+            return [ordered]@{
+                strict_ratchet      = $true
+                total_seconds       = [Math]::Round($swAll.Elapsed.TotalSeconds, 2)
+                total_suites_passed = $totalSuitesPassed
+                total_passed        = $totalPassed
+                total_ignored       = $totalIgnored
+                m4_suites           = $m4Array
+                suites              = $suiteArray
             }
         }
-        $suiteArray = $suites.ToArray()
-        return [ordered]@{
-            total_seconds = [Math]::Round($swAll.Elapsed.TotalSeconds, 2)
-            total_passed  = $totalPassed
-            total_ignored = $totalIgnored
-            suites        = $suiteArray
-        }
+    } finally {
+        [Environment]::SetEnvironmentVariable("CELLAN_ARCH_STRICT_RATCHET", $prevStrictRatchet, "Process")
     }
 }
 
@@ -796,13 +913,17 @@ function Compare-AgainstBaseline {
     )
 
     $base = Get-Content -LiteralPath $BaselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $warnings = New-Object System.Collections.Generic.List[string]
+    $metricComparisons = New-Object System.Collections.Generic.List[object]
+    $structuralWarnings = New-Object System.Collections.Generic.List[string]
+    $perfWarnings = New-Object System.Collections.Generic.List[string]
+    $allWarnings = New-Object System.Collections.Generic.List[string]
     Write-Host ""
     Write-Host ("================ Baseline Comparison vs {0} ================" -f $BaselinePath) -ForegroundColor White
 
-    if ($Current.Contains("metrics") -and $null -ne $base.metrics) {
-        $cm = $Current.metrics
-        $bm = $base.metrics
+    $baseMetricsProp = $base.PSObject.Properties["metrics"]
+    if ($Current.Contains("metrics") -and $null -ne $baseMetricsProp -and $null -ne $baseMetricsProp.Value) {
+        $cm = $Current["metrics"]
+        $bm = $baseMetricsProp.Value
         $checkUpper = @(
             @{ Key = "sheet_app_fields"; Cur = $cm.sheet_app_struct.fields; Base = $bm.sheet_app_struct.fields },
             @{ Key = "sheet_get_mut_2arg_prod"; Cur = $cm.sheet_get_mut_2arg_prod; Base = $bm.sheet_get_mut_2arg_prod },
@@ -812,20 +933,34 @@ function Compare-AgainstBaseline {
             @{ Key = "sync_hello_bool_flag_count"; Cur = $cm.sync_hello_bool_flag_count; Base = $bm.sync_hello_bool_flag_count }
         )
         foreach ($item in $checkUpper) {
-            $delta = [int]$item.Cur - [int]$item.Base
+            $curInt = [int]$item.Cur
+            $baseInt = [int]$item.Base
+            $delta = $curInt - $baseInt
             $sign = if ($delta -gt 0) { "+" } else { "" }
             $color = if ($delta -gt 0) { "Yellow" } elseif ($delta -lt 0) { "Green" } else { "Gray" }
-            Write-Host ("  [metric] {0,-28} {1,6} -> {2,6} ({3}{4})" -f $item.Key, $item.Base, $item.Cur, $sign, $delta) -ForegroundColor $color
+            Write-Host ("  [metric] {0,-28} {1,6} -> {2,6} ({3}{4})" -f $item.Key, $baseInt, $curInt, $sign, $delta) -ForegroundColor $color
+            $metricComparisons.Add([ordered]@{
+                key       = $item.Key
+                baseline  = $baseInt
+                current   = $curInt
+                delta     = $delta
+                regressed = ($delta -gt 0)
+            })
             if ($delta -gt 0) {
-                $warnings.Add(("Structural metric regression: {0} grew {1} -> {2} (+{3})" -f $item.Key, $item.Base, $item.Cur, $delta))
+                $msg = ("Structural metric regression: {0} grew {1} -> {2} (+{3})" -f $item.Key, $baseInt, $curInt, $delta)
+                $structuralWarnings.Add($msg)
+                $allWarnings.Add($msg)
             }
         }
     }
 
-    if ($Current.Contains("perf") -and $null -ne $base.perf) {
+    $basePerfProp = $base.PSObject.Properties["perf"]
+    if ($Current.Contains("perf") -and $null -ne $basePerfProp -and $null -ne $basePerfProp.Value) {
+        $basePerfObj = $basePerfProp.Value
         foreach ($section in @("core_wave_benches", "app_wave_benches")) {
-            $curSec = $Current.perf[$section]
-            $baseSec = $base.perf.$section
+            $curSec = $Current["perf"][$section]
+            $baseSecProp = $basePerfObj.PSObject.Properties[$section]
+            $baseSec = if ($null -ne $baseSecProp) { $baseSecProp.Value } else { $null }
             if ($null -eq $curSec -or $null -eq $baseSec) { continue }
             foreach ($benchName in $curSec.Keys) {
                 $bBench = $baseSec.PSObject.Properties[$benchName]
@@ -847,17 +982,191 @@ function Compare-AgainstBaseline {
                     if ($pct -gt $limit) {
                         $msg = ("Perf warning [{0}.{1}]: {2:F2} -> {3:F2} (+{4:F1}%, threshold >{5:F0}%)" -f $benchName, $k, $baseVal, $curVal, $pct, $limit)
                         Write-Host ("  [WARN]   " + $msg) -ForegroundColor Yellow
-                        $warnings.Add($msg)
+                        $perfWarnings.Add($msg)
+                        $allWarnings.Add($msg)
                     }
                 }
             }
         }
     }
 
-    if ($warnings.Count -eq 0) {
+    if ($allWarnings.Count -eq 0) {
         Write-Host "  No structural or performance regressions above threshold." -ForegroundColor Green
     }
-    return ,$warnings.ToArray()
+    return [ordered]@{
+        baseline_path       = $BaselinePath
+        structural_metrics  = $metricComparisons.ToArray()
+        structural_warnings = $structuralWarnings.ToArray()
+        perf_warnings       = $perfWarnings.ToArray()
+        warnings            = $allWarnings.ToArray()
+        total_warnings      = $allWarnings.Count
+    }
+}
+
+function Write-ReleaseGoNoGoSummary {
+    param(
+        [System.Collections.IDictionary]$Report,
+        [System.Collections.IDictionary]$Comparison,
+        [bool]$SkipApp,
+        [bool]$FailOnReg,
+        [double]$TimeWarnPct,
+        [double]$MemWarnPct,
+        [double]$MinMs
+    )
+
+    $m = $Report["metrics"]
+    $g = $Report["gate"]
+    $p = $Report["perf"]
+
+    $structWarnCount = if ($null -ne $Comparison) { @($Comparison["structural_warnings"]).Count } else { 0 }
+    $perfWarnCount = if ($null -ne $Comparison) { @($Comparison["perf_warnings"]).Count } else { 0 }
+    $totalWarnCount = if ($null -ne $Comparison) { [int]$Comparison["total_warnings"] } else { 0 }
+    $baselineLabel = if ($null -ne $Comparison) { [string]$Comparison["baseline_path"] } else { "(none)" }
+
+    $archGuardSuite = $null
+    $txExecSuite = $null
+    $diSuite = $null
+    foreach ($s in @($g["suites"])) {
+        if ($s.suite -eq "app::arch_guard_tests") { $archGuardSuite = $s }
+        elseif ($s.suite -eq "app::tx_exec::tests") { $txExecSuite = $s }
+        elseif ($s.suite -eq "scripts/test-data-integrity.ps1") { $diSuite = $s }
+    }
+
+    $coreBenchCount = $p["core_wave_benches"].Count
+    $appBenchCount = $p["app_wave_benches"].Count
+    $perfRegSuites = @($p["core_perf_regressions"])
+    $perfRegPassed = 0
+    $perfRegIgnored = 0
+    foreach ($rs in $perfRegSuites) {
+        if ($rs.status -eq "PASS") {
+            $perfRegPassed += [int]$rs.passed
+            $perfRegIgnored += [int]$rs.ignored
+        }
+    }
+
+    $verdict = "GO"
+    $verdictDetail = "All structural metrics, strict ratchet guards, gate suites, and perf checks passed within thresholds."
+    $verdictColor = "Green"
+    if ($structWarnCount -gt 0) {
+        $verdict = "NO-GO"
+        $verdictDetail = ("Structural regression detected ({0} metric(s) exceeded baseline)." -f $structWarnCount)
+        $verdictColor = "Red"
+    } elseif ($FailOnReg -and $totalWarnCount -gt 0) {
+        $verdict = "NO-GO"
+        $verdictDetail = ("{0} regression warning(s) detected with -FailOnRegression." -f $totalWarnCount)
+        $verdictColor = "Red"
+    } elseif ($perfWarnCount -gt 0 -or $SkipApp) {
+        $verdict = "GO_WITH_WARNINGS"
+        $reasons = New-Object System.Collections.Generic.List[string]
+        if ($perfWarnCount -gt 0) {
+            $reasons.Add(("{0} perf warning(s) above threshold (re-run 2-3x to verify disk/AV jitter)" -f $perfWarnCount))
+        }
+        if ($SkipApp) {
+            $reasons.Add("app perf suite skipped via -SkipAppPerf")
+        }
+        $verdictDetail = ($reasons.ToArray() -join "; ")
+        $verdictColor = "Yellow"
+    }
+
+    Write-Host ""
+    Write-Host "================================================================================" -ForegroundColor Cyan
+    Write-Host "                  CELLAN RELEASE ACCEPTANCE (GO / NO-GO SUMMARY)                " -ForegroundColor Cyan
+    Write-Host "================================================================================" -ForegroundColor Cyan
+    Write-Host ("  Commit    : {0} ({1})" -f $Report["short_commit"], $Report["branch"]) -ForegroundColor White
+    Write-Host ("  Timestamp : {0}" -f $Report["timestamp_utc"]) -ForegroundColor White
+    Write-Host ("  Baseline  : {0}" -f $baselineLabel) -ForegroundColor White
+    Write-Host ""
+
+    Write-Host "  [1] Structural Metrics" -ForegroundColor Cyan
+    Write-Host ("      {0,-32} : {1} total ({2} prod, {3} inline tests)" -f "main.rs lines", $m.main_rs_total_lines, $m.main_rs_prod_lines, $m.main_rs_inline_test_lines) -ForegroundColor Gray
+    if ($null -ne $m.doc_session_struct) {
+        Write-Host ("      {0,-32} : {1} (DocSession={2}, DocCore={3}, DocState={4}, impl files={5})" -f "SheetApp top-level fields", $m.sheet_app_struct.fields, $m.doc_session_struct.fields, $m.doc_session_struct.doc_core_fields, $m.doc_session_struct.doc_state_substructs, $m.impl_sheet_app_file_count) -ForegroundColor Gray
+    } else {
+        Write-Host ("      {0,-32} : {1} (ParkedDoc={2}, impl files={3})" -f "SheetApp top-level fields", $m.sheet_app_struct.fields, $m.parked_doc_struct.fields, $m.impl_sheet_app_file_count) -ForegroundColor Gray
+    }
+    Write-Host ("      {0,-32} : {1}" -f "Sheet::get_mut(r,c) prod", $m.sheet_get_mut_2arg_prod) -ForegroundColor Gray
+    Write-Host ("      {0,-32} : wb.sheet_mut={1}, raw undo.push={2}, raw wb.dirty={3}" -f "app raw mutations", $m.app_wb_sheet_mut_prod, $m.app_undo_push_raw_prod, $m.app_wb_dirty_raw_prod) -ForegroundColor Gray
+    Write-Host ("      {0,-32} : execute_*_tx={1}, commit_*_tx={2}" -f "app tx coverage", $m.app_execute_tx_calls_prod, $m.app_commit_wrapper_tx_prod) -ForegroundColor Gray
+    Write-Host ("      {0,-32} : Msg::Hello bool flags={1}, SheetMetaKind={2}" -f "sync.rs protocol", $m.sync_hello_bool_flag_count, $m.sync_meta_kind_variant_count) -ForegroundColor Gray
+    Write-Host ("      {0,-32} : 30-commit={1}% (non-chore={2}%), 50-commit={3}% (non-chore={4}%)" -f "main.rs rolling touch", $m.rolling_main_touch_30_all.pct, $m.rolling_main_touch_30_feat.pct, $m.rolling_main_touch_50_all.pct, $m.rolling_main_touch_50_feat.pct) -ForegroundColor Gray
+    if ($null -eq $Comparison) {
+        $structStatusText = "SKIPPED (no baseline)"
+        $structStatusColor = "Gray"
+    } elseif ($structWarnCount -eq 0) {
+        $structStatusText = "PASS (0 regressions)"
+        $structStatusColor = "Green"
+    } else {
+        $structStatusText = "NO-GO ($structWarnCount regression(s))"
+        $structStatusColor = "Red"
+    }
+    Write-Host ("      {0,-32} : {1}" -f "Baseline structural check", $structStatusText) -ForegroundColor $structStatusColor
+    Write-Host ""
+
+    Write-Host "  [2] Architecture Guardrails & Strict Ratchet" -ForegroundColor Cyan
+    Write-Host ("      {0,-32} : ACTIVE (zero-slack ratchet enforced)" -f "CELLAN_ARCH_STRICT_RATCHET=1") -ForegroundColor Green
+    if ($null -ne $archGuardSuite) {
+        Write-Host ("      {0,-32} : {1} ({2} passed, {3} ignored, {4:F2}s)" -f "app::arch_guard_tests", $archGuardSuite.status, $archGuardSuite.passed, $archGuardSuite.ignored, $archGuardSuite.seconds) -ForegroundColor Green
+    }
+    if ($null -ne $txExecSuite) {
+        Write-Host ("      {0,-32} : {1} ({2} passed, {3} ignored, {4:F2}s)" -f "app::tx_exec::tests (M3b guard)", $txExecSuite.status, $txExecSuite.passed, $txExecSuite.ignored, $txExecSuite.seconds) -ForegroundColor Green
+    }
+    if ($null -ne $diSuite) {
+        Write-Host ("      {0,-32} : {1} ({2} checks, {3:F2}s)" -f "scripts/test-data-integrity.ps1", $diSuite.status, $diSuite.passed, $diSuite.seconds) -ForegroundColor Green
+    }
+    $m4PresentCount = 0
+    $m4TotalCount = @($g["m4_suites"]).Count
+    foreach ($m4 in @($g["m4_suites"])) {
+        if ($m4.present) { $m4PresentCount += 1 }
+        $m4StatusText = if ($m4.present) { "{0} ({1} passed, {2} ignored, {3:F2}s)" -f $m4.status, $m4.passed, $m4.ignored, $m4.seconds } else { "NOT_PRESENT (pending merge: {0})" -f $m4.file }
+        $m4Color = if ($m4.present) { "Green" } else { "DarkYellow" }
+        Write-Host ("      {0,-32} : {1}" -f $m4.suite, $m4StatusText) -ForegroundColor $m4Color
+    }
+    Write-Host ""
+
+    Write-Host "  [3] Gate Suite Totals" -ForegroundColor Cyan
+    Write-Host ("      {0,-32} : {1} suites PASS, {2} tests passed, 0 failed, {3} ignored ({4:F2}s)" -f "Gate aggregate", $g["total_suites_passed"], $g["total_passed"], $g["total_ignored"], $g["total_seconds"]) -ForegroundColor Green
+    Write-Host ""
+
+    Write-Host "  [4] Performance & Regression Warnings" -ForegroundColor Cyan
+    Write-Host ("      {0,-32} : {1} core benches, {2} regression suites ({3} passed, {4} ignored)" -f "Core perf (--release)", $coreBenchCount, $perfRegSuites.Count, $perfRegPassed, $perfRegIgnored) -ForegroundColor Green
+    $appPerfText = if ($SkipApp) { "SKIPPED (-SkipAppPerf)" } else { "{0} app benches PASS" -f $appBenchCount }
+    $appPerfColor = if ($SkipApp) { "Yellow" } else { "Green" }
+    Write-Host ("      {0,-32} : {1} (total perf {2:F2}s)" -f "App perf (--release)", $appPerfText, $p["total_seconds"]) -ForegroundColor $appPerfColor
+    Write-Host ("      {0,-32} : time >{1:F0}% (base >={2:F1}ms), mem >{3:F0}%" -f "Warning thresholds", $TimeWarnPct, $MinMs, $MemWarnPct) -ForegroundColor Gray
+    if ($null -eq $Comparison) {
+        Write-Host ("      {0,-32} : SKIPPED (no baseline)" -f "Perf warnings count") -ForegroundColor Gray
+    } else {
+        $perfWarnColor = if ($perfWarnCount -eq 0) { "Green" } else { "Yellow" }
+        Write-Host ("      {0,-32} : {1}" -f "Perf warnings count", $perfWarnCount) -ForegroundColor $perfWarnColor
+    }
+    if ($perfWarnCount -gt 0) {
+        foreach ($pw in @($Comparison["perf_warnings"])) {
+            Write-Host ("        - {0}" -f $pw) -ForegroundColor Yellow
+        }
+    }
+    Write-Host ""
+    Write-Host "--------------------------------------------------------------------------------" -ForegroundColor Cyan
+    Write-Host ("  FINAL VERDICT : {0} -- {1}" -f $verdict, $verdictDetail) -ForegroundColor $verdictColor
+    Write-Host "================================================================================" -ForegroundColor Cyan
+    Write-Host ""
+
+    return [ordered]@{
+        verdict                = $verdict
+        detail                 = $verdictDetail
+        baseline_path          = $baselineLabel
+        strict_ratchet         = [bool]$g["strict_ratchet"]
+        structural_regressions = $structWarnCount
+        perf_warnings          = $perfWarnCount
+        gate_suites_passed     = [int]$g["total_suites_passed"]
+        gate_tests_passed      = [int]$g["total_passed"]
+        gate_tests_ignored     = [int]$g["total_ignored"]
+        m4_suites_present      = $m4PresentCount
+        m4_suites_total        = $m4TotalCount
+        core_wave_bench_count  = $coreBenchCount
+        core_perf_reg_passed   = $perfRegPassed
+        app_wave_bench_count   = $appBenchCount
+        skip_app_perf          = $SkipApp
+    }
 }
 
 $commit = (& git -C $WorktreePath rev-parse HEAD).Trim()
@@ -880,14 +1189,45 @@ $report = [ordered]@{
     }
 }
 
-if ($Mode -eq "Metrics" -or $Mode -eq "All") {
+$runMetrics = ($Mode -eq "Metrics" -or $Mode -eq "All" -or $Mode -eq "Release")
+$runGate = ($Mode -eq "Gate" -or $Mode -eq "All" -or $Mode -eq "Release")
+$runPerf = ($Mode -eq "Perf" -or $Mode -eq "All" -or $Mode -eq "Release")
+
+$effectiveCompareJson = $CompareJson
+if ($Mode -eq "Release" -and [string]::IsNullOrWhiteSpace($effectiveCompareJson)) {
+    $defaultBaseline = Join-Path $WorktreePath "docs\architecture-baseline-m0.json"
+    if (Test-Path -LiteralPath $defaultBaseline) {
+        $effectiveCompareJson = $defaultBaseline
+        Write-Host ("==> [Release] Using default baseline for comparison: {0}" -f $effectiveCompareJson) -ForegroundColor Cyan
+    }
+}
+
+if ($runMetrics) {
     $report["metrics"] = Collect-StructuralMetrics -RepoRoot $WorktreePath
 }
-if ($Mode -eq "Gate" -or $Mode -eq "All") {
+if ($runGate) {
     $report["gate"] = Run-GateSuites -RepoRoot $WorktreePath
 }
-if ($Mode -eq "Perf" -or $Mode -eq "All") {
+if ($runPerf) {
     $report["perf"] = Run-PerfBaseline -RepoRoot $WorktreePath -SkipApp ([bool]$SkipAppPerf)
+}
+
+$comparison = $null
+if (-not [string]::IsNullOrWhiteSpace($effectiveCompareJson)) {
+    $cmpFull = if ([System.IO.Path]::IsPathRooted($effectiveCompareJson)) { $effectiveCompareJson } else { [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $effectiveCompareJson)) }
+    $comparison = Compare-AgainstBaseline -Current $report -BaselinePath $cmpFull `
+        -TimeWarnPct $PerfTimeWarnPct -MemWarnPct $PerfMemWarnPct -MinMs $PerfMinMs
+}
+
+if ($Mode -eq "Release") {
+    $report["release_summary"] = Write-ReleaseGoNoGoSummary `
+        -Report $report `
+        -Comparison $comparison `
+        -SkipApp ([bool]$SkipAppPerf) `
+        -FailOnReg ([bool]$FailOnRegression) `
+        -TimeWarnPct $PerfTimeWarnPct `
+        -MemWarnPct $PerfMemWarnPct `
+        -MinMs $PerfMinMs
 }
 
 if (-not [string]::IsNullOrWhiteSpace($OutJson)) {
@@ -901,15 +1241,16 @@ if (-not [string]::IsNullOrWhiteSpace($OutJson)) {
     Write-Host ("==> Wrote baseline snapshot JSON: {0}" -f $outFull) -ForegroundColor Cyan
 }
 
-if (-not [string]::IsNullOrWhiteSpace($CompareJson)) {
-    $cmpFull = if ([System.IO.Path]::IsPathRooted($CompareJson)) { $CompareJson } else { [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $CompareJson)) }
-    $warnings = Compare-AgainstBaseline -Current $report -BaselinePath $cmpFull `
-        -TimeWarnPct $PerfTimeWarnPct -MemWarnPct $PerfMemWarnPct -MinMs $PerfMinMs
-    if ($FailOnRegression -and $warnings.Count -gt 0) {
-        Write-Host ("FAILED: {0} regression warning(s) detected with -FailOnRegression." -f $warnings.Count) -ForegroundColor Red
+if ($null -ne $comparison) {
+    if ($FailOnRegression -and $comparison.total_warnings -gt 0) {
+        Write-Host ("FAILED: {0} regression warning(s) detected with -FailOnRegression." -f $comparison.total_warnings) -ForegroundColor Red
+        exit 2
+    }
+    if ($Mode -eq "Release" -and @($comparison["structural_warnings"]).Count -gt 0) {
+        Write-Host ("FAILED: {0} structural regression(s) detected in Release acceptance mode." -f @($comparison["structural_warnings"]).Count) -ForegroundColor Red
         exit 2
     }
 }
 
-Write-Host ("Done: CELLAN M0 baseline ({0}) @ {1}" -f $Mode, $shortCommit) -ForegroundColor Green
+Write-Host ("Done: CELLAN architecture gate ({0}) @ {1}" -f $Mode, $shortCommit) -ForegroundColor Green
 exit 0
