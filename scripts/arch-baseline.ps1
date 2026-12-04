@@ -1,0 +1,870 @@
+param(
+    [ValidateSet("Metrics", "Gate", "Perf", "All")]
+    [string]$Mode = "Gate",
+    [string]$WorktreePath = "",
+    [string]$OutJson = "",
+    [string]$CompareJson = "",
+    [double]$PerfTimeWarnPct = 10.0,
+    [double]$PerfMemWarnPct = 15.0,
+    [double]$PerfMinMs = 1.0,
+    [switch]$SkipAppPerf,
+    [switch]$FailOnRegression
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($WorktreePath)) {
+    $WorktreePath = Split-Path -Parent $PSScriptRoot
+}
+$WorktreePath = (Resolve-Path -LiteralPath $WorktreePath).Path
+
+$cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+if ((Test-Path -LiteralPath $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
+    $env:PATH = "$cargoBin;$env:PATH"
+}
+$cargo = Join-Path $cargoBin "cargo.exe"
+if (-not (Test-Path -LiteralPath $cargo)) {
+    $cargo = "cargo"
+}
+
+function Strip-RustCommentsAndTests {
+    param([string[]]$Lines)
+
+    $out = New-Object System.Collections.Generic.List[object]
+    $inBlockComment = $false
+    $inTestBlock = $false
+    $pendingCfgTest = $false
+    $testDepth = 0
+
+    for ($idx = 0; $idx -lt $Lines.Count; $idx++) {
+        $lineNo = $idx + 1
+        $raw = $Lines[$idx]
+
+        # Fast path: most lines have no comment delimiters and are outside block comments
+        $hasSlash = ($raw.IndexOf('/') -ge 0)
+        if (-not $inBlockComment -and (-not $hasSlash -or ($raw.IndexOf('//') -lt 0 -and $raw.IndexOf('/*') -lt 0))) {
+            $code = $raw
+        } else {
+            # Strip block comments /* ... */ and line comments // ... outside double-quoted strings
+            $sb = New-Object System.Text.StringBuilder($raw.Length)
+            $inStr = $false
+            $escape = $false
+            $i = 0
+            while ($i -lt $raw.Length) {
+                $ch = $raw[$i]
+                $next = if ($i + 1 -lt $raw.Length) { $raw[$i + 1] } else { [char]0 }
+                if ($inBlockComment) {
+                    if ($ch -eq '*' -and $next -eq '/') {
+                        $inBlockComment = $false
+                        $i += 2
+                        continue
+                    }
+                    $i += 1
+                    continue
+                }
+                if ($inStr) {
+                    [void]$sb.Append($ch)
+                    if ($escape) {
+                        $escape = $false
+                    } elseif ($ch -eq '\') {
+                        $escape = $true
+                    } elseif ($ch -eq '"') {
+                        $inStr = $false
+                    }
+                    $i += 1
+                    continue
+                }
+                if ($ch -eq '/' -and $next -eq '/') {
+                    break
+                }
+                if ($ch -eq '/' -and $next -eq '*') {
+                    $inBlockComment = $true
+                    $i += 2
+                    continue
+                }
+                if ($ch -eq '"') {
+                    $inStr = $true
+                    [void]$sb.Append($ch)
+                    $i += 1
+                    continue
+                }
+                [void]$sb.Append($ch)
+                $i += 1
+            }
+            $code = $sb.ToString()
+        }
+
+        $trimmed = $code.Trim()
+        if ($trimmed.Length -eq 0 -and -not $inTestBlock) {
+            continue
+        }
+
+        $opens = 0
+        $closes = 0
+        if ($inTestBlock -or $pendingCfgTest -or $trimmed.StartsWith('#[cfg(test)]')) {
+            if ($code.IndexOf('{') -ge 0) { $opens = ($code.Split('{').Count - 1) }
+            if ($code.IndexOf('}') -ge 0) { $closes = ($code.Split('}').Count - 1) }
+        }
+
+        if ($inTestBlock) {
+            $testDepth += ($opens - $closes)
+            if ($testDepth -le 0) {
+                $inTestBlock = $false
+                $testDepth = 0
+            }
+            continue
+        }
+
+        if ($trimmed.StartsWith('#[cfg(test)]')) {
+            if ($trimmed.IndexOf(';') -ge 0) {
+                continue
+            }
+            if ($opens -gt 0) {
+                $testDepth = $opens - $closes
+                if ($testDepth -gt 0) {
+                    $inTestBlock = $true
+                }
+            } else {
+                $pendingCfgTest = $true
+            }
+            continue
+        }
+
+        if ($pendingCfgTest) {
+            if ($trimmed.StartsWith('#[') -or $trimmed.Length -eq 0) {
+                continue
+            }
+            if ($trimmed.IndexOf(';') -ge 0 -and $opens -eq 0) {
+                $pendingCfgTest = $false
+                continue
+            }
+            if ($opens -gt 0) {
+                $pendingCfgTest = $false
+                $testDepth = $opens - $closes
+                if ($testDepth -gt 0) {
+                    $inTestBlock = $true
+                }
+                continue
+            }
+            continue
+        }
+
+        $out.Add([PSCustomObject]@{ LineNo = $lineNo; Code = $code })
+    }
+
+    return $out
+}
+
+function Count-StructTopLevelFields {
+    param(
+        [string[]]$Lines,
+        [string]$StructName
+    )
+    $pattern = "^(?:pub(?:\([^)]*\))?\s+)?struct\s+" + [regex]::Escape($StructName) + "\b.*\{"
+    $start = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match $pattern) {
+            $start = $i
+            break
+        }
+    }
+    if ($start -lt 0) {
+        throw "Could not locate struct $StructName"
+    }
+    $depth = 0
+    $count = 0
+    $end = $start
+    for ($i = $start; $i -lt $Lines.Count; $i++) {
+        $code = ($Lines[$i] -split '//', 2)[0]
+        if ($i -eq $start) {
+            $depth += ([regex]::Matches($code, '\{')).Count - ([regex]::Matches($code, '\}')).Count
+            continue
+        }
+        if ($depth -eq 1) {
+            $s = $code.Trim()
+            if ($s -and -not $s.StartsWith('#[') -and -not $s.StartsWith('}')) {
+                if ($s -match '^(?:pub(?:\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:(?!:)') {
+                    $count += 1
+                }
+            }
+        }
+        $depth += ([regex]::Matches($code, '\{')).Count - ([regex]::Matches($code, '\}')).Count
+        if ($depth -eq 0) {
+            $end = $i
+            break
+        }
+    }
+    return [ordered]@{
+        start_line = $start + 1
+        end_line   = $end + 1
+        span_lines = $end - $start + 1
+        fields     = $count
+    }
+}
+
+function Test-HasTwoArgGetMut {
+    param([string]$Code)
+    $pos = 0
+    while ($true) {
+        $idx = $Code.IndexOf('.get_mut(', $pos)
+        if ($idx -lt 0) { return $false }
+        $i = $idx + 9
+        $depth = 1
+        $topCommas = 0
+        while ($i -lt $Code.Length -and $depth -gt 0) {
+            $ch = $Code[$i]
+            if ($ch -eq '(' -or $ch -eq '[' -or $ch -eq '{') {
+                $depth += 1
+            } elseif ($ch -eq ')' -or $ch -eq ']' -or $ch -eq '}') {
+                $depth -= 1
+            } elseif ($ch -eq ',' -and $depth -eq 1) {
+                $topCommas += 1
+            }
+            $i += 1
+        }
+        if ($depth -eq 0 -and $topCommas -eq 1) {
+            return $true
+        }
+        $pos = $idx + 9
+    }
+}
+
+function Collect-StructuralMetrics {
+    param([string]$RepoRoot)
+
+    Write-Host "==> [Metrics] Collecting structural & git metrics..." -ForegroundColor Cyan
+
+    $mainPath = Join-Path $RepoRoot "crates\app\src\main.rs"
+    $mainLines = [System.IO.File]::ReadAllLines($mainPath)
+    $sheetAppInfo = Count-StructTopLevelFields -Lines $mainLines -StructName "SheetApp"
+    $parkedDocInfo = Count-StructTopLevelFields -Lines $mainLines -StructName "ParkedDoc"
+
+    $inlineTestStart = $mainLines.Count
+    for ($i = 0; $i -lt $mainLines.Count; $i++) {
+        if ($mainLines[$i] -match '^\s*mod\s+wave5_ui_tests\s*\{') {
+            $inlineTestStart = $i
+            break
+        }
+    }
+    $mainProdLines = $inlineTestStart
+    $mainTestLines = $mainLines.Count - $inlineTestStart
+
+    # Single-pass git log for rolling main.rs touch rates (30 and 50 non-merge commits)
+    $gitRaw = & git -C $RepoRoot log --no-merges -n 100 --name-only --format="===COMMIT===%H`t%s"
+    $commits = New-Object System.Collections.Generic.List[object]
+    $cur = $null
+    foreach ($line in $gitRaw) {
+        if ($line.StartsWith("===COMMIT===")) {
+            if ($null -ne $cur) { $commits.Add($cur) }
+            $payload = $line.Substring(12)
+            $parts = $payload -split "`t", 2
+            $cur = [PSCustomObject]@{
+                Hash          = $parts[0]
+                Subject       = if ($parts.Count -gt 1) { $parts[1] } else { "" }
+                TouchedMainRs = $false
+            }
+        } elseif ($null -ne $cur -and -not [string]::IsNullOrWhiteSpace($line)) {
+            if ($line.Trim() -eq "crates/app/src/main.rs") {
+                $cur.TouchedMainRs = $true
+            }
+        }
+    }
+    if ($null -ne $cur) { $commits.Add($cur) }
+
+    function Get-RollingRate([object[]]$Items, [int]$Window, [bool]$ExcludeChore) {
+        $selected = New-Object System.Collections.Generic.List[object]
+        foreach ($c in $Items) {
+            if ($ExcludeChore -and ($c.Subject -match '^(chore|docs|style|ci)(\(|:)')) {
+                continue
+            }
+            $selected.Add($c)
+            if ($selected.Count -ge $Window) { break }
+        }
+        $touched = @($selected | Where-Object { $_.TouchedMainRs }).Count
+        $denom = $selected.Count
+        $pct = if ($denom -gt 0) { [Math]::Round(($touched * 100.0) / $denom, 1) } else { 0.0 }
+        return [ordered]@{
+            touched     = $touched
+            denominator = $denom
+            pct         = $pct
+        }
+    }
+
+    # Scan production Rust files for raw mutation & transaction coverage metrics
+    $coreSrcDir = Join-Path $RepoRoot "crates\core\src"
+    $appSrcDir = Join-Path $RepoRoot "crates\app\src"
+    $sheetGetMutCallers = New-Object System.Collections.Generic.List[string]
+
+    foreach ($rootDir in @($coreSrcDir, $appSrcDir)) {
+        $rsFiles = Get-ChildItem -Path $rootDir -Recurse -Filter "*.rs" | Sort-Object FullName
+        foreach ($f in $rsFiles) {
+            $rel = $f.FullName.Substring($RepoRoot.Length + 1).Replace('\', '/')
+            if ($f.Name -like "*_tests.rs" -or $f.Name -eq "tests.rs") { continue }
+            $rawText = [System.IO.File]::ReadAllText($f.FullName)
+            if ($rawText.IndexOf('.get_mut(') -lt 0) { continue }
+            $prod = Strip-RustCommentsAndTests -Lines ($rawText -split "`r?`n")
+            foreach ($entry in $prod) {
+                if ($entry.Code.IndexOf('.get_mut(') -ge 0 -and (Test-HasTwoArgGetMut -Code $entry.Code)) {
+                    # Exclude Sheet::get_mut internal delegation to Store::get_mut in model.rs / store.rs
+                    if ($rel -eq "crates/core/src/model.rs" -and $entry.Code -match 'self\.cells\.get_mut\(') { continue }
+                    if ($rel -eq "crates/core/src/store.rs" -or $rel -eq "crates/core/src/store/state_machine.rs") { continue }
+                    $sheetGetMutCallers.Add(("{0}:{1}" -f $rel, $entry.LineNo))
+                }
+            }
+        }
+    }
+
+    $appWbSheetMut = 0
+    $appUndoPushRaw = 0
+    $appWbDirtyRaw = 0
+    $appExecTx = 0
+    $appCommitWrapperTx = 0
+    $mainWbSheetMut = 0
+    $mainUndoPushRaw = 0
+    $mainWbDirtyRaw = 0
+    $rxWbSheetMut = [regex]'wb\.sheet_mut\('
+    $rxUndoRaw = [regex]'\.undo\.push[a-z0-9_]*\('
+    $rxDirtyRaw = [regex]'\bwb\.dirty\s*=\s*true\b'
+    $rxExecTx = [regex]'\bexecute_(?:local|cell_batch)_tx(?:_with_recalc|_opts)?\('
+    $rxCommitTx = [regex]'\bcommit_(?:meta|chart|pivot|structure|cell_action|cow_batch)_tx\('
+
+    $appFiles = Get-ChildItem -Path $appSrcDir -Recurse -Filter "*.rs" | Sort-Object FullName
+    foreach ($f in $appFiles) {
+        $rel = $f.FullName.Substring($RepoRoot.Length + 1).Replace('\', '/')
+        if ($f.Name -like "*_tests.rs" -or $f.Name -eq "tests.rs" -or $f.Name -eq "perf_wave_bench.rs") { continue }
+        $rawText = [System.IO.File]::ReadAllText($f.FullName)
+        if ($rawText.IndexOf('wb.sheet_mut(') -lt 0 -and $rawText.IndexOf('.undo.push') -lt 0 -and `
+            $rawText.IndexOf('wb.dirty') -lt 0 -and $rawText.IndexOf('_tx(') -lt 0 -and $rawText.IndexOf('_tx_') -lt 0) {
+            continue
+        }
+        $isTxExec = ($rel -eq "crates/app/src/tx_exec.rs")
+        $isMain = ($rel -eq "crates/app/src/main.rs")
+        $prod = Strip-RustCommentsAndTests -Lines ($rawText -split "`r?`n")
+        foreach ($entry in $prod) {
+            $c = $entry.Code
+            if ($c.IndexOf('wb.sheet_mut(') -ge 0) {
+                $mSheetMut = $rxWbSheetMut.Matches($c).Count
+                $appWbSheetMut += $mSheetMut
+                if ($isMain) { $mainWbSheetMut += $mSheetMut }
+            }
+
+            if (-not $isTxExec) {
+                if ($c.IndexOf('.undo.push') -ge 0) {
+                    $mUndo = $rxUndoRaw.Matches($c).Count
+                    $appUndoPushRaw += $mUndo
+                    if ($isMain) { $mainUndoPushRaw += $mUndo }
+                }
+                if ($c.IndexOf('wb.dirty') -ge 0) {
+                    $mDirty = $rxDirtyRaw.Matches($c).Count
+                    $appWbDirtyRaw += $mDirty
+                    if ($isMain) { $mainWbDirtyRaw += $mDirty }
+                }
+                if ($c.IndexOf('execute_') -ge 0) {
+                    $appExecTx += $rxExecTx.Matches($c).Count
+                }
+                if ($c.IndexOf('commit_') -ge 0) {
+                    $appCommitWrapperTx += $rxCommitTx.Matches($c).Count
+                }
+            }
+        }
+    }
+
+    # Count Msg::Hello bool capability flags & SheetMetaKind variants in sync.rs
+    $syncLines = [System.IO.File]::ReadAllLines((Join-Path $RepoRoot "crates\core\src\sync.rs"))
+    $helloBoolFlags = New-Object System.Collections.Generic.List[string]
+    $inHello = $false
+    foreach ($l in $syncLines) {
+        if (-not $inHello -and $l -match '^\s+Hello\s*\{') {
+            $inHello = $true
+            continue
+        }
+        if ($inHello) {
+            if ($l.Trim() -eq '},') { break }
+            if ($l -match '^\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*bool\s*,') {
+                $helloBoolFlags.Add($Matches[1])
+            }
+        }
+    }
+
+    $metaVariants = New-Object System.Collections.Generic.List[string]
+    $inMeta = $false
+    foreach ($l in $syncLines) {
+        if (-not $inMeta -and $l -match '^pub enum SheetMetaKind\b') {
+            $inMeta = $true
+            continue
+        }
+        if ($inMeta) {
+            if ($l -eq '}') { break }
+            if ($l -match '^    ([A-Z][A-Za-z0-9_]+)\b') {
+                $metaVariants.Add($Matches[1])
+            }
+        }
+    }
+
+    $metrics = [ordered]@{
+        main_rs_total_lines          = $mainLines.Count
+        main_rs_prod_lines           = $mainProdLines
+        main_rs_inline_test_lines    = $mainTestLines
+        sheet_app_struct             = $sheetAppInfo
+        parked_doc_struct            = $parkedDocInfo
+        rolling_main_touch_30_all    = Get-RollingRate -Items $commits -Window 30 -ExcludeChore $false
+        rolling_main_touch_30_feat   = Get-RollingRate -Items $commits -Window 30 -ExcludeChore $true
+        rolling_main_touch_50_all    = Get-RollingRate -Items $commits -Window 50 -ExcludeChore $false
+        rolling_main_touch_50_feat   = Get-RollingRate -Items $commits -Window 50 -ExcludeChore $true
+        sheet_get_mut_2arg_prod      = $sheetGetMutCallers.Count
+        sheet_get_mut_2arg_callsites = $sheetGetMutCallers.ToArray()
+        app_wb_sheet_mut_prod        = $appWbSheetMut
+        main_wb_sheet_mut_prod       = $mainWbSheetMut
+        app_undo_push_raw_prod       = $appUndoPushRaw
+        main_undo_push_raw_prod      = $mainUndoPushRaw
+        app_wb_dirty_raw_prod        = $appWbDirtyRaw
+        main_wb_dirty_raw_prod       = $mainWbDirtyRaw
+        app_execute_tx_calls_prod    = $appExecTx
+        app_commit_wrapper_tx_prod   = $appCommitWrapperTx
+        sync_hello_bool_flag_count   = $helloBoolFlags.Count
+        sync_hello_bool_flags        = $helloBoolFlags.ToArray()
+        sync_meta_kind_variant_count = $metaVariants.Count
+    }
+
+    Write-Host ("    main.rs: {0} lines ({1} prod, {2} inline tests)" -f $metrics.main_rs_total_lines, $metrics.main_rs_prod_lines, $metrics.main_rs_inline_test_lines) -ForegroundColor Green
+    Write-Host ("    SheetApp top-level fields: {0} (ParkedDoc: {1})" -f $metrics.sheet_app_struct.fields, $metrics.parked_doc_struct.fields) -ForegroundColor Green
+    Write-Host ("    Rolling main.rs touch: 30-commit={0}% ({1}/{2}, non-chore={3}%), 50-commit={4}% ({5}/{6}, non-chore={7}%)" -f `
+        $metrics.rolling_main_touch_30_all.pct, $metrics.rolling_main_touch_30_all.touched, $metrics.rolling_main_touch_30_all.denominator, $metrics.rolling_main_touch_30_feat.pct, `
+        $metrics.rolling_main_touch_50_all.pct, $metrics.rolling_main_touch_50_all.touched, $metrics.rolling_main_touch_50_all.denominator, $metrics.rolling_main_touch_50_feat.pct) -ForegroundColor Green
+    Write-Host ("    Sheet::get_mut(r,c) prod: {0} ({1})" -f $metrics.sheet_get_mut_2arg_prod, ($metrics.sheet_get_mut_2arg_callsites -join ", ")) -ForegroundColor Green
+    Write-Host ("    app prod mutations: wb.sheet_mut={0} (main={1}), raw undo.push={2} (main={3}), raw wb.dirty={4} (main={5}), execute_*_tx={6}, commit_*_tx={7}" -f `
+        $metrics.app_wb_sheet_mut_prod, $metrics.main_wb_sheet_mut_prod, $metrics.app_undo_push_raw_prod, $metrics.main_undo_push_raw_prod, `
+        $metrics.app_wb_dirty_raw_prod, $metrics.main_wb_dirty_raw_prod, $metrics.app_execute_tx_calls_prod, $metrics.app_commit_wrapper_tx_prod) -ForegroundColor Green
+    Write-Host ("    sync.rs protocol: Msg::Hello bool flags={0}, SheetMetaKind variants={1}" -f $metrics.sync_hello_bool_flag_count, $metrics.sync_meta_kind_variant_count) -ForegroundColor Green
+
+    return $metrics
+}
+
+function Invoke-IsolatedRun {
+    param(
+        [string]$RepoRoot,
+        [scriptblock]$Body
+    )
+    $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+    $runDir = Join-Path $targetRoot ("arch-baseline-" + [guid]::NewGuid().ToString("N"))
+    $prior = @{}
+    Push-Location -LiteralPath $RepoRoot
+    try {
+        foreach ($key in @("LOCALAPPDATA", "TEMP", "TMP")) {
+            $prior[$key] = [Environment]::GetEnvironmentVariable($key, "Process")
+            $dir = Join-Path $runDir $key
+            [void][IO.Directory]::CreateDirectory($dir)
+            [Environment]::SetEnvironmentVariable($key, $dir, "Process")
+        }
+        return & $Body
+    } finally {
+        foreach ($key in $prior.Keys) {
+            [Environment]::SetEnvironmentVariable($key, $prior[$key], "Process")
+        }
+        if ((Split-Path -Parent ([IO.Path]::GetFullPath($runDir))) -eq ([IO.Path]::GetFullPath($targetRoot)) -and (Test-Path -LiteralPath $runDir)) {
+            Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Pop-Location
+    }
+}
+
+function Invoke-CargoTestSuite {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string[]]$CargoArgs,
+        [switch]$BuildOnly
+    )
+    Write-Host ("==> [{0}] cargo {1}" -f $Name, ($CargoArgs -join " ")) -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $cargo @CargoArgs 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    $sw.Stop()
+    $lines = @($output | ForEach-Object { $_.ToString() })
+
+    if ($BuildOnly) {
+        if ($exitCode -ne 0) {
+            $lines | ForEach-Object { Write-Host $_ }
+            throw ("Build failed [{0}] (exit={1})" -f $Name, $exitCode)
+        }
+        Write-Host ("    build ok ({0:F2}s)" -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+        return [ordered]@{
+            suite   = $Name
+            passed  = 0
+            failed  = 0
+            ignored = 0
+            seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+            status  = "BUILD_OK"
+        }
+    }
+
+    $passed = 0
+    $failed = 0
+    $ignored = 0
+    $summaryHits = 0
+    foreach ($line in $lines) {
+        if ($line -match 'test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;') {
+            $passed += [int]$Matches[1]
+            $failed += [int]$Matches[2]
+            $ignored += [int]$Matches[3]
+            $summaryHits += 1
+        }
+    }
+
+    $matched = $passed + $failed + $ignored
+    $status = if ($exitCode -ne 0 -or $failed -gt 0) {
+        "FAIL"
+    } elseif ($summaryHits -eq 0) {
+        "FAIL(NO_SUMMARY)"
+    } elseif ($matched -eq 0) {
+        "FAIL(0_MATCH)"
+    } else {
+        "PASS"
+    }
+
+    if ($status -ne "PASS") {
+        $lines | ForEach-Object { Write-Host $_ }
+        throw ("Test suite [{0}] failed with status {1} (exit={2})" -f $Name, $status, $exitCode)
+    }
+
+    Write-Host ("    ok: {0} passed, {1} ignored ({2:F2}s)" -f $passed, $ignored, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+    return [ordered]@{
+        suite   = $Name
+        passed  = $passed
+        failed  = $failed
+        ignored = $ignored
+        seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        status  = $status
+    }
+}
+
+function Run-GateSuites {
+    param([string]$RepoRoot)
+
+    return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
+        $suites = New-Object System.Collections.Generic.List[object]
+        $swAll = [System.Diagnostics.Stopwatch]::StartNew()
+
+        $coreTests = @(
+            "tx_invariants",
+            "formula_state_machine",
+            "room_transaction_state_machine",
+            "peer_delivery_state_machine",
+            "layout_state_machine",
+            "multi_table_filters",
+            "biff8_rich_source",
+            "biff8_validation",
+            "biff8_semantic_roundtrip",
+            "biff_formula_state_machine"
+        )
+
+        # Pre-compile selected core integration targets once so runtime measurements are cleaner
+        $buildCoreArgs = @("test", "--locked", "--offline", "-p", "sheetcore", "--no-run")
+        foreach ($t in $coreTests) {
+            $buildCoreArgs += @("--test", $t)
+        }
+        $suites.Add((Invoke-CargoTestSuite -Name "sheetcore (compile gate tests)" -CargoArgs $buildCoreArgs -BuildOnly))
+
+        foreach ($t in $coreTests) {
+            $suites.Add((Invoke-CargoTestSuite -Name ("sheetcore::{0}" -f $t) -CargoArgs @("test", "--locked", "--offline", "-p", "sheetcore", "--test", $t)))
+        }
+
+        # Pre-compile app test binary once
+        $suites.Add((Invoke-CargoTestSuite -Name "app (compile glow tests)" -CargoArgs @(
+            "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", "--no-run"
+        ) -BuildOnly))
+
+        $appFilters = @(
+            "arch_guard_tests",
+            "tx_exec::tests",
+            "perf_typing_input_tests",
+            "multi_table_filter_tests",
+            "find_navigation",
+            "clipboard::regression_tests",
+            "pivot_collab_sync_tests",
+            "ai_sandbox::tests",
+            "ai_agent::workflow_tests"
+        )
+        foreach ($flt in $appFilters) {
+            $suites.Add((Invoke-CargoTestSuite -Name ("app::{0}" -f $flt) -CargoArgs @(
+                "test", "--locked", "--offline", "-p", "app", "--no-default-features", "--features", "glow", "--bin", "app", $flt, "--", "--test-threads=1"
+            )))
+        }
+
+        # Also execute the release data-integrity gate script so M0 gate stays a strict superset
+        Write-Host "==> [release-gate] scripts/test-data-integrity.ps1" -ForegroundColor Cyan
+        $swDi = [System.Diagnostics.Stopwatch]::StartNew()
+        $diScript = Join-Path $RepoRoot "scripts\test-data-integrity.ps1"
+        $prevPrefDi = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $diOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $diScript 2>&1
+            $diExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPrefDi
+        }
+        $swDi.Stop()
+        $diLines = @($diOut | ForEach-Object { $_.ToString() })
+        if ($diExit -ne 0) {
+            $diLines | ForEach-Object { Write-Host $_ }
+            throw ("scripts/test-data-integrity.ps1 failed with exit code {0}" -f $diExit)
+        }
+        $diPassed = 0
+        foreach ($dl in $diLines) {
+            if ($dl -match '^test .+ \.\.\. ok$') { $diPassed += 1 }
+        }
+        Write-Host ("    ok: data-integrity gate passed ({0} checks, {1:F2}s)" -f $diPassed, $swDi.Elapsed.TotalSeconds) -ForegroundColor Green
+        $suites.Add([ordered]@{
+            suite   = "scripts/test-data-integrity.ps1"
+            passed  = $diPassed
+            failed  = 0
+            ignored = 0
+            seconds = [Math]::Round($swDi.Elapsed.TotalSeconds, 2)
+            status  = "PASS"
+        })
+
+        $swAll.Stop()
+        $totalPassed = 0
+        $totalIgnored = 0
+        foreach ($s in $suites) {
+            if ($s.status -eq "PASS") {
+                $totalPassed += [int]$s.passed
+                $totalIgnored += [int]$s.ignored
+            }
+        }
+        $suiteArray = $suites.ToArray()
+        return [ordered]@{
+            total_seconds = [Math]::Round($swAll.Elapsed.TotalSeconds, 2)
+            total_passed  = $totalPassed
+            total_ignored = $totalIgnored
+            suites        = $suiteArray
+        }
+    }
+}
+
+function Run-PerfBaseline {
+    param(
+        [string]$RepoRoot,
+        [bool]$SkipApp
+    )
+
+    return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
+        $swAll = [System.Diagnostics.Stopwatch]::StartNew()
+        $coreBenches = [ordered]@{}
+        $appBenches = [ordered]@{}
+        $perfRegressionSuites = New-Object System.Collections.Generic.List[object]
+
+        # 1. Core release wave benchmarks (19 structured benchmarks covering 1M memory, recalc, undo, sort, XLSX/XLS IO)
+        Write-Host "==> [Perf:core] Building & running sheetcore --example perf_wave_bench (--release --locked --offline)" -ForegroundColor Cyan
+        $swCore = [System.Diagnostics.Stopwatch]::StartNew()
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $coreOut = & $cargo run --release --locked --offline -p sheetcore --example perf_wave_bench 2>&1
+            $coreExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        $swCore.Stop()
+        if ($coreExit -ne 0) {
+            $coreOut | ForEach-Object { Write-Host $_ }
+            throw ("perf_wave_bench (core) failed (exit={0})" -f $coreExit)
+        }
+        foreach ($line in @($coreOut | ForEach-Object { $_.ToString() })) {
+            if ($line -match 'PERF_WAVE_JSON:\s*(\{.*\})$') {
+                $obj = $Matches[1] | ConvertFrom-Json
+                $coreBenches[$obj.bench] = $obj.metrics
+                Write-Host ("    [core] {0}: {1}" -f $obj.bench, ($obj.metrics | ConvertTo-Json -Compress)) -ForegroundColor Green
+            }
+        }
+        if ($coreBenches.Count -eq 0) {
+            throw "perf_wave_bench (core) emitted 0 PERF_WAVE_JSON records"
+        }
+
+        # 2. Core release perf regression assertions
+        $perfRegTargets = @(
+            "perf_calc_regressions",
+            "perf_formula_regressions",
+            "perf_io_regressions",
+            "perf_storage_regressions",
+            "perf_data_ops_regressions"
+        )
+        foreach ($t in $perfRegTargets) {
+            $perfRegressionSuites.Add((Invoke-CargoTestSuite -Name ("sheetcore::release::{0}" -f $t) -CargoArgs @(
+                "test", "--release", "--locked", "--offline", "-p", "sheetcore", "--test", $t
+            )))
+        }
+
+        # 3. App release wave benchmark suite (startup, 1440px UI frames, 30 single-cell edits, charts, AI footprint, collab)
+        if (-not $SkipApp) {
+            Write-Host "==> [Perf:app] Building & running app perf_wave_app_suite (--release --locked --offline)" -ForegroundColor Cyan
+            $swApp = [System.Diagnostics.Stopwatch]::StartNew()
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $appOut = & $cargo test --release --locked --offline -p app --no-default-features --features glow --bin app perf_wave_app_suite -- --ignored --nocapture --test-threads=1 2>&1
+                $appExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevPref
+            }
+            $swApp.Stop()
+            if ($appExit -ne 0) {
+                $appOut | ForEach-Object { Write-Host $_ }
+                throw ("perf_wave_app_suite failed (exit={0})" -f $appExit)
+            }
+            foreach ($line in @($appOut | ForEach-Object { $_.ToString() })) {
+                if ($line -match 'PERF_WAVE_APP_JSON:\s*(\{.*\})$') {
+                    $obj = $Matches[1] | ConvertFrom-Json
+                    $appBenches[$obj.bench] = $obj.metrics
+                    Write-Host ("    [app]  {0}: {1}" -f $obj.bench, ($obj.metrics | ConvertTo-Json -Compress)) -ForegroundColor Green
+                }
+            }
+            if ($appBenches.Count -eq 0) {
+                throw "perf_wave_app_suite emitted 0 PERF_WAVE_APP_JSON records"
+            }
+        }
+
+        $swAll.Stop()
+        $perfRegArray = $perfRegressionSuites.ToArray()
+        return [ordered]@{
+            total_seconds          = [Math]::Round($swAll.Elapsed.TotalSeconds, 2)
+            core_wave_benches      = $coreBenches
+            core_perf_regressions  = $perfRegArray
+            app_wave_benches       = $appBenches
+        }
+    }
+}
+
+function Compare-AgainstBaseline {
+    param(
+        [System.Collections.IDictionary]$Current,
+        [string]$BaselinePath,
+        [double]$TimeWarnPct,
+        [double]$MemWarnPct,
+        [double]$MinMs
+    )
+
+    $base = Get-Content -LiteralPath $BaselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $warnings = New-Object System.Collections.Generic.List[string]
+    Write-Host ""
+    Write-Host ("================ Baseline Comparison vs {0} ================" -f $BaselinePath) -ForegroundColor White
+
+    if ($Current.Contains("metrics") -and $null -ne $base.metrics) {
+        $cm = $Current.metrics
+        $bm = $base.metrics
+        $checkUpper = @(
+            @{ Key = "sheet_app_fields"; Cur = $cm.sheet_app_struct.fields; Base = $bm.sheet_app_struct.fields },
+            @{ Key = "sheet_get_mut_2arg_prod"; Cur = $cm.sheet_get_mut_2arg_prod; Base = $bm.sheet_get_mut_2arg_prod },
+            @{ Key = "app_wb_sheet_mut_prod"; Cur = $cm.app_wb_sheet_mut_prod; Base = $bm.app_wb_sheet_mut_prod },
+            @{ Key = "app_undo_push_raw_prod"; Cur = $cm.app_undo_push_raw_prod; Base = $bm.app_undo_push_raw_prod },
+            @{ Key = "app_wb_dirty_raw_prod"; Cur = $cm.app_wb_dirty_raw_prod; Base = $bm.app_wb_dirty_raw_prod },
+            @{ Key = "sync_hello_bool_flag_count"; Cur = $cm.sync_hello_bool_flag_count; Base = $bm.sync_hello_bool_flag_count }
+        )
+        foreach ($item in $checkUpper) {
+            $delta = [int]$item.Cur - [int]$item.Base
+            $sign = if ($delta -gt 0) { "+" } else { "" }
+            $color = if ($delta -gt 0) { "Yellow" } elseif ($delta -lt 0) { "Green" } else { "Gray" }
+            Write-Host ("  [metric] {0,-28} {1,6} -> {2,6} ({3}{4})" -f $item.Key, $item.Base, $item.Cur, $sign, $delta) -ForegroundColor $color
+            if ($delta -gt 0) {
+                $warnings.Add(("Structural metric regression: {0} grew {1} -> {2} (+{3})" -f $item.Key, $item.Base, $item.Cur, $delta))
+            }
+        }
+    }
+
+    if ($Current.Contains("perf") -and $null -ne $base.perf) {
+        foreach ($section in @("core_wave_benches", "app_wave_benches")) {
+            $curSec = $Current.perf[$section]
+            $baseSec = $base.perf.$section
+            if ($null -eq $curSec -or $null -eq $baseSec) { continue }
+            foreach ($benchName in $curSec.Keys) {
+                $bBench = $baseSec.PSObject.Properties[$benchName]
+                if ($null -eq $bBench) { continue }
+                $curObj = $curSec[$benchName]
+                $baseObj = $bBench.Value
+                foreach ($prop in $curObj.PSObject.Properties) {
+                    $k = $prop.Name
+                    if ($k -eq "idle_repaint_delay_ms" -or $k -eq "file_mb" -or $k -eq "xml_mb") { continue }
+                    if ($k -notlike "*_ms" -and $k -ne "ms" -and $k -notlike "*_mb") { continue }
+                    $bProp = $baseObj.PSObject.Properties[$k]
+                    if ($null -eq $bProp) { continue }
+                    $curVal = [double]$prop.Value
+                    $baseVal = [double]$bProp.Value
+                    if ($baseVal -le 0.0) { continue }
+                    if (($k -like "*_ms" -or $k -eq "ms") -and $baseVal -lt $MinMs) { continue }
+                    $pct = (($curVal - $baseVal) / $baseVal) * 100.0
+                    $limit = if ($k -like "*_mb") { $MemWarnPct } else { $TimeWarnPct }
+                    if ($pct -gt $limit) {
+                        $msg = ("Perf warning [{0}.{1}]: {2:F2} -> {3:F2} (+{4:F1}%, threshold >{5:F0}%)" -f $benchName, $k, $baseVal, $curVal, $pct, $limit)
+                        Write-Host ("  [WARN]   " + $msg) -ForegroundColor Yellow
+                        $warnings.Add($msg)
+                    }
+                }
+            }
+        }
+    }
+
+    if ($warnings.Count -eq 0) {
+        Write-Host "  No structural or performance regressions above threshold." -ForegroundColor Green
+    }
+    return ,$warnings.ToArray()
+}
+
+$commit = (& git -C $WorktreePath rev-parse HEAD).Trim()
+$shortCommit = (& git -C $WorktreePath rev-parse --short=8 HEAD).Trim()
+$branch = (& git -C $WorktreePath rev-parse --abbrev-ref HEAD).Trim()
+$rustcVer = (& rustc --version).Trim()
+$osVer = [System.Environment]::OSVersion.VersionString
+
+$report = [ordered]@{
+    schema_version = 1
+    mode           = $Mode
+    timestamp_utc  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    commit         = $commit
+    short_commit   = $shortCommit
+    branch         = $branch
+    environment    = [ordered]@{
+        rustc      = $rustcVer
+        os         = $osVer
+        cpu_count  = [System.Environment]::ProcessorCount
+    }
+}
+
+if ($Mode -eq "Metrics" -or $Mode -eq "All") {
+    $report["metrics"] = Collect-StructuralMetrics -RepoRoot $WorktreePath
+}
+if ($Mode -eq "Gate" -or $Mode -eq "All") {
+    $report["gate"] = Run-GateSuites -RepoRoot $WorktreePath
+}
+if ($Mode -eq "Perf" -or $Mode -eq "All") {
+    $report["perf"] = Run-PerfBaseline -RepoRoot $WorktreePath -SkipApp ([bool]$SkipAppPerf)
+}
+
+if (-not [string]::IsNullOrWhiteSpace($OutJson)) {
+    $outFull = if ([System.IO.Path]::IsPathRooted($OutJson)) { $OutJson } else { [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $OutJson)) }
+    $outParent = Split-Path -Parent $outFull
+    if ($outParent) {
+        New-Item -ItemType Directory -Force -Path $outParent | Out-Null
+    }
+    $json = $report | ConvertTo-Json -Depth 12
+    [System.IO.File]::WriteAllText($outFull, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host ("==> Wrote baseline snapshot JSON: {0}" -f $outFull) -ForegroundColor Cyan
+}
+
+if (-not [string]::IsNullOrWhiteSpace($CompareJson)) {
+    $cmpFull = if ([System.IO.Path]::IsPathRooted($CompareJson)) { $CompareJson } else { [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $CompareJson)) }
+    $warnings = Compare-AgainstBaseline -Current $report -BaselinePath $cmpFull `
+        -TimeWarnPct $PerfTimeWarnPct -MemWarnPct $PerfMemWarnPct -MinMs $PerfMinMs
+    if ($FailOnRegression -and $warnings.Count -gt 0) {
+        Write-Host ("FAILED: {0} regression warning(s) detected with -FailOnRegression." -f $warnings.Count) -ForegroundColor Red
+        exit 2
+    }
+}
+
+Write-Host ("Done: CELLAN M0 baseline ({0}) @ {1}" -f $Mode, $shortCommit) -ForegroundColor Green
+exit 0
