@@ -1630,102 +1630,224 @@ impl SheetApp {
         }
 
         let pal = crate::theme::palette();
-        ui_kit::side_panel_card("chart_studio_panel", 318.0, 276.0..=440.0)
-            .flush(egui::Margin::symmetric(10, 8))
-            .flush_border(true)
+        let series_pill = format!("{} · {} 系列", chart_snapshot.kind.label(), chart_snapshot.series.len());
+        ui_kit::side_panel_card("chart_studio_panel", 332.0, 286.0..=440.0)
+            .outer_margin(egui::Margin {
+                left: 6,
+                right: 8,
+                top: 6,
+                bottom: 6,
+            })
+            .inner_margin(egui::Margin::ZERO)
+            .fill(pal.surface_subtle())
+            .with_shadow(true)
+            .lock_height(true)
             .show(ctx, |ui, _inner_w| {
-                // 标题头
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Chart Studio 设计器")
-                            .strong()
-                            .size(14.0)
-                            .color(pal.text),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").on_hover_text("关闭设计器").clicked() {
+                let panel_rect = ui.max_rect();
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                let hdr_rect = ui_kit::side_panel_header(
+                    ui,
+                    crate::ui_icons::Icon::Chart,
+                    pal.info_bg,
+                    pal.info_border(),
+                    pal.brand_ink(),
+                    "Chart Studio",
+                    Some((&series_pill, pal.surface_subtle(), pal.chrome_separator(), pal.text_weak)),
+                    |ui| {
+                        if ui_kit::close_icon_button(ui, "关闭设计器").clicked() {
                             close_panel = true;
                         }
-                    });
-                });
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} · {} 个系列",
-                        chart_snapshot.kind.label(),
-                        chart_snapshot.series.len()
-                    ))
-                    .size(11.0)
-                    .color(pal.text_weak),
+                    },
                 );
-                ui.add_space(6.0);
+
+                let body_rect = Rect::from_min_max(
+                    egui::pos2(panel_rect.left(), hdr_rect.bottom() + 1.0),
+                    panel_rect.max,
+                );
+                if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+                    return;
+                }
+                let mut body_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
 
                 if matches!(chart_snapshot.kind, ChartKind::Unknown) {
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.label("该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此覆盖结构。");
-                    ui.add_space(8.0);
-                    if ui_kit::secondary_button(ui, "删除图表").clicked() {
-                        trigger_delete = true;
-                    }
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::same(10))
+                        .show(&mut body_ui, |ui| {
+                            egui::Frame::NONE
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                .corner_radius(10.0)
+                                .shadow(ui_kit::card_shadow(pal, 5, 1))
+                                .inner_margin(egui::Margin::symmetric(12, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 2.0).max(80.0));
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此覆盖结构。",
+                                            )
+                                            .size(12.0)
+                                            .color(pal.text_weak),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if ui_kit::secondary_button(ui, "删除图表").clicked() {
+                                        trigger_delete = true;
+                                    }
+                                });
+                        });
                     return;
                 }
 
-                // 五大功能页签
-                ui.horizontal(|ui| {
-                    for (tab, name) in [
-                        (ChartStudioTab::Style, "外观"),
-                        (ChartStudioTab::Data, "数据"),
-                        (ChartStudioTab::Axes, "坐标轴"),
-                        (ChartStudioTab::Labels, "标签"),
-                        (ChartStudioTab::Analytics, "分析"),
-                    ] {
-                        let sel = self.chart_studio.active_tab == tab;
-                        if ui.selectable_label(sel, egui::RichText::new(name).size(12.0)).clicked() {
-                            self.chart_studio.active_tab = tab;
+                // 五大功能页签（分段胶囊卡片条）
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 8,
+                        bottom: 4,
+                    })
+                    .show(&mut body_ui, |ui| {
+                        let tab_w = ui.available_width().max(120.0);
+                        let (bar_r, _) =
+                            ui.allocate_exact_size(Vec2::new(tab_w, 28.0), Sense::hover());
+                        ui.painter().rect(
+                            bar_r,
+                            8.0,
+                            pal.card_bg,
+                            Stroke::new(1.0_f32, pal.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let tabs = [
+                            (ChartStudioTab::Style, "外观"),
+                            (ChartStudioTab::Data, "数据"),
+                            (ChartStudioTab::Axes, "坐标轴"),
+                            (ChartStudioTab::Labels, "标签"),
+                            (ChartStudioTab::Analytics, "分析"),
+                        ];
+                        let pad = 3.0_f32;
+                        let seg_w = ((bar_r.width() - pad * 2.0) / tabs.len() as f32).max(24.0);
+                        for (ti, (tab, name)) in tabs.into_iter().enumerate() {
+                            let seg_r = Rect::from_min_max(
+                                egui::pos2(bar_r.left() + pad + ti as f32 * seg_w, bar_r.top() + pad),
+                                egui::pos2(
+                                    if ti == 4 {
+                                        bar_r.right() - pad
+                                    } else {
+                                        bar_r.left() + pad + (ti + 1) as f32 * seg_w
+                                    },
+                                    bar_r.bottom() - pad,
+                                ),
+                            );
+                            let resp = ui.interact(
+                                seg_r,
+                                egui::Id::new(("chart_studio_tab_seg", ti)),
+                                Sense::click(),
+                            );
+                            let sel = self.chart_studio.active_tab == tab;
+                            let (bg, border, fg) = if sel {
+                                (pal.accent_tint, Some(pal.accent_border()), pal.accent)
+                            } else if resp.hovered() {
+                                (pal.hover, None, pal.text)
+                            } else {
+                                (Color32::TRANSPARENT, None, pal.text_weak)
+                            };
+                            if bg != Color32::TRANSPARENT || border.is_some() {
+                                ui.painter().rect(
+                                    seg_r,
+                                    5.5,
+                                    bg,
+                                    border.map_or(Stroke::NONE, |c| Stroke::new(1.0_f32, c)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            ui.painter().text(
+                                seg_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                name,
+                                if sel {
+                                    ui_kit::medium_in(ui.ctx(), 11.5)
+                                } else {
+                                    FontId::proportional(11.5)
+                                },
+                                fg,
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                self.chart_studio.active_tab = tab;
+                            }
                         }
-                    }
-                });
-                ui.separator();
-                ui.add_space(4.0);
+                    });
 
+                let scroll_avail = body_ui.available_rect_before_wrap();
                 egui::ScrollArea::vertical()
                     .id_salt("chart_studio_scroll")
+                    .max_height(scroll_avail.height().max(40.0))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.chart_studio.active_tab {
-                        ChartStudioTab::Style => {
-                            self.draw_studio_tab_style(
-                                ui,
-                                ci,
-                                &chart_snapshot,
-                                &mut trigger_switch_rc,
-                            );
-                        }
-                        ChartStudioTab::Data => {
-                            self.draw_studio_tab_data(
-                                ui,
-                                ci,
-                                &chart_snapshot,
-                                &mut trigger_switch_rc,
-                                &mut trigger_apply_source,
-                                &mut trigger_refresh_refs,
-                            );
-                        }
-                        ChartStudioTab::Axes => {
-                            self.draw_studio_tab_axes(ui, ci, &chart_snapshot);
-                        }
-                        ChartStudioTab::Labels => {
-                            self.draw_studio_tab_labels(ui, ci, &chart_snapshot);
-                        }
-                        ChartStudioTab::Analytics => {
-                            self.draw_studio_tab_analytics(
-                                ui,
-                                ci,
-                                &chart_snapshot,
-                                &mut trigger_export_svg,
-                                &mut trigger_duplicate,
-                                &mut trigger_delete,
-                            );
-                        }
+                    .show(&mut body_ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin {
+                                left: 10,
+                                right: 10,
+                                top: 4,
+                                bottom: 10,
+                            })
+                            .show(ui, |ui| {
+                                egui::Frame::NONE
+                                    .fill(pal.card_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                    .corner_radius(10.0)
+                                    .shadow(ui_kit::card_shadow(pal, 5, 1))
+                                    .inner_margin(egui::Margin::symmetric(11, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width((ui.available_width() - 2.0).max(80.0));
+                                        match self.chart_studio.active_tab {
+                                            ChartStudioTab::Style => {
+                                                self.draw_studio_tab_style(
+                                                    ui,
+                                                    ci,
+                                                    &chart_snapshot,
+                                                    &mut trigger_switch_rc,
+                                                );
+                                            }
+                                            ChartStudioTab::Data => {
+                                                self.draw_studio_tab_data(
+                                                    ui,
+                                                    ci,
+                                                    &chart_snapshot,
+                                                    &mut trigger_switch_rc,
+                                                    &mut trigger_apply_source,
+                                                    &mut trigger_refresh_refs,
+                                                );
+                                            }
+                                            ChartStudioTab::Axes => {
+                                                self.draw_studio_tab_axes(ui, ci, &chart_snapshot);
+                                            }
+                                            ChartStudioTab::Labels => {
+                                                self.draw_studio_tab_labels(ui, ci, &chart_snapshot);
+                                            }
+                                            ChartStudioTab::Analytics => {
+                                                self.draw_studio_tab_analytics(
+                                                    ui,
+                                                    ci,
+                                                    &chart_snapshot,
+                                                    &mut trigger_export_svg,
+                                                    &mut trigger_duplicate,
+                                                    &mut trigger_delete,
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
                     });
             });
 

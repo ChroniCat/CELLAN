@@ -1801,6 +1801,12 @@ impl SheetApp {
         let pal = crate::theme::palette();
 
         ui_kit::side_panel_card("comments_sidebar_panel", 344.0, 288.0..=480.0)
+            .outer_margin(egui::Margin {
+                left: 6,
+                right: 8,
+                top: 6,
+                bottom: 6,
+            })
             .inner_margin(egui::Margin::same(0))
             .with_shadow(true)
             .lock_height(true)

@@ -342,132 +342,204 @@ impl FileTree {
     // ---------------------------------------------------------------- 绘制
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        self.ui_in_card(ui, false).0
+    }
+
+    /// 悬浮卡片版左侧文件浏览器：带统一 42px 顶部卡片帽、搜索/路径卡片与树状列表卡片。
+    pub fn ui_in_card(&mut self, ui: &mut egui::Ui, show_close: bool) -> (Option<PathBuf>, bool) {
         self.prepare_readers(ui.ctx());
         self.poll_quick();
+        let pal = crate::theme::palette();
         let mut open: Option<PathBuf> = None;
+        let mut close_clicked = false;
+        let mut refresh_clicked = false;
 
-        // 标题
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("文件").size(12.5).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("⟳")
-                    .on_hover_text("刷新已展开的目录")
-                    .clicked()
-                {
-                    let keys: Vec<PathBuf> = self.children.keys().cloned().collect();
-                    for k in keys {
-                        self.children.remove(&k);
-                        if self.expanded.contains(&k) {
-                            self.request(k);
-                        }
-                    }
+        let panel_rect = ui.max_rect();
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+        let hdr_rect = ui_kit::side_panel_header(
+            ui,
+            crate::ui_icons::Icon::Open,
+            pal.info_bg,
+            pal.info_border(),
+            pal.brand_ink(),
+            "文件",
+            None,
+            |ui| {
+                if show_close && ui_kit::close_icon_button(ui, "关闭文件面板").clicked() {
+                    close_clicked = true;
                 }
-            });
-        });
-
-        // 过滤
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("过滤文件名")
-                .desired_width(ui.available_width()),
+                if ui_kit::pill(ui, "刷新", "刷新已展开的目录").clicked() {
+                    refresh_clicked = true;
+                }
+            },
         );
-
-        // 快速访问
-        let mut quick_all = self.quick.clone();
-        if let Some(d) = self.current.as_ref().and_then(|p| p.parent()) {
-            if !quick_all.iter().any(|(_, p)| p == d) {
-                quick_all.insert(0, ("当前文件".to_string(), d.to_path_buf()));
-            }
-        }
-        if !quick_all.is_empty() {
-            section(ui, "快速访问");
-            for (label, path) in &quick_all {
-                let mut act = None;
-                let r = self.row(ui, 0, RowKind::Dir(false), label, false, &mut act);
-                if matches!(act, Some(Act::Open)) || r.clicked() {
-                    self.add_root(path.clone());
+        if refresh_clicked {
+            let keys: Vec<PathBuf> = self.children.keys().cloned().collect();
+            for k in keys {
+                self.children.remove(&k);
+                if self.expanded.contains(&k) {
+                    self.request(k);
                 }
             }
         }
 
-        // 最近文件
-        let recent = self.recent.clone();
-        if !recent.is_empty() && !self.filtering() {
-            section(ui, "最近");
-            for p in recent.iter().take(6) {
-                let name = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| p.display().to_string());
-                let is_cur = self.current.as_ref() == Some(p);
-                let mut act = None;
-                let r = self.row(ui, 0, RowKind::File(ext_of(p)), &name, is_cur, &mut act);
-                match act {
-                    Some(Act::Open) => open = Some(p.clone()),
-                    Some(Act::Reveal) => reveal(p),
-                    Some(Act::CopyPath) => copy(ui, p),
-                    _ => {}
-                }
-                if r.double_clicked() {
-                    open = Some(p.clone());
-                }
-                r.on_hover_text(p.display().to_string());
-            }
+        let body_rect = Rect::from_min_max(
+            Pos2::new(panel_rect.left(), hdr_rect.bottom() + 1.0),
+            panel_rect.max,
+        );
+        if body_rect.width() <= 20.0 || body_rect.height() <= 20.0 {
+            return (None, close_clicked);
         }
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
 
-        // 手动路径
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.manual)
-                    .hint_text(r"\\192.0.2.41\公共盘")
-                    .desired_width(ui.available_width() - 46.0),
-            );
-            let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.small_button("转到").clicked() || submit {
-                let p = PathBuf::from(self.manual.trim());
-                if p.as_os_str().is_empty() {
-                    self.error = Some("请输入路径".into());
-                } else {
-                    self.error = None;
-                    self.add_root(p);
-                }
-            }
-        });
-        if let Some(e) = self.error.clone() {
-            ui.colored_label(Color32::from_rgb(180, 40, 40), e);
-        }
-        ui_kit::hairline(ui);
+        // 顶部搜索与路径跳转子卡片
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 8,
+                bottom: 4,
+            })
+            .show(&mut body_ui, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                    .corner_radius(8.0)
+                    .shadow(ui_kit::card_shadow(pal, 4, 1))
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(80.0));
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui_kit::text_input(ui, &mut self.filter, "过滤文件名…");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let input_w = (ui.available_width() - 50.0).max(60.0);
+                            let resp = ui.add_sized(
+                                Vec2::new(input_w, 24.0),
+                                egui::TextEdit::singleline(&mut self.manual)
+                                    .hint_text(r"\\192.0.2.41\公共盘"),
+                            );
+                            let submit =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if ui_kit::pill(ui, "转到", "加入网络共享或本地文件夹路径").clicked()
+                                || submit
+                            {
+                                let p = PathBuf::from(self.manual.trim());
+                                if p.as_os_str().is_empty() {
+                                    self.error = Some("请输入路径".into());
+                                } else {
+                                    self.error = None;
+                                    self.add_root(p);
+                                }
+                            }
+                        });
+                        if let Some(e) = self.error.clone() {
+                            ui.label(egui::RichText::new(e).size(11.0).color(pal.err_fg));
+                        }
+                    });
+            });
 
         self.request_visible_directories();
 
-        // 树本体
+        // 下方滚动卡片区（快速访问 + 最近 + 目录树）
         let filter_lower = self.filter.trim().to_lowercase();
         let mut flat: Vec<(PathBuf, bool)> = Vec::new();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                let roots = self.roots.clone();
-                for r in roots {
-                    let mut act = None;
-                    self.node_ui(ui, &r, true, 0, &filter_lower, &mut open, &mut act, &mut flat);
-                    self.apply(ui, &r, act, &mut open, true);
-                }
-                if self.filtering() && flat.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("没有匹配的文件（只搜已展开的目录）")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                }
+        let scroll_avail = body_ui.available_rect_before_wrap();
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 4,
+                bottom: 8,
+            })
+            .show(&mut body_ui, |ui| {
+                let card_h = (scroll_avail.height() - 12.0).max(40.0);
+                egui::Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                    .corner_radius(8.0)
+                    .shadow(ui_kit::card_shadow(pal, 4, 1))
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(80.0));
+                        egui::ScrollArea::vertical()
+                            .id_salt("files_tree_card_scroll")
+                            .max_height((card_h - 14.0).max(32.0))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+
+                                // 快速访问
+                                let mut quick_all = self.quick.clone();
+                                if let Some(d) = self.current.as_ref().and_then(|p| p.parent()) {
+                                    if !quick_all.iter().any(|(_, p)| p == d) {
+                                        quick_all.insert(0, ("当前文件".to_string(), d.to_path_buf()));
+                                    }
+                                }
+                                if !quick_all.is_empty() {
+                                    section(ui, "快速访问");
+                                    for (label, path) in &quick_all {
+                                        let mut act = None;
+                                        let r = self.row(ui, 0, RowKind::Dir(false), label, false, &mut act);
+                                        if matches!(act, Some(Act::Open)) || r.clicked() {
+                                            self.add_root(path.clone());
+                                        }
+                                    }
+                                }
+
+                                // 最近文件
+                                let recent = self.recent.clone();
+                                if !recent.is_empty() && !self.filtering() {
+                                    section(ui, "最近");
+                                    for p in recent.iter().take(6) {
+                                        let name = p
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| p.display().to_string());
+                                        let is_cur = self.current.as_ref() == Some(p);
+                                        let mut act = None;
+                                        let r = self.row(ui, 0, RowKind::File(ext_of(p)), &name, is_cur, &mut act);
+                                        match act {
+                                            Some(Act::Open) => open = Some(p.clone()),
+                                            Some(Act::Reveal) => reveal(p),
+                                            Some(Act::CopyPath) => copy(ui, p),
+                                            _ => {}
+                                        }
+                                        if r.double_clicked() {
+                                            open = Some(p.clone());
+                                        }
+                                        r.on_hover_text(p.display().to_string());
+                                    }
+                                }
+
+                                section(ui, "目录");
+                                let roots = self.roots.clone();
+                                for r in roots {
+                                    let mut act = None;
+                                    self.node_ui(ui, &r, true, 0, &filter_lower, &mut open, &mut act, &mut flat);
+                                    self.apply(ui, &r, act, &mut open, true);
+                                }
+                                if self.filtering() && flat.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new("没有匹配的文件（只搜已展开的目录）")
+                                            .size(11.0)
+                                            .color(pal.text_weak),
+                                    );
+                                }
+                            });
+                    });
             });
 
         // 键盘：上下移动、Enter 打开、左右折叠展开
-        self.keys(ui, &flat, &mut open);
-        open
+        self.keys(&mut body_ui, &flat, &mut open);
+        (open, close_clicked)
     }
 
     fn apply(

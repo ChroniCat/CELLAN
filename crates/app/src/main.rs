@@ -3885,6 +3885,48 @@ impl SheetApp {
                     app.show_start = false;
                     app.ai.open = true;
                 }
+                "recovery_demo" => {
+                    app.has_open_workbook = true;
+                    app.show_start = false;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    app.recovery_orphans = vec![
+                        recovery::RecoveryEntry {
+                            token: "rec-0-101".into(),
+                            title: "2026年Q4财务预算汇总表.xlsx".into(),
+                            original_path: Some(r"D:\财务共享\2026预算\2026年Q4财务预算汇总表.xlsx".into()),
+                            saved_unix_secs: now.saturating_sub(180),
+                            pid: 0,
+                            doc_uid: 101,
+                            ext: "xlsx".into(),
+                        },
+                        recovery::RecoveryEntry {
+                            token: "rec-0-102".into(),
+                            title: "未命名工作簿 2".into(),
+                            original_path: None,
+                            saved_unix_secs: now.saturating_sub(2400),
+                            pid: 0,
+                            doc_uid: 102,
+                            ext: "xlsx".into(),
+                        },
+                    ];
+                    app.recovery_dlg_open = true;
+                    app.set_notice(NoticeBanner {
+                        level: NoticeLevel::Warn,
+                        title: "检测到 2 份未正常保存的自动恢复草稿".into(),
+                        detail: "程序上次异常退出前已在独立恢复区保存副本，点击查看可恢复或清理。".into(),
+                        actions: vec![("查看恢复文件".into(), NoticeAction::OpenRecovery)],
+                        tag: Some("recovery"),
+                        target_doc_uid: None,
+                    });
+                }
+                "files" => {
+                    app.has_open_workbook = true;
+                    app.show_start = false;
+                    app.tree_open = true;
+                }
                 "pivot_wizard" => {
                     app.has_open_workbook = true;
                     app.show_start = false;
@@ -7882,9 +7924,9 @@ impl SheetApp {
         let Some(banner) = self.notice.clone() else { return };
         let pal = theme::palette();
         let (bg, border, accent) = match banner.level {
-            NoticeLevel::Info => (pal.info_bg, pal.info_fg, pal.info_fg),
-            NoticeLevel::Warn => (pal.warn_bg, pal.warn_fg, pal.warn_fg),
-            NoticeLevel::Error => (pal.err_bg, pal.err_fg, pal.err_fg),
+            NoticeLevel::Info => (pal.info_bg, pal.info_border(), pal.info_fg),
+            NoticeLevel::Warn => (pal.warn_bg, pal.warn_border(), pal.warn_fg),
+            NoticeLevel::Error => (pal.err_bg, pal.err_border(), pal.err_fg),
         };
         let mut clicked_action: Option<NoticeAction> = None;
         let mut dismissed = false;
@@ -7892,58 +7934,80 @@ impl SheetApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(bg)
-                    .stroke(Stroke::new(1.0, border))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
+                    .fill(pal.page_bg)
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 8,
+                        top: 4,
+                        bottom: 2,
+                    }),
             )
             .show(ctx, |ui| {
-                // 先在右侧分配关闭与操作按钮，再在剩余左侧空间截断正文，避免窄窗/高缩放下操作按钮被长提示文字挤出可视区。
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("×").size(13.0).color(pal.text_weak))
-                                .frame(false),
-                        )
-                        .on_hover_text("关闭提示")
-                        .clicked()
-                    {
-                        dismissed = true;
-                    }
-                    for (label, act) in banner.actions.iter().rev() {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(label).size(11.0).color(accent),
-                                )
-                                .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.0, border))
-                                .corner_radius(4.0),
-                            )
-                            .clicked()
-                        {
-                            clicked_action = Some(act.clone());
-                        }
-                    }
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 18.0), Sense::hover());
-                        ui.painter().rect_filled(bar, 1.5, accent);
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(&banner.title).size(12.0).strong().color(accent));
-                        if !banner.detail.is_empty() {
-                            ui.add_space(6.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&banner.detail)
-                                        .size(11.0)
-                                        .color(pal.text),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&banner.detail);
-                        }
+                let card = egui::Frame::NONE
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin {
+                        left: 13,
+                        right: 8,
+                        top: 5,
+                        bottom: 5,
+                    })
+                    .show(ui, |ui| {
+                        // 先在右侧分配关闭与操作按钮，再在剩余左侧空间截断正文，避免窄窗/高缩放下操作按钮被长提示文字挤出可视区。
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui_kit::close_icon_button(ui, "关闭提示").clicked() {
+                                dismissed = true;
+                            }
+                            for (label, act) in banner.actions.iter().rev() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .font(ui_kit::medium_in(ui.ctx(), 11.5))
+                                                .color(accent),
+                                        )
+                                        .fill(pal.card_bg)
+                                        .stroke(Stroke::new(1.0, border))
+                                        .corner_radius(6.0),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_action = Some(act.clone());
+                                }
+                            }
+                            ui.add_space(4.0);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    egui::RichText::new(&banner.title)
+                                        .font(ui_kit::medium_in(ui.ctx(), 12.0))
+                                        .color(accent),
+                                );
+                                if !banner.detail.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&banner.detail)
+                                                .size(11.5)
+                                                .color(pal.text_weak),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&banner.detail);
+                                }
+                            });
+                        });
                     });
-                });
+                let r = card.response.rect;
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(r.left() + 1.0, r.top() + 5.0),
+                        egui::pos2(r.left() + 4.0, r.bottom() - 5.0),
+                    ),
+                    1.5,
+                    accent,
+                );
             });
         if dismissed {
             self.notice = None;
@@ -29156,7 +29220,12 @@ fn clear_selection(&mut self) {
                                 ui.separator();
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.add_enabled(self.wb.path.is_some(), egui::Button::new("本地版本历史…")).clicked()
+                                    if ui
+                                        .add_enabled_ui(self.wb.path.is_some(), |ui| {
+                                            ui_kit::secondary_button(ui, "本地版本历史…")
+                                        })
+                                        .inner
+                                        .clicked()
                                         && let Some(path) = self.wb.path.as_deref()
                                     {
                                         self.version_history.open(ctx, path);
@@ -40657,8 +40726,6 @@ impl eframe::App for SheetApp {
         self.about_window(ctx);
         self.help_window(ctx);
         self.tab_close_confirm_dialog(ctx);
-        self.recovery_dialog(ctx);
-        self.version_history.show(ctx);
         self.poll_bg_panic();
         self.poll_async_ui_jobs();
         self.tick_recovery(ctx);
@@ -42578,17 +42645,26 @@ impl eframe::App for SheetApp {
             }
         }
         let mut to_open: Option<PathBuf> = None;
-        if self.tree_open {
-            egui::SidePanel::left("files")
-                .resizable(true)
-                .default_width(232.0)
-                .width_range(180.0..=420.0)
-                .show(ctx, |ui| {
-                    to_open = self.tree.ui(ui);
+        let mut close_tree = false;
+        if self.tree_open && !self.show_start && !self.backstage {
+            let tree_pal = theme::palette();
+            ui_kit::left_side_panel_card("files", 252.0, 200.0..=420.0)
+                .fill(tree_pal.surface_subtle())
+                .show(ctx, |ui, _inner_w| {
+                    let (picked, closed) = self.tree.ui_in_card(ui, true);
+                    to_open = picked;
+                    close_tree = closed;
                 });
+        }
+        if close_tree {
+            self.tree_open = false;
         }
         if let Some(p) = to_open {
             self.open_any(p);
+        }
+        if !self.backstage {
+            self.recovery_dialog(ctx);
+            self.version_history.show(ctx);
         }
         if !self.show_start && !self.backstage && self.ai.open {
             self.draw_ai_panel(ctx);
