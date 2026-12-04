@@ -1993,7 +1993,9 @@ pub(crate) fn undo_probe(host: &mut impl HeadlessProbeHost) {
         let c = host.core_mut();
         *c.sel = (r, col);
         let si = *c.sheet_idx;
-        c.wb.sheet_mut(si).set(
+        c.wb
+            .sheet_mut(si)
+            .set(
             r,
             col,
             Cell {
