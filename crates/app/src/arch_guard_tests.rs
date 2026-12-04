@@ -2435,6 +2435,7 @@ const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
     "crates/app/src/note_editor_dialog.rs",
     "crates/app/src/members_ui.rs",
     "crates/app/src/data_dialogs_ui.rs",
+    "crates/app/src/key_dispatch.rs",
 ];
 
 /// 既有存量 `impl SheetApp` 生产文件棘轮基线（85 个文件，只减不增；任何新文件默认上限 0）。

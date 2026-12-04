@@ -160,6 +160,7 @@ mod update;
 mod error_opts;
 mod ui_prefs;
 mod command;
+mod key_dispatch;
 mod palette;
 mod ribbon;
 mod system_fonts;
@@ -12718,88 +12719,11 @@ impl SheetApp {
         let Some(tab) = self.chrome.keytip_tab.and_then(|i| self.chrome.ribbon.tabs.get(i)) else {
             return Vec::new();
         };
-        fn collect_menu(items: &[ribbon::MenuNode], out: &mut Vec<(String, String, String)>) {
-            for it in items {
-                match it {
-                    ribbon::MenuNode::Button(c) | ribbon::MenuNode::Toggle(c) => {
-                        if let Some(k) = &c.keytip {
-                            out.push((k.clone(), c.action().to_string(), c.id.clone()));
-                        }
-                    }
-                    ribbon::MenuNode::Menu(sub) => {
-                        if let Some(k) = &sub.ctl.keytip {
-                            if !sub.ctl.action().is_empty() {
-                                out.push((k.clone(), sub.ctl.action().to_string(), sub.ctl.id.clone()));
-                            }
-                        }
-                        collect_menu(&sub.items, out);
-                    }
-                    ribbon::MenuNode::Separator => {}
-                }
-            }
-        }
-        fn collect(nodes: &[ribbon::Node], out: &mut Vec<(String, String, String)>) {
-            for n in nodes {
-                match n {
-                    ribbon::Node::Button(c) | ribbon::Node::Toggle(c) => {
-                        if let Some(k) = &c.keytip {
-                            out.push((k.clone(), c.action().to_string(), c.id.clone()));
-                        }
-                    }
-                    ribbon::Node::Split { ctl, menu } => {
-                        if let Some(k) = &ctl.keytip {
-                            out.push((k.clone(), ctl.action().to_string(), ctl.id.clone()));
-                        }
-                        collect_menu(&menu.items, out);
-                    }
-                    ribbon::Node::DropDown { ctl, .. }
-                    | ribbon::Node::Gallery { ctl, .. }
-                    | ribbon::Node::ComboBox { ctl, .. }
-                    | ribbon::Node::EditBox { ctl, .. }
-                    | ribbon::Node::Slider { ctl, .. } => {
-                        if let Some(k) = &ctl.keytip {
-                            out.push((k.clone(), ctl.action().to_string(), ctl.id.clone()));
-                        }
-                    }
-                    ribbon::Node::Menu(m) => {
-                        if let Some(k) = &m.ctl.keytip {
-                            if !m.ctl.action().is_empty() {
-                                out.push((k.clone(), m.ctl.action().to_string(), m.ctl.id.clone()));
-                            }
-                        }
-                        collect_menu(&m.items, out);
-                    }
-                    ribbon::Node::Box { children, .. } => collect(children, out),
-                    ribbon::Node::Label(_) | ribbon::Node::Spacer(_) | ribbon::Node::Separator => {}
-                }
-            }
-        }
-        let mut flat = Vec::new();
-        for g in &tab.groups {
-            collect(&g.children, &mut flat);
-        }
-        let mut out = Vec::new();
-        for (k, action, id) in flat {
-            let k = k.to_ascii_uppercase();
-            if k.is_empty() {
-                continue;
-            }
-            let st = self.ctl_state(&id);
-            if !st.visible || !st.enabled || action.is_empty() {
-                continue;
-            }
-            // 边框拆分按钮的 keytip B 对应菜单里的“所有框线”，而不是主按钮的下框线
-            let action = if k == "B" && action == "BorderBottom" {
-                "BordersAll".to_string()
-            } else {
-                action
-            };
-            if out.iter().any(|(x, _): &(String, String)| *x == k) {
-                continue;
-            }
-            out.push((k, action));
-        }
-        out
+        let raw = key_dispatch::collect_ribbon_keytip_candidates(tab);
+        key_dispatch::filter_keytip_actions(raw, |id| {
+            let st = self.ctl_state(id);
+            st.visible && st.enabled
+        })
     }
 
     /// F4 在编辑态下处理：仅对以 `=` 开头的公式生效，绝不改写普通文本；
@@ -12833,288 +12757,256 @@ impl SheetApp {
     }
 
     /// 键盘：方向键移动、回车/制表符提交并移动、直接键入进入编辑。
+    /// 纯快捷键意图分类与 KeyTips 状态机已收敛至 `crate::key_dispatch`，此处仅做清晰动作派发。
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // 保存/打开/新建/打印/撤销/重做由 crate::command 的命令表统一处理
-        // （见 `handle_command_keys`），这里只剩网格自身的按键。
-        // Ctrl+F1：和 Excel 一样收起/展开功能区
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F1)) {
+        use key_dispatch::{
+            DvKeyIntent, EditKeyIntent, GridShortcutIntent, KeyDispatchContext, KeyFrameSnapshot,
+            KeyTipsOutcome, KeyTipsState, PostKeyTipsIntent, PreModalAction,
+        };
+
+        let mut dispatch_ctx = KeyDispatchContext {
+            editing: self.editing.is_some(),
+            editing_is_formula: self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')),
+            dialog_modal: self.chrome.dialog_modal,
+            fmt_dlg: self.dialogs.format.fmt_dlg,
+            profile_open: self.dialogs.collab_chart_app.profile_open,
+            about_open: self.dialogs.collab_chart_app.about_open,
+            help_open: self.dialogs.collab_chart_app.help_open,
+            pivot_grid_filter_open: self.pivot_ui.grid_filter.is_some(),
+            palette_open: self.chrome.palette_open,
+            find_open: self.find.open,
+            ai_open: self.ai.open,
+            ctx_menu_open: self.interaction.ctx_menu.is_some(),
+            has_active_drag: self.interaction.cell_move.is_some()
+                || self.interaction.cell_move_armed.is_some()
+                || self.interaction.fill_drag.is_some()
+                || self.interaction.header_move.is_some(),
+            has_painter_or_merge_pending: self.clipboard.format_painter.is_some()
+                || self.editor.merge_pending.is_some()
+                || self.dialogs.format.fmt_merge_pending.is_some(),
+            has_extra_sel: !self.doc.view.extra_sel.is_empty(),
+            has_clip: self.clipboard.clip.is_some(),
+            has_tb_sel: self.interaction.tb_sel.is_some(),
+            tabs_len: self.workspace.tabs.len(),
+            wants_keyboard_input: ctx.wants_keyboard_input(),
+        };
+        let snap = KeyFrameSnapshot::from_egui(ctx);
+
+        // 阶段 0：模态门禁前的全局高频键与焦点协调
+        let pre = key_dispatch::classify_pre_modal(&dispatch_ctx, &snap);
+        if pre.toggle_ribbon_collapsed {
             self.chrome.ribbon_collapsed = !self.chrome.ribbon_collapsed;
         }
-        // F4：编辑公式时按光标位置循环所在引用的绝对/相对形式；非编辑态重复上一步操作（Excel 同款）
-        if ctx.input(|i| i.key_pressed(Key::F4)) {
-            if self.editing.is_some() {
+        match pre.action {
+            PreModalAction::EditF4 => {
                 if self.handle_f4_in_edit() {
                     return;
                 }
-            } else if !self.chrome.dialog_modal && !ctx.wants_keyboard_input() {
+                if key_dispatch::is_toggle_ai_shortcut(&dispatch_ctx, &snap) {
+                    self.toggle_ai_assistant(None);
+                    return;
+                }
+            }
+            PreModalAction::RepeatLastAction => {
                 self.repeat_last_action(ctx);
                 return;
             }
-        }
-        // F3 / Shift+F3：查找下一个 / 上一个（即使关闭查找对话框后仍可直接使用）
-        if self.editing.is_none()
-            && !self.chrome.dialog_modal
-            && !self.chrome.palette_open
-            && !self.ai.open
-            && ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::F3))
-        {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            ctx.input_mut(|i| {
-                i.consume_key(
-                    if shift {
-                        egui::Modifiers::SHIFT
-                    } else {
-                        egui::Modifiers::NONE
-                    },
-                    Key::F3,
-                );
-            });
-            if self.find.has_query() {
-                self.find.debounce_since = None;
-                self.find.results_dirty = false;
-                self.find.record_history();
-                self.find_next(shift);
+            PreModalAction::FindNext { backwards } => {
+                ctx.input_mut(|i| {
+                    i.consume_key(
+                        if backwards { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+                        Key::F3,
+                    );
+                });
+                if self.find.has_query() {
+                    self.find.debounce_since = None;
+                    self.find.results_dirty = false;
+                    self.find.record_history();
+                    self.find_next(backwards);
+                }
+                return;
             }
-            return;
-        }
-        // F9：Excel 同款“重算全部”；Shift+F9 重算当前工作表
-        if self.editing.is_none() && ctx.input(|i| i.key_pressed(Key::F9)) {
-            if ctx.input(|i| i.modifiers.shift) {
+            PreModalAction::RecalcSheet => {
                 self.recalc_sheet_async(self.sheet_idx);
-            } else {
+                return;
+            }
+            PreModalAction::RecalcAll => {
                 self.recalc_all_async();
+                return;
             }
-            return;
-        }
-        // Shift+F2：新建/编辑批注；Shift+F11：插入新工作表（Excel 同款高频快捷键）
-        if self.editing.is_none()
-            && !self.chrome.dialog_modal
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::F2))
-        {
-            self.open_note_editor(Some(ctx));
-            return;
-        }
-        if self.editing.is_none()
-            && !self.chrome.dialog_modal
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::F11))
-        {
-            self.add_sheet();
-            return;
-        }
-        // Shift+F10：在当前对象上打开单元格右键菜单（Excel 同款键盘入口）
-        if self.editing.is_none()
-            && self.interaction.ctx_menu.is_none()
-            && ctx.input(|i| i.modifiers.shift && i.key_pressed(Key::F10))
-        {
-            let pos = ctx
-                .input(|i| i.pointer.hover_pos())
-                .filter(|p| ctx.screen_rect().contains(*p))
-                .unwrap_or_else(|| ctx.screen_rect().center());
-            self.chrome.keytips = false;
-            self.chrome.keytip_tab = None;
-            self.interaction.ctx_menu = Some(CtxMenuState {
-                pos,
-                frame: ctx.cumulative_pass_nr(),
-                sub: None,
-                kind: CtxKind::Cell,
-                idx: 0,
-                key: 0,
-                sub_key: 0,
-            });
-            ctx.request_repaint();
-            return;
-        }
-        // 右键菜单打开时，方向键/Enter/Esc 由菜单自己处理，不能穿透到网格
-        if self.interaction.ctx_menu.is_some() {
-            return;
-        }
-
-        if self.editing.is_none()
-            && !self.chrome.dialog_modal
-            && (self.interaction.cell_move.is_some()
-                || self.interaction.cell_move_armed.is_some()
-                || self.interaction.fill_drag.is_some()
-                || self.interaction.header_move.is_some())
-            && ctx.input(|i| i.key_pressed(Key::Escape))
-        {
-            let msg = if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
-                "已取消移动单元格"
-            } else if self.interaction.fill_drag.is_some() {
-                "已取消自动填充"
-            } else {
-                "已取消移动行/列"
-            };
-            self.interaction.cell_move = None;
-            self.interaction.cell_move_armed = None;
-            self.interaction.fill_drag = None;
-            self.interaction.header_move = None;
-            self.clear_grid_press();
-            if ctx.input(|i| i.pointer.any_down()) {
-                self.interaction.drag_cancelled_until_release = true;
+            PreModalAction::OpenNoteEditor => {
+                self.open_note_editor(Some(ctx));
+                return;
             }
-            self.status = msg.into();
-            return;
-        }
-
-        if self.editing.is_none()
-            && !self.chrome.dialog_modal
-            && (self.clipboard.format_painter.is_some()
-                || self.editor.merge_pending.is_some()
-                || self.dialogs.format.fmt_merge_pending.is_some())
-            && ctx.input(|i| i.key_pressed(Key::Escape))
-        {
-            let had_painter = self.clipboard.format_painter.is_some();
-            let had_merge = self.editor.merge_pending.is_some() || self.dialogs.format.fmt_merge_pending.is_some();
-            self.clipboard.format_painter = None;
-            self.clipboard.painter_double = false;
-            self.drop_merge_confirmation();
-            self.status = match (had_painter, had_merge) {
-                (true, true) => "格式刷与未确认的合并已取消".into(),
-                (true, false) => "格式刷已取消".into(),
-                _ => "已取消未确认的合并".into(),
-            };
-            return;
-        }
-
-        if self.editing.is_none()
-            && !self.chrome.dialog_modal
-            && (!self.doc.view.extra_sel.is_empty() || self.clipboard.clip.is_some())
-            && ctx.input(|i| i.key_pressed(Key::Escape))
-        {
-            let had_clip = self.clipboard.clip.is_some();
-            let had_extra = !self.doc.view.extra_sel.is_empty();
-            if had_clip {
-                self.clear_internal_clip();
-                self.clipboard.clip_copied_at = None;
-                self.retire_previous_clipboard();
+            PreModalAction::AddSheet => {
+                self.add_sheet();
+                return;
             }
-            if had_extra {
-                self.doc.view.extra_sel.clear();
+            PreModalAction::OpenCellContextMenu => {
+                let pos = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .filter(|p| ctx.screen_rect().contains(*p))
+                    .unwrap_or_else(|| ctx.screen_rect().center());
+                self.chrome.keytips = false;
+                self.chrome.keytip_tab = None;
+                self.interaction.ctx_menu = Some(CtxMenuState {
+                    pos,
+                    frame: ctx.cumulative_pass_nr(),
+                    sub: None,
+                    kind: CtxKind::Cell,
+                    idx: 0,
+                    key: 0,
+                    sub_key: 0,
+                });
+                ctx.request_repaint();
+                return;
             }
-            self.status = if had_clip {
-                "已退出复制/剪切状态".into()
-            } else {
-                "已取消多块选区".into()
-            };
-            return;
-        }
-        if !self.chrome.dialog_modal
-            && ctx.input(|i| i.modifiers.command && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::A))
-        {
-            self.toggle_ai_assistant(None);
-            return;
-        }
-        if self.editing.is_none() && ctx.wants_keyboard_input() {
-            // 对话框/查找框有焦点时不要把按键当成网格快捷键。
-            // egui 的 Tab 会先把焦点交给第一个可聚焦控件；网格不是控件，
-            // 所以本帧先让 Tab 完成移动，帧末再把这次“顺带”得到的焦点清掉。
-            if ctx.input(|i| i.key_pressed(Key::Tab))
-                && !self.chrome.palette_open
-                && !self.find.open
-                && !self.chrome.dialog_modal
-                && !self.ai.open
-            {
+            PreModalAction::BlockForContextMenu | PreModalAction::YieldToFocusedWidget => return,
+            PreModalAction::CancelActiveDrag => {
+                let msg = if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
+                    "已取消移动单元格"
+                } else if self.interaction.fill_drag.is_some() {
+                    "已取消自动填充"
+                } else {
+                    "已取消移动行/列"
+                };
+                self.interaction.cell_move = None;
+                self.interaction.cell_move_armed = None;
+                self.interaction.fill_drag = None;
+                self.interaction.header_move = None;
+                self.clear_grid_press();
+                if ctx.input(|i| i.pointer.any_down()) {
+                    self.interaction.drag_cancelled_until_release = true;
+                }
+                self.status = msg.into();
+                return;
+            }
+            PreModalAction::CancelPainterOrMergePending => {
+                let had_painter = self.clipboard.format_painter.is_some();
+                let had_merge = self.editor.merge_pending.is_some() || self.dialogs.format.fmt_merge_pending.is_some();
+                self.clipboard.format_painter = None;
+                self.clipboard.painter_double = false;
+                self.drop_merge_confirmation();
+                self.status = match (had_painter, had_merge) {
+                    (true, true) => "格式刷与未确认的合并已取消".into(),
+                    (true, false) => "格式刷已取消".into(),
+                    _ => "已取消未确认的合并".into(),
+                };
+                return;
+            }
+            PreModalAction::CancelClipOrExtraSel => {
+                let had_clip = self.clipboard.clip.is_some();
+                let had_extra = !self.doc.view.extra_sel.is_empty();
+                if had_clip {
+                    self.clear_internal_clip();
+                    self.clipboard.clip_copied_at = None;
+                    self.retire_previous_clipboard();
+                }
+                if had_extra {
+                    self.doc.view.extra_sel.clear();
+                }
+                self.status = if had_clip {
+                    "已退出复制/剪切状态".into()
+                } else {
+                    "已取消多块选区".into()
+                };
+                return;
+            }
+            PreModalAction::ToggleAiAssistant => {
+                self.toggle_ai_assistant(None);
+                return;
+            }
+            PreModalAction::SurrenderFocusForGridTab => {
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(id));
                 }
                 ctx.memory_mut(|m| m.stop_text_input());
                 self.interaction.clear_grid_focus = true;
-            } else {
-                return;
+                dispatch_ctx.wants_keyboard_input = false;
             }
+            PreModalAction::Continue => {}
         }
+
+        // 阶段 1：编辑态专用按键（在 TextEdit 处理 IME 前先过护栏）
         if self.editing.is_some() {
-            // The grid key handler runs before the active TextEdit gets its IME events.
-            if ctx.input(|i| i.key_pressed(Key::Escape))
-                && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
-            {
-                self.ensure_recent_fns();
-                if let Some(ed) = self.editing.as_mut() {
-                    ed.sync_help_dismissed();
-                }
-                let dismiss_suggestions = self.editing.as_ref().is_some_and(|ed| {
-                    !ed.is_help_dismissed()
-                        && formula_help_at_with_recent(&ed.buf, ed.caret, self.recent_fns_slice())
-                            .is_some_and(|h| !h.suggestions.is_empty())
-                });
-                if dismiss_suggestions {
-                    if let Some(ed) = self.editing.as_mut() {
-                        ed.dismiss_help();
-                        ed.focus_requested = true;
-                    }
-                    ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, Key::Escape);
-                        i.events.retain(|ev| {
-                            !matches!(ev, egui::Event::Key { key: Key::Escape, pressed: true, .. })
+            match key_dispatch::classify_editing_key(&dispatch_ctx, &snap) {
+                EditKeyIntent::Escape => {
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
+                        self.ensure_recent_fns();
+                        if let Some(ed) = self.editing.as_mut() {
+                            ed.sync_help_dismissed();
+                        }
+                        let dismiss_suggestions = self.editing.as_ref().is_some_and(|ed| {
+                            !ed.is_help_dismissed()
+                                && formula_help_at_with_recent(&ed.buf, ed.caret, self.recent_fns_slice())
+                                    .is_some_and(|h| !h.suggestions.is_empty())
                         });
-                    });
-                } else {
-                    self.cancel_edit();
-                    clear_formula_help_rect(ctx);
-                    if let Some(fid) = ctx.memory(|m| m.focused()) {
-                        ctx.memory_mut(|m| m.surrender_focus(fid));
-                    }
-                    for id in [egui::Id::new("grid_edit"), egui::Id::new("fx_edit")] {
-                        if ctx.memory(|m| m.has_focus(id)) {
-                            ctx.memory_mut(|m| m.surrender_focus(id));
+                        if dismiss_suggestions {
+                            if let Some(ed) = self.editing.as_mut() {
+                                ed.dismiss_help();
+                                ed.focus_requested = true;
+                            }
+                            ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                                i.events.retain(|ev| {
+                                    !matches!(ev, egui::Event::Key { key: Key::Escape, pressed: true, .. })
+                                });
+                            });
+                        } else {
+                            self.cancel_edit();
+                            clear_formula_help_rect(ctx);
+                            if let Some(fid) = ctx.memory(|m| m.focused()) {
+                                ctx.memory_mut(|m| m.surrender_focus(fid));
+                            }
+                            for id in [egui::Id::new("grid_edit"), egui::Id::new("fx_edit")] {
+                                if ctx.memory(|m| m.has_focus(id)) {
+                                    ctx.memory_mut(|m| m.surrender_focus(id));
+                                }
+                            }
+                            ctx.memory_mut(|m| m.stop_text_input());
                         }
                     }
-                    ctx.memory_mut(|m| m.stop_text_input());
                 }
-            } else if self.workspace.tabs.len() > 1
-                && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
-                && ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab))
-                && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
-            {
-                let n = self.workspace.tabs.len();
-                let rev = ctx.input(|i| i.modifiers.shift);
-                let next = (self.workspace.active_tab + if rev { n - 1 } else { 1 }) % n;
-                ctx.input_mut(|i| {
-                    i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Tab, pressed: true, .. }));
-                });
-                self.switch_tab_for_ref(next);
-            } else if ctx.input(|i| {
-                i.modifiers.command
-                    && !i.modifiers.shift
-                    && !i.modifiers.alt
-                    && i.key_pressed(Key::E)
-            }) && !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
-            {
-                ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND, Key::E);
-                    i.consume_key(egui::Modifiers::CTRL, Key::E);
-                });
-                self.commit_edit(None);
-                if self.editing.is_none() {
-                    clear_formula_help_rect(ctx);
-                }
-                for id in [egui::Id::new("grid_edit"), egui::Id::new("fx_edit")] {
-                    if ctx.memory(|m| m.has_focus(id)) {
-                        ctx.memory_mut(|m| m.surrender_focus(id));
+                EditKeyIntent::SwitchTabForRef { backwards } => {
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
+                        let n = self.workspace.tabs.len();
+                        let next = (self.workspace.active_tab + if backwards { n - 1 } else { 1 }) % n;
+                        ctx.input_mut(|i| {
+                            i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Tab, pressed: true, .. }));
+                        });
+                        self.switch_tab_for_ref(next);
                     }
                 }
-                if self.editing.is_none() && self.editor.dv_alert.is_none() {
-                    self.flash_fill_from_shortcut();
+                EditKeyIntent::CommitAndFlashFill => {
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::COMMAND, Key::E);
+                            i.consume_key(egui::Modifiers::CTRL, Key::E);
+                        });
+                        self.commit_edit(None);
+                        if self.editing.is_none() {
+                            clear_formula_help_rect(ctx);
+                        }
+                        for id in [egui::Id::new("grid_edit"), egui::Id::new("fx_edit")] {
+                            if ctx.memory(|m| m.has_focus(id)) {
+                                ctx.memory_mut(|m| m.surrender_focus(id));
+                            }
+                        }
+                        if self.editing.is_none() && self.editor.dv_alert.is_none() {
+                            self.flash_fill_from_shortcut();
+                        }
+                    }
                 }
+                EditKeyIntent::None => {}
             }
-            return;
-        }
-        // 模态对话框自己消费 Enter/Esc；不能把同一次按键再漏给网格。
-        // `dialog_modal` 只覆盖查找/数据验证/函数向导，格式对话框用独立
-        // `fmt_dlg` 开关，必须在 handle_keys 这里一并挡住。
-        if self.chrome.dialog_modal
-            || self.dialogs.format.fmt_dlg
-            || self.dialogs.collab_chart_app.profile_open
-            || self.dialogs.collab_chart_app.about_open
-            || self.dialogs.collab_chart_app.help_open
-            || self.pivot_ui.grid_filter.is_some()
-        {
             return;
         }
 
-        // 序列下拉打开时键盘接管：↑↓ 移动、Enter 选、Esc 关（Excel 的下拉键盘行为）
+        if key_dispatch::is_modal_blocked(&dispatch_ctx) {
+            return;
+        }
+
+        // 序列下拉打开时键盘接管：↑↓ 移动、Enter 选、Esc 关
         if let Some((dr, dc)) = self.interaction.dv_open {
             self.refresh_dv_source(dr, dc);
             self.refresh_dv_filter();
@@ -13122,376 +13014,233 @@ impl SheetApp {
             if self.caches.dv_cache.is_empty() {
                 self.interaction.dv_open = None;
             } else {
-                if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                    self.interaction.dv_open = None;
-                    self.status = "已关闭序列下拉（未写入）".into();
-                    return;
-                }
-                if count > 0 && ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-                    self.interaction.dv_hilite = (self.interaction.dv_hilite + 1) % count;
-                    return;
-                }
-                if count > 0 && ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-                    self.interaction.dv_hilite = (self.interaction.dv_hilite + count - 1) % count;
-                    return;
-                }
-                if count > 0 && ctx.input(|i| i.key_pressed(Key::Enter)) {
-                    let v = self.dv_item_at(self.interaction.dv_hilite.min(count - 1)).clone();
-                    if !sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, dr, dc).is_some_and(|d| d.multi_select) { self.interaction.dv_open = None; }
-                    self.dv_pick_apply(dr, dc, &v);
-                    return;
+                match key_dispatch::classify_dv_dropdown_key(&snap, count) {
+                    DvKeyIntent::Close => {
+                        self.interaction.dv_open = None;
+                        self.status = "已关闭序列下拉（未写入）".into();
+                        return;
+                    }
+                    DvKeyIntent::MoveNext => {
+                        self.interaction.dv_hilite = (self.interaction.dv_hilite + 1) % count;
+                        return;
+                    }
+                    DvKeyIntent::MovePrev => {
+                        self.interaction.dv_hilite = (self.interaction.dv_hilite + count - 1) % count;
+                        return;
+                    }
+                    DvKeyIntent::Accept => {
+                        let v = self.dv_item_at(self.interaction.dv_hilite.min(count - 1)).clone();
+                        if !sheetcore::dv::find(&self.wb.sheet(self.sheet_idx).dv, dr, dc)
+                            .is_some_and(|d| d.multi_select)
+                        {
+                            self.interaction.dv_open = None;
+                        }
+                        self.dv_pick_apply(dr, dc, &v);
+                        return;
+                    }
+                    DvKeyIntent::None => {}
                 }
             }
         }
-        // Alt+↓：打开选中格的序列下拉。看事件自带的修饰键，别依赖全局 modifiers
-        // （合成/远端会话里 InputState.modifiers 可能没跟着按键事件更新）。
-        let alt_down = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key { key: Key::ArrowDown, pressed: true, modifiers, .. }
-                        if modifiers.alt
-                )
-            })
-        });
-        if alt_down {
+        if snap.event_alt_down {
             if !self.try_open_pivot_filter_at_sel() {
                 self.dv_open_for_selection();
             }
             return;
         }
 
-        // 常用选择/格式快捷键（编辑区由 TextEdit 优先处理，见上）
-        let ctrl_shortcut = ctx.input(|i| i.modifiers.command && !i.modifiers.alt);
-        // 文件级快捷键（Ctrl+S / Ctrl+Z / Ctrl+Y）单独抽出来，便于用真实 egui 事件做回归
+        // 文件级快捷键（Ctrl+S / Ctrl+Z / Ctrl+Y）
         if self.handle_file_shortcuts(ctx) {
             return;
         }
-        if ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::B)) {
-            self.ribbon_action("Bold", ctx);
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::I)) {
-            self.ribbon_action("Italic", ctx);
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::U)) {
-            self.ribbon_action("Underline", ctx);
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| !i.modifiers.shift && i.key_pressed(Key::A)) {
-            self.select_region_or_all();
-            return;
-        }
-        // WPS 高频快捷键：Ctrl+Shift+L 筛选、Alt+= 求和、Ctrl+K 超链接、Ctrl+Tab 切文档、Ctrl+; 日期、Ctrl+Shift+; 时间
-        if ctrl_shortcut && ctx.input(|i| i.modifiers.shift && i.key_pressed(Key::L)) {
-            self.start_filter();
-            return;
-        }
-        if ctx.input(|i| i.modifiers.alt && !i.modifiers.command && (i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus))) {
-            self.auto_sum();
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| !i.modifiers.shift && i.key_pressed(Key::K)) {
-            self.open_hyperlink_dialog();
-            return;
-        }
-        // Ctrl+T：套用表格格式（创建超级表）
-        if ctrl_shortcut && ctx.input(|i| !i.modifiers.shift && i.key_pressed(Key::T)) {
-            self.ribbon_action("InsertTable", ctx);
-            return;
-        }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab)) && self.workspace.tabs.len() > 1 {
-            let n = self.workspace.tabs.len();
-            let rev = ctx.input(|i| i.modifiers.shift);
-            let next = (self.workspace.active_tab + if rev { n - 1 } else { 1 }) % n;
-            self.switch_tab_for_ref(next);
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| (i.modifiers.shift && i.key_pressed(Key::Semicolon)) || i.key_pressed(Key::Colon)) {
-            self.insert_current_datetime(true);
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| !i.modifiers.shift && i.key_pressed(Key::Semicolon)) {
-            self.insert_current_datetime(false);
-            return;
-        }
-        let (ctrl_space, shift_space) = ctx.input(|i| {
-            (
-                i.modifiers.command && i.key_pressed(Key::Space),
-                i.modifiers.shift && !i.modifiers.command && i.key_pressed(Key::Space),
-            )
-        });
-        if ctrl_space {
-            self.select_whole_col();
-            return;
-        }
-        if shift_space {
-            self.select_whole_row();
-            return;
-        }
-        // Alt+;：选中可见单元格（必须在 KeyTips 之前拦截，避免 Alt 弹出菜单提示）
-        if ctx.input(|i| i.modifiers.alt && !i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Semicolon)) {
-            self.chrome.keytips = false;
-            self.chrome.keytip_tab = None;
-            self.select_special(wps_menus::SpecialTarget::VisibleCells);
-            return;
-        }
-        if ctx.input(|i| i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::F5)) {
-            self.chrome.keytips = false;
-            self.chrome.keytip_tab = None;
-            let all = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            self.run_pivot_command(if all { "PivotRefreshAll" } else { "PivotRefresh" });
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(Key::F5))
-            || (ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::G)))
-        {
-            self.open_goto_dlg(0);
-            return;
-        }
-        // Ctrl+[ / Ctrl+]（含 Ctrl+Shift+[ / ]）：跳转引用/从属单元格（支持跨表）
-        if ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::OpenBracket)) {
-            let all = ctx.input(|i| i.modifiers.shift);
-            self.jump_precedents_or_dependents(true, all);
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::CloseBracket)) {
-            let all = ctx.input(|i| i.modifiers.shift);
-            self.jump_precedents_or_dependents(false, all);
-            return;
-        }
-        // Ctrl+Shift+-：清除选中区域所有边框（先于 Ctrl+- 拦截）
-        if ctrl_shortcut && ctx.input(|i| i.modifiers.shift && i.key_pressed(Key::Minus)) {
-            ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Minus);
-            });
-            self.ribbon_action("BorderNone", ctx);
-            return;
-        }
-        // Ctrl+- 删除单元格/行/列；Ctrl+Shift+= 插入单元格/行/列（同时吞掉按键防 egui 缩放）
-        if ctrl_shortcut && ctx.input(|i| !i.modifiers.shift && i.key_pressed(Key::Minus)) {
-            ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND, Key::Minus);
-                i.consume_key(egui::Modifiers::CTRL, Key::Minus);
-            });
-            let (r1, c1, r2, c2) = self.sel_rect();
-            if c1 == 0 && c2 >= 16_000 {
-                self.delete_rows_range(r1, r2);
-                self.set_repeat_action(RepeatAction::DeleteRows);
-            } else if r1 == 0 && r2 >= 1_000_000 {
-                self.structural(sheetcore::structural::Structural::DeleteCols {
-                    at: c1,
-                    n: c2 - c1 + 1,
-                });
-                self.set_repeat_action(RepeatAction::DeleteCols);
-            } else {
-                self.dialogs.cell_sheet.shift_cells_dlg = Some(ShiftCellsDlg { insert: false, choice: 0 });
+
+        // 阶段 2：KeyTips 之前的常用格式 / 结构 / 分级显示 / 文本框快捷键
+        match key_dispatch::classify_grid_shortcut(&dispatch_ctx, &snap) {
+            GridShortcutIntent::RibbonAction(act) => {
+                self.ribbon_action(act, ctx);
+                return;
             }
-            return;
-        }
-        if ctrl_shortcut
-            && ctx.input(|i| (i.modifiers.shift && i.key_pressed(Key::Equals)) || i.key_pressed(Key::Plus))
-        {
-            ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Equals);
-                i.consume_key(egui::Modifiers::COMMAND, Key::Plus);
-            });
-            let (r1, c1, r2, c2) = self.sel_rect();
-            if c1 == 0 && c2 >= 16_000 {
-                self.structural(sheetcore::structural::Structural::InsertRows {
-                    at: r1,
-                    n: r2 - r1 + 1,
-                });
-                self.set_repeat_action(RepeatAction::InsertRows);
-            } else if r1 == 0 && r2 >= 1_000_000 {
-                self.structural(sheetcore::structural::Structural::InsertCols {
-                    at: c1,
-                    n: c2 - c1 + 1,
-                });
-                self.set_repeat_action(RepeatAction::InsertCols);
-            } else {
-                self.dialogs.cell_sheet.shift_cells_dlg = Some(ShiftCellsDlg { insert: true, choice: 1 });
+            GridShortcutIntent::SelectRegionOrAll => {
+                self.select_region_or_all();
+                return;
             }
-            return;
-        }
-        // Shift+Alt+→ 组合行/列；Shift+Alt+← 取消组合（Excel 分级显示快捷键）
-        if ctx.input(|i| i.modifiers.shift && i.modifiers.alt && !i.modifiers.command) {
-            let group_dir = ctx.input(|i| {
-                if i.key_pressed(Key::ArrowRight) {
-                    Some(true)
-                } else if i.key_pressed(Key::ArrowLeft) {
-                    Some(false)
+            GridShortcutIntent::StartFilter => {
+                self.start_filter();
+                return;
+            }
+            GridShortcutIntent::AutoSum => {
+                self.auto_sum();
+                return;
+            }
+            GridShortcutIntent::OpenHyperlinkDialog => {
+                self.open_hyperlink_dialog();
+                return;
+            }
+            GridShortcutIntent::SwitchTab { backwards } => {
+                let n = self.workspace.tabs.len();
+                let next = (self.workspace.active_tab + if backwards { n - 1 } else { 1 }) % n;
+                self.switch_tab_for_ref(next);
+                return;
+            }
+            GridShortcutIntent::InsertCurrentDatetime { time } => {
+                self.insert_current_datetime(time);
+                return;
+            }
+            GridShortcutIntent::SelectWholeCol => {
+                self.select_whole_col();
+                return;
+            }
+            GridShortcutIntent::SelectWholeRow => {
+                self.select_whole_row();
+                return;
+            }
+            GridShortcutIntent::SelectVisibleCells => {
+                self.chrome.keytips = false;
+                self.chrome.keytip_tab = None;
+                self.select_special(wps_menus::SpecialTarget::VisibleCells);
+                return;
+            }
+            GridShortcutIntent::PivotRefresh { all } => {
+                self.chrome.keytips = false;
+                self.chrome.keytip_tab = None;
+                self.run_pivot_command(if all { "PivotRefreshAll" } else { "PivotRefresh" });
+                return;
+            }
+            GridShortcutIntent::OpenGotoDialog => {
+                self.open_goto_dlg(0);
+                return;
+            }
+            GridShortcutIntent::JumpPrecedents { all } => {
+                self.jump_precedents_or_dependents(true, all);
+                return;
+            }
+            GridShortcutIntent::JumpDependents { all } => {
+                self.jump_precedents_or_dependents(false, all);
+                return;
+            }
+            GridShortcutIntent::ClearBorders => {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Minus);
+                });
+                self.ribbon_action("BorderNone", ctx);
+                return;
+            }
+            GridShortcutIntent::DeleteCellsOrAxis => {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND, Key::Minus);
+                    i.consume_key(egui::Modifiers::CTRL, Key::Minus);
+                });
+                let (r1, c1, r2, c2) = self.sel_rect();
+                if c1 == 0 && c2 >= 16_000 {
+                    self.delete_rows_range(r1, r2);
+                    self.set_repeat_action(RepeatAction::DeleteRows);
+                } else if r1 == 0 && r2 >= 1_000_000 {
+                    self.structural(sheetcore::structural::Structural::DeleteCols {
+                        at: c1,
+                        n: c2 - c1 + 1,
+                    });
+                    self.set_repeat_action(RepeatAction::DeleteCols);
                 } else {
-                    None
+                    self.dialogs.cell_sheet.shift_cells_dlg =
+                        Some(ShiftCellsDlg { insert: false, choice: 0 });
                 }
-            });
-            if let Some(do_group) = group_dir {
+                return;
+            }
+            GridShortcutIntent::InsertCellsOrAxis => {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Equals);
+                    i.consume_key(egui::Modifiers::COMMAND, Key::Plus);
+                });
+                let (r1, c1, r2, c2) = self.sel_rect();
+                if c1 == 0 && c2 >= 16_000 {
+                    self.structural(sheetcore::structural::Structural::InsertRows {
+                        at: r1,
+                        n: r2 - r1 + 1,
+                    });
+                    self.set_repeat_action(RepeatAction::InsertRows);
+                } else if r1 == 0 && r2 >= 1_000_000 {
+                    self.structural(sheetcore::structural::Structural::InsertCols {
+                        at: c1,
+                        n: c2 - c1 + 1,
+                    });
+                    self.set_repeat_action(RepeatAction::InsertCols);
+                } else {
+                    self.dialogs.cell_sheet.shift_cells_dlg =
+                        Some(ShiftCellsDlg { insert: true, choice: 1 });
+                }
+                return;
+            }
+            GridShortcutIntent::OutlineGroup { group } => {
                 self.chrome.keytips = false;
                 self.chrome.keytip_tab = None;
                 self.chrome.keytip_prefix.clear();
                 if self.pivot_at_sel().is_some() {
-                    self.run_pivot_command(if do_group {
+                    self.run_pivot_command(if group {
                         "PivotGroupSelection"
                     } else {
                         "PivotUngroup"
                     });
-                } else if do_group {
+                } else if group {
                     self.group_selection();
                 } else {
                     self.ungroup_selection();
                 }
                 return;
             }
-        }
-        // Ctrl+9 / Ctrl+Shift+9 隐藏/取消隐藏行；Ctrl+0 / Ctrl+Shift+0 隐藏/取消隐藏列
-        if ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::Num9)) {
-            let unhide = ctx.input(|i| i.modifiers.shift);
-            let (r1, _, r2, _) = self.sel_rect();
-            self.set_rows_hidden_undoable(r1, r2, !unhide);
-            return;
-        }
-        if ctrl_shortcut && ctx.input(|i| i.key_pressed(Key::Num0)) {
-            let unhide = ctx.input(|i| i.modifiers.shift);
-            let (_, c1, _, c2) = self.sel_rect();
-            self.set_cols_hidden_undoable(c1, c2, !unhide);
-            return;
-        }
-        // Ctrl+Shift+1..6 / ~ / 7：Excel 同款高频数字格式与外框线快捷键（先于 Ctrl+1 拦截）
-        if ctrl_shortcut && ctx.input(|i| i.modifiers.shift) {
-            if ctx.input(|i| i.key_pressed(Key::Num7)) {
-                self.ribbon_action("BorderOuter", ctx);
+            GridShortcutIntent::SetRowsHidden { unhide } => {
+                let (r1, _, r2, _) = self.sel_rect();
+                self.set_rows_hidden_undoable(r1, r2, !unhide);
                 return;
             }
-            if ctx.input(|i| i.key_pressed(Key::Backtick)) {
-                self.ribbon_action("NumberFormat:General", ctx);
+            GridShortcutIntent::SetColsHidden { unhide } => {
+                let (_, c1, _, c2) = self.sel_rect();
+                self.set_cols_hidden_undoable(c1, c2, !unhide);
                 return;
             }
-            let fmt_hit = ctx.input(|i| {
-                if i.key_pressed(Key::Num1) {
-                    Some(("#,##0.00", "数值格式 (#,##0.00)"))
-                } else if i.key_pressed(Key::Num2) {
-                    Some(("hh:mm:ss", "时间格式 (hh:mm:ss)"))
-                } else if i.key_pressed(Key::Num3) {
-                    Some(("yyyy/mm/dd", "日期格式 (yyyy/mm/dd)"))
-                } else if i.key_pressed(Key::Num4) {
-                    Some(("¥#,##0.00", "货币格式 (¥#,##0.00)"))
-                } else if i.key_pressed(Key::Num5) {
-                    Some(("0%", "百分比格式 (0%)"))
-                } else if i.key_pressed(Key::Num6) {
-                    Some(("0.00E+00", "科学记数格式 (0.00E+00)"))
-                } else {
-                    None
-                }
-            });
-            if let Some((fmt, label)) = fmt_hit {
-                let fmt_s = fmt.to_string();
+            GridShortcutIntent::ApplyNumberFormat { format, label } => {
+                let fmt_s = format.to_string();
                 let fmt_apply = fmt_s.clone();
                 self.apply_style(move |s| s.format = fmt_apply.clone());
                 self.set_repeat_action(RepeatAction::NumberFormat(fmt_s));
                 self.status = format!("已应用{label}");
                 return;
             }
-        }
-
-        // 选中文本框时 Delete/Backspace 删掉它（Excel 同款）
-        if self.editing.is_none() && !ctx.wants_keyboard_input() {
-            if let Some(i) = self.interaction.tb_sel {
-                if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+            GridShortcutIntent::DeleteSelectedTextbox => {
+                if let Some(i) = self.interaction.tb_sel {
                     self.tb_delete(i);
                     return;
                 }
             }
+            GridShortcutIntent::None => {}
         }
 
-        // Alt：显示页签字母提示（KeyTips）；再按页签字母进入命令级 KeyTips
-        let alt_now = ctx.input(|i| i.modifiers.alt);
-        if alt_now && !self.chrome.alt_down {
-            self.chrome.keytips = true;
-            self.chrome.keytip_tab = None;
-            self.chrome.keytip_prefix.clear();
-        }
-        self.chrome.alt_down = alt_now;
-        if self.chrome.keytips {
-            // Esc 逐级返回：命令前缀 → 命令级 → 页签级 → 关闭
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if !self.chrome.keytip_prefix.is_empty() {
-                    self.chrome.keytip_prefix.clear();
-                } else if self.chrome.keytip_tab.take().is_some() {
-                    self.chrome.keytips = true;
-                } else {
-                    self.chrome.keytips = false;
-                    self.chrome.keytip_prefix.clear();
-                }
-            } else if ctx.input(|i| i.pointer.any_click()) {
-                self.chrome.keytips = false;
-                self.chrome.keytip_tab = None;
-                self.chrome.keytip_prefix.clear();
-            } else if self.chrome.keytip_tab.is_some() {
-                // 第二阶段：当前页签内按控件 keytip 序列执行命令。
-                // Excel 的 "F" 后面还有组内字母（如 FP），所以先按前缀收窄，
-                // 恰好命中完整序列才执行；Backspace 退回上一级。
-                let actions = self.keytip_actions();
-                if ctx.input(|i| i.key_pressed(Key::Backspace))
-                    && !self.chrome.keytip_prefix.is_empty()
-                {
-                    self.chrome.keytip_prefix.pop();
-                    return;
-                }
-                if let Some(ch) = pressed_key_char(ctx) {
-                    let cand = format!("{}{}", self.chrome.keytip_prefix, ch);
-                    let exact = actions
-                        .iter()
-                        .find(|(k, _)| k == &cand)
-                        .map(|(_, a)| a.clone());
-                    if let Some(action) = exact {
-                        self.chrome.keytips = false;
-                        self.chrome.keytip_tab = None;
-                        self.chrome.keytip_prefix.clear();
-                        self.ribbon_action(&action, ctx);
-                        return;
-                    }
-                    if actions.iter().any(|(k, _)| k.starts_with(&cand)) {
-                        self.chrome.keytip_prefix = cand;
-                        return;
-                    }
-                }
-            } else {
-                // 第一阶段：页签字母
-                let chosen = ctx.input(|i| {
-                    let m = i.modifiers;
-                    if m.alt || m.command || m.shift {
-                        return None;
-                    }
-                    for (k, idx) in [
-                        (Key::F, 0usize),
-                        (Key::H, 1),
-                        (Key::N, 2),
-                        (Key::P, 3),
-                        (Key::M, 4),
-                        (Key::A, 5),
-                        (Key::R, 6),
-                        (Key::W, 7),
-                    ] {
-                        if i.key_pressed(k) {
-                            return Some(idx);
-                        }
-                    }
-                    None
-                });
-                if let Some(idx) = chosen {
-                    if idx == 0 {
-                        self.chrome.keytips = false;
-                        self.app.backstage = true;
-                        self.app.backstage_page = 0;
-                    } else {
-                        self.chrome.ribbon_tab = idx;
-                        self.chrome.ribbon_collapsed = false;
-                        self.chrome.keytip_tab = Some(idx);
-                        self.chrome.keytip_prefix.clear();
-                    }
-                }
+        // 阶段 3：Alt KeyTips 状态机
+        let mut kt = KeyTipsState {
+            active: self.chrome.keytips,
+            tab: self.chrome.keytip_tab,
+            prefix: std::mem::take(&mut self.chrome.keytip_prefix),
+            alt_down: self.chrome.alt_down,
+        };
+        let kt_outcome = key_dispatch::step_keytips(&mut kt, &snap, || self.keytip_actions());
+        self.chrome.keytips = kt.active;
+        self.chrome.keytip_tab = kt.tab;
+        self.chrome.keytip_prefix = kt.prefix;
+        self.chrome.alt_down = kt.alt_down;
+        match kt_outcome {
+            KeyTipsOutcome::Consumed => return,
+            KeyTipsOutcome::OpenBackstage => {
+                self.app.backstage = true;
+                self.app.backstage_page = 0;
             }
+            KeyTipsOutcome::SelectTab(idx) => {
+                self.chrome.ribbon_tab = idx;
+                self.chrome.ribbon_collapsed = false;
+            }
+            KeyTipsOutcome::TriggerRibbonAction(action) => {
+                self.ribbon_action(&action, ctx);
+                return;
+            }
+            KeyTipsOutcome::Continue => {}
         }
         if debug_flags::keytip_log() && (self.chrome.keytips || self.chrome.keytip_tab.is_some()) {
             eprintln!(
@@ -13499,8 +13248,10 @@ impl SheetApp {
                 self.chrome.keytips, self.chrome.keytip_tab, self.chrome.ribbon_tab
             );
         }
-        let show_f_k = ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Backtick));
-        if show_f_k {
+
+        // 阶段 4：剪贴板、查找、整页/边缘跳转与填充快捷键
+        let post = key_dispatch::classify_post_keytips(&snap);
+        if post.toggle_show_formulas {
             self.doc.view.show_formulas = !self.doc.view.show_formulas;
             self.status = if self.doc.view.show_formulas {
                 "显示公式（再按 Ctrl+` 切回结果）".into()
@@ -13508,257 +13259,192 @@ impl SheetApp {
                 "显示结果".into()
             };
         }
-        let (copy_evt, cut_evt, paste_evt) = ctx.input(|i| {
-            (
-                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                i.events.iter().any(|e| matches!(e, egui::Event::Cut)),
-                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
-            )
-        });
-        let (copy_k, cut_k, paste_k, paste_v_k, find_k, repl_k) = ctx.input(|i| {
-            (
-                i.modifiers.command && i.key_pressed(Key::C),
-                i.modifiers.command && i.key_pressed(Key::X),
-                i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::V),
-                i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::V),
-                i.modifiers.command && i.key_pressed(Key::F),
-                i.modifiers.command && i.key_pressed(Key::H),
-            )
-        });
         if let Some(values_only) = self.clipboard.grid_paste.as_ref().and_then(|hook| hook.take()) {
             self.clip_paste(values_only, None);
             return;
         }
-        if copy_k || copy_evt {
-            if let Some(pi) = self.interaction.pic_sel {
-                if let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
-                    self.clipboard.pic_clip_obj = Some(pic);
-                    self.clear_internal_clip();
-                    self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
-                    return;
-                }
-            }
-            self.clipboard.pic_clip_obj = None;
-            self.clip_copy(false, ctx);
-            return;
-        }
-        if cut_k || cut_evt {
-            self.clipboard.pic_clip_obj = None;
-            self.clip_copy(true, ctx);
-            return;
-        }
-        if paste_k || paste_v_k || paste_evt {
-            if !paste_v_k && self.clipboard.clip.is_none() {
-                if let Some(mut pic) = self.clipboard.pic_clip_obj.clone() {
-                    if !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "粘贴图片")
-                        && !self.block_unsynced_guest_edit("粘贴图片")
-                    {
-                        let dr = pic.rect.2.saturating_sub(pic.rect.0).max(2);
-                        let dc = pic.rect.3.saturating_sub(pic.rect.1).max(2);
-                        let (r, c) = self.sel;
-                        pic.rect = (r, c, r.saturating_add(dr), c.saturating_add(dc));
-                        let before = self.wb.sheet(self.sheet_idx).pictures.clone();
-                        pic.name = format!("图片 {}", before.len() + 1);
-                        let new_idx = {
-                            let sh = self.wb.sheet_mut(self.sheet_idx);
-                            sh.pictures.push(pic);
-                            sh.pictures.len() - 1
-                        };
-                        self.interaction.pic_sel = Some(new_idx);
-                        self.pic_commit("粘贴图片", before);
-                        self.status = "已粘贴图片（可撤销）".into();
+        match post.intent {
+            PostKeyTipsIntent::Copy => {
+                if let Some(pi) = self.interaction.pic_sel {
+                    if let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
+                        self.clipboard.pic_clip_obj = Some(pic);
+                        self.clear_internal_clip();
+                        self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
+                        return;
                     }
-                    return;
                 }
-            }
-            let text = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Paste(t) => Some(t.clone()),
-                    _ => None,
-                })
-            });
-            // 系统剪贴板没有新粘贴事件时，用内部剪贴板
-            self.clip_paste(paste_v_k, text);
-            return;
-        }
-        if find_k || repl_k {
-            self.find.tab = if repl_k { 1 } else { 0 };
-            self.find_open_new_session();
-            return;
-        }
-        if ctx.input(|i| i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::V)) {
-            self.dialogs.cell_sheet.paste_special = true;
-            return;
-        }
-        // Ctrl+方向：跳到数据边缘；Ctrl+Home/End：回到 A1 / 已用区域末尾
-        let (ctrl, home, end, pgup, pgdn) = ctx.input(|i| {
-            (
-                i.modifiers.command,
-                i.key_pressed(Key::Home),
-                i.key_pressed(Key::End),
-                i.key_pressed(Key::PageUp),
-                i.key_pressed(Key::PageDown),
-            )
-        });
-        if ctrl && (home || end) {
-            self.commit_edit(None);
-            let shift = ctx.input(|i| i.modifiers.shift);
-            let (r, c) = if home {
-                (0u32, 0u32)
-            } else {
-                self.used_end()
-            };
-            if shift {
-                if self.rect_sel_blocked(self.sel, (r, c)) {
-                    self.block_selection();
-                } else {
-                    self.sel_end = (r, c);
-                    self.ensure_cell_visible(r, c);
-                }
-            } else if self.sel_blocked_at(r, c) {
-                self.block_selection();
-            } else {
-                self.sel = (r, c);
-                self.sel_end = (r, c);
-                self.doc.view.extra_sel.clear();
-                self.ensure_visible();
-            }
-            return;
-        }
-        if !ctrl && home {
-            // Excel 的 Home：回到本行 A 列（Shift+Home 保持活动格锚点扩选到 A 列）
-            self.commit_edit(None);
-            let shift = ctx.input(|i| i.modifiers.shift);
-            let r = if shift { self.sel_end.0 } else { self.sel.0 };
-            if shift {
-                if self.rect_sel_blocked(self.sel, (r, 0)) {
-                    self.block_selection();
-                } else {
-                    self.sel_end = (r, 0);
-                    self.ensure_cell_visible(r, 0);
-                }
-            } else {
-                self.sel = (r, 0);
-                self.sel_end = (r, 0);
-                self.doc.view.extra_sel.clear();
-                self.ensure_visible();
-            }
-            return;
-        }
-        if ctrl && (pgup || pgdn) {
-            self.switch_sheet_relative(if pgdn { 1 } else { -1 });
-            return;
-        }
-        if pgup || pgdn {
-            self.commit_edit(None);
-            let shift = ctx.input(|i| i.modifiers.shift);
-            self.page_move(pgdn, shift);
-            return;
-        }
-        if ctrl && (ctx.input(|i| i.key_pressed(Key::ArrowUp))
-            || ctx.input(|i| i.key_pressed(Key::ArrowDown))
-            || ctx.input(|i| i.key_pressed(Key::ArrowLeft))
-            || ctx.input(|i| i.key_pressed(Key::ArrowRight)))
-        {
-            let (dr, dc) = ctx.input(|i| {
-                (
-                    if i.key_pressed(Key::ArrowDown) { 1i64 } else if i.key_pressed(Key::ArrowUp) { -1 } else { 0 },
-                    if i.key_pressed(Key::ArrowRight) { 1i64 } else if i.key_pressed(Key::ArrowLeft) { -1 } else { 0 },
-                )
-            });
-            self.commit_edit(None);
-            let shift = ctx.input(|i| i.modifiers.shift);
-            let whole_rows = shift
-                && self.sel.1 == 0
-                && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
-            let whole_cols = shift
-                && self.sel.0 == 0
-                && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
-            if (whole_rows && dr == 0 && dc != 0) || (whole_cols && dc == 0 && dr != 0) {
+                self.clipboard.pic_clip_obj = None;
+                self.clip_copy(false, ctx);
                 return;
             }
-            let (r, c) = if whole_rows && dr != 0 && dc == 0 {
-                let (jr, _) = self.jump_edge_from((self.sel_end.0, self.sel.1), dr, 0);
-                (jr, sheetcore::sync::MAX_COLS - 1)
-            } else if whole_cols && dc != 0 && dr == 0 {
-                let (_, jc) = self.jump_edge_from((self.sel.0, self.sel_end.1), 0, dc);
-                (sheetcore::sync::MAX_ROWS - 1, jc)
-            } else {
-                let from = if shift { self.sel_end } else { self.sel };
-                self.jump_edge_from(from, dr, dc)
-            };
-            if shift {
-                if self.rect_sel_blocked(self.sel, (r, c)) {
-                    self.block_selection();
-                } else {
-                    self.sel_end = (r, c);
-                    if whole_rows {
-                        self.ensure_row_visible(r);
-                    } else if whole_cols {
-                        self.ensure_col_visible(c);
-                    } else {
-                        self.ensure_cell_visible(r, c);
+            PostKeyTipsIntent::Cut => {
+                self.clipboard.pic_clip_obj = None;
+                self.clip_copy(true, ctx);
+                return;
+            }
+            PostKeyTipsIntent::Paste { values_only } => {
+                if !values_only && self.clipboard.clip.is_none() {
+                    if let Some(mut pic) = self.clipboard.pic_clip_obj.clone() {
+                        if !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "粘贴图片")
+                            && !self.block_unsynced_guest_edit("粘贴图片")
+                        {
+                            let dr = pic.rect.2.saturating_sub(pic.rect.0).max(2);
+                            let dc = pic.rect.3.saturating_sub(pic.rect.1).max(2);
+                            let (r, c) = self.sel;
+                            pic.rect = (r, c, r.saturating_add(dr), c.saturating_add(dc));
+                            let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+                            pic.name = format!("图片 {}", before.len() + 1);
+                            let new_idx = {
+                                let sh = self.wb.sheet_mut(self.sheet_idx);
+                                sh.pictures.push(pic);
+                                sh.pictures.len() - 1
+                            };
+                            self.interaction.pic_sel = Some(new_idx);
+                            self.pic_commit("粘贴图片", before);
+                            self.status = "已粘贴图片（可撤销）".into();
+                        }
+                        return;
                     }
                 }
-            } else if self.sel_blocked_at(r, c) {
-                self.block_selection();
-            } else {
-                self.sel = (r, c);
-                self.sel_end = (r, c);
-                self.doc.view.extra_sel.clear();
-                self.ensure_visible();
+                let text = ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Paste(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                });
+                self.clip_paste(values_only, text);
+                return;
             }
-            return;
-        }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Num1)) {
-            self.open_format_dialog();
-            return;
-        }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::Num5)) {
-            self.ribbon_action("StrikeThrough", ctx);
-            return;
-        }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::D)) {
-            self.fill_cmd(true);
-            return;
-        }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::R)) {
-            self.fill_cmd(false);
-            return;
-        }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::E)) {
-            self.flash_fill_from_shortcut();
-            return;
-        }
-        let (mut dr, mut dc) = (0i64, 0i64);
-        let (mut commit, mut start_edit, mut del_clear, mut bksp_edit) = (false, false, false, false);
-        ctx.input(|i| {
-            if i.key_pressed(Key::ArrowDown) { dr += 1 }
-            if i.key_pressed(Key::ArrowUp) { dr -= 1 }
-            if i.key_pressed(Key::ArrowRight) { dc += 1 }
-            if i.key_pressed(Key::ArrowLeft) { dc -= 1 }
-            if i.key_pressed(Key::Enter) {
-                commit = true;
-                dr = if i.modifiers.shift { -1 } else { 1 };
+            PostKeyTipsIntent::OpenFind { replace } => {
+                self.find.tab = if replace { 1 } else { 0 };
+                self.find_open_new_session();
+                return;
             }
-            if i.key_pressed(Key::Tab) {
-                commit = true;
-                dc = if i.modifiers.shift { -1 } else { 1 };
+            PostKeyTipsIntent::OpenPasteSpecial => {
+                self.dialogs.cell_sheet.paste_special = true;
+                return;
             }
-            if i.key_pressed(Key::F2) && !i.modifiers.shift { start_edit = true }
-            if i.key_pressed(Key::Delete) { del_clear = true }
-            if i.key_pressed(Key::Backspace) { bksp_edit = true }
-        });
+            PostKeyTipsIntent::JumpUsedCorner { home, extend } => {
+                self.commit_edit(None);
+                let (r, c) = if home { (0u32, 0u32) } else { self.used_end() };
+                if extend {
+                    if self.rect_sel_blocked(self.sel, (r, c)) {
+                        self.block_selection();
+                    } else {
+                        self.sel_end = (r, c);
+                        self.ensure_cell_visible(r, c);
+                    }
+                } else if self.sel_blocked_at(r, c) {
+                    self.block_selection();
+                } else {
+                    self.sel = (r, c);
+                    self.sel_end = (r, c);
+                    self.doc.view.extra_sel.clear();
+                    self.ensure_visible();
+                }
+                return;
+            }
+            PostKeyTipsIntent::JumpRowStart { extend } => {
+                self.commit_edit(None);
+                let r = if extend { self.sel_end.0 } else { self.sel.0 };
+                if extend {
+                    if self.rect_sel_blocked(self.sel, (r, 0)) {
+                        self.block_selection();
+                    } else {
+                        self.sel_end = (r, 0);
+                        self.ensure_cell_visible(r, 0);
+                    }
+                } else {
+                    self.sel = (r, 0);
+                    self.sel_end = (r, 0);
+                    self.doc.view.extra_sel.clear();
+                    self.ensure_visible();
+                }
+                return;
+            }
+            PostKeyTipsIntent::SwitchSheetRelative { delta } => {
+                self.switch_sheet_relative(delta);
+                return;
+            }
+            PostKeyTipsIntent::PageMove { down, extend } => {
+                self.commit_edit(None);
+                self.page_move(down, extend);
+                return;
+            }
+            PostKeyTipsIntent::JumpDataEdge { dr, dc, extend } => {
+                self.commit_edit(None);
+                let whole_rows = extend
+                    && self.sel.1 == 0
+                    && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
+                let whole_cols = extend
+                    && self.sel.0 == 0
+                    && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
+                if (whole_rows && dr == 0 && dc != 0) || (whole_cols && dc == 0 && dr != 0) {
+                    return;
+                }
+                let (r, c) = if whole_rows && dr != 0 && dc == 0 {
+                    let (jr, _) = self.jump_edge_from((self.sel_end.0, self.sel.1), dr, 0);
+                    (jr, sheetcore::sync::MAX_COLS - 1)
+                } else if whole_cols && dc != 0 && dr == 0 {
+                    let (_, jc) = self.jump_edge_from((self.sel.0, self.sel_end.1), 0, dc);
+                    (sheetcore::sync::MAX_ROWS - 1, jc)
+                } else {
+                    let from = if extend { self.sel_end } else { self.sel };
+                    self.jump_edge_from(from, dr, dc)
+                };
+                if extend {
+                    if self.rect_sel_blocked(self.sel, (r, c)) {
+                        self.block_selection();
+                    } else {
+                        self.sel_end = (r, c);
+                        if whole_rows {
+                            self.ensure_row_visible(r);
+                        } else if whole_cols {
+                            self.ensure_col_visible(c);
+                        } else {
+                            self.ensure_cell_visible(r, c);
+                        }
+                    }
+                } else if self.sel_blocked_at(r, c) {
+                    self.block_selection();
+                } else {
+                    self.sel = (r, c);
+                    self.sel_end = (r, c);
+                    self.doc.view.extra_sel.clear();
+                    self.ensure_visible();
+                }
+                return;
+            }
+            PostKeyTipsIntent::OpenFormatDialog => {
+                self.open_format_dialog();
+                return;
+            }
+            PostKeyTipsIntent::RibbonAction(act) => {
+                self.ribbon_action(act, ctx);
+                return;
+            }
+            PostKeyTipsIntent::FillCmd { down } => {
+                self.fill_cmd(down);
+                return;
+            }
+            PostKeyTipsIntent::FlashFill => {
+                self.flash_fill_from_shortcut();
+                return;
+            }
+            PostKeyTipsIntent::None => {}
+        }
 
-        if del_clear || bksp_edit {
-            if del_clear && self.interaction.chart_sel.is_some() {
+        // 阶段 5：网格方向键 / Enter / Tab / Delete / Backspace / F2 与直接键入
+        let motion = key_dispatch::classify_grid_motion(&snap);
+        if motion.del_clear || motion.bksp_edit {
+            if motion.del_clear && self.interaction.chart_sel.is_some() {
                 self.delete_selected_chart();
             } else if let Some(i) = self.interaction.pic_sel {
                 self.pic_delete(i);
             } else {
                 let had_pivot = self.cell_in_any_pivot(self.sheet_idx, self.sel.0, self.sel.1);
                 self.clear_values();
-                if bksp_edit {
+                if motion.bksp_edit {
                     if !had_pivot {
                         self.begin_edit(Some(String::new()));
                     }
@@ -13766,39 +13452,38 @@ impl SheetApp {
                 }
             }
         }
-        if commit || dr != 0 || dc != 0 {
-            if commit {
-                // Enter/Tab：有矩形选区时在区域内循环；单格跳到下一个可见行/列。
-                self.advance_active(dr as i32, dc as i32);
+        if motion.commit || motion.dr != 0 || motion.dc != 0 {
+            if motion.commit {
+                self.advance_active(motion.dr as i32, motion.dc as i32);
             } else {
                 self.interaction.nav_rect = None;
-                let extend = ctx.input(|i| i.modifiers.shift);
+                let extend = motion.extend;
                 let whole_rows = extend
                     && self.sel.1 == 0
                     && self.sel_end.1 == sheetcore::sync::MAX_COLS - 1;
                 let whole_cols = extend
                     && self.sel.0 == 0
                     && self.sel_end.0 == sheetcore::sync::MAX_ROWS - 1;
-                let whole_axis_noop =
-                    (whole_rows && dr == 0 && dc != 0) || (whole_cols && dc == 0 && dr != 0);
+                let whole_axis_noop = (whole_rows && motion.dr == 0 && motion.dc != 0)
+                    || (whole_cols && motion.dc == 0 && motion.dr != 0);
                 if !whole_axis_noop {
                     let origin_cell = if extend { self.sel_end } else { self.sel };
                     let cur_merge = (!extend)
                         .then(|| self.merge_rect_at(origin_cell.0, origin_cell.1))
                         .flatten();
-                    let mut nr = if dr > 0 && !whole_cols {
+                    let mut nr = if motion.dr > 0 && !whole_cols {
                         let base = cur_merge.map_or(origin_cell.0, |(_, _, mr2, _)| mr2);
                         self.next_visible_row(base, true)
-                    } else if dr < 0 && !whole_cols {
+                    } else if motion.dr < 0 && !whole_cols {
                         let base = cur_merge.map_or(origin_cell.0, |(mr1, _, _, _)| mr1);
                         self.next_visible_row(base, false)
                     } else {
                         origin_cell.0
                     };
-                    let mut nc = if dc > 0 && !whole_rows {
+                    let mut nc = if motion.dc > 0 && !whole_rows {
                         let base = cur_merge.map_or(origin_cell.1, |(_, _, _, mc2)| mc2);
                         self.next_visible_col(base, true)
-                    } else if dc < 0 && !whole_rows {
+                    } else if motion.dc < 0 && !whole_rows {
                         let base = cur_merge.map_or(origin_cell.1, |(_, mc1, _, _)| mc1);
                         self.next_visible_col(base, false)
                     } else {
@@ -13808,7 +13493,6 @@ impl SheetApp {
                         (nr, nc) = self.merge_anchor_at(nr, nc);
                     }
                     let blocked = if extend {
-                        // Shift+方向键整块扩选，中间有禁选格就不能扩
                         self.rect_sel_blocked(self.sel, (nr, nc))
                     } else {
                         self.sel_blocked_at(nr, nc)
@@ -13816,7 +13500,6 @@ impl SheetApp {
                     if blocked {
                         self.block_selection();
                     } else if extend {
-                        // Excel 语义：活动格锚点留在 self.sel，仅移动选区尾角 self.sel_end
                         self.sel_end = (nr, nc);
                         if whole_rows {
                             self.ensure_row_visible(nr);
@@ -13834,8 +13517,7 @@ impl SheetApp {
                 }
             }
         }
-        if start_edit {
-            // 消费掉开启编辑的 F2 按键，防止同帧 draw_grid 再次看到 F2 把 Edit 模式翻转回 Enter 模式
+        if motion.start_edit {
             ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, Key::F2);
             });
@@ -28349,6 +28031,9 @@ impl SheetApp {
 
 }
 
+/// 编辑栏在格内编辑模式下的延迟只读预览图层参数（跨 Phase 3 → Phase 5 传递，零新增 SheetApp 字段）。
+type FxGridPreview = (Rect, egui::LayerId, Color32, egui::Id, egui::FontId);
+
 impl eframe::App for SheetApp {
     /// 背景清屏色：默认 eframe 用透明，任何没被面板覆盖的缝都会变成黑块。
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -28375,6 +28060,33 @@ impl eframe::App for SheetApp {
         }
         let _cell_cursor_guard = CellCursorFrameGuard(ctx);
 
+        // 阶段 1：帧首主题/窗口几何、撤销压缩与后台异步任务轮询
+        let frame_start = self.update_phase1_frame_init_and_async_polls(ctx);
+        // 阶段 2：浮动对话框、工具窗与模态阻塞状态登记
+        self.update_phase2_floating_dialogs_and_popups(ctx);
+        // 阶段 3：缩放手势、标题栏、功能区与编辑栏
+        let fx_grid_preview = self.update_phase3_top_chrome_and_formula_bar(ctx);
+        // 阶段 4：状态栏、工作表底栏、协作光标广播与左右侧边栏
+        self.update_phase4_status_bar_and_sidebars(ctx);
+        // 阶段 5：中央网格/开始页、快捷键分发、编辑栏零滞后预览、Chrome 同步与后台视图
+        let clean_typing_surface_before =
+            self.update_phase5_central_grid_and_chrome_sync(ctx, fx_grid_preview);
+        // 阶段 6：加载遮罩、收尾探针、空闲休眠重绘调度与纯净打字事件清理
+        self.update_phase6_overlays_probes_and_repaint_schedule(
+            ctx,
+            _frame,
+            frame_start,
+            clean_typing_surface_before,
+        );
+    }
+}
+
+impl SheetApp {
+    /// 帧阶段 1：首帧主题/窗口几何防抖、撤销压缩、异步任务/网络/重算轮询与模态门禁初值。
+    fn update_phase1_frame_init_and_async_polls(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> std::time::Instant {
         self.app.recent_metadata.poll(self.app.recent_cache.as_mut());
         // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比）；首次启动仅初始化视觉样式，不递增 doc_gen
         if self.app.theme_applied != Some(self.app.prefs.theme) {
@@ -29301,6 +29013,11 @@ impl eframe::App for SheetApp {
         if self.tasks.busy || self.tasks.saving.is_some() || parked_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        frame_start
+    }
+
+    /// 帧阶段 2：浮动对话框、工具窗、透视表弹窗与周期性会话监控。
+    fn update_phase2_floating_dialogs_and_popups(&mut self, ctx: &egui::Context) {
         self.dv_dialog(ctx);
         self.xlink_dialog(ctx);
         self.link_dialog(ctx);
@@ -29453,6 +29170,13 @@ impl eframe::App for SheetApp {
         self.draw_undo_history_popup(ctx);
         self.color_popup_window(ctx);
         self.dv_alert_window(ctx);
+    }
+
+    /// 帧阶段 3：Ctrl+滚轮缩放、无边框标题栏、功能区、防火墙提示与编辑栏。
+    fn update_phase3_top_chrome_and_formula_bar(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<FxGridPreview> {
         // 缩放：Ctrl+滚轮
         let (ctrl, wheel) = ctx.input(|i| (i.modifiers.command, i.raw_scroll_delta.y));
         // epaint keys font families by exact point size. Use the status bar's
@@ -30801,6 +30525,11 @@ impl eframe::App for SheetApp {
         }
         self.draw_notice_banner(ctx);
 
+        fx_grid_preview
+    }
+
+    /// 帧阶段 4：底部状态栏、工作表底栏、协作光标广播与左右侧边栏（文件树/AI/批注/透视/图表）。
+    fn update_phase4_status_bar_and_sidebars(&mut self, ctx: &egui::Context) {
         // ---- 状态栏（22px，最底部） ----
         // 悬浮卡片外壳：状态栏不再是一条带上边线的灰带，直接坐在页面底色上。
         let status_pal = theme::palette();
@@ -31331,6 +31060,14 @@ impl eframe::App for SheetApp {
             self.draw_chart_studio_sidebar(ctx);
         }
 
+    }
+
+    /// 帧阶段 5：中央网格与开始页渲染、键盘命令分发、编辑栏零滞后预览、Chrome 多 pass 同步与后台视图。
+    fn update_phase5_central_grid_and_chrome_sync(
+        &mut self,
+        ctx: &egui::Context,
+        fx_grid_preview: Option<FxGridPreview>,
+    ) -> bool {
         // 先汇总本帧所有已渲染的 ui_kit 模态对话框标记，避免 `pre_center_chrome.dialog_modal` 与
         // `CentralPanel` 内更新后的 `self.dialog_modal` 不一致导致非表内对话框打开时反复 discard。
         self.chrome.dialog_modal |= ui_kit::is_dialog_blocking(ctx);
@@ -31473,6 +31210,17 @@ impl eframe::App for SheetApp {
 
         self.backstage_ui(ctx);
 
+        clean_typing_surface_before
+    }
+
+    /// 帧阶段 6：自截图、空闲休眠重绘调度、诊断/加载遮罩、退出推进、收尾探针与纯净打字事件清理。
+    fn update_phase6_overlays_probes_and_repaint_schedule(
+        &mut self,
+        ctx: &egui::Context,
+        _frame: &mut eframe::Frame,
+        frame_start: std::time::Instant,
+        clean_typing_surface_before: bool,
+    ) {
         // 自截图：等界面稳定两帧再抓，避免抓到第一帧的半成品
         if let Some(path) = self.probes.shot_path.clone() {
             self.probes.shot_frames += 1;
@@ -34111,30 +33859,6 @@ fn draw_edge(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, bd: &sheetco
 }
 
 /// 把 "alt+down" / "ctrl+s" 这类写法转成（修饰键，按键）（验收探针用）。
-fn pressed_key_char(ctx: &egui::Context) -> Option<char> {
-    if ctx.input(|i| i.modifiers.alt || i.modifiers.command || i.modifiers.shift) {
-        return None;
-    }
-    const KEYS: &[(egui::Key, char)] = &[
-        (egui::Key::A, 'A'), (egui::Key::B, 'B'), (egui::Key::C, 'C'),
-        (egui::Key::D, 'D'), (egui::Key::E, 'E'), (egui::Key::F, 'F'),
-        (egui::Key::G, 'G'), (egui::Key::H, 'H'), (egui::Key::I, 'I'),
-        (egui::Key::J, 'J'), (egui::Key::K, 'K'), (egui::Key::L, 'L'),
-        (egui::Key::M, 'M'), (egui::Key::N, 'N'), (egui::Key::O, 'O'),
-        (egui::Key::P, 'P'), (egui::Key::Q, 'Q'), (egui::Key::R, 'R'),
-        (egui::Key::S, 'S'), (egui::Key::T, 'T'), (egui::Key::U, 'U'),
-        (egui::Key::V, 'V'), (egui::Key::W, 'W'), (egui::Key::X, 'X'),
-        (egui::Key::Y, 'Y'), (egui::Key::Z, 'Z'),
-        (egui::Key::Num0, '0'), (egui::Key::Num1, '1'), (egui::Key::Num2, '2'),
-        (egui::Key::Num3, '3'), (egui::Key::Num4, '4'), (egui::Key::Num5, '5'),
-        (egui::Key::Num6, '6'), (egui::Key::Num7, '7'), (egui::Key::Num8, '8'),
-        (egui::Key::Num9, '9'),
-    ];
-    KEYS.iter()
-        .find(|(k, _)| ctx.input(|i| i.key_pressed(*k)))
-        .map(|(_, ch)| *ch)
-}
-
 fn char_to_key(ch: char) -> Option<egui::Key> {
     Some(match ch.to_ascii_uppercase() {
         '0' => egui::Key::Num0,
