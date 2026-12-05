@@ -1774,17 +1774,13 @@ impl fill_ops::FillOpHost for SheetApp {
     fn ctx_mut(&mut self) -> fill_ops::FillOpCtx<'_> {
         fill_ops::FillOpCtx {
             wb: &mut self.wb,
-            undo: &mut self.undo,
             sheet_idx: self.sheet_idx,
             sel: &mut self.sel,
             sel_end: &mut self.sel_end,
-            doc_gen: &mut self.doc_gen,
             status: &mut self.status,
             extra_sel: &self.doc.view.extra_sel,
             selected_sheets: &self.interaction.selected_sheets,
             last_fill: &mut self.editor.last_fill,
-            invalid_gen: &mut self.caches.invalid_gen,
-            last_edit: &mut self.tasks.last_edit,
             manual_calc: self.doc.calc.manual_calc,
             has_deps: !self.doc.calc.deps.is_empty(),
         }
@@ -1838,22 +1834,18 @@ impl fill_ops::FillOpHost for SheetApp {
         SheetApp::thread_rects_allowed(self, sheet, rects)
     }
 
-    fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool {
-        SheetApp::write_preflight(self, keys, what)
-    }
-
-    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
-        SheetApp::write_preflight_on(self, sheet, keys, what)
-    }
-
-    fn check_sparse_rect_preflight(
-        &mut self,
-        si: usize,
-        rect: (u32, u32, u32, u32),
-        sparse_keys: &[(u32, u32)],
-        op: &str,
-    ) -> bool {
-        SheetApp::check_sparse_rect_preflight(self, si, rect, sparse_keys, op)
+    fn preflight_access(&mut self, req: &crate::tx_exec::AccessRequirements, label: &str) -> bool {
+        match SheetApp::preflight_access(self, req, label) {
+            Ok(()) => true,
+            Err(
+                err @ (sheetcore::tx::TxError::InvalidSheet
+                | sheetcore::tx::TxError::InvalidCellCoord),
+            ) => {
+                self.status = err.message().into();
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     fn can_paste_validations(&mut self, carry: bool) -> bool {
@@ -1897,20 +1889,6 @@ impl fill_ops::FillOpHost for SheetApp {
         None
     }
 
-    fn push_leased_cells_for_shift(
-        &self,
-        sheet: usize,
-        vertical: bool,
-        boundary: u32,
-        out: &mut Vec<(u32, u32)>,
-    ) {
-        for ((si, r, c), _) in self.doc.collab.locks.iter() {
-            if si == sheet && ((vertical && r >= boundary) || (!vertical && c >= boundary)) {
-                out.push((r, c));
-            }
-        }
-    }
-
     fn room_paste_original(&self, carry: bool) -> Option<Workbook> {
         SheetApp::room_paste_original(self, carry)
     }
@@ -1948,22 +1926,6 @@ impl fill_ops::FillOpHost for SheetApp {
         SheetApp::queue_or_broadcast_style(self, sheet, items);
     }
 
-    fn broadcast_note_undo_edit(&self, edit: &sheetcore::undo::NoteUndoEdit) {
-        SheetApp::broadcast_note_undo_edit(self, edit);
-    }
-
-    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
-        SheetApp::txn_end(self, label, before);
-    }
-
-    fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>) {
-        SheetApp::record_deltas(self, label, deltas);
-    }
-
-    fn record_revision(&mut self, label: &str, deltas: &[sheetcore::undo::CellDelta]) {
-        SheetApp::record_revision(self, label, deltas);
-    }
-
     fn record_revision_sample(
         &mut self,
         label: &str,
@@ -1973,7 +1935,53 @@ impl fill_ops::FillOpHost for SheetApp {
         SheetApp::record_revision_sample(self, label, deltas, total);
     }
 
-    fn commit_cow_batch_tx(
+    fn commit_fill_move_references_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        refs: sheetcore::undo::MoveReferences,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_cells: &[(usize, u32, u32)],
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        SheetApp::commit_fill_move_references_tx(
+            self,
+            action,
+            notes,
+            refs,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            broadcast_cells,
+            broadcast_notes,
+        )
+    }
+
+    fn commit_fill_notes_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_cells: &[(usize, u32, u32)],
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        SheetApp::commit_fill_notes_tx(
+            self,
+            action,
+            notes,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            broadcast_cells,
+            broadcast_notes,
+        )
+    }
+
+    fn commit_fill_cow_batch_tx(
         &mut self,
         label: &str,
         sheet_idx: usize,
@@ -1981,8 +1989,8 @@ impl fill_ops::FillOpHost for SheetApp {
         focus: (usize, u32, u32),
         recalc: sheetcore::tx::RecalcScope,
         invalidate_render_caches: bool,
-    ) {
-        SheetApp::commit_cow_batch_tx(
+    ) -> Option<u64> {
+        SheetApp::commit_fill_cow_batch_tx(
             self,
             label,
             sheet_idx,
@@ -1990,6 +1998,21 @@ impl fill_ops::FillOpHost for SheetApp {
             focus,
             recalc,
             invalidate_render_caches,
+        )
+    }
+
+    fn finish_fill_post_mutation(
+        &mut self,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+    ) {
+        SheetApp::finish_post_mutation_effects(
+            self,
+            &recalc,
+            matches!(recalc, sheetcore::tx::RecalcScope::Full),
+            invalidate_render_caches,
+            false,
+            None,
         );
     }
 
@@ -2002,18 +2025,6 @@ impl fill_ops::FillOpHost for SheetApp {
         effects: sheetcore::tx::TxEffects,
     ) {
         SheetApp::commit_structure_tx(self, label, focus, before, after, effects);
-    }
-
-    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
-        SheetApp::recalc_and_broadcast(self, keys);
-    }
-
-    fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]) {
-        SheetApp::fast_recalc_cells(self, keys);
-    }
-
-    fn recalc_all_and_deps_adaptive(&mut self) {
-        SheetApp::recalc_all_and_deps_adaptive(self);
     }
 
     fn audit_note_style_rects(
