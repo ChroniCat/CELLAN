@@ -100,6 +100,90 @@ pub struct CellBatchIntent {
     pub writes: Vec<CellWrite>,
 }
 
+impl CellBatchIntent {
+    pub fn new(sheet: usize, writes: Vec<CellWrite>) -> Self {
+        Self { sheet, writes }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    /// Build a sparse batch by transforming authored cell inputs inside an inclusive
+    /// rectangle `(r1, c1, r2, c2)`.
+    ///
+    /// Always reads cells via [`Sheet::authored_input`] so derived dynamic-array spill
+    /// tail outputs are skipped rather than mistakenly converted into blocking literals.
+    /// Only cells whose transformed input actually differs from their current authored
+    /// input are emitted into `writes`.
+    pub fn transform_authored_in_rect<F>(
+        wb: &Workbook,
+        sheet: usize,
+        rect: (u32, u32, u32, u32),
+        mut transform: F,
+    ) -> Result<Self, TxError>
+    where
+        F: FnMut(u32, u32, &Cell) -> Option<Cell>,
+    {
+        let Some(sh) = wb.sheets.get(sheet) else {
+            return Err(TxError::InvalidSheet);
+        };
+        let norm = (
+            rect.0.min(rect.2),
+            rect.1.min(rect.3),
+            rect.0.max(rect.2),
+            rect.1.max(rect.3),
+        );
+        if norm.2 >= crate::sync::MAX_ROWS || norm.3 >= crate::sync::MAX_COLS {
+            return Err(TxError::InvalidCellCoord);
+        }
+        let mut writes = Vec::new();
+        for (pos, _) in sh.iter_rect(norm) {
+            let Some(authored) = sh.authored_input(pos.row, pos.col) else {
+                continue;
+            };
+            if let Some(next) = transform(pos.row, pos.col, authored.as_ref())
+                && cell_input_changed(authored.as_ref(), &next)
+            {
+                writes.push(CellWrite::cell(pos.row, pos.col, next));
+            }
+        }
+        Ok(Self { sheet, writes })
+    }
+
+    /// Build a sparse batch by transforming authored plain-text cells inside an inclusive
+    /// rectangle `(r1, c1, r2, c2)`.
+    ///
+    /// Formulas, numbers, booleans, errors, blanks, and derived dynamic-array spill tail
+    /// cells are never modified.
+    pub fn transform_text_in_rect<F>(
+        wb: &Workbook,
+        sheet: usize,
+        rect: (u32, u32, u32, u32),
+        mut transform: F,
+    ) -> Result<Self, TxError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::transform_authored_in_rect(wb, sheet, rect, |_, _, cell| {
+            if cell.formula.is_some() {
+                return None;
+            }
+            let crate::model::Value::Text(text) = &cell.value else {
+                return None;
+            };
+            let next = transform(text.as_ref())?;
+            if next == text.as_ref() {
+                return None;
+            }
+            Some(Cell {
+                value: crate::model::Value::Text(next.into()),
+                formula: None,
+            })
+        })
+    }
+}
+
 /// Unified high-level workbook transaction intent covering coordinate
 /// transformations, sheet-tab operations, defined names, and cell batches.
 #[derive(Clone, Debug)]
@@ -415,6 +499,18 @@ pub struct TxStyleSyncItem {
 /// Authoritative collaborative synchronization descriptor built directly from committed
 /// data, style, and metadata change sets — NEVER inferred from `RecalcScope`.
 ///
+/// Explicitly separates wire-transmitted payloads from history/recalc ownership metadata:
+/// - **Wire-transmitted payloads**:
+///   - `cells`: coordinates whose authored inputs (including overwritten spill tails and
+///     stripped rich-text markers) must be sent on the cell-op channel (`Msg::Ops`).
+///   - `styles`: effective style IDs (`Msg::Style`).
+///   - `meta`: sheet-level metadata updates (`Msg::SheetMeta`).
+///   - `rich`: rich-text run deltas (stripped runs with `after_runs.is_none()` are also
+///     covered by `cells`; styled run additions require room-tx or `TxCollabPayload::rich`).
+/// - **Diagnostic / ownership metadata**:
+///   - `overwritten_spills`: coordinates where an authored write replaced a derived
+///     dynamic-array spill tail. Every entry must be covered by `cells`.
+///
 /// Decoupling this payload from `RecalcScope` guarantees that deferred recalculation
 /// (`defer_recalc = true`), pure style edits (`RecalcScope::None`), and same-value
 /// overwrites of dynamic-array spill tail cells never drop collaborative broadcasts.
@@ -434,6 +530,41 @@ impl TxCollabSync {
             && self.meta.is_empty()
             && self.rich.is_empty()
             && self.overwritten_spills.is_empty()
+    }
+
+    /// Returns `true` when at least one wire-transmitted payload field is non-empty.
+    pub fn has_wire_payload(&self) -> bool {
+        !self.cells.is_empty()
+            || !self.styles.is_empty()
+            || !self.meta.is_empty()
+            || !self.rich.is_empty()
+    }
+
+    /// Returns `true` when `rich` carries added/updated styled runs (as opposed to pure stripping).
+    pub fn has_rich_additions(&self) -> bool {
+        self.rich.iter().any(|rd| rd.after_runs.is_some())
+    }
+
+    /// Invariant: every overwritten spill tail recorded in diagnostic metadata must also
+    /// appear in `cells` so peers receive the authored overwrite on wire.
+    pub fn overwritten_spills_covered_by_cells(&self) -> bool {
+        self.overwritten_spills
+            .iter()
+            .all(|coord| self.cells.contains(coord))
+    }
+
+    /// Invariant: every stripped rich-text cell (`after_runs.is_none()`) must appear in
+    /// `cells` so plain `Msg::Ops` delivery clears stale rich runs on peers.
+    pub fn stripped_rich_covered_by_cells(&self) -> bool {
+        self.rich
+            .iter()
+            .filter(|rd| rd.after_runs.is_none())
+            .all(|rd| self.cells.contains(&(rd.sheet, rd.row, rd.col)))
+    }
+
+    /// Checks all wire-sync invariants between diagnostic metadata and wire payloads.
+    pub fn wire_invariants_hold(&self) -> bool {
+        self.overwritten_spills_covered_by_cells() && self.stripped_rich_covered_by_cells()
     }
 }
 
@@ -1090,7 +1221,10 @@ impl TxCommit {
                 defined_names_changed,
             },
         };
+        let mut sync_cells = Vec::new();
+        append_stripped_rich_sync_coords(&rich_changes, &mut sync_cells);
         let collab_sync = TxCollabSync {
+            cells: sync_cells,
             rich: rich_changes,
             ..TxCollabSync::default()
         };
@@ -1245,10 +1379,13 @@ impl TxCommit {
     }
 
     /// Attach authoritative collaborative sheet metadata sync items to both
-    /// `changes.meta.sheet_meta` and `collab_sync.meta`.
+    /// `changes.meta.sheet_meta` and `collab_sync.meta` (respecting `delivery` so
+    /// [`TxDeliveryState::RemoteApplied`] never queues outbound sync payloads).
     pub fn with_meta_sync(mut self, sync_kinds: Vec<(usize, crate::sync::SheetMetaKind)>) -> Self {
         self.changes.meta.sheet_meta = sync_kinds.clone();
-        self.collab_sync.meta = sync_kinds;
+        if self.delivery.allows_outbound_sync() {
+            self.collab_sync.meta = sync_kinds;
+        }
         self
     }
 
@@ -1289,6 +1426,20 @@ impl TxCommit {
     /// Returns `true` when this commit carries non-empty outbound collaborative sync payloads.
     pub fn should_broadcast(&self) -> bool {
         !self.collab_sync.is_empty() && self.delivery.allows_outbound_sync()
+    }
+
+    /// Returns `true` when this commit carries wire-transmitted collaboration payloads
+    /// and is in a delivery state that permits outbound synchronization.
+    pub fn has_wire_sync(&self) -> bool {
+        self.should_broadcast() && self.collab_sync.has_wire_payload()
+    }
+
+    /// Returns the cell coordinates scheduled for incremental recalculation (if any).
+    pub fn recalc_cells(&self) -> Vec<(usize, u32, u32)> {
+        match &self.effects.recalc {
+            RecalcScope::Cells(keys) => keys.clone(),
+            RecalcScope::None | RecalcScope::Full => Vec::new(),
+        }
     }
 
     /// Materialize a portable [`TxCollabPayload`] directly from `self.collab_sync` and `wb`
@@ -2873,5 +3024,246 @@ mod tests {
                 assert!(sh.spilled.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn transform_text_in_rect_uses_authored_input_and_skips_spills_and_non_text() {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("  hello  ".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("clean".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(42.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Empty, formula: Some("=IF(SEQUENCE(2)>0,\"  spill  \",\"\")".into()) });
+            // Outside target rect (row 6): must remain untouched.
+            sh.set(6, 0, Cell { value: Value::Text("  outside  ".into()), formula: None });
+        }
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(3, 0), Value::Text("  spill  ".into()));
+        assert_eq!(wb.sheets[0].value(4, 0), Value::Text("  spill  ".into()));
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(4, 0)));
+
+        // Reversed rect coordinates must normalize cleanly and skip derived spill tail (4, 0).
+        let intent = CellBatchIntent::transform_text_in_rect(&wb, 0, (5, 2, 0, 0), |s| {
+            let trimmed = s.trim();
+            (trimmed != s).then(|| trimmed.to_owned())
+        })
+        .unwrap();
+        assert_eq!(intent.writes.len(), 1);
+        assert_eq!(intent.writes[0].row, 0);
+        assert_eq!(intent.writes[0].col, 0);
+        assert_eq!(
+            intent.writes[0].cell,
+            Some(Cell { value: Value::Text("hello".into()), formula: None })
+        );
+
+        wb.dirty = false;
+        let commit = WorkbookTx::execute(&mut wb, intent.into(), (0, 0, 0)).unwrap();
+        assert!(!commit.is_noop());
+        assert!(commit.should_record_undo());
+        assert!(commit.should_broadcast());
+        assert!(commit.collab_sync.wire_invariants_hold());
+        assert!(wb.dirty);
+        assert_eq!(wb.sheets[0].value(0, 0), Value::Text("hello".into()));
+        assert_eq!(wb.sheets[0].value(6, 0), Value::Text("  outside  ".into()));
+        assert!(wb.sheets[0].spilled.contains(&CellRef::new(4, 0)));
+
+        // Re-running the same transform yields an empty batch -> strict no-op.
+        wb.dirty = false;
+        let noop_intent = CellBatchIntent::transform_text_in_rect(&wb, 0, (0, 0, 5, 2), |s| {
+            let trimmed = s.trim();
+            (trimmed != s).then(|| trimmed.to_owned())
+        })
+        .unwrap();
+        assert!(noop_intent.is_empty());
+        let noop_commit = WorkbookTx::execute(&mut wb, noop_intent.into(), (0, 0, 0)).unwrap();
+        assert!(noop_commit.is_noop());
+        assert!(!noop_commit.should_record_undo());
+        assert!(!noop_commit.should_broadcast());
+        assert!(!wb.dirty);
+
+        // Bounds & sheet validation errors.
+        assert_eq!(
+            CellBatchIntent::transform_text_in_rect(&wb, 99, (0, 0, 1, 1), |_| None).unwrap_err(),
+            TxError::InvalidSheet
+        );
+        assert_eq!(
+            CellBatchIntent::transform_text_in_rect(
+                &wb,
+                0,
+                (0, 0, crate::sync::MAX_ROWS, 0),
+                |_| None
+            )
+            .unwrap_err(),
+            TxError::InvalidCellCoord
+        );
+    }
+
+    #[test]
+    fn tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote() {
+        use crate::richtext::RichRun;
+        use crate::sync::SheetMetaKind;
+
+        let mut wb = Workbook::new_blank();
+        let mut st = wb.styles.get(0).clone();
+        st.bold = true;
+        let bold_sid = wb.styles.intern(st);
+
+        // 1. No-op empty batch
+        let noop = WorkbookTx::execute(&mut wb, TxIntent::from_cell_batch(0, Vec::new()), (0, 0, 0)).unwrap();
+        assert!(noop.is_noop());
+        assert!(!noop.should_record_undo());
+        assert!(!noop.should_broadcast());
+        assert!(!noop.has_wire_sync());
+        assert!(noop.recalc_cells().is_empty());
+
+        // 2. Pure style batch
+        let pure_style = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_cell_batch(0, vec![CellWrite::style(0, 0, bold_sid)]),
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert!(!pure_style.is_noop());
+        assert!(pure_style.should_record_undo());
+        assert!(pure_style.should_broadcast());
+        assert!(pure_style.has_wire_sync());
+        assert!(pure_style.changes.data.is_empty());
+        assert_eq!(pure_style.changes.styles.len(), 1);
+        assert!(pure_style.collab_sync.cells.is_empty());
+        assert_eq!(pure_style.collab_sync.styles.len(), 1);
+        assert_eq!(pure_style.effects.recalc, RecalcScope::None);
+        assert!(pure_style.collab_sync.wire_invariants_hold());
+
+        // 3. Pure value batch
+        let pure_val = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_cell_batch(
+                0,
+                vec![CellWrite::cell(
+                    0,
+                    1,
+                    Cell { value: Value::Number(7.0), formula: None },
+                )],
+            ),
+            (0, 0, 1),
+        )
+        .unwrap();
+        assert!(!pure_val.is_noop());
+        assert!(pure_val.should_record_undo());
+        assert!(pure_val.should_broadcast());
+        assert_eq!(pure_val.changes.data.len(), 1);
+        assert!(pure_val.changes.styles.is_empty());
+        assert_eq!(pure_val.collab_sync.cells, vec![(0, 0, 1)]);
+        assert!(pure_val.collab_sync.styles.is_empty());
+        assert_eq!(pure_val.recalc_cells(), vec![(0, 0, 1)]);
+
+        // 4. Mixed value + style batch
+        let mixed = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_cell_batch(
+                0,
+                vec![CellWrite::cell_and_style(
+                    1,
+                    0,
+                    Cell { value: Value::Text("mixed".into()), formula: None },
+                    bold_sid,
+                )],
+            ),
+            (0, 1, 0),
+        )
+        .unwrap();
+        assert!(!mixed.is_noop());
+        assert!(mixed.should_record_undo());
+        assert!(mixed.should_broadcast());
+        assert_eq!(mixed.changes.data.len(), 1);
+        assert_eq!(mixed.changes.styles.len(), 1);
+        assert_eq!(mixed.collab_sync.cells, vec![(0, 1, 0)]);
+        assert_eq!(mixed.collab_sync.styles.len(), 1);
+
+        // 5a. Rich-only edit (same plain text, added bold RichRun)
+        let mut run = RichRun::plain("mixed");
+        run.bold = true;
+        let rich_only = TxCommit::from_cell_batch(
+            "富文本格式",
+            (0, 1, 0),
+            Vec::new(),
+            vec![(0, wb.sheets[0].identity)],
+            vec![CellRichDelta {
+                sheet: 0,
+                row: 1,
+                col: 0,
+                before_cell: Cell { value: Value::Text("mixed".into()), formula: None },
+                after_cell: Cell { value: Value::Text("mixed".into()), formula: None },
+                before_runs: None,
+                after_runs: Some(vec![run.clone()]),
+            }],
+            Vec::new(),
+            false,
+        );
+        assert!(!rich_only.is_noop());
+        assert!(rich_only.should_record_undo());
+        assert!(rich_only.should_broadcast());
+        assert!(rich_only.collab_sync.has_rich_additions());
+        assert!(rich_only.collab_sync.wire_invariants_hold());
+
+        // 5b. Stripping rich text via plain CellBatch covers coord in collab_sync.cells
+        wb.sheets[0].rich.insert((1, 0), vec![run.clone()]);
+        let strip_rich = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_cell_batch(
+                0,
+                vec![CellWrite::cell(
+                    1,
+                    0,
+                    Cell { value: Value::Text("plain".into()), formula: None },
+                )],
+            ),
+            (0, 1, 0),
+        )
+        .unwrap();
+        assert!(!strip_rich.is_noop());
+        assert_eq!(strip_rich.collab_sync.rich.len(), 1);
+        assert!(strip_rich.collab_sync.rich[0].after_runs.is_none());
+        assert!(strip_rich.collab_sync.stripped_rich_covered_by_cells());
+        assert!(strip_rich.collab_sync.wire_invariants_hold());
+
+        // 5c. Stripped rich text inside MetaEdit also populates collab_sync.cells
+        let mut meta_edit = MetaEdit::default();
+        meta_edit.rich.push((
+            (2, 0),
+            Cell { value: Value::Text("rich".into()), formula: None },
+            Cell { value: Value::Text("rich".into()), formula: None },
+            Some(vec![run]),
+            None,
+        ));
+        let meta_strip = TxCommit::from_meta("清除富文本", (0, 2, 0), meta_edit);
+        assert!(!meta_strip.is_noop());
+        assert!(meta_strip.collab_sync.stripped_rich_covered_by_cells());
+        assert_eq!(meta_strip.collab_sync.cells, vec![(0, 2, 0)]);
+
+        // 6. RemoteApplied: never records local undo, never broadcasts (even with builder chaining)
+        let payload = mixed.build_collab_payload(&wb);
+        let mut replica = Workbook::new_blank();
+        let remote1 = WorkbookTx::apply_remote_sync(&mut replica, &payload).unwrap();
+        assert_eq!(remote1.delivery, TxDeliveryState::RemoteApplied);
+        assert!(!remote1.is_noop());
+        assert!(!remote1.should_record_undo());
+        assert!(!remote1.should_broadcast());
+        assert!(!remote1.has_wire_sync());
+        assert!(remote1.collab_sync.is_empty());
+
+        let remote2 = WorkbookTx::apply_remote_sync(&mut replica, &payload).unwrap();
+        assert!(remote2.is_noop());
+        assert!(!remote2.should_record_undo());
+        assert!(!remote2.should_broadcast());
+
+        let remote_meta = TxCommit::from_meta("远端列宽", (0, 0, 0), MetaEdit::default())
+            .with_delivery(TxDeliveryState::RemoteApplied)
+            .with_meta_sync(vec![(0, SheetMetaKind::ColWidths(vec![(0, 120.0)]))]);
+        assert!(!remote_meta.is_noop());
+        assert!(!remote_meta.should_record_undo());
+        assert!(!remote_meta.should_broadcast());
+        assert!(remote_meta.collab_sync.is_empty());
     }
 }
