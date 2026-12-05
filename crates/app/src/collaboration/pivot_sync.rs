@@ -165,7 +165,7 @@ impl SheetApp {
             let Some(sh) = self.wb.sheets.get(si) else {
                 continue;
             };
-            let cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
+            let cell = sh.authored_input(r, c).map(|c| c.into_owned()).unwrap_or_default();
             let op = if let Some(peer) = self.doc.collab.peer.as_mut() {
                 peer.local_set(si, r, c, &cell)
             } else {

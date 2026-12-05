@@ -71,15 +71,7 @@ impl SheetApp {
             // count. Check column-format permission and all leases on these columns.
             let widths: Vec<_> = (0..width).map(|j| source.cols.size(if self.dialogs.cell_sheet.ps_transpose { first_col } else { first_col+j })).collect();
             let si = self.sheet_idx;
-            if !self.write_preflight_op(&[], "粘贴列宽", sheetcore::protection::ProtOp::FormatColumns) { return; }
-            let rect = (0,c0,sheetcore::sync::MAX_ROWS-1,c0+width-1);
-            let holder = self.net.as_ref().and_then(|n| n.host_lock_conflict_rect(si,rect))
-                .map(|(_,name,r,c)| (name,r,c)).or_else(|| {
-                    let site = self.net.as_ref().map_or(0, |n| n.site);
-                    self.doc.collab.locks.conflicts_rect(si,rect.0,rect.1,rect.2,rect.3,site,self.lock_now())
-                        .map(|((r,c),h)| (h.name.clone(),r,c))
-                });
-            if let Some((name,r,c)) = holder { self.status = format!("{name} 正在编辑 {}，不能粘贴列宽",cell_name(r,c)); return; }
+            if !self.preflight_paste_widths(c0, width) { return; }
             let was_shared_only = self.only_shared_cell_edits();
             let layout_ok_before = {
                 let sh = self.wb.sheet(si);
@@ -154,6 +146,8 @@ impl SheetApp {
             None
         };
         let mut src_sheet_name: Option<String> = None;
+        // Imported style IDs stay private until the entire paste passes preflight.
+        let mut paste_styles = self.wb.styles.clone();
         let mut xmlss_formulas = false;
         let (mut matrix, mut coords) = if let Some(clip) = internal {
             src_sheet_name = clip.deferred.as_ref().map(|range| range.book().sheet(0).name.clone())
@@ -175,7 +169,7 @@ impl SheetApp {
                 .flatten()
         }) {
             xmlss_formulas = matches!(rich, office_clipboard::RichClipboard::Sparse(_));
-            let Some(grid) = self.materialize_rich_clipboard_matrix(rich) else {
+            let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
                 return;
             };
             (grid, None)
@@ -200,7 +194,7 @@ impl SheetApp {
             return;
         }
         if let Some(range) = deferred_remap {
-            self.remap_deferred_matrix_styles(&mut matrix, &range);
+            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, &range);
         }
         if self.dialogs.cell_sheet.ps_transpose {
             let h = matrix.len();
@@ -449,8 +443,21 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
-        let keys = mapped_rows.keys(c0, c0 + cols - 1);
-        if !self.write_preflight(&keys, "选择性粘贴") {
+        let mut keys = mapped_rows.keys(c0, c0 + cols - 1);
+        let skip_blanks = self.dialogs.cell_sheet.ps_skip_blanks;
+        if skip_blanks {
+            keys.retain(|&(r, c)| {
+                let i = mapped_rows.logical_of(r).unwrap() as usize;
+                matrix[i].get((c - c0) as usize).is_some_and(|(cell, _)| !cell.is_blank())
+            });
+        }
+        let allowed = if policy.op == TransferOpKind::PasteFormats {
+            self.write_preflight_op(&keys, "粘贴单元格格式", sheetcore::protection::ProtOp::FormatCells)
+        } else {
+            self.write_preflight(&keys, "选择性粘贴")
+                && self.paste_matrix_formats_allowed(&matrix, &mapped_rows, c0, policy.style, skip_blanks, Some(&paste_styles))
+        };
+        if !allowed {
             return;
         }
         let sh = self.wb.sheet(si_cur);
@@ -500,6 +507,7 @@ impl SheetApp {
         );
         let carry_cf = source_cf && self.clipboard.clip_cf.touches_plan(&sh.cf, &plan);
         let carry_dv = source_dv && self.clipboard.clip_dv.touches_plan(sh, &plan);
+        if carry_runs && !self.copied_runs_allowed(&plan) { return; }
         if !self.can_paste_rules(carry_cf)
             || !self.can_paste_validations_for_paste(
                 carry_dv || policy.op == TransferOpKind::PasteValidation,
@@ -605,6 +613,9 @@ impl SheetApp {
             }));
             if !self.thread_change_allowed(touches_thread) { return; }
         }
+        if policy.writes_styles() {
+            self.wb.styles = paste_styles;
+        }
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
         let txn = if policy.is_metadata_only() { Vec::new() } else { self.txn_begin(&keys) };
@@ -695,18 +706,15 @@ impl SheetApp {
                 if let Some(transformed) = policy.transform_cell(src, &mut shifted_formula) {
                     cell = transformed;
                 }
-                let style = if policy.strips_style_borders() {
+                let style = if policy.op == TransferOpKind::PasteFormats {
+                    self.paste_only_format_id(dst_sid, *sid)
+                } else if policy.strips_style_borders() {
                     *no_border_cache.entry(*sid).or_insert_with(|| {
-                        let mut st = self.wb.styles.get(*sid).clone();
-                        st.clear_borders();
-                        self.wb.styles.intern(st) as u16
+                        super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
                     })
                 } else if policy.copies_number_format_only() {
                     *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
-                        let src_fmt = self.wb.styles.get(*sid).format.clone();
-                        let mut st = self.wb.styles.get(dst_sid).clone();
-                        st.format = src_fmt;
-                        self.wb.styles.intern(st) as u16
+                        super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
                     })
                 } else {
                     *sid

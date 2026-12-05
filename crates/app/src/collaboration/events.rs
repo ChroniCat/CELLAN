@@ -1339,6 +1339,11 @@ impl SheetApp {
                                     formula: op.formula.clone(),
                                 };
                                 if let Some(sheet) = self.wb.sheets.get_mut(op.sheet) {
+                                    // Peer::apply has advanced the clock. Do not turn
+                                    // a blank input into deletion of a live spill cache.
+                                    if sheet.is_redundant_spill_clear(op.row, op.col, &new_cell) {
+                                        continue;
+                                    }
                                     if want_rev {
                                         let cur = sheet.get(op.row, op.col);
                                         let changed = match cur.as_deref() {
@@ -1379,7 +1384,7 @@ impl SheetApp {
                                     .wb
                                     .sheets
                                     .get(sh)
-                                    .and_then(|s| s.get(r, c))
+                                    .and_then(|s| s.authored_input(r, c))
                                     .map(|cell| cell.into_owned())
                                     .unwrap_or_default();
                                 revert_ops.push(peer.local_set(sh, r, c, &auth_cell));

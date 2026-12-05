@@ -1330,7 +1330,9 @@ impl SheetApp {
         affected.extend(lp.before.iter().map(|&(r, c, _, _)| (r, c)));
         affected.sort_unstable();
         affected.dedup();
-        if !self.write_preflight(&affected, "粘贴选项") {
+        if !self.write_preflight(&affected, "粘贴选项")
+            || !self.paste_option_formats_allowed(&lp, dst_rows.as_mapped(), (h as u32, w as u32), mode)
+        {
             self.editor.last_paste = Some(lp);
             return;
         }
@@ -1416,18 +1418,19 @@ impl SheetApp {
                         self.wb.sheet_mut(si).set(rr, cc, contents);
                     }
                     3 => {
-                        self.wb.sheet_mut(si).set_style(rr, cc, sid);
+                        let dst_sid = self.wb.sheet(si).style_of(rr, cc);
+                        let style = self.paste_only_format_id(dst_sid, sid);
+                        self.wb.sheet_mut(si).set_style(rr, cc, style);
                     }
                     5 => {
                         let mut v = cell.clone();
                         v.formula = None;
                         v.value = cell.value.without_character_formatting();
                         self.wb.sheet_mut(si).set(rr, cc, v);
-                        let src_fmt = self.wb.styles.get(sid).format.clone();
                         let dst_sid = self.wb.sheet(si).style_of(rr, cc);
-                        let mut st = self.wb.styles.get(dst_sid).clone();
-                        st.format = src_fmt;
-                        let nsid = self.wb.styles.intern(st) as u16;
+                        let nsid = crate::clipboard::paste_style(
+                            &mut self.wb.styles, sheetcore::transfer::AttributeTransferMode::CopyNumberFormatOnly, dst_sid, sid,
+                        );
                         self.wb.sheet_mut(si).set_style(rr, cc, nsid);
                     }
                     6 => {
@@ -1438,9 +1441,9 @@ impl SheetApp {
                     }
                     7 => {
                         self.wb.sheet_mut(si).set(rr, cc, cell.clone());
-                        let mut st = self.wb.styles.get(sid).clone();
-                        st.border = [sheetcore::style::Border::default(); 4];
-                        let nsid = self.wb.styles.intern(st) as u16;
+                        let nsid = crate::clipboard::paste_style(
+                            &mut self.wb.styles, sheetcore::transfer::AttributeTransferMode::CopyWithoutBorders, sid, sid,
+                        );
                         self.wb.sheet_mut(si).set_style(rr, cc, nsid);
                     }
                     9 => {}

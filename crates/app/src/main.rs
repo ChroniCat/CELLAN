@@ -8295,14 +8295,11 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
                 .net
                 .as_ref()
                 .filter(|n| n.is_live() && !self.doc.collab.room_lost);
+            let sh = self.wb.sheet(sheet_idx);
+            let blank = sheetcore::Cell::default();
             for &(r, c) in cells {
-                let cell = self
-                    .wb
-                    .sheet(sheet_idx)
-                    .get(r, c)
-                    .map(|x| x.into_owned())
-                    .unwrap_or_default();
-                let op = peer.local_set(sheet_idx, r, c, &cell);
+                let cell = sh.authored_input(r, c);
+                let op = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
                 if let Some(net) = live_net {
                     net.broadcast_op(op);
                 }
@@ -8312,14 +8309,11 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
 
     fn broadcast_peer_cell_ops(&mut self, sheet_idx: usize, cells: &[(u32, u32)]) {
         if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
+            let sh = self.wb.sheet(sheet_idx);
+            let blank = sheetcore::Cell::default();
             for &(r, c) in cells {
-                let cell = self
-                    .wb
-                    .sheet(sheet_idx)
-                    .get(r, c)
-                    .map(|x| x.into_owned())
-                    .unwrap_or_default();
-                let op = peer.local_set(sheet_idx, r, c, &cell);
+                let cell = sh.authored_input(r, c);
+                let op = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
                 net.broadcast_op(op);
             }
         }
@@ -12091,16 +12085,8 @@ impl Drop for SheetApp {
         if let Some(mut hb) = self.doc.collab.host_heartbeat.take() {
             hb.stop();
         }
-        self.release_lock();
         // 退出时仅撤掉归属自身的占用卡与选主卡，并礼貌关闭网络连接，绝不误删其他宿主的活跃卡片
-        let host_session = self
-            .net
-            .as_ref()
-            .filter(|n| n.hosting)
-            .map(|n| n.session_id.clone());
-        if let Some(n) = self.net.take() {
-            n.shutdown();
-        }
+        let host_session = self.disconnect_active_session();
         if let Some(sess) = host_session {
             if let Some(p) = self.wb.path.clone() {
                 session_lock::remove_for_session(&p, &sess);

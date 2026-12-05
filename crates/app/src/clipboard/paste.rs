@@ -491,6 +491,15 @@ impl SheetApp {
             if !self.can_paste_validations_for_paste(carry_dv) || !self.can_paste_rules(carry_cf) {
                 return;
             }
+            if use_internal && !self.copied_runs_allowed(&oversized_plan) { return; }
+            if policy.writes_styles() && !self.paste_formats_allowed(si, |sh, _| {
+                let columns: Vec<_> = (0..sel_w).map(|j| {
+                    Some(rows[0].get((j % clip_base_w) as usize).map_or(0, |cell| cell.1))
+                }).collect();
+                super::format_access::inherited_changes(sh, &oversized_plan, &columns, &Default::default()) != 0
+            }) {
+                return;
+            }
             let mut sparse_keys: Vec<(u32, u32)> = Vec::new();
             if all_blank {
                 let sh = self.wb.sheet(si);
@@ -993,6 +1002,10 @@ impl SheetApp {
         let declarations = super::PasteDeclarations::new(self, use_internal, tile);
         if carry_cf && !self.can_cut_rules(cut_src.as_ref().map(|src| src.0)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
+        if use_internal && cut_src.is_none() && !self.copied_runs_allowed(&plan) { return; }
+        if !self.paste_matrix_formats_allowed(&rows, &plan.dst_rows, c, policy.style, false, None) {
+            return;
+        }
         // Fast CoW batch path for large non-collab pastes (no 500k cap, no dense `Vec<CellDelta>`).
         if dst_rows.is_none()
             && h > 0
@@ -1157,7 +1170,9 @@ impl SheetApp {
             return;
         }
         if let Some((source, keys)) = &cut_src {
-            if !self.write_preflight_on(*source, keys, "剪切") {
+            if !self.write_preflight_on(*source, keys, "剪切")
+                || !self.cut_source_formats_allowed(*source, keys, &plan)
+            {
                 return;
             }
         }
@@ -1180,6 +1195,7 @@ impl SheetApp {
         };
         let cut_links = cut_move.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
         let cut_rich = cut_move.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
+        if !self.cut_runs_allowed(&cut_rich) { return; }
         let copy_runs = use_internal && cut_src.is_none() && self.clipboard.clip_metadata_captured;
         let carries_runs = copy_runs && ((!policy.strips_rich_text() && !self.clipboard.clip_runs.is_empty())
             || target_keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key)));
@@ -1424,6 +1440,13 @@ impl SheetApp {
                 }
             }
             if let Some(edit) = sheetcore::undo::MergeEdit::between(sheet, &removed, &added) {
+                // Merge changes are formatting even when every cell has the same XF.
+                // Check both sides of a cut before either sheet is mutated.
+                if self.wb.sheet(sheet).protection.as_ref().is_some_and(|p|
+                    !p.can(sheetcore::protection::ProtOp::FormatCells))
+                {
+                    return Err("工作表受保护，不能更改合并单元格");
+                }
                 edits.push(edit);
             }
         }

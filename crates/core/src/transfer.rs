@@ -1628,69 +1628,95 @@ impl CellTransferPlan {
         self.dst_col + dst_c_off
     }
 
-    /// Apply character formatting after writing cells. Ordinary OOXML runs live
-    /// outside Cell, so equal text can still be a formatting change. Walk only
-    /// sparse metadata and repeated rich coordinates, never the whole rectangle.
-    pub fn apply_copied_runs(&self, wb: &mut crate::Workbook, source: &CopiedRuns) {
-        use AttributeTransferMode::{Clear, Copy};
-        if !matches!(self.policy.rich_text, Copy | Clear)
-            || self.tile_height == 0 || self.tile_width == 0
-        {
-            return;
-        }
-        let sheet = wb.sheet_mut(self.dst_sheet);
-        if sheet.rich.is_empty() && source.is_empty() {
-            return;
-        }
+    fn runs_mask(&self) -> impl Fn(u32, u32) -> bool + '_ {
         // Skip-blank paste uses sorted, disjoint spans per row. Avoid scanning
         // the entire mask for each rich cell on a fragmented selection.
         let row_spans = self.write_mask.as_ref().is_some_and(|ranges| {
             ranges.iter().all(|rect| rect.0 == rect.2)
                 && ranges.is_sorted_by_key(|rect| (rect.0, rect.3))
         });
-        let writable = |r, c| self.write_mask.as_ref().is_none_or(|ranges| {
+        move |r, c| self.write_mask.as_ref().is_none_or(|ranges| {
             if row_spans {
                 let i = ranges.partition_point(|rect| (rect.0, rect.3) < (r, c));
                 ranges.get(i).is_some_and(|rect| rect.0 == r && rect.1 <= c)
             } else {
                 ranges.iter().any(|&(a,b,z,d)| (a..=z).contains(&r) && (b..=d).contains(&c))
             }
-        });
-        let copy = self.policy.rich_text == Copy;
-        let mut changed = false;
-        // Sheet::set can preserve existing runs when the literal is unchanged.
-        // A plain source or values-only paste must still remove those runs.
-        let stale: Vec<_> = sheet.rich.keys().copied().filter(|&(r,c)| {
+        })
+    }
+
+    fn transfers_runs(&self, sheet: &Sheet, source: &CopiedRuns) -> bool {
+        use AttributeTransferMode::{Clear, Copy};
+        matches!(self.policy.rich_text, Copy | Clear)
+            && self.tile_height > 0 && self.tile_width > 0
+            && (!sheet.rich.is_empty() || !source.is_empty())
+    }
+
+    fn stale_runs<'a>(
+        &'a self, sheet: &'a Sheet, source: &'a CopiedRuns, writable: &'a impl Fn(u32, u32) -> bool,
+    ) -> impl Iterator<Item = (u32, u32)> + 'a {
+        let copy = self.policy.rich_text == AttributeTransferMode::Copy;
+        sheet.rich.keys().copied().filter(move |&(r, c)| {
             let Some(i) = self.dst_rows.logical_of(r) else { return false };
             let Some(j) = c.checked_sub(self.dst_col).filter(|&j| j < self.dest_width()) else { return false };
-            let (i,j) = (i % self.tile_height, j % self.tile_width);
-            let key = if self.transpose { (j,i) } else { (i,j) };
-            writable(r,c) && (!copy || !source.contains_key(&key))
-        }).collect();
-        for key in stale {
-            sheet.rich.remove(&key);
-            changed = true;
-        }
-        if copy {
-            for (&(i,j), runs) in source.iter() {
-                let (i,j) = if self.transpose { (j,i) } else { (i,j) };
-                if i >= self.tile_height || j >= self.tile_width { continue; }
-                let text = crate::richtext::runs_text(runs);
-                for row in (i..self.dest_height()).step_by(self.tile_height as usize) {
-                    let r = self.dest_row_at(row);
-                    for col in (j..self.dest_width()).step_by(self.tile_width as usize) {
-                        let c = self.dest_col_at(col);
-                        if writable(r,c) && sheet.rich.get(&(r,c)) != Some(runs)
-                            && sheet.get_view(r,c).and_then(|cell| cell.literal_text())
-                                .is_some_and(|v| v.as_ref() == text.as_str())
-                        {
-                            sheet.rich.insert((r,c), runs.clone());
-                            changed = true;
-                        }
-                    }
+            let (i, j) = (i % self.tile_height, j % self.tile_width);
+            let key = if self.transpose { (j, i) } else { (i, j) };
+            writable(r, c) && (!copy || !source.contains_key(&key))
+        })
+    }
+
+    /// A true return from the visitor stops a preflight at its first change.
+    fn visit_incoming_runs(
+        &self, source: &CopiedRuns, writable: &impl Fn(u32, u32) -> bool,
+        mut visit: impl FnMut(u32, u32, &Vec<crate::richtext::RichRun>, &str) -> bool,
+    ) -> bool {
+        if self.policy.rich_text != AttributeTransferMode::Copy { return false; }
+        for (&(i, j), runs) in source.iter() {
+            let (i, j) = if self.transpose { (j, i) } else { (i, j) };
+            if i >= self.tile_height || j >= self.tile_width { continue; }
+            let text = crate::richtext::runs_text(runs);
+            for row in (i..self.dest_height()).step_by(self.tile_height as usize) {
+                let r = self.dest_row_at(row);
+                for col in (j..self.dest_width()).step_by(self.tile_width as usize) {
+                    let c = self.dest_col_at(col);
+                    if writable(r, c) && visit(r, c, runs, &text) { return true; }
                 }
             }
         }
+        false
+    }
+
+    /// The target text will be written later. Compare the projected runs
+    /// against the current ones, including removals on values-only paste.
+    pub fn changes_copied_runs(&self, sheet: &Sheet, source: &CopiedRuns) -> bool {
+        if !self.transfers_runs(sheet, source) { return false; }
+        let writable = self.runs_mask();
+        self.stale_runs(sheet, source, &writable).next().is_some()
+            || self.visit_incoming_runs(source, &writable, |r, c, runs, _| {
+                sheet.rich.get(&(r, c)) != Some(runs)
+            })
+    }
+
+    /// Apply character formatting after writing cells. Ordinary OOXML runs live
+    /// outside Cell, so equal text can still be a formatting change.
+    pub fn apply_copied_runs(&self, wb: &mut crate::Workbook, source: &CopiedRuns) {
+        let sheet = wb.sheet_mut(self.dst_sheet);
+        if !self.transfers_runs(sheet, source) { return; }
+        let writable = self.runs_mask();
+        let stale: Vec<_> = self.stale_runs(sheet, source, &writable).collect();
+        let mut changed = !stale.is_empty();
+        for key in stale {
+            sheet.rich.remove(&key);
+        }
+        self.visit_incoming_runs(source, &writable, |r, c, runs, text| {
+            if sheet.rich.get(&(r, c)) != Some(runs)
+                && sheet.get_view(r, c).and_then(|cell| cell.literal_text()).is_some_and(|v| v.as_ref() == text)
+            {
+                sheet.rich.insert((r, c), runs.clone());
+                changed = true;
+            }
+            false
+        });
         if changed {
             sheet.rich_dirty = true;
             sheet.bump_display_style_revision();

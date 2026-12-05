@@ -9,6 +9,47 @@ fn number(v: f64) -> Cell {
     }
 }
 
+#[test]
+fn m41_edit_and_sort_broadcast_only_authored_spill_inputs() {
+    use crate::cell_edit_ops::CellStyleHost;
+    use sheetcore::sync::ValueWire;
+
+    let env = TestEnv::new("m41-authored-broadcast");
+    let (mut host, mut guest) = sort_apps(&env);
+    host.wb.sheets[0].set(0, 2, Cell {
+        value: Value::Empty,
+        formula: Some("=SEQUENCE(4)".into()),
+    });
+    host.wb.sheets[0].set(3, 3, number(4.));
+    sheetcore::formula::recalc_all_force(&mut host.wb);
+    guest.wb.sheets[0] = host.wb.sheets[0].clone();
+    guest.wb.sheets[0].remove(3, 3);
+    guest.wb.calc_manual = true;
+    guest.doc.calc.manual_calc = true;
+    for r in 1..=3 {
+        assert_eq!(host.wb.sheet(0).get_f64(r, 2), Some(f64::from(r + 1)));
+        assert!(host.wb.sheet(0).authored_input(r, 2).is_none());
+    }
+
+    host.sync_local_cell_ops_live(0, &[(1, 2)]);
+    host.broadcast_peer_cell_ops(0, &[(2, 2)]);
+    let order = ((2, 2, 3, 3), false, vec![3, 2]);
+    assert!(host.broadcast_line_permutation(
+        0, order, [(3, 2, true), (3, 3, false)].into_iter(),
+    ).is_some());
+    let ops = &host.doc.collab.peer.as_ref().unwrap().cells;
+    let values = [(1, 2), (2, 2), (3, 2), (3, 3)]
+        .map(|(r, c)| ops.get(&(0, r, c)).unwrap().value.clone());
+    assert_eq!(values, [
+        ValueWire::Empty, ValueWire::Empty, ValueWire::Empty, ValueWire::Number(4.),
+    ]);
+    until(&mut host, &mut guest, |_, g| g.wb.sheet(0).get_f64(3, 3) == Some(4.));
+    for r in 1..=3 {
+        assert_eq!(guest.wb.sheet(0).get_f64(r, 2), Some(f64::from(r + 1)));
+        assert!(guest.wb.sheet(0).authored_input(r, 2).is_none());
+    }
+}
+
 fn invoices(wb: &mut Workbook) {
     for (r, id, amount) in [(2, 101., 100.), (3, 101., 990.), (4, 202., 2000.)] {
         wb.sheets[0].set(r, 0, number(id));

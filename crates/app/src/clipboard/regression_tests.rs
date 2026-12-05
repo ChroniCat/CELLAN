@@ -129,6 +129,352 @@ fn clipboard_data_validation_cut_undo_and_redo_are_atomic_across_sheets() {
     assert!(dv::find(&app.wb.sheet(1).dv, 5, 3).unwrap().same_rule(&strict));
 }
 
+fn protected_paste_fixture(ctx: &egui::Context, height: u32) -> (SheetApp, u16) {
+    use sheetcore::style::CellStyle;
+    crate::clear_test_clipboard();
+    let mut app = SheetApp::new_with_context(ctx, None);
+    let plain = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    let bold = app.wb.styles.intern(CellStyle { locked: false, bold: true, ..Default::default() });
+    let sh = app.wb.sheet_mut(0);
+    sh.set_col_style(0, plain);
+    sh.set_col_style(2, plain);
+    sh.set(0, 0, number(11.0));
+    sh.set(height - 1, 0, number(22.0));
+    sh.set_style(height - 1, 0, bold);
+    sh.set(0, 2, number(77.0));
+    sh.set(height - 1, 2, number(88.0));
+    // Keep the style change representable for whole-column undo as well.
+    sh.set_style(height - 1, 2, plain);
+    app.sel = (0, 0);
+    app.sel_end = (height - 1, 0);
+    app.clip_copy(false, ctx);
+    app.sel = (0, 2);
+    app.sel_end = app.sel;
+    app.wb.sheet_mut(0).protection = Some(Default::default());
+    app.wb.dirty = false;
+    (app, plain)
+}
+
+fn assert_protected_paste_unchanged(app: &SheetApp, height: u32, plain: u16) {
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.value(0, 2), Value::Number(77.0), "{}", app.status);
+    assert_eq!(sh.value(height - 1, 2), Value::Number(88.0));
+    assert_eq!(sh.style_of(height - 1, 2), plain, "{}", app.status);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(!app.wb.dirty);
+    assert!(app.status.contains("受保护"), "{}", app.status);
+}
+
+#[test]
+fn m41_paste_permission_rich_only_change_requires_format_cells() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::{richtext::RichRun, style::CellStyle};
+
+    let _env = TestEnv::new("m41-perm-rich");
+    let ctx = egui::Context::default();
+    let text = |s: &str| Cell { value: Value::text(s), formula: None };
+    let runs = vec![RichRun { bold: true, ..RichRun::plain("a") }, RichRun::plain("b")];
+    for path in ["ordinary", "special", "wps", "sparse", "column"] {
+        crate::clear_test_clipboard();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+        let sh = app.wb.sheet_mut(0);
+        sh.set_col_style(0, unlocked);
+        sh.set_col_style(2, unlocked);
+        sh.set(0, 0, text("ab"));
+        sh.set(0, 2, text("ab"));
+        sh.rich.insert((0, 0), runs.clone());
+        app.sel = (0, 0);
+        app.sel_end = if path == "sparse" { (4096, 0) } else { app.sel };
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 2);
+        app.sel_end = app.sel;
+        app.wb.sheet_mut(0).protection = Some(Default::default());
+        app.wb.dirty = false;
+        let stamp = app.clipboard.clip_stamp.clone();
+        match path {
+            "special" => {
+                app.dialogs.cell_sheet.ps_kind = 0;
+                app.paste_special_apply_text(&ctx, stamp);
+            }
+            "wps" => app.apply_wps_paste_variant_rich(PasteMode::ValuesSourceFmt, stamp, None),
+            "column" => app.paste_full_columns(&app.wb.clone(), 0, 0, false),
+            _ => app.clip_paste(false, stamp),
+        }
+        assert_protected_rich_denial(&app, path);
+        if path != "ordinary" { continue; }
+
+        // A rich source alone must not block value transfer to a plain target.
+        app.wb.sheet_mut(0).set(0, 2, text("old"));
+        app.clip_paste(true, app.clipboard.clip_stamp.clone());
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("ab"));
+        assert!(!app.wb.sheet(0).rich.contains_key(&(0, 2)));
+        let depth = app.undo.depth();
+        app.reapply_last_paste(0);
+        assert!(app.status.contains("受保护"), "{}", app.status);
+        assert_eq!(app.undo.depth(), depth);
+        assert_eq!(app.editor.last_paste.as_ref().unwrap().mode, 1);
+        assert!(!app.wb.sheet(0).rich.contains_key(&(0, 2)));
+
+        // Matching runs need no permission, but stripping them does.
+        app.wb.sheet_mut(0).rich.insert((0, 2), runs.clone());
+        app.clip_paste(false, app.clipboard.clip_stamp.clone());
+        assert!(!app.status.contains("受保护"), "{}", app.status);
+        app.clip_paste(true, app.clipboard.clip_stamp.clone());
+        assert!(app.status.contains("受保护"), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 2)), Some(&runs));
+    }
+}
+
+fn assert_protected_rich_denial(app: &SheetApp, path: &str) {
+    assert!(app.status.contains("受保护"), "{path}: {}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("ab"));
+    assert!(!app.wb.sheet(0).rich.contains_key(&(0, 2)), "{path}");
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn m41_paste_permission_dense_rejects_batch_but_allows_values_and_same_styles() {
+    let _env = TestEnv::new("m41-perm-dense");
+    let ctx = egui::Context::default();
+    let (mut app, plain) = protected_paste_fixture(&ctx, 2);
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
+    assert_protected_paste_unchanged(&app, 2, plain);
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(22.0));
+    assert_eq!(app.wb.sheet(0).style_of(1, 2), plain);
+    assert!(app.apply_undo(false));
+    let bold = app.wb.sheet(0).style_of(1, 0);
+    app.wb.sheet_mut(0).set_style(1, 2, bold);
+    app.sel = (0, 2);
+    app.sel_end = app.sel;
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(22.0), "{}", app.status);
+}
+
+#[test]
+fn m41_paste_permission_special_checks_actual_format_and_skipped_blanks() {
+    let _env = TestEnv::new("m41-perm-special");
+    let ctx = egui::Context::default();
+    let (mut app, plain) = protected_paste_fixture(&ctx, 2);
+    app.dialogs.cell_sheet.ps_kind = 3;
+    app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
+    assert_protected_paste_unchanged(&app, 2, plain);
+    app.dialogs.cell_sheet.ps_kind = 6;
+    app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(22.0), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).style_of(1, 2), plain);
+    app.wb.sheet_mut(0).set(1, 0, Cell::default());
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_copy(false, &ctx);
+    app.sel = (0, 2);
+    app.sel_end = app.sel;
+    app.wb.sheet_mut(0).set(0, 2, number(99.0));
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_skip_blanks = true;
+    app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(11.0), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).style_of(1, 2), plain);
+}
+
+#[test]
+fn m41_paste_permission_deferred_and_streaming_do_not_clear_before_denial() {
+    let _env = TestEnv::new("m41-perm-deferred");
+    let ctx = egui::Context::default();
+    for height in [4097, 16_385] {
+        let (mut app, plain) = protected_paste_fixture(&ctx, height);
+        assert!(app.clipboard.clip.as_ref().unwrap().deferred.is_some());
+        app.clip_paste(false, app.clipboard.clip_stamp.clone());
+        assert_protected_paste_unchanged(&app, height, plain);
+        app.clip_paste(true, app.clipboard.clip_stamp.clone());
+        assert_eq!(app.wb.sheet(0).value(height - 1, 2), Value::Number(22.0), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).style_of(height - 1, 2), plain);
+    }
+}
+
+#[test]
+fn m41_paste_permission_wps_and_badge_keep_the_accepted_paste() {
+    use crate::wps_menus::PasteMode;
+    let _env = TestEnv::new("m41-perm-badge");
+    let ctx = egui::Context::default();
+    let (mut app, plain) = protected_paste_fixture(&ctx, 2);
+    app.apply_wps_paste_variant_rich(PasteMode::ValuesSourceFmt, app.clipboard.clip_stamp.clone(), None);
+    assert_protected_paste_unchanged(&app, 2, plain);
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
+    let depth = app.undo.depth();
+    app.reapply_last_paste(0);
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(22.0));
+    assert_eq!(app.wb.sheet(0).style_of(1, 2), plain);
+    assert_eq!(app.undo.depth(), depth);
+    assert_eq!(app.editor.last_paste.as_ref().unwrap().mode, 1);
+    assert!(app.status.contains("受保护"), "{}", app.status);
+    app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
+    app.reapply_last_paste(0);
+    assert_eq!(app.wb.sheet(0).style_of(1, 2), app.wb.sheet(0).style_of(1, 0));
+}
+
+#[test]
+fn m41_paste_permission_format_only_respects_locked_hidden_cells() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::style::CellStyle;
+    let _env = TestEnv::new("m41-perm-format-only");
+    let ctx = egui::Context::default();
+    for special in [true, false] {
+        let (mut app, _) = protected_paste_fixture(&ctx, 2);
+        let locked = app.wb.styles.intern(CellStyle { locked: true, hidden: true, ..Default::default() });
+        let sh = app.wb.sheet_mut(0);
+        sh.protection.as_mut().unwrap().perms.format_cells = true;
+        sh.set_style(1, 2, locked);
+        sh.set(1, 2, formula("=42"));
+        if special {
+            app.dialogs.cell_sheet.ps_kind = 3;
+            app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
+        } else {
+            app.apply_wps_paste_variant_rich(PasteMode::Formats, app.clipboard.clip_stamp.clone(), None);
+        }
+        let sh = app.wb.sheet(0);
+        let style = app.wb.styles.get(sh.style_of(1, 2));
+        assert!(style.bold && style.locked && style.hidden, "{}", app.status);
+        assert_eq!(sh.formula_of(1, 2), Some("=42"));
+        let depth = app.undo.depth();
+        app.sel = (0, 2);
+        app.sel_end = app.sel;
+        app.clip_paste(true, app.clipboard.clip_stamp.clone());
+        assert_eq!(app.undo.depth(), depth);
+        assert_eq!(app.wb.sheet(0).formula_of(1, 2), Some("=42"));
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(77.0));
+    }
+}
+
+#[test]
+fn m41_paste_permission_external_formats_do_not_commit_cells_or_merges() {
+    use crate::office_clipboard::{OfficeBlock, OfficeCell};
+    let _env = TestEnv::new("m41-perm-office");
+    let ctx = egui::Context::default();
+    let (mut app, plain) = protected_paste_fixture(&ctx, 2);
+    let block = OfficeBlock {
+        rows: vec![
+            vec![OfficeCell { text: "11".into(), ..Default::default() }],
+            vec![OfficeCell { text: "22".into(), bold: true, ..Default::default() }],
+        ],
+    };
+    let initial_styles = app.wb.styles.len();
+    assert!(app.paste_office_block(&block));
+    assert_protected_paste_unchanged(&app, 2, plain);
+    assert_eq!(app.wb.styles.len(), initial_styles);
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.paste_special_apply_rich(&ctx, Some("external".into()),
+        Some(crate::office_clipboard::RichClipboard::Block(block)));
+    assert_protected_paste_unchanged(&app, 2, plain);
+    assert_eq!(app.wb.styles.len(), initial_styles);
+    let xml = r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+        <Styles><Style ss:ID="s1"><Font ss:Bold="1"/></Style></Styles>
+        <Worksheet><Table><Row><Cell ss:StyleID="s1" ss:MergeDown="1"><Data ss:Type="Number">11</Data></Cell></Row>
+        <Row/></Table></Worksheet></Workbook>"#;
+    let sparse = sheetcore::clipboard_xmlss::parse_sparse_ext(xml, false).unwrap();
+    assert!(app.paste_sparse_xmlss_ext(&sparse, false));
+    assert_protected_paste_unchanged(&app, 2, plain);
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert_eq!(app.wb.styles.len(), initial_styles);
+}
+
+#[test]
+fn m41_paste_permission_cut_checks_source_format_before_clearing() {
+    let _env = TestEnv::new("m41-perm-cut");
+    let ctx = egui::Context::default();
+    let (mut app, _) = protected_paste_fixture(&ctx, 2);
+    app.wb.sheets.push(Sheet::new("Destination"));
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_copy(true, &ctx);
+    app.switch_sheet_view(1);
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(22.0), "{}", app.status);
+    assert_eq!(app.wb.sheet(1).value(1, 0), Value::Empty);
+    assert!(app.clipboard.clip.as_ref().is_some_and(|clip| clip.cut));
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(app.status.contains("受保护"), "{}", app.status);
+}
+
+#[test]
+fn m41_paste_permission_wps_width_change_is_checked_before_cell_writes() {
+    use crate::wps_menus::PasteMode;
+    let _env = TestEnv::new("m41-perm-width");
+    let ctx = egui::Context::default();
+    let (mut app, plain) = protected_paste_fixture(&ctx, 2);
+    let sh = app.wb.sheet_mut(0);
+    sh.protection.as_mut().unwrap().perms.format_cells = true;
+    let original = sh.cols.size(2);
+    sh.cols.set(0, original + 30.0);
+    app.apply_wps_paste_variant_rich(PasteMode::ColWidths, app.clipboard.clip_stamp.clone(), None);
+    assert_protected_paste_unchanged(&app, 2, plain);
+    assert_eq!(app.wb.sheet(0).cols.size(2), original);
+    app.wb.sheet_mut(0).cols.set(0, original);
+    app.apply_wps_paste_variant_rich(PasteMode::ColWidths, app.clipboard.clip_stamp.clone(), None);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(11.0), "{}", app.status);
+}
+
+#[test]
+fn m41_paste_permission_sparse_styles_use_effective_cross_book_ids() {
+    use sheetcore::style::CellStyle;
+    use sheetcore::transfer::{CellTransferPlan, CellTransferPolicy, MappedRows, TransferOpKind};
+
+    let _env = TestEnv::new("m41-perm-style-map");
+    let mut source = sheetcore::Workbook::new_blank();
+    let mut dest = sheetcore::Workbook::new_blank();
+    let bold = CellStyle { bold: true, locked: false, ..Default::default() };
+    let italic = CellStyle { italic: true, locked: false, ..Default::default() };
+    let sb = source.styles.intern(bold.clone());
+    let si = source.styles.intern(italic.clone());
+    let di = dest.styles.intern(italic);
+    let db = dest.styles.intern(bold);
+    assert_eq!(sb, di);
+    assert_ne!(sb, db);
+    let rect = (2, 1, 4, 2);
+    let mut plan = CellTransferPlan::for_rect_transfer(
+        CellTransferPolicy::for_op(TransferOpKind::PasteAll), 0, rect, (8, 5),
+    ).unwrap();
+    plan.dst_rows = MappedRows::from_explicit_rows(&[8, 10, 11]);
+    let src = source.sheet_mut(0);
+    src.set_col_style(1, sb);
+    src.set_row_style(3, si);
+    src.set_style(4, 1, si);
+    let dst = dest.sheet_mut(0);
+    dst.set_col_style(5, db);
+    dst.set_row_style(10, di);
+    dst.set_style(11, 5, di);
+    dst.set_style(9, 6, di); // filtered out
+    let changed = |dest: &sheetcore::Workbook, streaming| {
+        super::format_access::deferred_styles_change(
+            dest.sheet(0), &dest.styles, &source, rect, &plan, streaming,
+        )
+    };
+    for streaming in [true, false] {
+        assert!(!changed(&dest, streaming));
+    }
+    dest.sheet_mut(0).set_col_style(5, di);
+    for streaming in [true, false] {
+        assert!(changed(&dest, streaming));
+    }
+}
+
+#[test]
+fn m41_paste_permission_whole_column_checks_the_changed_styles() {
+    let _env = TestEnv::new("m41-perm-column");
+    let ctx = egui::Context::default();
+    let (mut app, plain) = protected_paste_fixture(&ctx, 2);
+    let source = app.wb.clone();
+    app.paste_full_columns(&source, 0, 0, false);
+    assert_protected_paste_unchanged(&app, 2, plain);
+    app.paste_full_columns(&source, 0, 0, true);
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(22.0));
+    assert_eq!(app.wb.sheet(0).style_of(1, 2), plain);
+}
+
 #[test]
 fn clipboard_data_validation_protection_and_room_preflight_precede_cell_writes() {
     use sheetcore::dv::{DataValidation, DvKind};
