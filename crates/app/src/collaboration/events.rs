@@ -1345,7 +1345,7 @@ impl SheetApp {
                                         continue;
                                     }
                                     if want_rev {
-                                        let cur = sheet.get(op.row, op.col);
+                                        let cur = sheet.authored_input(op.row, op.col);
                                         let changed = match cur.as_deref() {
                                             Some(b) => {
                                                 b.value != new_cell.value
