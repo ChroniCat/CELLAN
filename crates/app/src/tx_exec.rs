@@ -1271,6 +1271,56 @@ impl SheetApp {
             self.load_sheet_view(self.wb.sheets.len() - 1);
         }
     }
+
+    // --- M5.3a Paste/Cut commit exits ---
+
+    /// Commit a pre-applied paste/cut `Action` with optional notes/hyperlinks and
+    /// `MoveReferences` (cross-sheet formula/name/chart/CF/DV/rich-run relocation)
+    /// through the unified app commit funnel.
+    ///
+    /// Guarantees:
+    /// - True no-op (`action.is_empty() && notes.is_none() && refs.is_empty()`) leaves
+    ///   `self.undo`, `self.wb.dirty`, `self.doc_gen`, `self.tasks.last_edit`, and caches
+    ///   untouched.
+    /// - Records per-sheet revision deltas when `record_revision` is true, pushes via
+    ///   `self.undo.push_with_move_references`, and drives unified post-mutation side
+    ///   effects (`wb.dirty`, `doc_gen`, `tasks.last_edit`, render caches, recalculation).
+    pub(crate) fn commit_move_references_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        refs: sheetcore::undo::MoveReferences,
+        record_revision: bool,
+        recalc: RecalcScope,
+        invalidate_render_caches: bool,
+    ) -> Option<u64> {
+        let notes = notes.filter(|n| !n.is_empty());
+        if action.is_empty() && notes.is_none() && refs.is_empty() {
+            return None;
+        }
+        let label = action.label.clone();
+        let revision_deltas = if record_revision && !action.deltas.is_empty() {
+            action.deltas.clone()
+        } else {
+            Vec::new()
+        };
+        let before_id = self.undo.top_undo_id();
+        self.undo.push_with_move_references(action, notes, refs);
+        let after_id = self.undo.top_undo_id();
+        let effects = TxEffects {
+            invalidate_deps: matches!(recalc, RecalcScope::Full),
+            recalc,
+            invalidate_render_caches,
+            revision_deltas,
+            ..TxEffects::default()
+        };
+        self.apply_tx_effects(&label, &effects);
+        if after_id != before_id {
+            after_id
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

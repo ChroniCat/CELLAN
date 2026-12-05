@@ -193,8 +193,7 @@ impl PasteRunHistory {
         } else {
             let mut refs = sheetcore::undo::MoveReferences::default();
             refs.install_cut_rich(&mut app.wb, changes);
-            app.record_revision(label, &deltas);
-            app.undo.push_with_move_references(
+            app.commit_move_references_tx(
                 sheetcore::undo::Action {
                     label: label.into(),
                     deltas,
@@ -209,6 +208,9 @@ impl PasteRunHistory {
                 },
                 None,
                 refs,
+                true,
+                sheetcore::tx::RecalcScope::None,
+                true,
             );
         }
     }

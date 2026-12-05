@@ -2,7 +2,6 @@
 
 use crate::{SheetApp, office_clipboard};
 use eframe::egui;
-use sheetcore::cell_name;
 use sheetcore::transfer::{
     CellTransferPlan, CellTransferPolicy, SourceAxis, TilingOutcome, TransferExecutionStrategy,
     TransferOpKind, resolve_tiling,
@@ -306,9 +305,7 @@ impl SheetApp {
                         self.status = "不能粘贴覆盖数据透视表区域".into();
                         return;
                     }
-                    if !self.write_preflight(&[], "选择性粘贴")
-                        || !self.can_paste_validations_for_paste(true)
-                    {
+                    if !self.can_paste_validations_for_paste(true) {
                         return;
                     }
                     let carry_dv = self
@@ -320,29 +317,12 @@ impl SheetApp {
                         self.status = "所选来源和目标均不包含数据验证".into();
                         return;
                     }
-                    let site = self.net.as_ref().map_or(0, |n| n.site);
-                    let now = self.lock_now();
+                    let mut req = crate::tx_exec::AccessRequirements::for_sheet(si_cur);
                     for &(vr1, vr2) in &vis_intervals {
-                        let rect = (vr1, sel_c1, vr2, sel_c2);
-                        let conflict = self
-                            .net
-                            .as_ref()
-                            .and_then(|n| n.host_lock_conflict_rect(si_cur, rect))
-                            .map(|(_, name, r, c)| (name, r, c))
-                            .or_else(|| {
-                                self.doc
-                                    .collab
-                                    .locks
-                                    .conflicts_rect(si_cur, rect.0, rect.1, rect.2, rect.3, site, now)
-                                    .map(|((r, c), h)| (h.name.clone(), r, c))
-                            });
-                        if let Some((name, r, c)) = conflict {
-                            self.status = format!(
-                                "{name} 正在编辑 {}，不能选择性粘贴数据验证",
-                                cell_name(r, c)
-                            );
-                            return;
-                        }
+                        req = req.with_content_rect((vr1, sel_c1, vr2, sel_c2));
+                    }
+                    if self.preflight_access(&req, "选择性粘贴数据验证").is_err() {
+                        return;
                     }
                     let room_original = self.room_paste_original(true);
                     let before_dv = self.wb.sheet(si_cur).dv.clone();
@@ -451,15 +431,6 @@ impl SheetApp {
                 matrix[i].get((c - c0) as usize).is_some_and(|(cell, _)| !cell.is_blank())
             });
         }
-        let allowed = if policy.op == TransferOpKind::PasteFormats {
-            self.write_preflight_op(&keys, "粘贴单元格格式", sheetcore::protection::ProtOp::FormatCells)
-        } else {
-            self.write_preflight(&keys, "选择性粘贴")
-                && self.paste_matrix_formats_allowed(&matrix, &mapped_rows, c0, policy.style, skip_blanks, Some(&paste_styles))
-        };
-        if !allowed {
-            return;
-        }
         let sh = self.wb.sheet(si_cur);
         let source_cf = use_internal
             && policy.writes_conditional_format()
@@ -470,7 +441,7 @@ impl SheetApp {
             && (!self.clipboard.clip_dv.is_empty() || !sh.dv.is_empty());
         let carry_runs = self.dialogs.cell_sheet.ps_op == 0 && policy.writes_cells()
             && declarations.touches_runs(sh, &keys, !policy.strips_rich_text());
-        let mask = (self.dialogs.cell_sheet.ps_skip_blanks && (source_cf || source_dv || carry_runs)).then(|| {
+        let mask = (skip_blanks && (source_cf || source_dv || carry_runs)).then(|| {
             let mut ranges = Vec::new();
             for (i, row) in matrix.iter().enumerate() {
                 let r = mapped_rows.at(i as u32);
@@ -502,12 +473,38 @@ impl SheetApp {
             mapped_rows,
             c0,
             self.dialogs.cell_sheet.ps_transpose,
-            self.dialogs.cell_sheet.ps_skip_blanks,
+            skip_blanks,
             mask,
         );
-        let carry_cf = source_cf && self.clipboard.clip_cf.touches_plan(&sh.cf, &plan);
-        let carry_dv = source_dv && self.clipboard.clip_dv.touches_plan(sh, &plan);
-        if carry_runs && !self.copied_runs_allowed(&plan) { return; }
+        let carry_cf = source_cf && self.clipboard.clip_cf.touches_plan(&self.wb.sheet(si_cur).cf, &plan);
+        let carry_dv = source_dv && self.clipboard.clip_dv.touches_plan(self.wb.sheet(si_cur), &plan);
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si_cur);
+        let preflight_label = if policy.op == TransferOpKind::PasteFormats {
+            req.format_cell_coords = keys.clone();
+            "粘贴单元格格式"
+        } else {
+            req.content_cells = keys.clone();
+            let style_changes = policy.style.writes_destination()
+                && self.needs_format_cells_permission(si_cur, |sheet, _| {
+                    super::format_access::matrix_changes(
+                        sheet,
+                        &paste_styles,
+                        &matrix,
+                        &plan.dst_rows,
+                        c0,
+                        policy.style,
+                        skip_blanks,
+                    )
+                });
+            let run_changes = carry_runs && self.needs_copied_runs_permission(&plan);
+            if style_changes || run_changes {
+                req = req.with_format_cells();
+            }
+            "选择性粘贴"
+        };
+        if !self.preflight_paste_access(&req, preflight_label) {
+            return;
+        }
         if !self.can_paste_rules(carry_cf)
             || !self.can_paste_validations_for_paste(
                 carry_dv || policy.op == TransferOpKind::PasteValidation,
@@ -822,6 +819,7 @@ impl SheetApp {
         } else {
             sheetcore::undo::NoteUndoEdit::default()
         };
+        let undo_id_before = self.undo.top_undo_id();
         if comments_only {
             if !note_undo.is_empty() || !thread_undo.is_empty() {
                 self.broadcast_comment_diffs(si_cur, &note_undo, &thread_undo);
@@ -851,15 +849,21 @@ impl SheetApp {
                 self.submit_room_paste(original, false, false);
                 return;
             }
-            self.commit_cow_batch_tx("选择性粘贴", si_cur, &before, (si_cur, r0, c0), sheetcore::tx::RecalcScope::None, true);
+            self.commit_cow_batch_tx(
+                "选择性粘贴",
+                si_cur,
+                &before,
+                (si_cur, r0, c0),
+                sheetcore::tx::RecalcScope::None,
+                true,
+            );
         } else if !policy.is_metadata_only() {
             before_runs.complete_deltas(&self.wb, txn.iter());
             let changes = sheetcore::undo::finish(txn, self.wb.sheet(si_cur));
-            let undo_before = self.undo.depth().0;
             before_runs.record(self, "选择性粘贴", changes);
             if !pasted_all_note_edit.is_empty() {
                 self.broadcast_note_undo_edit(&pasted_all_note_edit);
-                if self.undo.depth().0 > undo_before {
+                if self.undo.top_undo_id() != undo_id_before {
                     self.undo.attach_notes_to_last(pasted_all_note_edit);
                 } else {
                     let notes = pasted_all_note_edit
@@ -888,20 +892,20 @@ impl SheetApp {
                 }
             }
         }
-        if !policy.writes_cells() && policy.writes_styles() && !wire_styles.is_empty() {
-            // Per-cell undo ownership follows the cell operation, including format-only edits.
-            let owners: Vec<_> = wire_styles.iter().map(|(r, c, _)| (si_cur, *r, *c)).collect();
-            self.broadcast_cells(&owners);
-        }
-        self.queue_or_broadcast_style(si_cur, wire_styles);
-        if !touched.is_empty() {
-            self.recalc_and_broadcast(&touched);
+        let committed = self.undo.top_undo_id() != undo_id_before;
+        if committed {
+            if !policy.writes_cells() && policy.writes_styles() && !wire_styles.is_empty() {
+                // Per-cell undo ownership follows the cell operation, including format-only edits.
+                let owners: Vec<_> = wire_styles.iter().map(|(r, c, _)| (si_cur, *r, *c)).collect();
+                self.broadcast_cells(&owners);
+            }
+            self.queue_or_broadcast_style(si_cur, wire_styles);
+            if !touched.is_empty() {
+                self.recalc_and_broadcast(&touched);
+            }
         }
         self.editor.last_paste = None;
         self.sel_end = (target_last_row, c0 + cols - 1);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.tasks.last_edit = Some(std::time::Instant::now());
         self.status = format!("已选择性粘贴 {rows} 行 × {cols} 列");
     }
 }

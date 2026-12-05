@@ -252,11 +252,13 @@ impl SheetApp {
         }
         let use_cow = self.net.is_none() && !self.doc.collab.room_lost && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64;
         let keys = if use_cow { Vec::new() } else { dest_rows.keys(c0, target_rect.3) };
-        if !dest_rows.preflight(self, si, c0, target_rect.3, &keys, "从 Excel 粘贴") {
-            return true;
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+        if !use_cow {
+            req.content_cells = keys.clone();
         }
+        dest_rows.append_content_rects(&mut req, c0, target_rect.3);
         let date_system = self.wb.date_system;
-        if !self.paste_formats_allowed(si, |sh, styles| {
+        if self.needs_format_cells_permission(si, |sh, styles| {
             let mut preview = styles.clone();
             placements.iter().any(|&(ri, ci, rr, cc)| {
                 let cell = &block.rows[ri][ci];
@@ -275,12 +277,14 @@ impl SheetApp {
                 OfficeStyleKey::from_cell(base, cell).resolve(&mut preview).unwrap_or(base) != old
             })
         }) {
+            req = req.with_format_cells();
+        }
+        if !self.preflight_paste_access(&req, "从 Excel 粘贴") {
             return true;
         }
         let logical_target = (r0, c0, target_rect.2, target_rect.3);
-        let merge_edit = match self.paste_merge_edit(logical_target, &incoming, None, Some(&dest_rows)) {
-            Ok(edit) => edit,
-            Err(message) => { self.status = message.into(); return true; }
+        let Some(merge_edit) = self.paste_merge_edit(logical_target, &incoming, None, Some(&dest_rows)) else {
+            return true;
         };
         let before_cow = use_cow.then(|| self.wb.sheet(si).clone());
         let mut added_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -435,26 +439,46 @@ impl SheetApp {
         }
 
         // Constants are precedents too. Replacing a formula also removes its old edges.
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.tasks.last_edit = Some(std::time::Instant::now());
         if let Some(before_sheet) = before_cow {
-            self.undo
-                .push_cow_batch("从 Excel 粘贴", si, &before_sheet, self.wb.sheet(si), (si, r0, c0));
-            self.wb.calc_manual |= self.doc.calc.manual_calc;
-            self.recalc_all_and_deps_adaptive();
+            self.commit_cow_batch_tx(
+                "从 Excel 粘贴",
+                si,
+                &before_sheet,
+                (si, r0, c0),
+                sheetcore::tx::RecalcScope::Full,
+                merge_edit.is_some(),
+            );
             std::thread::spawn(move || drop(before_sheet));
         } else {
             self.fast_recalc_cells(&touched);
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+            let has_merge = merge_edit.is_some();
             if self.net.is_some() || self.doc.collab.room_lost {
                 let style_keys: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                     .map(|d| (d.sheet, d.row, d.col)).collect();
                 self.broadcast_cell_styles(&style_keys);
             }
-            self.record_deltas_and_merges("从 Excel 粘贴", deltas, merge_edit);
-            self.broadcast_cells(&touched);
+            let committed = self.commit_cell_action_tx(
+                sheetcore::undo::Action {
+                    label: "从 Excel 粘贴".into(),
+                    deltas,
+                    merges: merge_edit,
+                    focus: (si, r0, c0),
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    pictures: None,
+                    shapes: None,
+                    refresh_sizes: None,
+                },
+                true,
+                sheetcore::tx::RecalcScope::None,
+                has_merge,
+            );
+            if committed.is_some() && !touched.is_empty() {
+                self.broadcast_cells(&touched);
+            }
         }
-        self.wb.dirty = true;
         self.editor.last_paste = None;
         self.sel_end = (target_rect.2, target_rect.3);
         self.status = format!("已粘贴 Excel 区域 {rows} 行 × {cols} 列（含格式与合并）");

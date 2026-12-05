@@ -85,23 +85,13 @@ impl PasteRows {
         }
     }
 
-    pub(super) fn preflight(
+    pub(super) fn append_content_rects(
         &self,
-        app: &mut SheetApp,
-        si: usize,
+        req: &mut crate::tx_exec::AccessRequirements,
         left: u32,
         right: u32,
-        keys: &[(u32, u32)],
-        label: &str,
-    ) -> bool {
-        if self.inner.runs().len() == 1 {
-            let run = self.inner.runs()[0];
-            return app.check_sparse_rect_preflight(si, (run.phys_start, left, run.phys_end, right), keys, label);
-        }
-        app.write_preflight_on(si, keys, label)
-            && self
-                .rects(left, right)
-                .all(|rect| app.check_sparse_rect_preflight(si, rect, &[], label))
+    ) {
+        req.content_rects.extend(self.rects(left, right));
     }
 }
 
@@ -244,19 +234,23 @@ impl SheetApp {
             sheetcore::undo::COW_BATCH_THRESHOLD,
             true,
         ) == TransferExecutionStrategy::CowBatch;
-        if !clip_cut && !self.copied_runs_allowed(&plan) { return; }
-        if policy.writes_styles() && !self.paste_formats_allowed(si, |dest, styles| {
-            super::format_access::deferred_styles_change(
-                dest, styles, range.book(), clip_rect, &plan, streaming_cow,
-            )
-        }) {
-            return;
-        }
+        let target_format_needed = (!clip_cut && self.needs_copied_runs_permission(&plan))
+            || (policy.writes_styles()
+                && self.needs_format_cells_permission(si, |dest, styles| {
+                    super::format_access::deferred_styles_change(
+                        dest, styles, range.book(), clip_rect, &plan, streaming_cow,
+                    )
+                }));
         // Fast streaming CoW batch path for non-collab huge deferred pastes:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
         if streaming_cow {
-            if !dest_rows.preflight(self, si, c, target_rect.3, &[], "粘贴") {
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+            dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            if target_format_needed {
+                req = req.with_format_cells();
+            }
+            if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
             let (sr1, sc1, sr2, sc2) = clip_rect;
@@ -280,13 +274,10 @@ impl SheetApp {
             let merge_edit = if !policy.writes_merges() {
                 None
             } else {
-                match self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) {
-                    Ok(edit) => edit,
-                    Err(message) => {
-                        self.status = message.into();
-                        return;
-                    }
-                }
+                let Some(edit) = self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) else {
+                    return;
+                };
+                edit
             };
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
@@ -539,14 +530,15 @@ impl SheetApp {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
-            self.undo
-                .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
+            self.commit_cow_batch_tx(
+                label,
+                si,
+                &before_sheet,
+                (si, r, c),
+                sheetcore::tx::RecalcScope::Full,
+                carry_cf || carry_dv || merge_edit.is_some(),
+            );
             self.editor.last_paste = None;
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.tasks.last_edit = Some(std::time::Instant::now());
-            self.wb.calc_manual |= self.doc.calc.manual_calc;
-            self.recalc_all_and_deps_adaptive();
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             std::thread::spawn(move || drop(before_sheet));
             return;
@@ -566,7 +558,12 @@ impl SheetApp {
             && (sparse_entries.len() > sheetcore::undo::COW_BATCH_THRESHOLD
                 || u64::from(h) * u64::from(w) > sheetcore::undo::COW_BATCH_THRESHOLD as u64)
         {
-            if !dest_rows.preflight(self, si, c, target_rect.3, &[], "粘贴") {
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+            dest_rows.append_content_rects(&mut req, c, target_rect.3);
+            if target_format_needed {
+                req = req.with_format_cells();
+            }
+            if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
             let (sr1, sc1, _, _) = clip_rect;
@@ -590,13 +587,10 @@ impl SheetApp {
             let merge_edit = if !policy.writes_merges() {
                 None
             } else {
-                match self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) {
-                    Ok(edit) => edit,
-                    Err(message) => {
-                        self.status = message.into();
-                        return;
-                    }
-                }
+                let Some(edit) = self.paste_merge_edit(target_rect, &pasted_merges, None, Some(&dest_rows)) else {
+                    return;
+                };
+                edit
             };
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
@@ -658,14 +652,15 @@ impl SheetApp {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
-            self.undo
-                .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r, c));
+            self.commit_cow_batch_tx(
+                label,
+                si,
+                &before_sheet,
+                (si, r, c),
+                sheetcore::tx::RecalcScope::Full,
+                carry_cf || carry_dv || merge_edit.is_some(),
+            );
             self.editor.last_paste = None;
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.tasks.last_edit = Some(std::time::Instant::now());
-            self.wb.calc_manual |= self.doc.calc.manual_calc;
-            self.recalc_all_and_deps_adaptive();
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             std::thread::spawn(move || drop(before_sheet));
             return;
@@ -719,18 +714,44 @@ impl SheetApp {
             }
         }
         let target_keys: Vec<(u32, u32)> = target_coord_set.iter().copied().collect();
-        if !dest_rows.preflight(self, si, c, target_rect.3, &target_keys, "粘贴") {
-            return;
+        let rewrites = movement.as_ref().map_or_else(Vec::new, |m|
+            m.external_formulas(&self.wb, si, (target_rect.2,target_rect.3)));
+        let mut move_refs = movement.as_ref().map_or_else(Default::default, |m| m.workbook_references(&self.wb));
+        let cut_links = movement.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
+        let cut_rich = movement.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
+
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+        req.content_cells = target_keys.clone();
+        dest_rows.append_content_rects(&mut req, c, target_rect.3);
+        let cut_rich_dst = cut_rich
+            .iter()
+            .any(|e| e.sheet == si && e.before_runs != e.after_runs);
+        if target_format_needed
+            || (cut_rich_dst && self.needs_format_cells_permission(si, |_, _| true))
+        {
+            req = req.with_format_cells();
         }
         if let Some((src_si, ref src_keys)) = cut_keys {
-            if !self.cut_source_formats_allowed(src_si, src_keys, &plan) {
-                return;
-            }
-            if !clip_filtered {
-                if !self.check_sparse_rect_preflight(src_si, clip_rect, src_keys, "剪切") {
-                    return;
-                }
-            } else if !self.write_preflight_on(src_si, src_keys, "剪切") {
+            let cut_rich_src = cut_rich
+                .iter()
+                .any(|e| e.sheet == src_si && e.before_runs != e.after_runs);
+            let src_fmt_needed = self.needs_cut_source_formats_permission(src_si, src_keys, &plan)
+                || (cut_rich_src && self.needs_format_cells_permission(src_si, |_, _| true));
+            let src_rects = if !clip_filtered { vec![clip_rect] } else { Vec::new() };
+            req = req.with_source_clear(src_si, src_keys.clone(), src_rects, src_fmt_needed);
+        }
+        let preflight_label = if cut_keys.is_some() { "剪切粘贴" } else { "粘贴" };
+        if !self.preflight_paste_access(&req, preflight_label) {
+            return;
+        }
+        let mut ref_keys: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
+        for &(sheet, row, col, _) in &rewrites {
+            ref_keys.entry(sheet).or_default().push((row, col));
+        }
+        for (&sheet, keys) in &ref_keys {
+            let mut ref_req = crate::tx_exec::AccessRequirements::for_sheet(sheet);
+            ref_req.content_cells = keys.clone();
+            if self.preflight_access(&ref_req, "剪切").is_err() {
                 return;
             }
         }
@@ -756,25 +777,14 @@ impl SheetApp {
         let merge_edit = if !policy.writes_merges() {
             None
         } else {
-            let cut_clip_ref = self.clipboard.clip.as_ref().filter(|_| cut_keys.is_some());
-            match self.paste_merge_edit(target_rect, &pasted_merges, cut_clip_ref, Some(&dest_rows)) {
-                Ok(edit) => edit,
-                Err(message) => {
-                    self.status = message.into();
-                    return;
-                }
-            }
+            let cut_meta = cut_keys
+                .as_ref()
+                .map(|_| (clip_sheet, clip_rect, clip_source_rows.as_deref()));
+            let Some(edit) = self.paste_merge_edit(target_rect, &pasted_merges, cut_meta, Some(&dest_rows)) else {
+                return;
+            };
+            edit
         };
-        let rewrites = movement.as_ref().map_or_else(Vec::new, |m|
-            m.external_formulas(&self.wb, si, (target_rect.2,target_rect.3)));
-        let mut move_refs = movement.as_ref().map_or_else(Default::default, |m| m.workbook_references(&self.wb));
-
-        let mut ref_keys: BTreeMap<usize, Vec<(u32,u32)>> = BTreeMap::new();
-        for &(sheet, row, col, _) in &rewrites { ref_keys.entry(sheet).or_default().push((row,col)); }
-        if ref_keys.iter().any(|(&sheet, keys)| !self.write_preflight_on(sheet, keys, "剪切")) { return; }
-        let cut_links = movement.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
-        let cut_rich = movement.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
-        if !self.cut_runs_allowed(&cut_rich) { return; }
         let copy_runs = !clip_cut && self.clipboard.clip_metadata_captured;
         let carries_runs = copy_runs && ((!policy.strips_rich_text() && !self.clipboard.clip_runs.is_empty())
             || target_keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key)));
@@ -926,7 +936,6 @@ impl SheetApp {
                 for d in &changes {
                     touched.push((d.sheet, d.row, d.col));
                 }
-                self.record_revision(label, &changes);
                 deltas.extend(changes);
             }
         }
@@ -944,7 +953,15 @@ impl SheetApp {
         if !deferred_note_edit.is_empty() {
             self.broadcast_note_undo_edit(&deferred_note_edit);
         }
-        self.undo.push_with_move_references(
+        let has_merge = merge_edit.is_some();
+        let recalc = if names_changed {
+            sheetcore::tx::RecalcScope::Full
+        } else if !touched.is_empty() {
+            sheetcore::tx::RecalcScope::Cells(touched.clone())
+        } else {
+            sheetcore::tx::RecalcScope::None
+        };
+        let committed = self.commit_move_references_tx(
             sheetcore::undo::Action {
                 label: label.into(),
                 deltas,
@@ -957,21 +974,19 @@ impl SheetApp {
                 shapes: None,
                 refresh_sizes: None,
             },
-            (!deferred_note_edit.is_empty()).then_some(deferred_note_edit), move_refs,
+            (!deferred_note_edit.is_empty()).then_some(deferred_note_edit),
+            move_refs,
+            true,
+            recalc,
+            carry_cf || carry_dv || has_merge,
         );
         if cut_keys.is_some() {
             self.clear_internal_clip();
         }
-        if names_changed {
-            self.recalc_all_and_deps_adaptive();
+        if committed.is_some() && !touched.is_empty() {
             self.broadcast_cells(&touched);
-        } else {
-            self.recalc_and_broadcast(&touched);
         }
         self.editor.last_paste = None;
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.tasks.last_edit = Some(std::time::Instant::now());
         self.status = format!("已粘贴 {h} 行 × {w} 列");
     }
 
@@ -1046,9 +1061,6 @@ impl SheetApp {
 
         let mut coord_set: BTreeSet<(u32, u32)> = BTreeSet::new();
         let sparse_keys: Vec<(u32, u32)> = if use_cow {
-            if !dest_rows.preflight(self, si, c0, target_rect.3, &[], label) {
-                return true;
-            }
             Vec::new()
         } else {
             for sc in &block.cells {
@@ -1085,50 +1097,56 @@ impl SheetApp {
                     }
                 }
             }
-            let keys: Vec<(u32, u32)> = coord_set.iter().copied().collect();
-            if !dest_rows.preflight(self, si, c0, target_rect.3, &keys, label) {
-                return true;
-            }
-            keys
+            coord_set.iter().copied().collect()
         };
 
         let date_system = self.wb.date_system;
-        if policy.writes_styles() && !self.paste_formats_allowed(si, |sh, styles| {
-            let mut preview = styles.clone();
-            let columns = vec![use_cow.then_some(0); block.cols as usize];
-            let cleared = super::format_access::inherited_changes(sh, &plan, &columns, &Default::default());
-            let mut restored = std::collections::HashSet::new();
-            let inherited = |r, c| {
-                if use_cow { 0 } else {
-                    sh.row_styles.get(&r).or_else(|| sh.col_styles.get(&c)).copied().unwrap_or(0)
+        let needs_fmt = policy.writes_styles()
+            && self.needs_format_cells_permission(si, |sh, styles| {
+                let mut preview = styles.clone();
+                let columns = vec![use_cow.then_some(0); block.cols as usize];
+                let cleared = super::format_access::inherited_changes(sh, &plan, &columns, &Default::default());
+                let mut restored = std::collections::HashSet::new();
+                let inherited = |r, c| {
+                    if use_cow { 0 } else {
+                        sh.row_styles.get(&r).or_else(|| sh.col_styles.get(&c)).copied().unwrap_or(0)
+                    }
+                };
+                for sc in &block.cells {
+                    let (r, c) = (dest_rows.at(sc.row), c0 + sc.col);
+                    let style = block.styles.get(sc.style_idx as usize);
+                    let mut base = inherited(r, c);
+                    if sc.kind == Kind::DateTime && sc.r1c1_formula.is_none()
+                        && style.is_none_or(|s| s.num_format.trim().is_empty())
+                        && sheetcore::clipboard_xmlss::iso_to_serial(date_system, sc.text.trim()).is_some()
+                    {
+                        base = preview.intern(sheetcore::style::CellStyle {
+                            format: "yyyy-mm-dd".into(),
+                            ..Default::default()
+                        });
+                    }
+                    if sc.style_idx != 0 && let Some(style) = style {
+                        base = super::office::OfficeStyleKey::from_xmlss(base, style)
+                            .resolve(&mut preview).unwrap_or(base);
+                    }
+                    if base != sh.style_of(r, c) {
+                        return true;
+                    }
+                    if inherited(r, c) != base {
+                        restored.insert((r, c));
+                    }
                 }
-            };
-            for sc in &block.cells {
-                let (r, c) = (dest_rows.at(sc.row), c0 + sc.col);
-                let style = block.styles.get(sc.style_idx as usize);
-                let mut base = inherited(r, c);
-                if sc.kind == Kind::DateTime && sc.r1c1_formula.is_none()
-                    && style.is_none_or(|s| s.num_format.trim().is_empty())
-                    && sheetcore::clipboard_xmlss::iso_to_serial(date_system, sc.text.trim()).is_some()
-                {
-                    base = preview.intern(sheetcore::style::CellStyle {
-                        format: "yyyy-mm-dd".into(),
-                        ..Default::default()
-                    });
-                }
-                if sc.style_idx != 0 && let Some(style) = style {
-                    base = super::office::OfficeStyleKey::from_xmlss(base, style)
-                        .resolve(&mut preview).unwrap_or(base);
-                }
-                if base != sh.style_of(r, c) {
-                    return true;
-                }
-                if inherited(r, c) != base {
-                    restored.insert((r, c));
-                }
-            }
-            cleared != restored.len() as u64
-        }) {
+                cleared != restored.len() as u64
+            });
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+        if !use_cow {
+            req.content_cells = sparse_keys.clone();
+        }
+        dest_rows.append_content_rects(&mut req, c0, target_rect.3);
+        if needs_fmt {
+            req = req.with_format_cells();
+        }
+        if !self.preflight_paste_access(&req, label) {
             return true;
         }
 
@@ -1148,13 +1166,10 @@ impl SheetApp {
                     ));
                 }
             }
-            match self.paste_merge_edit(target_rect, &incoming_merges, None, Some(&dest_rows)) {
-                Ok(edit) => edit,
-                Err(message) => {
-                    self.status = message.into();
-                    return true;
-                }
-            }
+            let Some(edit) = self.paste_merge_edit(target_rect, &incoming_merges, None, Some(&dest_rows)) else {
+                return true;
+            };
+            edit
         };
         let before_cow = use_cow.then(|| self.wb.sheet(si).clone());
         if let Some(edit) = &merge_edit {
@@ -1306,13 +1321,15 @@ impl SheetApp {
         }
 
         self.editor.last_paste = None;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.tasks.last_edit = Some(std::time::Instant::now());
         if let Some(before_sheet) = before_cow {
-            self.undo
-                .push_cow_batch(label, si, &before_sheet, self.wb.sheet(si), (si, r0, c0));
-            self.wb.calc_manual |= self.doc.calc.manual_calc;
-            self.recalc_all_and_deps_adaptive();
+            self.commit_cow_batch_tx(
+                label,
+                si,
+                &before_sheet,
+                (si, r0, c0),
+                sheetcore::tx::RecalcScope::Full,
+                merge_edit.is_some(),
+            );
             std::thread::spawn(move || drop(before_sheet));
         } else {
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
@@ -1321,7 +1338,9 @@ impl SheetApp {
                 .filter(|d| d.before != d.after)
                 .map(|d| (d.sheet, d.row, d.col))
                 .collect();
-            self.fast_recalc_cells(&touched);
+            if !touched.is_empty() {
+                self.fast_recalc_cells(&touched);
+            }
             if self.net.is_some() || self.doc.collab.room_lost {
                 let style_keys: Vec<_> = deltas
                     .iter()
@@ -1330,10 +1349,11 @@ impl SheetApp {
                     .collect();
                 self.broadcast_cell_styles(&style_keys);
             }
-            before_runs.record_with_merges(self,label,deltas,merge_edit);
-            self.broadcast_cells(&touched);
+            before_runs.record_with_merges(self, label, deltas, merge_edit);
+            if !touched.is_empty() {
+                self.broadcast_cells(&touched);
+            }
         }
-        self.wb.dirty = true;
         self.sel_end = (target_rect.2, target_rect.3);
         self.status = if values_only {
             format!("已粘贴 Excel 数值 {} 行 × {} 列", block.rows, block.cols)

@@ -321,12 +321,12 @@ impl SheetApp {
         self.wb.styles.intern_derived(source, style)
     }
 
-    pub(crate) fn preflight_paste_widths(&mut self, left: u32, width: u32) -> bool {
-        if !self.write_preflight_op(&[], "粘贴列宽", ProtOp::FormatColumns) {
-            return false;
-        }
-        let si = self.sheet_idx;
-        let rect = (0, left, sheetcore::sync::MAX_ROWS - 1, left + width - 1);
+    pub(super) fn preflight_rect_collab_locks(
+        &mut self,
+        si: usize,
+        rect: (u32, u32, u32, u32),
+        label: &str,
+    ) -> bool {
         let holder = self
             .net
             .as_ref()
@@ -342,7 +342,7 @@ impl SheetApp {
             });
         if let Some((name, r, c)) = holder {
             self.status = format!(
-                "{name} 正在编辑 {}，不能粘贴列宽",
+                "{name} 正在编辑 {}，不能{label}",
                 sheetcore::cell_name(r, c)
             );
             return false;
@@ -350,8 +350,52 @@ impl SheetApp {
         true
     }
 
-    pub(crate) fn paste_formats_allowed(
+    /// Unified paste/cut permission and lock preflight via [`SheetApp::preflight_access`],
+    /// preserving document-wide gates on empty requirements and checking partial-array
+    /// overlap on declared content/source-clear rectangles without materializing large ranges.
+    pub(super) fn preflight_paste_access(
         &mut self,
+        req: &crate::tx_exec::AccessRequirements,
+        label: &str,
+    ) -> bool {
+        if req.is_empty() {
+            return self.write_preflight_on(req.sheet, &[], label);
+        }
+        if self.preflight_access(req, label).is_err() {
+            return false;
+        }
+        for &rect in &req.content_rects {
+            if Self::rect_overlaps_partial_array(self.wb.sheet(req.sheet), rect) {
+                self.status = format!("不能只修改数组公式的一部分，不能{label}");
+                return false;
+            }
+        }
+        if let Some(src) = req.source_clear_sheet {
+            for &rect in &req.source_clear_rects {
+                if Self::rect_overlaps_partial_array(self.wb.sheet(src), rect) {
+                    self.status = format!("不能只修改数组公式的一部分，不能{label}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn preflight_paste_widths(&mut self, left: u32, width: u32) -> bool {
+        if width == 0 {
+            return true;
+        }
+        let si = self.sheet_idx;
+        let req = crate::tx_exec::AccessRequirements::for_sheet(si).with_format_cols();
+        if self.preflight_access(&req, "粘贴列宽").is_err() {
+            return false;
+        }
+        let rect = (0, left, sheetcore::sync::MAX_ROWS - 1, left + width - 1);
+        self.preflight_rect_collab_locks(si, rect, "粘贴列宽")
+    }
+
+    pub(super) fn needs_format_cells_permission(
+        &self,
         si: usize,
         changes: impl FnOnce(&Sheet, &StyleTable) -> bool,
     ) -> bool {
@@ -359,22 +403,28 @@ impl SheetApp {
         sheet
             .protection
             .as_ref()
-            .is_none_or(|p| p.can(ProtOp::FormatCells))
-            || !changes(sheet, &self.wb.styles)
-            || self.write_preflight_on_op(si, &[], "粘贴单元格格式", Some(ProtOp::FormatCells))
+            .is_some_and(|p| !p.can(ProtOp::FormatCells))
+            && changes(sheet, &self.wb.styles)
     }
 
-    pub(crate) fn copied_runs_allowed(&mut self, plan: &CellTransferPlan) -> bool {
-        if !self.clipboard.clip_metadata_captured {
+    pub(crate) fn paste_formats_allowed(
+        &mut self,
+        si: usize,
+        changes: impl FnOnce(&Sheet, &StyleTable) -> bool,
+    ) -> bool {
+        if !self.needs_format_cells_permission(si, changes) {
             return true;
         }
-        let source = self.clipboard.clip_runs.clone();
-        self.paste_formats_allowed(plan.dst_sheet, |sheet, _| plan.changes_copied_runs(sheet, &source))
+        let req = crate::tx_exec::AccessRequirements::for_sheet(si).with_format_cells();
+        self.preflight_access(&req, "粘贴单元格格式").is_ok()
     }
 
-    pub(super) fn cut_runs_allowed(&mut self, edits: &[sheetcore::tx::CellRichDelta]) -> bool {
-        edits.iter().all(|edit| {
-            edit.before_runs == edit.after_runs || self.paste_formats_allowed(edit.sheet, |_, _| true)
+    pub(super) fn needs_copied_runs_permission(&self, plan: &CellTransferPlan) -> bool {
+        if !self.clipboard.clip_metadata_captured {
+            return false;
+        }
+        self.needs_format_cells_permission(plan.dst_sheet, |sheet, _| {
+            plan.changes_copied_runs(sheet, &self.clipboard.clip_runs)
         })
     }
 
@@ -393,13 +443,13 @@ impl SheetApp {
             })
     }
 
-    pub(super) fn cut_source_formats_allowed(
-        &mut self,
+    pub(super) fn needs_cut_source_formats_permission(
+        &self,
         si: usize,
         keys: &[(u32, u32)],
         plan: &CellTransferPlan,
     ) -> bool {
-        self.paste_formats_allowed(si, |sheet, _| {
+        self.needs_format_cells_permission(si, |sheet, _| {
             keys.iter().any(|&(r, c)| {
                 // Overlapping move targets get their final format from the paste.
                 let overwritten = si == plan.dst_sheet
