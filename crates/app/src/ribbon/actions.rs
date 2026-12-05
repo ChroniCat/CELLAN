@@ -1436,10 +1436,10 @@ impl SheetApp {
             "TrackChanges" => {
                 self.open_audit_panel();
             }
-            // 审阅：显示更改（统一打开编辑与防篡改记录）、批注导航、辅助功能检查器
+            // 审阅：显示更改（统一打开编辑与审计记录）、批注导航、辅助功能检查器
             "ShowChanges" => {
                 self.open_audit_panel();
-                self.status = "编辑与防篡改记录已打开".into();
+                self.status = "编辑与审计记录已打开".into();
             }
             // UI-30：宏的三个入口从旧「审阅」菜单搬进 Ribbon（查看只读、运行走临时副本）
             "MacroView" => {

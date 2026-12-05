@@ -1925,6 +1925,7 @@ fn phase2_clean_save_fast_audit_verification_preserves_chain_and_rollback_detect
     let backup_v1 = env.path("audited_v1_backup.xlsx");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
+    app.opt_in_audit_for_current_workbook(false);
     app.wb.sheet_mut(0).set(
         0,
         0,
