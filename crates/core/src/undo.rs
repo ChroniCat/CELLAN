@@ -70,7 +70,7 @@ impl CellDelta {
     }
 
     fn replay(&self, sheet: &mut Sheet, redo: bool, style_changes: &mut Vec<(usize,u32,u32)>) {
-        self.replay_with_spill(sheet, redo, None, style_changes);
+        self.replay_with_spill(sheet, redo, None, false, style_changes);
     }
 
     fn replay_with_spill(
@@ -78,6 +78,7 @@ impl CellDelta {
         sheet: &mut Sheet,
         redo: bool,
         restore_spilled: Option<bool>,
+        restore_inherited: bool,
         style_changes: &mut Vec<(usize, u32, u32)>,
     ) {
         let cell = if !self.before.same_input(&self.after) || restore_spilled == Some(false) {
@@ -87,7 +88,11 @@ impl CellDelta {
         };
         sheet.restore_cell_from_history(self.row, self.col, cell, restore_spilled);
         if self.before_style != self.after_style {
-            sheet.set_style(self.row, self.col, if redo { self.after_style } else { self.before_style });
+            if restore_inherited {
+                sheet.set_explicit_style(self.row, self.col, None);
+            } else {
+                sheet.set_style(self.row, self.col, if redo { self.after_style } else { self.before_style });
+            }
             style_changes.push((self.sheet, self.row, self.col));
         }
         if let Some((before, after)) = self.dynamic {
@@ -1675,6 +1680,7 @@ impl TxAction {
             sheet_ids,
             rich,
             overwritten_spills,
+            inherited_before,
         } = &mut self.delta
         else {
             return None;
@@ -1690,6 +1696,11 @@ impl TxAction {
                 .iter()
                 .find(|&&(idx, _)| idx == sheet_idx)
                 .is_none_or(|&(_, id)| sh.identity == id)
+        };
+        let was_inherited = |d: &CellDelta| {
+            d.before_style != d.after_style && inherited_before.as_ref().is_some_and(|(si, mask)| {
+                *si == d.sheet && mask.contains(&CellRef::new(d.row, d.col))
+            })
         };
         let rich_by_coord: std::collections::HashMap<(usize, u32, u32), usize> = rich
             .iter()
@@ -1716,6 +1727,8 @@ impl TxAction {
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
                     || (was_spill && !live_spill)
+                    // An intervening explicit pin can have the same ID as the inherited style.
+                    || (was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_some())
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay_with_spill(sheet, true, was_spill, guard)
                 {
@@ -1726,7 +1739,7 @@ impl TxAction {
                 if live_spill || was_spill {
                     touched_spilled = true;
                 }
-                d.replay_with_spill(sheet, true, was_spill.then_some(false), &mut style_changes);
+                d.replay_with_spill(sheet, true, was_spill.then_some(false), false, &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
@@ -1741,6 +1754,7 @@ impl TxAction {
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
                 if !id_matches(d.sheet, sheet)
                     || (was_spill && live_spill)
+                    || (was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_none())
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
                     || !d.can_replay(sheet, false, guard)
                 {
@@ -1751,7 +1765,7 @@ impl TxAction {
                 if live_spill || was_spill {
                     touched_spilled = true;
                 }
-                d.replay_with_spill(sheet, false, was_spill.then_some(true), &mut style_changes);
+                d.replay_with_spill(sheet, false, was_spill.then_some(true), was_inherited(d), &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
             }
@@ -1814,6 +1828,9 @@ impl TxAction {
         let skipped = excluded.len() + standalone_rich_skipped;
         if !excluded.is_empty() {
             overwritten_spills.retain(|pos| applied_coords.contains(pos));
+            if let Some((si, mask)) = inherited_before {
+                mask.retain(|pos| applied_coords.contains(&(*si, pos.row, pos.col)));
+            }
             let mut i = 0usize;
             deltas.retain(|_| {
                 let keep = !excluded.contains(&i);
@@ -4695,7 +4712,7 @@ impl UndoStack {
                         .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
                         .sum::<usize>()
             }
-            TxDelta::CellBatch { deltas, rich, overwritten_spills, .. } => {
+            TxDelta::CellBatch { deltas, rich, overwritten_spills, inherited_before, .. } => {
                 let rich_bytes: usize = rich
                     .iter()
                     .map(|rd| {
@@ -4719,6 +4736,7 @@ impl UndoStack {
                         .sum::<usize>()
                     + rich_bytes
                     + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
+                    + inherited_before.as_ref().map_or(0, |(_, mask)| mask.payload_bytes())
             }
             TxDelta::Structure(history) => history.initial_bytes,
             TxDelta::RoomPatch { patch, .. } => {

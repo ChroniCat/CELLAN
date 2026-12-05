@@ -1,12 +1,13 @@
 //! Unified local transaction executor and post-commit side-effect driver for `SheetApp`.
 
 use super::{SheetApp, StructuralRecalc};
+use crate::selection_edit::{EditError, EditResult, SelectionEdit, SelectionEditHost};
 use sheetcore::{
     protection::ProtOp,
     sync::SheetMetaKind,
     transform::CoordTransform,
     tx::{
-        CellBatchIntent, CellRichDelta, RecalcScope, SheetTabIntent, TxCollabPayload, TxCollabSync,
+        CellBatchIntent, CellRichDelta, CellWrite, RecalcScope, SheetTabIntent, TxCollabPayload, TxCollabSync,
         TxCommit, TxDeliveryState, TxEffects, TxError, TxIntent, WorkbookTx,
     },
     undo::{CellDelta, ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSnapshot},
@@ -247,6 +248,76 @@ pub(crate) struct TxBatchOutcome {
 }
 
 impl SheetApp {
+    pub(crate) fn apply_selection_edit(&mut self, edit: SelectionEdit) -> bool {
+        match edit.apply(self) {
+            Ok(count) => {
+                self.status = if count == 0 {
+                    "所选区域没有需要更改的单元格".into()
+                } else {
+                    format!("{}完成，已更改 {count} 个单元格", edit.label())
+                };
+                true
+            }
+            Err(err) => {
+                match err {
+                    EditError::Invalid(msg) => self.status = msg.into(),
+                    EditError::Transaction(TxError::WriteBlocked | TxError::CollabRejected) => {}
+                    EditError::Transaction(error) => self.status = error.message().into(),
+                }
+                false
+            }
+        }
+    }
+
+    /// Scan only stored cells, even for entire columns. Rectangles may overlap.
+    /// Content edits read authored literals; a format edit may also target numeric
+    /// results, but can emit only a style write. Neither path edits filtered rows.
+    fn selection_writes(
+        &self,
+        mut plan: impl FnMut(&sheetcore::Sheet, u32, u32, &sheetcore::Cell) -> Result<Option<CellWrite>, EditError>,
+    ) -> Result<Vec<CellWrite>, EditError> {
+        let sh = self.wb.sheets.get(self.sheet_idx).ok_or(TxError::InvalidSheet)?;
+        let rects = self.sel_rects();
+        let mut seen = std::collections::HashSet::new();
+        let mut writes = Vec::new();
+        for &rect in &rects {
+            if rect.2 >= sheetcore::sync::MAX_ROWS || rect.3 >= sheetcore::sync::MAX_COLS {
+                return Err(TxError::InvalidCellCoord.into());
+            }
+            for (pos, cell) in sh.iter_rect(rect) {
+                if sh.hidden_rows.contains(&pos.row) || (rects.len() > 1 && !seen.insert(pos)) {
+                    continue;
+                }
+                if let Some(write) = plan(sh, pos.row, pos.col, cell.as_ref())? {
+                    writes.push(write);
+                }
+            }
+        }
+        Ok(writes)
+    }
+
+    fn transform_selection_literals(
+        &mut self,
+        label: &str,
+        change: impl Fn(&sheetcore::Value) -> Result<Option<sheetcore::Value>, EditError>,
+    ) -> EditResult {
+        let writes = self.selection_writes(|sh, r, c, _| {
+            let Some(input) = sh.authored_input(r, c) else { return Ok(None) };
+            if input.formula.is_some() || sh.rich.contains_key(&(r, c))
+                || sh.has_source_character_data(r, c)
+            {
+                return Ok(None);
+            }
+            let Some(value) = change(&input.value)? else { return Ok(None) };
+            Ok((input.value != value).then(|| CellWrite::cell(r, c, sheetcore::Cell { value, formula: None })))
+        })?;
+        let Some(first) = writes.first() else { return Ok(0) };
+        let focus = (self.sheet_idx, first.row, first.col);
+        let count = writes.len();
+        let outcome = self.execute_cell_batch_edit(CellBatchIntent::new(self.sheet_idx, writes), label, focus)?;
+        Ok(if outcome.entry_id == 0 { 0 } else { count })
+    }
+
     /// Structural and room operations bypass the frame-budgeted queue. Put all
     /// older coordinates on the same network FIFO before changing their meaning.
     pub(crate) fn flush_before_ordered_change(&mut self) -> Result<(), String> {
@@ -1988,6 +2059,75 @@ impl SheetApp {
             std::thread::spawn(move || drop(prepared));
         }
         Ok((changes, status))
+    }
+}
+
+impl SelectionEditHost for SheetApp {
+    fn transform_plain_text(&mut self, label: &str, f: fn(&str) -> String) -> EditResult {
+        self.transform_selection_literals(label, |value| match value {
+            sheetcore::Value::Text(text) => {
+                let next = f(text);
+                if next.encode_utf16().count() > 32_767 {
+                    return Err(EditError::Invalid("转换后的文本过长，已取消整批操作"));
+                }
+                Ok(Some(sheetcore::Value::Text(next.into())))
+            }
+            _ => Ok(None),
+        })
+    }
+
+    fn transform_numbers(&mut self, label: &str, f: impl Fn(f64) -> f64) -> EditResult {
+        self.transform_selection_literals(label, |value| {
+            let sheetcore::Value::Number(n) = value else { return Ok(None) };
+            let next = f(*n);
+            if !next.is_finite() {
+                return Err(EditError::Invalid("计算结果超出数值范围，已取消整批操作"));
+            }
+            Ok(Some(sheetcore::Value::Number(next)))
+        })
+    }
+
+    fn format_numbers(&mut self, label: &str, format: &str) -> EditResult {
+        // Stage the style table together with its IDs. A rejected edit must not
+        // leave unused styles in the document or consume the last available ID.
+        let mut styles = self.wb.styles.clone();
+        let mut cache = std::collections::HashMap::new();
+        let writes = self.selection_writes(|sh, r, c, cell| {
+            if !matches!(cell.value, sheetcore::Value::Number(_)) {
+                return Ok(None);
+            }
+            let base = sh.style_of(r, c);
+            if styles.get(base).format == format {
+                return Ok(None);
+            }
+            let id = if let Some(&id) = cache.get(&base) {
+                id
+            } else {
+                let mut style = styles.get(base).clone();
+                style.format = format.to_owned();
+                let id = styles.intern_derived(base, style.clone());
+                if styles.get(id) != &style || styles.quote_of(id) != styles.quote_of(base)
+                    || styles.theme_of(id) != styles.theme_of(base) || styles.pattern_of(id) != styles.pattern_of(base)
+                {
+                    return Err(EditError::Invalid("工作簿样式数量已达上限，已取消整批操作"));
+                }
+                cache.insert(base, id);
+                id
+            };
+            Ok(Some(CellWrite::style(r, c, id)))
+        })?;
+        let Some(first) = writes.first() else { return Ok(0) };
+        let focus = (self.sheet_idx, first.row, first.col);
+        let count = writes.len();
+        let prepared = self.prepare_cell_batch_edit(CellBatchIntent::new(self.sheet_idx, writes), label)?;
+        let previous = std::mem::replace(&mut self.wb.styles, styles);
+        match self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true) {
+            Ok(outcome) if outcome.entry_id != 0 => Ok(count),
+            other => {
+                self.wb.styles = previous;
+                other.map(|_| 0).map_err(Into::into)
+            }
+        }
     }
 }
 

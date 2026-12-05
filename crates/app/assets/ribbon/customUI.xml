@@ -920,6 +920,12 @@
             <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
             <menuSeparator id="WpsDataSepTrim"/>
             <button id="TrimSpaces" label="去除首尾空格" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
+            <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
+            <button id="SelectionLowercase" label="文本转为小写" screentip="将选区中的文本转为小写，保留公式和数值" onAction="SelectionLowercase"/>
+            <menuSeparator id="WpsDataSepSelectionNumbers"/>
+            <button id="SelectionMultiply" label="选中数值乘以…" screentip="输入乘数，批量修改选区中直接输入的数值" onAction="SelectionMultiply"/>
+            <button id="SelectionDivide" label="选中数值除以…" screentip="输入非零除数，批量修改选区中直接输入的数值" onAction="SelectionDivide"/>
+            <button id="SelectionNumberFormat" label="设置小数位和千分位…" screentip="设置数字的显示格式，不改变实际数值" onAction="SelectionNumberFormat"/>
           </menu>
         </group>
         <group id="GroupDataTools" label="数据工具">

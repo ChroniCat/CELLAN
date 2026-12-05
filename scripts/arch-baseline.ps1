@@ -1,6 +1,8 @@
 param(
-    [ValidateSet("Metrics", "Gate", "Perf", "All", "Release")]
+    [ValidateSet("Metrics", "Fast", "Gate", "Perf", "All", "Release")]
     [string]$Mode = "Gate",
+    [string]$DiffBase = "",
+    [string[]]$RelatedTests = @(),
     [string]$WorktreePath = "",
     [string]$OutJson = "",
     [string]$CompareJson = "",
@@ -591,6 +593,28 @@ function Invoke-CargoTestSuite {
     }
 }
 
+function Run-FastSuites {
+    param([string]$RepoRoot)
+    $strict = $env:CELLAN_ARCH_STRICT_RATCHET
+    try {
+        $env:CELLAN_ARCH_STRICT_RATCHET = "1"
+        return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
+            $argsForTest = @("test", "--locked", "--offline", "-p", "app", "--no-default-features",
+                "--features", "glow", "--bin", "app", "--", "--test-threads=1")
+            $checks = @()
+            foreach ($filter in @("arch_guard_tests::", "m6_") + $RelatedTests) {
+                if ([string]::IsNullOrWhiteSpace($filter) -or $filter.StartsWith("-")) {
+                    throw "Provide a nonempty test name, not a libtest flag"
+                }
+                $checks += Invoke-CargoTestSuite -Name "app::$filter" -CargoArgs ($argsForTest + $filter)
+            }
+            return [ordered]@{ strict_ratchet = $true; suites = $checks }
+        }
+    } finally {
+        $env:CELLAN_ARCH_STRICT_RATCHET = $strict
+    }
+}
+
 function Run-GateSuites {
     param([string]$RepoRoot)
 
@@ -691,6 +715,7 @@ function Run-GateSuites {
             $appFiltersList = New-Object System.Collections.Generic.List[string]
             foreach ($flt in @(
                 "arch_guard_tests",
+                "m6_",
                 "tx_exec::tests",
                 "doc_io::tests",
                 "perf_typing_input_tests",
@@ -1205,8 +1230,29 @@ if ($Mode -eq "Release" -and [string]::IsNullOrWhiteSpace($effectiveCompareJson)
 if ($runMetrics) {
     $report["metrics"] = Collect-StructuralMetrics -RepoRoot $WorktreePath
 }
-if ($runGate) {
-    $report["gate"] = Run-GateSuites -RepoRoot $WorktreePath
+if ($runGate -or $Mode -eq "Fast") {
+    $prevBase = $env:CELLAN_ARCH_DIFF_BASE
+    try {
+        if (!$DiffBase) { $DiffBase = $prevBase }
+        if (!$DiffBase) {
+            # Prefer the fork point. A clean main/release checkout still checks its last commit.
+            $DiffBase = & git -C $WorktreePath merge-base HEAD refs/remotes/origin/main
+            if ($LASTEXITCODE -ne 0 -or !$DiffBase) { throw "Fetch origin/main or pass -DiffBase <commit>" }
+            if ($DiffBase -eq $commit -and !(& git -C $WorktreePath status --porcelain)) { $DiffBase = "HEAD^" }
+        }
+        $base = & git -C $WorktreePath rev-parse --verify --end-of-options "$DiffBase^{commit}"
+        if ($LASTEXITCODE -ne 0 -or $base -notmatch '^[0-9a-f]{40}$') { throw "Invalid -DiffBase $DiffBase" }
+        $env:CELLAN_ARCH_DIFF_BASE = $base
+        $report["diff_base"] = $base
+        Write-Host "==> [Admission] Base $base -> $commit and worktree"
+        if ($Mode -eq "Fast") {
+            $report["fast"] = Run-FastSuites -RepoRoot $WorktreePath
+        } else {
+            $report["gate"] = Run-GateSuites -RepoRoot $WorktreePath
+        }
+    } finally {
+        $env:CELLAN_ARCH_DIFF_BASE = $prevBase
+    }
 }
 if ($runPerf) {
     $report["perf"] = Run-PerfBaseline -RepoRoot $WorktreePath -SkipApp ([bool]$SkipAppPerf)

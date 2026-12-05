@@ -1,8 +1,174 @@
 //! Workbook data dialogs and their draft state.
 
 use crate::*;
+use crate::selection_edit::SelectionEdit;
+use crate::sheet_edit_target::SheetEditTarget;
+
+#[derive(Clone)]
+struct SelectionEditDialog {
+    edit: SelectionEdit,
+    target: SheetEditTarget,
+    rects: std::sync::Arc<[(u32, u32, u32, u32)]>,
+    input: String,
+    thousands: bool,
+    focus_input: bool,
+    error: String,
+}
+
+impl SelectionEditDialog {
+    fn id() -> egui::Id {
+        egui::Id::new("selection_edit_dialog")
+    }
+
+    fn parse(&self) -> Result<SelectionEdit, &'static str> {
+        let input = self.input.trim();
+        match self.edit {
+            SelectionEdit::Multiply(_) => input.parse().map(SelectionEdit::Multiply).map_err(|_| "请输入乘数"),
+            SelectionEdit::Divide(_) => input.parse().map(SelectionEdit::Divide).map_err(|_| "请输入除数"),
+            SelectionEdit::NumberFormat { .. } => Ok(SelectionEdit::NumberFormat {
+                decimals: input.parse().map_err(|_| "小数位数应为 0 到 15 之间的整数")?,
+                thousands: self.thousands,
+            }),
+            edit => Ok(edit),
+        }
+    }
+}
 
 impl SheetApp {
+    pub(crate) fn start_selection_edit(&mut self, ctx: &egui::Context, edit: SelectionEdit) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let (input, thousands) = match edit {
+            SelectionEdit::Uppercase | SelectionEdit::Lowercase => {
+                self.apply_selection_edit(edit);
+                return;
+            }
+            SelectionEdit::Multiply(n) | SelectionEdit::Divide(n) => (n.to_string(), false),
+            SelectionEdit::NumberFormat { decimals, thousands } => (decimals.to_string(), thousands),
+        };
+        let draft = SelectionEditDialog {
+            edit,
+            target: SheetEditTarget::current(self, self.sel),
+            rects: self.sel_rects().into(),
+            input,
+            thousands,
+            focus_input: true,
+            error: String::new(),
+        };
+        ctx.data_mut(|data| data.insert_temp(SelectionEditDialog::id(), draft));
+        self.chrome.dialog_modal = true;
+        ctx.request_repaint();
+    }
+
+    /// Recheck the complete selection on both display and submit. The original
+    /// target can be invalidated by a tab switch, a structural edit or a rejoin.
+    fn selection_edit_draft(&mut self, ctx: &egui::Context) -> Option<SelectionEditDialog> {
+        let id = SelectionEditDialog::id();
+        let draft = ctx.data(|data| data.get_temp::<SelectionEditDialog>(id))?;
+        if draft.target.sheet != self.sheet_idx || !draft.target.valid(self)
+            || draft.target.at != self.sel || self.sel_rects().as_slice() != draft.rects.as_ref()
+            || self.editing.is_some() || self.editor.dv_alert.is_some()
+        {
+            ctx.data_mut(|data| data.remove::<SelectionEditDialog>(id));
+            self.status = "工作表或选区已变更，请重新选择操作".into();
+            return None;
+        }
+        Some(draft)
+    }
+
+    pub(crate) fn submit_selection_edit_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        input: &str,
+        thousands: bool,
+    ) -> bool {
+        let Some(mut draft) = self.selection_edit_draft(ctx) else { return false; };
+        draft.input = input.to_owned();
+        draft.thousands = thousands;
+        match draft.parse() {
+            Ok(edit) if self.apply_selection_edit(edit) => {
+                ctx.data_mut(|data| data.remove::<SelectionEditDialog>(SelectionEditDialog::id()));
+                return true;
+            }
+            Ok(_) => draft.error.clone_from(&self.status),
+            Err(msg) => {
+                self.status = msg.into();
+                draft.error = msg.into();
+            }
+        }
+        draft.focus_input = true;
+        ctx.data_mut(|data| data.insert_temp(SelectionEditDialog::id(), draft));
+        ctx.request_repaint();
+        false
+    }
+
+    pub(crate) fn selection_edit_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.selection_edit_draft(ctx) else { return; };
+        let (field, hint) = match draft.edit {
+            SelectionEdit::Multiply(_) => ("乘数", "例如 1.05"),
+            SelectionEdit::Divide(_) => ("除数", "例如 10000"),
+            SelectionEdit::NumberFormat { .. } => ("小数位数", "0 到 15"),
+            _ => return,
+        };
+        let is_format = matches!(draft.edit, SelectionEdit::NumberFormat { .. });
+        let mut open = true;
+        let mut submitted = false;
+        let focused = ctx.memory(|m| m.focused());
+        let mut enter = false;
+        ui_kit::window(ctx, draft.edit.label(), 368.0).open(&mut open).show(ctx, |ui| {
+            let target = match draft.rects.as_ref() {
+                &[(r, c, rr, cc)] if (r, c) == (rr, cc) => cell_name(r, c),
+                &[(r, c, rr, cc)] => range_label((r, c), (rr, cc)),
+                ranges => format!("{} 个选区", ranges.len()),
+            };
+            ui.label(format!("应用到 {target}"));
+            ui_kit::field(ui, field, |ui| {
+                let response = ui_kit::text_input(ui, &mut draft.input, hint);
+                // Keep Tab → Enter on Cancel or the checkbox local to that control.
+                enter = focused == Some(response.id)
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                if draft.focus_input {
+                    response.request_focus();
+                    if let Some(mut state) = egui::TextEdit::load_state(ctx, response.id) {
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(draft.input.chars().count()),
+                        )));
+                        egui::TextEdit::store_state(ctx, response.id, state);
+                    }
+                    draft.focus_input = false;
+                }
+                if response.changed() { draft.error.clear(); }
+            });
+            if is_format {
+                ui.checkbox(&mut draft.thousands, "使用千分位分隔符");
+                ui.weak("可设置 0 到 15 位小数，仅改变显示方式。");
+            } else {
+                ui.weak("仅处理直接输入的数值，跳过公式、文本和筛选隐藏行。");
+            }
+            if !draft.error.is_empty() {
+                ui.colored_label(crate::theme::palette().err_fg, &draft.error);
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    open = false;
+                }
+                if (ui_kit::primary_button(ui, "确定").clicked() || enter) && open
+                    && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    submitted = true;
+                    open = !self.submit_selection_edit_dialog(ctx, &draft.input, draft.thousands);
+                }
+            });
+        });
+        if !open {
+            ctx.data_mut(|data| data.remove::<SelectionEditDialog>(SelectionEditDialog::id()));
+        } else if !submitted {
+            ctx.data_mut(|data| data.insert_temp(SelectionEditDialog::id(), draft));
+        }
+    }
+
     /// UI-17.2：打开去重对话框（单格自动扩选当前区域 + 选列 + 实时预览）。
     pub(crate) fn open_dedup_dialog(&mut self) {
         let raw = self.sel_rect();
@@ -2315,5 +2481,121 @@ impl SheetApp {
         }
         // 还开着：写回状态
         self.dialogs.data.filter_popup = Some(st);
+    }
+}
+
+#[cfg(test)]
+mod selection_edit_ui_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn m6_ribbon_selection_edits_dispatch_all_five_commands_on_multiple_ranges() {
+        let _env = TestEnv::new("m6-ribbon-selection-edits");
+        let actions = crate::ribbon::tests::xml_actions();
+        for id in [
+            "SelectionUppercase", "SelectionLowercase", "SelectionMultiply",
+            "SelectionDivide", "SelectionNumberFormat",
+        ] {
+            assert!(actions.iter().any(|action| action == id), "{id}");
+        }
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        for (col, value) in [
+            (0, Value::Text("Ab".into())),
+            (1, Value::Number(4.0)),
+            (2, Value::Number(7.0)),
+            (3, Value::Text("Cd".into())),
+            (4, Value::Number(8.0)),
+        ] {
+            app.wb.sheets[0].set(0, col, Cell { value, formula: None });
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        app.doc.view.extra_sel = vec![(0, 3, 0, 4)];
+        app.ribbon_action("SelectionUppercase", &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("AB".into()));
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("CD".into()));
+        app.ribbon_action("SelectionLowercase", &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("ab".into()));
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("cd".into()));
+        app.ribbon_action("SelectionMultiply", &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(4.0));
+        assert!(app.submit_selection_edit_dialog(&ctx, " 2.5 ", false));
+        assert!(!app.submit_selection_edit_dialog(&ctx, "2.5", false));
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Number(20.0));
+        app.ribbon_action("SelectionDivide", &ctx);
+        assert!(app.submit_selection_edit_dialog(&ctx, "-2", false));
+        app.ribbon_action("SelectionNumberFormat", &ctx);
+        assert!(app.submit_selection_edit_dialog(&ctx, "3", true));
+        let sh = app.wb.sheet(0);
+        for (col, expected) in [(1, -5.0), (4, -10.0)] {
+            assert_eq!(sh.value(0, col), Value::Number(expected));
+            assert_eq!(app.wb.styles.get(sh.style_of(0, col)).format, "#,##0.000");
+        }
+        assert_eq!(sh.value(0, 2), Value::Number(7.0));
+        assert_eq!(sh.style_of(0, 2), 0);
+        assert_eq!(app.undo.depth(), (5, 0));
+    }
+
+    #[test]
+    fn m6_selection_dialog_rejects_invalid_parameters_and_target_changes() {
+        let _env = TestEnv::new("m6-selection-target");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(8.0), formula: None });
+        app.ribbon_action("SelectionDivide", &ctx);
+        for bad in ["", "NaN", "-0", "inf", "x"] {
+            assert!(!app.submit_selection_edit_dialog(&ctx, bad, false));
+            assert!(!app.selection_edit_draft(&ctx).unwrap().error.is_empty());
+        }
+        app.doc.view.extra_sel.push((0, 2, 0, 2));
+        assert!(!app.submit_selection_edit_dialog(&ctx, "2", false));
+        app.doc.view.extra_sel.clear();
+        assert!(!app.submit_selection_edit_dialog(&ctx, "2", false));
+        app.ribbon_action("SelectionMultiply", &ctx);
+        app.doc_uid += 1;
+        assert!(!app.submit_selection_edit_dialog(&ctx, "2", false));
+        app.ribbon_action("SelectionNumberFormat", &ctx);
+        for bad in ["3.1", "16", "-1"] {
+            assert!(!app.submit_selection_edit_dialog(&ctx, bad, true));
+        }
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(8.0));
+        assert!(app.submit_selection_edit_dialog(&ctx, "0", false));
+        assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).format, "0");
+    }
+
+    #[test]
+    fn m6_selection_dialog_enter_and_escape_stay_out_of_grid() {
+        let _env = TestEnv::new("m6-selection-keys");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.begin_edit(Some("8".into()));
+        for (key, expected) in [(egui::Key::Escape, 8.0), (egui::Key::Enter, 24.0)] {
+            app.ribbon_action("SelectionMultiply", &ctx);
+            assert!(app.editing.is_none());
+            for _ in 0..2 {
+                let _ = ctx.run(Default::default(), |ctx| app.selection_edit_dialog(ctx));
+            }
+            assert!(ui_kit::is_dialog_blocking(&ctx));
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::Text("3".into()),
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.selection_edit_dialog(ctx));
+            assert!(app.selection_edit_draft(&ctx).is_none());
+            assert!(!ctx.input(|i| i.key_pressed(key)));
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(expected));
+        }
     }
 }

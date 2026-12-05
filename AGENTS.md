@@ -44,6 +44,14 @@
   ```
 - **测试隔离约束**：客户端测试必须使用 `crates/app/src/test_env.rs` 中的 `TestEnv` / `scratch` 隔离 `TEMP` 与 `LOCALAPPDATA`，严禁污染本机真实的 `%LOCALAPPDATA%\CELLAN`。
 
+### M6 新增编辑功能准入（必守）
+
+1. 动工前阅读 [新增编辑功能指南](docs/feature-development-guide.md)，在任务说明中列出编辑类型、真实 UI 入口、所需权限和复用的提交入口。选区命令以 `selection_edit.rs` 的 `SelectionEditHost` 为范例。业务模块只接收必要的标量、只读信息和操作能力，不传入可变的应用、工作簿、工作表、历史或网络对象。
+2. 区分显示结果与 `authored_input` / `input_state`。普通批量写入使用 `CellBatchIntent` 和 `execute_cell_batch_edit`。复合写入分别声明内容、格式、对象、剪切清源和受影响工作表。现有入口无法表达需求时，先扩展公共能力并为所有受影响调用者补回归。
+3. 禁止业务模块手写撤销、修改标记、版本、重算或协作发送。禁止通过抬高白名单、等量替换旧写入点、更改测试文件名或忽略测试绕过守卫。
+4. 给每个新入口登记行为契约，覆盖拒写、无变化、历史、文件往返、协作和适用的算法阈值。将必要的测试全名加入 `scripts/test-data-integrity.ps1`。开发时运行 `./scripts/arch-baseline.ps1 -Mode Fast`，合入时再跑下述 Metrics 和 Gate。交付时报告复用入口、测试名、门禁结果及未覆盖的范围。
+5. 先推任务分支，等候候选提交的 GitHub 必过检查 `CELLAN Gate`。若远端主线前进，集成最新主线后重新验证。不得跳过、伪造或临时关闭检查。
+
 ### 防返潮架构护栏（必守）
 
 以下约束由 `crates/app/src/arch_guard_tests.rs` 自动门禁并已接入 `scripts/test-data-integrity.ps1`（每次发版自动强制执行）：
@@ -53,7 +61,7 @@
 3. **面向用户的单元格展示格式**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`。
 4. **单一透视表架构**：透视表统一收敛在 `pivot_engine` + `pivot_parts2` + `pivot_xml` + `pivot_ui`，禁止重新引入已退场的旧 1 代/2 代结构（`pivots_pending*`、`pivot_parts.rs`、`pivot_dialog` / `pivot2_dialog` 等）。
 5. **典型 `.xlsx` 端到端验收**：大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md` 使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
-6. **架构治理路线图与 M0–M4 分级自动化门禁**：全仓架构治理按 `docs/architecture-roadmap.md`（M0 → M1 → M2 → M3a/M3b/M3c → M4）推进并固化为分级自动化门禁（均以 `--locked --offline` 与隔离环境执行，`-Mode Gate` 与 `-Mode Release` 默认自动开启严格棘轮 `CELLAN_ARCH_STRICT_RATCHET=1` 并在结束时还原环境变量）：
+6. **架构治理路线图与 M0–M6 分级自动化门禁**见 `docs/architecture-roadmap.md`。Fast、Gate、Release 使用隔离环境、锁定依赖和严格架构检查。
    - **每次合入必跑（结构防退化 + 严格棘轮全量不变量与契约门禁）**：
      ```powershell
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json -FailOnRegression

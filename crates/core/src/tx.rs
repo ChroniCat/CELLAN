@@ -960,6 +960,9 @@ pub enum TxDelta {
         rich: Vec<CellRichDelta>,
         /// Sorted coordinates whose cached spill output was replaced by a user input.
         overwritten_spills: Vec<(usize, u32, u32)>,
+        /// A local CellBatchIntent writes one sheet. Record only changed styles that
+        /// inherited an axis default, since CellDelta stores effective style IDs.
+        inherited_before: Option<(usize, crate::model::CellJournal)>,
     },
 }
 
@@ -1157,6 +1160,7 @@ impl TxCommit {
                 sheet_ids,
                 rich,
                 overwritten_spills,
+                inherited_before: None,
             },
             changes,
             collab_sync,
@@ -2403,6 +2407,7 @@ impl WorkbookTx {
                 }
             }
         }
+        let mut inherited_before = None;
         {
             let sh = &mut wb.sheets[sheet_idx];
             for w in batch.writes {
@@ -2428,6 +2433,12 @@ impl WorkbookTx {
                 if let Some(style) = w.style
                     && sh.style_of(w.row, w.col) != style
                 {
+                    if (sh.row_styles.contains_key(&w.row) || sh.col_styles.contains_key(&w.col))
+                        && sh.explicit_style_of(w.row, w.col).is_none()
+                    {
+                        inherited_before.get_or_insert_with(crate::model::CellJournal::default)
+                            .insert(CellRef::new(w.row, w.col));
+                    }
                     sh.set_style(w.row, w.col, style);
                 }
             }
@@ -2474,7 +2485,7 @@ impl WorkbookTx {
         } else {
             Vec::new()
         };
-        Ok(TxCommit::from_cell_batch(
+        let mut commit = TxCommit::from_cell_batch(
             label,
             focus,
             deltas,
@@ -2482,7 +2493,11 @@ impl WorkbookTx {
             rich,
             overwritten_spills,
             wb.precision_as_displayed,
-        ))
+        );
+        if let TxDelta::CellBatch { inherited_before: target, .. } = &mut commit.delta {
+            *target = inherited_before.map(|mask| (sheet_idx, mask));
+        }
+        Ok(commit)
     }
 
     /// Idempotently apply a portable collaborative [`TxCollabPayload`] onto a replica
@@ -2867,6 +2882,7 @@ impl WorkbookTx {
                 sheet_ids,
                 rich: rich_changes,
                 overwritten_spills,
+                inherited_before: None,
             },
             changes,
             collab_sync: TxCollabSync::default(),

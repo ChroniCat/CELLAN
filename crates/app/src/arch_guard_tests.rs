@@ -3672,6 +3672,344 @@ fn m5_migrated_families_and_visibility_boundary_ratchet() {
 }
 
 // ============================================================================
+// M6. New app code must use a narrow editing interface. Pin every legacy
+// exception to its original owner and location, not just a per-file count.
+// ============================================================================
+
+const M6_BASE: &str = "c8000a033b98ead5669683e872611cf44a4d07b4";
+const M6_SELECTION: &str = "crates/app/src/selection_edit.rs";
+const M6_GUARDS: &str = "crates/app/src/arch_guard_tests.rs";
+
+#[derive(Debug)]
+struct M6Site {
+    first: usize,
+    last: usize,
+    owner: String,
+    rule: &'static str,
+}
+
+fn m6_sites(src: &str, selection: bool) -> Vec<M6Site> {
+    use TokenKind::*;
+    let parsed = parse_production_source(src);
+    let t = &parsed.tokens;
+    let kind = |i: usize| t.get(i).map(|token| token.kind);
+    let mut types: HashSet<&str> = ["Workbook", "Sheet", "UndoStack", "Net", "SheetApp"].into();
+    // Resolve local imports such as `use sheetcore::model::Sheet as Grid`.
+    for window in t.windows(3) {
+        if let [Ident(name), Ident("as"), Ident(alias)] = [window[0].kind, window[1].kind, window[2].kind]
+            && types.contains(name)
+        {
+            types.insert(alias);
+        }
+    }
+    for (i, w) in t.windows(3).enumerate() {
+        if let [Ident("type"), Ident(alias), Eq] = [w[0].kind, w[1].kind, w[2].kind]
+            && t[i + 3..].iter().take_while(|tok| tok.kind != Semi)
+                .any(|tok| matches!(tok.kind, Ident(ty) if types.contains(ty)))
+        {
+            types.insert(alias);
+        }
+    }
+    let mut sites = Vec::new();
+    let mut owners = Vec::new();
+    let mut start = 0;
+    for (i, token) in t.iter().enumerate() {
+        match token.kind {
+            Open(Delim::Brace) => {
+                let head = &t[start..i];
+                let owner = head.iter().position(|tok| matches!(tok.kind, Ident("mod" | "impl" | "trait" | "fn")))
+                    .map(|n| head[n..].iter().map(|tok| format!("{:?}", tok.kind)).collect::<String>());
+                owners.push(owner);
+                start = i + 1;
+            }
+            Close(Delim::Brace) => { owners.pop(); start = i + 1; }
+            Semi => start = i + 1,
+            _ => {}
+        }
+        let Ident(name) = token.kind else { continue };
+        let prev = i.checked_sub(1).and_then(kind);
+        let receiver = i.checked_sub(2).and_then(kind);
+        let mut record = |end: usize, rule| sites.push(M6Site {
+            first: token.line,
+            last: t[end].line,
+            owner: owners.iter().flatten().map(String::as_str).collect(),
+            rule,
+        });
+        if selection && (types.contains(name) || matches!(name, "WorkbookTx" | "DocSession" | "DocCore")) {
+            record(i, "selection_edit must depend only on SelectionEditHost");
+        }
+        if name == "mut" && (matches!(prev, Some(OtherPunct('&' | '*')))
+            || (prev == Some(Lifetime) && receiver == Some(OtherPunct('&'))))
+        {
+            let mut j = i + 1;
+            while matches!(kind(j), Some(ColonColon | Open(Delim::Bracket | Delim::Paren))) { j += 1; }
+            while matches!(kind(j), Some(Ident(_))) && kind(j + 1) == Some(ColonColon) { j += 2; }
+            if matches!(kind(j), Some(Ident(ty)) if types.contains(ty)) {
+                record(j, "mutable access to application or workbook state");
+            }
+            // Also catch inferred references passed to another helper. A
+            // transaction staging the style table may borrow `self.wb.styles`.
+            while kind(j + 1) == Some(Dot) && matches!(kind(j + 2), Some(Ident(_))) {
+                j += 2;
+            }
+            if matches!(kind(j), Some(Ident("wb" | "undo" | "net" | "sheets")))
+                && !matches!(kind(j + 1), Some(Open(Delim::Paren)))
+            {
+                record(j, "mutable borrow of live application state");
+            }
+        }
+        if matches!(name, "dirty" | "doc_gen")
+            && (kind(i + 1) == Some(Eq)
+                || (matches!(kind(i + 1), Some(OtherPunct('+' | '-' | '|' | '&' | '^'))) && kind(i + 2) == Some(Eq)))
+            && (prev == Some(Dot) || prev == Some(OtherPunct('*')))
+        {
+            record(i + 1, "manual dirty/doc_gen update");
+        }
+        if kind(i + 1) != Some(Open(Delim::Paren)) || prev == Some(Ident("fn")) { continue; }
+        let method = prev == Some(Dot);
+        let ufcs = prev == Some(ColonColon) && matches!(receiver, Some(Ident(ty)) if types.contains(ty));
+        let sheet_write = match name {
+            "set" | "set_style" => Some(3),
+            "remove" => Some(2),
+            "set_with_dynamic_declaration" => Some(4),
+            "set_dynamic_formula_declaration" => Some(3),
+            "sheet_mut" => Some(1),
+            _ => None,
+        };
+        if let Some(arity) = sheet_write
+            && (method || ufcs)
+            && let Some((argc, end)) = count_call_args(t, i + 1)
+            && argc == arity + usize::from(ufcs)
+        {
+            record(end, "direct sheet mutation");
+        }
+        let undo = matches!(name, "undo" | "redo" | "undo_workbook" | "redo_workbook"
+            | "push_tx" | "push_cow_batch" | "push_prepared" | "push_prepared_cow_batch")
+            || ((name == "push" || name.starts_with("push_"))
+                && matches!(receiver, Some(Ident("undo" | "history" | "UndoStack"))));
+        let effect = name == "recalc" || name.starts_with("recalc_") || name.starts_with("recalculate")
+            || name == "broadcast" || name.starts_with("broadcast_") || name.starts_with("queue_or_broadcast_");
+        if (undo && (method || ufcs)) || effect {
+            record(find_matching_close(t, i + 1).unwrap_or(i), "manual undo, recalculation or broadcast");
+        }
+    }
+    sites
+}
+
+// Git returns zero-context ranges. An inserted call must fail even when the same
+// expression was removed from another impl, or a file's total stayed constant.
+fn m6_added_sites(before: &str, after: &str, diff: &str) -> Vec<M6Site> {
+    fn range(text: &str) -> (usize, usize) {
+        let (start, count) = text[1..].split_once(',').unwrap_or((&text[1..], "1"));
+        let n: usize = count.parse().expect("git hunk length");
+        let first = start.parse::<usize>().expect("git hunk start") + usize::from(n == 0);
+        (first, first + n)
+    }
+    let hunks: Vec<_> = diff.lines().filter_map(|line| {
+        let mut parts = line.strip_prefix("@@ ")?.split_whitespace();
+        Some((range(parts.next().unwrap()), range(parts.next().unwrap())))
+    }).collect();
+    let mut old = HashMap::new();
+    for h in m6_sites(before, false) {
+        *old.entry((h.first, h.owner, h.rule)).or_insert(0usize) += 1;
+    }
+    m6_sites(after, false).into_iter().filter(|h| {
+        let mut old_line = h.first;
+        for &((_, old_end), (start, end)) in &hunks {
+            if h.last < start { break; }
+            if h.first < end { return true; }
+            old_line = old_end + (h.first - end);
+        }
+        let allowance = old.entry((old_line, h.owner.clone(), h.rule)).or_default();
+        if *allowance == 0 { return true; }
+        *allowance -= 1;
+        false
+    }).collect()
+}
+
+fn m6_git(root: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").current_dir(root).args(args).output().expect("run git");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("git output must be UTF-8")
+}
+
+fn m6_base(root: &Path) -> Option<String> {
+    if let Ok(base) = std::env::var("CELLAN_ARCH_DIFF_BASE") {
+        assert!(base.len() == 40 && base.bytes().all(|b| b.is_ascii_hexdigit()),
+            "CELLAN_ARCH_DIFF_BASE must be a full commit ID");
+        return Some(base);
+    }
+    // Standalone source archives may not have a Git history. CI passes an
+    // explicit base and must fail closed if the commit is missing.
+    std::process::Command::new("git").current_dir(root)
+        .args(["cat-file", "-e", M6_BASE]).output().ok()
+        .filter(|out| out.status.success()).map(|_| M6_BASE.to_owned())
+}
+
+fn m6_relaxed_caps(before: &str, table: &str, current: &[(&str, usize)]) -> Vec<String> {
+    // The existing ratchets store one ("path", limit) literal per line. Compare
+    // their compiled values to Git so changing both code and caps cannot pass.
+    let body = before.split_once(&format!("const {table}:")).expect("missing baseline table").1
+        .split_once(';').expect("unterminated baseline table").0;
+    let limits: HashMap<_, _> = body.lines().filter_map(|line| {
+        let line = line.trim().strip_prefix("(\"")?;
+        let (file, cap) = line.split_once("\",")?;
+        Some((file, cap.split_once(')')?.0.trim().parse::<usize>().expect("numeric cap")))
+    }).collect();
+    current.iter().filter_map(|&(path, cap)| {
+        let was = limits.get(path).copied().unwrap_or(0);
+        (cap > was).then(|| format!("{table}: {path} {was} -> {cap}"))
+    }).collect()
+}
+
+fn m6_verify_caps(before: &str) {
+    let tables = [
+        ("SHEET_GET_MUT_2ARG_BASELINE", SHEET_GET_MUT_2ARG_BASELINE),
+        ("RAW_UNDO_PUSH_BASELINE", RAW_UNDO_PUSH_BASELINE),
+        ("RAW_WB_DIRTY_BASELINE", RAW_WB_DIRTY_BASELINE),
+        ("APP_WB_SHEET_MUT_BASELINE", APP_WB_SHEET_MUT_BASELINE),
+        ("IMPL_SHEET_APP_FILES_BASELINE", IMPL_SHEET_APP_FILES_BASELINE),
+        ("COLLAB_BROADCAST_RAW_GET_BASELINE", COLLAB_BROADCAST_RAW_GET_BASELINE),
+    ];
+    for (table, current) in tables {
+        let raised = m6_relaxed_caps(before, table, current);
+        assert!(raised.is_empty(), "M6 forbids increasing existing caps: {raised:?}");
+    }
+    for (name, cap) in [
+        ("SHEET_APP_TOP_LEVEL_FIELD_CAP", SHEET_APP_TOP_LEVEL_FIELD_CAP),
+        ("SYNC_HELLO_BOOL_FLAG_CAP", SYNC_HELLO_BOOL_FLAG_CAP),
+    ] {
+        let was = before.split_once(&format!("const {name}:")).unwrap().1
+            .split_once('=').unwrap().1.split_once(';').unwrap().0.trim().parse::<usize>().unwrap();
+        assert!(cap <= was, "{name} increased from {was} to {cap}");
+    }
+}
+
+// A filename ending in _tests.rs alone is not a production exemption. A test
+// module can have unannotated fixture helpers because its parent gates the mod.
+fn m6_test_module(parent: &str, name: &str) -> bool {
+    let declared = |tokens: &[Token<'_>]| tokens.windows(3).any(|w| {
+        w[0].kind == TokenKind::Ident("mod") && w[1].kind == TokenKind::Ident(name)
+            && w[2].kind == TokenKind::Semi
+    });
+    let (raw, _) = tokenize_rust(parent);
+    declared(&raw) && !declared(&strip_test_items(raw))
+}
+
+fn m6_test_file(root: &Path, path: &str) -> bool {
+    if !is_test_only_file(path) { return false; }
+    let file = root.join(path);
+    let name = file.file_stem().unwrap().to_str().unwrap();
+    let dir = file.parent().unwrap();
+    [dir.join("main.rs"), dir.join("mod.rs"), dir.with_extension("rs"), dir.join("lib.rs")]
+        .iter().filter_map(|owner| fs::read_to_string(owner).ok())
+        .any(|owner| m6_test_module(&owner, name))
+}
+
+#[test]
+fn m6_guard_selection_edit_boundary() {
+    let root = repo_root();
+    let src = fs::read_to_string(root.join(M6_SELECTION)).expect("read selection_edit.rs");
+    let sites = m6_sites(&src, true);
+    assert!(sites.is_empty(), "{M6_SELECTION}: {sites:?}");
+    let parsed = parse_production_source(&src);
+    for (kind, name) in [("trait", "SelectionEditHost"), ("enum", "SelectionEdit")] {
+        assert!(parsed.tokens.windows(2).any(|w| w[0].kind == TokenKind::Ident(kind)
+            && w[1].kind == TokenKind::Ident(name)), "{M6_SELECTION} must define {kind} {name}");
+    }
+}
+
+#[test]
+fn m6_guard_app_incremental_admission() {
+    let root = repo_root();
+    let Some(base) = m6_base(&root) else {
+        eprintln!("No Git reference available for standalone M6 incremental checks");
+        return;
+    };
+    let dir = "crates/app/src";
+    let changed = m6_git(&root, &["diff", "--no-renames", "--diff-filter=AMT", "--name-status",
+        "-z", &base, "--", dir]);
+    let untracked = m6_git(&root, &["ls-files", "--others", "--exclude-standard", "-z", "--", dir]);
+    let mut files = BTreeMap::new();
+    let mut parts = changed.split_terminator('\0');
+    while let Some(status) = parts.next() {
+        files.insert(parts.next().expect("git path"), status == "A");
+    }
+    for path in untracked.split_terminator('\0') {
+        files.insert(path, true);
+    }
+    let mut failures = Vec::new();
+    for (path, new) in files {
+        if path == M6_GUARDS {
+            m6_verify_caps(&m6_git(&root, &["show", &format!("{base}:{path}")]));
+        }
+        if !path.ends_with(".rs") || m6_test_file(&root, path) { continue; }
+        let src = fs::read_to_string(root.join(path)).expect("read changed Rust file");
+        let sites = if new {
+            m6_sites(&src, false)
+        } else {
+            let old = m6_git(&root, &["show", &format!("{base}:{path}")]);
+            let diff = m6_git(&root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                "--no-renames", "--unified=0", &base, "--", path]);
+            m6_added_sites(&old, &src, &diff)
+        };
+        for site in sites {
+            failures.push(format!("{path}:{}: {}", site.first, site.rule));
+        }
+    }
+    assert!(failures.is_empty(), "M6: route edits through the transaction host\n{}", failures.join("\n"));
+}
+
+#[test]
+fn m6_guard_rejects_raw_access_and_side_effects() {
+    for bad in [
+        "fn edit(wb: &'a mut sheetcore::Workbook) {}",
+        "use sheetcore::Sheet as Grid; fn edit(x: &mut Grid) {}",
+        "type Book = sheetcore::Workbook; fn edit(wb: &mut Book) {}",
+        "fn edit(history: &mut sheetcore::undo::UndoStack) {}",
+        "struct Host<'s> { n: &'s mut crate::net::Net }",
+        "fn f() { raw(&mut self.wb); }",
+        "fn f() { leak(&mut app.wb.sheets[0]); }",
+        "fn f() { target.set(r, c, nested(a, b)); }",
+        "fn f() { target.remove(r, c); }",
+        "fn f() { Sheet::set_style(sh, r, c, id); }",
+        "fn f() { wb.dirty = true; }",
+        "fn f() { self.doc_gen += 1; }",
+        "fn f() { self.undo\n.push_prepared(action); }",
+        "fn f() { sheetcore::formula::recalc_all_force(wb); }",
+        "fn f() { net.broadcast_sheet_meta(si, ops); }",
+    ] {
+        assert!(!m6_sites(bad, false).is_empty(), "unguarded production statement: {bad}");
+    }
+    let safe = r##"
+        // wb.dirty = true;
+        #[cfg(test)] mod fixtures { fn sample(s: &mut Sheet) { s.remove(0, 0); } }
+        fn apply(host: &mut impl SelectionEditHost) {
+            let _ = r#"sheet.set(r,c,v)"#;
+            items.remove(&key);
+            cache.set(key, value);
+            host.transform_plain_text(label, str::to_uppercase);
+        }
+    "##;
+    assert!(m6_sites(safe, true).is_empty());
+    assert!(!m6_sites("fn bypass(app: &SheetApp) {}", true).is_empty());
+    assert!(m6_test_module("#[cfg(test)] mod edit_contract_tests;", "edit_contract_tests"));
+    assert!(!m6_test_module("mod feature_tests;", "feature_tests"));
+}
+
+#[test]
+fn m6_guard_rejects_relocated_writes_and_relaxed_caps() {
+    let old = "impl A {\n fn x() {\n  sh.set(r,c,value);\n }\n}";
+    let moved = old.replace("impl A", "impl B");
+    assert_eq!(m6_added_sites(old, &moved, "@@ -1 +1 @@").len(), 1);
+    assert_eq!(m6_added_sites(old, old, "@@ -3 +3 @@").len(), 1);
+    assert!(m6_added_sites(old, &format!("// doc\n{old}"), "@@ -0,0 +1 @@").is_empty());
+    let caps = "const LIMITS: &[(&str, usize)] = &[\n (\"old.rs\", 2),\n];";
+    assert!(m6_relaxed_caps(caps, "LIMITS", &[("old.rs", 1)]).is_empty());
+    assert_eq!(m6_relaxed_caps(caps, "LIMITS", &[("old.rs", 3), ("new.rs", 1)]).len(), 2);
+}
+
+// ============================================================================
 // 9. Parser, Matcher & Ratchet Engine Self-Tests
 // ============================================================================
 

@@ -1,0 +1,819 @@
+//! M6.4 用户编辑行为契约。新增同类选区命令时，在 CASES 注册真实入口、一个会变化的
+//! 输入、预期值和可选的目标数字格式，即可复用历史、拒写、文件和 TCP 验收。
+//! 特有的跳过规则和参数边界单独列出，预期结果不调用生产实现计算。
+use crate::SheetApp;
+use crate::collab_outbox::COLLAB_OUTBOX_FRAME_BUDGET;
+use crate::data_reorder::{sort_apps_with_baseline, until};
+use crate::recalc_sched::SYNC_RECALC_CELL_THRESHOLD;
+use crate::selection_edit::SelectionEdit;
+use crate::test_env::TestEnv;
+use eframe::egui;
+use sheetcore::model::CellRef;
+use sheetcore::protection::SheetProtection;
+use sheetcore::richtext::RichRun;
+use sheetcore::sync::STYLE_PALETTE_CHUNK_ITEMS;
+use sheetcore::undo::COW_BATCH_THRESHOLD;
+use sheetcore::{Cell, InputOrigin, Value, Workbook};
+use std::time::{Duration, Instant};
+
+struct EditContract {
+    name: &'static str,
+    run: fn(&mut SheetApp) -> bool,
+    before: fn() -> Value,
+    after: fn() -> Value,
+    format: Option<&'static str>,
+}
+
+const CASES: &[EditContract] = &[
+    EditContract {
+        name: "upper",
+        run: |app| app.apply_selection_edit(SelectionEdit::Uppercase),
+        before: || Value::text("  aBc 账目  "),
+        after: || Value::text("  ABC 账目  "),
+        format: None,
+    },
+    EditContract {
+        name: "lower",
+        run: |app| app.apply_selection_edit(SelectionEdit::Lowercase),
+        before: || Value::text("  aBc 账目  "),
+        after: || Value::text("  abc 账目  "),
+        format: None,
+    },
+    EditContract {
+        name: "multiply",
+        run: |app| app.apply_selection_edit(SelectionEdit::Multiply(2.0)),
+        before: || Value::Number(-12.5),
+        after: || Value::Number(-25.0),
+        format: None,
+    },
+    EditContract {
+        name: "divide",
+        run: |app| app.apply_selection_edit(SelectionEdit::Divide(2.0)),
+        before: || Value::Number(-12.5),
+        after: || Value::Number(-6.25),
+        format: None,
+    },
+    EditContract {
+        name: "format",
+        run: |app| {
+            app.apply_selection_edit(SelectionEdit::NumberFormat {
+                decimals: 2,
+                thousands: true,
+            })
+        },
+        before: || Value::Number(-1234.5678),
+        after: || Value::Number(-1234.5678),
+        format: Some("#,##0.00"),
+    },
+];
+
+fn literal(value: Value) -> Cell {
+    Cell {
+        value,
+        formula: None,
+    }
+}
+
+fn formula(text: &str) -> Cell {
+    Cell {
+        value: Value::Empty,
+        formula: Some(text.into()),
+    }
+}
+
+fn app() -> SheetApp {
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.workspace.has_open_workbook = true;
+    app
+}
+
+const TARGETS: [(u32, u32); 4] = [(1, 1), (2, 1), (3, 1), (1, 3)];
+const GAP: (u32, u32) = (1, 2);
+
+fn select(app: &mut SheetApp) {
+    app.sel = (1, 1);
+    app.sel_end = (2, 1);
+    // B3 被两个区域覆盖，D2 是分离选区。C2 与目标同类型，不能被矩形包围盒误写。
+    app.doc.view.extra_sel = vec![(2, 1, 3, 1), (1, 3, 1, 3)];
+}
+
+fn seed(case: &EditContract, wb: &mut Workbook) {
+    let mut accent = wb.styles.get(0).clone();
+    accent.bold = true;
+    accent.italic = true;
+    accent.locked = false;
+    let sid = wb.styles.intern(accent);
+    let sh = wb.sheet_mut(0);
+    for (r, c) in TARGETS.into_iter().chain([GAP]) {
+        sh.set(r, c, literal((case.before)()));
+        sh.set_style(r, c, sid);
+    }
+}
+
+fn fixture(case: &EditContract) -> SheetApp {
+    let mut app = app();
+    seed(case, &mut app.wb);
+    select(&mut app);
+    app.wb.dirty = false;
+    app
+}
+
+fn check_grid(case: &EditContract, wb: &Workbook, edited: bool) {
+    let sh = wb.sheet(0);
+    for (r, c) in TARGETS.into_iter().chain([GAP]) {
+        let changed = edited && (r, c) != GAP;
+        let value = if changed {
+            (case.after)()
+        } else {
+            (case.before)()
+        };
+        assert_eq!(
+            sh.authored_input(r, c).as_deref(),
+            Some(&literal(value)),
+            "{} ({r},{c})",
+            case.name
+        );
+        let style = wb.styles.get(sh.style_of(r, c));
+        assert!(
+            style.bold && style.italic && !style.locked,
+            "{} ({r},{c}): {style:?}",
+            case.name
+        );
+        let expected = if changed { case.format } else { None };
+        if let Some(format) = expected {
+            assert_eq!(style.format, format, "{} ({r},{c})", case.name);
+        } else {
+            assert!(
+                style.format.is_empty() || style.format.eq_ignore_ascii_case("General"),
+                "{} ({r},{c}): {style:?}",
+                case.name
+            );
+        }
+    }
+}
+
+// 包含运行时水位和撤销/重做栈顶，避免“命令返回失败，但切掉了重做分支”这样的假通过。
+fn assert_unchanged(app: &mut SheetApp, run: impl FnOnce(&mut SheetApp) -> bool, accepted: bool) {
+    let before = app.wb.clone();
+    let history = (
+        app.undo.depth(),
+        app.undo.top_undo_id(),
+        app.undo.top_redo_id(),
+    );
+    let generation = app.doc_gen;
+    let delivery = |a: &SheetApp| {
+        let collab = &a.doc.collab;
+        (
+            collab.peer.as_ref().map(|p| p.clock),
+            collab.outbox.pending_ops(),
+            collab.outbox.dispatched_cell_log().len(),
+        )
+    };
+    let sent = delivery(app);
+    assert_eq!(run(app), accepted, "{}", app.status);
+    assert_eq!(
+        history,
+        (
+            app.undo.depth(),
+            app.undo.top_undo_id(),
+            app.undo.top_redo_id()
+        )
+    );
+    assert_eq!((app.doc_gen, app.wb.dirty), (generation, before.dirty));
+    assert_eq!(delivery(app), sent);
+    assert_eq!(
+        app.wb.styles.len(),
+        before.styles.len(),
+        "拒写或无变化不应留下临时样式"
+    );
+    let (old, new) = (before.sheet(0), app.wb.sheet(0));
+    assert_eq!(new.cell_revision(), old.cell_revision());
+    assert_eq!(new.display_style_revision(), old.display_style_revision());
+    assert_eq!(new.arrays, old.arrays);
+    assert_eq!(new.rich, old.rich);
+    for (pos, _) in old.iter() {
+        let (r, c) = (pos.row, pos.col);
+        assert_eq!(new.input_state(r, c), old.input_state(r, c));
+        assert_eq!(new.value(r, c), old.value(r, c));
+        assert_eq!(new.explicit_style_of(r, c), old.explicit_style_of(r, c));
+    }
+}
+
+#[test]
+fn m6_contract_overlap_history_and_noop_preserve_redo() {
+    let _env = TestEnv::new("m6-contract-history");
+    for case in CASES {
+        let mut app = fixture(case);
+        let generation = app.doc_gen;
+        assert!((case.run)(&mut app), "{}: {}", case.name, app.status);
+        check_grid(case, &app.wb, true);
+        assert!(app.wb.dirty);
+        assert_eq!(app.doc_gen, generation.wrapping_add(1));
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert!(app.apply_undo(false), "{}", app.status);
+        check_grid(case, &app.wb, false);
+        assert_eq!(app.undo.depth(), (0, 1));
+        app.sel = (6, 6);
+        app.sel_end = app.sel;
+        app.doc.view.extra_sel.clear();
+        assert_unchanged(&mut app, case.run, true);
+        assert!(app.apply_undo(true), "{}", app.status);
+        check_grid(case, &app.wb, true);
+        select(&mut app);
+        // 数值操作的恒等元不改变原值，其余三类命令重复执行均幂等。
+        match case.name {
+            "multiply" => assert_unchanged(
+                &mut app,
+                |a| a.apply_selection_edit(SelectionEdit::Multiply(1.0)),
+                true,
+            ),
+            "divide" => assert_unchanged(
+                &mut app,
+                |a| a.apply_selection_edit(SelectionEdit::Divide(1.0)),
+                true,
+            ),
+            _ => assert_unchanged(&mut app, case.run, true),
+        }
+    }
+}
+
+#[test]
+fn m6_contract_protection_distinguishes_contents_from_number_formats() {
+    let _env = TestEnv::new("m6-contract-permission");
+    for case in CASES {
+        let mut app = fixture(case);
+        let mut protection = SheetProtection::default();
+        // 禁止格式时，全部目标都已解锁也不能更改格式。允许格式时，仍不可写锁定值。
+        if case.format.is_none() {
+            protection.perms.format_cells = true;
+            app.wb.sheet_mut(0).set_style(1, 3, 0);
+        }
+        app.wb.sheet_mut(0).protection = Some(protection);
+        assert_unchanged(&mut app, case.run, false);
+        let sid = app.wb.sheet(0).style_of(1, 1);
+        let sh = app.wb.sheet_mut(0);
+        sh.protection.as_mut().unwrap().perms.format_cells = case.format.is_some();
+        if let Some(format) = case.format {
+            sh.set_style(1, 3, 0);
+            assert!((case.run)(&mut app), "{}", app.status);
+            let st = app.wb.styles.get(app.wb.sheet(0).style_of(1, 3));
+            assert!(st.locked);
+            assert_eq!(st.format, format);
+            assert_eq!(app.wb.sheet(0).value(1, 3), (case.before)());
+        } else {
+            sh.set_style(1, 3, sid);
+            assert!((case.run)(&mut app), "{}", app.status);
+            check_grid(case, &app.wb, true);
+        }
+    }
+}
+
+#[test]
+fn m6_contract_partial_array_and_pivot_content_guards_are_atomic() {
+    use sheetcore::pivot_parse::external::ExternalPivot;
+    let _env = TestEnv::new("m6-contract-regions");
+    for case in CASES {
+        for array in [false, true] {
+            let mut app = fixture(case);
+            // Only D2 intersects the restricted region. B2:B4 must never be half-applied.
+            if array {
+                let sh = app.wb.sheet_mut(0);
+                sh.set(0, 3, formula("=ROW(A1:A2)"));
+                sh.arrays.push((CellRef::new(0, 3), (0, 3, 1, 3)));
+            } else {
+                let id = app.wb.sheet(0).identity;
+                app.wb.external_pivots.push(ExternalPivot::stub_for_test(
+                    id,
+                    "Sales".into(),
+                    "xl/pivotTables/pivotTable1.xml".into(),
+                    (1, 3, 2, 4),
+                ));
+            }
+            if case.format.is_some() {
+                assert!((case.run)(&mut app), "{}", app.status);
+                check_grid(case, &app.wb, true);
+            } else {
+                assert_unchanged(&mut app, case.run, false);
+                assert!(
+                    app.status.contains(if array { "数组" } else { "透视" }),
+                    "{}",
+                    app.status
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn m6_contract_roundtrip_xlsx_and_biff8() {
+    let env = TestEnv::new("m6-contract-persistence");
+    for case in CASES {
+        let mut app = fixture(case);
+        assert!((case.run)(&mut app), "{}", app.status);
+        assert!(app.apply_undo(false));
+        assert!(app.apply_undo(true));
+        for extension in ["xlsx", "xls"] {
+            let path = env.root().join(format!("{}.{extension}", case.name));
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            let reopened = sheetcore::xlsx::load(&path).unwrap();
+            check_grid(case, &reopened, true);
+        }
+    }
+}
+
+#[test]
+fn m6_contract_skip_filtered_rows_but_include_manually_hidden_rows() {
+    let _env = TestEnv::new("m6-contract-hidden");
+    for case in CASES {
+        let mut app = fixture(case);
+        let sh = app.wb.sheet_mut(0);
+        sh.hidden_rows.insert(2);
+        sh.hidden_rows_user.insert(3);
+        let original = sh.style_of(2, 1);
+        assert!((case.run)(&mut app), "{}", app.status);
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(2, 1), (case.before)());
+        assert_eq!(sh.style_of(2, 1), original);
+        assert_eq!(sh.value(3, 1), (case.after)());
+        if let Some(pattern) = case.format {
+            assert_eq!(app.wb.styles.get(sh.style_of(3, 1)).format, pattern);
+        }
+        assert!(app.apply_undo(false));
+        check_grid(case, &app.wb, false);
+    }
+}
+
+#[test]
+fn m6_contract_preserves_rich_text_formulas_spill_ownership_and_style_only_tails() {
+    let env = TestEnv::new("m6-contract-origins");
+    for case in CASES {
+        let mut app = app();
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, literal((case.before)()));
+        sh.set(0, 1, literal(Value::text("MiXeD")));
+        sh.rich.insert(
+            (0, 1),
+            vec![RichRun {
+                bold: true,
+                ..RichRun::plain("MiXeD")
+            }],
+        );
+        sh.set(0, 2, formula("=\"MiXeD\""));
+        sh.set(0, 3, formula("=6*7"));
+        sh.set(0, 4, formula("=SEQUENCE(3)"));
+        sh.set(0, 5, formula("=IF(SEQUENCE(3)>0,\"MiXeD\",\"\")"));
+        sh.set(0, 6, literal(Value::Bool(true)));
+        app.recalc_all_and_deps_adaptive();
+        assert_eq!(
+            app.wb.sheet(0).input_state(2, 4).origin,
+            InputOrigin::SpillTail
+        );
+        assert_eq!(
+            app.wb.sheet(0).input_state(2, 5).origin,
+            InputOrigin::SpillTail
+        );
+        let before = app.wb.clone();
+        app.sel = (0, 0);
+        app.sel_end = (2, 6);
+        assert!((case.run)(&mut app), "{}", app.status);
+        let check = |wb: &Workbook, edited: bool| {
+            let sh = wb.sheet(0);
+            let prev = before.sheet(0);
+            assert_eq!(
+                sh.value(0, 0),
+                if edited {
+                    (case.after)()
+                } else {
+                    (case.before)()
+                }
+            );
+            assert_eq!(sh.rich, prev.rich);
+            for r in 0..3 {
+                for c in 0..=6 {
+                    if (r, c) != (0, 0) {
+                        assert_eq!(
+                            sh.input_state(r, c),
+                            prev.input_state(r, c),
+                            "{} ({r},{c})",
+                            case.name
+                        );
+                        assert_eq!(sh.value(r, c), prev.value(r, c));
+                    }
+                    let mut expected = before.styles.get(prev.style_of(r, c)).clone();
+                    if edited
+                        && matches!(prev.value(r, c), Value::Number(_))
+                        && let Some(pattern) = case.format
+                    {
+                        expected.format = pattern.into();
+                    }
+                    assert_eq!(
+                        wb.styles.get(sh.style_of(r, c)),
+                        &expected,
+                        "{} ({r},{c})",
+                        case.name
+                    );
+                }
+            }
+        };
+        check(&app.wb, true);
+        assert!(app.apply_undo(false), "{}", app.status);
+        check(&app.wb, false);
+        assert!(app.apply_undo(true), "{}", app.status);
+        check(&app.wb, true);
+        if let Some(pattern) = case.format {
+            // 动态数组是 XLSX 能力。保存、重开、强制重算后三个数值格仍属于同一公式。
+            let file = env.path("formatted-spill.xlsx");
+            sheetcore::xlsx::save_atomic(&file, &app.wb).unwrap();
+            let mut wb = sheetcore::xlsx::load(&file).unwrap();
+            sheetcore::formula::recalc_all_force(&mut wb);
+            let sh = wb.sheet(0);
+            for r in 0..3 {
+                assert_eq!(
+                    sh.input_state(r, 4).origin,
+                    if r == 0 {
+                        InputOrigin::Formula
+                    } else {
+                        InputOrigin::SpillTail
+                    }
+                );
+                assert_eq!(sh.value(r, 4), Value::Number(f64::from(r + 1)));
+                assert_eq!(wb.styles.get(sh.style_of(r, 4)).format, pattern);
+            }
+        }
+    }
+}
+
+#[test]
+fn m6_contract_invalid_parameters_and_late_overflow_leave_no_partial_commit() {
+    let _env = TestEnv::new("m6-contract-parameters");
+    let mut app = app();
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, literal(Value::Number(2.0)));
+    sh.set(1, 0, literal(Value::Number(f64::MAX)));
+    for edit in [
+        SelectionEdit::Divide(0.0),
+        SelectionEdit::Divide(-0.0),
+        SelectionEdit::Multiply(f64::NAN),
+        SelectionEdit::Divide(f64::INFINITY),
+        SelectionEdit::Multiply(2.0),
+        SelectionEdit::Divide(0.5),
+        SelectionEdit::NumberFormat {
+            decimals: 16,
+            thousands: true,
+        },
+    ] {
+        assert_unchanged(&mut app, |a| a.apply_selection_edit(edit), false);
+    }
+    for (decimals, pattern) in [(0, "0"), (15, "0.000000000000000")] {
+        // Undo returns focus to the first edited cell. Re-select both for each case.
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        assert!(app.apply_selection_edit(SelectionEdit::NumberFormat {
+            decimals,
+            thousands: false
+        }));
+        for r in 0..2 {
+            assert_eq!(
+                app.wb.styles.get(app.wb.sheet(0).style_of(r, 0)).format,
+                pattern
+            );
+        }
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(f64::MAX));
+        assert!(app.apply_undo(false));
+    }
+}
+
+#[test]
+fn m6_contract_case_expansion_respects_utf16_limit() {
+    let _env = TestEnv::new("m6-contract-unicode");
+    // 末尾的 ß 会变成 SS，每个 emoji 占两个 UTF-16 单元。
+    for n in [32_766_usize, 32_767, 32_768] {
+        let mut app = app();
+        let raw = format!("{}{}ß", "😀".repeat((n - 2) / 2), "a".repeat(n % 2));
+        app.wb.sheet_mut(0).set(0, 0, literal(Value::text("first")));
+        app.wb
+            .sheet_mut(0)
+            .set(1, 0, literal(Value::text(raw.as_str())));
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        if n > 32_767 {
+            assert_unchanged(
+                &mut app,
+                |a| a.apply_selection_edit(SelectionEdit::Uppercase),
+                false,
+            );
+        } else {
+            assert!(app.apply_selection_edit(SelectionEdit::Uppercase));
+            let result = app.wb.sheet(0).value(1, 0);
+            let text = result.as_str().unwrap();
+            assert!(text.ends_with("SS"));
+            assert_eq!(text.encode_utf16().count(), n);
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::text(raw));
+        }
+    }
+}
+
+fn converged(case: &EditContract, wb: &Workbook, edited: bool) -> bool {
+    let sh = wb.sheet(0);
+    TARGETS.into_iter().all(|(r, c)| {
+        let v = if edited {
+            (case.after)()
+        } else {
+            (case.before)()
+        };
+        sh.value(r, c) == v
+            && case
+                .format
+                .is_none_or(|fmt| (wb.styles.get(sh.style_of(r, c)).format == fmt) == edited)
+    })
+}
+
+#[test]
+fn m6_contract_real_tcp_lock_then_commit_undo_and_redo() {
+    let env = TestEnv::new("m6-contract-tcp");
+    for case in CASES {
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        // Keep the same starting styles locally on both sides. All later updates
+        // and their inverses must cross the real room connection.
+        for a in [&mut host, &mut guest] {
+            seed(case, &mut a.wb);
+            a.wb.dirty = false;
+        }
+        select(&mut host);
+        let locked = |h: &SheetApp| {
+            h.lock_holder_on(0, 1, 3).is_some()
+                || h.net
+                    .as_ref()
+                    .unwrap()
+                    .host_lock_conflict_cells(0, &[(1, 3)])
+                    .is_some()
+        };
+        guest.net.as_ref().unwrap().request_lock(0, 1, 3, "Guest");
+        until(&mut host, &mut guest, |h, _| locked(h));
+        assert_unchanged(&mut host, case.run, false);
+        guest.net.as_ref().unwrap().release_lock(0, 1, 3);
+        until(&mut host, &mut guest, |h, _| !locked(h));
+        check_grid(case, &guest.wb, false);
+        host.doc.collab.outbox.clear_dispatched_log();
+        let guest_history = guest.undo.depth();
+        for (step, edited) in [true, false, true].into_iter().enumerate() {
+            let ok = if step == 0 {
+                (case.run)(&mut host)
+            } else {
+                host.apply_undo(edited)
+            };
+            assert!(ok, "{} step {step}: {}", case.name, host.status);
+            check_grid(case, &host.wb, edited);
+            assert_eq!(host.drain_collab_outbox_all().remaining_ops, 0);
+            until(&mut host, &mut guest, |_, g| converged(case, &g.wb, edited));
+            check_grid(case, &guest.wb, edited);
+            assert_eq!(guest.undo.depth(), guest_history);
+            if step == 0 {
+                let cells = host.doc.collab.outbox.dispatched_cell_log();
+                assert_eq!(
+                    cells.len(),
+                    if case.format.is_some() {
+                        0
+                    } else {
+                        TARGETS.len()
+                    }
+                );
+            }
+        }
+    }
+}
+
+fn boundaries(t: usize) -> [usize; 3] {
+    [t - 1, t, t + 1]
+}
+
+#[test]
+fn m6_contract_tcp_cell_budget_and_style_chunks_at_boundaries() {
+    let env = TestEnv::new("m6-contract-fifo");
+    for (limit, edit) in [
+        (COLLAB_OUTBOX_FRAME_BUDGET, SelectionEdit::Multiply(2.0)),
+        (
+            STYLE_PALETTE_CHUNK_ITEMS,
+            SelectionEdit::NumberFormat {
+                decimals: 2,
+                thousands: true,
+            },
+        ),
+    ] {
+        for count in boundaries(limit) {
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            let last = count as u32 - 1;
+            for a in [&mut host, &mut guest] {
+                for r in 0..=last {
+                    a.wb.sheet_mut(0)
+                        .set(r, 2, literal(Value::Number(f64::from(r + 1))));
+                }
+            }
+            host.sel = (0, 2);
+            host.sel_end = (last, 2);
+            assert!(
+                host.apply_selection_edit(edit),
+                "count={count}: {}",
+                host.status
+            );
+            assert_eq!(
+                host.doc.collab.outbox.pending_ops(),
+                count.saturating_sub(COLLAB_OUTBOX_FRAME_BUDGET)
+            );
+            while !host.doc.collab.outbox.is_empty() {
+                assert!(host.drain_collab_outbox_frame().dispatched_ops > 0);
+            }
+            let matches = |wb: &Workbook, r: u32| {
+                let sh = wb.sheet(0);
+                let n = f64::from(r + 1);
+                if matches!(edit, SelectionEdit::NumberFormat { .. }) {
+                    sh.value(r, 2) == Value::Number(n)
+                        && wb.styles.get(sh.style_of(r, 2)).format == "#,##0.00"
+                } else {
+                    sh.value(r, 2) == Value::Number(n * 2.0)
+                }
+            };
+            until(&mut host, &mut guest, |_, g| {
+                matches(&g.wb, last) && matches(&g.wb, 0)
+            });
+            for r in 0..=last {
+                assert!(matches(&guest.wb, r), "{edit:?} count={count}, row={r}");
+            }
+        }
+    }
+}
+
+fn await_recalc(app: &mut SheetApp, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !app.doc.calc.deps_built || app.doc.calc.bg_recalc_rx.is_some() || app.tasks.needs_full {
+        app.start_silent_recalc(ctx);
+        app.poll_silent_recalc();
+        assert!(Instant::now() < deadline, "重算超时 {}", app.status);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn m6_contract_dependent_formula_at_recalc_boundary() {
+    let _env = TestEnv::new("m6-contract-recalc");
+    let ctx = egui::Context::default();
+    for count in boundaries(SYNC_RECALC_CELL_THRESHOLD) {
+        let mut app = app();
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..count as u32 - 1 {
+            sh.set(r, 0, literal(Value::Number(3.0)));
+        }
+        sh.set(0, 1, formula("=A1*10"));
+        assert_eq!(sh.len(), count);
+        app.recalc_all_and_deps_adaptive();
+        await_recalc(&mut app, &ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(30.0));
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        assert!(app.apply_selection_edit(SelectionEdit::Multiply(2.0)));
+        for (step, expected) in [60., 30., 60.].into_iter().enumerate() {
+            if step != 0 {
+                assert!(app.apply_undo(step == 2));
+            }
+            await_recalc(&mut app, &ctx);
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.formula_of(0, 1), Some("=A1*10"));
+            assert_eq!(
+                sh.value(0, 1),
+                Value::Number(expected),
+                "count={count} step={step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m6_contract_large_history_at_batch_boundary() {
+    let _env = TestEnv::new("m6-contract-large-history");
+    for count in boundaries(COW_BATCH_THRESHOLD) {
+        let mut app = app();
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..count as u32 {
+            sh.set(r, 0, literal(Value::text("MiXeD")));
+        }
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
+        assert!(
+            app.apply_selection_edit(SelectionEdit::Lowercase),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.undo.depth(), (1, 0));
+        for (step, expected) in ["mixed", "MiXeD", "mixed"].into_iter().enumerate() {
+            if step != 0 {
+                assert!(app.apply_undo(step == 2));
+            }
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.len(), count, "整列选择不能创建空白输入");
+            for r in 0..count as u32 {
+                assert_eq!(
+                    sh.value(r, 0),
+                    Value::text(expected),
+                    "count={count} step={step} row={r}"
+                );
+            }
+        }
+    }
+}
+
+fn format_inherited_selection() -> (SheetApp, u16, u16) {
+    let mut app = app();
+    let mut style = app.wb.styles.get(0).clone();
+    style.bold = true;
+    let bold = app.wb.styles.intern(style);
+    let mut style = app.wb.styles.get(0).clone();
+    style.italic = true;
+    let italic = app.wb.styles.intern(style);
+    let sh = app.wb.sheet_mut(0);
+    sh.set_col_style(1, bold);
+    sh.set_row_style(3, italic);
+    for r in 0..5 {
+        sh.set(r, 1, literal(Value::Number(42.125)));
+    }
+    sh.set_style(1, 1, bold); // Deliberately pin the same ID as B's default.
+    sh.set_style(4, 1, 0); // Explicit General overrides B's default.
+    app.sel = (0, 1);
+    app.sel_end = (4, 1);
+    assert!(app.apply_selection_edit(SelectionEdit::NumberFormat {
+        decimals: 2,
+        thousands: true
+    }));
+    (app, bold, italic)
+}
+
+#[test]
+fn m6_contract_undo_restores_inherited_styles_and_preserves_equal_explicit_pins() {
+    let _env = TestEnv::new("m6-style-inheritance");
+    let (mut app, bold, italic) = format_inherited_selection();
+    for round in 0..2 {
+        if round != 0 {
+            assert!(app.apply_undo(true), "{}", app.status);
+        }
+        let sh = app.wb.sheet(0);
+        for r in 0..5 {
+            assert_eq!(app.wb.styles.get(sh.style_of(r, 1)).format, "#,##0.00");
+        }
+        // Simulate the save boundary: history must journal a removal even if
+        // it only restores a cell's missing override.
+        let sh = app.wb.sheet_mut(0);
+        sh.styles_dirty = false;
+        sh.style_edits.clear();
+        assert!(app.apply_undo(false), "{}", app.status);
+        let sh = app.wb.sheet(0);
+        assert!(sh.styles_dirty);
+        for (r, expected) in [None, Some(bold), None, None, Some(0)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(sh.explicit_style_of(r as u32, 1), expected, "row {r}");
+            assert!(sh.style_edits.contains(&CellRef::new(r as u32, 1)));
+            assert_eq!(sh.value(r as u32, 1), Value::Number(42.125));
+        }
+        assert_eq!(sh.style_of(3, 1), italic);
+    }
+    let sh = app.wb.sheet_mut(0);
+    sh.set_col_style(1, italic);
+    sh.set_row_style(3, bold);
+    assert_eq!(sh.style_of(0, 1), italic);
+    assert_eq!(sh.style_of(1, 1), bold);
+    assert_eq!(sh.style_of(3, 1), bold);
+    assert_eq!(sh.style_of(4, 1), 0);
+}
+
+#[test]
+fn m6_contract_inherited_style_partial_conflicts_do_not_reenter_history() {
+    let _env = TestEnv::new("m6-style-partial-conflict");
+    let (mut app, bold, italic) = format_inherited_selection();
+    // A conflicting B1 must be excluded from subsequent redo and undo.
+    app.wb.sheet_mut(0).set_style(0, 1, italic);
+    assert!(!app.apply_undo(false));
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.explicit_style_of(0, 1), Some(italic));
+    assert_eq!(sh.explicit_style_of(2, 1), None);
+    assert_eq!(sh.explicit_style_of(3, 1), None);
+    assert_eq!(app.undo.depth(), (0, 1));
+    // The intervening pin at B3 looks identical but is now an explicit style.
+    app.wb.sheet_mut(0).set_style(2, 1, bold);
+    assert!(!app.apply_undo(true));
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.explicit_style_of(0, 1), Some(italic));
+    assert_eq!(sh.explicit_style_of(2, 1), Some(bold));
+    assert_eq!(app.wb.styles.get(sh.style_of(3, 1)).format, "#,##0.00");
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert!(app.apply_undo(false), "{}", app.status);
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.explicit_style_of(0, 1), Some(italic));
+    assert_eq!(sh.explicit_style_of(1, 1), Some(bold));
+    assert_eq!(sh.explicit_style_of(2, 1), Some(bold));
+    assert_eq!(sh.explicit_style_of(3, 1), None);
+    assert_eq!(sh.explicit_style_of(4, 1), Some(0));
+}

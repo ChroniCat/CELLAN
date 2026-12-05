@@ -37,6 +37,7 @@ use border_brush::{BorderBrush, BorderHit};
 mod data_reorder;
 mod cell_shift;
 mod tx_exec;
+mod selection_edit;
 mod recalc_sched;
 mod structural_ops;
 pub(crate) use recalc_sched::{
@@ -12556,6 +12557,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.update_window_title(ctx);
         self.filter_dialog(ctx);
         self.dedup_dialog(ctx);
+        self.selection_edit_dialog(ctx);
         self.command_palette(ctx);
         self.renew_lock_if_needed();
     }
@@ -15642,3 +15644,6 @@ mod m41_integrity_tests;
 
 #[cfg(test)]
 mod m5_equivalence_tests;
+
+#[cfg(test)]
+mod edit_contract_tests;

@@ -15,6 +15,7 @@ try {
     $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
     if (-not (Test-Path -LiteralPath $cargo)) { $cargo = "cargo" }
 
+    $verifiedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     function Invoke-RequiredTests([string[]]$Target, [string[]]$Names) {
         # libtest accepts multiple substring filters. Verify every expected name
         # in its result as cargo also exits successfully when zero tests match.
@@ -25,6 +26,7 @@ try {
         foreach ($name in $Names) {
             $pattern = "^test (?:\S+::)?" + [regex]::Escape($name) + " \.\.\. ok$"
             if (-not ($output -cmatch $pattern)) { throw "Required data integrity test did not pass: $name" }
+            if (!$verifiedNames.Add($name)) { throw "Duplicate required test: $name" }
         }
     }
 
@@ -194,6 +196,27 @@ try {
         "m5_audit_wps_pasting_identical_values_keeps_clean_revision",
         "m5_audit_wps_width_and_cells_share_one_history_entry",
         "m5_audit_new_comment_cannot_overtake_pending_note_metadata",
+        "m6_contract_case_expansion_respects_utf16_limit",
+        "m6_contract_dependent_formula_at_recalc_boundary",
+        "m6_contract_invalid_parameters_and_late_overflow_leave_no_partial_commit",
+        "m6_contract_large_history_at_batch_boundary",
+        "m6_contract_overlap_history_and_noop_preserve_redo",
+        "m6_contract_partial_array_and_pivot_content_guards_are_atomic",
+        "m6_contract_preserves_rich_text_formulas_spill_ownership_and_style_only_tails",
+        "m6_contract_protection_distinguishes_contents_from_number_formats",
+        "m6_contract_real_tcp_lock_then_commit_undo_and_redo",
+        "m6_contract_roundtrip_xlsx_and_biff8",
+        "m6_contract_skip_filtered_rows_but_include_manually_hidden_rows",
+        "m6_contract_tcp_cell_budget_and_style_chunks_at_boundaries",
+        "m6_guard_app_incremental_admission",
+        "m6_guard_rejects_raw_access_and_side_effects",
+        "m6_guard_rejects_relocated_writes_and_relaxed_caps",
+        "m6_guard_selection_edit_boundary",
+        "m6_ribbon_selection_edits_dispatch_all_five_commands_on_multiple_ranges",
+        "m6_selection_dialog_enter_and_escape_stay_out_of_grid",
+        "m6_selection_dialog_rejects_invalid_parameters_and_target_changes",
+        "m6_contract_inherited_style_partial_conflicts_do_not_reenter_history",
+        "m6_contract_undo_restores_inherited_styles_and_preserves_equal_explicit_pins",
         "m5_migrated_families_and_visibility_boundary_ratchet",
         "m3b_guardrail_no_manual_ai_cell_batch_broadcast_bypass",
         "m52_trim_prototype_protected_sheet_rejection_and_access_requirements_leave_zero_residue",
@@ -225,7 +248,20 @@ try {
         "m55_threshold_collab_outbox_frame_budget_t_minus_1_t_t_plus_1",
         "m55_threshold_cow_batch_history_t_minus_1_t_t_plus_1",
         "m55_threshold_sync_async_recalc_and_style_chunk_t_minus_1_t_t_plus_1")
-    Write-Host "[gate] All required data integrity regressions passed."
+    # Preserve individual assertions, even if an unrelated test was added in
+    # the same commit. Check the tests actually executed, not the filter count.
+    if ($env:CELLAN_ARCH_DIFF_BASE) {
+        if ($env:CELLAN_ARCH_DIFF_BASE -notmatch '^[0-9a-f]{40}$') { throw "Invalid admission base" }
+        $previous = (& git show "${env:CELLAN_ARCH_DIFF_BASE}:scripts/test-data-integrity.ps1") -join "`n"
+        if ($LASTEXITCODE) { throw "Cannot load required tests from the admission base" }
+        $names = [regex]::Matches($previous, '(?m)^\s*"([a-zA-Z0-9_]+)"[,)]')
+        if ($names.Count -lt 186) { throw "Incomplete M5 regression inventory" }
+        foreach ($test in $names) {
+            $name = $test.Groups[1].Value
+            if (!$verifiedNames.Contains($name)) { throw "Required regression removed: $name" }
+        }
+    }
+    Write-Host "[gate] All required data integrity regressions passed ($($verifiedNames.Count) unique names)."
 } finally {
     foreach ($key in $prior.Keys) {
         [Environment]::SetEnvironmentVariable($key, $prior[$key], "Process")

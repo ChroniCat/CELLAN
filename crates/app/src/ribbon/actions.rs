@@ -6,6 +6,7 @@
 use eframe::egui;
 
 use super::CtlState;
+use crate::selection_edit::SelectionEdit;
 use crate::{cell_name, col_label, ui_prefs, FormatPainter, SheetApp};
 
 /// Border entries are ordered left, right, top, bottom. None preserves the original edge.
@@ -1774,6 +1775,13 @@ impl SheetApp {
             "IdBirthday" | "IdSex" | "IdCheck" => self.open_data_tool(action),
             "RmbText" | "MaskPhone" | "MaskCard" => self.open_data_tool(action),
             "TrimSpaces" => self.trim_selected_cells(),
+            "SelectionUppercase" => self.start_selection_edit(ctx, SelectionEdit::Uppercase),
+            "SelectionLowercase" => self.start_selection_edit(ctx, SelectionEdit::Lowercase),
+            "SelectionMultiply" => self.start_selection_edit(ctx, SelectionEdit::Multiply(1.0)),
+            "SelectionDivide" => self.start_selection_edit(ctx, SelectionEdit::Divide(1.0)),
+            "SelectionNumberFormat" => self.start_selection_edit(
+                ctx, SelectionEdit::NumberFormat { decimals: 2, thousands: false },
+            ),
             "WorkbookNewWindow" => self.open_workbook_window(self.doc_uid),
             "SplitPanes" => self.toggle_split_panes(),
             "TextRotateUp" => self.apply_style(|s| s.rotation = 45),

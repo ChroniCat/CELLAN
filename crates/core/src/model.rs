@@ -2342,6 +2342,11 @@ impl Sheet {
     /// 用户改样式（标记脏，保存时回写）
     pub fn set_style(&mut self, r: u32, c: u32, id: u16) {
         let explicit = (id != 0 || self.row_styles.contains_key(&r) || self.col_styles.contains_key(&c)).then_some(id);
+        self.set_explicit_style(r, c, explicit);
+    }
+
+    /// None restores row/column inheritance. An explicit zero overrides those defaults.
+    pub(crate) fn set_explicit_style(&mut self, r: u32, c: u32, explicit: Option<u16>) {
         if self.explicit_style_of(r, c) == explicit { return; }
         self.display_style_revision = next_sheet_identity();
         if !self.loading {
