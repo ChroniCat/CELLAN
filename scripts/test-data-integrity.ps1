@@ -32,7 +32,9 @@ try {
         "m41_rebase_keeps_conflicting_and_untargeted_spills_owned",
         "retiring_anchor_with_literal_and_style_tail_writes_replays_in_either_order",
         "manual_cut_keeps_cached_formula_results_on_wire_and_through_undo",
-        "native_xlsb_import_reads_brt_calc_prop_full_precision")
+        "native_xlsb_import_reads_brt_calc_prop_full_precision",
+        "transform_text_in_rect_uses_authored_input_and_skips_spills_and_non_text",
+        "tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "release_192_fixes") @(
         "excel_precision_and_truncation_caches_survive_save_and_reopen",
         "displayed_precision_respects_formats_inputs_and_cross_sheet_dependents",
@@ -62,6 +64,13 @@ try {
         "m41_spill_undo_batch")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "m4_cross_invariants") @(
         "m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "m5_input_semantics") @(
+        "input_state_distinguishes_all_origins_and_same_display_value_ownership",
+        "ordinary_and_declared_dynamic_arrays_overwrite_clear_undo_redo_and_save_reopen",
+        "ordinary_and_compressed_history_strict_equivalence_on_dynamic_spill_edits",
+        "ordinary_and_compressed_history_equivalence_on_spill_pure_style_edits_and_conflicts",
+        "undo_conflict_rejects_regenerated_spill_tail_when_expecting_authored_literal",
+        "compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "m41_replace_disconnect_host_leave",
         "m41_replace_disconnect_guest_leave",
@@ -140,7 +149,14 @@ try {
         "sheet_app_top_level_field_ratchet",
         "no_new_impl_sheet_app_files_ratchet",
         "sync_hello_bool_flag_governance_ratchet",
-        "m3b_guardrail_no_manual_ai_cell_batch_broadcast_bypass")
+        "collab_broadcast_must_use_authored_input_ratchet",
+        "m3b_guardrail_no_manual_ai_cell_batch_broadcast_bypass",
+        "m52_trim_prototype_protected_sheet_rejection_and_access_requirements_leave_zero_residue",
+        "m52_trim_prototype_collab_lock_conflict_rejects_with_zero_residue",
+        "m52_trim_prototype_noop_leaves_dirty_undo_doc_gen_and_peer_untouched",
+        "m52_trim_prototype_dynamic_array_undo_redo_and_live_tcp_convergence",
+        "m52_commit_guard_rejects_doc_switch_and_sheet_identity_drift_without_side_effects",
+        "m52_tx_collab_sync_exhaustive_consumption_and_remote_applied_zero_echo")
     Write-Host "[gate] All required data integrity regressions passed."
 } finally {
     foreach ($key in $prior.Keys) {
