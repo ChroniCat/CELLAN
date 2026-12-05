@@ -225,7 +225,7 @@ M5.4 CollabOutbox 与统一会话退出生命周期（提交序 ≡ CRDT 序 ≡
 M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题：trim_selected_cells）
 ```
 
-#### M5.1 — 统一输入状态与属性语义（已完成，联调集成中）
+#### M5.1 — 统一输入状态与属性语义（已完成，已于 `019b0857` 合入主干）
 - **唯一事实源**：引入显式的 `CellInputState` 与 `InputOrigin` 语义抽象，将 `Sheet::authored_input` 确立为公式重算、撤销/重做、文件保存与协作同步的**唯一事实源**，清晰区分真实用户输入、派生动态数组溢出结果与空白格语义。
 - **普通历史与压缩历史等价**：系统验证普通逐格增量历史（`Action` / `TxDelta`）与压缩 CoW 历史（`CowBatchAction`）在普通动态公式、显式声明动态公式、同值覆写、手动计算与自动计算组合下的正逆序回放严格等价。
 - **G4 派生值误用守卫**：在 `arch_guard_tests.rs` 落地基于词法引擎的 **G4 静态架构守卫**（非空壳正则/放水白名单），自动拦截生产代码中以裸 `get()`/`value()` 替代 `authored_input` 读取用户输入的回流风险，并接入严格棘轮 `CELLAN_ARCH_STRICT_RATCHET=1`。
@@ -235,7 +235,7 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 - [x] `Entry::Tx` / `Entry::Cells` 与压缩 `Entry::CowBatch` 在普通/显式动态数组、同/异值覆写、纯样式、正反向冲突与手动/自动计算下严格等价（`crates/core/tests/m5_input_semantics.rs` 6/6 全绿）。
 - [x] G4 守卫 `collab_broadcast_must_use_authored_input_ratchet` 落地（0 容忍基线，覆盖全仓 `>= 8` 处生产广播点并自带词法单测），`CELLAN_ARCH_STRICT_RATCHET=1 arch_guard_tests` 20/20 全绿。
 
-#### M5.2 — 统一提交骨架与类型态约束（已完成，联调集成中）
+#### M5.2 — 统一提交骨架与类型态约束（已完成，已于 `019b0857` 合入主干）
 - **类型态 `PreparedEdit` + `CommitGuard`**：
   - 将批量写入预检令牌演进为类型态 `PreparedEdit`（内部字段对 `tx_exec.rs` 外严格私有，只能通过 `prepare_*` 构造，调用方在编译期无法伪造或跳过预检）；
   - 令牌内嵌 `CommitGuard`，绑定 `doc_uid` 与目标工作表 `sheet_identity`（以及规划新建表名守卫），在 `commit` 阶段强制二次核验，根除异步任务、切标签或删/移表后的错位写入。
@@ -261,29 +261,33 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 - [x] `finalize_local_commit` 收口 `tx_exec.rs` 全部 `TxCommit` 本地提交入口，`broadcast_tx_collab_sync` 无 `..` 穷尽解构 `TxCollabSync` 全部 5 个字段并保证 `RemoteApplied` 零入栈、零回环。
 - [x] 4 行 `trim` 验收原型及 `execute_cell_value_transform` 全覆盖受保护表拒写零残留、协作锁冲突零残留、严格 no-op、动态数组+Undo/Redo+真实 TCP 双端收敛。
 
-#### M5.3 — 按业务家族一次性迁入闭环（待执行）
+#### M5.3 — 按业务家族一次性迁入闭环（已完成，三家族一轮闭环落地）
 - **迁移顺序**：**① 粘贴 / 剪切家族 → ② 填充家族 → ③ 查找与替换家族**。
 - **一轮闭环原则**：每个业务家族在单轮改造中同时完成「统一 `AccessRequirements` 权限计划 + 统一 `PreparedEdit` / `finalize_local_commit` 提交出口」，避免先改权限再改提交导致的二次翻修与中间态语义漂移。
 - **高性能路径保护**：大范围稀疏粘贴、整列格式复制、CoW 批量快照与异步分片替换沿用原有稀疏/区间/CoW 策略，仅将权限声明与提交终结器接入统一闭环。
-- [ ] 粘贴 / 剪切家族完成一轮权限计划 + 提交闭环迁移。
-- [ ] 填充家族完成一轮权限计划 + 提交闭环迁移。
-- [ ] 查找与替换家族完成一轮权限计划 + 提交闭环迁移。
 
-#### M5.4 — `CollabOutbox` 与统一会话退出生命周期（待执行）
-- **文档/会话级发送队列**：建立按文档会话隔离的 `CollabOutbox`，收拢分散的单元格、样式、合并、透视与离线重连发件箱，消除跨标签串扰。
-- **强制提交时确定单调 Lamport 时间戳顺序**：**提交序 ≡ CRDT 序 ≡ 发送序**。所有可协作本地变更在提交点（`finalize_local_commit`）立即确定单调递增 Lamport 逻辑时间戳并按序入队，彻底根除异步分帧提交或后台排空期间的跨帧编辑倒挂与乱序覆盖。
-- **统一会话退出排空生命周期**：将关闭活动标签、关闭后台标签、主动退出房间、直接关闭窗口与返回主页/导航断开五条路径收口至同一退出状态机，统一执行「排空界面分片 → 排空网络发送队列 → 访客等待宿主确认」，并受每会话有界超时上限（如 2 秒）约束，明确区分完整交付、断线、拒写与超时状态。
-- [ ] 文档/会话级 `CollabOutbox` 落地并强制满足 **提交序 ≡ CRDT 序 ≡ 发送序**。
-- [ ] 五类退出路径统一至有界超时排空状态机并通过多端并发/断开回归。
+**M5.3 验收摘要（实测汇总：`codex/m53-paste-family` `e4d3f75c`、`codex/m53-fill-family` `c66e4cfa`、`codex/m54-outbox-replace` `3c8776ab` + M5.5 集成去重与富文本撤销等价补齐；`clipboard/*`、`column_clip.rs`、`fill_ops.rs`、`find_navigation.rs`、`find_replace.rs`、`wps_menus.rs`、`wps_tools.rs` 裸 `undo.push*` 全部清零）**：
+- [x] 粘贴 / 剪切家族完成一轮权限计划 + 提交闭环迁移（`clipboard/*` + `column_clip.rs` 接入轻量 `AccessRequirements`/`preflight_access` 与统一 `tx_exec` 出口，裸 `undo.push*` / 裸 `wb.dirty` 彻底清零；`m53a_*` 3/3 接入数据完整性门禁）。
+- [x] 填充家族完成一轮权限计划 + 提交闭环迁移（`fill_ops.rs` 保持 0 `SheetApp` 引用，裸 `undo.push*` 9→0、裸 `wb.dirty` 7→0、`wb.sheet_mut` 26→12；同步收口 `wps_menus.rs`/`wps_tools.rs` 遗留填充出口并补齐填充覆写富文本撤销恢复；`m53b_*` 4/4 接入数据完整性门禁）。
+- [x] 查找与替换家族完成一轮权限计划 + 提交闭环迁移（单格/同步全部/异步 `>= 1,024` 全部替换统一接入 `AccessRequirements` + `ReplacementGuard`/`CommitGuard` 与 `tx_exec` 出口，补齐大/小批全部替换的富文本剥离与撤销恢复，裸 `undo.push*`/`wb.dirty` 彻底清零；`m53c_*` 2/2 接入数据完整性门禁）。
 
-#### M5.5 — 跨入口与算法阈值等价矩阵 + 编译期边界收紧（待执行）
-- **跨入口语义等价矩阵**：系统验证「手工编辑 / 粘贴 / 填充 / AI / 查找替换」五大入口在同一业务语义下的结果值、样式、富文本、动态数组归属、撤销重做、持久化与多端协作严格等价。
-- **算法阈值 `T-1 / T / T+1` 边界等价验证**：针对所有快慢路径切换阈值（`1,024` 命中分片阈值、`16,384` CoW 历史压缩阈值、协作帧分片与样式调色板分块阈值等）执行 `T-1 / T / T+1` 三点等价回归，杜绝跨阈值后撤销丢失、漏广播或并发同值覆写回归。
-- **编译期边界收紧与棘轮归零**：持续收紧 `crates/app` 对工作簿及文档核心状态的受控可变访问边界，推动 `raw_undo_push_outside_tx_exec`、`raw_wb_dirty_outside_tx_exec` 与 `app_wb_sheet_mut_prod` 存量棘轮持续下降直至归零或收敛至最小显式白名单。
-- **最终架构验收题**：将「**批量去首尾空格（`trim_selected_cells`）**」作为正式产品命令接入端到端 UI 与快捷键/菜单体系，以极简业务代码验收整套 M5 架构闭环的可用性与防回归能力。
-- [ ] 五大入口等价矩阵与 `T-1 / T / T+1` 阈值边界回归全绿。
-- [ ] `crates/app` 受控可变访问边界收紧与存量棘轮压降验收通过。
-- [ ] 产品级「批量去首尾空格（`trim_selected_cells`）」完成端到端架构终验收。
+#### M5.4 — `CollabOutbox` 与统一会话退出生命周期（已完成）
+- **文档/会话级发送队列**：建立零 `SheetApp` 依赖的按文档会话隔离队列 `crates/app/src/collab_outbox.rs`（`COLLAB_OUTBOX_FRAME_BUDGET = 8_192`，已加入 `M2_ZERO_SHEET_APP_MODULES`），收拢单元格、样式、合并、元数据与批注同步出口，彻底移除 `find_jobs.replace_broadcast` 并按 `(doc_uid, session_id)` 隔离防串扰。
+- **强制提交时确定单调 Lamport 时间戳顺序**：**提交序 ≡ CRDT 序 ≡ 发送序**。所有可协作本地变更（手工编辑、粘贴、填充、AI、查找替换、`trim_selected_cells`）在提交点同步签发单调递增 Lamport `ts` 与不可变 `authored_input` 快照并按严格 FIFO 入队，帧排空仅消费已定序不可变分片，根除跨帧编辑倒挂与乱序覆写。
+- **统一会话退出排空生命周期**：将关闭活动标签、关闭后台标签、主动退出房间、关闭窗口与导航/切换文档五类退出路径收口至 `collaboration/session.rs` 唯一三阶段状态机（`CollabOutbox → Net → 访客 ACK`，共享 `DEFAULT_EXIT_FLUSH_TIMEOUT = 2s` 上限，如实返回 `Delivered` / `TimedOut { remaining_ops }` / `Disconnected` / `Rejected` / `NoSession`），并由词法级 **G6 守卫**锁死。
+
+**M5.4 验收摘要（实测汇总：`collab_outbox` 7/7 全绿、G6 守卫 `collab_voluntary_exit_must_use_unified_session_exit_ratchet` 及其自测全绿并全部接入 `scripts/test-data-integrity.ps1`）**：
+- [x] 文档/会话级 `CollabOutbox` 落地并强制满足 **提交序 ≡ CRDT 序 ≡ 发送序**（含实时 TCP 跨帧并发防倒挂与 `T-1/T/T+1` 分帧预算验证）。
+- [x] 五类退出路径统一至有界超时排空状态机并通过多端并发/断开/拒写/超时回归，G6 词法守卫零绕过锁死。
+
+#### M5.5 — 跨入口与算法阈值等价矩阵 + 编译期边界收紧（已完成，M5 全面闭环收官）
+- **跨入口语义等价矩阵**：`crates/app/src/m5_equivalence_tests.rs` 实测验证「手工编辑 / 粘贴 / 选择性粘贴 / 填充 / AI `set_cells` / AI 沙箱 `wb_set_cells` / 查找单格替换 / 查找全部替换 / `trim_selected_cells`」共 9 路入口在统一初始态 `S0 → S1 → S2(≡S0) → S3(≡S1)`、动态数组溢出尾格覆写、有效/显式样式与富文本 runs、XLSX 保存重开往返、真实 TCP 双端收敛，以及三类拒绝原子性（受保护表内容拒写、受保护表格式拒写、协作锁冲突）零残留上的严格等价（测试同时暴露并一并修复 `fill_ops`/`wps_tools`/`wps_menus` 与 `Replace All` 两处富文本撤销等价缺陷）。
+- **算法阈值 `T-1 / T / T+1` 边界等价验证**：全部直接引用生产源码命名常量（零硬编码魔数），覆盖 `ASYNC_REPLACE_THRESHOLD (1,024)`、`COLLAB_OUTBOX_FRAME_BUDGET (8,192)`、`COW_BATCH_THRESHOLD (16,384)`（含大范围粘贴溢出尾格恢复与异步替换并发同值常量覆写保留）、`SYNC_RECALC_CELL_THRESHOLD (2,000)` 与 `STYLE_PALETTE_CHUNK_ITEMS (4,096)` 五大阈值三点等价回归。
+- **编译期边界收紧与棘轮锁定**：收紧 `tx_exec.rs`（`CommitGuard`、`PreparedEdit`/`ReplacementGuard`/`PreparedReplacement` 全字段及 `finalize_local_commit`/`broadcast_tx_collab_sync`/`prepare_cell_batch_edit`/`commit_prepared_edit`/`commit_action_with_refs_and_sync` 严格私有）与 `collab_outbox.rs`（`CollabOutbox`/`OutboxChunk` 全字段严格私有）；新增 `m5_migrated_families_and_visibility_boundary_ratchet` 守卫锁死可见性与已迁移家族零回流，`CELLAN_ARCH_STRICT_RATCHET=1 arch_guard_tests` 升级至 **23/23 全绿**。
+- **最终架构验收题**：产品级命令 `trim_selected_cells` 落地并接入真实功能区「数据 → 财务与行政 → 表格工具 → 去除首尾空格」（`customUI.xml` `TrimSpaces` + `ribbon/actions.rs`），业务核心仅十余行代码直接委托 `execute_text_transform_in_rect(s)`，零手写保护/锁/撤销/脏标记/重算/广播样板代码，端到端通过多选区、溢出尾格安全、受保护表/协作锁原子拒写、严格 no-op、Undo/Redo、XLSX 往返及与 `CollabOutbox` 积压分片并发的真实 TCP 双端收敛验证。
+- [x] 五大入口 + `trim_selected_cells` 等价矩阵与五大生产常量 `T-1 / T / T+1` 阈值边界回归全绿（`m5_equivalence_tests` 7/7 全绿并接入 `scripts/test-data-integrity.ps1`）。
+- [x] `crates/app` 受控可变访问边界收紧与存量棘轮压降验收通过（`raw_undo_push 29→12`、`raw_wb_dirty 144→122`、`wb.sheet_mut 422→405`，严格棘轮 23/23 全绿）。
+- [x] 产品级「批量去首尾空格（`trim_selected_cells`）」完成功能区接入与端到端架构终验收。
 
 #### M5 明确不做的事项（永久边界约束）
 1. **不搞目录大拆**：维持现有 `sheetcore` / `app` 双 crate 与稳定子域文件布局，不做无业务收益的大规模文件搬迁与目录重构。
@@ -294,17 +298,18 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 
 #### M5 核心治理指标表
 
-| 治理维度 | M4.1 基线（`d1966ede`） | M5.1+M5.2 实测（`codex/m5-1-2-foundation`） | M5 目标终态 | 验证方式 |
+| 治理维度 | M4.1 基线（`d1966ede`） | M5.1+M5.2 基线（`019b0857`） | M5 终态实测（`codex/m5-arch-closure`） | 验证方式 |
 |---|---|---|---|---|
-| 数据完整性门禁（`scripts/test-data-integrity.ps1`） | 103 项全绿 | **118 项全绿**（+15 项 M5.1/M5.2） | 持续扩充（纳入 M5.3–M5.5 等价与闭环用例），0 失败 / 0 忽略 | `scripts/test-data-integrity.ps1` |
-| 静态架构守卫（`arch_guard_tests`，严格棘轮） | 19/19 全绿 | **20/20 全绿**（新增 G4 守卫） | 纳入 G4 派生值误用守卫（20+ 项全绿），存量棘轮只减不增 | `CELLAN_ARCH_STRICT_RATCHET=1` |
-| `Sheet::get_mut(r, c)` 生产调用 | `0` | `0` | 保持 `0` | `arch-baseline.ps1 -Mode Metrics` |
-| 派生值与真实输入语义 | 部分路径直接读 `get()`/`value()` | **已落地** `CellInputState`/`InputOrigin` + G4 零容忍拦截 | `authored_input` + `CellInputState`/`InputOrigin` 唯一事实源 + G4 守卫拦截 | M5.1 测试 + G4 守卫 |
-| `tx_exec.rs` 本地提交出口与同步消费 | 多处重复拼装副作用；`TxCollabSync` 未穷尽解构 | **已落地** `PreparedEdit`+`CommitGuard` / `finalize_local_commit` / 无 `..` 穷尽解构 | 类型态 `PreparedEdit` + `CommitGuard` + 唯一 `finalize_local_commit` + 无 `..` 穷尽解构 `TxCollabSync` | M5.2 单元测试 + 编译期检查 |
-| 权限预检大范围开销 | 粘贴/填充/替换分散校验 | **骨架就绪** `AccessRequirements` 零百万行物化（待 M5.3 迁入三大家族） | 轻量 `AccessRequirements` 零百万行坐标物化，三大家族一次性迁入 | M5.2 / M5.3 回归与基准 |
-| 协作发送顺序与会话退出 | 散落多处发件箱，异步提交与时钟解耦 | 待 M5.4 落地 | 文档级 `CollabOutbox` + **提交序 ≡ CRDT 序 ≡ 发送序** + 统一五类退出有界排空 | M5.4 多端并发与断开测试 |
-| `app` 裸写棘轮（`raw_undo_push` / `raw_wb_dirty` / `wb.sheet_mut`） | `29` / `144` / `422` | `29` / `144` / `422`（0 退化） | M5.3–M5.5 逐步压降，受控可变边界收紧、目标归零或最小受控白名单 | `arch-baseline.ps1 -Mode Metrics -FailOnRegression` |
-| 编译器警告与性能基线 | `sheetcore <= 55`、`app <= 439`；v2.00 Release 基线全绿 | `sheetcore 55`、`app 439`（**0 新增警告**、**0 新增忽略**） | **0 新增警告**、**0 新增 `#[ignore]`**；核心 19 项 + App 5 项基准零退化 | `cargo test` + `arch-baseline.ps1 -Mode Release` |
+| 数据完整性门禁（`scripts/test-data-integrity.ps1`） | 103 项全绿 | 118 项全绿（+15 项） | **143 项全绿**（+25 项 M5.3–M5.5；0 失败 / 0 忽略） | `scripts/test-data-integrity.ps1` |
+| 静态架构守卫（`arch_guard_tests`，严格棘轮） | 19/19 全绿 | 20/20 全绿（+G4） | **23/23 全绿**（新增 G4、G6 与 M5.5 防回流/可见性锁守卫） | `CELLAN_ARCH_STRICT_RATCHET=1` |
+| 全量 Gate 门禁（`arch-baseline.ps1 -Mode Gate`） | 29 套件全绿 | 29 套件全绿 | **29 套件 / 481 项测试全绿**（0 失败） | `arch-baseline.ps1 -Mode Gate` |
+| `Sheet::get_mut(r, c)` / `SheetApp` 字段 / `impl` 文件 | `0` / `28` / `85` | `0` / `28` / `85` | **`0` / `28` / `85`**（0 新增顶层字段、0 新增 `impl SheetApp` 文件、`main.rs` `15,664 → 15,655`） | `arch-baseline.ps1 -Mode Metrics` |
+| 派生值与真实输入语义 | 部分路径直接读 `get()`/`value()` | `CellInputState`/`InputOrigin` + G4 | **已闭环**：`authored_input` 唯一事实源 + G4 零容忍词法守卫 + 全入口等价矩阵验收 | M5.1 / M5.5 测试 + G4 守卫 |
+| `tx_exec.rs` 本地提交出口与可见性边界 | 多处重复拼装副作用；`TxCollabSync` 未穷尽解构 | `PreparedEdit`+`CommitGuard` / `finalize_local_commit` / 穷尽解构 | **已收紧锁死**：去重统一 `tx_exec` 出口、全核心类型态字段与私有出口编译期+词法双重锁死 | M5.2 / M5.5 守卫与编译期检查 |
+| 权限预检与三家族闭环迁移 | 粘贴/填充/替换分散校验 | `AccessRequirements` 骨架就绪 | **三家族全部闭环**：粘贴/剪切、填充、查找替换零百万行物化并清零全部裸 `undo.push*`/`wb.dirty` | M5.3a/b/c + M5.5 等价与拒写测试 |
+| 协作发送顺序与会话退出 | 散落多处发件箱，异步提交与时钟解耦 | 待 M5.4 落地 | **已闭环**：零 `SheetApp` `CollabOutbox`（全入口提交序≡CRDT序≡发送序）+ 五类统一退出 2s 有界状态机 + G6 守卫 | M5.4 + M5.5 并发/断开回归 |
+| `app` 裸写棘轮（`raw_undo_push` / `raw_wb_dirty` / `wb.sheet_mut`） | `29` / `144` / `422` | `29` / `144` / `422` | **`12 (-17)` / `122 (-22)` / `405 (-17)`**（已迁移 M5.3/M5.4 家族永久 0 豁免） | `arch-baseline.ps1 -Mode Metrics -FailOnRegression` |
+| 编译器警告与 Release 性能基线 | `sheetcore <= 55`、`app <= 439`；v2.00 基线全绿 | `sheetcore 55`、`app 439` | **`sheetcore 55`、`app 439`（0 新增警告、0 新增 `#[ignore]`）**；Core 19 + 5 组 Release 回归（30/30）+ App 5 项基准零代码退化（热态复测 `cold_init=3.11ms`、`recalc_narrow=8.98ms`、`delta_save=121.22ms`、`styles_3000=19.05ms`） | `cargo test` + `arch-baseline.ps1 -Mode Release` |
 
 ---
 

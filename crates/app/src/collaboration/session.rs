@@ -1920,13 +1920,13 @@ mod collab_outbox_session_tests {
             !host.doc.collab.outbox.chunks().is_empty(),
             "Commit #1 tail chunks must still reside in CollabOutbox before Commit #2"
         );
-        let commit1_seq = host.doc.collab.outbox.chunks().front().unwrap().commit_seq;
+        let commit1_seq = host.doc.collab.outbox.chunks().front().unwrap().commit_seq();
 
         // Immediately BEFORE draining Frame 2, edit overlapping tail cells:
         // - Commit #2 via `execute_cell_batch_edit` (queues strictly FIFO behind Commit #1 in CollabOutbox)
         // - Commit #3 via `execute_single_replace_tx` (queues strictly FIFO behind Commit #2 in CollabOutbox)
-        // - Commit #4 via interactive `cell_edit` (`begin_edit` + `commit_edit`, verifying Lamport ts > Commit #1
-        //   so Commit #1's delayed tail chunk can never invert causality or overwrite interactive edits either!)
+        // - Commit #4 via interactive `cell_edit` (`begin_edit` + `commit_edit`, ALSO queues strictly FIFO
+        //   behind Commit #3 in CollabOutbox with monotonic Lamport ts!)
         let overlap_batch_row = rows - 500;
         let overlap_single_row = rows - 1;
         let overlap_cell_edit_row = rows - 2;
@@ -1958,11 +1958,12 @@ mod collab_outbox_session_tests {
             .expect("interactive cell_edit must mint peer op")
             .ts;
 
-        // Before Frame 2 drains, Commit #2 and Commit #3 must be queued strictly BEHIND Commit #1!
+        // Before Frame 2 drains, Commit #2, #3, and #4 (including interactive cell_edit)
+        // must ALL be queued strictly BEHIND Commit #1 in CollabOutbox!
         assert_eq!(
             host.doc.collab.outbox.pending_ops(),
-            remaining_after_frame1 + 2,
-            "Commit #2 and #3 must queue behind Commit #1 without preempting Frame 1 budget"
+            remaining_after_frame1 + 3,
+            "Commit #2, #3, and #4 must queue behind Commit #1 without preempting Frame 1 budget"
         );
         let queued_seqs: Vec<u64> = host
             .doc
@@ -1970,15 +1971,16 @@ mod collab_outbox_session_tests {
             .outbox
             .chunks()
             .iter()
-            .map(|c| c.commit_seq)
+            .map(|c| c.commit_seq())
             .collect();
         assert!(
             queued_seqs.windows(2).all(|w| w[0] <= w[1]),
             "queued chunk commit_seq must be monotonically non-decreasing: {queued_seqs:?}"
         );
-        let commit2_seq = queued_seqs[queued_seqs.len() - 2];
-        let commit3_seq = *queued_seqs.last().unwrap();
-        assert!(commit1_seq < commit2_seq && commit2_seq < commit3_seq);
+        let commit2_seq = queued_seqs[queued_seqs.len() - 3];
+        let commit3_seq = queued_seqs[queued_seqs.len() - 2];
+        let commit4_seq = *queued_seqs.last().unwrap();
+        assert!(commit1_seq < commit2_seq && commit2_seq < commit3_seq && commit3_seq < commit4_seq);
 
         // Drain remaining frames and synchronize to Guest over real TCP.
         while !host.doc.collab.outbox.is_empty() {
@@ -1994,10 +1996,11 @@ mod collab_outbox_session_tests {
 
         // Hard Assertion ① & ②: Commit #1 Lamport ts < Commit #2 < Commit #3 < Commit #4, AND strict wire FIFO!
         let log = host.doc.collab.outbox.dispatched_cell_log();
-        assert_eq!(log.len(), rows as usize + 2);
+        assert_eq!(log.len(), rows as usize + 3);
         let c1_entries = &log[..rows as usize];
         let c2_entry = log[rows as usize];
         let c3_entry = log[rows as usize + 1];
+        let c4_entry = log[rows as usize + 2];
 
         assert!(
             c1_entries.iter().all(|&(seq, _, _, _, _)| seq == commit1_seq),
@@ -2007,6 +2010,9 @@ mod collab_outbox_session_tests {
         assert_eq!((c2_entry.1, c2_entry.2, c2_entry.3), (0, overlap_batch_row, 2));
         assert_eq!(c3_entry.0, commit3_seq);
         assert_eq!((c3_entry.1, c3_entry.2, c3_entry.3), (0, overlap_single_row, 2));
+        assert_eq!(c4_entry.0, commit4_seq);
+        assert_eq!((c4_entry.1, c4_entry.2, c4_entry.3), (0, overlap_cell_edit_row, 2));
+        assert_eq!(c4_entry.4, cell_edit_ts);
 
         let c1_max_ts = c1_entries.iter().map(|e| e.4).max().unwrap();
         assert!(
@@ -2014,10 +2020,11 @@ mod collab_outbox_session_tests {
             "Commit #1 Lamport timestamps must be strictly monotonic"
         );
         assert!(
-            c1_max_ts < c2_entry.4 && c2_entry.4 < c3_entry.4 && c3_entry.4 < cell_edit_ts,
-            "causality invariant violated: max(ts_c1)={c1_max_ts}, ts_c2={}, ts_c3={}, ts_cell_edit={cell_edit_ts}",
+            c1_max_ts < c2_entry.4 && c2_entry.4 < c3_entry.4 && c3_entry.4 < c4_entry.4,
+            "causality invariant violated: max(ts_c1)={c1_max_ts}, ts_c2={}, ts_c3={}, ts_c4={}",
             c2_entry.4,
-            c3_entry.4
+            c3_entry.4,
+            c4_entry.4
         );
 
         // Hard Assertion ③: Both Host and Guest converge to Commit #2/#3/#4, never overwritten by Commit #1!

@@ -154,6 +154,13 @@ impl Drop for Replacement {
     fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
 }
 
+#[cfg(test)]
+impl Replacement {
+    pub(crate) fn is_worker_started(&self) -> bool {
+        self.worker.is_some()
+    }
+}
+
 /// 单格替换前将「查询命中判定」与「写入资格检查」清晰分离的结果。
 pub(super) enum SingleReplacePlan {
     /// 搜索词为空（含仅按底色/字色/加粗等格式查找）：禁止替换，防止误改单元格。

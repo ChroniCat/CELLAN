@@ -1908,15 +1908,11 @@ impl fill_ops::FillOpHost for SheetApp {
     }
 
     fn broadcast_style_if_connected(
-        &self,
+        &mut self,
         sheet: usize,
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     ) {
-        if let Some(net) = self.net.as_ref() {
-            if !items.is_empty() {
-                net.broadcast_style(sheet, items);
-            }
-        }
+        let _ = self.enqueue_collab_styles(sheet, items);
     }
 
     fn queue_or_broadcast_style(
@@ -1991,7 +1987,7 @@ impl fill_ops::FillOpHost for SheetApp {
         recalc: sheetcore::tx::RecalcScope,
         invalidate_render_caches: bool,
     ) -> Option<u64> {
-        SheetApp::commit_fill_cow_batch_tx(
+        SheetApp::commit_cow_batch_tx(
             self,
             label,
             sheet_idx,
@@ -4701,11 +4697,10 @@ impl SheetApp {
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.txn_end("选择验证下拉值", txn);
         self.fast_recalc_cells(&[key]);
-        if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
-            let op = peer.local_set(self.sheet_idx, dr, dc, &cell);
-            net.broadcast_op(op);
+        if self.doc.collab.peer.is_some() && self.net.is_some() {
+            let _ = self.enqueue_collab_cell_ops(&[key]);
             if let Some((_, st)) = style_update {
-                net.broadcast_style(self.sheet_idx, vec![(dr, dc, st)]);
+                let _ = self.enqueue_collab_styles(self.sheet_idx, vec![(dr, dc, st)]);
             }
         }
         self.status = format!("已选择 {v}");
@@ -8301,33 +8296,26 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
     }
 
     fn sync_local_cell_ops_live(&mut self, sheet_idx: usize, cells: &[(u32, u32)]) {
-        if let Some(peer) = self.doc.collab.peer.as_mut() {
-            let live_net = self
-                .net
-                .as_ref()
-                .filter(|n| n.is_live() && !self.doc.collab.room_lost);
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let keys: Vec<(usize, u32, u32)> = cells.iter().map(|&(r, c)| (sheet_idx, r, c)).collect();
+            let _ = self.enqueue_collab_cell_ops(&keys);
+        } else if let Some(peer) = self.doc.collab.peer.as_mut() {
             let sh = self.wb.sheet(sheet_idx);
             let blank = sheetcore::Cell::default();
             for &(r, c) in cells {
                 let cell = sh.authored_input(r, c);
-                let op = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
-                if let Some(net) = live_net {
-                    net.broadcast_op(op);
-                }
+                let _ = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
             }
         }
     }
 
     fn broadcast_peer_cell_ops(&mut self, sheet_idx: usize, cells: &[(u32, u32)]) {
-        if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
-            let sh = self.wb.sheet(sheet_idx);
-            let blank = sheetcore::Cell::default();
-            for &(r, c) in cells {
-                let cell = sh.authored_input(r, c);
-                let op = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
-                net.broadcast_op(op);
-            }
-        }
+        let keys: Vec<(usize, u32, u32)> = cells.iter().map(|&(r, c)| (sheet_idx, r, c)).collect();
+        let _ = self.enqueue_collab_cell_ops(&keys);
     }
 
     fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>) {
@@ -8848,10 +8836,12 @@ impl SheetApp {
         )
     }
 
-    pub(crate) fn broadcast_note_undo_edit(&self, edit: &sheetcore::undo::NoteUndoEdit) {
-        let Some(net) = self.net.as_ref() else { return };
+    pub(crate) fn broadcast_note_undo_edit(&mut self, edit: &sheetcore::undo::NoteUndoEdit) {
+        if self.net.is_none() {
+            return;
+        }
         for (sheet, kind) in edit.to_meta_sync(true) {
-            net.broadcast_sheet_meta(sheet, kind);
+            let _ = self.enqueue_collab_sheet_meta(sheet, kind);
         }
     }
 
@@ -15660,3 +15650,6 @@ mod perf_typing_input_tests;
 
 #[cfg(test)]
 mod m41_integrity_tests;
+
+#[cfg(test)]
+mod m5_equivalence_tests;

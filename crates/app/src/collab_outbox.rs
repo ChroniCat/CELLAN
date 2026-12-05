@@ -103,12 +103,21 @@ impl OutboxPayload {
 }
 
 /// 绑定到具体 `(doc_uid, session_id)` 与提交序号 `commit_seq` 的队列分片。
+///
+/// 所有字段对 `collab_outbox.rs` 外严格私有，外部模块在编译期无法伪造、篡改或绕开定序入队。
 #[derive(Clone, Debug)]
 pub(crate) struct OutboxChunk {
-    pub(crate) doc_uid: u64,
-    pub(crate) session_id: String,
-    pub(crate) commit_seq: u64,
-    pub(crate) payload: OutboxPayload,
+    doc_uid: u64,
+    session_id: String,
+    commit_seq: u64,
+    payload: OutboxPayload,
+}
+
+#[cfg(test)]
+impl OutboxChunk {
+    pub(crate) fn commit_seq(&self) -> u64 {
+        self.commit_seq
+    }
 }
 
 /// 单次排空步骤的计量报告。

@@ -896,7 +896,7 @@ impl SheetApp {
                     deps_updated,
                 );
             }
-            if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
+            if self.doc.collab.peer.is_some() && self.net.is_some() {
                 let mut broadcast_keys = touched_keys.clone();
                 if is_cse {
                     for rr in cse_r1..=cse_r2 {
@@ -908,16 +908,7 @@ impl SheetApp {
                         }
                     }
                 }
-                for &(bsi, br, bc) in &broadcast_keys {
-                    let live_cell = self
-                        .wb
-                        .sheet(bsi)
-                        .authored_input(br, bc)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_default();
-                    let op = peer.local_set(bsi, br, bc, &live_cell);
-                    net.broadcast_op(op);
-                }
+                let _ = self.enqueue_collab_cell_ops(&broadcast_keys);
                 if shared_cells_only && extra_sheets.is_empty() && self.wb.links.len() == link_count {
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }

@@ -918,6 +918,8 @@
             <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
             <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
             <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
+            <menuSeparator id="WpsDataSepTrim"/>
+            <button id="TrimSpaces" label="去除首尾空格" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
           </menu>
         </group>
         <group id="GroupDataTools" label="数据工具">

@@ -1853,6 +1853,7 @@ impl SheetApp {
         let room_original = self.room_paste_original(carry_dv);
         let before_dv = carry_dv.then(|| self.wb.sheet(si).dv.clone());
         let mut formulas = sheetcore::refs::FillFormulas::default();
+        let before_rich = crate::fill_ops::capture_rich_before_coords(self.wb.sheet(si), &gate);
         let txn = self.txn_begin(&gate);
         let mut touched = Vec::new();
         for c in c1..=c2 {
@@ -1884,36 +1885,37 @@ impl SheetApp {
             }
             return;
         }
-        if let Some(old_dv) = before_dv.filter(|old| *old != self.wb.sheet(si).dv) {
-            let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-            if !deltas.is_empty() {
-                self.record_revision("向上填充", &deltas);
-            }
-            let mut refs = sheetcore::undo::MoveReferences::default();
+        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+        let rich_notes = crate::fill_ops::finish_rich_note_edit(si, self.wb.sheet(si), before_rich);
+        let mut refs = sheetcore::undo::MoveReferences::default();
+        let dv_changed = if let Some(old_dv) = before_dv.filter(|old| *old != self.wb.sheet(si).dv) {
             refs.record_pasted_dv(self.wb.sheet(si), old_dv);
-            self.undo.push_with_move_references(
-                sheetcore::undo::Action {
-                    label: "向上填充".into(),
-                    deltas,
-                    focus: (si, self.sel.0, self.sel.1),
-                    merges: None,
-                    snap_before: None,
-                    snap_after: None,
-                    by_site: 0,
-                    pictures: None,
-                    shapes: None,
-                    refresh_sizes: None,
-                },
-                None,
-                refs,
-            );
-            self.caches.invalid_gen = u64::MAX;
+            true
         } else {
-            self.txn_end("向上填充", txn);
-        }
-        self.recalc_and_broadcast(&touched);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
+            false
+        };
+        let action = sheetcore::undo::Action {
+            label: "向上填充".into(),
+            deltas,
+            focus: (si, self.sel.0, self.sel.1),
+            merges: None,
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: None,
+            shapes: None,
+            refresh_sizes: None,
+        };
+        self.commit_fill_move_references_tx(
+            action,
+            rich_notes,
+            refs,
+            true,
+            sheetcore::tx::RecalcScope::Cells(touched.clone()),
+            dv_changed,
+            &touched,
+            false,
+        );
         self.set_repeat_action(crate::RepeatAction::FillUp);
         self.status = format!("已用底行向上填充 {}-{} 行", r1 + 1, r2 + 1);
     }
@@ -2091,6 +2093,7 @@ impl SheetApp {
         let room_original = self.room_paste_original(carry_dv);
         let before_dv = carry_dv.then(|| self.wb.sheet(si).dv.clone());
         let mut formulas = sheetcore::refs::FillFormulas::default();
+        let before_rich = crate::fill_ops::capture_rich_before_coords(self.wb.sheet(si), &gate);
         let txn = self.txn_begin(&gate);
         let mut touched = Vec::new();
         for r in r1..=r2 {
@@ -2122,36 +2125,37 @@ impl SheetApp {
             }
             return;
         }
-        if let Some(old_dv) = before_dv.filter(|old| *old != self.wb.sheet(si).dv) {
-            let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-            if !deltas.is_empty() {
-                self.record_revision("向左填充", &deltas);
-            }
-            let mut refs = sheetcore::undo::MoveReferences::default();
+        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+        let rich_notes = crate::fill_ops::finish_rich_note_edit(si, self.wb.sheet(si), before_rich);
+        let mut refs = sheetcore::undo::MoveReferences::default();
+        let dv_changed = if let Some(old_dv) = before_dv.filter(|old| *old != self.wb.sheet(si).dv) {
             refs.record_pasted_dv(self.wb.sheet(si), old_dv);
-            self.undo.push_with_move_references(
-                sheetcore::undo::Action {
-                    label: "向左填充".into(),
-                    deltas,
-                    focus: (si, self.sel.0, self.sel.1),
-                    merges: None,
-                    snap_before: None,
-                    snap_after: None,
-                    by_site: 0,
-                    pictures: None,
-                    shapes: None,
-                    refresh_sizes: None,
-                },
-                None,
-                refs,
-            );
-            self.caches.invalid_gen = u64::MAX;
+            true
         } else {
-            self.txn_end("向左填充", txn);
-        }
-        self.recalc_and_broadcast(&touched);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
+            false
+        };
+        let action = sheetcore::undo::Action {
+            label: "向左填充".into(),
+            deltas,
+            focus: (si, self.sel.0, self.sel.1),
+            merges: None,
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: None,
+            shapes: None,
+            refresh_sizes: None,
+        };
+        self.commit_fill_move_references_tx(
+            action,
+            rich_notes,
+            refs,
+            true,
+            sheetcore::tx::RecalcScope::Cells(touched.clone()),
+            dv_changed,
+            &touched,
+            false,
+        );
         self.set_repeat_action(crate::RepeatAction::FillLeft);
         self.status = format!("已用最右列向左填充至 {} 列", col_label(c1));
     }

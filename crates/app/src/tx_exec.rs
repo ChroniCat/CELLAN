@@ -485,7 +485,7 @@ impl SheetApp {
     /// field (`cells`, `styles`, `meta`, `rich`, `overwritten_spills`) is explicitly handled
     /// at compile time — completely decoupled from `RecalcScope` and `defer_recalc`.
     /// Never re-broadcasts [`TxDeliveryState::RemoteApplied`].
-    pub(crate) fn broadcast_tx_collab_sync(
+    fn broadcast_tx_collab_sync(
         &mut self,
         sync: &TxCollabSync,
         delivery: TxDeliveryState,
@@ -747,27 +747,21 @@ impl SheetApp {
         recalc: RecalcScope,
         invalidate_render_caches: bool,
     ) -> Option<u64> {
-        if action.is_empty() {
-            return None;
-        }
-        let label = action.label.clone();
-        if record_revision && !action.deltas.is_empty() {
-            self.record_revision(&label, &action.deltas);
-        }
-        self.undo.push(action);
-        let entry_id = self.undo.top_undo_id();
-        let effects = TxEffects {
-            invalidate_deps: matches!(recalc, RecalcScope::Full),
+        self.commit_action_with_refs_and_sync(
+            action,
+            None,
+            sheetcore::undo::MoveReferences::default(),
+            record_revision,
             recalc,
             invalidate_render_caches,
-            ..TxEffects::default()
-        };
-        self.apply_tx_effects(&label, &effects);
-        entry_id
+            &[],
+            false,
+        )
     }
 
     /// Commit a large single-sheet CoW batch (`before_sheet` vs live `self.wb.sheet(sheet_idx)`)
-    /// through the unified app commit funnel, returning the newly recorded undo entry ID if any.
+    /// through the unified app commit funnel, returning `None` with zero side effects when
+    /// `before_sheet` and the live sheet have no differences.
     pub(crate) fn commit_cow_batch_tx(
         &mut self,
         label: impl Into<String>,
@@ -787,6 +781,9 @@ impl SheetApp {
             focus,
         );
         let after_id = self.undo.top_undo_id();
+        if after_id == before_id {
+            return None;
+        }
         let effects = TxEffects {
             invalidate_deps: matches!(recalc, RecalcScope::Full),
             recalc,
@@ -795,11 +792,7 @@ impl SheetApp {
             ..TxEffects::default()
         };
         self.apply_tx_effects(&label, &effects);
-        if after_id != before_id {
-            after_id
-        } else {
-            None
-        }
+        after_id
     }
 
     /// Execute a cell/formula/style batch transaction through `WorkbookTx`,
@@ -1092,8 +1085,7 @@ impl SheetApp {
 
     /// Prepare a single-sheet [`CellBatchIntent`] against live workbook permissions and locks,
     /// returning an unforgeable [`PreparedEdit`] bound to `(doc_uid, sheet_identity)`.
-    #[allow(dead_code)]
-    pub(crate) fn prepare_cell_batch_edit(
+    fn prepare_cell_batch_edit(
         &mut self,
         intent: CellBatchIntent,
         label: &str,
@@ -1103,8 +1095,7 @@ impl SheetApp {
 
     /// Commit a previously prepared [`PreparedEdit`] through [`Self::finalize_local_commit`],
     /// re-verifying its [`CommitGuard`] against live document and sheet identity.
-    #[allow(dead_code)]
-    pub(crate) fn commit_prepared_edit(
+    fn commit_prepared_edit(
         &mut self,
         prepared: PreparedEdit,
         label: Option<String>,
@@ -1161,7 +1152,6 @@ impl SheetApp {
     /// High-level sparse authored plain-text transform over an inclusive rectangle
     /// `(r1, c1, r2, c2)` (e.g. `trim`, case normalization), inheriting protection,
     /// collaboration locks, strict no-op, undo/redo, recalc, and live broadcast automatically.
-    #[allow(dead_code)]
     pub(crate) fn execute_text_transform_in_rect<F>(
         &mut self,
         sheet: usize,
@@ -1179,6 +1169,67 @@ impl SheetApp {
             .map(|w| (sheet, w.row, w.col))
             .unwrap_or((sheet, rect.0.min(rect.2), rect.1.min(rect.3)));
         self.execute_cell_batch_edit(intent, label, focus)
+    }
+
+    /// Multi-selection sibling of [`Self::execute_text_transform_in_rect`]: evaluates all
+    /// rectangles as a single atomic `PreparedEdit` transaction (single preflight, single undo
+    /// step, single commit-ordered `CollabOutbox` batch).
+    fn execute_text_transform_in_rects<F>(
+        &mut self,
+        sheet: usize,
+        rects: &[(u32, u32, u32, u32)],
+        label: &str,
+        mut transform: F,
+    ) -> Result<TxBatchOutcome, TxError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        if rects.len() == 1 {
+            return self.execute_text_transform_in_rect(sheet, rects[0], label, transform);
+        }
+        let mut writes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for &rect in rects {
+            let part =
+                CellBatchIntent::transform_text_in_rect(&self.wb, sheet, rect, &mut transform)?;
+            for w in part.writes {
+                if seen.insert((w.row, w.col)) {
+                    writes.push(w);
+                }
+            }
+        }
+        let fallback = rects
+            .first()
+            .map(|r| (sheet, r.0.min(r.2), r.1.min(r.3)))
+            .unwrap_or((sheet, 0, 0));
+        let focus = writes
+            .first()
+            .map(|w| (sheet, w.row, w.col))
+            .unwrap_or(fallback);
+        self.execute_cell_batch_edit(CellBatchIntent::new(sheet, writes), label, focus)
+    }
+
+    /// Product-grade M5.5 closure command: trim leading/trailing whitespace from authored
+    /// plain-text cells in the active selection (including multi-selection `extra_sel`).
+    ///
+    /// Zero boilerplate: delegates protection, collaboration locks, dynamic-array spill-tail
+    /// safety, strict no-op, undo/redo, dirty/doc_gen, recalculation, and commit-ordered
+    /// `CollabOutbox` broadcast entirely to `execute_text_transform_in_rect(s)`.
+    pub(crate) fn trim_selected_cells(&mut self) {
+        let rects = self.sel_rects();
+        let res = self.execute_text_transform_in_rects(self.sheet_idx, &rects, "去除首尾空格", |s| {
+            let trimmed = s.trim();
+            (trimmed.len() != s.len()).then(|| trimmed.to_owned())
+        });
+        match res {
+            Ok(outcome) if outcome.entry_id > 0 => {
+                let n = outcome.effects.revision_deltas.len();
+                self.status = format!("已去除 {n} 个单元格的首尾空格");
+            }
+            Ok(_) => self.status = "所选区域没有需要去除首尾空格的文本单元格".into(),
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => {}
+            Err(err) => self.status = err.message().into(),
+        }
     }
 
     pub(crate) fn commit_sandbox_cell_batch(
@@ -1300,67 +1351,20 @@ impl SheetApp {
         }
     }
 
-    // --- M5.3a Paste/Cut commit exits ---
+    // --- Unified M5.3a / M5.3b Action, Note & MoveReferences commit exits ---
 
-    /// Commit a pre-applied paste/cut `Action` with optional notes/hyperlinks and
-    /// `MoveReferences` (cross-sheet formula/name/chart/CF/DV/rich-run relocation)
-    /// through the unified app commit funnel.
+    /// Shared commit core for pre-applied cell `Action`s with optional notes/hyperlinks,
+    /// cross-sheet `MoveReferences`, and commit-ordered `CollabOutbox` synchronization.
     ///
     /// Guarantees:
     /// - True no-op (`action.is_empty() && notes.is_none() && refs.is_empty()`) leaves
-    ///   `self.undo`, `self.wb.dirty`, `self.doc_gen`, `self.tasks.last_edit`, and caches
-    ///   untouched.
-    /// - Records per-sheet revision deltas when `record_revision` is true, pushes via
-    ///   `self.undo.push_with_move_references`, and drives unified post-mutation side
-    ///   effects (`wb.dirty`, `doc_gen`, `tasks.last_edit`, render caches, recalculation).
-    pub(crate) fn commit_move_references_tx(
-        &mut self,
-        action: sheetcore::undo::Action,
-        notes: Option<sheetcore::undo::NoteUndoEdit>,
-        refs: sheetcore::undo::MoveReferences,
-        record_revision: bool,
-        recalc: RecalcScope,
-        invalidate_render_caches: bool,
-    ) -> Option<u64> {
-        let notes = notes.filter(|n| !n.is_empty());
-        if action.is_empty() && notes.is_none() && refs.is_empty() {
-            return None;
-        }
-        let label = action.label.clone();
-        let revision_deltas = if record_revision && !action.deltas.is_empty() {
-            action.deltas.clone()
-        } else {
-            Vec::new()
-        };
-        let before_id = self.undo.top_undo_id();
-        self.undo.push_with_move_references(action, notes, refs);
-        let after_id = self.undo.top_undo_id();
-        let effects = TxEffects {
-            invalidate_deps: matches!(recalc, RecalcScope::Full),
-            recalc,
-            invalidate_render_caches,
-            revision_deltas,
-            ..TxEffects::default()
-        };
-        self.apply_tx_effects(&label, &effects);
-        if after_id != before_id {
-            after_id
-        } else {
-            None
-        }
-    }
-
-    // --- M5.3b Fill commit exits ---
-
-    /// Commit a fill/clear/move/copy cell action with optional note edits and move
-    /// references (DV/CF/rich/name updates) through the unified transaction side-effect
-    /// driver.
-    ///
-    /// Strict no-op guarantee: when `action`, `notes`, and `refs` are all empty, returns
-    /// `None` without mutating `self.undo`, `self.wb.dirty`, `self.doc_gen`, recalc state,
-    /// or collaboration broadcasts.
+    ///   `self.undo`, `self.wb.dirty`, `self.doc_gen`, `self.tasks.last_edit`, caches,
+    ///   recalc state, and `CollabOutbox` completely untouched.
+    /// - Records per-sheet revision deltas via `TxEffects`, pushes onto `self.undo`, drives
+    ///   unified post-mutation side effects, and routes cell + note broadcasts strictly
+    ///   through `CollabOutbox` (preserving commit order ≡ CRDT order ≡ FIFO send order).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_fill_move_references_tx(
+    fn commit_action_with_refs_and_sync(
         &mut self,
         action: sheetcore::undo::Action,
         notes: Option<sheetcore::undo::NoteUndoEdit>,
@@ -1376,35 +1380,87 @@ impl SheetApp {
             return None;
         }
         let label = action.label.clone();
-        if record_revision && !action.deltas.is_empty() {
-            for group in action.deltas.chunk_by(|a, b| a.sheet == b.sheet) {
-                self.record_revision(&label, group);
-            }
-        }
-        if broadcast_notes
-            && let Some(note_edit) = notes.as_ref()
-        {
-            self.broadcast_note_undo_edit(note_edit);
-        }
-        if !refs.is_empty() {
+        let revision_deltas = if record_revision && !action.deltas.is_empty() {
+            action.deltas.clone()
+        } else {
+            Vec::new()
+        };
+        let note_sync = if broadcast_notes { notes.clone() } else { None };
+        let before_id = self.undo.top_undo_id();
+        if !refs.is_empty() || notes.is_some() {
             self.undo.push_with_move_references(action, notes, refs);
-        } else if notes.is_some() {
-            self.undo.push_with_notes(action, notes);
         } else {
             self.undo.push(action);
         }
-        let entry_id = self.undo.top_undo_id();
+        let after_id = self.undo.top_undo_id();
         let effects = TxEffects {
             invalidate_deps: matches!(recalc, RecalcScope::Full),
             recalc,
             invalidate_render_caches,
+            revision_deltas,
             ..TxEffects::default()
         };
         self.apply_tx_effects(&label, &effects);
         if !broadcast_cells.is_empty() {
-            self.broadcast_cells(broadcast_cells);
+            let _ = self.enqueue_collab_cell_ops(broadcast_cells);
         }
-        entry_id
+        if let Some(note_edit) = note_sync.as_ref() {
+            self.broadcast_note_undo_edit(note_edit);
+        }
+        if after_id != before_id {
+            after_id
+        } else {
+            None
+        }
+    }
+
+    /// Commit a pre-applied paste/cut `Action` with optional notes/hyperlinks and
+    /// `MoveReferences` through the unified app commit funnel.
+    pub(crate) fn commit_move_references_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        refs: sheetcore::undo::MoveReferences,
+        record_revision: bool,
+        recalc: RecalcScope,
+        invalidate_render_caches: bool,
+    ) -> Option<u64> {
+        self.commit_action_with_refs_and_sync(
+            action,
+            notes,
+            refs,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            &[],
+            false,
+        )
+    }
+
+    /// Commit a fill/clear/move/copy cell action with optional note edits, move
+    /// references, and commit-ordered `CollabOutbox` broadcasts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_fill_move_references_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        refs: sheetcore::undo::MoveReferences,
+        record_revision: bool,
+        recalc: RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_cells: &[(usize, u32, u32)],
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        self.commit_action_with_refs_and_sync(
+            action,
+            notes,
+            refs,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            broadcast_cells,
+            broadcast_notes,
+        )
     }
 
     /// Commit a fill/clear/copy cell action with optional note/comment edits (no move
@@ -1420,7 +1476,7 @@ impl SheetApp {
         broadcast_cells: &[(usize, u32, u32)],
         broadcast_notes: bool,
     ) -> Option<u64> {
-        self.commit_fill_move_references_tx(
+        self.commit_action_with_refs_and_sync(
             action,
             notes,
             sheetcore::undo::MoveReferences::default(),
@@ -1430,42 +1486,6 @@ impl SheetApp {
             broadcast_cells,
             broadcast_notes,
         )
-    }
-
-    /// Commit a large single-sheet CoW fill/clear batch through the unified app commit
-    /// funnel, returning `None` with zero side effects when `before_sheet` and the live
-    /// sheet have no differences.
-    pub(crate) fn commit_fill_cow_batch_tx(
-        &mut self,
-        label: impl Into<String>,
-        sheet_idx: usize,
-        before_sheet: &sheetcore::Sheet,
-        focus: (usize, u32, u32),
-        recalc: RecalcScope,
-        invalidate_render_caches: bool,
-    ) -> Option<u64> {
-        let label = label.into();
-        let before_id = self.undo.top_undo_id();
-        self.undo.push_cow_batch(
-            label.clone(),
-            sheet_idx,
-            before_sheet,
-            self.wb.sheet(sheet_idx),
-            focus,
-        );
-        let after_id = self.undo.top_undo_id();
-        if after_id == before_id {
-            return None;
-        }
-        let effects = TxEffects {
-            invalidate_deps: matches!(recalc, RecalcScope::Full),
-            recalc,
-            invalidate_render_caches,
-            touched_sheets: vec![sheet_idx],
-            ..TxEffects::default()
-        };
-        self.apply_tx_effects(&label, &effects);
-        after_id
     }
 
     // --- M5.4 / M5.3c Replace & Outbox commit exits ---
@@ -1782,10 +1802,17 @@ impl SheetApp {
         }
 
         let mut all_keys = Vec::with_capacity(prepared.changes);
+        let mut rich_notes = sheetcore::undo::NoteUndoEdit::default();
         for (&si, (staged, keys)) in &mut prepared.sheets {
             let sh = &mut self.wb.sheets[si];
+            let before_rich = crate::fill_ops::capture_rich_before_coords(sh, keys);
             if prepared.large {
                 sh.take_row_changes(staged);
+                if !sh.rich.is_empty() {
+                    for &pos in keys.iter() {
+                        sh.rich.remove(&pos);
+                    }
+                }
             } else {
                 for &(r, c) in keys.iter() {
                     let next = staged
@@ -1794,6 +1821,9 @@ impl SheetApp {
                         .unwrap_or_default();
                     sh.set(r, c, next);
                 }
+            }
+            if let Some(sheet_rich) = crate::fill_ops::finish_rich_note_edit(si, sh, before_rich) {
+                rich_notes.rich.extend(sheet_rich.rich);
             }
             if let Some(sid) = prepared.replace_style {
                 for &(r, c) in keys.iter() {
@@ -1809,7 +1839,11 @@ impl SheetApp {
         let changes = prepared.changes;
         if let Some(history) = prepared.history.take() {
             self.record_revision_sample("全部替换", &prepared.sample, prepared.changes);
-            self.undo.push_prepared_replacement(history, &prepared.before);
+            self.undo.push_prepared_replacement_with_notes(
+                history,
+                &prepared.before,
+                (!rich_notes.is_empty()).then_some(rich_notes),
+            );
             let recalc = if prepared.large {
                 let needs_full = prepared.formula_edit
                     || !self.doc.calc.deps_built

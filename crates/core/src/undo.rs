@@ -2329,10 +2329,6 @@ fn slab_has_biff_text(slab: &crate::store::ColSlab) -> bool {
 }
 
 impl CowBatchAction {
-    fn from_action(action: &Action) -> Option<(Self, usize)> {
-        Self::from_action_with_notes(action, None)
-    }
-
     fn from_action_with_notes(action: &Action, notes: Option<NoteUndoEdit>) -> Option<(Self, usize)> {
         if action.deltas.len() <= COW_BATCH_THRESHOLD
             || action.snap_before.is_some()
@@ -4878,16 +4874,31 @@ impl UndoStack {
     }
 
     pub fn push_prepared(&mut self, prepared: PreparedAction) {
-        self.push_prepared_inner(prepared, None);
+        self.push_prepared_inner(prepared, None, None);
     }
 
     /// Preserve the identity of matched formula results across history compression.
     pub fn push_prepared_replacement(&mut self, prepared: PreparedAction, before: &Workbook) {
-        self.push_prepared_inner(prepared, Some(before));
+        self.push_prepared_inner(prepared, Some(before), None);
     }
 
-    fn push_prepared_inner(&mut self, PreparedAction(action, bytes): PreparedAction, before: Option<&Workbook>) {
-        if action.is_empty() {
+    pub fn push_prepared_replacement_with_notes(
+        &mut self,
+        prepared: PreparedAction,
+        before: &Workbook,
+        notes: Option<NoteUndoEdit>,
+    ) {
+        self.push_prepared_inner(prepared, Some(before), notes);
+    }
+
+    fn push_prepared_inner(
+        &mut self,
+        PreparedAction(action, bytes): PreparedAction,
+        before: Option<&Workbook>,
+        notes: Option<NoteUndoEdit>,
+    ) {
+        let notes = notes.filter(|n| !n.is_empty());
+        if action.is_empty() && notes.is_none() {
             return;
         }
         // 记下是谁做的：协作时撤销只退自己的
@@ -4895,7 +4906,9 @@ impl UndoStack {
         if action.by_site == 0 {
             action.by_site = self.site;
         }
-        if let Some((mut cow, mut cow_bytes)) = CowBatchAction::from_action(&action) {
+        if let Some((mut cow, mut cow_bytes)) =
+            CowBatchAction::from_action_with_notes(&action, notes.clone())
+        {
             if let Some(sheet) = before.and_then(|wb| wb.sheets.get(cow.sheet))
                 && !sheet.spilled.is_empty()
             {
@@ -4909,7 +4922,8 @@ impl UndoStack {
             }
             self.done.push(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
         } else {
-            self.done.push(Entry::Cells(next_entry(bytes), action, None, None, None));
+            let total_bytes = bytes + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
+            self.done.push(Entry::Cells(next_entry(total_bytes), action, None, None, notes));
         }
         // 新动作让「重做」失效
         self.trim_history(HISTORY_PAYLOAD_BUDGET);

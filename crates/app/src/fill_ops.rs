@@ -84,7 +84,7 @@ pub(crate) trait FillOpHost {
     fn submit_room_drag(&mut self, original: Workbook, keys: Vec<(u32, u32)>) -> bool;
 
     fn broadcast_style_if_connected(
-        &self,
+        &mut self,
         sheet: usize,
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     );
@@ -174,6 +174,40 @@ fn capture_sheet_txn(
     keys: &[(u32, u32)],
 ) -> Vec<sheetcore::undo::CellDelta> {
     sheetcore::undo::capture(wb.sheet(si), si, keys)
+}
+
+/// Fast-path O(1) when `sh.rich.is_empty()`; otherwise captures pre-mutation rich-text runs
+/// for target coordinates so overwriting/clearing cells via fill records `NoteUndoEdit.rich`
+/// and Undo/Redo restores rich runs identically to `WorkbookTx` and `clipboard`.
+pub(crate) fn capture_rich_before_coords(
+    sh: &sheetcore::Sheet,
+    coords: &[(u32, u32)],
+) -> Vec<((u32, u32), Vec<sheetcore::richtext::RichRun>)> {
+    if sh.rich.is_empty() {
+        return Vec::new();
+    }
+    coords
+        .iter()
+        .filter_map(|&pos| sh.rich.get(&pos).map(|runs| (pos, runs.clone())))
+        .collect()
+}
+
+pub(crate) fn finish_rich_note_edit(
+    si: usize,
+    sh: &sheetcore::Sheet,
+    before: Vec<((u32, u32), Vec<sheetcore::richtext::RichRun>)>,
+) -> Option<sheetcore::undo::NoteUndoEdit> {
+    if before.is_empty() {
+        return None;
+    }
+    let mut edit = sheetcore::undo::NoteUndoEdit::default();
+    for (pos, before_runs) in before {
+        let after_runs = sh.rich.get(&pos).cloned();
+        if after_runs.as_ref() != Some(&before_runs) {
+            edit.rich.push((si, pos, Some(before_runs), after_runs));
+        }
+    }
+    (!edit.is_empty()).then_some(edit)
 }
 
 fn make_fill_action(
@@ -705,9 +739,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 return;
             }
             let room_original = host.room_paste_original(carry_dv);
-            let (before_dv, txn) = {
+            let (before_dv, before_rich, txn) = {
                 let ctx = host.ctx_mut();
                 let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
+                let before_rich = capture_rich_before_coords(ctx.wb.sheet(si), &gate);
                 let mut formulas = sheetcore::refs::FillFormulas::default();
                 let txn = capture_sheet_txn(ctx.wb, si, &gate);
                 let sh = ctx.wb.sheet_mut(si);
@@ -746,7 +781,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 if carry_dv {
                     dv_clip.paste_plan(sh, &dv_plan);
                 }
-                (before_dv, txn)
+                (before_dv, before_rich, txn)
             };
             if let Some(original) = room_original {
                 if host.submit_room_paste(original, false, false) {
@@ -754,17 +789,18 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 }
                 return;
             }
-            let (deltas, changed_old_dv, focus, style_sids) = {
+            let (deltas, changed_old_dv, rich_notes, focus, style_sids) = {
                 let ctx = host.ctx_mut();
                 let sh = ctx.wb.sheet(si);
                 let deltas = sheetcore::undo::finish(txn, sh);
                 let changed_old_dv = before_dv.filter(|old| *old != sh.dv);
+                let rich_notes = finish_rich_note_edit(si, sh, before_rich);
                 let style_sids: Vec<(u32, u32, u16)> = deltas
                     .iter()
                     .filter(|d| d.before_style != d.after_style)
                     .map(|d| (d.row, d.col, d.after_style))
                     .collect();
-                (deltas, changed_old_dv, (si, ctx.sel.0, ctx.sel.1), style_sids)
+                (deltas, changed_old_dv, rich_notes, (si, ctx.sel.0, ctx.sel.1), style_sids)
             };
             let cell_keys = delta_cell_keys(&deltas);
             let recalc = if cell_keys.is_empty() {
@@ -781,7 +817,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 }
                 host.commit_fill_move_references_tx(
                     action,
-                    None,
+                    rich_notes,
                     refs,
                     true,
                     recalc,
@@ -790,7 +826,15 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     false,
                 )
             } else {
-                host.commit_fill_notes_tx(action, None, true, recalc, false, &cell_keys, false)
+                host.commit_fill_notes_tx(
+                    action,
+                    rich_notes,
+                    true,
+                    recalc,
+                    false,
+                    &cell_keys,
+                    false,
+                )
             };
             if committed.is_some() {
                 if !style_sids.is_empty() && host.in_room() {
@@ -1068,9 +1112,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 return;
             }
             let room_original = host.room_paste_original(carry_dv);
-            let (before_dv, txn) = {
+            let (before_dv, before_rich, txn) = {
                 let ctx = host.ctx_mut();
                 let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
+                let before_rich = capture_rich_before_coords(ctx.wb.sheet(si), &gate);
                 let mut formulas = sheetcore::refs::FillFormulas::default();
                 let txn = capture_sheet_txn(ctx.wb, si, &gate);
                 let sh = ctx.wb.sheet_mut(si);
@@ -1107,7 +1152,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 if carry_dv {
                     dv_clip.paste_plan(sh, &dv_plan);
                 }
-                (before_dv, txn)
+                (before_dv, before_rich, txn)
             };
             if let Some(original) = room_original {
                 if host.submit_room_paste(original, false, false) {
@@ -1115,17 +1160,18 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 }
                 return;
             }
-            let (deltas, changed_old_dv, focus, style_sids) = {
+            let (deltas, changed_old_dv, rich_notes, focus, style_sids) = {
                 let ctx = host.ctx_mut();
                 let sh = ctx.wb.sheet(si);
                 let deltas = sheetcore::undo::finish(txn, sh);
                 let changed_old_dv = before_dv.filter(|old| *old != sh.dv);
+                let rich_notes = finish_rich_note_edit(si, sh, before_rich);
                 let style_sids: Vec<(u32, u32, u16)> = deltas
                     .iter()
                     .filter(|d| d.before_style != d.after_style)
                     .map(|d| (d.row, d.col, d.after_style))
                     .collect();
-                (deltas, changed_old_dv, (si, ctx.sel.0, ctx.sel.1), style_sids)
+                (deltas, changed_old_dv, rich_notes, (si, ctx.sel.0, ctx.sel.1), style_sids)
             };
             let cell_keys = delta_cell_keys(&deltas);
             let recalc = if cell_keys.is_empty() {
@@ -1142,7 +1188,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 }
                 host.commit_fill_move_references_tx(
                     action,
-                    None,
+                    rich_notes,
                     refs,
                     true,
                     recalc,
@@ -1151,7 +1197,15 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     false,
                 )
             } else {
-                host.commit_fill_notes_tx(action, None, true, recalc, false, &cell_keys, false)
+                host.commit_fill_notes_tx(
+                    action,
+                    rich_notes,
+                    true,
+                    recalc,
+                    false,
+                    &cell_keys,
+                    false,
+                )
             };
             if committed.is_some() {
                 if !style_sids.is_empty() && host.in_room() {
@@ -1705,9 +1759,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         return;
     }
     let room_original = host.room_paste_original(carry_dv);
-    let (before_dv, changes, filled_keys, style_wire) = {
+    let (before_dv, before_rich, changes, filled_keys, style_wire) = {
         let ctx = host.ctx_mut();
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
+        let before_rich = capture_rich_before_coords(ctx.wb.sheet(si), &gate);
         let mut formulas = sheetcore::refs::FillFormulas::default();
         let mut changes = Vec::new();
         let mut filled_keys = Vec::new();
@@ -1764,7 +1819,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 dv_clip.paste_plan(sh, &dv_plan);
             }
         }
-        (before_dv, changes, filled_keys, style_wire)
+        (before_dv, before_rich, changes, filled_keys, style_wire)
     };
     if let Some(original) = room_original {
         if host.submit_room_paste(original, false, false) {
@@ -1776,10 +1831,12 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         }
         return;
     }
-    let (changed_old_dv, focus) = {
+    let (changed_old_dv, rich_notes, focus) = {
         let ctx = host.ctx_mut();
-        let changed_old_dv = before_dv.filter(|old| *old != ctx.wb.sheet(si).dv);
-        (changed_old_dv, (si, ctx.sel.0, ctx.sel.1))
+        let sh = ctx.wb.sheet(si);
+        let changed_old_dv = before_dv.filter(|old| *old != sh.dv);
+        let rich_notes = finish_rich_note_edit(si, sh, before_rich);
+        (changed_old_dv, rich_notes, (si, ctx.sel.0, ctx.sel.1))
     };
     let recalc = if filled_keys.is_empty() {
         sheetcore::tx::RecalcScope::None
@@ -1795,7 +1852,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         }
         host.commit_fill_move_references_tx(
             action,
-            None,
+            rich_notes,
             refs,
             true,
             recalc,
@@ -1804,7 +1861,15 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             false,
         )
     } else {
-        host.commit_fill_notes_tx(action, None, true, recalc, false, &filled_keys, false)
+        host.commit_fill_notes_tx(
+            action,
+            rich_notes,
+            true,
+            recalc,
+            false,
+            &filled_keys,
+            false,
+        )
     };
     if committed.is_some() {
         if !style_wire.is_empty() && host.in_room() {
@@ -2598,9 +2663,10 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         return;
     }
     let room_original = host.room_paste_original(carry_dv);
-    let (before_dv, txn) = {
+    let (before_dv, before_rich, txn) = {
         let ctx = host.ctx_mut();
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
+        let before_rich = capture_rich_before_coords(ctx.wb.sheet(si), &keys);
         let txn = capture_sheet_txn(ctx.wb, si, &keys);
         let mut formulas = sheetcore::refs::FillFormulas::default();
         let sh = ctx.wb.sheet_mut(si);
@@ -2641,7 +2707,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         if carry_dv {
             dv_clip.paste_plan(sh, &dv_plan);
         }
-        (before_dv, txn)
+        (before_dv, before_rich, txn)
     };
     if let Some(original) = room_original {
         if host.submit_room_paste(original, false, false) {
@@ -2649,17 +2715,18 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         }
         return;
     }
-    let (deltas, changed_old_dv, focus, style_sids) = {
+    let (deltas, changed_old_dv, rich_notes, focus, style_sids) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         let deltas = sheetcore::undo::finish(txn, sh);
         let changed_old_dv = before_dv.filter(|old| *old != sh.dv);
+        let rich_notes = finish_rich_note_edit(si, sh, before_rich);
         let style_sids: Vec<(u32, u32, u16)> = deltas
             .iter()
             .filter(|d| d.before_style != d.after_style)
             .map(|d| (d.row, d.col, d.after_style))
             .collect();
-        (deltas, changed_old_dv, (si, ctx.sel.0, ctx.sel.1), style_sids)
+        (deltas, changed_old_dv, rich_notes, (si, ctx.sel.0, ctx.sel.1), style_sids)
     };
     let cell_keys = delta_cell_keys(&deltas);
     let recalc = if cell_keys.is_empty() {
@@ -2676,7 +2743,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         }
         host.commit_fill_move_references_tx(
             action,
-            None,
+            rich_notes,
             refs,
             true,
             recalc,
@@ -2685,7 +2752,15 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
             false,
         )
     } else {
-        host.commit_fill_notes_tx(action, None, true, recalc, false, &cell_keys, false)
+        host.commit_fill_notes_tx(
+            action,
+            rich_notes,
+            true,
+            recalc,
+            false,
+            &cell_keys,
+            false,
+        )
     };
     if committed.is_some() {
         if !style_sids.is_empty() && host.in_room() {
@@ -3755,7 +3830,7 @@ mod tests {
         }
 
         fn broadcast_style_if_connected(
-            &self,
+            &mut self,
             _sheet: usize,
             _items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
         ) {
