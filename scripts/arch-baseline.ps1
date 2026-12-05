@@ -554,8 +554,12 @@ function Invoke-CargoTestSuite {
     $passed = 0
     $failed = 0
     $ignored = 0
+    $ignoredNames = New-Object System.Collections.Generic.List[string]
     $summaryHits = 0
     foreach ($line in $lines) {
+        if ($line -match '^test (\S+) \.\.\. ignored(?:,.*)?$') {
+            $ignoredNames.Add($Matches[1])
+        }
         if ($line -match 'test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;') {
             $passed += [int]$Matches[1]
             $failed += [int]$Matches[2]
@@ -588,6 +592,7 @@ function Invoke-CargoTestSuite {
         passed  = $passed
         failed  = $failed
         ignored = $ignored
+        ignored_names = $ignoredNames.ToArray()
         seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
         status  = $status
     }
@@ -811,8 +816,20 @@ function Run-GateSuites {
             $totalSuitesPassed = 0
             $totalPassed = 0
             $totalIgnored = 0
+            # These pre-existing probes require separate environments or explicit benchmarks.
+            # Never let another test silently take a probe's place in the ignored count.
+            $optionalProbes = @{
+                'sheetcore::biff8_rich_source' = 'enabling_office_still_opens_supported_character_formats_natively'
+                'sheetcore::biff8_validation' = 'excel_structural_save_of_validation_workbook_preserves_real_ole_properties'
+                'app::find_navigation' = 'find_navigation::tests::benchmark_large_replace_ui_commit'
+                'app::ai_sandbox::tests' = 'ai_sandbox::tests::release_binary_real_subprocess_smoke_security_and_oom'
+            }
             foreach ($s in $suites) {
                 if ($s.status -eq "PASS") {
+                    if ($s.ignored -gt 0 -and ($s.ignored -ne 1 -or $s.ignored_names.Count -ne 1 -or
+                        $s.ignored_names[0] -cne $optionalProbes[$s.suite])) {
+                        throw "Unexpected ignored tests in $($s.suite): $($s.ignored_names -join ', ')"
+                    }
                     $totalSuitesPassed += 1
                     $totalPassed += [int]$s.passed
                     $totalIgnored += [int]$s.ignored
