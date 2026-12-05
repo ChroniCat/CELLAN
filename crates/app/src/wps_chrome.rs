@@ -713,6 +713,7 @@ mod sheet_tab_tests {
     fn notice_banner_keeps_action_button_inside_narrow_viewport() {
         let _env = crate::test_env::TestEnv::new("notice-banner-narrow");
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.new_document();
         app.workspace.show_start = false;
@@ -734,8 +735,23 @@ mod sheet_tab_tests {
         );
         let (btn_rect, _, _) = text_rect(&out, "信任并更新外部链接")
             .expect("action button must remain rendered on narrow viewport");
-        let (close_rect, _, _) = text_rect(&out, "×")
-            .expect("dismiss button must remain rendered on narrow viewport");
+        let close_rect = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|u| {
+                u.nodes.iter().map(|(_, n)| n).find(|n| {
+                    n.role() == egui::accesskit::Role::Button && n.label() == Some("关闭提示")
+                })
+            })
+            .and_then(|n| n.bounds())
+            .map(|b| {
+                Rect::from_min_max(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                )
+            })
+            .expect("dismiss icon button must remain rendered on narrow viewport");
         assert!(
             btn_rect.right() <= screen.right() && btn_rect.left() >= screen.left(),
             "action button clipped off-screen: {btn_rect:?} vs {screen:?}"
@@ -743,6 +759,27 @@ mod sheet_tab_tests {
         assert!(
             close_rect.right() <= screen.right() && close_rect.left() >= btn_rect.right(),
             "dismiss button should sit cleanly to the right of action button: {close_rect:?} vs {btn_rect:?}"
+        );
+        // 点击矢量关闭按钮应立即关闭提示横幅，确保窄屏下可交互且不被遮挡。
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: button_event(close_rect.center(), true),
+                ..Default::default()
+            },
+            |ctx| app.draw_notice_banner(ctx),
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: button_event(close_rect.center(), false),
+                ..Default::default()
+            },
+            |ctx| app.draw_notice_banner(ctx),
+        );
+        assert!(
+            app.doc.load.notice.is_none(),
+            "clicking dismiss icon button on narrow viewport must clear the notice banner"
         );
     }
 }
