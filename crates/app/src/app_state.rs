@@ -88,7 +88,7 @@ pub(crate) struct AppWorkspaceState {
     pub(crate) split_grids: HashMap<(u64, u64), workbook_views::SplitGrid>,
 }
 
-/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（61 字段）。
+/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（60 字段）。
 pub(crate) struct AppRuntimeState {
     /// 界面偏好（简繁变体、校对分组等，持久化）
     pub(crate) prefs: ui_prefs::UiPrefs,
@@ -177,11 +177,10 @@ pub(crate) struct AppRuntimeState {
     pub(crate) xlink_tab_uids: HashMap<(u64, usize), u64>,
     pub(crate) xlink_bg_rx: Option<Receiver<XlinkWatchResult>>,
     pub(crate) xlinks_trusted_docs: HashSet<u64>,
-    /// 异步打印/打印机枚举/宏/工作簿导入/CSV导入回传通道
+    /// 异步打印/打印机枚举/宏/CSV导入回传通道
     pub(crate) bg_print_rx: Option<Receiver<Result<String, String>>>,
     pub(crate) bg_printers_rx: Option<Receiver<(Vec<String>, Option<String>)>>,
     pub(crate) macro_run_rx: Option<Receiver<String>>,
-    pub(crate) import_wb_rx: Option<Receiver<Result<sheetcore::model::Workbook, String>>>,
     pub(crate) csv_job: Option<csv_import::PendingImport>,
 }
 
@@ -271,6 +270,7 @@ pub(crate) struct ClipboardState {
     pub(crate) clip_metadata_captured: bool,
     pub(crate) clip_cf: clipboard::CopiedRules,
     pub(crate) clip_dv: clipboard::CopiedValidations,
+    pub(crate) clip_runs: sheetcore::transfer::CopiedRuns,
     pub(crate) clip_dynamic: sheetcore::model::CellSet<(u32, u32)>,
     pub(crate) clip_pic: Option<(u32, u32, Vec<u8>)>,
     /// 内部图片对象剪贴板（保留旋转角度与裁剪参数）
@@ -321,7 +321,8 @@ impl FindJobsState {
     pub(crate) fn on_doc_switch_reset(&mut self) {
         self.find_scan = None;
         self.find_navigation = None;
-        self.replace_broadcast.clear();
+        // Committed operations must already have been sent to the outgoing room.
+        debug_assert!(self.replace_broadcast.is_empty());
     }
 }
 

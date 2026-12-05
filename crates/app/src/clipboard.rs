@@ -145,12 +145,51 @@ impl Clip {
 #[derive(Clone)]
 pub(crate) struct PasteDeclarations {
     anchors: sheetcore::model::CellSet<(u32, u32)>,
+    // A badge may outlive the clipboard. Some(empty) means a plain internal
+    // source that must clear target runs even when the literal is unchanged.
+    runs: Option<sheetcore::transfer::CopiedRuns>,
     tile: (u32, u32),
 }
 
 impl PasteDeclarations {
     pub(crate) fn new(app: &SheetApp, internal: bool, tile: (u32, u32)) -> Self {
-        Self { anchors: if internal { app.clipboard.clip_dynamic.clone() } else { Default::default() }, tile }
+        Self {
+            anchors: if internal { app.clipboard.clip_dynamic.clone() } else { Default::default() },
+            runs: (internal && app.clipboard.clip_metadata_captured)
+                .then(|| app.clipboard.clip_runs.clone()),
+            tile,
+        }
+    }
+
+    pub(crate) fn touches_runs(&self, sheet: &sheetcore::Sheet, keys: &[(u32, u32)], copy: bool) -> bool {
+        self.runs.as_ref().is_some_and(|runs| {
+            (copy && !runs.is_empty())
+                || (!sheet.rich.is_empty() && keys.iter().any(|key| sheet.rich.contains_key(key)))
+        })
+    }
+
+    pub(crate) fn apply_option_runs(
+        &self, wb: &mut Workbook, si: usize, rows: &PasteRows, col: u32, width: u32, mode: u8,
+    ) {
+        use sheetcore::transfer::{CellTransferPlan, CellTransferPolicy, SourceAxis, TransferOpKind};
+        let Some(runs) = &self.runs else { return };
+        let op = match mode {
+            0 | 4 | 6 | 8 => TransferOpKind::PasteAll,
+            1 => TransferOpKind::PasteValues,
+            2 => TransferOpKind::PasteFormulas,
+            5 => TransferOpKind::PasteValuesAndNumberFormats,
+            7 => TransferOpKind::PasteAllExceptBorders,
+            _ => return,
+        };
+        let (h, w) = if mode == 4 { (self.tile.1, self.tile.0) } else { self.tile };
+        let plan = CellTransferPlan::new(
+            CellTransferPolicy::for_op(op), None, si,
+            SourceAxis::Contiguous { start: 0, len: self.tile.0 },
+            SourceAxis::Contiguous { start: 0, len: self.tile.1 },
+            h, w, rows.as_mapped().len() / h, width / w, rows.as_mapped().clone(),
+            col, mode == 4, false, None,
+        );
+        plan.apply_copied_runs(wb, runs);
     }
 
     pub(crate) fn at(&self, row: usize, col: usize) -> bool {
@@ -268,6 +307,7 @@ impl SheetApp {
         self.clipboard.clip_cf = Default::default();
         self.clipboard.clip_dv = Default::default();
         self.clipboard.clip_dynamic = Default::default();
+        self.clipboard.clip_runs.clear();
         self.clipboard.eager_cut_source = None;
     }
 
@@ -443,6 +483,7 @@ impl SheetApp {
         self.clipboard.clip_cf = Default::default();
         self.clipboard.clip_dv = Default::default();
         self.clipboard.clip_dynamic = Default::default();
+        self.clipboard.clip_runs.clear();
         self.clipboard.eager_cut_source = None;
     }
 

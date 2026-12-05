@@ -331,8 +331,10 @@ fn plan_with_transfer(
             let before_dynamic = target.is_declared_dynamic_formula(row,dc);
             let after_dynamic =
                 policy.carries_dynamic_declaration() && source.is_declared_dynamic_formula(row, sc);
+            let after_runs = if policy.strips_rich_text() { None } else { source.rich.get(&(row, sc)) };
             if before == after && before.same_input(&after)
                 && before_style == after_style && before_dynamic == after_dynamic
+                && target.rich.get(&(row, dc)) == after_runs
             {
                 continue;
             }
@@ -425,7 +427,12 @@ impl SheetApp {
         self.editor.last_paste = None;
         let count = changes.len();
         if count > 0 || carry_cf || carry_dv {
-            let room_original = self.room_paste_original(carry_cf || carry_dv);
+            let carries_runs = changes.iter().any(|d| {
+                self.wb.sheet(si).rich.contains_key(&(d.row, d.col))
+                    || (!policy.strips_rich_text()
+                        && copied.sheet(0).rich.contains_key(&(d.row, first + (d.col - dest))))
+            });
+            let room_original = self.room_paste_original(carry_cf || carry_dv || carries_runs);
             let before = (carry_cf || carry_dv).then(|| self.wb.sheet(si).clone());
             let before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,changes.iter());
             let mut value_keys = Vec::new();
@@ -443,6 +450,9 @@ impl SheetApp {
                 if delta.before_style != delta.after_style {
                     sheet.set_style(delta.row, delta.col, delta.after_style);
                 }
+            }
+            if carries_runs {
+                transfer_plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
             }
             if carry_cf {
                 self.clipboard
@@ -532,6 +542,30 @@ mod tests {
             matches!(event, net::NetEvent::Styles { items, .. }
             if items.iter().any(|(s, r, c, style)| (*s, *r, *c, style.bold) == (sheet, row, col, bold)))
         });
+    }
+
+    #[test]
+    fn m41_whole_column_rich_only_change_has_history() {
+        use sheetcore::richtext::RichRun;
+        let _env = TestEnv::new("m41-column-runs");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let runs = vec![RichRun::plain("a"), RichRun { bold: true, ..RichRun::plain("b") }];
+        for col in [1, 2] {
+            app.wb.sheets[0].set(100, col, Cell { value: Value::text("ab"), formula: None });
+        }
+        app.wb.sheets[0].rich.insert((100, 1), runs.clone());
+        app.sel = (0, 1);
+        app.sel_end = (ROWS - 1, 1);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 2);
+        app.sel_end = app.sel;
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheets[0].rich.get(&(100, 2)), Some(&runs), "{}", app.status);
+        assert!(app.apply_undo(false), "{}", app.status);
+        assert!(!app.wb.sheets[0].rich.contains_key(&(100, 2)));
+        assert!(app.apply_undo(true), "{}", app.status);
+        assert_eq!(app.wb.sheets[0].rich.get(&(100, 2)), Some(&runs));
     }
 
     #[test]

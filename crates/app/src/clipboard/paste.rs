@@ -707,6 +707,9 @@ impl SheetApp {
                     self.clipboard.clip_dv.paste_plan(sh, &oversized_plan);
                 }
             }
+            if use_internal && self.clipboard.clip_metadata_captured {
+                oversized_plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
+            }
             if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
                 return;
@@ -1072,6 +1075,9 @@ impl SheetApp {
                     }
                 }
             }
+            if use_internal && self.clipboard.clip_metadata_captured {
+                plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
+            }
             if policy.writes_comments() {
                 let _ = self.apply_pasted_notes(
                     si,
@@ -1174,7 +1180,10 @@ impl SheetApp {
         };
         let cut_links = cut_move.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
         let cut_rich = cut_move.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
-        let room_original = self.room_paste_original(cut_src.is_some() || carry_cf || carry_dv);
+        let copy_runs = use_internal && cut_src.is_none() && self.clipboard.clip_metadata_captured;
+        let carries_runs = copy_runs && ((!policy.strips_rich_text() && !self.clipboard.clip_runs.is_empty())
+            || target_keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key)));
+        let room_original = self.room_paste_original(cut_src.is_some() || carry_cf || carry_dv || carries_runs);
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -1226,6 +1235,9 @@ impl SheetApp {
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);
+        if copy_runs {
+            plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
+        }
         before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
         before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {

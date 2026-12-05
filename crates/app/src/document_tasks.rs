@@ -244,6 +244,8 @@ impl Drop for OpenControl {
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub open_rx: Option<Receiver<OpenMsg>>,
+    /// Park with the destination tab. Closing it drops the receiver and any late import.
+    pub import_wb_rx: Option<(u64, Receiver<Result<Workbook, String>>)>,
     /// Dedicated side channel for parallel post-open audit verification, revision log, recent list,
     /// and saved views so `open_rx` keeps its exact `Loaded -> DepsReady/Recalced` protocol.
     pub open_aux_rx: Option<Receiver<super::OpenAuxData>>,

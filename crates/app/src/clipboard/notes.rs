@@ -54,7 +54,8 @@ impl SheetApp {
         self.clipboard.clip_cf = super::CopiedRules::capture(sh, rect, source_rows, source_cols);
         self.clipboard.clip_dv = super::CopiedValidations::capture(sh, rect, source_rows, source_cols);
         self.clipboard.clip_dynamic = Default::default();
-        if sh.notes.is_empty() && sh.threads.is_empty() && sh.dynamic_formula_declarations().is_empty() {
+        self.clipboard.clip_runs.clear();
+        if sh.notes.is_empty() && sh.threads.is_empty() && sh.rich.is_empty() && sh.dynamic_formula_declarations().is_empty() {
             return;
         }
         let (r1, c1, r2, c2) = rect;
@@ -91,6 +92,9 @@ impl SheetApp {
             };
             Some((ri, ci))
         };
+        self.clipboard.clip_runs = sh.rich.iter()
+            .filter_map(|(&(r, c), runs)| map_coord(r, c).map(|key| (key, runs.clone())))
+            .collect();
         self.clipboard.clip_dynamic = sh.dynamic_formula_declarations().iter()
             .filter_map(|k| map_coord(k.row, k.col)).collect();
         for (&k, n) in &sh.notes {

@@ -506,6 +506,9 @@ impl SheetApp {
                     }
                 }
             }
+            if self.clipboard.clip_metadata_captured {
+                plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
+            }
             if policy.writes_comments() {
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(
@@ -632,6 +635,9 @@ impl SheetApp {
                     self.wb.sheet_mut(si).set_style(rr, cc, mapped_sid);
                 }
             }
+            if self.clipboard.clip_metadata_captured {
+                plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
+            }
             if policy.writes_comments() {
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(si, (r,c), Some(super::notes::NoteRows::Sparse(&dest_rows)),
@@ -757,7 +763,10 @@ impl SheetApp {
         if ref_keys.iter().any(|(&sheet, keys)| !self.write_preflight_on(sheet, keys, "剪切")) { return; }
         let cut_links = movement.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
         let cut_rich = movement.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
-        let room_original = self.room_paste_original(clip_cut || carry_cf || carry_dv);
+        let copy_runs = !clip_cut && self.clipboard.clip_metadata_captured;
+        let carries_runs = copy_runs && ((!policy.strips_rich_text() && !self.clipboard.clip_runs.is_empty())
+            || target_keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key)));
+        let room_original = self.room_paste_original(clip_cut || carry_cf || carry_dv || carries_runs);
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -851,6 +860,9 @@ impl SheetApp {
             }
         }
         let names_changed = move_refs.replay(&mut self.wb, true);
+        if copy_runs {
+            plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
+        }
         before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
         before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {
