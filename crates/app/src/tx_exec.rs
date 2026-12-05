@@ -1810,7 +1810,18 @@ impl SheetApp {
                 sh.take_row_changes(staged);
                 if !sh.rich.is_empty() {
                     for &pos in keys.iter() {
-                        sh.rich.remove(&pos);
+                        let keep_rich = sh.rich.get(&pos).is_some_and(|runs| {
+                            sh.get(pos.0, pos.1).is_some_and(|cell| {
+                                matches!(
+                                    (&cell.formula, &cell.value),
+                                    (None, sheetcore::Value::Text(t))
+                                        if sheetcore::richtext::runs_text(runs) == t.as_ref()
+                                )
+                            })
+                        });
+                        if !keep_rich {
+                            sh.rich.remove(&pos);
+                        }
                     }
                 }
             } else {
@@ -1823,6 +1834,8 @@ impl SheetApp {
                 }
             }
             if let Some(sheet_rich) = crate::fill_ops::finish_rich_note_edit(si, sh, before_rich) {
+                sh.rich_dirty = true;
+                sh.bump_display_style_revision();
                 rich_notes.rich.extend(sheet_rich.rich);
             }
             if let Some(sid) = prepared.replace_style {

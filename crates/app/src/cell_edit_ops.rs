@@ -87,11 +87,11 @@ pub(crate) trait CellStyleHost {
         wire_styles: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     ) -> bool;
     fn broadcast_net_style(
-        &self,
+        &mut self,
         sheet_idx: usize,
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     );
-    fn broadcast_net_merge(&self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool);
+    fn broadcast_net_merge(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool);
     fn queue_or_broadcast_style(
         &mut self,
         sheet_idx: usize,
@@ -2585,13 +2585,13 @@ mod tests {
         }
 
         fn broadcast_net_style(
-            &self,
+            &mut self,
             _sheet_idx: usize,
             _items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
         ) {
         }
 
-        fn broadcast_net_merge(&self, _sheet_idx: usize, _rect: (u32, u32, u32, u32), _on: bool) {}
+        fn broadcast_net_merge(&mut self, _sheet_idx: usize, _rect: (u32, u32, u32, u32), _on: bool) {}
 
         fn queue_or_broadcast_style(
             &mut self,

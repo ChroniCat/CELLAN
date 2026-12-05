@@ -1210,12 +1210,22 @@ fn m55_threshold_async_replace_t_minus_1_t_t_plus_1() {
         ASYNC_REPLACE_THRESHOLD,
         ASYNC_REPLACE_THRESHOLD + 1,
     ] {
+        let rich_runs = vec![
+            RichRun::plain("OLD_"),
+            RichRun {
+                bold: true,
+                ..RichRun::plain("TAG")
+            },
+        ];
         let (mut host, mut guest) = collab_pair_with_wb(&env, |wb| {
             let sh = &mut wb.sheets[0];
             for r in 0..count as u32 {
                 sh.set(r, 0, text("OLD_TAG"));
             }
+            sh.rich.insert((0, 0), rich_runs.clone());
         });
+        host.wb.sheets[0].rich_dirty = false;
+        let rev_before = host.wb.sheet(0).display_style_revision();
 
         host.find.find = "OLD_TAG".into();
         host.find.replace = "NEW_TAG".into();
@@ -1235,7 +1245,19 @@ fn m55_threshold_async_replace_t_minus_1_t_t_plus_1() {
             wait_find_scan(&mut host);
         }
 
-        // S1：本端值与 input_state 语义完全一致
+        // S1：本端值、input_state 与富文本剥离/脏标记/显示修订号在 T-1/T/T+1 三点严格等价
+        assert!(
+            host.wb.sheet(0).rich.get(&(0, 0)).is_none(),
+            "count={count}: stale rich runs at A1 must be removed"
+        );
+        assert!(
+            host.wb.sheet(0).rich_dirty,
+            "count={count}: removing rich runs must set rich_dirty=true for XLSX delta save parity"
+        );
+        assert!(
+            host.wb.sheet(0).display_style_revision() > rev_before,
+            "count={count}: removing rich runs must bump display_style_revision"
+        );
         for r in [0u32, (count / 2) as u32, (count - 1) as u32] {
             let st = host.wb.sheet(0).input_state(r, 0);
             assert_eq!(st.origin, InputOrigin::Literal, "count={count} row={r}");
@@ -1260,8 +1282,13 @@ fn m55_threshold_async_replace_t_minus_1_t_t_plus_1() {
             );
         }
 
-        // Undo -> S2 ≡ S0
+        // Undo -> S2 ≡ S0（含富文本 runs 完整恢复）
         assert!(host.apply_undo(false), "count={count} undo failed: {}", host.status);
+        assert_eq!(
+            host.wb.sheet(0).rich.get(&(0, 0)),
+            Some(&rich_runs),
+            "count={count}: undo must restore rich runs at A1"
+        );
         for r in 0..count as u32 {
             assert_eq!(
                 host.wb.sheet(0).value(r, 0),
@@ -1274,8 +1301,12 @@ fn m55_threshold_async_replace_t_minus_1_t_t_plus_1() {
                 && g.wb.sheet(0).value(0, 0) == Value::Text("OLD_TAG".into())
         });
 
-        // Redo -> S3 ≡ S1
+        // Redo -> S3 ≡ S1（含富文本 runs 再次剥离）
         assert!(host.apply_undo(true), "count={count} redo failed: {}", host.status);
+        assert!(
+            host.wb.sheet(0).rich.get(&(0, 0)).is_none(),
+            "count={count}: redo must strip rich runs at A1 again"
+        );
         for r in 0..count as u32 {
             assert_eq!(
                 host.wb.sheet(0).value(r, 0),
@@ -1321,27 +1352,47 @@ fn m55_threshold_collab_outbox_frame_budget_t_minus_1_t_t_plus_1() {
                 1,
                 "T+1 ({count}) 首帧后应精确残留 1 条尾操作"
             );
-            // 在第 2 帧排空前，对最后一行 `(count-1, 2)` 立即通过手工编辑覆盖为 `"FINAL_V2"`，
-            // 验证提交序 ≡ CRDT 序 ≡ 发送序，绝不被前序尾片倒挂覆写！
+            // 在第 2 帧排空前，对最后一行 `(count-1, 2)` 立即通过手工编辑覆盖为 `"50%"`
+            // （同时产生自动百分比格式 `style_update` + 单元格值更新），
+            // 验证单元格与样式均严格排队在 T+1 残余尾片之后，绝不越队直发或被前序尾片倒挂覆写！
             let tail_row = (count - 1) as u32;
             host.sel = (tail_row, 2);
             host.sel_end = (tail_row, 2);
-            host.begin_edit(Some("FINAL_V2".into()));
+            host.begin_edit(Some("50%".into()));
             host.commit_edit(None);
             assert_eq!(
                 host.doc.collab.outbox.pending_ops(),
-                2,
-                "手工编辑必须严格排队在 T+1 残余尾片之后"
+                3,
+                "带自动样式的 commit_edit 必须把样式分片与单元格操作双双排在 T+1 残余尾片之后（1 + 1 style + 1 cell = 3）"
+            );
+            // 排空 Frame 2 前泵动网络：Guest 不得越队提前收到 `"0%"` 样式
+            for _ in 0..5 {
+                host.poll_net();
+                guest.poll_net();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let guest_sid_before_drain = guest.wb.sheet(0).style_of(tail_row, 2);
+            assert!(
+                !guest.wb.styles.get(guest_sid_before_drain).format.contains('%'),
+                "CollabOutbox 仍有待排空分片时，commit_edit 样式严禁越队直发到 Guest"
             );
         }
 
         let expected_tail = if count > COLLAB_OUTBOX_FRAME_BUDGET {
-            Value::Text("FINAL_V2".into())
+            Value::Number(0.5)
         } else {
             Value::Text("BATCH_V1".into())
         };
         drain_outbox_and_sync(&mut host, &mut guest, |_, g| {
-            g.wb.sheet(0).value((count - 1) as u32, 2) == expected_tail
+            let tail_ok = g.wb.sheet(0).value((count - 1) as u32, 2) == expected_tail;
+            let style_ok = count <= COLLAB_OUTBOX_FRAME_BUDGET
+                || g.wb
+                    .styles
+                    .get(g.wb.sheet(0).style_of((count - 1) as u32, 2))
+                    .format
+                    .contains('%');
+            tail_ok
+                && style_ok
                 && g.wb.sheet(0).value(0, 2) == Value::Text("BATCH_V1".into())
         });
 

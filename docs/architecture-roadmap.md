@@ -269,11 +269,11 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 **M5.3 验收摘要（实测汇总：`codex/m53-paste-family` `e4d3f75c`、`codex/m53-fill-family` `c66e4cfa`、`codex/m54-outbox-replace` `3c8776ab` + M5.5 集成去重与富文本撤销等价补齐；`clipboard/*`、`column_clip.rs`、`fill_ops.rs`、`find_navigation.rs`、`find_replace.rs`、`wps_menus.rs`、`wps_tools.rs` 裸 `undo.push*` 全部清零）**：
 - [x] 粘贴 / 剪切家族完成一轮权限计划 + 提交闭环迁移（`clipboard/*` + `column_clip.rs` 接入轻量 `AccessRequirements`/`preflight_access` 与统一 `tx_exec` 出口，裸 `undo.push*` / 裸 `wb.dirty` 彻底清零；`m53a_*` 3/3 接入数据完整性门禁）。
 - [x] 填充家族完成一轮权限计划 + 提交闭环迁移（`fill_ops.rs` 保持 0 `SheetApp` 引用，裸 `undo.push*` 9→0、裸 `wb.dirty` 7→0、`wb.sheet_mut` 26→12；同步收口 `wps_menus.rs`/`wps_tools.rs` 遗留填充出口并补齐填充覆写富文本撤销恢复；`m53b_*` 4/4 接入数据完整性门禁）。
-- [x] 查找与替换家族完成一轮权限计划 + 提交闭环迁移（单格/同步全部/异步 `>= 1,024` 全部替换统一接入 `AccessRequirements` + `ReplacementGuard`/`CommitGuard` 与 `tx_exec` 出口，补齐大/小批全部替换的富文本剥离与撤销恢复，裸 `undo.push*`/`wb.dirty` 彻底清零；`m53c_*` 2/2 接入数据完整性门禁）。
+- [x] 查找与替换家族完成一轮权限计划 + 提交闭环迁移（单格/同步全部/异步 `>= 1,024` 全部替换统一接入 `AccessRequirements` + `ReplacementGuard`/`CommitGuard` 与 `tx_exec` 出口，补齐大小批全部替换一致的富文本条件剥离、`rich_dirty`/`display_style_revision` 同步与撤销恢复，裸 `undo.push*`/`wb.dirty` 彻底清零；`m53c_*` 2/2 接入数据完整性门禁）。
 
 #### M5.4 — `CollabOutbox` 与统一会话退出生命周期（已完成）
 - **文档/会话级发送队列**：建立零 `SheetApp` 依赖的按文档会话隔离队列 `crates/app/src/collab_outbox.rs`（`COLLAB_OUTBOX_FRAME_BUDGET = 8_192`，已加入 `M2_ZERO_SHEET_APP_MODULES`），收拢单元格、样式、合并、元数据与批注同步出口，彻底移除 `find_jobs.replace_broadcast` 并按 `(doc_uid, session_id)` 隔离防串扰。
-- **强制提交时确定单调 Lamport 时间戳顺序**：**提交序 ≡ CRDT 序 ≡ 发送序**。所有可协作本地变更（手工编辑、粘贴、填充、AI、查找替换、`trim_selected_cells`）在提交点同步签发单调递增 Lamport `ts` 与不可变 `authored_input` 快照并按严格 FIFO 入队，帧排空仅消费已定序不可变分片，根除跨帧编辑倒挂与乱序覆写。
+- **强制提交时确定单调 Lamport 时间戳顺序**：**提交序 ≡ CRDT 序 ≡ 发送序**。所有可协作本地变更（手工编辑含自动样式与 `Ctrl+Enter`、`CellStyleHost`/`ReviewSecurityHost` 样式与合并、粘贴、填充、AI、查找替换、`trim_selected_cells`）在提交点同步签发单调递增 Lamport `ts` 与不可变 `authored_input` 快照并按严格 FIFO 入队，帧排空仅消费已定序不可变分片，根除跨帧编辑与样式广播倒挂乱序。
 - **统一会话退出排空生命周期**：将关闭活动标签、关闭后台标签、主动退出房间、关闭窗口与导航/切换文档五类退出路径收口至 `collaboration/session.rs` 唯一三阶段状态机（`CollabOutbox → Net → 访客 ACK`，共享 `DEFAULT_EXIT_FLUSH_TIMEOUT = 2s` 上限，如实返回 `Delivered` / `TimedOut { remaining_ops }` / `Disconnected` / `Rejected` / `NoSession`），并由词法级 **G6 守卫**锁死。
 
 **M5.4 验收摘要（实测汇总：`collab_outbox` 7/7 全绿、G6 守卫 `collab_voluntary_exit_must_use_unified_session_exit_ratchet` 及其自测全绿并全部接入 `scripts/test-data-integrity.ps1`）**：
@@ -303,7 +303,7 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 | 数据完整性门禁（`scripts/test-data-integrity.ps1`） | 103 项全绿 | 118 项全绿（+15 项） | **143 项全绿**（+25 项 M5.3–M5.5；0 失败 / 0 忽略） | `scripts/test-data-integrity.ps1` |
 | 静态架构守卫（`arch_guard_tests`，严格棘轮） | 19/19 全绿 | 20/20 全绿（+G4） | **23/23 全绿**（新增 G4、G6 与 M5.5 防回流/可见性锁守卫） | `CELLAN_ARCH_STRICT_RATCHET=1` |
 | 全量 Gate 门禁（`arch-baseline.ps1 -Mode Gate`） | 29 套件全绿 | 29 套件全绿 | **29 套件 / 481 项测试全绿**（0 失败） | `arch-baseline.ps1 -Mode Gate` |
-| `Sheet::get_mut(r, c)` / `SheetApp` 字段 / `impl` 文件 | `0` / `28` / `85` | `0` / `28` / `85` | **`0` / `28` / `85`**（0 新增顶层字段、0 新增 `impl SheetApp` 文件、`main.rs` `15,664 → 15,655`） | `arch-baseline.ps1 -Mode Metrics` |
+| `Sheet::get_mut(r, c)` / `SheetApp` 字段 / `impl` 文件 | `0` / `28` / `85` | `0` / `28` / `85` | **`0` / `28` / `85`**（0 新增顶层字段、0 新增 `impl SheetApp` 文件、`main.rs` `15,664 → 15,649`） | `arch-baseline.ps1 -Mode Metrics` |
 | 派生值与真实输入语义 | 部分路径直接读 `get()`/`value()` | `CellInputState`/`InputOrigin` + G4 | **已闭环**：`authored_input` 唯一事实源 + G4 零容忍词法守卫 + 全入口等价矩阵验收 | M5.1 / M5.5 测试 + G4 守卫 |
 | `tx_exec.rs` 本地提交出口与可见性边界 | 多处重复拼装副作用；`TxCollabSync` 未穷尽解构 | `PreparedEdit`+`CommitGuard` / `finalize_local_commit` / 穷尽解构 | **已收紧锁死**：去重统一 `tx_exec` 出口、全核心类型态字段与私有出口编译期+词法双重锁死 | M5.2 / M5.5 守卫与编译期检查 |
 | 权限预检与三家族闭环迁移 | 粘贴/填充/替换分散校验 | `AccessRequirements` 骨架就绪 | **三家族全部闭环**：粘贴/剪切、填充、查找替换零百万行物化并清零全部裸 `undo.push*`/`wb.dirty` | M5.3a/b/c + M5.5 等价与拒写测试 |

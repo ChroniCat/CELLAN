@@ -8268,19 +8268,15 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
     }
 
     fn broadcast_net_style(
-        &self,
+        &mut self,
         sheet_idx: usize,
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     ) {
-        if let Some(net) = self.net.as_ref() {
-            net.broadcast_style(sheet_idx, items);
-        }
+        let _ = self.enqueue_collab_styles(sheet_idx, items);
     }
 
-    fn broadcast_net_merge(&self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool) {
-        if let Some(net) = self.net.as_ref() {
-            net.broadcast_merge(sheet_idx, rect, on);
-        }
+    fn broadcast_net_merge(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool) {
+        let _ = self.enqueue_collab_merge(sheet_idx, rect, on);
     }
 
     fn queue_or_broadcast_style(
@@ -13473,9 +13469,7 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
         );
     }
     fn broadcast_style(&mut self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
-        if let Some(net) = self.net.as_ref() {
-            net.broadcast_style(sheet, items);
-        }
+        let _ = self.enqueue_collab_styles(sheet, items);
     }
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
         SheetApp::recalc_and_broadcast(self, keys);
