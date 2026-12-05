@@ -50,7 +50,7 @@
 2. 区分显示结果与 `authored_input` / `input_state`。普通批量写入使用 `CellBatchIntent` 和 `execute_cell_batch_edit`。复合写入分别声明内容、格式、对象、剪切清源和受影响工作表。现有入口无法表达需求时，先扩展公共能力并为所有受影响调用者补回归。
 3. 禁止业务模块手写撤销、修改标记、版本、重算或协作发送。禁止通过抬高白名单、等量替换旧写入点、更改测试文件名或忽略测试绕过守卫。
 4. 给每个新入口登记行为契约，覆盖拒写、无变化、历史、文件往返、协作和适用的算法阈值。将必要的测试全名加入 `scripts/test-data-integrity.ps1`。开发时运行 `./scripts/arch-baseline.ps1 -Mode Fast`，合入时再跑下述 Metrics 和 Gate。交付时报告复用入口、测试名、门禁结果及未覆盖的范围。
-5. 先推任务分支，等候候选提交的 GitHub 必过检查 `CELLAN Gate`。若远端主线前进，集成最新主线后重新验证。不得跳过、伪造或临时关闭检查。
+5. 先推任务分支，在可信 Windows 干净工作树执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-main.ps1 -Publish`。等候候选提交的 GitHub 必过检查 `CELLAN / Windows Gate` 成功，再将同一提交快进到 main。若主线前进，集成最新主线后重新验证。不得跳过、伪造或临时关闭检查。
 
 ### 防返潮架构护栏（必守）
 

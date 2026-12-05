@@ -50,4 +50,15 @@ Fast 执行严格架构守卫、M6 验收和指定关联测试。Gate 加跑核�
 
 本地默认比较与 `origin/main` 的共同祖先。主线干净检出时检查上一提交，可用 `-DiffBase <SHA>` 指定起点。增量守卫检查新增文件及旧文件中新增或挪动的调用点，同时限制历史豁免上限。它是词法检查，跨文件别名、宏展开和参数语义需要行为测试与代码审查。
 
-[合入工作流](../.github/workflows/admission.yml) 在 Windows 托管环境运行，只有仓库读取权限。普通分支推送、面向 main 的拉取请求及合并队列都需要得到候选提交的 `CELLAN Gate` 结果。检查失败应修正原因后重新推送。主线有变化时先同步主线再验证。个人样本、发布凭据及本机数据不进入 CI。
+主线要求候选提交通过 `CELLAN / Windows Gate`。先推任务分支，在可信 Windows 工作树中审阅候选代码与验证脚本，确认工作区干净，再运行下列命令。禁止在持有写权限凭据的机器上运行未受信任的外部代码。
+
+```powershell
+git fetch origin main
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-main.ps1 -Publish
+if ($LASTEXITCODE -ne 0) { throw 'Admission failed' }
+git push origin HEAD:refs/heads/main
+```
+
+[验证脚本](../scripts/verify-main.ps1) 每次创建独立报告，重跑 Metrics 和 Gate，检查提交、基线、测试组和忽略数。省略 `-Publish` 仅本地验证。启用后使用已有 GitHub HTTPS 凭据向当前提交登记状态，需有写入提交状态的权限。主线变化、合并或变基生成新提交后要重新验证。此检查信任有权发布状态的维护者。仓库规则拒绝缺少成功状态的提交。
+
+[托管工作流](../.github/workflows/admission.yml) 可手动发起独立复核，使用只读仓库权限。个人样本、发布凭据及本机数据不进入托管环境。

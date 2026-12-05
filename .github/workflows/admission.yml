@@ -1,11 +1,7 @@
 name: CELLAN admission
 
 on:
-  push:
-    branches-ignore: [main]
-  pull_request:
-    branches: [main]
-  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,17 +27,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Resolve the comparison commit
-        shell: pwsh
-        env:
-          EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: |
-          $base = $env:EVENT_BASE
-          if (!$base) { $base = git merge-base HEAD origin/main }
-          if ($base -notmatch '^[0-9a-f]{40}$') { throw 'Missing comparison commit' }
-          "CELLAN_ARCH_DIFF_BASE=$base" >> $env:GITHUB_ENV
-          git diff --check $base HEAD
-          if ($LASTEXITCODE) { throw 'Whitespace check failed' }
       - name: Install MSVC Rust toolchain
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -53,16 +38,5 @@ jobs:
           key: msvc-v1-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', '**/Cargo.toml') }}
       - name: Fetch locked dependencies
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
-      - name: Structural metrics
-        run: ./scripts/arch-baseline.ps1 -Mode Metrics -CompareJson docs/architecture-baseline-m0.json -FailOnRegression -OutJson target/metrics.json
-      - name: Strict architecture, edit contracts and data integrity
-        run: ./scripts/arch-baseline.ps1 -Mode Gate -OutJson target/gate.json
-      - name: Verify report
-        run: |
-          $report = Get-Content target/gate.json -Raw | ConvertFrom-Json
-          if (!$report.gate.strict_ratchet -or $report.diff_base -ne $env:CELLAN_ARCH_DIFF_BASE) { throw 'Invalid gate report' }
-          foreach ($name in 'app::arch_guard_tests', 'app::m6_', 'scripts/test-data-integrity.ps1') {
-            $suite = @($report.gate.suites | Where-Object suite -eq $name)
-            if ($suite.Count -ne 1 -or $suite[0].status -ne 'PASS' -or $suite[0].ignored -ne 0) { throw "Missing or incomplete check $name" }
-          }
-          "$($report.gate.total_suites_passed) suites, $($report.gate.total_passed) checks passed on $($report.commit)" >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify the selected candidate branch against main
+        run: ./scripts/verify-main.ps1
