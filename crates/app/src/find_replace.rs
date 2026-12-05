@@ -355,7 +355,6 @@ pub(crate) struct FindReplaceCtx<'a> {
     pub(crate) wb: &'a mut Workbook,
     pub(crate) sheet_idx: usize,
     pub(crate) sel: (u32, u32),
-    pub(crate) doc_gen: &'a mut u64,
     pub(crate) find: &'a mut FindState,
     pub(crate) status: &'a mut String,
     pub(crate) has_net: bool,
@@ -366,11 +365,15 @@ pub(crate) trait FindReplaceHost {
     fn ctx_mut(&mut self) -> FindReplaceCtx<'_>;
     fn plan_single_replace(&self, sheet: usize, r: u32, c: u32) -> SingleReplacePlan;
     fn find_next(&mut self, backwards: bool);
-    fn write_preflight(&mut self, keys: &[(u32, u32)], action: &str) -> bool;
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], action: &str) -> bool;
-    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
-    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>);
-    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
+    fn execute_single_replace(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        new_cell: sheetcore::Cell,
+        new_style: Option<u16>,
+    ) -> Result<bool, sheetcore::tx::TxError>;
     fn start_replace_scan(&mut self);
     #[allow(clippy::too_many_arguments)]
     fn replace_comment_text_at(
@@ -481,23 +484,16 @@ pub(crate) fn replace_current(host: &mut impl FindReplaceHost) {
         }
         SingleReplacePlan::Ready(new_cell) => {
             host.ctx_mut().find.record_history();
-            if !host.write_preflight(&[(r, c)], "替换") {
-                return;
+            match host.execute_single_replace(si, r, c, new_cell, None) {
+                Ok(true) => {
+                    *host.ctx_mut().status = format!("已替换 {}", cell_name(r, c));
+                    host.find_next(false);
+                }
+                Ok(false) => {
+                    host.find_next(false);
+                }
+                Err(_) => {}
             }
-            let txn = host.txn_begin(&[(r, c)]);
-            {
-                let ctx = host.ctx_mut();
-                ctx.wb.sheet_mut(si).set(r, c, new_cell);
-            }
-            host.txn_end("替换", txn);
-            host.recalc_and_broadcast(&[(si, r, c)]);
-            {
-                let ctx = host.ctx_mut();
-                ctx.wb.dirty = true;
-                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-                *ctx.status = format!("已替换 {}", cell_name(r, c));
-            }
-            host.find_next(false);
         }
     }
 }
@@ -2404,7 +2400,6 @@ mod tests {
                 wb: &mut self.wb,
                 sheet_idx: self.sheet_idx,
                 sel: self.sel,
-                doc_gen: &mut self.doc_gen,
                 find: &mut self.find,
                 status: &mut self.status,
                 has_net: false,
@@ -2423,24 +2418,30 @@ mod tests {
             self.status = "找到下一处".into();
         }
 
-        fn write_preflight(&mut self, _keys: &[(u32, u32)], _action: &str) -> bool {
-            self.preflight_ok
-        }
-
         fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _action: &str) -> bool {
             self.preflight_ok
         }
 
-        fn txn_begin(&self, _keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
-            Vec::new()
-        }
-
-        fn txn_end(&mut self, label: &str, _before: Vec<sheetcore::undo::CellDelta>) {
-            self.txn_labels.push(label.to_owned());
-        }
-
-        fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
-            self.recalc_keys.extend_from_slice(keys);
+        fn execute_single_replace(
+            &mut self,
+            sheet: usize,
+            r: u32,
+            c: u32,
+            new_cell: sheetcore::Cell,
+            new_style: Option<u16>,
+        ) -> Result<bool, sheetcore::tx::TxError> {
+            if !self.preflight_ok {
+                return Err(sheetcore::tx::TxError::WriteBlocked);
+            }
+            self.wb.sheets[sheet].set(r, c, new_cell);
+            if let Some(sid) = new_style {
+                self.wb.sheets[sheet].set_style(r, c, sid);
+            }
+            self.wb.dirty = true;
+            self.doc_gen = self.doc_gen.wrapping_add(1);
+            self.txn_labels.push("替换".into());
+            self.recalc_keys.push((sheet, r, c));
+            Ok(true)
         }
 
         fn start_replace_scan(&mut self) {

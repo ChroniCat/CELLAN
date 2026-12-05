@@ -10,6 +10,7 @@ mod bg_gate;
 mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
+mod collab_outbox;
 mod doc_session;
 mod app_state;
 use app_state::{
@@ -2496,6 +2497,7 @@ impl SheetApp {
                 bg_printers_rx: None,
                 macro_run_rx: None,
                 csv_job: None,
+                last_collab_exit: None,
             },
             editor: EditorSessionState {
                 edit_doc_uid: None,
@@ -2560,7 +2562,6 @@ impl SheetApp {
             find_jobs: FindJobsState {
                 find_scan: None,
                 find_navigation: None,
-                replace_broadcast: std::collections::VecDeque::new(),
             },
             interaction: GridInteractionState {
                 nav_rect: None,
@@ -4299,16 +4300,7 @@ impl SheetApp {
     }
 
     fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
-        if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
-            let blank = sheetcore::Cell::default();
-            for chunk in keys.chunks(sheetcore::sync::LIVE_OP_BATCH) {
-                let ops = chunk.iter().filter_map(|&(si, r, c)| {
-                    let cell = self.wb.sheets.get(si)?.authored_input(r, c);
-                    Some(peer.local_set_shared(si, r, c, cell.as_deref().unwrap_or(&blank)))
-                }).collect();
-                net.broadcast_shared_ops(ops);
-            }
-        }
+        let _ = self.enqueue_collab_cell_ops(keys);
     }
 
     fn should_queue_rejoin_outbox(&self) -> bool {
@@ -4351,16 +4343,24 @@ impl SheetApp {
         if items.is_empty() {
             return;
         }
-        if let Some(net) = self.net.as_ref().filter(|n| n.is_live() && !self.doc.collab.room_lost) {
-            net.broadcast_style(sheet, items);
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let _ = self.enqueue_collab_styles(sheet, items);
         } else if self.should_queue_rejoin_outbox() {
             self.push_rejoin_style(sheet, items);
         }
     }
 
     fn queue_or_broadcast_merge(&mut self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) {
-        if let Some(net) = self.net.as_ref().filter(|n| n.is_live() && !self.doc.collab.room_lost) {
-            net.broadcast_merge(sheet, rect, on);
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let _ = self.enqueue_collab_merge(sheet, rect, on);
         } else if self.should_queue_rejoin_outbox() {
             self.push_rejoin_merge(sheet, rect, on);
         }
@@ -11287,7 +11287,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.editor.on_doc_switch_reset(preserve_edit);
         self.clipboard.on_doc_switch_reset();
         // Flush before parking moves the workbook, peer and network handle to another slot.
-        while self.drain_replace_broadcast() {}
+        let _ = self.drain_collab_outbox_all();
         self.find_jobs.on_doc_switch_reset();
         self.find.clear_session_transient();
         self.chrome.on_doc_switch_reset();
@@ -12082,22 +12082,19 @@ impl Drop for SheetApp {
         if let Some(mon) = self.app.session_monitor.take() {
             mon.stop();
         }
-        if let Some(mut hb) = self.doc.collab.host_heartbeat.take() {
-            hb.stop();
-        }
-        // 退出时仅撤掉归属自身的占用卡与选主卡，并礼貌关闭网络连接，绝不误删其他宿主的活跃卡片
-        let host_session = self.disconnect_active_session();
-        if let Some(sess) = host_session {
-            if let Some(p) = self.wb.path.clone() {
-                session_lock::remove_for_session(&p, &sess);
-                session_lock::release_election_for(&p, &sess);
-                eprintln!("[net] 已撤下占用卡");
-            }
-        }
-        // 同时停掉并清理所有后台挂起标签页的宿主心跳与占用卡，防止关窗残留死卡或线程泄漏
+        // 统一走五类主动退出状态机（CloseWindow）：先排空 CollabOutbox -> Net -> 访客 ACK，
+        // 仅撤掉归属自身的占用卡与选主卡，绝不误删其他宿主的活跃卡片。
+        let _ = self.exit_collab_session(collab_outbox::SessionExitReason::CloseWindow);
+        // 同时停掉并清理所有后台挂起标签页的协作会话、宿主心跳与占用卡，防止关窗残留死卡或线程泄漏
         for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
-                Self::stop_parked_doc_session(doc);
+                let source = doc.core.wb.path.clone();
+                let _ = Self::exit_parked_collab_session(
+                    doc,
+                    collab_outbox::SessionExitReason::CloseWindow,
+                    source.as_deref(),
+                    collab_outbox::DEFAULT_EXIT_FLUSH_TIMEOUT,
+                );
             }
         }
     }
@@ -12603,6 +12600,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.draw_modern_chart_manager(ctx);
         self.macro_window(ctx);
         self.poll_find_scan();
+        let _ = self.drain_collab_outbox_frame();
     }
     fn run_phase2_find_and_data_dialogs(&mut self, ctx: &egui::Context) {
         self.poll_navigation(ctx);
@@ -12961,7 +12959,6 @@ impl find_replace::FindReplaceHost for SheetApp {
             wb: &mut self.wb,
             sheet_idx: self.sheet_idx,
             sel: self.sel,
-            doc_gen: &mut self.doc_gen,
             find: &mut self.find,
             status: &mut self.status,
             has_net: self.net.is_some(),
@@ -12981,24 +12978,24 @@ impl find_replace::FindReplaceHost for SheetApp {
         SheetApp::find_next(self, backwards);
     }
 
-    fn write_preflight(&mut self, keys: &[(u32, u32)], action: &str) -> bool {
-        SheetApp::write_preflight(self, keys, action)
-    }
-
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], action: &str) -> bool {
-        SheetApp::write_preflight_on(self, sheet, keys, action)
+        if keys.is_empty() {
+            return SheetApp::write_preflight_on(self, sheet, keys, action);
+        }
+        let mut req = tx_exec::AccessRequirements::for_sheet(sheet);
+        req.content_cells.extend_from_slice(keys);
+        self.preflight_access(&req, action).is_ok()
     }
 
-    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
-        SheetApp::txn_begin(self, keys)
-    }
-
-    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
-        SheetApp::txn_end(self, label, before);
-    }
-
-    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
-        SheetApp::recalc_and_broadcast(self, keys);
+    fn execute_single_replace(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        new_cell: sheetcore::Cell,
+        new_style: Option<u16>,
+    ) -> Result<bool, sheetcore::tx::TxError> {
+        SheetApp::execute_single_replace_tx(self, sheet, r, c, new_cell, new_style)
     }
 
     fn start_replace_scan(&mut self) {

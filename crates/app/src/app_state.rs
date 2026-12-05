@@ -88,7 +88,7 @@ pub(crate) struct AppWorkspaceState {
     pub(crate) split_grids: HashMap<(u64, u64), workbook_views::SplitGrid>,
 }
 
-/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（60 字段）。
+/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（61 字段）。
 pub(crate) struct AppRuntimeState {
     /// 界面偏好（简繁变体、校对分组等，持久化）
     pub(crate) prefs: ui_prefs::UiPrefs,
@@ -182,6 +182,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) bg_printers_rx: Option<Receiver<(Vec<String>, Option<String>)>>,
     pub(crate) macro_run_rx: Option<Receiver<String>>,
     pub(crate) csv_job: Option<csv_import::PendingImport>,
+    /// 最近一次活动文档主动退出协作会话的结构化交付诊断报告。
+    pub(crate) last_collab_exit: Option<crate::collab_outbox::SessionExitReport>,
 }
 
 /// 3. 编辑会话辅助态：跨工作簿公式点选、名称框、重复动作与提交确认护栏（26 字段）。
@@ -308,21 +310,17 @@ impl ClipboardState {
     }
 }
 
-/// 5. 查找替换后台任务与大批量替换分帧协作广播队列（3 字段）。
+/// 5. 查找替换后台任务（2 字段；大批量替换协作广播已迁移至 `doc.collab.outbox`）。
 #[derive(Default)]
 pub(crate) struct FindJobsState {
     pub(crate) find_scan: Option<find_navigation::Replacement>,
     pub(crate) find_navigation: Option<find_navigation::Navigation>,
-    /// 大批量「全部替换」在局域网协同模式下的按帧流式广播队列 `(sheet_idx, keys, cursor)`
-    pub(crate) replace_broadcast: VecDeque<(usize, Vec<(u32, u32)>, usize)>,
 }
 
 impl FindJobsState {
     pub(crate) fn on_doc_switch_reset(&mut self) {
         self.find_scan = None;
         self.find_navigation = None;
-        // Committed operations must already have been sent to the outgoing room.
-        debug_assert!(self.replace_broadcast.is_empty());
     }
 }
 

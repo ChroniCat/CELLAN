@@ -2112,7 +2112,6 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/csv_import.rs", 2),
     ("crates/app/src/data_reorder.rs", 2),
     ("crates/app/src/fill_ops.rs", 9),
-    ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/headless_probes.rs", 2),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
@@ -2140,8 +2139,6 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/data_reorder.rs", 4),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/fill_ops.rs", 7),
-    ("crates/app/src/find_navigation.rs", 1),
-    ("crates/app/src/find_replace.rs", 1),
     ("crates/app/src/frame_pipeline.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
@@ -2191,8 +2188,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/data_reorder.rs", 3), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/doc_io/open.rs", 1),
     ("crates/app/src/fill_ops.rs", 26),
-    ("crates/app/src/find_navigation.rs", 2),
-    ("crates/app/src/find_replace.rs", 3),
+    ("crates/app/src/find_replace.rs", 2),
     ("crates/app/src/frame_pipeline.rs", 3),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
@@ -2837,6 +2833,7 @@ const ALLOWED_SHEET_APP_TOP_LEVEL_FIELDS: &[&str] = &[
 
 /// M2 窄接口状态域与业务模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
 const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
+    "crates/app/src/collab_outbox.rs",
     "crates/app/src/doc_session.rs",
     "crates/app/src/app_state.rs",
     "crates/app/src/find_replace.rs",
@@ -3337,6 +3334,124 @@ fn collab_broadcast_must_use_authored_input_ratchet() {
         COLLAB_BROADCAST_RAW_GET_BASELINE,
         &observed,
     );
+}
+
+// ============================================================================
+// 8d. M5.4 G6 Voluntary Exit Guardrail (Unified Session Exit State Machine)
+// ============================================================================
+
+/// 词法级扫描生产代码中的 `shutdown_after_flush*` 标识符（含方法调用、UFCS、多行链式调用及定义）。
+fn find_shutdown_after_flush_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for tok in &parsed.tokens {
+        if let TokenKind::Ident(ident) = tok.kind
+            && (ident == "shutdown_after_flush" || ident.starts_with("shutdown_after_flush_"))
+        {
+            hits.push(Hit {
+                line: tok.line,
+                end_line: tok.line,
+                detail: ident.to_owned(),
+            });
+        }
+    }
+    hits
+}
+
+/// G6 守卫白名单：生产代码中 `shutdown_after_flush*` 仅允许出现在 `net.rs`（传输层实现）
+/// 与 `collaboration/session.rs`（五类主动退出统一状态机的唯一排空出口），严禁任何外部模块裸调。
+const ALLOWED_SHUTDOWN_AFTER_FLUSH_FILES: &[&str] = &[
+    "crates/app/src/collaboration/session.rs",
+    "crates/app/src/net.rs",
+];
+
+#[test]
+fn collab_voluntary_exit_must_use_unified_session_exit_ratchet() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/core/src"), &mut files);
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut session_sites = 0usize;
+    let mut net_sites = 0usize;
+    let mut violations = Vec::new();
+
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        if !content.contains("shutdown_after_flush") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let hits = find_shutdown_after_flush_hits(&parsed);
+        if hits.is_empty() {
+            continue;
+        }
+        if ALLOWED_SHUTDOWN_AFTER_FLUSH_FILES.contains(&rel.as_str()) {
+            if rel == "crates/app/src/collaboration/session.rs" {
+                session_sites += hits.len();
+            } else if rel == "crates/app/src/net.rs" {
+                net_sites += hits.len();
+            }
+        } else {
+            for h in hits {
+                violations.push(format!(
+                    "{rel}:{} [forbidden bare `{}` outside unified session exit]: {}",
+                    h.line,
+                    h.detail,
+                    parsed.snippet(h.line)
+                ));
+            }
+        }
+    }
+
+    assert_eq!(
+        session_sites, 1,
+        "G6 守卫要求 `crates/app/src/collaboration/session.rs` 恰好保留 1 处统一状态机排空出口，实际为 {session_sites}"
+    );
+    assert!(
+        net_sites >= 1,
+        "G6 守卫预期在 `crates/app/src/net.rs` 找到传输层 `shutdown_after_flush*` 实现，实际为 {net_sites}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G6 主动退出守卫失败：检测到统一退出状态机外部直接调用 `shutdown_after_flush*`：\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn g6_guard_engine_detects_shutdown_after_flush_and_ignores_comments_strings_tests() {
+    let src = r##"
+fn prod_bad(net: Net) {
+    // net.shutdown_after_flush();
+    let _s = "shutdown_after_flush_with_timeout";
+    let _raw = r#"net.shutdown_after_flush()"#;
+    net
+        .shutdown_after_flush();
+    Net::
+        shutdown_after_flush_with_timeout(&net, timeout, 0, 1);
+}
+
+#[cfg(test)]
+mod tests {
+    fn allowed_in_test(net: Net) {
+        net.shutdown_after_flush();
+        net.shutdown_after_flush_with_timeout(timeout, 0, 1);
+    }
+}
+"##;
+    let parsed = parse_production_source(src);
+    let hits = find_shutdown_after_flush_hits(&parsed);
+    assert_eq!(
+        hits.len(),
+        2,
+        "G6 词法扫描应精确检出 2 处生产调用并忽略注释/字符串/测试块，实际：{hits:?}"
+    );
+    assert_eq!(hits[0].detail, "shutdown_after_flush");
+    assert_eq!(hits[1].detail, "shutdown_after_flush_with_timeout");
 }
 
 // ============================================================================

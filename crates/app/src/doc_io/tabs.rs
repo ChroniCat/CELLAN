@@ -522,12 +522,19 @@ pub(crate) fn restart_for_update_now<H: DocIoHost>(host: &mut H, ctx: &egui::Con
         Ok(()) => {
             // 重启更新前先优雅停止活动与后台标签页的宿主心跳并撤下 `.lock`/`.elect`，
             // 避免新启动进程撞上旧进程的残留卡片或端口占锁。
+            host.io_mut().0.doc.collab.pending_exit_reason =
+                Some(crate::collab_outbox::SessionExitReason::CloseWindow);
             host.detach_session_for_navigation();
             {
                 let (c, _) = host.io_mut();
                 for tab in &mut c.workspace.tabs {
                     if let TabSlot::Parked(doc) = tab {
+                        doc.state.collab.pending_exit_reason =
+                            Some(crate::collab_outbox::SessionExitReason::CloseWindow);
                         H::stop_parked_doc_session(doc);
+                        if let Some(report) = doc.state.collab.last_exit_report.take() {
+                            c.doc.collab.last_exit_report = Some(report);
+                        }
                     }
                 }
             }
@@ -1281,6 +1288,8 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
     };
     if is_active {
         host.clear_cancelled_offline_drafts();
+        host.io_mut().0.doc.collab.pending_exit_reason =
+            Some(crate::collab_outbox::SessionExitReason::CloseActiveTab);
         host.detach_session_for_navigation();
     }
     if only_one {
@@ -1321,7 +1330,12 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
         let (c, _) = host.io_mut();
         let removed = c.workspace.tabs.remove(idx);
         if let TabSlot::Parked(mut doc) = removed {
+            doc.state.collab.pending_exit_reason =
+                Some(crate::collab_outbox::SessionExitReason::CloseBackgroundTab);
             H::stop_parked_doc_session(&mut doc);
+            if let Some(report) = doc.state.collab.last_exit_report.take() {
+                c.doc.collab.last_exit_report = Some(report);
+            }
             drop_large_workbook_and_collect(doc.core.wb);
         }
         if c.workspace.active_tab > idx {
