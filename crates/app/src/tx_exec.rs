@@ -1321,6 +1321,124 @@ impl SheetApp {
             None
         }
     }
+
+    // --- M5.3b Fill commit exits ---
+
+    /// Commit a fill/clear/move/copy cell action with optional note edits and move
+    /// references (DV/CF/rich/name updates) through the unified transaction side-effect
+    /// driver.
+    ///
+    /// Strict no-op guarantee: when `action`, `notes`, and `refs` are all empty, returns
+    /// `None` without mutating `self.undo`, `self.wb.dirty`, `self.doc_gen`, recalc state,
+    /// or collaboration broadcasts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_fill_move_references_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        refs: sheetcore::undo::MoveReferences,
+        record_revision: bool,
+        recalc: RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_cells: &[(usize, u32, u32)],
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        let notes = notes.filter(|n| !n.is_empty());
+        if action.is_empty() && notes.is_none() && refs.is_empty() {
+            return None;
+        }
+        let label = action.label.clone();
+        if record_revision && !action.deltas.is_empty() {
+            for group in action.deltas.chunk_by(|a, b| a.sheet == b.sheet) {
+                self.record_revision(&label, group);
+            }
+        }
+        if broadcast_notes
+            && let Some(note_edit) = notes.as_ref()
+        {
+            self.broadcast_note_undo_edit(note_edit);
+        }
+        if !refs.is_empty() {
+            self.undo.push_with_move_references(action, notes, refs);
+        } else if notes.is_some() {
+            self.undo.push_with_notes(action, notes);
+        } else {
+            self.undo.push(action);
+        }
+        let entry_id = self.undo.top_undo_id();
+        let effects = TxEffects {
+            invalidate_deps: matches!(recalc, RecalcScope::Full),
+            recalc,
+            invalidate_render_caches,
+            ..TxEffects::default()
+        };
+        self.apply_tx_effects(&label, &effects);
+        if !broadcast_cells.is_empty() {
+            self.broadcast_cells(broadcast_cells);
+        }
+        entry_id
+    }
+
+    /// Commit a fill/clear/copy cell action with optional note/comment edits (no move
+    /// references) through the unified transaction side-effect driver.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_fill_notes_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        record_revision: bool,
+        recalc: RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_cells: &[(usize, u32, u32)],
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        self.commit_fill_move_references_tx(
+            action,
+            notes,
+            sheetcore::undo::MoveReferences::default(),
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            broadcast_cells,
+            broadcast_notes,
+        )
+    }
+
+    /// Commit a large single-sheet CoW fill/clear batch through the unified app commit
+    /// funnel, returning `None` with zero side effects when `before_sheet` and the live
+    /// sheet have no differences.
+    pub(crate) fn commit_fill_cow_batch_tx(
+        &mut self,
+        label: impl Into<String>,
+        sheet_idx: usize,
+        before_sheet: &sheetcore::Sheet,
+        focus: (usize, u32, u32),
+        recalc: RecalcScope,
+        invalidate_render_caches: bool,
+    ) -> Option<u64> {
+        let label = label.into();
+        let before_id = self.undo.top_undo_id();
+        self.undo.push_cow_batch(
+            label.clone(),
+            sheet_idx,
+            before_sheet,
+            self.wb.sheet(sheet_idx),
+            focus,
+        );
+        let after_id = self.undo.top_undo_id();
+        if after_id == before_id {
+            return None;
+        }
+        let effects = TxEffects {
+            invalidate_deps: matches!(recalc, RecalcScope::Full),
+            recalc,
+            invalidate_render_caches,
+            touched_sheets: vec![sheet_idx],
+            ..TxEffects::default()
+        };
+        self.apply_tx_effects(&label, &effects);
+        after_id
+    }
 }
 
 #[cfg(test)]
