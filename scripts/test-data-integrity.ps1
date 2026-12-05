@@ -23,9 +23,15 @@ try {
         $exitCode = $LASTEXITCODE
         $output | ForEach-Object { Write-Host $_ }
         if ($exitCode -ne 0) { throw "Data integrity tests failed ($exitCode) for $Target" }
+        # Substring filters may select an additional ignored test alongside a passing one.
+        # This gate has no optional probes. Require the libtest summary as well as each name.
+        $summaries = @($output -cmatch '^test result: ok\. \d+ passed; 0 failed; 0 ignored;')
+        if ($summaries.Count -ne 1 -or ($output -cmatch '^test \S+ \.\.\. ignored(?:,.*)?$')) {
+            throw "Missing summary or ignored data integrity tests for $Target"
+        }
         foreach ($name in $Names) {
             $pattern = "^test (?:\S+::)?" + [regex]::Escape($name) + " \.\.\. ok$"
-            if (-not ($output -cmatch $pattern)) { throw "Required data integrity test did not pass: $name" }
+            if (@($output -cmatch $pattern).Count -ne 1) { throw "Expected exactly one passing data integrity test: $name" }
             if (!$verifiedNames.Add($name)) { throw "Duplicate required test: $name" }
         }
     }
